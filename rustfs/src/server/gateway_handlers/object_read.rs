@@ -14,12 +14,13 @@
 
 //! The gateway operations of migration batch C (rustfs/backlog#2765): GetObject, HeadObject and GetObjectAttributes.
 
-use super::{OpRow, Served, preserve_opaque_header, resp, row};
+use super::{OpRow, Served, bucket_engine, preserve_opaque_header, resp, row};
 use crate::app::object_usecase::{
     DefaultObjectUsecase, GetObjectAttributesFields, GetObjectAttributesOutputFacts, GetObjectBody, GetObjectOutputFacts,
     HeadObjectOutputFacts, ResponseEtag,
 };
 use crate::app::{Answered, RequestEnvelope};
+use crate::bucket_engine::dispatch::bound_bucket;
 use crate::runtime_sources::AppContext;
 use crate::server::gateway_stack::EarlyAuthHandoff;
 use crate::storage_api::server::http::access::access_owned::object_read::{
@@ -63,6 +64,9 @@ impl Served for dto::HeadObject {
         authorize_head_object(&server_ctx, envelope, bucket, key, version_id).await
     }
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
+        if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+            return bucket_engine::head_object(&bound, &envelope, request.into_input()).await;
+        }
         let preserve_content_type = request.input().response_content_type.is_none();
         let result = DefaultObjectUsecase::with_context(context)
             .execute_head_object(envelope, request.into_input())
@@ -103,6 +107,9 @@ impl Served for dto::GetObject {
         authorize_get_object(&server_ctx, envelope, bucket, key, version_id).await
     }
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
+        if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+            return bucket_engine::get_object(&bound, &envelope, request.into_input()).await;
+        }
         let log_error = super::error::object_error_logger("GetObject", request.context().transport_extensions().clone());
         let preserve_content_type = request.input().response_content_type.is_none();
         let result = get_result(

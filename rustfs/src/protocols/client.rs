@@ -331,7 +331,10 @@ impl ProtocolStorageClient {
             crate::auth::check_key_valid_with_context("", session.access_key(), Some(context.as_ref())).await?;
         let mut envelope =
             self.protocol_authorization_envelope(session, action, bucket, object, listing, (credentials, is_owner))?;
-        authorize_request(&mut envelope, protocol_policy_action(action)).await
+        authorize_request(&mut envelope, protocol_policy_action(action)).await?;
+        // The protocol gateways call the object use cases directly, and the object layer holds
+        // none of an engine-bound bucket's data.
+        crate::bucket_engine::dispatch::refuse_unrouted(bucket, "protocol gateway access")
     }
 
     /// The request the policy engine judges for one protocol operation: the session's peer,

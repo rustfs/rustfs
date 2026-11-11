@@ -80,6 +80,7 @@ use crate::app::runtime_sources::{
 };
 use crate::app::table_list_isolation;
 use crate::auth::get_condition_values_with_client_info;
+use crate::bucket_engine::{self, EngineRegistry};
 use crate::error::ApiError;
 use crate::site_replication::{
     cancel_site_replication_delete_bucket, commit_site_replication_delete_bucket, prepare_site_replication_delete_bucket,
