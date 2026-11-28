@@ -70,7 +70,7 @@ pub struct MetaCacheEntry {
     pub reusable: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MetaCacheHealCandidateKind {
     Object,
     DeleteMarker,
@@ -604,10 +604,10 @@ impl MetaCacheEntries {
                     continue;
                 }
 
-                if !entry_seen.insert((version_id, kind)) {
+                if !entry_seen.insert((version_id, kind.clone())) {
                     continue;
                 }
-                let key = (entry.name.clone(), version_id, kind);
+                let key = (entry.name.clone(), version_id, kind.clone());
                 if let Some(index) = seen.get(&key).copied() {
                     discovery.candidates[index].replica_count = discovery.candidates[index].replica_count.saturating_add(1);
                 } else if discovery.candidates.len() >= limit {
