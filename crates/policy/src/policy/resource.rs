@@ -180,6 +180,38 @@ enum ResourceToken {
     Values(Vec<String>),
 }
 
+fn resource_bytes_match(pattern: &[u8], name: &str, wildcard: bool) -> bool {
+    if !wildcard {
+        return pattern == name.as_bytes();
+    }
+    let name = name.as_bytes();
+    let (mut p, mut n) = (0, 0);
+    let mut star = None;
+    while n < name.len() {
+        match pattern.get(p).copied() {
+            Some(b'*') => {
+                star = Some((p, n));
+                p += 1;
+            }
+            Some(b'?') => {
+                p += 1;
+                n += 1;
+            }
+            Some(byte) if byte == name[n] => {
+                p += 1;
+                n += 1;
+            }
+            _ => {
+                let Some((star_pattern, star_name)) = star else { return false };
+                n = star_name + 1;
+                p = star_pattern + 1;
+                star = Some((star_pattern, n));
+            }
+        }
+    }
+    pattern[p..].iter().all(|&byte| byte == b'*') || p == pattern.len()
+}
+
 fn resource_tokens_match(pattern: &[ResourceToken], name: &str, wildcard: bool) -> bool {
     let name = name.as_bytes();
     if pattern.iter().all(|token| !matches!(token, ResourceToken::Values(_))) {
@@ -366,6 +398,14 @@ impl Resource {
         matches!(self, Resource::Kms(_))
     }
 
+    #[inline]
+    pub(crate) fn contains_variables(&self) -> bool {
+        match self {
+            Resource::All => false,
+            Resource::S3(s) | Resource::Kms(s) => s.contains("${"),
+        }
+    }
+
     pub async fn is_match(&self, resource: &str, conditions: &HashMap<String, Vec<String>>) -> bool {
         self.is_match_with_resolver(resource, conditions, None).await
     }
@@ -388,11 +428,29 @@ impl Resource {
     ) -> bool {
         let pattern = match self {
             Resource::All => return true,
-            Resource::S3(s) => s.to_owned(),
-            Resource::Kms(s) => s.to_owned(),
+            Resource::S3(s) => s.as_str(),
+            Resource::Kms(s) => s.as_str(),
         };
 
-        if let Some(pattern) = resolve_resource_tokens(&pattern, conditions, resolver, 0).await {
+        if !pattern.contains("${") {
+            let cp = path::clean(resource);
+            if cp == "." {
+                return false;
+            }
+            let pat_bytes = pattern.as_bytes();
+            if resource_bytes_match(pat_bytes, &cp, false) {
+                return true;
+            }
+            if matches!(self, Resource::S3(_)) && resource.ends_with('/') && cp.contains('/') {
+                let mut wildcard_resource = String::with_capacity(cp.len() + 1);
+                wildcard_resource.push_str(&cp);
+                wildcard_resource.push('/');
+                return resource_bytes_match(pat_bytes, &wildcard_resource, true);
+            }
+            return resource_bytes_match(pat_bytes, &cp, true);
+        }
+
+        if let Some(pattern) = resolve_resource_tokens(pattern, conditions, resolver, 0).await {
             let cp = path::clean(resource);
             if cp != "." && resource_tokens_match(&pattern, &cp, false) {
                 return true;
@@ -400,12 +458,14 @@ impl Resource {
 
             // Keep directory objects distinct from their bare key for prefix
             // matching, while retaining path cleaning and exact-match compatibility.
-            let wildcard_resource = if matches!(self, Resource::S3(_)) && resource.ends_with('/') && cp.contains('/') {
-                format!("{cp}/")
-            } else {
-                cp.clone()
-            };
-            if cp != "." && resource_tokens_match(&pattern, &wildcard_resource, true) {
+            if matches!(self, Resource::S3(_)) && resource.ends_with('/') && cp.contains('/') {
+                let mut wildcard_resource = String::with_capacity(cp.len() + 1);
+                wildcard_resource.push_str(&cp);
+                wildcard_resource.push('/');
+                if cp != "." && resource_tokens_match(&pattern, &wildcard_resource, true) {
+                    return true;
+                }
+            } else if cp != "." && resource_tokens_match(&pattern, &cp, true) {
                 return true;
             }
         } else {
