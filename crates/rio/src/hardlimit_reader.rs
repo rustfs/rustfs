@@ -46,7 +46,7 @@ where
             return Poll::Ready(Ok(()));
         }
         if *this.remaining == 0 {
-            let mut discard = [0u8; 8192];
+            let mut discard = [0u8; 64];
             let mut discard_buf = ReadBuf::new(&mut discard);
             return match this.inner.as_mut().poll_read(cx, &mut discard_buf) {
                 Poll::Pending => Poll::Pending,
