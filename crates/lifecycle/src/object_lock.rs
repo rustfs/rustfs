@@ -19,7 +19,7 @@ use rustfs_storage_api::metadata_keys;
 use time::{OffsetDateTime, format_description};
 
 pub fn is_object_locked_by_metadata(user_defined: &HashMap<String, String>, is_delete_marker: bool) -> bool {
-    if is_delete_marker {
+    if is_delete_marker || user_defined.is_empty() {
         return false;
     }
 
@@ -57,11 +57,26 @@ pub fn is_object_locked(
     if is_delete_marker {
         return false;
     }
-    if is_object_locked_by_metadata(user_defined, false) {
-        return true;
-    }
-    if has_explicit_lock_metadata(user_defined) {
-        return !explicit_lock_metadata_is_well_formed(user_defined);
+    if !user_defined.is_empty() {
+        let legal_hold = user_defined.get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD);
+        if legal_hold.is_some_and(|value| value.eq_ignore_ascii_case("ON")) {
+            return true;
+        }
+        let mode = user_defined.get(metadata_keys::OBJECT_LOCK_MODE);
+        let retain_until = user_defined.get(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE);
+        if let (Some(mode_val), Some(retain_val)) = (mode, retain_until)
+            && is_retention_mode(mode_val)
+            && let Ok(parsed_until) = OffsetDateTime::parse(retain_val, &format_description::well_known::Iso8601::DEFAULT)
+        {
+            if parsed_until.unix_timestamp() > OffsetDateTime::now_utc().unix_timestamp() {
+                return true;
+            }
+            return legal_hold.is_some_and(|value| !value.eq_ignore_ascii_case("OFF"));
+        } else if legal_hold.is_some() || mode.is_some() || retain_until.is_some() {
+            let legal_hold_ok = legal_hold.is_none_or(|value| value.eq_ignore_ascii_case("OFF"));
+            let retention_ok = mode.is_none() && retain_until.is_none();
+            return !(legal_hold_ok && retention_ok);
+        }
     }
 
     let Some(default_retention) = config.and_then(|config| config.rule.as_ref()?.default_retention.as_ref()) else {
@@ -82,33 +97,6 @@ pub fn is_object_locked(
     };
 
     retain_until.unix_timestamp() > OffsetDateTime::now_utc().unix_timestamp()
-}
-
-fn has_explicit_lock_metadata(user_defined: &HashMap<String, String>) -> bool {
-    user_defined.contains_key(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
-        || user_defined.contains_key(metadata_keys::OBJECT_LOCK_MODE)
-        || user_defined.contains_key(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE)
-}
-
-fn explicit_lock_metadata_is_well_formed(user_defined: &HashMap<String, String>) -> bool {
-    if user_defined
-        .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
-        .is_some_and(|value| !value.eq_ignore_ascii_case("ON") && !value.eq_ignore_ascii_case("OFF"))
-    {
-        return false;
-    }
-
-    match (
-        user_defined.get(metadata_keys::OBJECT_LOCK_MODE),
-        user_defined.get(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE),
-    ) {
-        (None, None) => true,
-        (Some(mode), Some(retain_until)) => {
-            is_retention_mode(mode)
-                && OffsetDateTime::parse(retain_until, &format_description::well_known::Iso8601::DEFAULT).is_ok()
-        }
-        _ => false,
-    }
 }
 
 fn default_retention_until(

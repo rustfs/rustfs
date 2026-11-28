@@ -38,9 +38,7 @@ impl Filter for PersistedLifecycleFilter {
         }
 
         let user_tags = tagging::decode_tags_to_map(user_tags);
-
-        self.tag.as_ref().is_none_or(|tag| tag_matches(tag, &user_tags))
-            && self.and.as_ref().is_none_or(|and| and_tags_match(and, &user_tags))
+        test_tags_with_map(self, &user_tags)
     }
 
     fn by_size(&self, sz: i64) -> bool {
@@ -52,13 +50,21 @@ impl Filter for PersistedLifecycleFilter {
     }
 }
 
-fn requires_tag_matching(filter: &PersistedLifecycleFilter) -> bool {
+pub(crate) fn requires_tag_matching(filter: &PersistedLifecycleFilter) -> bool {
     filter.tag.is_some()
         || filter
             .and
             .as_ref()
             .and_then(|and| and.tags.as_ref())
             .is_some_and(|tags| !tags.is_empty())
+}
+
+pub(crate) fn test_tags_with_map(
+    filter: &PersistedLifecycleFilter,
+    user_tags: &std::collections::HashMap<String, String>,
+) -> bool {
+    filter.tag.as_ref().is_none_or(|tag| tag_matches(tag, user_tags))
+        && filter.and.as_ref().is_none_or(|and| and_tags_match(and, user_tags))
 }
 
 fn tag_matches(tag: &PersistedLifecycleTag, user_tags: &std::collections::HashMap<String, String>) -> bool {
@@ -109,8 +115,8 @@ impl TransitionOps for PersistedTransition {
         if self.days.is_some_and(|days| days < 0) {
             return Err(std::io::Error::other(ERR_TRANSITION_INVALID));
         }
-        if let Some(date) = self.date.clone() {
-            let date = crate::core::parse_lifecycle_date(&date).map_err(|_| std::io::Error::other(ERR_TRANSITION_INVALID))?;
+        if let Some(date) = self.date.as_deref() {
+            let date = crate::core::parse_lifecycle_date(date).map_err(|_| std::io::Error::other(ERR_TRANSITION_INVALID))?;
             if date.unix_timestamp() <= 0 || !is_midnight(date) {
                 return Err(std::io::Error::other(ERR_TRANSITION_INVALID));
             }
