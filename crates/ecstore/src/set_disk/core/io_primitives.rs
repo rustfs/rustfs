@@ -269,6 +269,48 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
     responses: &[Option<Vec<ObjectPartInfo>>],
     read_quorum: usize,
 ) -> disk::error::Result<ObjectPartInfo> {
+    if read_quorum > 0
+        && let Some(first) = responses
+            .iter()
+            .filter_map(|resp| resp.as_ref())
+            .filter(|parts| parts.len() == expected_part_count)
+            .map(|parts| &parts[part_idx])
+            .find(|part| !part.etag.is_empty() && part.error.is_none())
+    {
+        let mut present = 0usize;
+        let mut same = 0usize;
+        let mut protected = 0usize;
+        let mut missing = 0usize;
+        for response in responses {
+            let Some(parts) = response else {
+                continue;
+            };
+            if parts.len() != expected_part_count {
+                continue;
+            }
+            let part = &parts[part_idx];
+            if !part.etag.is_empty() && part.error.is_none() {
+                present += 1;
+                if part.number == first.number
+                    && part.size == first.size
+                    && part.actual_size == first.actual_size
+                    && part.etag == first.etag
+                    && part.integrity == first.integrity
+                {
+                    same += 1;
+                    protected += usize::from(part.encrypted_etag);
+                }
+            } else if is_confirmed_missing_part_error(part.error.as_deref()) {
+                missing += 1;
+            }
+        }
+        if same >= read_quorum && same > (present - same).max(missing) {
+            let mut part = first.clone();
+            part.encrypted_etag = protected >= read_quorum;
+            return Ok(part);
+        }
+    }
+
     let mut part_quorum = HashMap::new();
     let mut present_count = 0usize;
     let mut missing_count = 0usize;
@@ -6443,10 +6485,10 @@ impl SetDisks {
         self.recover_part_transaction(dst_object, write_quorum).await?;
         rustfs_io_metrics::record_put_object_stage_duration_from("rename_part_recover_before", recover_started);
 
-        let src_bucket = Arc::new(src_bucket.to_string());
-        let src_object = Arc::new(src_object.to_string());
-        let dst_bucket = Arc::new(dst_bucket.to_string());
-        let dst_object = Arc::new(dst_object.to_string());
+        let src_bucket: Arc<str> = Arc::from(src_bucket);
+        let src_object: Arc<str> = Arc::from(src_object);
+        let dst_bucket: Arc<str> = Arc::from(dst_bucket);
+        let dst_object: Arc<str> = Arc::from(dst_object);
 
         let prepare_tasks = disks.iter().map(|disk| {
             let disk = disk.clone();
@@ -6636,7 +6678,11 @@ impl SetDisks {
             return Err(err);
         }
 
-        Ok(Self::eval_disks(&prepared_disks, &errs))
+        if all_prepared_succeeded {
+            Ok(prepared_disks)
+        } else {
+            Ok(Self::eval_disks(&prepared_disks, &errs))
+        }
     }
 
     pub(in crate::set_disk) fn eval_disks(disks: &[Option<DiskStore>], errs: &[Option<DiskError>]) -> Vec<Option<DiskStore>> {
