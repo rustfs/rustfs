@@ -79,7 +79,7 @@ impl LocalLock {
             priority: fast_priority,
         };
 
-        match self.manager.acquire_lock(object_request).await {
+        match self.manager.acquire_lock_fast(object_request).await {
             Ok(guard) => Ok(Some(guard)),
             Err(_) => Ok(None),
         }
@@ -96,7 +96,7 @@ impl LocalLock {
         let object_request = ObjectLockRequest::new_write(resource, owner)
             .with_acquire_timeout(timeout)
             .with_lock_timeout(ttl);
-        match self.manager.acquire_lock(object_request).await {
+        match self.manager.acquire_lock_fast(object_request).await {
             Ok(guard) => Ok(Some(guard)),
             Err(_) => Ok(None),
         }
@@ -113,7 +113,7 @@ impl LocalLock {
         let object_request = ObjectLockRequest::new_read(resource, owner)
             .with_acquire_timeout(timeout)
             .with_lock_timeout(ttl);
-        match self.manager.acquire_lock(object_request).await {
+        match self.manager.acquire_lock_fast(object_request).await {
             Ok(guard) => Ok(Some(guard)),
             Err(_) => Ok(None),
         }
@@ -146,7 +146,7 @@ impl LocalLock {
             owner: owner.into(),
             all_or_nothing: false,
         };
-        let outcome = self.manager.acquire_locks_batch(batch).await;
+        let outcome = self.manager.acquire_locks_batch_fast(batch).await;
         let mut guards = outcome
             .successful_locks
             .into_iter()

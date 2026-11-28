@@ -168,7 +168,7 @@ impl GlobalLockManager {
     }
 
     /// Acquire a single object lock without `async_trait` future boxing.
-    pub async fn acquire_lock(&self, request: ObjectLockRequest) -> std::result::Result<FastLockGuard, LockResult> {
+    pub(crate) async fn acquire_lock_fast(&self, request: ObjectLockRequest) -> std::result::Result<FastLockGuard, LockResult> {
         match self {
             Self::Enabled(manager) => manager.acquire_lock(request).await,
             Self::Disabled(manager) => manager.acquire_lock(request).await,
@@ -176,7 +176,7 @@ impl GlobalLockManager {
     }
 
     /// Acquire a batch of object locks without `async_trait` future boxing.
-    pub async fn acquire_locks_batch(&self, batch_request: BatchLockRequest) -> BatchLockResult {
+    pub(crate) async fn acquire_locks_batch_fast(&self, batch_request: BatchLockRequest) -> BatchLockResult {
         match self {
             Self::Enabled(manager) => manager.acquire_locks_batch(batch_request).await,
             Self::Disabled(manager) => manager.acquire_locks_batch(batch_request).await,
@@ -187,7 +187,7 @@ impl GlobalLockManager {
 #[async_trait::async_trait]
 impl LockManager for GlobalLockManager {
     async fn acquire_lock(&self, request: ObjectLockRequest) -> std::result::Result<FastLockGuard, LockResult> {
-        GlobalLockManager::acquire_lock(self, request).await
+        self.acquire_lock_fast(request).await
     }
 
     async fn acquire_read_lock(
@@ -213,7 +213,7 @@ impl LockManager for GlobalLockManager {
     }
 
     async fn acquire_locks_batch(&self, batch_request: BatchLockRequest) -> BatchLockResult {
-        GlobalLockManager::acquire_locks_batch(self, batch_request).await
+        self.acquire_locks_batch_fast(batch_request).await
     }
 
     fn get_lock_info(&self, key: &ObjectKey) -> Option<ObjectLockInfo> {

@@ -333,7 +333,8 @@ impl LocalClient {
             // The backend uses its own relative wait; enforce the caller's
             // absolute budget across that entire future as well. Dropping an
             // uncompleted manager acquisition releases its publication ticket.
-            let acquired = match timeout_at(acquire_deadline, lock_manager.acquire_lock(build_lock_request(remaining))).await {
+            let acquired = match timeout_at(acquire_deadline, lock_manager.acquire_lock_fast(build_lock_request(remaining))).await
+            {
                 Ok(acquired) => acquired,
                 Err(_) => return Err(LocalAcquireFailure::Timeout),
             };
@@ -789,7 +790,7 @@ impl LockClient for LocalClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GlobalLockManager, LockClient, LockRequest, LockType};
+    use crate::{GlobalLockManager, LockClient, LockManager, LockRequest, LockType};
     use futures::FutureExt;
     use std::task::Poll;
 
