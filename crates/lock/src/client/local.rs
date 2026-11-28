@@ -22,9 +22,8 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{
-    CACHE_FENCE_SHARD_COUNT, CacheFenceStamp, FastLockGuard, GlobalLockManager, LockClient, LockId, LockInfo, LockManager,
-    LockMetadata, LockPriority, LockRequest, LockResponse, LockStats, LockStatus, LockType, Result,
-    types::cache_fence_shard_index,
+    CACHE_FENCE_SHARD_COUNT, CacheFenceStamp, FastLockGuard, GlobalLockManager, LockClient, LockId, LockInfo, LockMetadata,
+    LockPriority, LockRequest, LockResponse, LockStats, LockStatus, LockType, Result, types::cache_fence_shard_index,
 };
 
 /// Default shard count for guard storage (must be power of 2)
@@ -316,10 +315,11 @@ impl LocalClient {
         };
         let reclaim_elapsed = started.elapsed();
 
+        let owner_arc: Arc<str> = Arc::from(request.owner.as_str());
         let build_lock_request = |acquire_timeout| match request.lock_type {
-            LockType::Exclusive => crate::ObjectLockRequest::new_write(request.resource.clone(), request.owner.clone())
+            LockType::Exclusive => crate::ObjectLockRequest::new_write(request.resource.clone(), owner_arc.clone())
                 .with_acquire_timeout(acquire_timeout),
-            LockType::Shared => crate::ObjectLockRequest::new_read(request.resource.clone(), request.owner.clone())
+            LockType::Shared => crate::ObjectLockRequest::new_read(request.resource.clone(), owner_arc.clone())
                 .with_acquire_timeout(acquire_timeout),
         };
 
