@@ -637,13 +637,15 @@ impl LocalDisk {
         // optimistic; this lease establishes the local commit/delete order and
         // remains owned by any blocking syscall that outlives async cancellation.
         let dst_dir_group_commit = os::dst_dir_fsync_group_commit_enabled();
-        let can_defer_dst_preflight = cfg!(target_os = "linux")
-            && src_volume == super::super::RUSTFS_META_TMP_BUCKET
+        #[cfg(target_os = "linux")]
+        let can_defer_dst_preflight = src_volume == super::super::RUSTFS_META_TMP_BUCKET
             && pool_meta_condition.is_none()
             && !fi.is_healing()
             && !dst_dir_group_commit
             && !file_fdatasync_grouping_requires_async_shard_sync(fi.data.is_none() && fi.size > 0)
             && !has_rename_data_test_failpoints(dst_path);
+        #[cfg(not(target_os = "linux"))]
+        let can_defer_dst_preflight = false;
         let flat_inline_tmp = can_defer_dst_preflight && (fi.data.is_some() || fi.size <= 0);
         let defer_dst_preflight = can_defer_dst_preflight && !skip_access_checks(dst_volume);
         let (dst_volume_dir, destination_object_path) = if defer_dst_preflight {
