@@ -34,6 +34,14 @@ pub fn is_separator(c: u8) -> bool {
 /// On other platforms, it is case-sensitive.
 pub fn has_suffix(s: &str, suffix: &str) -> bool {
     if cfg!(target_os = "windows") {
+        if s.ends_with(suffix) {
+            return true;
+        }
+        if s.is_ascii() && suffix.is_ascii() {
+            return s.len() >= suffix.len()
+                && s.get(s.len() - suffix.len()..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix));
+        }
         s.to_lowercase().ends_with(&suffix.to_lowercase())
     } else {
         s.ends_with(suffix)
@@ -47,7 +55,11 @@ pub fn has_suffix(s: &str, suffix: &str) -> bool {
 /// If it does not end with a slash, the name is returned as is.
 pub fn encode_dir_object_ref(object: &str) -> Cow<'_, str> {
     if has_suffix(object, SLASH_SEPARATOR) {
-        Cow::Owned(format!("{}{}", object.trim_end_matches(SLASH_SEPARATOR), GLOBAL_DIR_SUFFIX))
+        let trimmed = object.trim_end_matches(SLASH_SEPARATOR);
+        let mut encoded = String::with_capacity(trimmed.len() + GLOBAL_DIR_SUFFIX.len());
+        encoded.push_str(trimmed);
+        encoded.push_str(GLOBAL_DIR_SUFFIX);
+        Cow::Owned(encoded)
     } else {
         Cow::Borrowed(object)
     }
@@ -62,8 +74,7 @@ pub fn encode_dir_object(object: &str) -> String {
 ///
 /// Returns true if the object name ends with `GLOBAL_DIR_SUFFIX`.
 pub fn is_dir_object(object: &str) -> bool {
-    let obj = encode_dir_object(object);
-    obj.ends_with(GLOBAL_DIR_SUFFIX)
+    has_suffix(object, SLASH_SEPARATOR) || object.ends_with(GLOBAL_DIR_SUFFIX)
 }
 
 /// Decodes a directory object name by replacing `GLOBAL_DIR_SUFFIX` with a trailing slash.
@@ -72,7 +83,11 @@ pub fn is_dir_object(object: &str) -> bool {
 /// Otherwise, the name is returned as is.
 pub fn decode_dir_object(object: &str) -> String {
     if has_suffix(object, GLOBAL_DIR_SUFFIX) {
-        format!("{}{}", object.trim_end_matches(GLOBAL_DIR_SUFFIX), SLASH_SEPARATOR)
+        let trimmed = object.trim_end_matches(GLOBAL_DIR_SUFFIX);
+        let mut decoded = String::with_capacity(trimmed.len() + SLASH_SEPARATOR.len());
+        decoded.push_str(trimmed);
+        decoded.push_str(SLASH_SEPARATOR);
+        decoded
     } else {
         object.to_string()
     }
@@ -84,14 +99,13 @@ pub fn decode_dir_object(object: &str) -> String {
 /// If it already ends with a slash, it is returned as is.
 /// Otherwise, a slash is appended.
 pub fn retain_slash(s: &str) -> String {
-    if s.is_empty() {
+    if s.is_empty() || s.ends_with(SLASH_SEPARATOR) {
         return s.to_string();
     }
-    if s.ends_with(SLASH_SEPARATOR) {
-        s.to_string()
-    } else {
-        format!("{s}{SLASH_SEPARATOR}")
-    }
+    let mut out = String::with_capacity(s.len() + SLASH_SEPARATOR.len());
+    out.push_str(s);
+    out.push_str(SLASH_SEPARATOR);
+    out
 }
 
 /// Checks if string `s` starts with `prefix` using case-insensitive comparison.
@@ -426,19 +440,18 @@ pub fn path_to_bucket_object(s: &str) -> (String, String) {
 /// If the prefix does not contain a separator, or resolves to root/current dir, an empty string is returned.
 /// The result ensures a trailing slash if not empty.
 pub fn base_dir_from_prefix(prefix: &str) -> String {
-    let mut base_dir = dir(prefix);
-    if base_dir == "." || base_dir == "./" || base_dir == "/" {
-        base_dir = "".to_owned();
-    }
-
     let has_separator = if cfg!(target_os = "windows") {
         prefix.contains(['/', '\\'])
     } else {
         prefix.contains('/')
     };
-
     if !has_separator {
-        base_dir = "".to_owned();
+        return String::new();
+    }
+
+    let mut base_dir = dir(prefix);
+    if base_dir == "." || base_dir == "./" || base_dir == "/" {
+        return String::new();
     }
     if !base_dir.is_empty() && !base_dir.ends_with(SLASH_SEPARATOR) {
         base_dir.push_str(SLASH_SEPARATOR);
