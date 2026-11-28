@@ -70,7 +70,7 @@ pub struct MetaCacheEntry {
     pub reusable: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MetaCacheHealCandidateKind {
     Object,
     DeleteMarker,
@@ -116,7 +116,7 @@ pub struct MetaCacheHealDiscovery {
 
 impl MetaCacheEntry {
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr = Vec::new();
+        let mut wr = Vec::with_capacity(11 + self.name.len() + self.metadata.len());
         rmp::encode::write_bool(&mut wr, true)?;
         rmp::encode::write_str(&mut wr, &self.name)?;
         rmp::encode::write_bin(&mut wr, &self.metadata)?;
@@ -498,7 +498,7 @@ impl MetaCacheEntries {
                     continue;
                 }
             };
-            let mut entry_seen = HashSet::new();
+            let mut entry_seen: HashSet<(Option<Uuid>, MetaCacheHealCandidateKind)> = HashSet::new();
 
             for shallow in meta.versions {
                 let version = match shallow.parse_version_meta() {
@@ -578,18 +578,25 @@ impl MetaCacheEntries {
                 // non-destructive inspection fallback when its part arrays
                 // are parseable but incomplete; never use that fallback for
                 // a candidate carrying a real version id.
-                let file_info = match version.clone().into_fileinfo(bucket, &entry.name, true) {
-                    Ok(file_info) => file_info,
-                    Err(_) if version_id.is_none() && matches!(kind, MetaCacheHealCandidateKind::UnversionedObject) => {
-                        discovery.unverified_count = discovery.unverified_count.saturating_add(1);
-                        match version.into_fileinfo(bucket, &entry.name, false) {
-                            Ok(file_info) => file_info,
-                            Err(_) => continue,
+                let file_info = if version_id.is_none() && matches!(kind, MetaCacheHealCandidateKind::UnversionedObject) {
+                    let fallback_version = version.clone();
+                    match version.into_fileinfo(bucket, &entry.name, true) {
+                        Ok(file_info) => file_info,
+                        Err(_) => {
+                            discovery.unverified_count = discovery.unverified_count.saturating_add(1);
+                            match fallback_version.into_fileinfo(bucket, &entry.name, false) {
+                                Ok(file_info) => file_info,
+                                Err(_) => continue,
+                            }
                         }
                     }
-                    Err(_) => {
-                        discovery.unverified_count = discovery.unverified_count.saturating_add(1);
-                        continue;
+                } else {
+                    match version.into_fileinfo(bucket, &entry.name, true) {
+                        Ok(file_info) => file_info,
+                        Err(_) => {
+                            discovery.unverified_count = discovery.unverified_count.saturating_add(1);
+                            continue;
+                        }
                     }
                 };
                 if file_info.volume != bucket || file_info.name != entry.name {
@@ -597,20 +604,19 @@ impl MetaCacheEntries {
                     continue;
                 }
 
-                let candidate = MetaCacheHealCandidate {
-                    object: entry.name.clone(),
-                    version_id,
-                    kind,
-                    replica_count: 1,
-                };
-                let key = (candidate.object.clone(), candidate.version_id, candidate.kind.clone());
-                if entry_seen.contains(&key) {
+                if !entry_seen.insert((version_id, kind)) {
                     continue;
                 }
+                let key = (entry.name.clone(), version_id, kind);
                 if let Some(index) = seen.get(&key).copied() {
-                    entry_seen.insert(key);
                     discovery.candidates[index].replica_count = discovery.candidates[index].replica_count.saturating_add(1);
                 } else if discovery.candidates.len() >= limit {
+                    let candidate = MetaCacheHealCandidate {
+                        object: key.0,
+                        version_id,
+                        kind,
+                        replica_count: 1,
+                    };
                     // Keep the validated candidate list bounded, but retain a
                     // bounded object-level continuation so the scanner cannot
                     // silently lose every version of a busy object.
@@ -625,7 +631,12 @@ impl MetaCacheEntries {
                     }
                     continue;
                 } else {
-                    entry_seen.insert(key.clone());
+                    let candidate = MetaCacheHealCandidate {
+                        object: key.0.clone(),
+                        version_id,
+                        kind,
+                        replica_count: 1,
+                    };
                     seen.insert(key, discovery.candidates.len());
                     discovery.candidates.push(candidate);
                 }
@@ -858,7 +869,7 @@ impl MetaCacheEntries {
     }
 
     pub fn first_found(&self) -> (Option<MetaCacheEntry>, usize) {
-        (self.0.iter().find(|x| x.is_some()).cloned().unwrap_or_default(), self.0.len())
+        (self.0.iter().flatten().next().cloned(), self.0.len())
     }
 }
 
@@ -919,7 +930,9 @@ impl MetaCacheEntriesSorted {
             .iter()
             .position(|v| v.as_ref().is_some_and(|v| v.name > val))
             .unwrap_or(self.o.0.len());
-        self.o.0 = self.o.0.split_off(idx);
+        if idx > 0 {
+            self.o.0.drain(..idx);
+        }
     }
 }
 
@@ -997,6 +1010,7 @@ impl<W: AsyncWrite + Unpin> MetacacheWriter<W> {
     }
 
     fn encode_obj(buf: &mut Vec<u8>, obj: &MetaCacheEntry) -> Result<()> {
+        buf.reserve(11 + obj.name.len() + obj.metadata.len());
         rmp::encode::write_bool(buf, true).map_err(|e| Error::other(format!("{e:?}")))?;
         rmp::encode::write_str(buf, &obj.name).map_err(|e| Error::other(format!("{e:?}")))?;
         rmp::encode::write_bin(buf, &obj.metadata).map_err(|e| Error::other(format!("{e:?}")))?;
