@@ -57,6 +57,10 @@ impl std::error::Error for ConflictingEncryptionMetadata {}
 pub fn normalize_encryption_metadata_case(
     metadata: &HashMap<String, String>,
 ) -> Result<Cow<'_, HashMap<String, String>>, ConflictingEncryptionMetadata> {
+    if metadata.is_empty() {
+        return Ok(Cow::Borrowed(metadata));
+    }
+
     const CANONICAL_KEYS: &[&str] = &[
         "x-amz-server-side-encryption",
         "x-amz-server-side-encryption-aws-kms-key-id",
@@ -81,9 +85,10 @@ pub fn normalize_encryption_metadata_case(
     ];
 
     let needs_normalization = metadata.keys().any(|key| {
-        CANONICAL_KEYS
-            .iter()
-            .any(|canonical| key != canonical && key.eq_ignore_ascii_case(canonical))
+        key.len() >= INTERNAL_ENCRYPTION_IV_HEADER.len()
+            && CANONICAL_KEYS
+                .iter()
+                .any(|canonical| key.len() == canonical.len() && key != canonical && key.eq_ignore_ascii_case(canonical))
     });
     if !needs_normalization {
         return Ok(Cow::Borrowed(metadata));
@@ -202,6 +207,10 @@ fn record_managed_scheme(metadata: &mut HashMap<String, String>, material: &Encr
 /// Encryption metadata describes the physical source representation and must never be
 /// inherited by a plaintext destination or by a destination using a different key.
 pub fn strip_managed_encryption_metadata(metadata: &mut HashMap<String, String>) {
+    if metadata.is_empty() {
+        return;
+    }
+
     const KEYS: [&str; 21] = [
         "x-amz-server-side-encryption",
         "x-amz-server-side-encryption-aws-kms-key-id",
@@ -247,7 +256,8 @@ pub fn mark_encrypted_multipart_metadata(metadata: &mut HashMap<String, String>)
 /// the resolver's fail-closed diagnosis instead of demanding customer keys
 /// they could not use.
 pub fn stored_ssec_metadata(metadata: &HashMap<String, String>) -> bool {
-    metadata.contains_key("x-amz-server-side-encryption-customer-algorithm") || minio_sealed_ssec_metadata(metadata)
+    !metadata.is_empty()
+        && (metadata.contains_key("x-amz-server-side-encryption-customer-algorithm") || minio_sealed_ssec_metadata(metadata))
 }
 
 /// True when the object carries MinIO's SSE-C sealed-key slot — the shape that
