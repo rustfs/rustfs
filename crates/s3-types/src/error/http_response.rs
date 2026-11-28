@@ -71,7 +71,8 @@ impl S3Error {
 }
 
 fn xml_body(code: &str, message: Option<&str>, request_id: Option<&str>) -> Result<Body, S3Error> {
-    let mut xml = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>"#);
+    let mut xml = String::with_capacity(96 + code.len() + message.map_or(0, str::len) + request_id.map_or(0, str::len));
+    xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>"#);
     xml.push_str(&escape(code));
     xml.push_str("</Code>");
     if let Some(message) = message {
