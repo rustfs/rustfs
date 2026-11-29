@@ -729,13 +729,22 @@ pub(crate) async fn prepare_staged_local_disks_for_reload(
                 }
             };
             let pool_idx = usize::try_from(ep.pool_idx).map_err(|err| {
-                crate::error::Error::other(format!("topology reload failed to convert pool index `{}`: {err}", ep.pool_idx))
+                crate::error::Error::other_with_context(
+                    "topology reload failed to convert pool index",
+                    format!("pool_idx={}: {err}", ep.pool_idx),
+                )
             })?;
             let set_idx = usize::try_from(ep.set_idx).map_err(|err| {
-                crate::error::Error::other(format!("topology reload failed to convert set index `{}`: {err}", ep.set_idx))
+                crate::error::Error::other_with_context(
+                    "topology reload failed to convert set index",
+                    format!("set_idx={}: {err}", ep.set_idx),
+                )
             })?;
             let disk_idx = usize::try_from(ep.disk_idx).map_err(|err| {
-                crate::error::Error::other(format!("topology reload failed to convert disk index `{}`: {err}", ep.disk_idx))
+                crate::error::Error::other_with_context(
+                    "topology reload failed to convert disk index",
+                    format!("disk_idx={}: {err}", ep.disk_idx),
+                )
             })?;
             next_local_disk_map.insert(ep_key, Some(disk.clone()));
             next_set_drives[pool_idx][set_idx][disk_idx] = Some(disk);

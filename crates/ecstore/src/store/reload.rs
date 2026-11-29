@@ -1085,10 +1085,10 @@ async fn propagate_buckets_to_added_pools(
                         error = %err,
                         "Failed to create existing bucket on newly added pool during hot-reload"
                     );
-                    return Err(Error::other(format!(
-                        "failed to propagate bucket `{}` onto expanded pool {pool_idx}: {err}",
-                        bucket.name
-                    )));
+                    return Err(Error::other_with_context(
+                        "failed to propagate bucket onto expanded pool",
+                        format!("bucket `{}`, pool {pool_idx}: {err}", bucket.name),
+                    ));
                 }
             }
         }
@@ -1613,7 +1613,7 @@ impl ECStore {
 
         let diff = analyze_topology_transition(&current_endpoints, &target_endpoints, &current_pool_meta, Some(mode));
         if !diff.errors.is_empty() {
-            return Err(Error::other(format!("topology reload rejected: {}", diff.errors.join("; "))));
+            return Err(Error::other_with_context("topology reload rejected", diff.errors.join("; ")));
         }
 
         let default_pool_parities = resolve_startup_pool_defaults(&target_endpoints)?;
@@ -1684,10 +1684,9 @@ impl ECStore {
                 // may create `format.json` on unformatted drives in pool `i`.
                 let allow_format_creator = pool_first_endpoint_is_local(pool_eps);
 
-                let parity_drives = default_pool_parities
-                    .get(i)
-                    .copied()
-                    .ok_or_else(|| Error::other(format!("topology reload failed to resolve parity for pool {i}")))?;
+                let parity_drives = default_pool_parities.get(i).copied().ok_or_else(|| {
+                    Error::other_with_context("topology reload failed to resolve pool parity", format!("pool {i}"))
+                })?;
 
                 let (mut disks, errs) = init_format::init_disks_with_staged_locals(
                     &self.ctx,
@@ -1723,9 +1722,10 @@ impl ECStore {
                             Ok(fm) => break Ok(fm),
                             Err(e) if !should_retry_format_load(&e) => break Err(e),
                             Err(e) if format_load_retry_exhausted(&e, times) || times >= 6 => {
-                                break Err(Error::other(format!(
-                                    "topology reload failed to load format for pool {i} after {times} retries: {e}"
-                                )));
+                                break Err(Error::other_with_context(
+                                    "topology reload failed to load pool format after retries",
+                                    format!("pool {i} after {times} retries: {e}"),
+                                ));
                             }
                             Err(_) => {}
                         }
@@ -1745,10 +1745,7 @@ impl ECStore {
 
                 let fm = loaded_format.format;
                 if fm.id != self.id {
-                    return Err(Error::other(format!(
-                        "topology reload aborted: pool {i} deployment ID {} does not match cluster deployment ID {}",
-                        fm.id, self.id
-                    )));
+                    return Err(Error::InconsistentDisk);
                 }
                 pool_meta_bootstrap_authorities.push(if is_added_pool {
                     loaded_format.pool_meta_bootstrap_authority
