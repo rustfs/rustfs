@@ -2498,6 +2498,16 @@ async fn start_http_server_inner(
             rustfs_config::DEFAULT_H2_MAX_CONCURRENT_STREAMS,
         )
         .max(1);
+        let h2_max_pending_accept_reset_streams = rustfs_utils::get_env_usize(
+            rustfs_config::ENV_H2_MAX_PENDING_ACCEPT_RESET_STREAMS,
+            rustfs_config::DEFAULT_H2_MAX_PENDING_ACCEPT_RESET_STREAMS,
+        )
+        .max(1);
+        let h2_internode_max_pending_accept_reset_streams = rustfs_utils::get_env_usize(
+            rustfs_config::ENV_H2_INTERNODE_MAX_PENDING_ACCEPT_RESET_STREAMS,
+            rustfs_config::DEFAULT_H2_INTERNODE_MAX_PENDING_ACCEPT_RESET_STREAMS,
+        )
+        .max(1);
         let h2_keep_alive_interval =
             rustfs_utils::get_env_u64(rustfs_config::ENV_H2_KEEP_ALIVE_INTERVAL, rustfs_config::DEFAULT_H2_KEEP_ALIVE_INTERVAL);
         let h2_keep_alive_timeout =
@@ -2518,6 +2528,8 @@ async fn start_http_server_inner(
             h2_max_frame_size,
             h2_max_header_list_size,
             h2_max_concurrent_streams,
+            h2_max_pending_accept_reset_streams,
+            h2_internode_max_pending_accept_reset_streams,
             h2_keep_alive_interval_secs = h2_keep_alive_interval,
             h2_keep_alive_timeout_secs = h2_keep_alive_timeout,
             http1_header_read_timeout_secs = http1_header_read_timeout,
@@ -2533,31 +2545,30 @@ async fn start_http_server_inner(
             }
             *tasks.0.control.lock() = test_control;
         }
-        let mut conn_builder = ConnBuilder::new(tasks.clone());
-
-        // Optimize for HTTP/1.1 (S3 small files/management plane)
-        conn_builder
-            .http1()
-            .timer(TokioTimer::new())
-            .keep_alive(true)
-            .header_read_timeout(Duration::from_secs(http1_header_read_timeout))
-            .max_buf_size(http1_max_buf_size)
-            .writev(true);
-
-        // Optimize for HTTP/2 (AI/Data Lake high concurrency synchronization)
-        conn_builder
-            .http2()
-            .timer(TokioTimer::new())
-            .adaptive_window(true)
-            .initial_stream_window_size(h2_stream_window)
-            .initial_connection_window_size(h2_conn_window)
-            .max_frame_size(h2_max_frame_size)
-            .max_concurrent_streams(Some(h2_max_concurrent_streams))
-            .max_header_list_size(h2_max_header_list_size)
-            .keep_alive_interval(Some(Duration::from_secs(h2_keep_alive_interval)))
-            .keep_alive_timeout(Duration::from_secs(h2_keep_alive_timeout));
-
-        let http_server = Arc::new(conn_builder);
+        let h2_params = Http2TransportParams {
+            stream_window: h2_stream_window,
+            conn_window: h2_conn_window,
+            max_frame_size: h2_max_frame_size,
+            max_header_list_size: h2_max_header_list_size,
+            max_concurrent_streams: h2_max_concurrent_streams,
+            keep_alive_interval_secs: h2_keep_alive_interval,
+            keep_alive_timeout_secs: h2_keep_alive_timeout,
+        };
+        let http_server = Arc::new(build_http_conn_builder(
+            tasks.clone(),
+            http1_header_read_timeout,
+            http1_max_buf_size,
+            h2_params,
+            h2_max_pending_accept_reset_streams,
+        ));
+        let internode_http_server = Arc::new(build_http_conn_builder(
+            tasks.clone(),
+            http1_header_read_timeout,
+            http1_max_buf_size,
+            h2_params,
+            h2_internode_max_pending_accept_reset_streams,
+        ));
+        let cluster_peer_ips = ClusterPeerIpMatcher::new(Arc::clone(&server_ctx));
         let graceful = GracefulShutdown::new();
         let tls_handshake_stop = tokio_util::sync::CancellationToken::new();
         debug!(
@@ -2716,6 +2727,8 @@ async fn start_http_server_inner(
 
             let connection_ctx = ConnectionContext {
                 http_server: http_server.clone(),
+                internode_http_server: internode_http_server.clone(),
+                cluster_peer_ips: cluster_peer_ips.clone(),
                 task_owner: tasks.clone(),
                 s3_service: s3_service.clone(),
                 compression_config: compression_config.clone(),
@@ -2770,6 +2783,7 @@ async fn start_http_server_inner(
         // already hold a watcher. Retire only that pre-request phase immediately.
         tls_handshake_stop.cancel();
         drop(http_server);
+        drop(internode_http_server);
         #[cfg(feature = "http3")]
         let unverified_h3 = http3_server.is_some();
         #[cfg(not(feature = "http3"))]
@@ -2821,9 +2835,185 @@ async fn start_http_server_inner(
     Ok((ShutdownHandle::new_http12(shutdown_tx, task_handle), local_addr))
 }
 
+#[derive(Clone, Copy)]
+struct Http2TransportParams {
+    stream_window: u32,
+    conn_window: u32,
+    max_frame_size: u32,
+    max_header_list_size: u32,
+    max_concurrent_streams: u32,
+    keep_alive_interval_secs: u64,
+    keep_alive_timeout_secs: u64,
+}
+
+fn build_http_conn_builder<E>(
+    executor: E,
+    http1_header_read_timeout: u64,
+    http1_max_buf_size: usize,
+    h2_params: Http2TransportParams,
+    h2_max_pending_accept_reset_streams: usize,
+) -> ConnBuilder<E> {
+    let mut conn_builder = ConnBuilder::new(executor);
+
+    // Optimize for HTTP/1.1 (S3 small files/management plane)
+    conn_builder
+        .http1()
+        .timer(TokioTimer::new())
+        .keep_alive(true)
+        .header_read_timeout(Duration::from_secs(http1_header_read_timeout))
+        .max_buf_size(http1_max_buf_size)
+        .writev(true);
+
+    // Optimize for HTTP/2 (AI/Data Lake high concurrency synchronization)
+    conn_builder
+        .http2()
+        .timer(TokioTimer::new())
+        .adaptive_window(true)
+        .initial_stream_window_size(h2_params.stream_window)
+        .initial_connection_window_size(h2_params.conn_window)
+        .max_frame_size(h2_params.max_frame_size)
+        .max_concurrent_streams(Some(h2_params.max_concurrent_streams))
+        .max_header_list_size(h2_params.max_header_list_size)
+        .max_pending_accept_reset_streams(Some(h2_max_pending_accept_reset_streams))
+        .keep_alive_interval(Some(Duration::from_secs(h2_params.keep_alive_interval_secs)))
+        .keep_alive_timeout(Duration::from_secs(h2_params.keep_alive_timeout_secs));
+
+    conn_builder
+}
+
+const CLUSTER_PEER_IP_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const CLUSTER_PEER_DNS_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct ClusterPeerIpCache {
+    ips: std::collections::HashSet<IpAddr>,
+    has_endpoints: bool,
+    last_refresh: Option<Instant>,
+}
+
+/// Identifies TCP peers belonging to configured cluster endpoints so inter-node HTTP/2
+/// connections can tolerate legitimate quorum/hedge `RST_STREAM` bursts without relaxing
+/// CVE-2023-44487 bounds for external HTTP/2 clients.
+#[derive(Clone)]
+struct ClusterPeerIpMatcher {
+    server_ctx: Arc<ServerContextSlot>,
+    cache: Arc<parking_lot::RwLock<ClusterPeerIpCache>>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    static_ips: Option<Arc<std::collections::HashSet<IpAddr>>>,
+}
+
+impl ClusterPeerIpMatcher {
+    fn new(server_ctx: Arc<ServerContextSlot>) -> Self {
+        Self {
+            server_ctx,
+            cache: Arc::new(parking_lot::RwLock::new(ClusterPeerIpCache::default())),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            static_ips: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_static_ips(ips: impl IntoIterator<Item = IpAddr>) -> Self {
+        let canonical = ips.into_iter().map(canonical_peer_ip).collect();
+        Self {
+            server_ctx: ServerContextSlot::new(),
+            cache: Arc::new(parking_lot::RwLock::new(ClusterPeerIpCache::default())),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            static_ips: Some(Arc::new(canonical)),
+        }
+    }
+
+    async fn is_cluster_peer(&self, peer_ip: IpAddr) -> bool {
+        let canonical = canonical_peer_ip(peer_ip);
+        #[cfg(test)]
+        if let Some(static_ips) = &self.static_ips {
+            return static_ips.contains(&canonical);
+        }
+        {
+            let guard = self.cache.read();
+            if guard.has_endpoints
+                && guard
+                    .last_refresh
+                    .is_some_and(|ts| ts.elapsed() < CLUSTER_PEER_IP_REFRESH_INTERVAL)
+            {
+                return guard.ips.contains(&canonical);
+            }
+        }
+        self.refresh_and_check(canonical).await
+    }
+
+    async fn refresh_and_check(&self, canonical: IpAddr) -> bool {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        {
+            let guard = self.cache.read();
+            if guard.has_endpoints
+                && guard
+                    .last_refresh
+                    .is_some_and(|ts| ts.elapsed() < CLUSTER_PEER_IP_REFRESH_INTERVAL)
+            {
+                return guard.ips.contains(&canonical);
+            }
+        }
+        let endpoints = self
+            .server_ctx
+            .app_context()
+            .and_then(|ctx| ctx.endpoints().handle())
+            .or_else(storage::get_global_endpoints_opt);
+        let Some(pools) = endpoints else {
+            let mut guard = self.cache.write();
+            guard.has_endpoints = false;
+            guard.last_refresh = Some(Instant::now());
+            return guard.ips.contains(&canonical);
+        };
+        let (peer_host_ports, _) = pools.peers();
+        let mut resolved = std::collections::HashSet::with_capacity(peer_host_ports.len());
+        for host_port in &peer_host_ports {
+            if let Ok(addr) = host_port.parse::<SocketAddr>() {
+                resolved.insert(canonical_peer_ip(addr.ip()));
+                continue;
+            }
+            let bare_host = host_port
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(host_port.as_str())
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            if let Ok(ip) = bare_host.parse::<IpAddr>() {
+                resolved.insert(canonical_peer_ip(ip));
+                continue;
+            }
+            if let Ok(Ok(addrs)) =
+                tokio::time::timeout(CLUSTER_PEER_DNS_TIMEOUT, tokio::net::lookup_host(host_port.as_str())).await
+            {
+                for addr in addrs {
+                    resolved.insert(canonical_peer_ip(addr.ip()));
+                }
+            }
+        }
+        let mut guard = self.cache.write();
+        if !resolved.is_empty() || peer_host_ports.is_empty() {
+            guard.ips = resolved;
+        }
+        guard.has_endpoints = true;
+        guard.last_refresh = Some(Instant::now());
+        guard.ips.contains(&canonical)
+    }
+}
+
+fn canonical_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
 #[derive(Clone)]
 struct ConnectionContext {
     http_server: Arc<ConnBuilder<HttpTaskExecutor>>,
+    internode_http_server: Arc<ConnBuilder<HttpTaskExecutor>>,
+    cluster_peer_ips: ClusterPeerIpMatcher,
     task_owner: HttpTaskExecutor,
     s3_service: S3EdgeService,
     compression_config: HttpCompressionConfig,
@@ -2958,6 +3148,8 @@ fn process_connection(
         let _connection_permit = connection_permit;
         let ConnectionContext {
             http_server,
+            internode_http_server,
+            cluster_peer_ips,
             task_owner,
             s3_service,
             compression_config,
@@ -3187,6 +3379,15 @@ fn process_connection(
         };
         let hybrid_service = TowerToHyperService::new(hybrid_service);
 
+        let conn_server = if !is_console
+            && let Some(remote) = remote_addr
+            && cluster_peer_ips.is_cluster_peer(remote.0.ip()).await
+        {
+            &internode_http_server
+        } else {
+            &http_server
+        };
+
         // Decide whether to handle HTTPS or HTTP connections based on the existence of TLS Acceptor
         if let Some(holder) = tls_acceptor {
             trace!("TLS handshake start");
@@ -3208,7 +3409,7 @@ fn process_connection(
                 Ok(tls_socket) => {
                     trace!("TLS handshake successful");
                     let stream = TokioIo::new(tls_socket);
-                    let conn = http_server.serve_connection(stream, hybrid_service);
+                    let conn = conn_server.serve_connection(stream, hybrid_service);
                     if let Err(err) = graceful.watch(conn).await {
                         handle_connection_error(Some(peer_addr.as_str()), &*err);
                     }
@@ -3241,7 +3442,7 @@ fn process_connection(
             trace!("HTTP connection handling start");
             let peer_addr = socket.peer_addr().ok().map(|addr| addr.to_string());
             let stream = TokioIo::new(socket);
-            let conn = http_server.serve_connection(stream, hybrid_service);
+            let conn = conn_server.serve_connection(stream, hybrid_service);
             if let Err(err) = graceful.watch(conn).await {
                 handle_connection_error(peer_addr.as_deref(), &*err);
             }
@@ -9982,5 +10183,119 @@ mod tests {
                 "retired s3s compat layer `{retired}` must not be mounted on the gateway stack: {rendered:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cluster_peer_ip_matcher_canonicalizes_ipv4_mapped_ipv6_and_rejects_external_ips() {
+        let matcher =
+            ClusterPeerIpMatcher::with_static_ips(["10.0.0.5".parse::<IpAddr>().unwrap(), "::1".parse::<IpAddr>().unwrap()]);
+
+        assert!(matcher.is_cluster_peer("10.0.0.5".parse().unwrap()).await);
+        assert!(matcher.is_cluster_peer("::ffff:10.0.0.5".parse().unwrap()).await);
+        assert!(matcher.is_cluster_peer("::1".parse().unwrap()).await);
+        assert!(!matcher.is_cluster_peer("10.0.0.4".parse().unwrap()).await);
+        assert!(!matcher.is_cluster_peer("::ffff:10.0.0.4".parse().unwrap()).await);
+        assert!(!matcher.is_cluster_peer("203.0.113.9".parse().unwrap()).await);
+    }
+
+    #[tokio::test]
+    async fn internode_h2_reset_limit_tolerates_peer_reset_burst_while_external_remains_bounded() {
+        async fn drive_pending_accept_resets(limit: usize, resets: usize) -> std::result::Result<http::StatusCode, String> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test listener");
+            let addr = listener.local_addr().expect("local addr");
+            let h2_params = Http2TransportParams {
+                stream_window: rustfs_config::DEFAULT_H2_INITIAL_STREAM_WINDOW_SIZE,
+                conn_window: rustfs_config::DEFAULT_H2_INITIAL_CONN_WINDOW_SIZE,
+                max_frame_size: rustfs_config::DEFAULT_H2_MAX_FRAME_SIZE,
+                max_header_list_size: rustfs_config::DEFAULT_H2_MAX_HEADER_LIST_SIZE,
+                max_concurrent_streams: rustfs_config::DEFAULT_H2_MAX_CONCURRENT_STREAMS,
+                keep_alive_interval_secs: rustfs_config::DEFAULT_H2_KEEP_ALIVE_INTERVAL,
+                keep_alive_timeout_secs: rustfs_config::DEFAULT_H2_KEEP_ALIVE_TIMEOUT,
+            };
+            let builder = build_http_conn_builder(
+                TokioExecutor::new(),
+                rustfs_config::DEFAULT_HTTP1_HEADER_READ_TIMEOUT,
+                rustfs_config::DEFAULT_HTTP1_MAX_BUF_SIZE,
+                h2_params,
+                limit,
+            );
+            let server_task = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.expect("accept client");
+                let service = hyper::service::service_fn(|_req: HttpRequest<Incoming>| async move {
+                    Ok::<_, std::convert::Infallible>(Response::new(http_body_util::Full::new(Bytes::from_static(b"ok"))))
+                });
+                let _ = builder.serve_connection(TokioIo::new(socket), service).await;
+            });
+
+            let stream = TcpStream::connect(addr).await.expect("connect to test server");
+            let (send_request, conn) = h2::client::Builder::new()
+                .max_concurrent_reset_streams(4096)
+                .handshake::<_, Bytes>(stream)
+                .await
+                .expect("h2 handshake");
+            let conn_task = tokio::spawn(conn);
+
+            // Queue >20 HEADERS + immediate RST_STREAM(CANCEL) frames back-to-back before
+            // yielding to the server accept loop so they accumulate as pending-accept resets.
+            for _ in 0..resets {
+                let mut ready = match send_request.clone().ready().await {
+                    Ok(ready) => ready,
+                    Err(err) => {
+                        drop(send_request);
+                        let _ = server_task.await;
+                        let _ = conn_task.await;
+                        return Err(format!("{err:?}"));
+                    }
+                };
+                let req = HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("http://localhost/node_service.NodeService/ReadAll")
+                    .body(())
+                    .unwrap();
+                match ready.send_request(req, true) {
+                    Ok((resp_fut, _)) => drop(resp_fut),
+                    Err(err) => {
+                        drop(send_request);
+                        let _ = server_task.await;
+                        let _ = conn_task.await;
+                        return Err(format!("{err:?}"));
+                    }
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let probe = async {
+                let mut ready = send_request.clone().ready().await.map_err(|err| format!("{err:?}"))?;
+                let req = HttpRequest::builder()
+                    .method(Method::GET)
+                    .uri("http://localhost/probe")
+                    .body(())
+                    .unwrap();
+                let (resp_fut, _) = ready.send_request(req, true).map_err(|err| format!("{err:?}"))?;
+                let resp = resp_fut.await.map_err(|err| format!("{err:?}"))?;
+                Ok::<_, String>(resp.status())
+            }
+            .await;
+
+            drop(send_request);
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn_task).await;
+            server_task.abort();
+            probe
+        }
+
+        let internode_result =
+            drive_pending_accept_resets(rustfs_config::DEFAULT_H2_INTERNODE_MAX_PENDING_ACCEPT_RESET_STREAMS, 64).await;
+        assert_eq!(
+            internode_result,
+            Ok(http::StatusCode::OK),
+            "cluster peer connection must survive >20 pending-accept RST_STREAM bursts"
+        );
+
+        let external_result = drive_pending_accept_resets(rustfs_config::DEFAULT_H2_MAX_PENDING_ACCEPT_RESET_STREAMS, 64).await;
+        assert!(
+            external_result.is_err(),
+            "external connection must still reject >20 pending-accept RST_STREAM bursts with GOAWAY(ENHANCE_YOUR_CALM)"
+        );
     }
 }
