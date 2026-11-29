@@ -4725,7 +4725,7 @@ impl ECStore {
         })
     }
 
-    #[instrument(skip(self, fi, opts))]
+    #[instrument(level = "trace", skip(self, fi, opts))]
     pub(crate) async fn decommission_tiered_object(
         self: &Arc<Self>,
         bucket: &str,
@@ -7325,7 +7325,7 @@ impl ECStore {
         result
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_get_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<String> {
         let object = encode_dir_object(object);
 

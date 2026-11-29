@@ -190,7 +190,7 @@ impl ECStore {
     }
 
     #[allow(unused_assignments)]
-    #[tracing::instrument(skip(self, set, target), fields(bucket = %target.bucket, pool_index = target.pool_index))]
+    #[tracing::instrument(level = "trace", skip(self, set, target), fields(bucket = %target.bucket, pool_index = target.pool_index))]
     async fn rebalance_entry(
         self: Arc<Self>,
         target: RebalanceEntryTarget,
@@ -629,7 +629,7 @@ impl ECStore {
         Ok(RebalanceEntryOutcome::Completed)
     }
 
-    #[tracing::instrument(skip(self, rd))]
+    #[tracing::instrument(level = "trace", skip(self, rd))]
     async fn rebalance_object(
         self: Arc<Self>,
         pool_idx: usize,
@@ -667,7 +667,7 @@ impl ECStore {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self, rx))]
+    #[tracing::instrument(level = "trace", skip(self, rx))]
     pub(super) async fn rebalance_bucket(
         self: &Arc<Self>,
         rx: CancellationToken,
