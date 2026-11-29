@@ -1490,19 +1490,8 @@ struct QueueStats {
 pub struct IoPriorityQueue<T> {
     /// Configuration for the priority queue.
     config: IoPriorityQueueConfig,
-
-    /// High priority queue.
-    high_queue: Arc<Mutex<VecDeque<QueuedRequest<T>>>>,
-    /// Normal priority queue.
-    normal_queue: Arc<Mutex<VecDeque<QueuedRequest<T>>>>,
-    /// Low priority queue.
-    low_queue: Arc<Mutex<VecDeque<QueuedRequest<T>>>>,
-
-    /// Queue statistics.
-    stats: Arc<Mutex<QueueStats>>,
-
-    /// Last time starvation check was performed.
-    last_starvation_check: Arc<Mutex<Instant>>,
+    /// All mutable state behind one guard: one acquisition per operation.
+    state: Arc<Mutex<QueueState<T>>>,
 }
 
 /// Configuration for IoPriorityQueue.
@@ -1582,17 +1571,71 @@ impl IoPriorityQueueConfig {
     }
 }
 
+/// Mutable queue state kept under a single guard. Priority queues, statistics,
+/// and the starvation clock share one lock so no cross-lock ordering exists and
+/// monitoring sees a coherent snapshot.
+struct QueueState<T> {
+    high: VecDeque<QueuedRequest<T>>,
+    normal: VecDeque<QueuedRequest<T>>,
+    low: VecDeque<QueuedRequest<T>>,
+    stats: QueueStats,
+    last_starvation_check: Instant,
+}
+
+impl<T> QueueState<T> {
+    fn new(config: &IoPriorityQueueConfig) -> Self {
+        Self {
+            high: VecDeque::with_capacity(config.queue_high_capacity),
+            normal: VecDeque::with_capacity(config.queue_normal_capacity),
+            low: VecDeque::with_capacity(config.queue_low_capacity),
+            stats: QueueStats::default(),
+            last_starvation_check: Instant::now(),
+        }
+    }
+
+    fn check_starvation(&mut self, config: &IoPriorityQueueConfig, now: Instant) {
+        if now.duration_since(self.last_starvation_check) < Duration::from_millis(config.starvation_prevention_interval_ms) {
+            return;
+        }
+        self.last_starvation_check = now;
+
+        let starvation_threshold = Duration::from_secs(config.starvation_threshold_secs);
+        let mut starvation_count = 0;
+        while let Some(front) = self.low.front() {
+            if now.duration_since(front.enqueue_time) <= starvation_threshold {
+                break;
+            }
+            let mut queued = self.low.pop_front().expect("front was checked");
+            queued.current_priority = IoPriority::Normal;
+            queued.starvation_boosted = true;
+            self.normal.push_back(queued);
+            starvation_count += 1;
+        }
+
+        if starvation_count > 0 {
+            self.stats.starvation_events += starvation_count;
+            warn!(starvation_count, "Starvation prevention: boosted low priority requests to normal");
+        }
+    }
+
+    fn record_dequeue(&mut self, queued: &QueuedRequest<T>) {
+        match queued.current_priority {
+            IoPriority::High => self.stats.high_processed += 1,
+            IoPriority::Normal => self.stats.normal_processed += 1,
+            IoPriority::Low => self.stats.low_processed += 1,
+        }
+        let wait_time = Instant::now().duration_since(queued.enqueue_time);
+        self.stats.total_wait_time_ns += wait_time.as_nanos() as u64;
+    }
+}
+
 impl<T> IoPriorityQueue<T> {
     /// Create a new priority queue with the given configuration.
     pub fn new(config: IoPriorityQueueConfig) -> Self {
-        let config_clone = config.clone();
+        let state = QueueState::new(&config);
         Self {
             config,
-            high_queue: Arc::new(Mutex::new(VecDeque::with_capacity(config_clone.queue_high_capacity))),
-            normal_queue: Arc::new(Mutex::new(VecDeque::with_capacity(config_clone.queue_normal_capacity))),
-            low_queue: Arc::new(Mutex::new(VecDeque::with_capacity(config_clone.queue_low_capacity))),
-            stats: Arc::new(Mutex::new(QueueStats::default())),
-            last_starvation_check: Arc::new(Mutex::new(Instant::now())),
+            state: Arc::new(Mutex::new(state)),
         }
     }
 
@@ -1606,10 +1649,11 @@ impl<T> IoPriorityQueue<T> {
             starvation_boosted: false,
         };
 
+        let mut state = self.state.lock().await;
         match priority {
-            IoPriority::High => self.high_queue.lock().await.push_back(queued),
-            IoPriority::Normal => self.normal_queue.lock().await.push_back(queued),
-            IoPriority::Low => self.low_queue.lock().await.push_back(queued),
+            IoPriority::High => state.high.push_back(queued),
+            IoPriority::Normal => state.normal.push_back(queued),
+            IoPriority::Low => state.low.push_back(queued),
         }
     }
 
@@ -1618,109 +1662,44 @@ impl<T> IoPriorityQueue<T> {
     /// This method performs starvation prevention checks before dequeuing.
     /// Returns `None` if all queues are empty.
     pub async fn dequeue(&self) -> Option<(T, IoPriority)> {
-        // 1. Check for starvation prevention
-        self.check_starvation().await;
+        let mut state = self.state.lock().await;
+        state.check_starvation(&self.config, Instant::now());
 
-        // 2. Dequeue in priority order
-        if let Some(queued) = self.high_queue.lock().await.pop_front() {
-            self.record_dequeue(&queued).await;
-            return Some((queued.request, queued.current_priority));
-        }
+        let queued = if let Some(queued) = state.high.pop_front() {
+            queued
+        } else if let Some(queued) = state.normal.pop_front() {
+            queued
+        } else if let Some(queued) = state.low.pop_front() {
+            queued
+        } else {
+            return None;
+        };
 
-        if let Some(queued) = self.normal_queue.lock().await.pop_front() {
-            self.record_dequeue(&queued).await;
-            return Some((queued.request, queued.current_priority));
-        }
-
-        if let Some(queued) = self.low_queue.lock().await.pop_front() {
-            self.record_dequeue(&queued).await;
-            return Some((queued.request, queued.current_priority));
-        }
-
-        None
-    }
-
-    /// Check for starving low-priority requests and boost them.
-    async fn check_starvation(&self) {
-        let mut last_check = self.last_starvation_check.lock().await;
-        let now = Instant::now();
-
-        // Only check at the configured interval
-        if now.duration_since(*last_check) < Duration::from_millis(self.config.starvation_prevention_interval_ms) {
-            return;
-        }
-
-        *last_check = now;
-
-        // Lock order must match status()/len(): high -> normal -> low -> stats.
-        // Taking low before normal forms an ABBA cycle with those readers.
-        let mut normal_queue = self.normal_queue.lock().await;
-        let mut low_queue = self.low_queue.lock().await;
-
-        let starvation_threshold = Duration::from_secs(self.config.starvation_threshold_secs);
-        let mut starvation_count = 0;
-
-        while let Some(queued) = low_queue.front() {
-            if now.duration_since(queued.enqueue_time) > starvation_threshold {
-                let mut queued = low_queue.pop_front().unwrap();
-                queued.current_priority = IoPriority::Normal;
-                queued.starvation_boosted = true;
-                normal_queue.push_back(queued);
-                starvation_count += 1;
-            } else {
-                break;
-            }
-        }
-
-        if starvation_count > 0 {
-            self.stats.lock().await.starvation_events += starvation_count;
-            warn!(starvation_count, "Starvation prevention: boosted low priority requests to normal");
-        }
-    }
-
-    /// Record dequeue statistics.
-    async fn record_dequeue(&self, queued: &QueuedRequest<T>) {
-        let mut stats = self.stats.lock().await;
-
-        // Record processing count
-        match queued.current_priority {
-            IoPriority::High => stats.high_processed += 1,
-            IoPriority::Normal => stats.normal_processed += 1,
-            IoPriority::Low => stats.low_processed += 1,
-        }
-
-        // Record wait time
-        let wait_time = Instant::now().duration_since(queued.enqueue_time);
-        stats.total_wait_time_ns += wait_time.as_nanos() as u64;
+        state.record_dequeue(&queued);
+        Some((queued.request, queued.current_priority))
     }
 
     /// Get current queue status for monitoring.
     pub async fn status(&self) -> IoQueueStatus {
-        let high_queue = self.high_queue.lock().await;
-        let normal_queue = self.normal_queue.lock().await;
-        let low_queue = self.low_queue.lock().await;
-        let stats = self.stats.lock().await;
+        let state = self.state.lock().await;
 
         IoQueueStatus {
             total_permits: 0,  // Not applicable for priority queue
             permits_in_use: 0, // Not applicable for priority queue
-            high_priority_waiting: high_queue.len(),
-            normal_priority_waiting: normal_queue.len(),
-            low_priority_waiting: low_queue.len(),
-            high_priority_processed: stats.high_processed,
-            normal_priority_processed: stats.normal_processed,
-            low_priority_processed: stats.low_processed,
-            starvation_events: stats.starvation_events,
+            high_priority_waiting: state.high.len(),
+            normal_priority_waiting: state.normal.len(),
+            low_priority_waiting: state.low.len(),
+            high_priority_processed: state.stats.high_processed,
+            normal_priority_processed: state.stats.normal_processed,
+            low_priority_processed: state.stats.low_processed,
+            starvation_events: state.stats.starvation_events,
         }
     }
 
     /// Get the total number of queued requests.
     pub async fn len(&self) -> usize {
-        let high_queue = self.high_queue.lock().await;
-        let normal_queue = self.normal_queue.lock().await;
-        let low_queue = self.low_queue.lock().await;
-
-        high_queue.len() + normal_queue.len() + low_queue.len()
+        let state = self.state.lock().await;
+        state.high.len() + state.normal.len() + state.low.len()
     }
 
     /// Check if all queues are empty.
@@ -1743,7 +1722,7 @@ mod tests {
     use rustfs_io_core::io_profile::{AccessPattern, StorageMedia};
     use rustfs_io_metrics::bandwidth::{BandwidthSnapshot, BandwidthTier};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[tokio::test]
     async fn test_io_priority_queue_basic() {
@@ -1831,45 +1810,46 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_io_priority_queue_starvation_lock_order() {
+    async fn test_io_priority_queue_status_snapshot_during_starvation_boost() {
         let config = IoPriorityQueueConfig {
-            starvation_threshold_secs: 1,
+            starvation_threshold_secs: 0,
             starvation_prevention_interval_ms: 0,
             ..Default::default()
         };
         let queue = Arc::new(IoPriorityQueue::new(config));
-        queue.enqueue(IoPriority::Low, "low").await;
-
-        // status()/len() acquire normal before low. Keep normal unavailable and
-        // verify a starvation check does not hold low while waiting for it.
-        let normal_guard = queue.normal_queue.lock().await;
-        let consumer = {
-            let queue = Arc::clone(&queue);
-            tokio::spawn(async move { queue.dequeue().await })
-        };
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while queue.last_starvation_check.try_lock().is_ok() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("dequeue never entered the starvation check");
-
-        for _ in 0..64 {
-            assert!(
-                queue.low_queue.try_lock().is_ok(),
-                "check_starvation held low_queue while normal_queue was unavailable"
-            );
-            tokio::task::yield_now().await;
+        for i in 0..256 {
+            queue.enqueue(IoPriority::Low, i).await;
         }
 
-        drop(normal_guard);
-        let dequeued = tokio::time::timeout(Duration::from_secs(5), consumer)
-            .await
-            .expect("dequeue stalled after normal_queue was released")
-            .expect("dequeue task panicked");
-        assert_eq!(dequeued.map(|(request, _)| request), Some("low"));
+        let observer = {
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    let status = queue.status().await;
+                    let waiting = status.high_priority_waiting + status.normal_priority_waiting + status.low_priority_waiting;
+                    assert_eq!(waiting, 256, "status must see an atomic snapshot during boosting");
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+
+        let booster = {
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    let now = Instant::now();
+                    queue.state.lock().await.check_starvation(&queue.config, now);
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            observer.await.expect("observer panicked");
+            booster.await.expect("booster panicked");
+        })
+        .await
+        .expect("status/starvation boost deadlocked");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
