@@ -85,6 +85,10 @@ pub struct DecryptionRequest<'a> {
 /// }
 /// ```
 pub async fn sse_decryption(host: &dyn SseHost, request: DecryptionRequest<'_>) -> Result<Option<DecryptionMaterial>, SseError> {
+    if request.metadata.is_empty() {
+        return Ok(None);
+    }
+
     // Check for SSE-C encryption
     if stored_ssec_metadata(request.metadata) {
         let (key, key_md5) = require_matching_ssec_key(request.metadata, request.sse_customer_key, request.sse_customer_key_md5)?;
@@ -128,6 +132,10 @@ pub async fn classify_sse_read_response(
     host: &dyn SseHost,
     request: DecryptionRequest<'_>,
 ) -> Result<Option<SseReadResponseHeaders>, SseError> {
+    if request.metadata.is_empty() {
+        return Ok(None);
+    }
+
     if stored_ssec_metadata(request.metadata) {
         let (key, key_md5) = require_matching_ssec_key(request.metadata, request.sse_customer_key, request.sse_customer_key_md5)?;
 

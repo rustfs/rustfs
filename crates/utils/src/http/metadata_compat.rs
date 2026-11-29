@@ -306,6 +306,9 @@ pub fn strip_internal_prefix(key: &str) -> Option<String> {
 /// Returns true if key is internal and its suffix part starts with the given suffix_prefix.
 /// E.g. internal_key_starts_with("x-rustfs-internal-replication-reset-arn1", "replication-reset") == true.
 pub fn internal_key_starts_with(key: &str, suffix_prefix: &str) -> bool {
+    if key.is_ascii() && suffix_prefix.is_ascii() && !suffix_prefix.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        return strip_internal_prefix_preserving_case(key).is_some_and(|s| starts_with_ignore_ascii_case(s, suffix_prefix));
+    }
     strip_internal_prefix(key).is_some_and(|s| s.starts_with(suffix_prefix))
 }
 
@@ -339,14 +342,22 @@ fn writes_canonical_case_twin(suffix: &str) -> bool {
 /// Lowercase in every build except for the keys an `m-compatible` build must spell the
 /// way MinIO reads them. RustFS readers match either casing.
 fn minio_key(suffix: &str) -> String {
-    if writes_canonical_case_twin(suffix) {
-        return format!("{MINIO_INTERNAL_PREFIX_CANONICAL}{suffix}");
-    }
-    format!("{MINIO_INTERNAL_PREFIX}{suffix}")
+    let prefix = if writes_canonical_case_twin(suffix) {
+        MINIO_INTERNAL_PREFIX_CANONICAL
+    } else {
+        MINIO_INTERNAL_PREFIX
+    };
+    let mut key = String::with_capacity(prefix.len() + suffix.len());
+    key.push_str(prefix);
+    key.push_str(suffix);
+    key
 }
 
 fn both_keys(suffix: &str) -> (String, String) {
-    (format!("{RUSTFS_INTERNAL_PREFIX}{suffix}"), minio_key(suffix))
+    let mut k1 = String::with_capacity(RUSTFS_INTERNAL_PREFIX.len() + suffix.len());
+    k1.push_str(RUSTFS_INTERNAL_PREFIX);
+    k1.push_str(suffix);
+    (k1, minio_key(suffix))
 }
 
 /// Longest known suffix ("objectlock-retention-timestamp", 30 bytes) plus the 18-byte prefix fits
@@ -401,6 +412,9 @@ pub(super) fn matches_either_internal_key_ignore_ascii_case(key: &str, suffix: &
 }
 
 pub fn get_str(map: &HashMap<String, String>, suffix: &str) -> Option<String> {
+    if map.is_empty() {
+        return None;
+    }
     if let Some(v) = with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.get(k1).cloned()) {
         return Some(v);
     }
@@ -414,6 +428,9 @@ pub fn get_str(map: &HashMap<String, String>, suffix: &str) -> Option<String> {
 }
 
 fn get_consistent_value<'a, V: AsRef<[u8]>>(map: &'a HashMap<String, V>, suffix: &str) -> Option<&'a V> {
+    if map.is_empty() {
+        return None;
+    }
     let mut value = None;
     for (key, candidate) in map {
         if !matches_either_internal_key_ignore_ascii_case(key, suffix) {
@@ -435,6 +452,9 @@ pub fn get_consistent_str<'a>(map: &'a HashMap<String, String>, suffix: &str) ->
 }
 
 pub fn contains_key_str(map: &HashMap<String, String>, suffix: &str) -> bool {
+    if map.is_empty() {
+        return false;
+    }
     if with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.contains_key(k1)) {
         return true;
     }
@@ -446,8 +466,13 @@ pub fn contains_key_str(map: &HashMap<String, String>, suffix: &str) -> bool {
 }
 
 pub fn remove_str(map: &mut HashMap<String, String>, suffix: &str) {
-    with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.remove(k1));
-    with_internal_key(MINIO_INTERNAL_PREFIX, suffix, |k2| map.remove(k2));
+    if map.is_empty() {
+        return;
+    }
+    if !suffix.is_ascii() {
+        with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.remove(k1));
+        with_internal_key(MINIO_INTERNAL_PREFIX, suffix, |k2| map.remove(k2));
+    }
     map.retain(|key, _| !matches_either_internal_key_ignore_ascii_case(key, suffix));
 }
 
