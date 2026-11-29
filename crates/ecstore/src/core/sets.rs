@@ -684,6 +684,18 @@ impl Sets {
             .await
     }
 
+    pub(crate) async fn prepare_get_object_reader_metadata_for_range(
+        &self,
+        bucket: &str,
+        object: &str,
+        range: &Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+    ) -> Result<PreparedGetObjectMetadata> {
+        self.get_disks_by_key(object)
+            .prepare_get_object_reader_metadata(bucket, object, range, opts)
+            .await
+    }
+
     pub(crate) async fn get_object_reader_with_prepared_metadata(
         &self,
         bucket: &str,

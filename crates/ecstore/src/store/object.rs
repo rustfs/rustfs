@@ -3514,7 +3514,9 @@ impl ECStore {
 
         let (metadata, pool) = if self.single_pool() {
             let pool = Arc::clone(&self.pools[0]);
-            let metadata = pool.prepare_get_object_reader_metadata(bucket, &object, &opts).await?;
+            let metadata = pool
+                .prepare_get_object_reader_metadata_for_range(bucket, &object, &range, &opts)
+                .await?;
             (metadata, pool)
         } else {
             // Keep the large multi-pool selection future off the caller stack.

@@ -2645,7 +2645,10 @@ impl<R> Drop for ProducerCancellationReader<R> {
     }
 }
 
-fn data_read_metadata_early_stop_request_shape_allowed(range: &Option<HTTPRangeSpec>, opts: &ObjectOptions) -> bool {
+pub(in crate::set_disk) fn data_read_metadata_early_stop_request_shape_allowed(
+    range: &Option<HTTPRangeSpec>,
+    opts: &ObjectOptions,
+) -> bool {
     range.is_none()
         && opts.part_number.is_none()
         && opts.version_id.is_none()

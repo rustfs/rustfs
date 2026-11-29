@@ -2960,7 +2960,12 @@ impl DefaultObjectUsecase {
             .await?;
             let prepared = track_object_read_setup(
                 object_traffic_health.as_deref(),
-                store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
+                Self::with_get_object_conditions(
+                    envelope,
+                    input,
+                    part_number,
+                    store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
+                ),
             )
             .await
             .map_err(map_get_object_reader_error)?;
@@ -3349,7 +3354,12 @@ impl DefaultObjectUsecase {
             .await?;
             let prepared = track_object_read_setup(
                 object_traffic_health.as_deref(),
-                store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
+                Self::with_get_object_conditions(
+                    envelope,
+                    input,
+                    part_number,
+                    store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
+                ),
             )
             .await
             .map_err(map_get_object_reader_error)?;
