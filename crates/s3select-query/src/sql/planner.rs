@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, convert::Infallible, ops::ControlFlow};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::Infallible,
+    ops::ControlFlow,
+};
 
 use async_trait::async_trait;
 use datafusion::{
@@ -206,30 +210,22 @@ fn alias_path_projections(select: &mut Select, order_by: Option<&OrderBy>) {
         return;
     };
     let normalizer = IdentNormalizer::default();
-    let names: Vec<Option<String>> = select
-        .projection
-        .iter()
-        .map(|item| {
-            let ident = match item {
-                SelectItem::UnnamedExpr(Expr::Nested(_)) => None,
-                SelectItem::UnnamedExpr(expr) => column_name(expr),
-                SelectItem::ExprWithAlias { alias, .. } => Some(alias),
-                _ => None,
-            };
-            ident.map(|ident| normalizer.normalize(ident.clone()))
-        })
-        .collect();
-    if names.iter().any(Option::is_none) {
-        return;
-    }
-    let mut counts = HashMap::<String, usize>::new();
-    for name in names.iter().flatten() {
-        *counts.entry(name.clone()).or_default() += 1;
-    }
-    // Retained paths have generated names that cannot be inferred from their last key.
-    // Keep the whole projection unchanged so a sibling alias cannot collide with them.
-    if names.iter().flatten().any(|name| counts.get(name) != Some(&1)) {
-        return;
+    let mut seen = HashSet::<String>::with_capacity(select.projection.len());
+    for item in &select.projection {
+        let ident = match item {
+            SelectItem::UnnamedExpr(Expr::Nested(_)) => None,
+            SelectItem::UnnamedExpr(expr) => column_name(expr),
+            SelectItem::ExprWithAlias { alias, .. } => Some(alias),
+            _ => None,
+        };
+        let Some(ident) = ident else {
+            return;
+        };
+        if !seen.insert(normalizer.normalize(ident.clone())) {
+            // Retained paths have generated names that cannot be inferred from their last key.
+            // Keep the whole projection unchanged so a sibling alias cannot collide with them.
+            return;
+        }
     }
     for item in &mut select.projection {
         let SelectItem::UnnamedExpr(expr) = item else {
@@ -347,9 +343,12 @@ fn name_path_projections(plan: LogicalPlan, keys: &[Option<String>]) -> DFResult
         .zip(schema.fields())
         .map(|(key, field)| key.as_deref().filter(|key| key != field.name()))
         .collect();
+    if renames.iter().all(Option::is_none) {
+        return Ok(plan);
+    }
     // Dropping a rename brings back the generated name, which can collide with another rename.
     loop {
-        let mut counts = HashMap::<&str, usize>::new();
+        let mut counts = HashMap::<&str, usize>::with_capacity(schema.fields().len());
         for (rename, field) in renames.iter().zip(schema.fields()) {
             *counts.entry(rename.unwrap_or(field.name())).or_default() += 1;
         }
