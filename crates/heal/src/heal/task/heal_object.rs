@@ -57,7 +57,7 @@ impl HealTask {
     }
 
     // specific heal implementation method
-    #[tracing::instrument(skip(self), fields(bucket = %bucket, object = %object, version_id = ?version_id))]
+    #[tracing::instrument(level = "trace", skip(self), fields(bucket = %bucket, object = %object, version_id = ?version_id))]
     #[hotpath::measure]
     pub(super) async fn heal_object(&self, bucket: &str, object: &str, version_id: Option<&str>) -> Result<()> {
         debug!(

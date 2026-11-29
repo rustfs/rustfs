@@ -1684,7 +1684,7 @@ impl ECStore {
         }
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
         // Metadata persistence re-enters native PUT/GET. Keep its full state
         // out of the tracing wrapper's poll frame on bounded runtime stacks.
@@ -2137,7 +2137,7 @@ impl ECStore {
         }
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(crate) async fn get_bucket_info_from_sets(&self, bucket: &str, opts: &BucketOptions) -> Result<BucketInfo> {
         self.probe_bucket_sets(|set| async move { set.get_bucket_info(bucket, opts).await })
             .await
@@ -2175,7 +2175,7 @@ impl ECStore {
         first_success.ok_or(Error::VolumeNotFound)
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_get_bucket_info(&self, bucket: &str, opts: &BucketOptions) -> Result<BucketInfo> {
         let mut info = match self.get_bucket_info_from_sets(bucket, opts).await {
             Ok(info) => info,
@@ -2226,7 +2226,7 @@ impl ECStore {
         .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_list_bucket(&self, opts: &BucketOptions) -> Result<Vec<BucketInfo>> {
         // TODO(backlog): support cached bucket listing via opts.cached
         Ok(self
@@ -2342,7 +2342,7 @@ impl ECStore {
         Ok(listing)
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_delete_bucket(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
         self.handle_delete_bucket_with_diagnostic_budget(bucket, opts, BucketDeleteDiagnosticBudget::new())
             .await

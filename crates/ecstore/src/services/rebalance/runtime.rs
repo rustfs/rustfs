@@ -430,7 +430,7 @@ impl ECStore {
         Ok(true)
     }
 
-    #[tracing::instrument(skip(self, rx))]
+    #[tracing::instrument(level = "trace", skip(self, rx))]
     pub(super) async fn rebalance_buckets(
         self: &Arc<Self>,
         rx: CancellationToken,
@@ -964,7 +964,7 @@ impl ECStore {
 }
 
 impl ECStore {
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     pub async fn save_rebalance_stats(&self, pool_idx: usize, opt: RebalSaveOpt) -> Result<()> {
         let movement_gate = self.ctx.data_movement_operation_gate();
         let _movement_guard = movement_gate.write().await;
