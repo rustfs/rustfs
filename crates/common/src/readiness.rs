@@ -57,6 +57,7 @@ impl GlobalReadiness {
     /// Check if the service is fully ready
     /// # Returns
     /// `true` if the service is fully ready, `false` otherwise
+    #[inline]
     pub fn is_ready(&self) -> bool {
         self.status.load(Ordering::SeqCst) == SystemStage::FullReady as u8
     }
@@ -64,6 +65,7 @@ impl GlobalReadiness {
     /// Get the current system stage
     /// # Returns
     /// The current SystemStage of the service
+    #[inline]
     pub fn current_stage(&self) -> SystemStage {
         match self.status.load(Ordering::SeqCst) {
             0 => SystemStage::Booting,
