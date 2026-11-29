@@ -411,6 +411,6 @@ impl DefaultObjectUsecase {
             let _ = context.object_store();
         }
 
-        crate::app::select_object::execute_select_object_content(envelope, input).await
+        Box::pin(crate::app::select_object::execute_select_object_content(envelope, input)).await
     }
 }

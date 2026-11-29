@@ -1772,7 +1772,7 @@ async fn execute_connect_profile(options: ConnectProfileOpts) -> Result<()> {
 fn hash_current_executable() -> Result<String> {
     use sha2::{Digest as _, Sha256};
 
-    const MAX_EXECUTABLE_BYTES: u64 = 2_147_483_648;
+    const MAX_EXECUTABLE_BYTES: u64 = 8_589_934_592;
     let path = std::env::current_exe().map_err(Error::other)?;
     let mut file = std::fs::File::open(path).map_err(Error::other)?;
     let metadata = file.metadata().map_err(Error::other)?;

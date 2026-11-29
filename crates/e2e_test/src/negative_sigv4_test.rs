@@ -803,46 +803,50 @@ async fn valid_header_sigv4_request_succeeds() -> Result<(), Box<dyn std::error:
                 &env.secret_key,
                 None,
                 None,
-                "live-e2e-closed-vector",
+                "live-e2e-active-vector",
             ))
             .http_client(no_proxy_http)
             .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
             .build(),
     );
-    let vector_err = vector_client
-        .list_vector_buckets()
-        .send()
-        .await
-        .expect_err("external s3vectors route must remain closed on live production binary");
-    let vector_raw = vector_err.raw_response().expect("raw response from closed Vector route");
-    assert_eq!(vector_raw.status().as_u16(), 503);
-    assert_eq!(vector_raw.headers().get("content-type"), Some("application/json"));
-    assert_eq!(vector_raw.headers().get("x-amzn-errortype"), Some("ServiceUnavailableException"));
-    assert_eq!(
-        vector_err
-            .as_service_error()
-            .and_then(aws_sdk_s3vectors::error::ProvideErrorMetadata::code),
-        Some("ServiceUnavailableException")
+    let vec_bucket = "live-e2e-vector-bucket";
+    let initial_vec_list = vector_client.list_vector_buckets().prefix(vec_bucket).send().await?;
+    assert!(
+        initial_vec_list.vector_buckets().is_empty(),
+        "fresh live server must have no {vec_bucket} Vector bucket"
     );
-    assert_eq!(
-        vector_err
-            .as_service_error()
-            .and_then(aws_sdk_s3vectors::error::ProvideErrorMetadata::message),
-        Some("Vector service is unavailable")
-    );
-    let create_vec_err = vector_client
+    let created_vec = vector_client
         .create_vector_bucket()
-        .vector_bucket_name("closed-vector-probe")
+        .vector_bucket_name(vec_bucket)
         .send()
-        .await
-        .expect_err("external CreateVectorBucket must remain closed on live production binary");
-    assert_eq!(create_vec_err.raw_response().map(|r| r.status().as_u16()), Some(503));
+        .await?;
+    let expected_arn = format!("arn:aws:s3vectors:{REGION}::bucket/{vec_bucket}");
+    assert_eq!(created_vec.vector_bucket_arn(), Some(expected_arn.as_str()));
+
+    let listed_vec = vector_client.list_vector_buckets().prefix(vec_bucket).send().await?;
+    assert_eq!(listed_vec.vector_buckets().len(), 1);
+    assert_eq!(listed_vec.vector_buckets()[0].vector_bucket_name(), vec_bucket);
+
+    let s3_buckets = env.create_s3_client().list_buckets().send().await?;
+    assert!(s3_buckets.buckets().iter().any(|b| b.name() == Some(BUCKET)));
+    assert!(
+        !s3_buckets.buckets().iter().any(|b| b.name() == Some(vec_bucket)),
+        "Vector buckets must stay isolated from ordinary S3 ListBuckets"
+    );
+
+    vector_client
+        .delete_vector_bucket()
+        .vector_bucket_name(vec_bucket)
+        .send()
+        .await?;
+    let after_delete_vec = vector_client.list_vector_buckets().prefix(vec_bucket).send().await?;
+    assert!(after_delete_vec.vector_buckets().is_empty());
 
     let post_vector_resp = send_signed(&env, reqwest::Method::GET, &path, &headers, None).await?;
     assert_eq!(
         post_vector_resp.status().as_u16(),
         200,
-        "ordinary S3 GET must remain healthy after closed Vector calls"
+        "ordinary S3 GET must remain healthy alongside active Vector calls"
     );
     assert_eq!(post_vector_resp.bytes().await?.as_ref(), expected);
 

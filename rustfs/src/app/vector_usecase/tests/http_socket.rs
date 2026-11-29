@@ -31,7 +31,7 @@ async fn signed_socket(fixture: &Fixture, operation: &str, input: Value) -> (htt
             panic!("Vector request reached ordinary S3: {} {}", request.method(), request.uri());
         },
     );
-    let service = crate::server::vector::VectorDispatch::enabled_for_test(fallback, vector);
+    let service = crate::server::vector::VectorDispatch::new(fallback, Ok(vector));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {

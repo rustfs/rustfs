@@ -80,7 +80,7 @@ fn dispatch_uses_signing_scope_without_claiming_action_named_s3_objects() {
 }
 
 #[tokio::test]
-async fn production_activation_gate_keeps_vector_operations_unavailable() {
+async fn pre_readiness_dispatch_returns_service_unavailable() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = calls.clone();
     let s3 = service_fn(move |_: http::Request<Empty<bytes::Bytes>>| {
@@ -104,6 +104,164 @@ async fn production_activation_gate_keeps_vector_operations_unavailable() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
+async fn production_dispatch_routes_vector_requests_to_vector_gateway() {
+    use rustfs_gateway::{
+        Limits, WireRequest,
+        sig::{AmzDate, PayloadMode, SigV4Signer, SigningCredentials, SigningRequest, SigningScope},
+    };
+    use sha2::{Digest as _, Sha256};
+
+    let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+    let region = ambient
+        .region()
+        .get()
+        .map(|r| r.to_string())
+        .unwrap_or_else(|| rustfs_config::RUSTFS_REGION.to_owned());
+    let context = Arc::new(crate::runtime_sources::AppContext::new(
+        ambient.object_store(),
+        ambient.iam(),
+        ambient.kms(),
+    ));
+    assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+        access_key: "vector-test-root".to_owned(),
+        secret_key: "vector-test-root-secret".to_owned(),
+        status: "on".to_owned(),
+        ..Default::default()
+    }));
+    let slot = ServerContextSlot::new();
+    let vector = assemble(
+        VectorAssembly {
+            server_ctx: Arc::clone(&slot),
+            root_access_key: "vector-test-root".to_owned(),
+            root_secret_key: "vector-test-root-secret".to_owned(),
+            region: Some(region.clone()),
+            body_read_timeout: Duration::from_secs(10),
+        },
+        ManifestIoLimits {
+            max_manifest_bytes: NonZeroU64::new(64 * 1024 * 1024).unwrap(),
+            max_concurrent_reads: NonZeroUsize::new(4).unwrap(),
+        },
+        NonZeroUsize::new(3).unwrap(),
+    )
+    .expect("valid VectorGateway assembly");
+    assert!(slot.install(context));
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = calls.clone();
+    let s3 = service_fn(move |_: http::Request<Full<bytes::Bytes>>| {
+        observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Ok::<_, crate::server::EdgeError>(http::Response::new(crate::server::EdgeBody::default())) }
+    });
+
+    let body = br#"{}"#;
+    let mut headers = http::HeaderMap::new();
+    headers.insert(http::header::HOST, http::HeaderValue::from_static("127.0.0.1:9000"));
+    headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/json"));
+    let accepted = WireRequest::accept(
+        http::Request::builder()
+            .uri("/ListVectorBuckets")
+            .header(http::header::HOST, "127.0.0.1:9000")
+            .body(bytes::Bytes::new())
+            .unwrap(),
+        &Limits::default(),
+    )
+    .unwrap();
+    let date = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::parse_borrowed::<2>("[year][month][day]T[hour][minute][second]Z").unwrap())
+        .unwrap();
+    let stamp = AmzDate::parse(&date).unwrap();
+    let scope = SigningScope::new(stamp.day(), &region, SigService::S3Vectors).unwrap();
+    let mut signer = SigV4Signer::new(SigningCredentials::new("vector-test-root", b"vector-test-root-secret").unwrap(), scope);
+    let signing = SigningRequest::new(
+        &Method::POST,
+        "/ListVectorBuckets",
+        "",
+        &headers,
+        accepted.host().raw_for_signing(),
+        PayloadMode::ExactSha256(Sha256::digest(body).into()),
+        stamp,
+    );
+    let signed = signer.sign_headers(&signing).unwrap();
+    let mut request = http::Request::builder().method(Method::POST).uri(signed.target());
+    for (name, value) in signed.headers() {
+        request = request.header(name, value);
+    }
+    let mut request = request
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(bytes::Bytes::from_static(body)))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(crate::app::storage_api::vector_usecase::RequestContext::fallback());
+
+    let response = VectorDispatch::new(s3, Ok(vector)).oneshot(request).await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/json");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(value["vectorBuckets"].is_array());
+}
+
+#[tokio::test]
+async fn vector_assembly_error_fails_closed_without_blocking_ordinary_s3() {
+    let assembly_err = assemble(
+        VectorAssembly {
+            server_ctx: ServerContextSlot::new(),
+            root_access_key: "vector-test-root".to_owned(),
+            root_secret_key: "vector-test-root-secret".to_owned(),
+            region: Some("invalid region".to_owned()),
+            body_read_timeout: Duration::from_secs(10),
+        },
+        ManifestIoLimits {
+            max_manifest_bytes: NonZeroU64::new(64 * 1024 * 1024).unwrap(),
+            max_concurrent_reads: NonZeroUsize::new(4).unwrap(),
+        },
+        NonZeroUsize::new(3).unwrap(),
+    )
+    .err()
+    .expect("whitespace region must fail Vector assembly");
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = calls.clone();
+    let s3 = service_fn(move |_: http::Request<Empty<bytes::Bytes>>| {
+        observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async {
+            let mut response = http::Response::new(crate::server::EdgeBody::default());
+            *response.status_mut() = StatusCode::ACCEPTED;
+            Ok::<_, crate::server::EdgeError>(response)
+        }
+    });
+    let mut dispatch = VectorDispatch::new(s3, Err(assembly_err));
+
+    let vector_req = http::Request::builder()
+        .method(Method::POST)
+        .uri("/ListVectorBuckets")
+        .header(http::header::AUTHORIZATION, signed_hint("s3vectors"))
+        .body(Empty::new())
+        .unwrap();
+    let response = dispatch.ready().await.unwrap().call(vector_req).await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/json");
+    assert_eq!(response.headers()["x-amzn-errortype"], "ServiceUnavailableException");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["message"], "Vector service is unavailable");
+
+    let s3_req = http::Request::builder()
+        .method(Method::GET)
+        .uri("/ListVectorBuckets")
+        .header(http::header::AUTHORIZATION, signed_hint("s3"))
+        .body(Empty::new())
+        .unwrap();
+    let s3_response = dispatch.ready().await.unwrap().call(s3_req).await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(s3_response.status(), StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
 async fn ordinary_s3_request_preserves_method_uri_body_and_extensions() {
     #[derive(Clone, Debug, PartialEq)]
     struct Marker(u64);
@@ -124,7 +282,7 @@ async fn ordinary_s3_request_preserves_method_uri_body_and_extensions() {
         .body(Full::new(bytes::Bytes::from_static(b"ordinary S3 body")))
         .unwrap();
     request.extensions_mut().insert(Marker(42));
-    let mut dispatch = VectorDispatch::enabled_for_test(s3, gateway());
+    let mut dispatch = VectorDispatch::new(s3, Ok(gateway()));
     let response = dispatch.ready().await.unwrap().call(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), "S3 answer");

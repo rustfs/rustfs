@@ -164,13 +164,13 @@ impl VectorGatewayService for LiveVectorUsecase {
     }
 }
 
-/// Keeps the ordinary S3 service and its readiness/backpressure behavior intact.
-/// Vector activation is closed until the distributed and lifecycle acceptance gates pass.
+/// Dispatches `s3vectors`-scoped requests to [`VectorGateway`] while preserving the
+/// ordinary S3 service and its readiness/backpressure behavior. Assembly failures fail
+/// closed for Vector requests without preventing ordinary S3 startup.
 #[derive(Clone)]
 pub(crate) struct VectorDispatch<S> {
     s3: S,
     vector: Result<VectorGateway, Arc<VectorAssemblyError>>,
-    enabled: bool,
 }
 
 impl<S> VectorDispatch<S> {
@@ -178,16 +178,6 @@ impl<S> VectorDispatch<S> {
         Self {
             s3,
             vector: vector.map_err(Arc::new),
-            enabled: false,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn enabled_for_test(s3: S, vector: VectorGateway) -> Self {
-        Self {
-            s3,
-            vector: Ok(vector),
-            enabled: true,
         }
     }
 }
@@ -211,13 +201,6 @@ where
         if !claims_vector_service(&request) {
             let response = self.s3.call(request);
             return Box::pin(response);
-        }
-        if !self.enabled {
-            let response =
-                ProtocolError::new(crate::vector::protocol::ErrorCode::ServiceUnavailable, "Vector service is unavailable")
-                    .into_response()
-                    .map(|body| super::http::EdgeBody::from(bytes::Bytes::from(body)));
-            return Box::pin(async move { Ok(response) });
         }
         let vector = match &self.vector {
             Ok(vector) => vector,

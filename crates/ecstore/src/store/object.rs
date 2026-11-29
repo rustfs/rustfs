@@ -5336,9 +5336,16 @@ impl ECStore {
                         &capacity_object,
                         dst_opts.clone(),
                         |opts| async move {
-                            self.pools[pool_idx]
-                                .copy_object(src_bucket, &src_object, dst_bucket, &dst_object, src_info, src_opts, &opts)
-                                .await
+                            Box::pin(self.pools[pool_idx].copy_object(
+                                src_bucket,
+                                &src_object,
+                                dst_bucket,
+                                &dst_object,
+                                src_info,
+                                src_opts,
+                                &opts,
+                            ))
+                            .await
                         },
                     )
                     .await
@@ -5367,9 +5374,16 @@ impl ECStore {
                             &capacity_object,
                             dst_opts.clone(),
                             |opts| async move {
-                                self.pools[pool_idx]
-                                    .copy_object(src_bucket, &src_object, dst_bucket, &dst_object, src_info, src_opts, &opts)
-                                    .await
+                                Box::pin(self.pools[pool_idx].copy_object(
+                                    src_bucket,
+                                    &src_object,
+                                    dst_bucket,
+                                    &dst_object,
+                                    src_info,
+                                    src_opts,
+                                    &opts,
+                                ))
+                                .await
                             },
                         )
                         .await
@@ -5385,9 +5399,13 @@ impl ECStore {
                 }
                 return if let Some(reader) = src_info.put_object_reader.as_mut() {
                     let receipt_sink = install_tier_free_version_receipt_sink(&mut put_opts);
-                    let result = self.pools[pool_idx]
-                        .put_object_with_old_current_size(dst_bucket, &dst_object, reader, &put_opts)
-                        .await;
+                    let result = Box::pin(self.pools[pool_idx].put_object_with_old_current_size(
+                        dst_bucket,
+                        &dst_object,
+                        reader,
+                        &put_opts,
+                    ))
+                    .await;
                     enqueue_recorded_tier_free_versions(self, receipt_sink).await;
                     result
                 } else {
@@ -5412,9 +5430,13 @@ impl ECStore {
                             crate::bucket::metadata_sys::object_store_if_initialized_in(&self.ctx).await;
                     }
                     let receipt_sink = install_tier_free_version_receipt_sink(&mut put_opts);
-                    let result = self.pools[pool_idx]
-                        .put_object_with_old_current_size(dst_bucket, &dst_object, reader, &put_opts)
-                        .await;
+                    let result = Box::pin(self.pools[pool_idx].put_object_with_old_current_size(
+                        dst_bucket,
+                        &dst_object,
+                        reader,
+                        &put_opts,
+                    ))
+                    .await;
                     enqueue_recorded_tier_free_versions(self, receipt_sink).await;
                     return result;
                 }
@@ -5428,9 +5450,16 @@ impl ECStore {
                         &capacity_object,
                         dst_opts.clone(),
                         |opts| async move {
-                            self.pools[pool_idx]
-                                .copy_object(src_bucket, &src_object, dst_bucket, &dst_object, src_info, src_opts, &opts)
-                                .await
+                            Box::pin(self.pools[pool_idx].copy_object(
+                                src_bucket,
+                                &src_object,
+                                dst_bucket,
+                                &dst_object,
+                                src_info,
+                                src_opts,
+                                &opts,
+                            ))
+                            .await
                         },
                     )
                     .await
@@ -5455,9 +5484,13 @@ impl ECStore {
 
         if let Some(put_object_reader) = src_info.put_object_reader.as_mut() {
             let receipt_sink = install_tier_free_version_receipt_sink(&mut put_opts);
-            let result = self.pools[pool_idx]
-                .put_object_with_old_current_size(dst_bucket, dst_object_name, put_object_reader, &put_opts)
-                .await;
+            let result = Box::pin(self.pools[pool_idx].put_object_with_old_current_size(
+                dst_bucket,
+                dst_object_name,
+                put_object_reader,
+                &put_opts,
+            ))
+            .await;
             enqueue_recorded_tier_free_versions(self, receipt_sink).await;
             return result;
         }

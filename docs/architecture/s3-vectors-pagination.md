@@ -40,4 +40,4 @@ Bucket listing retains the existing public-name ordering and full metadata scan.
 
 Resource-list coverage includes bounded parsing, Catalog ordering, exact last-item and parent identities, current authorization, SDK continuation across nodes and restart, and parent-bucket recreation after verified cleanup.
 
-The Vector external-activation gate remains unchanged. Pagination does not change existing lock algorithms, EC quorum rules, or the separately tracked multi-node commit limitations.
+Pagination operates over the active S3 Vectors HTTP endpoint and does not change existing lock algorithms, EC quorum rules, or the separately tracked multi-node commit limitations.

@@ -50,6 +50,6 @@ The current operating scope requires a full-cluster offline upgrade. Rolling upg
 4. Install the same identified build on every node and verify compatible configuration and access to any configured key services.
 5. Restart the cluster, run the existing recovery flow, inspect its outcomes and verify the deployment's consistency and recovery checks before restoring traffic or admitting maintenance work.
 
-Keep maintenance disabled until the deployed build supports the required Vector record formats, managed access and maintenance operations, and the applicable acceptance requirements have passed. Optional encryption requires the corresponding key services and permissions. Uniform deployment alone does not establish Vector activation readiness.
+Keep maintenance disabled until every node runs a build that supports the required Vector record formats, managed access and maintenance operations, and the deployment's recovery checks have passed. Optional encryption requires the corresponding key services and permissions. Uniform deployment alone does not satisfy the IAM and key-service prerequisites for enabling background maintenance.
 
 Upgraded readers retain supported older Vector records. Maintenance writes can introduce newer record versions; rollback therefore requires readers that understand all records already written. Disabling maintenance stops new background admissions after restart and does not downgrade existing records. Verify Table/Iceberg regressions and the deployment's recovery scenarios before enabling maintenance after an upgrade.

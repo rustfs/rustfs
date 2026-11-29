@@ -563,8 +563,14 @@ impl DefaultObjectUsecase {
                     // locally may still be served by proxying the HEAD to a
                     // replication target (backlog#1675 P1-5).
                     if req.object_tag_conditions().is_none()
-                        && let Some(output) =
-                            Self::proxy_head_object_to_replication_targets(&req, &bucket, &key, &opts, input.part_number).await
+                        && let Some(output) = Box::pin(Self::proxy_head_object_to_replication_targets(
+                            &req,
+                            &bucket,
+                            &key,
+                            &opts,
+                            input.part_number,
+                        ))
+                        .await
                     {
                         let response = read_answer(&bucket, req.method(), req.headers(), output).await;
                         let result = Ok(response);
@@ -572,7 +578,8 @@ impl DefaultObjectUsecase {
                         return result;
                     }
                     if let Some(miss) = odm_miss
-                        && let Some(result) = Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss).await
+                        && let Some(result) =
+                            Box::pin(Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss)).await
                     {
                         return Self::finish_on_demand_migration_head(&mut req, &bucket, helper, result).await;
                     }
@@ -596,7 +603,7 @@ impl DefaultObjectUsecase {
                 // A latest delete marker is a local miss the source may still
                 // answer when the bucket policy says so.
                 if let Some(miss) = odm_miss
-                    && let Some(result) = Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss).await
+                    && let Some(result) = Box::pin(Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss)).await
                 {
                     return Self::finish_on_demand_migration_head(&mut req, &bucket, helper, result).await;
                 }

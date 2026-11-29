@@ -1054,7 +1054,7 @@ impl Worker {
                 *response.status_mut() = http::StatusCode::NOT_FOUND;
                 std::future::ready(Ok::<_, crate::server::EdgeError>(response))
             });
-            let service = crate::server::vector::VectorDispatch::enabled_for_test(fallback, vector);
+            let service = crate::server::vector::VectorDispatch::new(fallback, Ok(vector));
             let service = ExternalRequestContextLayer::new(false).layer(service);
             let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
             let endpoint = format!("http://{}", listener.local_addr()?);

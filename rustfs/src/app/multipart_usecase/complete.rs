@@ -319,7 +319,7 @@ impl DefaultMultipartUsecase {
                 return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
             };
 
-            match store.get_object_info(&bucket, &key, &ObjectOptions::default()).await {
+            match Box::pin(store.get_object_info(&bucket, &key, &ObjectOptions::default())).await {
                 Ok(info) => {
                     if info.delete_marker {
                         if if_match.is_some() {
@@ -483,7 +483,7 @@ impl DefaultMultipartUsecase {
                 internal_object_info_lookup_opts(get_opts(&bucket, &key, None, None, headers).await.map_err(ApiError::from)?)
             };
             origin.apply_bucket_guard(&envelope, &bucket, &mut current_opts)?;
-            match store.get_object_info(&bucket, &key, &current_opts).await {
+            match Box::pin(store.get_object_info(&bucket, &key, &current_opts)).await {
                 Ok(existing_obj_info) => {
                     validate_existing_object_lock_for_write(&object_lock_config_state, &existing_obj_info, &current_opts)?;
                     Some(Some(if quota_enabled {
@@ -516,14 +516,14 @@ impl DefaultMultipartUsecase {
         // is already gone must not re-evaluate or rewrite that decision.
         let completion_replication_decision =
             if let Some(user_defined) = upload_user_defined.as_ref().filter(|_| !origin.is_managed()) {
-                let completion_replication_decision = must_replicate_object(
+                let completion_replication_decision = Box::pin(must_replicate_object(
                     &bucket,
                     &key,
                     user_defined,
                     "".to_string(),
                     opts.delete_marker_replication_status(),
                     opts.clone(),
-                )
+                ))
                 .await;
                 let mut completion_replication_metadata = HashMap::new();
                 if completion_replication_decision.replicate_any() {
@@ -559,12 +559,15 @@ impl DefaultMultipartUsecase {
             let upload_id = upload_id.clone();
             let opts = opts.clone();
             let table_data_plane_publication_guards = table_data_plane_publication_guards;
-            async move {
+            Box::pin(async move {
                 let _origin = origin;
                 let _table_data_plane_publication_guards = table_data_plane_publication_guards;
-                let obj_info = store
-                    .clone()
-                    .complete_multipart_upload(&bucket, &key, &upload_id, uploaded_parts, &opts)
+                let obj_info =
+                    Box::pin(
+                        store
+                            .clone()
+                            .complete_multipart_upload(&bucket, &key, &upload_id, uploaded_parts, &opts),
+                    )
                     .await
                     .map_err(map_get_object_reader_error)?;
                 let _ = invalidate_object_data_cache_after_complete_multipart_success(&cache_adapter, &bucket, &key).await;
@@ -605,7 +608,13 @@ impl DefaultMultipartUsecase {
                         && decision.replicate_any()
                     {
                         warn!("need multipart replication");
-                        schedule_object_replication(obj_info.clone(), store, decision, opts.expected_bucket_incarnation_id).await;
+                        Box::pin(schedule_object_replication(
+                            obj_info.clone(),
+                            store,
+                            decision,
+                            opts.expected_bucket_incarnation_id,
+                        ))
+                        .await;
                     }
 
                     rustfs_scanner::record_dirty_usage_object_from_producer(
@@ -615,7 +624,7 @@ impl DefaultMultipartUsecase {
                     );
                 }
                 Ok::<_, S3Error>(obj_info)
-            }
+            })
         });
         let obj_info = complete_commit.await.map_err(|err| {
             S3Error::with_message(

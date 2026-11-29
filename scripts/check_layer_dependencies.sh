@@ -513,7 +513,7 @@ for my $file (@ARGV) {
         my $u = $&;
         $u =~ s/[^\n]/ /g;
         $u;
-    }ges;
+    }sge;
 
     while ($prod =~ /(?<![A-Za-z0-9_:])crate::([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)/g) {
         my $symbol = $1;
