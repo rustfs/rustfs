@@ -422,6 +422,7 @@ pub(super) fn build_oidc_http_client(
         }
     };
 
+    super::config::ensure_oidc_url_transport_security(&url).map_err(OidcHttpError::ForbiddenOutbound)?;
     if !extra_root_certs.is_empty() {
         builder = builder.tls_certs_merge(extra_root_certs.iter().cloned());
     }

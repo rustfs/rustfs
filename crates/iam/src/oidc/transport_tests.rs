@@ -125,6 +125,32 @@ fn build_oidc_http_client_rejects_forbidden_targets_without_allowlist() {
     );
 }
 
+#[tokio::test]
+async fn oidc_resolves_the_provider_directly_when_no_proxy_matches() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy listener");
+    let proxy = format!("http://{}", listener.local_addr().expect("proxy address"));
+    temp_env::async_with_vars(
+        [
+            ("HTTPS_PROXY", Some(proxy.as_str())),
+            ("https_proxy", Some(proxy.as_str())),
+            ("NO_PROXY", Some("provider.invalid")),
+            ("no_proxy", Some("provider.invalid")),
+        ],
+        async {
+            let proxy_override = OidcTransportTestOverrides::with_proxy_matcher(OutboundProxyMatcher::from_env());
+            let (client, url) =
+                build_oidc_http_client("https://provider.invalid", Some(&OutboundPolicy::default()), &[], Some(&proxy_override))
+                    .expect("build the provider client");
+            tokio::select! {
+                result = client.get(url).send() => assert!(result.expect_err("reserved .invalid domain").is_connect()),
+                _ = listener.accept() => panic!("OIDC connected to the environment proxy"),
+            }
+        },
+    )
+    .await;
+}
 #[test]
 fn build_oidc_http_client_honors_explicit_allowlist_for_loopback() {
     let no_proxy = OidcTransportTestOverrides::with_proxy_matcher(OutboundProxyMatcher::none());
@@ -151,7 +177,7 @@ fn build_oidc_http_client_honors_explicit_allowlist_for_loopback() {
 
 #[tokio::test]
 async fn oidc_nonrecoverable_dns_policy_rejection_omits_allowlist_hint() {
-    let uri = "http://metadata.internal/latest/meta-data";
+    let uri = "https://metadata.internal/latest/meta-data";
     let http_client = ReqwestHttpClient::with_policy_and_dns_resolver(
         OutboundPolicy::default(),
         Arc::new(RejectingDnsResolver {
@@ -172,7 +198,30 @@ async fn oidc_nonrecoverable_dns_policy_rejection_omits_allowlist_hint() {
 
     assert!(matches!(error, OidcHttpError::ForbiddenOutbound(_)));
     assert!(message.contains("metadata.internal"));
-    assert!(!message.contains(&format!("add http://metadata.internal to {ENV_OUTBOUND_ALLOW_ORIGINS}")));
+    assert!(!message.contains(&format!("add https://metadata.internal to {ENV_OUTBOUND_ALLOW_ORIGINS}")));
+}
+
+#[test]
+#[serial_test::serial]
+fn build_oidc_http_client_rejects_plaintext_http_for_non_loopback_by_default() {
+    temp_env::with_var(rustfs_config::oidc::ENV_IDENTITY_OPENID_ALLOW_INSECURE_TRANSPORT, None::<&str>, || {
+        let err = build_oidc_http_client("http://idp.example.com/.well-known/openid-configuration", None, &[], None)
+            .expect_err("non-loopback plaintext http:// OIDC URL must be rejected");
+        assert!(matches!(err, OidcHttpError::ForbiddenOutbound(ref msg) if msg.contains("plaintext http://")));
+
+        // Loopback http:// stays allowed when explicitly allowlisted in OutboundPolicy.
+        let policy = OutboundPolicy::from_allowed_origins("http://127.0.0.1:8080").expect("origin should parse");
+        assert!(
+            build_oidc_http_client("http://127.0.0.1:8080/.well-known/openid-configuration", Some(&policy), &[], None).is_ok()
+        );
+    });
+
+    temp_env::with_var(rustfs_config::oidc::ENV_IDENTITY_OPENID_ALLOW_INSECURE_TRANSPORT, Some("true"), || {
+        assert!(
+            build_oidc_http_client("http://idp.example.com/.well-known/openid-configuration", None, &[], None).is_ok(),
+            "explicit opt-in must permit plaintext http:// OIDC URLs"
+        );
+    });
 }
 
 #[test]
@@ -359,6 +408,7 @@ async fn oidc_https_discovery_tunnels_through_private_proxy_hostname_without_all
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn oidc_http_request_forwards_through_authenticated_private_proxy_without_leaking_credentials() {
     const PROXY_SECRET: &str = "proxy-secret-9611";
     // base64("oidc-proxy:proxy-secret-9611")
@@ -413,8 +463,7 @@ async fn oidc_http_request_forwards_through_authenticated_private_proxy_without_
         .uri("http://sso-sit.intra.kommunale.it/realms/rustfs/certs")
         .body(Vec::new())
         .expect("build proxied HTTP request");
-    let response = http_client
-        .call(request)
+    let response = with_plaintext_oidc_fixture(http_client.call(request))
         .await
         .expect("HTTP forward-proxied OIDC request should succeed");
     assert_eq!(response.status(), http::StatusCode::OK);
@@ -529,7 +578,16 @@ async fn oidc_rejected_proxy_names_proxy_and_omits_target_allowlist_hint() {
     );
 }
 
+async fn with_plaintext_oidc_fixture<F: std::future::Future>(request: F) -> F::Output {
+    temp_env::async_with_vars(
+        [(rustfs_config::oidc::ENV_IDENTITY_OPENID_ALLOW_INSECURE_TRANSPORT, Some("true"))],
+        request,
+    )
+    .await
+}
+
 #[tokio::test]
+#[serial_test::serial]
 async fn oidc_no_proxy_bypasses_proxy_and_enforces_direct_target_dns_policy() {
     let proxy_listener = match TcpListener::bind("127.0.0.1:0").await {
         Ok(listener) => listener,
@@ -573,8 +631,7 @@ async fn oidc_no_proxy_bypasses_proxy_and_enforces_direct_target_dns_policy() {
         .uri(&target_uri)
         .body(Vec::new())
         .expect("build unallowlisted NO_PROXY request");
-    let blocked_err = unallowlisted_client
-        .call(blocked_req)
+    let blocked_err = with_plaintext_oidc_fixture(unallowlisted_client.call(blocked_req))
         .await
         .expect_err("NO_PROXY direct target with private/loopback DNS must be blocked when unallowlisted");
     assert!(matches!(blocked_err, OidcHttpError::ForbiddenOutbound(_)));
@@ -595,8 +652,7 @@ async fn oidc_no_proxy_bypasses_proxy_and_enforces_direct_target_dns_policy() {
         .uri(&target_uri)
         .body(Vec::new())
         .expect("build allowlisted NO_PROXY request");
-    let response = allowlisted_client
-        .call(allowed_req)
+    let response = with_plaintext_oidc_fixture(allowlisted_client.call(allowed_req))
         .await
         .expect("allowlisted NO_PROXY target should connect directly");
     assert_eq!(response.status(), http::StatusCode::OK);
