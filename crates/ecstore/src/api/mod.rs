@@ -836,3 +836,20 @@ pub mod tier {
         };
     }
 }
+
+#[cfg(feature = "dst")]
+pub mod dst {
+    pub use crate::disk::dst_sim::{DstSimDisk, DstSimSetFixture, dst_object_options, make_dst_sim_set_disks};
+    pub use crate::disk::format::{DistributionAlgoVersion, FormatBackend, FormatErasureV3, FormatErasureVersion, FormatV3};
+    pub use crate::disk::{
+        CHECK_PART_DISK_NOT_FOUND, CHECK_PART_FILE_CORRUPT, CHECK_PART_FILE_NOT_FOUND, CHECK_PART_SUCCESS, CHECK_PART_UNKNOWN,
+        CHECK_PART_VOLUME_NOT_FOUND,
+    };
+    pub use crate::store::init_format::{load_format_erasure, save_format_file};
+    pub use rustfs_dst_faults::crash::{CrashPoint, CrashRegistry};
+    pub use rustfs_dst_runtime::{
+        disk::{CrashSemantics, DiskError as SimDiskError, DiskFaultConfig, DiskIo, SimDiskIo},
+        rng::{RngSource, SimRng},
+    };
+    pub use rustfs_heal_contracts::heal_channel::{DriveState, HealOpts, HealScanMode};
+}

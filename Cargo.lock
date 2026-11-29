@@ -12010,6 +12010,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustfs-dst-faults"
+version = "0.1.0"
+dependencies = [
+ "rustfs-dst-runtime",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tracing",
+]
+
+[[package]]
+name = "rustfs-dst-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "rand 0.9.5",
+ "rand_chacha 0.9.0",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "rustfs-ecstore"
 version = "1.0.5"
 dependencies = [
@@ -12075,6 +12101,8 @@ dependencies = [
  "rustfs-credentials",
  "rustfs-crypto",
  "rustfs-data-usage",
+ "rustfs-dst-faults",
+ "rustfs-dst-runtime",
  "rustfs-erasure-codec",
  "rustfs-filemeta",
  "rustfs-gateway-types",

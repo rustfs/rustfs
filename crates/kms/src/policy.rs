@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Operation execution policy for external KMS backend calls.
+#![cfg_attr(not(feature = "vault"), allow(dead_code))]
 //!
 //! Vault-backed operations leave the process boundary, so every call needs a
 //! per-attempt timeout, a total operation deadline, and classification-driven
@@ -100,6 +101,7 @@ pub(crate) enum ErrorClass {
 /// page from an intermediate load balancer). Everything that is not throttling,
 /// a recoverable 5xx, or a connection-level failure is fatal; in particular
 /// 400/401/403/404 must never be retried.
+#[cfg(feature = "vault")]
 pub(crate) fn classify_vaultrs(error: &vaultrs::error::ClientError) -> ErrorClass {
     use rustify::errors::ClientError as RestError;
     use vaultrs::error::ClientError;
@@ -145,6 +147,7 @@ impl AttemptError {
     /// Classification reads the raw error before `map` consumes it, so call
     /// sites keep their site-specific error mapping (404 to key-not-found and
     /// so on) without losing the status code the retry decision needs.
+    #[cfg(feature = "vault")]
     pub(crate) fn from_vaultrs(
         error: vaultrs::error::ClientError,
         map: impl FnOnce(vaultrs::error::ClientError) -> KmsError,
@@ -1811,6 +1814,7 @@ mod tests {
         assert_eq!(policy.max_attempts, in_range.retry_attempts);
     }
 
+    #[cfg(feature = "vault")]
     #[test]
     fn classify_vaultrs_matrix() {
         use rustify::errors::ClientError as RestError;

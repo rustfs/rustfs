@@ -16,6 +16,8 @@
 
 pub(crate) mod cleanup_runtime;
 pub mod disk_store;
+#[cfg(feature = "dst")]
+pub mod dst_sim;
 pub mod endpoint;
 pub mod error;
 pub mod error_conv;
@@ -357,6 +359,8 @@ pub struct MmapCopyStageMetrics {
 pub enum Disk {
     Local(Box<LocalDiskWrapper>),
     Remote(Box<RemoteDisk>),
+    #[cfg(feature = "dst")]
+    Sim(Box<dst_sim::DstSimDisk>),
 }
 
 impl Disk {
@@ -365,6 +369,8 @@ impl Disk {
         match self {
             Self::Local(disk) => disk.read_file(volume, path).await,
             Self::Remote(disk) => disk.read_format_control(volume, path).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.read_file(volume, path).await,
         }
     }
 
@@ -373,6 +379,8 @@ impl Disk {
         match self {
             Self::Local(disk) => Some(disk.physical_admission()),
             Self::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => None,
         }
     }
 
@@ -381,6 +389,8 @@ impl Disk {
         match self {
             Self::Local(disk) => disk.get_disk().is_plain_orphan_data_dir(volume, path).await,
             Self::Remote(disk) => disk.is_plain_orphan_data_dir(volume, path).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Ok(true),
         }
     }
 
@@ -397,6 +407,11 @@ impl Disk {
                     .await
             }
             Self::Remote(disk) => {
+                let _owner = namespace_owner;
+                disk.delete_versions(volume, versions, opts).await
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
                 let _owner = namespace_owner;
                 disk.delete_versions(volume, versions, opts).await
             }
@@ -423,6 +438,11 @@ impl Disk {
                     .await
             }
             Self::Remote(disk) => {
+                let _owner = namespace_owner;
+                disk.delete_versions_recoverable(volume, versions, opts).await
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
                 let _owner = namespace_owner;
                 disk.delete_versions_recoverable(volume, versions, opts).await
             }
@@ -455,6 +475,12 @@ impl Disk {
                 disk.settle_delete_transaction(volume, object, transaction, expected_fingerprint, action)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                let _owner = namespace_owner;
+                disk.settle_delete_transaction(volume, object, transaction, expected_fingerprint, action)
+                    .await
+            }
         }
     }
 
@@ -462,6 +488,8 @@ impl Disk {
         match self {
             Self::Local(disk) => disk.has_clean_active_multipart_source(upload_or_part_path, part_path),
             Self::Remote(_) => false,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => false,
         }
     }
 
@@ -474,6 +502,8 @@ impl Disk {
         match self {
             Self::Local(disk) => disk.has_active_multipart_source_matching(upload_path, expected_data_dir, expected_mod_time),
             Self::Remote(_) => false,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => false,
         }
     }
 
@@ -498,6 +528,8 @@ impl Disk {
                     .await
             }
             Self::Remote(_) => Ok(None),
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Ok(None),
         }
     }
 
@@ -526,6 +558,8 @@ impl Disk {
                 .await
             }
             Self::Remote(_) => Ok(false),
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Ok(false),
         }
     }
 
@@ -552,6 +586,12 @@ impl Disk {
                 disk.delete_version_recoverable(volume, path, fi, force_del_marker, opts)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                let _owner = namespace_owner;
+                disk.delete_version_recoverable(volume, path, fi, force_del_marker, opts)
+                    .await
+            }
         }
     }
     pub(crate) async fn set_disk_id_state(&self, id: Option<Uuid>) -> Result<()> {
@@ -561,6 +601,8 @@ impl Disk {
                 Ok(())
             }
             Disk::Remote(remote_disk) => remote_disk.set_disk_id(id).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.set_disk_id(id).await,
         }
     }
 
@@ -568,6 +610,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => Some(local_disk.health_tracker_epoch_for_reconnect()),
             Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -587,6 +631,11 @@ impl Disk {
                 let _owner = namespace_owner;
                 disk.delete_versions_guarded_recoverable(volume, versions, opts).await
             }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                let _owner = namespace_owner;
+                disk.delete_versions_guarded_recoverable(volume, versions, opts).await
+            }
         }
     }
 
@@ -594,6 +643,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.get_current_disk_id().await,
             Disk::Remote(remote_disk) => remote_disk.get_disk_id().await.ok().flatten(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.get_disk_id().await.ok().flatten(),
         }
     }
 }
@@ -608,6 +659,8 @@ impl DiskAPI for Disk {
         match self {
             Self::Local(disk) => disk.list_multipart_index_roots(bucket, marker).await,
             Self::Remote(disk) => disk.list_multipart_index_roots(bucket, marker).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.list_multipart_index_roots(bucket, marker).await,
         }
     }
 
@@ -615,6 +668,8 @@ impl DiskAPI for Disk {
         match self {
             Self::Local(disk) => disk.supports_guarded_delete_versions().await,
             Self::Remote(disk) => disk.supports_guarded_delete_versions().await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.supports_guarded_delete_versions().await,
         }
     }
     async fn delete_versions_guarded_recoverable(
@@ -646,12 +701,16 @@ impl DiskAPI for Disk {
         match self {
             Self::Local(disk) => disk.delete_versions_recoverable(volume, versions, opts).await,
             Self::Remote(disk) => disk.delete_versions_recoverable(volume, versions, opts).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.delete_versions_recoverable(volume, versions, opts).await,
         }
     }
     async fn has_delete_transaction_evidence(&self, volume: &str, object: &str) -> Result<bool> {
         match self {
             Self::Local(disk) => disk.has_delete_transaction_evidence(volume, object).await,
             Self::Remote(disk) => disk.has_delete_transaction_evidence(volume, object).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.has_delete_transaction_evidence(volume, object).await,
         }
     }
     async fn discover_delete_transactions_bounded(
@@ -663,6 +722,8 @@ impl DiskAPI for Disk {
         match self {
             Self::Local(disk) => disk.discover_delete_transactions_bounded(volume, object, max_entries).await,
             Self::Remote(disk) => disk.discover_delete_transactions_bounded(volume, object, max_entries).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.discover_delete_transactions_bounded(volume, object, max_entries).await,
         }
     }
     async fn discover_delete_transactions(
@@ -675,6 +736,8 @@ impl DiskAPI for Disk {
         match self {
             Self::Local(disk) => disk.discover_delete_transactions(volume, object, cursor, limit).await,
             Self::Remote(disk) => disk.discover_delete_transactions(volume, object, cursor, limit).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.discover_delete_transactions(volume, object, cursor, limit).await,
         }
     }
     async fn settle_delete_transaction_bounded(
@@ -686,6 +749,8 @@ impl DiskAPI for Disk {
         match self {
             Self::Local(disk) => disk.settle_delete_transaction_bounded(volume, request, namespace_owner).await,
             Self::Remote(disk) => disk.settle_delete_transaction_bounded(volume, request, namespace_owner).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.settle_delete_transaction_bounded(volume, request, namespace_owner).await,
         }
     }
     async fn inspect_delete_transaction_bounded(
@@ -704,6 +769,11 @@ impl DiskAPI for Disk {
                 disk.inspect_delete_transaction_bounded(volume, object, transaction, max_entries)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                disk.inspect_delete_transaction_bounded(volume, object, transaction, max_entries)
+                    .await
+            }
         }
     }
     async fn inspect_delete_transaction(
@@ -715,6 +785,8 @@ impl DiskAPI for Disk {
         match self {
             Self::Local(disk) => disk.inspect_delete_transaction(volume, object, transaction).await,
             Self::Remote(disk) => disk.inspect_delete_transaction(volume, object, transaction).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.inspect_delete_transaction(volume, object, transaction).await,
         }
     }
     async fn settle_delete_transaction(
@@ -734,12 +806,19 @@ impl DiskAPI for Disk {
                 disk.settle_delete_transaction(volume, object, transaction, expected_fingerprint, action)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                disk.settle_delete_transaction(volume, object, transaction, expected_fingerprint, action)
+                    .await
+            }
         }
     }
     fn to_string(&self) -> String {
         match self {
             Disk::Local(local_disk) => local_disk.to_string(),
             Disk::Remote(remote_disk) => remote_disk.to_string(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.to_string(),
         }
     }
 
@@ -747,6 +826,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.is_online().await,
             Disk::Remote(remote_disk) => remote_disk.is_online().await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.is_online().await,
         }
     }
 
@@ -754,6 +835,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.is_local(),
             Disk::Remote(remote_disk) => remote_disk.is_local(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.is_local(),
         }
     }
 
@@ -761,6 +844,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.host_name(),
             Disk::Remote(remote_disk) => remote_disk.host_name(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.host_name(),
         }
     }
 
@@ -768,6 +853,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.endpoint(),
             Disk::Remote(remote_disk) => remote_disk.endpoint(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.endpoint(),
         }
     }
 
@@ -775,6 +862,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.close().await,
             Disk::Remote(remote_disk) => remote_disk.close().await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.close().await,
         }
     }
 
@@ -782,6 +871,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.get_disk_id().await,
             Disk::Remote(remote_disk) => remote_disk.get_disk_id().await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.get_disk_id().await,
         }
     }
 
@@ -789,6 +880,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.set_disk_id(id).await,
             Disk::Remote(remote_disk) => remote_disk.set_disk_id(id).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.set_disk_id(id).await,
         }
     }
 
@@ -796,6 +889,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.path(),
             Disk::Remote(remote_disk) => remote_disk.path(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.path(),
         }
     }
 
@@ -803,6 +898,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.get_disk_location(),
             Disk::Remote(remote_disk) => remote_disk.get_disk_location(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.get_disk_location(),
         }
     }
 
@@ -810,6 +907,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.bucket_creation_witness(volume).await,
             Disk::Remote(_) => Ok(None),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => Ok(None),
         }
     }
 
@@ -818,6 +917,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.make_volume(volume).await,
             Disk::Remote(remote_disk) => remote_disk.make_volume(volume).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.make_volume(volume).await,
         }
     }
 
@@ -826,6 +927,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.make_volumes(volumes).await,
             Disk::Remote(remote_disk) => remote_disk.make_volumes(volumes).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.make_volumes(volumes).await,
         }
     }
 
@@ -834,6 +937,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.list_volumes().await,
             Disk::Remote(remote_disk) => remote_disk.list_volumes().await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.list_volumes().await,
         }
     }
 
@@ -841,6 +946,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.stat_volume(volume).await,
             Disk::Remote(remote_disk) => remote_disk.stat_volume(volume).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.stat_volume(volume).await,
         }
     }
 
@@ -849,6 +956,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.delete_volume(volume, force_delete).await,
             Disk::Remote(remote_disk) => remote_disk.delete_volume(volume, force_delete).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.delete_volume(volume, force_delete).await,
         }
     }
 
@@ -857,6 +966,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.walk_dir(opts, wr).await,
             Disk::Remote(remote_disk) => remote_disk.walk_dir(opts, wr).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.walk_dir(opts, wr).await,
         }
     }
 
@@ -880,6 +991,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.delete_version(volume, path, fi, force_del_marker, opts).await,
             Disk::Remote(remote_disk) => remote_disk.delete_version(volume, path, fi, force_del_marker, opts).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.delete_version(volume, path, fi, force_del_marker, opts).await,
         }
     }
 
@@ -888,6 +1001,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.delete_versions(volume, versions, opts).await,
             Disk::Remote(remote_disk) => remote_disk.delete_versions(volume, versions, opts).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.delete_versions(volume, versions, opts).await,
         }
     }
 
@@ -896,6 +1011,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.delete_paths(volume, paths).await,
             Disk::Remote(remote_disk) => remote_disk.delete_paths(volume, paths).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.delete_paths(volume, paths).await,
         }
     }
 
@@ -903,6 +1020,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.acquire_snapshot_lease(volume, path).await,
             Disk::Remote(remote_disk) => remote_disk.acquire_snapshot_lease(volume, path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.acquire_snapshot_lease(volume, path).await,
         }
     }
 
@@ -910,6 +1029,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.release_snapshot_lease(volume, path, token).await,
             Disk::Remote(remote_disk) => remote_disk.release_snapshot_lease(volume, path, token).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.release_snapshot_lease(volume, path, token).await,
         }
     }
 
@@ -917,6 +1038,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.renew_snapshot_lease(volume, path, token).await,
             Disk::Remote(remote_disk) => remote_disk.renew_snapshot_lease(volume, path, token).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.renew_snapshot_lease(volume, path, token).await,
         }
     }
 
@@ -924,6 +1047,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.delete_data_dir(volume, path, opts).await,
             Disk::Remote(remote_disk) => remote_disk.delete_data_dir(volume, path, opts).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.delete_data_dir(volume, path, opts).await,
         }
     }
 
@@ -932,6 +1057,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.write_metadata(_org_volume, volume, path, fi).await,
             Disk::Remote(remote_disk) => remote_disk.write_metadata(_org_volume, volume, path, fi).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.write_metadata(_org_volume, volume, path, fi).await,
         }
     }
 
@@ -940,6 +1067,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.update_metadata(volume, path, fi, opts).await,
             Disk::Remote(remote_disk) => remote_disk.update_metadata(volume, path, fi, opts).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.update_metadata(volume, path, fi, opts).await,
         }
     }
 
@@ -957,6 +1086,8 @@ impl DiskAPI for Disk {
             match self {
                 Disk::Local(local_disk) => local_disk.read_version(_org_volume, volume, path, version_id, opts).await,
                 Disk::Remote(remote_disk) => remote_disk.read_version(_org_volume, volume, path, version_id, opts).await,
+                #[cfg(feature = "dst")]
+                Disk::Sim(sim_disk) => sim_disk.read_version(_org_volume, volume, path, version_id, opts).await,
             }
         };
         #[cfg(feature = "diagnostic-read-version-caller")]
@@ -974,6 +1105,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.batch_read_version(req).await,
             Disk::Remote(remote_disk) => remote_disk.batch_read_version(req).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.batch_read_version(req).await,
         }
     }
 
@@ -982,6 +1115,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_xl(volume, path, read_data).await,
             Disk::Remote(remote_disk) => remote_disk.read_xl(volume, path, read_data).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_xl(volume, path, read_data).await,
         }
     }
 
@@ -1015,6 +1150,11 @@ impl DiskAPI for Disk {
                 disk.rename_data_with_pool_meta_cas(src_volume, src_path, fi, dst_volume, dst_path)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Disk::Sim(disk) => {
+                disk.rename_data_with_pool_meta_cas(src_volume, src_path, fi, dst_volume, dst_path)
+                    .await
+            }
         }
     }
 
@@ -1022,6 +1162,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(disk) => disk.undo_pool_meta_write(volume, path, fi, opts).await,
             Disk::Remote(disk) => disk.undo_pool_meta_write(volume, path, fi, opts).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(disk) => disk.undo_pool_meta_write(volume, path, fi, opts).await,
         }
     }
 
@@ -1032,6 +1174,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(disk) => disk.recover_multipart_source(request).await,
             Disk::Remote(disk) => disk.recover_multipart_source(request).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(disk) => disk.recover_multipart_source(request).await,
         }
     }
 
@@ -1039,6 +1183,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(disk) => disk.pool_meta_native_recovery(request).await,
             Disk::Remote(disk) => disk.pool_meta_native_recovery(request).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(disk) => disk.pool_meta_native_recovery(request).await,
         }
     }
 
@@ -1047,6 +1193,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.list_dir(_origvolume, volume, dir_path, count).await,
             Disk::Remote(remote_disk) => remote_disk.list_dir(_origvolume, volume, dir_path, count).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.list_dir(_origvolume, volume, dir_path, count).await,
         }
     }
 
@@ -1055,6 +1203,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_file(volume, path).await,
             Disk::Remote(remote_disk) => remote_disk.read_file(volume, path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_file(volume, path).await,
         }
     }
 
@@ -1063,6 +1213,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_file_stream(volume, path, offset, length).await,
             Disk::Remote(remote_disk) => remote_disk.read_file_stream(volume, path, offset, length).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_file_stream(volume, path, offset, length).await,
         }
     }
 
@@ -1076,6 +1228,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(_) => Ok(None),
             Disk::Remote(remote_disk) => remote_disk.read_file_stream_chunks(volume, path, offset, length).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => Ok(None),
         }
     }
 
@@ -1084,6 +1238,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_file_mmap_copy(volume, path, offset, length).await,
             Disk::Remote(remote_disk) => remote_disk.read_file_mmap_copy(volume, path, offset, length).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_file_mmap_copy(volume, path, offset, length).await,
         }
     }
 
@@ -1102,6 +1258,8 @@ impl DiskAPI for Disk {
                     .await
             }
             Disk::Remote(remote_disk) => remote_disk.read_file_mmap_copy(volume, path, offset, length).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_file_mmap_copy(volume, path, offset, length).await,
         }
     }
 
@@ -1110,6 +1268,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.append_file(volume, path).await,
             Disk::Remote(remote_disk) => remote_disk.append_file(volume, path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.append_file(volume, path).await,
         }
     }
 
@@ -1118,6 +1278,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.create_file(_origvolume, volume, path, _file_size).await,
             Disk::Remote(remote_disk) => remote_disk.create_file(_origvolume, volume, path, _file_size).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.create_file(_origvolume, volume, path, _file_size).await,
         }
     }
 
@@ -1126,6 +1288,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.rename_file(src_volume, src_path, dst_volume, dst_path).await,
             Disk::Remote(remote_disk) => remote_disk.rename_file(src_volume, src_path, dst_volume, dst_path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.rename_file(src_volume, src_path, dst_volume, dst_path).await,
         }
     }
 
@@ -1134,6 +1298,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_parts(bucket, paths).await,
             Disk::Remote(remote_disk) => remote_disk.read_parts(bucket, paths).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_parts(bucket, paths).await,
         }
     }
 
@@ -1141,6 +1307,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(disk) => disk.rename_file_durable(src_volume, src_path, dst_volume, dst_path).await,
             Disk::Remote(disk) => disk.rename_file_durable(src_volume, src_path, dst_volume, dst_path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(disk) => disk.rename_file_durable(src_volume, src_path, dst_volume, dst_path).await,
         }
     }
 
@@ -1153,6 +1321,8 @@ impl DiskAPI for Disk {
                     .rename_part(src_volume, src_path, dst_volume, dst_path, meta)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.rename_part(src_volume, src_path, dst_volume, dst_path, meta).await,
         }
     }
 
@@ -1175,6 +1345,12 @@ impl DiskAPI for Disk {
                     .prepare_part_transaction(src_volume, src_path, dst_volume, dst_path, meta)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => {
+                sim_disk
+                    .prepare_part_transaction(src_volume, src_path, dst_volume, dst_path, meta)
+                    .await
+            }
         }
     }
 
@@ -1182,6 +1358,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.settle_part_transaction(volume, path, action).await,
             Disk::Remote(remote_disk) => remote_disk.settle_part_transaction(volume, path, action).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.settle_part_transaction(volume, path, action).await,
         }
     }
 
@@ -1196,6 +1374,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.delete(volume, path, opt).await,
             Disk::Remote(remote_disk) => remote_disk.delete(volume, path, opt).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.delete(volume, path, opt).await,
         }
     }
 
@@ -1204,6 +1384,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.verify_file(volume, path, fi).await,
             Disk::Remote(remote_disk) => remote_disk.verify_file(volume, path, fi).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.verify_file(volume, path, fi).await,
         }
     }
 
@@ -1212,6 +1394,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.check_parts(volume, path, fi).await,
             Disk::Remote(remote_disk) => remote_disk.check_parts(volume, path, fi).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.check_parts(volume, path, fi).await,
         }
     }
 
@@ -1220,6 +1404,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_multiple(req).await,
             Disk::Remote(remote_disk) => remote_disk.read_multiple(req).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_multiple(req).await,
         }
     }
 
@@ -1228,6 +1414,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.write_all(volume, path, data).await,
             Disk::Remote(remote_disk) => remote_disk.write_all(volume, path, data).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.write_all(volume, path, data).await,
         }
     }
 
@@ -1235,6 +1423,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.write_format_control(path, data).await,
             Disk::Remote(remote_disk) => remote_disk.write_format_control(path, data).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.write_format_control(path, data).await,
         }
     }
 
@@ -1248,6 +1438,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.compare_and_update_file(volume, path, expected, replacement).await,
             Disk::Remote(remote_disk) => remote_disk.compare_and_update_file(volume, path, expected, replacement).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.compare_and_update_file(volume, path, expected, replacement).await,
         }
     }
 
@@ -1255,6 +1447,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.has_replacement_mount_lease(),
             Disk::Remote(remote_disk) => remote_disk.has_replacement_mount_lease(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.has_replacement_mount_lease(),
         }
     }
 
@@ -1263,6 +1457,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_all(volume, path).await,
             Disk::Remote(remote_disk) => remote_disk.read_all(volume, path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_all(volume, path).await,
         }
     }
 
@@ -1271,6 +1467,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.disk_info(opts).await,
             Disk::Remote(remote_disk) => remote_disk.disk_info(opts).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.disk_info(opts).await,
         }
     }
 
@@ -1278,6 +1476,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.start_scan(),
             Disk::Remote(remote_disk) => remote_disk.start_scan(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.start_scan(),
         }
     }
 
@@ -1285,6 +1485,8 @@ impl DiskAPI for Disk {
         match self {
             Disk::Local(local_disk) => local_disk.read_metadata(volume, path).await,
             Disk::Remote(remote_disk) => remote_disk.read_metadata(volume, path).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.read_metadata(volume, path).await,
         }
     }
 }
@@ -1309,6 +1511,11 @@ impl Disk {
                     .delete_with_scanner_publication_lease(volume, path, opts, scanner_publication_lease_token)
                     .await
             }
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => {
+                let _ = (scanner_publication_lease_token, external_guard);
+                sim_disk.delete(volume, path, opts).await
+            }
         }
     }
 
@@ -1332,6 +1539,12 @@ impl Disk {
                 drop(namespace_owner);
                 result
             }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                let result = disk.delete_version(volume, path, fi, force_del_marker, opts).await;
+                drop(namespace_owner);
+                result
+            }
         }
     }
 
@@ -1345,6 +1558,12 @@ impl Disk {
         match self {
             Self::Local(disk) => disk.delete_with_namespace_owner(volume, path, opts, namespace_owner).await,
             Self::Remote(disk) => {
+                let result = disk.delete(volume, path, opts).await;
+                drop(namespace_owner);
+                result
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
                 let result = disk.delete(volume, path, opts).await;
                 drop(namespace_owner);
                 result
@@ -1368,6 +1587,11 @@ impl Disk {
                     .await
             }
             Self::Remote(disk) => disk.delete_version(volume, path, fi, false, opts).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => {
+                let _owner = namespace_owner;
+                disk.delete_version(volume, path, fi, false, opts).await
+            }
         }
     }
 
@@ -1408,6 +1632,15 @@ impl Disk {
                 remote_disk
                     .rename_data_observed(src_volume, src_path, fi, dst_volume, dst_path, guards)
                     .await
+            }
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => {
+                let _guards = guards;
+                RenameDataObservation::unknown(
+                    sim_disk
+                        .rename_data(src_volume, src_path, fi.clone(), dst_volume, dst_path)
+                        .await,
+                )
             }
         }
     }
@@ -1462,6 +1695,13 @@ impl Disk {
                     )
                     .await
             }
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => {
+                let _ = (scanner_publication_lease_token, external_guard);
+                sim_disk
+                    .rename_data(src_volume, src_path, fi.clone(), dst_volume, dst_path)
+                    .await
+            }
         }
     }
 }
@@ -1474,6 +1714,8 @@ impl Disk {
         match self {
             Disk::Local(_) => Ok(None),
             Disk::Remote(remote_disk) => remote_disk.ns_scanner_progress_capability().await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => Ok(None),
         }
     }
 
@@ -1481,6 +1723,8 @@ impl Disk {
         match self {
             Disk::Local(_) => Ok(None),
             Disk::Remote(remote_disk) => remote_disk.ns_scanner_server_epoch().await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => Ok(None),
         }
     }
 
@@ -1488,6 +1732,8 @@ impl Disk {
         match self {
             Disk::Remote(remote_disk) => remote_disk.open_ns_scanner_stream(request).await,
             Disk::Local(_) => Err(Error::other("namespace scanner stream requires a remote disk")),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => Err(Error::other("namespace scanner stream requires a remote disk")),
         }
     }
 
@@ -1495,6 +1741,14 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.runtime_state(),
             Disk::Remote(remote_disk) => remote_disk.runtime_state(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => {
+                if sim_disk.sim().is_offline() {
+                    RuntimeDriveHealthState::Offline
+                } else {
+                    RuntimeDriveHealthState::Online
+                }
+            }
         }
     }
 
@@ -1502,6 +1756,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.is_faulty(),
             Disk::Remote(remote_disk) => remote_disk.is_faulty(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => false,
         }
     }
 
@@ -1511,6 +1767,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => Some(local_disk.retirement_token()),
             Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1518,6 +1776,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.offline_duration_secs(),
             Disk::Remote(remote_disk) => remote_disk.offline_duration_secs(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1525,6 +1785,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.last_capacity_snapshot(),
             Disk::Remote(remote_disk) => remote_disk.last_capacity_snapshot(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1532,6 +1794,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => Some(local_disk.metrics_snapshot()),
             Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1540,6 +1804,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.health_check_enabled_for_test(),
             Disk::Remote(remote_disk) => remote_disk.health_check_enabled_for_test(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => false,
         }
     }
 
@@ -1547,6 +1813,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.record_capacity_probe(total, used, free),
             Disk::Remote(remote_disk) => remote_disk.record_capacity_probe(total, used, free),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => {}
         }
     }
 
@@ -1555,6 +1823,10 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.force_runtime_state_for_test(state),
             Disk::Remote(remote_disk) => remote_disk.force_runtime_state_for_test(state),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => {
+                sim_disk.set_offline(matches!(state, RuntimeDriveHealthState::Offline));
+            }
         }
     }
 
@@ -1563,6 +1835,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.force_offline_for_test(),
             Disk::Remote(remote_disk) => remote_disk.force_offline_for_test(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.set_offline(true),
         }
     }
 }
@@ -1586,6 +1860,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.reset_health_for_store_init_retry(),
             Disk::Remote(remote_disk) => remote_disk.reset_health_for_store_init_retry(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => {}
         }
     }
 
@@ -1596,6 +1872,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.enable_health_check(),
             Disk::Remote(remote_disk) => remote_disk.enable_health_check(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => {}
         }
     }
 
@@ -1605,6 +1883,8 @@ impl Disk {
         match self {
             Disk::Local(w) => Some(w.get_object_path_if_local(volume, path)),
             Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1617,6 +1897,8 @@ impl Disk {
         match self {
             Disk::Local(w) => Some(w.get_object_path_for_io(volume, path)),
             Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1624,6 +1906,8 @@ impl Disk {
         match self {
             Disk::Local(w) => Some(w.get_bucket_path_for_io(volume)),
             Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1634,6 +1918,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.replacement_mount_lease_root(),
             Disk::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
         }
     }
 
@@ -1643,6 +1929,8 @@ impl Disk {
         match self {
             Self::Local(disk) => disk.get_disk().replacement_mount(mount_roots),
             Self::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => None,
         }
     }
 
@@ -1650,6 +1938,8 @@ impl Disk {
         match self {
             Self::Local(disk) => disk.get_disk().acquire_replacement_execution_lease().await,
             Self::Remote(_) => Err(DiskError::other("replacement execution requires a local target")),
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Err(DiskError::other("replacement execution requires a local target")),
         }
     }
 
