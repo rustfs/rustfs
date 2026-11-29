@@ -107,7 +107,11 @@ impl MetricSubsystem {
     }
 
     /// Get the formatted metric name format string
-    pub fn as_str(&self) -> Cow<'_, str> {
+    pub fn as_str(&self) -> String {
+        self.as_metric_str().into_owned()
+    }
+
+    pub(crate) fn as_metric_str(&self) -> Cow<'_, str> {
         match self {
             Self::ApiRequests => Cow::Borrowed("api_requests"),
             Self::BucketApi => Cow::Borrowed("bucket_api"),

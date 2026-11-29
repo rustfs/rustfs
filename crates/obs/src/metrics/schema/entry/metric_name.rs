@@ -444,7 +444,11 @@ pub enum MetricName {
 }
 
 impl MetricName {
-    pub fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> String {
+        self.as_metric_str().to_string()
+    }
+
+    pub(crate) fn as_metric_str(&self) -> &str {
         match self {
             Self::AuthTotal => "auth_total",
             Self::CanceledTotal => "canceled_total",
