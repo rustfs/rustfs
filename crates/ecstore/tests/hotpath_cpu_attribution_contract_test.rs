@@ -49,6 +49,8 @@ fn inherent_hotpath_measurements_have_cpu_attribution_types() {
         "encode_data_bytes_mut",
         "decode_data",
         "decode_data_and_parity",
+        "decode_data_with_reconstruction_verification",
+        "decode_data_with_reconstruction_verification_for_lockstep",
     ] {
         assert_measured_as(ERASURE, "Erasure", function);
     }
