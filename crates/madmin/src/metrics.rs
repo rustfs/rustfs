@@ -281,10 +281,6 @@ impl ScannerMaintenanceControlSnapshot {
             self.primary_control = other.primary_control.clone();
         }
 
-        if other.sources.is_empty() {
-            return;
-        }
-
         for source in other.sources.iter() {
             if let Some(existing) = self.sources.iter_mut().find(|existing| existing.source == source.source) {
                 existing.merge(source);
@@ -436,9 +432,6 @@ impl ScannerReplicationRepairSnapshot {
 }
 
 fn merge_source_work_snapshots(target: &mut Vec<ScannerSourceWorkSnapshot>, source: &[ScannerSourceWorkSnapshot]) {
-    if source.is_empty() {
-        return;
-    }
     for work in source {
         if let Some(existing) = target.iter_mut().find(|existing| existing.source == work.source) {
             existing.merge(work);
@@ -453,9 +446,6 @@ fn merge_replication_repair_snapshots(
     target: &mut Vec<ScannerReplicationRepairSnapshot>,
     source: &[ScannerReplicationRepairSnapshot],
 ) {
-    if source.is_empty() {
-        return;
-    }
     for repair in source {
         if let Some(existing) = target
             .iter_mut()
@@ -1058,21 +1048,19 @@ impl ScannerMetrics {
             }
         }
 
-        if !other.partial_cycles_by_source.is_empty() {
-            for source in other.partial_cycles_by_source.iter() {
-                if let Some(existing) = self
-                    .partial_cycles_by_source
-                    .iter_mut()
-                    .find(|existing| existing.source == source.source)
-                {
-                    existing.cycles += source.cycles;
-                } else {
-                    self.partial_cycles_by_source.push(source.clone());
-                }
+        for source in other.partial_cycles_by_source.iter() {
+            if let Some(existing) = self
+                .partial_cycles_by_source
+                .iter_mut()
+                .find(|existing| existing.source == source.source)
+            {
+                existing.cycles += source.cycles;
+            } else {
+                self.partial_cycles_by_source.push(source.clone());
             }
-            self.partial_cycles_by_source
-                .sort_by(|left, right| left.source.cmp(&right.source));
         }
+        self.partial_cycles_by_source
+            .sort_by(|left, right| left.source.cmp(&right.source));
 
         self.active_paths.extend(other.active_paths.iter().cloned());
 
@@ -2276,6 +2264,35 @@ mod tests {
                 ScannerSourceCycleSnapshot {
                     source: "usage".to_string(),
                     cycles: 3,
+                },
+            ]
+        );
+
+        let mut enum_order = ScannerMetrics {
+            collected_at,
+            partial_cycles_by_source: vec![
+                ScannerSourceCycleSnapshot {
+                    source: "usage".to_string(),
+                    cycles: 2,
+                },
+                ScannerSourceCycleSnapshot {
+                    source: "lifecycle".to_string(),
+                    cycles: 1,
+                },
+            ],
+            ..Default::default()
+        };
+        enum_order.merge(&ScannerMetrics::default());
+        assert_eq!(
+            enum_order.partial_cycles_by_source,
+            vec![
+                ScannerSourceCycleSnapshot {
+                    source: "lifecycle".to_string(),
+                    cycles: 1,
+                },
+                ScannerSourceCycleSnapshot {
+                    source: "usage".to_string(),
+                    cycles: 2,
                 },
             ]
         );
