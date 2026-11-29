@@ -368,12 +368,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         DECOMMISSION,
         RouteRiskLevel::High,
     ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/pools/preflight",
-        DECOMMISSION,
-        RouteRiskLevel::High,
-    ),
+    admin(HttpMethod::Post, "/rustfs/admin/v3/pools/preflight", DECOMMISSION, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v3/pools/reload", DECOMMISSION, RouteRiskLevel::High),
     admin(
         HttpMethod::Get,

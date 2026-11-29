@@ -269,6 +269,24 @@ pub struct InstanceContext {
     endpoints: ArcSwapOption<EndpointServerPools>,
     /// Monotonic topology generation counter incremented on each live hot-reload.
     topology_generation: AtomicU64,
+    /// Weak pointer to the currently active `ECStore` generation for this
+    /// instance context, updated on startup and on every live hot-reload so
+    /// long-lived background subsystems resolve the live generation without
+    /// pinning retired `ECStore` generations in memory.
+    live_store: std::sync::RwLock<std::sync::Weak<crate::store::ECStore>>,
+    /// Weak registry of external `DynamicECStoreHandle` cells eagerly rebound
+    /// to each newly published `ECStore` generation at cutover so retired
+    /// generations are released immediately even when subsystems are idle.
+    rebindable_store_cells: std::sync::Mutex<Vec<std::sync::Weak<std::sync::RwLock<Arc<crate::store::ECStore>>>>>,
+    /// Raw pointer address of the currently active `ECStore` generation (0 before
+    /// publication), used to reject deferred movement starts on retired generations.
+    active_store_ptr: std::sync::atomic::AtomicUsize,
+    /// Per-generation cancellation token cancelled and rotated on each hot-reload.
+    active_generation_cancel: std::sync::Mutex<Option<CancellationToken>>,
+    /// Shared across `ECStore` generations of this instance so rebalance,
+    /// decommission, and topology hot-reload starts serialize even across
+    /// generation retirement.
+    movement_start_gate: Arc<Mutex<()>>,
     /// Set once startup disk format discovery/creation and local disk-ID map
     /// prewarming have completed (before entering `pool_join_standby`).
     startup_formats_ready: AtomicBool,
@@ -337,6 +355,7 @@ pub struct InstanceContext {
     /// their own `ECStore` without panicking. Production startup still sets
     /// this exactly once.
     bucket_metadata_sys: std::sync::Mutex<Option<Arc<RwLock<BucketMetadataSys>>>>,
+    bucket_metadata_store_cell: std::sync::Mutex<Option<Arc<std::sync::RwLock<std::sync::Weak<crate::store::ECStore>>>>>,
     /// This instance's background-services cancellation token (Phase 5 Slice 13,
     /// backlog#939).
     ///
@@ -348,6 +367,10 @@ pub struct InstanceContext {
     /// Readers are held across one publication commit; movement transitions
     /// take the writer at their durable state commit boundary.
     data_movement_operation_gate: Arc<RwLock<()>>,
+    /// Serializes `CreateBucket` execution with live topology hot-reload cutover
+    /// so in-flight bucket creations never straddle old/new pool generations or
+    /// miss physical directory propagation onto newly expanded pools.
+    bucket_topology_gate: Arc<RwLock<()>>,
     /// Set while an operator decommission start runs on this instance. A
     /// start runs detached from its caller, so this keeps abandoned requests
     /// and their retries from stacking concurrent starts and preflight heals.
@@ -486,6 +509,11 @@ impl InstanceContext {
             deployment_id: OnceLock::new(),
             endpoints: ArcSwapOption::empty(),
             topology_generation: AtomicU64::new(0),
+            live_store: std::sync::RwLock::new(std::sync::Weak::new()),
+            rebindable_store_cells: std::sync::Mutex::new(Vec::new()),
+            active_store_ptr: std::sync::atomic::AtomicUsize::new(0),
+            active_generation_cancel: std::sync::Mutex::new(None),
+            movement_start_gate: Arc::new(Mutex::new(())),
             startup_formats_ready: AtomicBool::new(false),
             pool_join_wakeup: Notify::new(),
             multipart_proof_topology: OnceLock::new(),
@@ -500,8 +528,10 @@ impl InstanceContext {
             local_disk_id_map: Arc::new(RwLock::new(HashMap::new())),
             local_disk_set_drives: Arc::new(RwLock::new(Vec::new())),
             bucket_metadata_sys: std::sync::Mutex::new(None),
+            bucket_metadata_store_cell: std::sync::Mutex::new(None),
             background_cancel_token: OnceLock::new(),
             data_movement_operation_gate: Arc::new(RwLock::new(())),
+            bucket_topology_gate: Arc::new(RwLock::new(())),
             decommission_start_in_flight: AtomicBool::new(false),
             decommission_pauses: std::sync::Mutex::new(HashMap::new()),
             decommission_count_ledgers: std::sync::Mutex::new(HashMap::new()),
@@ -579,6 +609,10 @@ impl InstanceContext {
         Arc::clone(&self.data_movement_operation_gate)
     }
 
+    pub(crate) fn bucket_topology_gate(&self) -> Arc<RwLock<()>> {
+        Arc::clone(&self.bucket_topology_gate)
+    }
+
     /// Claim the single decommission start slot; `false` when a start is
     /// already running. Release it with [`Self::end_decommission_start`].
     pub(crate) fn try_begin_decommission_start(&self) -> bool {
@@ -639,6 +673,36 @@ impl InstanceContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&pool_index)
             .cloned()
+    }
+
+    /// Remap positional per-pool decommission pauses and count ledgers across a
+    /// committed topology hot-reload (`old_pool_idx -> new_pool_idx`), pruning
+    /// removed pools and shifting retained pools when an earlier pool is removed.
+    pub(crate) fn reconcile_positional_pool_state(&self, old_to_new_pool: &HashMap<usize, usize>) {
+        {
+            let mut pauses = self
+                .decommission_pauses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let old_pauses = std::mem::take(&mut *pauses);
+            for (old_idx, record) in old_pauses {
+                if let Some(&new_idx) = old_to_new_pool.get(&old_idx) {
+                    pauses.insert(new_idx, record);
+                }
+            }
+        }
+        {
+            let mut ledgers = self
+                .decommission_count_ledgers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let old_ledgers = std::mem::take(&mut *ledgers);
+            for (old_idx, ledger) in old_ledgers {
+                if let Some(&new_idx) = old_to_new_pool.get(&old_idx) {
+                    ledgers.insert(new_idx, ledger);
+                }
+            }
+        }
     }
 
     pub(crate) async fn install_scanner_publication_lease(
@@ -981,6 +1045,82 @@ impl InstanceContext {
         self.topology_generation.fetch_add(1, Ordering::AcqRel).saturating_add(1)
     }
 
+    pub(crate) fn sync_topology_generation_at_least(&self, min_generation: u64) -> u64 {
+        let mut current = self.topology_generation.load(Ordering::Acquire);
+        while current < min_generation {
+            match self
+                .topology_generation
+                .compare_exchange_weak(current, min_generation, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return min_generation,
+                Err(observed) => current = observed,
+            }
+        }
+        current
+    }
+
+    /// Publish the currently active `ECStore` generation for this instance context.
+    pub(crate) fn set_live_store(&self, store: &Arc<crate::store::ECStore>) {
+        let new_ptr = Arc::as_ptr(store) as usize;
+        self.active_store_ptr.store(new_ptr, Ordering::Release);
+        *self.live_store.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(store);
+        let mut cells = self
+            .rebindable_store_cells
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cells.retain(|weak_cell| {
+            let Some(cell) = weak_cell.upgrade() else {
+                return false;
+            };
+            *cell.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(store);
+            true
+        });
+    }
+
+    pub(crate) fn register_rebindable_store_cell(&self, cell: &Arc<std::sync::RwLock<Arc<crate::store::ECStore>>>) {
+        if let Some(live) = self.live_store() {
+            *cell.write().unwrap_or_else(std::sync::PoisonError::into_inner) = live;
+        }
+        self.rebindable_store_cells
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::downgrade(cell));
+    }
+
+    pub(crate) fn active_store_ptr(&self) -> usize {
+        self.active_store_ptr.load(Ordering::Acquire)
+    }
+
+    /// Cancel any previous generation's background worker token and install a
+    /// fresh child token of `parent` for the newly active generation.
+    pub(crate) fn rotate_generation_cancel(&self, parent: &CancellationToken) -> CancellationToken {
+        let next = parent.child_token();
+        let prev = self
+            .active_generation_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(next.clone());
+        if let Some(prev) = prev {
+            prev.cancel();
+        }
+        next
+    }
+
+    /// Resolve the currently active `ECStore` generation for this instance context,
+    /// if still alive.
+    pub fn live_store(&self) -> Option<Arc<crate::store::ECStore>> {
+        self.live_store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade()
+    }
+
+    /// Shared start-gate mutex serializing rebalance, decommission, and topology
+    /// hot-reload start transitions across `ECStore` generations.
+    pub(crate) fn movement_start_gate(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.movement_start_gate)
+    }
+
     /// Record that local disk formats and disk-ID maps are initialized and ready
     /// to serve remote I/O during standby pool join.
     pub(crate) fn mark_startup_formats_ready(&self) {
@@ -1032,6 +1172,27 @@ impl InstanceContext {
         Ok(stored.1.clone())
     }
 
+    /// Atomically replace the multipart proof topology's active endpoint set
+    /// during a committed live hot-reload (pruning removed local endpoints).
+    pub(crate) fn replace_multipart_proof_topology(
+        &self,
+        endpoints: &EndpointServerPools,
+    ) -> crate::disk::error::Result<ProofVerificationContext> {
+        if endpoints.as_ref().iter().enumerate().any(|(pool, entry)| {
+            entry
+                .endpoints
+                .as_ref()
+                .iter()
+                .any(|endpoint| usize::try_from(endpoint.pool_idx).ok() != Some(pool))
+        }) {
+            return Err(crate::disk::error::DiskError::InconsistentDisk);
+        }
+        let (identity, authority) = ProofVerificationContext::for_topology(endpoints)?;
+        let stored = self.multipart_proof_topology.get_or_init(|| (identity, authority.clone()));
+        stored.1.replace_topology(&authority)?;
+        Ok(stored.1.clone())
+    }
+
     pub(crate) fn multipart_proof_verification_context(&self) -> ProofVerificationContext {
         self.multipart_proof_topology
             .get()
@@ -1075,9 +1236,18 @@ impl InstanceContext {
     }
 
     /// Atomically replace this instance's bucket bandwidth monitor for a live
-    /// topology reload with an updated node count.
+    /// topology reload with an updated node count, preserving configured bucket
+    /// bandwidth limits.
     pub fn replace_bucket_monitor(&self, num_nodes: u64) {
-        self.bucket_monitor.store(Some(Monitor::new(num_nodes)));
+        let normalized = num_nodes.max(1);
+        if let Some(existing) = self.bucket_monitor.load_full() {
+            if existing.node_count == normalized {
+                return;
+            }
+            self.bucket_monitor.store(Some(existing.with_inherited_limits(normalized)));
+        } else {
+            self.bucket_monitor.store(Some(Monitor::new(normalized)));
+        }
     }
 
     /// This instance's bucket bandwidth monitor, if it has been initialized.
@@ -1142,6 +1312,25 @@ impl InstanceContext {
         let mut guard = self.bucket_metadata_sys.lock().expect("bucket_metadata_sys lock poisoned");
         let is_first = guard.is_none();
         *guard = Some(sys);
+        *self
+            .bucket_metadata_store_cell
+            .lock()
+            .expect("bucket_metadata_store_cell lock poisoned") = None;
+        is_first
+    }
+
+    pub(crate) fn init_bucket_metadata_sys_with_store_cell(
+        &self,
+        sys: Arc<RwLock<BucketMetadataSys>>,
+        store_cell: Arc<std::sync::RwLock<std::sync::Weak<crate::store::ECStore>>>,
+    ) -> bool {
+        let mut guard = self.bucket_metadata_sys.lock().expect("bucket_metadata_sys lock poisoned");
+        let is_first = guard.is_none();
+        *guard = Some(sys);
+        *self
+            .bucket_metadata_store_cell
+            .lock()
+            .expect("bucket_metadata_store_cell lock poisoned") = Some(store_cell);
         is_first
     }
 
@@ -1154,33 +1343,67 @@ impl InstanceContext {
     }
 
     /// Rebind this instance's bucket metadata system to a newly hot-reloaded
-    /// `ECStore` generation so metadata reads/writes immediately use the new
-    /// topology without resetting cached entries.
+    /// `ECStore` generation wait-free without contending on outer async
+    /// `BucketMetadataSys` read/write locks.
+    pub fn rebind_bucket_metadata_store_sync(&self, store: &Arc<crate::store::ECStore>) {
+        if let Some(cell) = self
+            .bucket_metadata_store_cell
+            .lock()
+            .expect("bucket_metadata_store_cell lock poisoned")
+            .clone()
+        {
+            *cell.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(store);
+            return;
+        }
+        if let Some(sys) = self.bucket_metadata_sys()
+            && let Ok(guard) = sys.try_read()
+        {
+            guard.rebind_store(store.clone());
+        }
+    }
+
+    /// Async-compatible wrapper around [`Self::rebind_bucket_metadata_store_sync`].
     pub async fn rebind_bucket_metadata_store(&self, store: Arc<crate::store::ECStore>) {
+        if let Some(cell) = self
+            .bucket_metadata_store_cell
+            .lock()
+            .expect("bucket_metadata_store_cell lock poisoned")
+            .clone()
+        {
+            *cell.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&store);
+            return;
+        }
         if let Some(sys) = self.bucket_metadata_sys() {
-            sys.write().await.rebind_store(store);
+            sys.read().await.rebind_store(store);
         }
     }
 
     /// Remove the `BucketMetadataSys` when its backing `ECStore` is gone.
-    ///
-    /// Called from `ECStore::drop`. When test fixtures share the bootstrap
-    /// context, the `BucketMetadataSys` stores a `Weak<ECStore>` to prevent a
-    /// reference cycle; once the store drops the weak is dangling and any
-    /// `object_store()` call panics. Clearing the slot here lets the next
-    /// fixture install a fresh `BucketMetadataSys` without hitting the stale one.
-    /// When a retired hot-reload `ECStore` drops after `rebind_bucket_metadata_store`
-    /// moved the weak handle onto the successor generation, `is_store_stale()` is
-    /// false and a contended read lock must never clear the live successor.
     pub fn clear_bucket_metadata_sys_if_stale(&self) {
         let mut guard = self.bucket_metadata_sys.lock().expect("bucket_metadata_sys lock poisoned");
         if let Some(sys) = guard.as_ref() {
-            let is_stale = match sys.try_read() {
-                Ok(s) => s.is_store_stale(),
-                Err(_) => false,
+            let cell_opt = self
+                .bucket_metadata_store_cell
+                .lock()
+                .expect("bucket_metadata_store_cell lock poisoned")
+                .clone();
+            let is_stale = if let Some(cell) = cell_opt {
+                cell.read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .upgrade()
+                    .is_none()
+            } else {
+                match sys.try_read() {
+                    Ok(s) => s.is_store_stale(),
+                    Err(_) => false,
+                }
             };
             if is_stale {
                 *guard = None;
+                *self
+                    .bucket_metadata_store_cell
+                    .lock()
+                    .expect("bucket_metadata_store_cell lock poisoned") = None;
             }
         }
     }

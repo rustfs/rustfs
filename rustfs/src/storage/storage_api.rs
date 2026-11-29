@@ -438,7 +438,7 @@ pub(crate) mod runtime_sources_consumer {
 pub(crate) mod heal_control_startup_consumer {
     #[cfg(test)]
     pub(crate) use crate::storage::rpc::node_service::heal::heal_topology_fingerprint;
-    pub(crate) use crate::storage::rpc::node_service::{initialize_heal_topology_fingerprint, refresh_heal_topology_fingerprint};
+    pub(crate) use crate::storage::rpc::node_service::{compute_heal_topology_fingerprint, initialize_heal_topology_fingerprint};
 }
 
 pub(crate) mod s3_api_consumer {
@@ -494,11 +494,14 @@ pub(crate) mod timeout_wrapper_consumer {
 
 pub(crate) mod tonic_service_consumer {
     #[cfg(test)]
+    pub(crate) use super::super::tonic_service::make_scanner_control_server;
+    #[cfg(test)]
     pub(crate) use super::super::tonic_service::make_server;
     #[cfg(test)]
     pub(crate) use super::super::tonic_service::{heal_topology_fingerprint, make_heal_control_server_for_source};
     pub(crate) use super::super::tonic_service::{
-        make_heal_control_server_with_cache, make_scanner_control_server, make_server_for_slot, make_tier_mutation_control_server,
+        make_heal_control_server_with_cache, make_scanner_control_server_for_slot, make_server_for_slot,
+        make_tier_mutation_control_server_for_slot,
     };
 }
 
@@ -723,8 +726,8 @@ pub(crate) mod ecstore_rpc {
         NetworkPeerProbeError, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD, PEER_RESTDRY_RUN, PEER_RESTSIGNAL,
         PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM, PeerRestClient, PeerS3Client, SERVICE_SIGNAL_REFRESH_CONFIG,
         SERVICE_SIGNAL_RELOAD_DYNAMIC, StreamResponseAuthDomain, TONIC_RPC_PREFIX, check_and_record_signed_rpc_nonce_for_peer,
-        decode_heal_bucket_rpc_options, encode_stream_auth_data_frame, encode_stream_auth_eof_frame, normalize_tonic_rpc_audience,
-        rpc_auth_is_resource_exhausted, rpc_background_admission,
+        decode_heal_bucket_rpc_options, encode_stream_auth_data_frame, encode_stream_auth_eof_frame,
+        normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted, rpc_background_admission,
         sign_ns_scanner_capability_with_usage_capabilities, sign_ns_scanner_tier_registry_preflight_capability,
         sign_ns_scanner_usage_watch_capability, sign_put_file_capability, sign_tonic_rpc_response_proof,
         tonic_boot_epoch_challenge, tonic_boot_epoch_response_headers_with_msgpack_capability,
@@ -803,8 +806,8 @@ pub(crate) mod ecstore_storage {
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::storage::init_local_disks;
     pub(crate) use rustfs_ecstore::api::storage::{
-        BootstrapLocalTarget, CandidateDiskFormatState, CandidateDiskProbeReport, ECStore, PoolGeometrySummary,
-        SCANNER_PUBLICATION_LEASE_TTL_MS, ScannerDataMovementPauseStatus, TopologyDiff, TopologyReloadMode,
+        BootstrapLocalTarget, CandidateDiskFormatState, CandidateDiskProbeReport, DynamicECStoreHandle, ECStore,
+        PoolGeometrySummary, SCANNER_PUBLICATION_LEASE_TTL_MS, ScannerDataMovementPauseStatus, TopologyDiff, TopologyReloadMode,
         TopologyTransitionKind, all_local_disk, all_local_disk_path, analyze_topology_transition, find_local_disk_by_ref,
         find_local_disk_by_ref_for_rpc, find_local_disk_by_ref_for_scanner_rpc, init_local_disks_with_instance_ctx,
         init_lock_clients, prewarm_local_disk_id_map_with_instance_ctx, summarize_endpoint_pools,
@@ -1215,7 +1218,7 @@ pub(crate) async fn init_background_replication(store: Arc<ECStore>) {
     rustfs_scanner::set_scanner_dirty_usage_clear_observer(Some(Arc::new(move |cleared| {
         durable_dirty_usage_journal.clear_confirmed_buckets(cleared);
     })));
-    ecstore_bucket::replication::init_background_replication(store).await;
+    ecstore_bucket::replication::init_background_replication(Arc::new(store.dynamic_handle())).await;
 }
 
 /// Reconcile accepted (pending/started) resync intents into the bucket's

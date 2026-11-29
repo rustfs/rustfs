@@ -2421,9 +2421,14 @@ impl PeerRestClient {
         let mut extra_vars = HashMap::new();
         extra_vars.insert(PEER_REST_POOL_RELOAD_OP.to_string(), op.to_string());
         extra_vars.insert(PEER_REST_POOL_RELOAD_PAYLOAD.to_string(), payload_json.to_string());
-        self.signal_service_checked_with_vars(SERVICE_SIGNAL_RELOAD_DYNAMIC, POOL_RELOAD_SIGNAL_SUBSYSTEM, dry_run, extra_vars)
-            .await
-            .map(|response| response.config_fingerprint)
+        super::http_auth::with_v2_only_rpc_signing(self.signal_service_checked_with_vars(
+            SERVICE_SIGNAL_RELOAD_DYNAMIC,
+            POOL_RELOAD_SIGNAL_SUBSYSTEM,
+            dry_run,
+            extra_vars,
+        ))
+        .await
+        .map(|response| response.config_fingerprint)
     }
 
     async fn signal_service_checked(&self, sig: u64, sub_sys: &str, dry_run: bool) -> Result<SignalServiceResponse> {

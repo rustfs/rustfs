@@ -76,6 +76,7 @@ impl EmbeddedStartupArgs {
 }
 
 pub(crate) struct EmbeddedStartedServer {
+    pub(crate) server_ctx: std::sync::Arc<ServerContextSlot>,
     pub(crate) table_rename_recovery: crate::table_catalog::CatalogBackgroundTask,
     pub(crate) vector_maintenance: crate::table_catalog::CatalogBackgroundTask,
     pub(crate) bound_addr: SocketAddr,
@@ -156,6 +157,15 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
     let bound_addr = http_server.bound_addr;
     let cancel_token = CancellationToken::new();
 
+    crate::pool_reload::register_runtime(
+        server_ctx.clone(),
+        bound_addr,
+        listen_context.server_address.clone(),
+        config.volumes.clone(),
+        cancel_token.clone(),
+        crate::pool_reload::PoolReloadHooks::default(),
+    );
+
     #[cfg(feature = "e2e-test-hooks")]
     crate::embedded::wait_for_embedded_startup_hook(bound_addr.port()).await;
 
@@ -170,6 +180,7 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
     {
         Ok(runtime) => runtime,
         Err(err) => {
+            crate::pool_reload::unregister_runtime(&server_ctx);
             signal_embedded_startup_shutdown(&shutdown_handle, &cancel_token);
             return Err(init_error(err));
         }
@@ -186,6 +197,7 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
     )
     .await
     .map_err(|err| {
+        crate::pool_reload::unregister_runtime(&credentials_slot);
         signal_embedded_startup_shutdown(&shutdown_handle, &cancel_token);
         init_error(err)
     })?;
@@ -196,18 +208,10 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
     // server's process-global credentials.
     publish_embedded_server_credentials(&credentials_slot, &identity.access_key, &identity.secret_key);
 
-    crate::pool_reload::register_runtime(
-        credentials_slot,
-        bound_addr,
-        listen_context.server_address.clone(),
-        config.volumes.clone(),
-        cancel_token.clone(),
-        crate::pool_reload::PoolReloadHooks::default(),
-    );
-
     publish_embedded_startup_ready(service_runtime.iam_bootstrap, listen_context.readiness.as_ref())
         .await
         .map_err(|err| {
+            crate::pool_reload::unregister_runtime(&credentials_slot);
             signal_embedded_startup_shutdown(&shutdown_handle, &cancel_token);
             EmbeddedStartupError::Init(format!("runtime readiness: {err}"))
         })?;
@@ -219,6 +223,7 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
     release_embedded_startup_guard();
 
     Ok(EmbeddedStartedServer {
+        server_ctx: credentials_slot,
         table_rename_recovery: service_runtime.table_rename_recovery,
         vector_maintenance: service_runtime.vector_maintenance,
         bound_addr,

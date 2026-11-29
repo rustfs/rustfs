@@ -480,8 +480,64 @@ impl ECStore {
 
     /// Validate topology and process storage-class overrides before any disk is opened.
     pub fn validate_startup_storage_class(endpoint_pools: &EndpointServerPools) -> Result<()> {
+        Self::validate_storage_class_with_kvs(endpoint_pools, None).map(|_| ())
+    }
+
+    /// Validate storage-class parity settings against `endpoint_pools`, merging
+    /// persisted `server_config` storage-class KVS with optional candidate overrides.
+    pub fn validate_storage_class_with_kvs(
+        endpoint_pools: &EndpointServerPools,
+        extra_kvs: Option<&KVS>,
+    ) -> Result<storageclass::Config> {
         let drive_counts = startup_pool_drive_counts(endpoint_pools);
-        storageclass::lookup_config_for_pools(&KVS::new(), &drive_counts).map(|_| ())
+        let mut merged = runtime_sources::server_config()
+            .and_then(|cfg| cfg.get_value(crate::config::com::STORAGE_CLASS_SUB_SYS, rustfs_config::DEFAULT_DELIMITER))
+            .unwrap_or_default();
+        if let Some(extra) = extra_kvs {
+            for kv in &extra.0 {
+                merged.insert(kv.key.clone(), kv.value.clone());
+            }
+        }
+        storageclass::lookup_config_for_pools(&merged, &drive_counts)
+    }
+
+    /// Validate storage-class parity settings against `endpoint_pools`, applying
+    /// optional staged `STANDARD` and `RRS` overrides from a candidate env file.
+    pub fn validate_storage_class_with_overrides(
+        endpoint_pools: &EndpointServerPools,
+        standard_override: Option<&str>,
+        rrs_override: Option<&str>,
+    ) -> Result<()> {
+        let drive_counts = startup_pool_drive_counts(endpoint_pools);
+        let merged = runtime_sources::server_config()
+            .and_then(|cfg| cfg.get_value(crate::config::com::STORAGE_CLASS_SUB_SYS, rustfs_config::DEFAULT_DELIMITER))
+            .unwrap_or_default();
+        storageclass::lookup_config_for_pools_with_overrides(
+            &merged,
+            &drive_counts,
+            standard_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            rrs_override.map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+        )
+        .map(|_| ())
+    }
+
+    /// Whether this `ECStore` generation has been superseded by a newer live
+    /// topology hot-reload generation on the same [`InstanceContext`].
+    pub fn is_retired(&self) -> bool {
+        let active = self.ctx.active_store_ptr();
+        active != 0 && active != std::ptr::from_ref(self) as usize
+    }
+
+    pub(crate) fn ensure_not_retired(&self) -> Result<()> {
+        if self.is_retired() {
+            return Err(Error::other(
+                "storage topology generation has been hot-reloaded; retry against active store",
+            ));
+        }
+        Ok(())
     }
 
     #[allow(clippy::new_ret_no_self)]
@@ -731,24 +787,39 @@ impl ECStore {
         if instance_ctx.deployment_id().is_none() {
             instance_ctx.set_deployment_id(deployment_id);
         }
+        instance_ctx.set_live_store(&ec);
 
         let wait_sec = 5;
         let join_wait_timeout = Duration::from_secs(rustfs_utils::get_env_u64("RUSTFS_POOL_JOIN_WAIT_TIMEOUT_SECS", 1800));
         let join_wait_started = tokio::time::Instant::now();
         let mut exit_count = 0;
+        let mut standby_iters = 0_u64;
         loop {
             if let Err(err) = ec.init(ctx.clone()).await {
                 let bootstrap_pending = err.to_string().contains("pool metadata bootstrap pending");
                 if bootstrap_pending && join_wait_started.elapsed() < join_wait_timeout {
-                    let standby_poll = Duration::from_millis(200);
-                    info!(
-                        event = EVENT_ECSTORE_INIT_STATUS,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_STORE_INIT,
-                        stage = "pool_join_standby",
-                        retry_delay_ms = standby_poll.as_millis() as u64,
-                        "Waiting in standby for elected pool writer to commit hot-reloaded topology"
-                    );
+                    let standby_poll = Duration::from_secs(2);
+                    if standby_iters == 0 {
+                        info!(
+                            event = EVENT_ECSTORE_INIT_STATUS,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                            stage = "pool_join_standby",
+                            retry_delay_ms = standby_poll.as_millis() as u64,
+                            "Waiting in standby for elected pool writer to commit hot-reloaded topology"
+                        );
+                    } else if standby_iters.is_multiple_of(15) {
+                        debug!(
+                            event = EVENT_ECSTORE_INIT_STATUS,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                            stage = "pool_join_standby",
+                            standby_iters,
+                            elapsed_secs = join_wait_started.elapsed().as_secs(),
+                            "Still waiting in standby for elected pool writer to commit hot-reloaded topology"
+                        );
+                    }
+                    standby_iters = standby_iters.saturating_add(1);
                     select! {
                         _ = ctx.cancelled() => {
                             return Err(Error::other(std::io::Error::new(
@@ -1062,7 +1133,6 @@ impl ECStore {
         }
 
         let local_pool_indices = local_decommission_queue_prefix(&endpoints, &pool_indices)?;
-        let has_local_decommission_leadership = endpoints.as_ref().iter().any(pool_first_endpoint_is_local);
         let pool_meta_write_safe = self
             .ensure_pool_meta_side_effects_safe("decommission resume blocked while pool metadata requires recovery")
             .await
@@ -1078,14 +1148,47 @@ impl ECStore {
                 "Decommission watchdog waiting for pool metadata recovery"
             );
         }
+        let gen_rx = self.spawn_generation_background_workers(&endpoints, &rx);
+
+        runtime_sources::init_bucket_monitor_for_current_endpoints();
+        crate::bucket::bucket_target_sys::BucketTargetSys::get().start_heartbeat();
+
+        init_background_expiry(self.clone()).await;
+        crate::bucket::lifecycle::bucket_lifecycle_ops::init_background_stale_multipart_upload_cleanup(self.clone());
+
+        TransitionState::init(self.clone()).await;
+        crate::services::tier::tier::try_migrate_tiering_config(self.clone()).await;
+
+        if let Err(err) = runtime_sources::init_tier_config_mgr(self.clone()).await {
+            info!("TierConfigMgr init error: {}", err);
+        }
+
+        if rebalance_auto_start_deferred {
+            let store = self.clone();
+            tokio::spawn(resume_rebalance_after_init(store, gen_rx));
+        }
+
+        Ok(())
+    }
+
+    /// Rotate the per-generation worker cancellation token (cancelling any retired
+    /// generation's loops) and spawn generation-bound supervisors (`decommission`
+    /// watchdog, `pool.bin` transaction recovery, and `delete_recovery`) onto `self`.
+    pub(super) fn spawn_generation_background_workers(
+        self: &Arc<Self>,
+        endpoints: &EndpointServerPools,
+        parent_rx: &CancellationToken,
+    ) -> CancellationToken {
+        let gen_rx = self.ctx.rotate_generation_cancel(parent_rx);
+        let has_local_decommission_leadership = endpoints.as_ref().iter().any(pool_first_endpoint_is_local);
         if has_local_decommission_leadership {
             // The watchdog checks recovery safety and retries transient failures.
             // Resume persisted work without an unconditional cold-start delay.
-            tokio::spawn(supervise_local_decommission_after_init(self.clone(), rx.clone()));
+            tokio::spawn(supervise_local_decommission_after_init(self.clone(), gen_rx.clone()));
         }
 
         let recovery_store = self.clone();
-        let recovery_rx = rx.clone();
+        let recovery_rx = gen_rx.clone();
         tokio::spawn(async move {
             let mut delay = std::time::Duration::from_secs(5);
             loop {
@@ -1111,27 +1214,8 @@ impl ECStore {
             }
         });
 
-        super::delete_recovery_runtime::start_delete_recovery(self.clone(), rx.clone());
-
-        runtime_sources::init_bucket_monitor_for_current_endpoints();
-        crate::bucket::bucket_target_sys::BucketTargetSys::get().start_heartbeat();
-
-        init_background_expiry(self.clone()).await;
-        crate::bucket::lifecycle::bucket_lifecycle_ops::init_background_stale_multipart_upload_cleanup(self.clone());
-
-        TransitionState::init(self.clone()).await;
-        crate::services::tier::tier::try_migrate_tiering_config(self.clone()).await;
-
-        if let Err(err) = runtime_sources::init_tier_config_mgr(self.clone()).await {
-            info!("TierConfigMgr init error: {}", err);
-        }
-
-        if rebalance_auto_start_deferred {
-            let store = self.clone();
-            tokio::spawn(resume_rebalance_after_init(store, rx));
-        }
-
-        Ok(())
+        super::delete_recovery_runtime::start_delete_recovery(self.clone(), gen_rx.clone());
+        gen_rx
     }
 
     pub fn init_local_disks() {}

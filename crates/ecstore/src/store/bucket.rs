@@ -1686,6 +1686,16 @@ impl ECStore {
 
     #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
+        // Serialize against live topology hot-reload cutover so a concurrent
+        // `CreateBucket` never straddles two store generations or misses physical
+        // bucket directory propagation onto newly expanded pools.
+        let gate = self.ctx.bucket_topology_gate();
+        let _topology_guard = gate.read().await;
+        if let Some(live) = self.ctx.live_store()
+            && !std::ptr::eq(Arc::as_ptr(&live), self as *const Self)
+        {
+            return Box::pin(live.handle_make_bucket_inner(bucket, opts)).await;
+        }
         // Metadata persistence re-enters native PUT/GET. Keep its full state
         // out of the tracing wrapper's poll frame on bounded runtime stacks.
         Box::pin(self.handle_make_bucket_inner(bucket, opts, None)).await

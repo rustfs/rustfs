@@ -15,26 +15,25 @@
 //! Live zero-downtime pool topology validation, disk/format preflight probing,
 //! and RCU generation hot-reload for [`ECStore`].
 
+use super::ECStore;
 use super::init::{
     format_load_retry_exhausted, pool_first_endpoint_is_local, preflight_startup_rpc_secret, resolve_startup_pool_defaults,
     should_retry_format_load,
 };
 use super::init_format::{self, check_disk_fatal_errs};
-use super::{
-    ECStore, init_local_peer, prewarm_local_disk_id_map_with_instance_ctx, refresh_local_disks_for_topology_reload,
-    refresh_lock_clients,
-};
+use super::peer::{build_staged_lock_clients_map, resolve_local_peer_name};
 use crate::cluster::rpc::S3PeerSys;
 use crate::core::pools::{PoolMeta, PoolMetaBootstrapAuthority, PoolMetaWriteState};
 use crate::core::sets::Sets;
 use crate::disk::error::DiskError;
-use crate::disk::{DiskAPI, DiskInfoOptions, DiskOption, FORMAT_CONFIG_FILE, RUSTFS_META_BUCKET, format::FormatV3};
+use crate::disk::{DiskAPI, DiskInfoOptions, DiskOption, DiskStore, FORMAT_CONFIG_FILE, RUSTFS_META_BUCKET, format::FormatV3};
 use crate::error::{Error, Result};
 use crate::layout::endpoints::{EndpointServerPools, PoolEndpoints, SetupType};
+use crate::runtime::instance::InstanceContext;
 use crate::runtime::sources as runtime_sources;
 use crate::services::notification_sys::replace_global_notification_sys;
-use crate::storage_api_contracts::bucket::{BucketOperations, MakeBucketOptions};
-use futures::future::join_all;
+use crate::storage_api_contracts::bucket::{BucketInfo, BucketOperations, MakeBucketOptions};
+use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -178,6 +177,313 @@ pub struct TopologyReloadOutcome {
     pub duration_ms: u64,
 }
 
+/// Lightweight, generation-aware handle to an instance's live [`ECStore`].
+///
+/// Resolves the active `ECStore` generation published on [`InstanceContext`]
+/// without retaining superseded generations after a live topology hot-reload.
+#[derive(Clone)]
+pub struct DynamicECStoreHandle {
+    ctx: Arc<InstanceContext>,
+    cell: Arc<std::sync::RwLock<Arc<ECStore>>>,
+}
+
+impl std::fmt::Debug for DynamicECStoreHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicECStoreHandle")
+            .field("generation", &self.ctx.topology_generation())
+            .finish()
+    }
+}
+
+impl DynamicECStoreHandle {
+    /// Return the currently active [`ECStore`] generation for this instance.
+    pub fn current(&self) -> Arc<ECStore> {
+        if let Some(live) = self.ctx.live_store() {
+            return live;
+        }
+        self.cell.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn require_live(&self) -> Result<Arc<ECStore>> {
+        Ok(self.current())
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::storage_api_contracts::object::ObjectIO for DynamicECStoreHandle {
+    type Error = Error;
+    type RangeSpec = crate::storage_api_contracts::range::HTTPRangeSpec;
+    type HeaderMap = http::HeaderMap;
+    type ObjectOptions = crate::object_api::ObjectOptions;
+    type ObjectInfo = crate::object_api::ObjectInfo;
+    type GetObjectReader = crate::object_api::GetObjectReader;
+    type PutObjectReader = crate::object_api::PutObjReader;
+
+    async fn get_object_reader(
+        &self,
+        bucket: &str,
+        object: &str,
+        range: Option<Self::RangeSpec>,
+        h: Self::HeaderMap,
+        opts: &Self::ObjectOptions,
+    ) -> Result<Self::GetObjectReader> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectIO::get_object_reader(store.as_ref(), bucket, object, range, h, opts).await
+    }
+
+    async fn put_object(
+        &self,
+        bucket: &str,
+        object: &str,
+        data: &mut Self::PutObjectReader,
+        opts: &Self::ObjectOptions,
+    ) -> Result<Self::ObjectInfo> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectIO::put_object(store.as_ref(), bucket, object, data, opts).await
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::storage_api_contracts::bucket::BucketOperations for DynamicECStoreHandle {
+    type Error = Error;
+
+    async fn make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
+        let store = self.require_live()?;
+        BucketOperations::make_bucket(store.as_ref(), bucket, opts).await
+    }
+
+    async fn get_bucket_info(
+        &self,
+        bucket: &str,
+        opts: &crate::storage_api_contracts::bucket::BucketOptions,
+    ) -> Result<BucketInfo> {
+        let store = self.require_live()?;
+        BucketOperations::get_bucket_info(store.as_ref(), bucket, opts).await
+    }
+
+    async fn list_bucket(&self, opts: &crate::storage_api_contracts::bucket::BucketOptions) -> Result<Vec<BucketInfo>> {
+        let store = self.require_live()?;
+        BucketOperations::list_bucket(store.as_ref(), opts).await
+    }
+
+    async fn delete_bucket(&self, bucket: &str, opts: &crate::storage_api_contracts::bucket::DeleteBucketOptions) -> Result<()> {
+        let store = self.require_live()?;
+        BucketOperations::delete_bucket(store.as_ref(), bucket, opts).await
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::storage_api_contracts::object::ObjectOperations for DynamicECStoreHandle {
+    type Error = Error;
+    type ObjectInfo = crate::object_api::ObjectInfo;
+    type ObjectOptions = crate::object_api::ObjectOptions;
+    type FileInfo = rustfs_filemeta::FileInfo;
+    type ObjectToDelete = crate::storage_api_contracts::object::ObjectToDelete;
+    type DeletedObject = crate::storage_api_contracts::object::DeletedObject;
+
+    async fn get_object_info(&self, bucket: &str, object: &str, opts: &Self::ObjectOptions) -> Result<Self::ObjectInfo> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectOperations::get_object_info(store.as_ref(), bucket, object, opts).await
+    }
+
+    async fn get_object_info_for_delete(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &Self::ObjectOptions,
+    ) -> Result<Self::ObjectInfo> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectOperations::get_object_info_for_delete(store.as_ref(), bucket, object, opts)
+            .await
+    }
+
+    async fn verify_object_integrity(&self, bucket: &str, object: &str, opts: &Self::ObjectOptions) -> Result<()> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectOperations::verify_object_integrity(store.as_ref(), bucket, object, opts)
+            .await
+    }
+
+    async fn copy_object(
+        &self,
+        src_bucket: &str,
+        src_object: &str,
+        dst_bucket: &str,
+        dst_object: &str,
+        src_info: &mut Self::ObjectInfo,
+        src_opts: &Self::ObjectOptions,
+        dst_opts: &Self::ObjectOptions,
+    ) -> Result<Self::ObjectInfo> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectOperations::copy_object(
+            store.as_ref(),
+            src_bucket,
+            src_object,
+            dst_bucket,
+            dst_object,
+            src_info,
+            src_opts,
+            dst_opts,
+        )
+        .await
+    }
+
+    async fn delete_object_version(&self, bucket: &str, object: &str, fi: &Self::FileInfo, force_del_marker: bool) -> Result<()> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectOperations::delete_object_version(
+            store.as_ref(),
+            bucket,
+            object,
+            fi,
+            force_del_marker,
+        )
+        .await
+    }
+
+    async fn delete_object(&self, bucket: &str, object: &str, opts: Self::ObjectOptions) -> Result<Self::ObjectInfo> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectOperations::delete_object(store.as_ref(), bucket, object, opts).await
+    }
+
+    async fn delete_objects(
+        &self,
+        bucket: &str,
+        objects: Vec<Self::ObjectToDelete>,
+        opts: Self::ObjectOptions,
+    ) -> (Vec<Self::DeletedObject>, Vec<Option<Error>>) {
+        let Ok(store) = self.require_live() else {
+            let errs = (0..objects.len())
+                .map(|_| Some(Error::other("storage not initialized")))
+                .collect();
+            return (Vec::new(), errs);
+        };
+        crate::storage_api_contracts::object::ObjectOperations::delete_objects(store.as_ref(), bucket, objects, opts).await
+    }
+
+    async fn put_object_metadata(&self, bucket: &str, object: &str, opts: &Self::ObjectOptions) -> Result<Self::ObjectInfo> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectOperations::put_object_metadata(store.as_ref(), bucket, object, opts).await
+    }
+
+    async fn get_object_tags(&self, bucket: &str, object: &str, opts: &Self::ObjectOptions) -> Result<String> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectOperations::get_object_tags(store.as_ref(), bucket, object, opts).await
+    }
+
+    async fn put_object_tags(
+        &self,
+        bucket: &str,
+        object: &str,
+        tags: &str,
+        opts: &Self::ObjectOptions,
+    ) -> Result<Self::ObjectInfo> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectOperations::put_object_tags(store.as_ref(), bucket, object, tags, opts).await
+    }
+
+    async fn delete_object_tags(&self, bucket: &str, object: &str, opts: &Self::ObjectOptions) -> Result<Self::ObjectInfo> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectOperations::delete_object_tags(store.as_ref(), bucket, object, opts).await
+    }
+
+    async fn add_partial(&self, bucket: &str, object: &str, version_id: &str) -> Result<()> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectOperations::add_partial(store.as_ref(), bucket, object, version_id).await
+    }
+
+    async fn transition_object(&self, bucket: &str, object: &str, opts: &Self::ObjectOptions) -> Result<()> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectOperations::transition_object(store.as_ref(), bucket, object, opts).await
+    }
+
+    async fn restore_transitioned_object(self: Arc<Self>, bucket: &str, object: &str, opts: &Self::ObjectOptions) -> Result<()> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::object::ObjectOperations::restore_transitioned_object(store, bucket, object, opts).await
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::storage_api_contracts::list::ListOperations for DynamicECStoreHandle {
+    type Error = Error;
+    type ListObjectsV2Info = crate::storage_api_contracts::list::StorageListObjectsV2Info<crate::object_api::ObjectInfo>;
+    type ListObjectVersionsInfo =
+        crate::storage_api_contracts::list::StorageListObjectVersionsInfo<crate::object_api::ObjectInfo>;
+    type ObjectInfoOrErr = crate::storage_api_contracts::list::StorageObjectInfoOrErr<crate::object_api::ObjectInfo, Error>;
+    type WalkOptions = crate::storage_api_contracts::list::StorageWalkOptions<fn(&rustfs_filemeta::FileInfo) -> bool>;
+    type WalkCancellation = CancellationToken;
+    type WalkResultSender = tokio::sync::mpsc::Sender<Self::ObjectInfoOrErr>;
+
+    async fn list_objects_v2(
+        self: Arc<Self>,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<String>,
+        delimiter: Option<String>,
+        max_keys: i32,
+        fetch_owner: bool,
+        start_after: Option<String>,
+        incl_deleted: bool,
+    ) -> Result<Self::ListObjectsV2Info> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::list::ListOperations::list_objects_v2(
+            store,
+            bucket,
+            prefix,
+            continuation_token,
+            delimiter,
+            max_keys,
+            fetch_owner,
+            start_after,
+            incl_deleted,
+        )
+        .await
+    }
+
+    async fn list_object_versions(
+        self: Arc<Self>,
+        bucket: &str,
+        prefix: &str,
+        marker: Option<String>,
+        version_marker: Option<String>,
+        delimiter: Option<String>,
+        max_keys: i32,
+    ) -> Result<Self::ListObjectVersionsInfo> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::list::ListOperations::list_object_versions(
+            store,
+            bucket,
+            prefix,
+            marker,
+            version_marker,
+            delimiter,
+            max_keys,
+        )
+        .await
+    }
+
+    async fn walk(
+        self: Arc<Self>,
+        rx: CancellationToken,
+        bucket: &str,
+        prefix: &str,
+        result: Self::WalkResultSender,
+        opts: Self::WalkOptions,
+    ) -> Result<()> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::list::ListOperations::walk(store, rx, bucket, prefix, result, opts).await
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::storage_api_contracts::namespace::NamespaceLocking for DynamicECStoreHandle {
+    type Error = Error;
+    type NamespaceLock = rustfs_lock::NamespaceLockWrapper;
+
+    async fn new_ns_lock(&self, bucket: &str, object: &str) -> Result<Self::NamespaceLock> {
+        let store = self.require_live()?;
+        crate::storage_api_contracts::namespace::NamespaceLocking::new_ns_lock(store.as_ref(), bucket, object).await
+    }
+}
+
 fn pool_hosts(pool: &PoolEndpoints) -> Vec<String> {
     let mut hosts = BTreeSet::new();
     for ep in pool.endpoints.as_ref() {
@@ -250,15 +556,28 @@ pub fn summarize_pool_geometry(
 
 /// Summarize all pools in an [`EndpointServerPools`].
 pub fn summarize_endpoint_pools(endpoints: &EndpointServerPools, pool_meta: Option<&PoolMeta>) -> Vec<PoolGeometrySummary> {
-    let parities = resolve_startup_pool_defaults(endpoints).ok();
+    let sc_parities: Option<Vec<usize>> = ECStore::validate_storage_class_with_kvs(endpoints, None).ok().map(|sc| {
+        endpoints
+            .as_ref()
+            .iter()
+            .enumerate()
+            .map(|(idx, pool)| {
+                sc.parity_for_pool(crate::config::storageclass::STANDARD, idx, pool.drives_per_set)
+                    .filter(|&p| p > 0)
+                    .unwrap_or_else(|| crate::store::init_format::ec_drives_no_config(pool.drives_per_set).unwrap_or(0))
+            })
+            .collect()
+    });
+    let fallback_parities = resolve_startup_pool_defaults(endpoints).ok();
     endpoints
         .as_ref()
         .iter()
         .enumerate()
         .map(|(idx, pool)| {
-            let parity = parities
+            let parity = sc_parities
                 .as_ref()
                 .and_then(|list| list.get(idx).copied())
+                .or_else(|| fallback_parities.as_ref().and_then(|list| list.get(idx).copied()))
                 .unwrap_or_else(|| crate::store::init_format::ec_drives_no_config(pool.drives_per_set).unwrap_or(0));
             summarize_pool_geometry(idx, pool, parity, pool_meta)
         })
@@ -290,8 +609,25 @@ pub fn analyze_topology_transition(
         errors.push("target configuration contains no storage pools".to_string());
     }
 
-    if let Err(err) = ECStore::validate_startup_storage_class(target) {
+    if let Err(err) = ECStore::validate_storage_class_with_kvs(target, None) {
         errors.push(format!("storage class / erasure stripe validation failed: {err}"));
+    }
+
+    if !current.as_ref().is_empty() && !target.as_ref().is_empty() {
+        let current_has_remote = current
+            .as_ref()
+            .iter()
+            .any(|p| p.endpoints.as_ref().iter().any(|ep| !ep.is_local));
+        let target_has_remote = target
+            .as_ref()
+            .iter()
+            .any(|p| p.endpoints.as_ref().iter().any(|ep| !ep.is_local));
+        if current_has_remote != target_has_remote {
+            errors.push(
+                "cannot transition between single-node local topology and distributed multi-node RPC topology via live hot-reload; restart the cluster to change deployment mode"
+                    .to_string(),
+            );
+        }
     }
 
     // Check cross-pool endpoint collisions, scheme uniformity, and stripe sanity.
@@ -303,6 +639,11 @@ pub fn analyze_topology_transition(
             errors.push(format!(
                 "pool {pool_idx} (`{}`) has invalid erasure geometry: sets={}, drives_per_set={}",
                 pool.cmd_line, pool.set_count, pool.drives_per_set
+            ));
+        } else if !target.legacy() && pool.drives_per_set < 4 {
+            errors.push(format!(
+                "pool {pool_idx} (`{}`) has {} drive(s) per erasure set; minimum for erasure coding is 4",
+                pool.cmd_line, pool.drives_per_set
             ));
         }
         if pool.endpoints.as_ref().len() != pool.set_count.saturating_mul(pool.drives_per_set) {
@@ -466,19 +807,33 @@ pub fn analyze_topology_transition(
                 ));
             }
         }
-        // Check if any already-completed decommissioned pool is still left in the config.
+        // Reject expansion if any already-completed decommissioned pool is still present
+        // in the configuration (`PoolMeta::validate` forbids expanding over completed decommissions).
         for pool in &target_pools {
             if pool.decommission_complete {
-                warnings.push(format!(
-                    "pool {} (`{}`) has completed decommission; consider removing it in a separate decommission maintenance reload",
+                errors.push(format!(
+                    "pool {} (`{}`) has already completed decommission; remove completed decommissioned pools in a `decommission` maintenance reload before expanding",
                     pool.pool_index, pool.cmd_line
                 ));
             }
         }
     }
 
-    // Decommission-specific invariants: every removed pool MUST have completed decommission cleanly.
+    // Decommission-specific invariants: every removed pool MUST have completed decommission cleanly,
+    // and surviving pools must retain their exact relative ordering.
     if kind == TopologyTransitionKind::Decommission {
+        let current_retained_order: Vec<&str> = current_pools
+            .iter()
+            .filter(|p| target_by_cmd.contains_key(p.cmd_line.as_str()))
+            .map(|p| p.cmd_line.as_str())
+            .collect();
+        let target_retained_order: Vec<&str> = target_pools.iter().map(|p| p.cmd_line.as_str()).collect();
+        if current_retained_order != target_retained_order {
+            errors.push(
+                "reordering surviving pools during decommission hot-reload is not permitted; keep surviving pools in their original relative order"
+                    .to_string(),
+            );
+        }
         if retained_pools.is_empty() {
             errors.push("cannot remove all storage pools; at least one active pool must remain".to_string());
         }
@@ -547,10 +902,211 @@ fn is_pool_meta_bootstrap_pending(err: &Error) -> bool {
     err.to_string().contains(POOL_META_BOOTSTRAP_PENDING_MARKER)
 }
 
+fn probe_local_unregistered_disk_sync(
+    pool_idx: usize,
+    ep_str: String,
+    host: String,
+    file_path: String,
+    cluster_id: uuid::Uuid,
+    expected_sets: usize,
+    expected_drives_per_set: usize,
+) -> CandidateDiskProbe {
+    let root = std::path::PathBuf::from(&file_path);
+    let meta = match std::fs::metadata(&root) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return CandidateDiskProbe {
+                pool_index: pool_idx,
+                endpoint: ep_str,
+                host,
+                is_local: true,
+                reachable: false,
+                format_state: CandidateDiskFormatState::Offline,
+                deployment_id: None,
+                total_bytes: 0,
+                free_bytes: 0,
+                free_inodes: 0,
+                fs_type: String::new(),
+                error: Some(format!("local drive path `{file_path}` unavailable: {err}")),
+            };
+        }
+    };
+    if !meta.is_dir() {
+        return CandidateDiskProbe {
+            pool_index: pool_idx,
+            endpoint: ep_str,
+            host,
+            is_local: true,
+            reachable: false,
+            format_state: CandidateDiskFormatState::Offline,
+            deployment_id: None,
+            total_bytes: 0,
+            free_bytes: 0,
+            free_inodes: 0,
+            fs_type: String::new(),
+            error: Some(format!("local drive path `{file_path}` is not a directory")),
+        };
+    }
+
+    let (total_bytes, free_bytes, free_inodes, fs_type, info_err) = match rustfs_utils::os::get_info(&file_path) {
+        Ok(info) => (info.total, info.free, info.ffree, info.fstype, None),
+        Err(err) => (0, 0, 0, String::new(), Some(err.to_string())),
+    };
+
+    let fmt_path = root.join(RUSTFS_META_BUCKET).join(FORMAT_CONFIG_FILE);
+    let (format_state, dep_id, fmt_err) = match std::fs::read(&fmt_path) {
+        Ok(raw) => classify_probed_format(&raw, cluster_id, expected_sets, expected_drives_per_set),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (CandidateDiskFormatState::Unformatted, None, None),
+        Err(err) => (
+            CandidateDiskFormatState::Offline,
+            None,
+            Some(format!("failed to read disk format: {err}")),
+        ),
+    };
+
+    CandidateDiskProbe {
+        pool_index: pool_idx,
+        endpoint: ep_str,
+        host,
+        is_local: true,
+        reachable: info_err.is_none() && format_state != CandidateDiskFormatState::Offline,
+        format_state,
+        deployment_id: dep_id,
+        total_bytes,
+        free_bytes,
+        free_inodes,
+        fs_type,
+        error: fmt_err.or(info_err),
+    }
+}
+
+fn classify_probed_format(
+    raw: &[u8],
+    cluster_id: uuid::Uuid,
+    expected_sets: usize,
+    expected_drives_per_set: usize,
+) -> (CandidateDiskFormatState, Option<String>, Option<String>) {
+    match serde_json::from_slice::<FormatV3>(raw) {
+        Ok(fmt) => {
+            if fmt.id != cluster_id {
+                (
+                    CandidateDiskFormatState::ForeignCluster,
+                    Some(fmt.id.to_string()),
+                    Some(format!(
+                        "disk belongs to foreign cluster deployment ID {} (expected {})",
+                        fmt.id, cluster_id
+                    )),
+                )
+            } else if fmt.erasure.sets.len() != expected_sets
+                || fmt.erasure.sets.first().map_or(0, Vec::len) != expected_drives_per_set
+            {
+                (
+                    CandidateDiskFormatState::TopologyMismatch,
+                    Some(fmt.id.to_string()),
+                    Some(format!(
+                        "disk format geometry ({}x{}) does not match target pool ({}x{})",
+                        fmt.erasure.sets.len(),
+                        fmt.erasure.sets.first().map_or(0, Vec::len),
+                        expected_sets,
+                        expected_drives_per_set
+                    )),
+                )
+            } else {
+                (CandidateDiskFormatState::MatchingCluster, Some(fmt.id.to_string()), None)
+            }
+        }
+        Err(err) => (CandidateDiskFormatState::Corrupt, None, Some(format!("corrupted format.json: {err}"))),
+    }
+}
+
+fn collect_remote_hosts(endpoints: &EndpointServerPools) -> HashSet<String> {
+    let mut hosts = HashSet::new();
+    for pool in endpoints.as_ref() {
+        for ep in pool.endpoints.as_ref() {
+            if !ep.is_local {
+                let grid_host = ep.grid_host();
+                if !grid_host.is_empty() {
+                    hosts.insert(grid_host);
+                }
+                let host_port = ep.host_port();
+                if !host_port.is_empty() {
+                    hosts.insert(host_port);
+                }
+            }
+        }
+    }
+    hosts
+}
+
+async fn evict_unretained_peer_connection(grid_host: &str, host_port: &str, retained_hosts: &HashSet<String>) {
+    if retained_hosts.contains(grid_host) || retained_hosts.contains(host_port) {
+        return;
+    }
+    if !grid_host.is_empty() {
+        rustfs_protos::evict_failed_connection_with_log_level(grid_host, rustfs_common::ConnectionEvictionLogLevel::Debug).await;
+    }
+    if !host_port.is_empty() && host_port != grid_host {
+        rustfs_protos::evict_failed_connection_with_log_level(host_port, rustfs_common::ConnectionEvictionLogLevel::Debug).await;
+    }
+}
+
+async fn propagate_buckets_to_added_pools(
+    new_pools: &[Arc<Sets>],
+    added_cmds: &HashSet<&str>,
+    buckets: &[BucketInfo],
+    already_propagated: &mut HashSet<String>,
+) -> Result<usize> {
+    let mut count = 0usize;
+    for bucket in buckets {
+        if !already_propagated.insert(bucket.name.clone()) {
+            continue;
+        }
+        for (pool_idx, pool_sets) in new_pools.iter().enumerate() {
+            if !added_cmds.contains(pool_sets.endpoints.cmd_line.as_str()) {
+                continue;
+            }
+            let opts = MakeBucketOptions {
+                force_create: true,
+                ..Default::default()
+            };
+            match pool_sets.make_bucket(&bucket.name, &opts).await {
+                Ok(()) => {
+                    count = count.saturating_add(1);
+                }
+                Err(err) if crate::error::is_err_bucket_exists(&err) => {}
+                Err(err) => {
+                    warn!(
+                        event = EVENT_TOPOLOGY_RELOAD_STAGE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_TOPOLOGY_RELOAD,
+                        stage = "propagate_bucket",
+                        pool_index = pool_idx,
+                        bucket = %bucket.name,
+                        error = %err,
+                        "Failed to create existing bucket on newly added pool during hot-reload"
+                    );
+                    return Err(Error::other(format!(
+                        "failed to propagate bucket `{}` onto expanded pool {pool_idx}: {err}",
+                        bucket.name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(count)
+}
+
 impl ECStore {
     /// Returns the current topology hot-reload generation for this store instance.
     pub fn topology_generation(&self) -> u64 {
         self.ctx.topology_generation()
+    }
+
+    /// Advance this instance's topology generation monotonically to at least
+    /// `min_generation` (used when a newly joined standby peer converges onto an
+    /// active cluster's reload generation).
+    pub fn sync_topology_generation_at_least(&self, min_generation: u64) -> u64 {
+        self.ctx.sync_topology_generation_at_least(min_generation)
     }
 
     /// Returns true if `other` belongs to the exact same `InstanceContext` as `self`.
@@ -558,8 +1114,62 @@ impl ECStore {
         Arc::ptr_eq(&self.ctx, &other.ctx)
     }
 
+    /// Return a generation-aware handle that resolves this instance's live [`ECStore`]
+    /// and eagerly rebinds to successor generations at hot-reload cutover.
+    pub fn dynamic_handle(self: &Arc<Self>) -> DynamicECStoreHandle {
+        let cell = Arc::new(std::sync::RwLock::new(self.clone()));
+        self.ctx.register_rebindable_store_cell(&cell);
+        DynamicECStoreHandle {
+            ctx: self.ctx.clone(),
+            cell,
+        }
+    }
+
+    /// Return `(node_count, total_endpoint_drives)` for the currently active
+    /// topology on this store's `InstanceContext`, if endpoints are configured.
+    pub fn active_topology_node_and_drive_counts(&self) -> Option<(usize, usize)> {
+        let endpoints = self.ctx.endpoints()?;
+        let nodes = endpoints.get_nodes().len();
+        let drives = endpoints.as_ref().iter().map(|pool| pool.endpoints.as_ref().len()).sum();
+        Some((nodes, drives))
+    }
+
+    /// Retire an superseded `ECStore` generation after atomic cutover: stops every
+    /// `Sets` reconnect monitor, closes remote disk clients, evicts decommissioned
+    /// peer channels from the connection cache, and closes removed local disk handles.
+    pub(crate) async fn retire(&self, retained_remote_hosts: &HashSet<String>, removed_local_disks: Vec<DiskStore>) {
+        for pool in &self.pools {
+            pool.stop_endpoint_monitor();
+        }
+        let mut evicted_keys = HashSet::new();
+        for disks in self.disk_map.values() {
+            for disk in disks.iter().flatten() {
+                if !disk.is_local() {
+                    let ep = disk.endpoint();
+                    let grid_host = ep.grid_host();
+                    let host_port = ep.host_port();
+                    let _ = disk.close().await;
+                    let key = if !grid_host.is_empty() {
+                        grid_host.clone()
+                    } else {
+                        host_port.clone()
+                    };
+                    if evicted_keys.insert(key) {
+                        evict_unretained_peer_connection(&grid_host, &host_port, retained_remote_hosts).await;
+                    }
+                }
+            }
+        }
+        for disk in removed_local_disks {
+            if let crate::disk::Disk::Local(wrapper) = disk.as_ref() {
+                wrapper.retire_handle();
+            }
+            let _ = disk.close().await;
+        }
+    }
+
     /// Probe candidate disks and erasure formats for an expansion or decommission
-    /// preflight check without mutating any disk or cluster state.
+    /// preflight check without mutating any disk, directory, or cluster state.
     pub async fn probe_candidate_pool_disks(
         self: &Arc<Self>,
         target: &EndpointServerPools,
@@ -568,6 +1178,29 @@ impl ECStore {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         let mut disks = Vec::new();
+
+        let active_endpoints = self
+            .ctx
+            .endpoints()
+            .unwrap_or_else(runtime_sources::endpoint_pools_or_default);
+        let active_remote_hosts = collect_remote_hosts(&active_endpoints);
+        let resolved_parities = Self::validate_storage_class_with_kvs(target, None)
+            .ok()
+            .and_then(|cfg| cfg.parities_for_sc(crate::config::storageclass::STANDARD));
+
+        let existing_local_snapshot: Vec<(String, std::path::PathBuf, DiskStore)> = {
+            let map_arc = self.ctx.local_disk_map();
+            let guard = map_arc.read().await;
+            guard
+                .iter()
+                .filter_map(|(ep_str, maybe_disk)| {
+                    let disk = maybe_disk.as_ref()?.clone();
+                    let path = std::path::PathBuf::from(disk.endpoint().get_file_path());
+                    Some((ep_str.clone(), path, disk))
+                })
+                .collect()
+        };
+        let existing_local_snapshot = Arc::new(existing_local_snapshot);
 
         // Determine which target pool indices need disk/format probing:
         // - For expansion: probe all added pools thoroughly (plus quick quorum sanity on retained pools).
@@ -589,28 +1222,95 @@ impl ECStore {
                 let expected_sets = pool_eps.set_count;
                 let expected_drives_per_set = pool_eps.drives_per_set;
                 let opt = probe_opt.clone();
+                let local_snapshot = existing_local_snapshot.clone();
+                let active_hosts = active_remote_hosts.clone();
 
                 futures.push(async move {
                     let host = ep_clone.host_port();
+                    let grid_host = ep_clone.grid_host();
                     let ep_str = ep_clone.to_string();
-                    // Reuse live registered disk if present; otherwise open read-only probe handle.
-                    let existing = if ep_clone.is_local {
-                        instance_ctx.local_disk_map().read().await.get(&ep_str).cloned().flatten()
-                    } else {
-                        None
-                    };
-                    let disk_res = match existing {
-                        Some(disk) => Ok(disk),
-                        None => crate::disk::new_disk_for_instance(&instance_ctx, &ep_clone, &opt).await,
-                    };
-                    let disk = match disk_res {
-                        Ok(disk) => disk,
-                        Err(err) => {
+
+                    if ep_clone.is_local {
+                        let file_path = ep_clone.get_file_path().to_string();
+                        let candidate_path = std::path::PathBuf::from(&file_path);
+                        let matched_existing = local_snapshot
+                            .iter()
+                            .find(|(k, p, _)| k == &ep_str || p == &candidate_path)
+                            .map(|(_, _, d)| d.clone());
+
+                        let existing = match matched_existing {
+                            Some(d) => Some(d),
+                            None => {
+                                let snap = local_snapshot.clone();
+                                let cp = candidate_path.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let canon_cand = std::fs::canonicalize(&cp).ok()?;
+                                    snap.iter()
+                                        .find(|(_, p, _)| std::fs::canonicalize(p).ok().as_ref() == Some(&canon_cand))
+                                        .map(|(_, _, d)| d.clone())
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            }
+                        };
+
+                        if let Some(disk) = existing {
+                            let info_res = disk.disk_info(&DiskInfoOptions::default()).await;
+                            let (total_bytes, free_bytes, free_inodes, fs_type, info_err) = match info_res {
+                                Ok(info) => (info.total, info.free, info.free_inodes, info.fs_type, None),
+                                Err(err) => (0, 0, 0, String::new(), Some(err.to_string())),
+                            };
+                            let (format_state, dep_id, fmt_err) =
+                                match disk.read_all(RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE).await {
+                                    Ok(raw) => {
+                                        classify_probed_format(raw.as_ref(), cluster_id, expected_sets, expected_drives_per_set)
+                                    }
+                                    Err(DiskError::VolumeNotFound | DiskError::FileNotFound | DiskError::UnformattedDisk) => {
+                                        (CandidateDiskFormatState::Unformatted, None, None)
+                                    }
+                                    Err(err) => (
+                                        CandidateDiskFormatState::Offline,
+                                        None,
+                                        Some(format!("failed to read disk format: {err}")),
+                                    ),
+                                };
                             return CandidateDiskProbe {
                                 pool_index: pool_idx,
                                 endpoint: ep_str,
                                 host,
-                                is_local: ep_clone.is_local,
+                                is_local: true,
+                                reachable: info_err.is_none() && format_state != CandidateDiskFormatState::Offline,
+                                format_state,
+                                deployment_id: dep_id,
+                                total_bytes,
+                                free_bytes,
+                                free_inodes,
+                                fs_type,
+                                error: fmt_err.or(info_err),
+                            };
+                        }
+
+                        // Pure read-only filesystem probe: NEVER call LocalDisk::new on unregistered paths!
+                        return match tokio::task::spawn_blocking(move || {
+                            probe_local_unregistered_disk_sync(
+                                pool_idx,
+                                ep_str.clone(),
+                                host.clone(),
+                                file_path,
+                                cluster_id,
+                                expected_sets,
+                                expected_drives_per_set,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(probe) => probe,
+                            Err(err) => CandidateDiskProbe {
+                                pool_index: pool_idx,
+                                endpoint: ep_clone.to_string(),
+                                host: ep_clone.host_port(),
+                                is_local: true,
                                 reachable: false,
                                 format_state: CandidateDiskFormatState::Offline,
                                 deployment_id: None,
@@ -618,77 +1318,81 @@ impl ECStore {
                                 free_bytes: 0,
                                 free_inodes: 0,
                                 fs_type: String::new(),
-                                error: Some(err.to_string()),
-                            };
-                        }
-                    };
-
-                    let info_res = disk.disk_info(&DiskInfoOptions::default()).await;
-                    let (total_bytes, free_bytes, free_inodes, fs_type, info_err) = match info_res {
-                        Ok(info) => (info.total, info.free, info.free_inodes, info.fs_type, None),
-                        Err(err) => (0, 0, 0, String::new(), Some(err.to_string())),
-                    };
-
-                    let (format_state, dep_id, fmt_err) = match disk.read_all(RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE).await {
-                        Ok(raw) => match serde_json::from_slice::<FormatV3>(raw.as_ref()) {
-                            Ok(fmt) => {
-                                if fmt.id != cluster_id {
-                                    (
-                                        CandidateDiskFormatState::ForeignCluster,
-                                        Some(fmt.id.to_string()),
-                                        Some(format!(
-                                            "disk belongs to foreign cluster deployment ID {} (expected {})",
-                                            fmt.id, cluster_id
-                                        )),
-                                    )
-                                } else if fmt.erasure.sets.len() != expected_sets
-                                    || fmt.erasure.sets.first().map_or(0, Vec::len) != expected_drives_per_set
-                                {
-                                    (
-                                        CandidateDiskFormatState::TopologyMismatch,
-                                        Some(fmt.id.to_string()),
-                                        Some(format!(
-                                            "disk format geometry ({}x{}) does not match target pool ({}x{})",
-                                            fmt.erasure.sets.len(),
-                                            fmt.erasure.sets.first().map_or(0, Vec::len),
-                                            expected_sets,
-                                            expected_drives_per_set
-                                        )),
-                                    )
-                                } else {
-                                    (CandidateDiskFormatState::MatchingCluster, Some(fmt.id.to_string()), None)
-                                }
-                            }
-                            Err(err) => (CandidateDiskFormatState::Corrupt, None, Some(format!("corrupted format.json: {err}"))),
-                        },
-                        Err(DiskError::VolumeNotFound | DiskError::FileNotFound | DiskError::UnformattedDisk) => {
-                            (CandidateDiskFormatState::Unformatted, None, None)
-                        }
-                        Err(err) => (
-                            CandidateDiskFormatState::Offline,
-                            None,
-                            Some(format!("failed to read disk format: {err}")),
-                        ),
-                    };
-
-                    CandidateDiskProbe {
-                        pool_index: pool_idx,
-                        endpoint: ep_str,
-                        host,
-                        is_local: ep_clone.is_local,
-                        reachable: info_err.is_none() && format_state != CandidateDiskFormatState::Offline,
-                        format_state,
-                        deployment_id: dep_id,
-                        total_bytes,
-                        free_bytes,
-                        free_inodes,
-                        fs_type,
-                        error: fmt_err.or(info_err),
+                                error: Some(format!("local disk probe worker panicked: {err}")),
+                            },
+                        };
                     }
+
+                    crate::cluster::rpc::http_auth::with_v2_only_rpc_signing(async move {
+                        let disk = match crate::disk::new_disk_for_instance(&instance_ctx, &ep_clone, &opt).await {
+                            Ok(disk) => disk,
+                            Err(err) => {
+                                evict_unretained_peer_connection(&grid_host, &host, &active_hosts).await;
+                                return CandidateDiskProbe {
+                                    pool_index: pool_idx,
+                                    endpoint: ep_str,
+                                    host,
+                                    is_local: false,
+                                    reachable: false,
+                                    format_state: CandidateDiskFormatState::Offline,
+                                    deployment_id: None,
+                                    total_bytes: 0,
+                                    free_bytes: 0,
+                                    free_inodes: 0,
+                                    fs_type: String::new(),
+                                    error: Some(err.to_string()),
+                                };
+                            }
+                        };
+
+                        let info_res = disk.disk_info(&DiskInfoOptions::default()).await;
+                        let (total_bytes, free_bytes, free_inodes, fs_type, info_err) = match info_res {
+                            Ok(info) => (info.total, info.free, info.free_inodes, info.fs_type, None),
+                            Err(err) => (0, 0, 0, String::new(), Some(err.to_string())),
+                        };
+
+                        let (format_state, dep_id, fmt_err) = match disk.read_all(RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE).await {
+                            Ok(raw) => classify_probed_format(raw.as_ref(), cluster_id, expected_sets, expected_drives_per_set),
+                            Err(DiskError::VolumeNotFound | DiskError::FileNotFound | DiskError::UnformattedDisk) => {
+                                (CandidateDiskFormatState::Unformatted, None, None)
+                            }
+                            Err(err) => (
+                                CandidateDiskFormatState::Offline,
+                                None,
+                                Some(format!("failed to read disk format: {err}")),
+                            ),
+                        };
+
+                        let _ = disk.close().await;
+                        evict_unretained_peer_connection(&grid_host, &host, &active_hosts).await;
+
+                        CandidateDiskProbe {
+                            pool_index: pool_idx,
+                            endpoint: ep_str,
+                            host,
+                            is_local: false,
+                            reachable: info_err.is_none() && format_state != CandidateDiskFormatState::Offline,
+                            format_state,
+                            deployment_id: dep_id,
+                            total_bytes,
+                            free_bytes,
+                            free_inodes,
+                            fs_type,
+                            error: fmt_err.or(info_err),
+                        }
+                    })
+                    .await
                 });
             }
 
-            let pool_probes = join_all(futures).await;
+            let mut indexed_probes: Vec<(usize, CandidateDiskProbe)> = stream::iter(futures.into_iter().enumerate())
+                .map(|(idx, fut)| async move { (idx, fut.await) })
+                .buffer_unordered(16)
+                .collect()
+                .await;
+            indexed_probes.sort_by_key(|(idx, _)| *idx);
+            let pool_probes: Vec<CandidateDiskProbe> = indexed_probes.into_iter().map(|(_, p)| p).collect();
+
             let mut online_count = 0usize;
             let mut unformatted_count = 0usize;
             let mut matching_count = 0usize;
@@ -765,10 +1469,16 @@ impl ECStore {
                         pool_eps.cmd_line
                     ));
                 }
-            } else {
-                // Retained/surviving pool must maintain strict write quorum per erasure set.
-                let parity = crate::store::init_format::ec_drives_no_config(pool_eps.drives_per_set).unwrap_or(0);
-                let required_per_set = pool_eps.drives_per_set.saturating_sub(parity).max(1);
+            } else if pool_eps.drives_per_set > 0 {
+                // Retained/surviving pool must maintain strict write quorum per erasure set:
+                // when data == parity, write quorum is `data + 1` (preventing 50/50 split-brain).
+                let parity = resolved_parities
+                    .as_ref()
+                    .and_then(|v| v.get(pool_idx).copied())
+                    .or_else(|| crate::store::init_format::ec_drives_no_config(pool_eps.drives_per_set).ok())
+                    .unwrap_or(0);
+                let data = pool_eps.drives_per_set.saturating_sub(parity);
+                let required_per_set = if data > 0 && data == parity { data + 1 } else { data.max(1) };
                 for (set_idx, set_probes) in pool_probes.chunks(pool_eps.drives_per_set).enumerate() {
                     let set_online = set_probes
                         .iter()
@@ -776,7 +1486,7 @@ impl ECStore {
                         .count();
                     if set_online < required_per_set {
                         errors.push(format!(
-                            "surviving pool {pool_idx} set {set_idx} has only {set_online}/{} healthy drives (need at least {required_per_set} for quorum)",
+                            "surviving pool {pool_idx} set {set_idx} has only {set_online}/{} healthy drives (need at least {required_per_set} for write quorum)",
                             pool_eps.drives_per_set
                         ));
                     }
@@ -808,16 +1518,6 @@ impl ECStore {
     /// Execute a zero-downtime live pool topology hot-reload, returning the newly
     /// published generation `Arc<ECStore>` without closing listeners or restarting
     /// the process.
-    ///
-    /// # Safety / Consistency Guarantees
-    /// - Serialized against rebalance and decommission starts via `self.start_gate`.
-    /// - Reuses live local `DiskStore` handles and the primary `LocalClient` lock
-    ///   table so in-flight requests on the previous `Arc<ECStore>` generation
-    ///   complete cleanly and maintain mutual exclusion with new requests.
-    /// - Validates all pools, formats newly added pools with the cluster's existing
-    ///   `deployment_id`, persists updated `pool.bin` across quorum, propagates
-    ///   existing buckets onto newly expanded pools, refreshes storage class and
-    ///   notification peer clients, and atomically swaps global & instance handles.
     pub async fn prepare_and_commit_topology_reload(
         self: &Arc<Self>,
         server_addr: SocketAddr,
@@ -843,11 +1543,6 @@ impl ECStore {
     /// `before_cutover` strictly AFTER `pool.bin` has been durably committed across
     /// quorum and strictly BEFORE this node switches live S3 traffic to the new
     /// `ECStore` generation.
-    ///
-    /// During pool expansion, the elected writer uses `before_cutover` to wake and
-    /// await all newly joining standby nodes until their full `ECStore` is installed
-    /// (exiting restricted `BootstrapLocalTarget` mode), eliminating any window in
-    /// which live user-bucket writes could be routed to a standby peer.
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_and_commit_topology_reload_with_barrier<F, Fut>(
         self: &Arc<Self>,
@@ -863,11 +1558,51 @@ impl ECStore {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
+        self.prepare_and_commit_topology_reload_with_cutover(
+            server_addr,
+            target_endpoints,
+            target_setup_type,
+            mode,
+            shutdown_token,
+            topology_fingerprint,
+            before_cutover,
+            |_new_ec| async { Ok(()) },
+        )
+        .await
+    }
+
+    /// Execute a two-phase zero-downtime live pool topology hot-reload with a unified
+    /// atomic `on_cutover` hook so upper-layer `ServerContextSlot` / `AppContext` / `IAM`
+    /// handles switch in lockstep with `ECStore` and `BucketMetadataSys`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_and_commit_topology_reload_with_cutover<F, Fut, C, CFut>(
+        self: &Arc<Self>,
+        server_addr: SocketAddr,
+        target_endpoints: EndpointServerPools,
+        target_setup_type: SetupType,
+        mode: TopologyReloadMode,
+        shutdown_token: CancellationToken,
+        topology_fingerprint: Option<String>,
+        before_cutover: F,
+        on_cutover: C,
+    ) -> Result<TopologyReloadOutcome>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+        C: FnOnce(Arc<Self>) -> CFut,
+        CFut: std::future::Future<Output = Result<()>>,
+    {
         let started = Instant::now();
+        let movement_gate = self.ctx.movement_start_gate();
+        let _movement_guard = movement_gate.lock().await;
         let _start_guard = self.start_gate.lock().await;
 
+        self.ensure_not_retired()?;
         if self.is_rebalance_started().await {
             return Err(Error::other("cannot hot-reload pool topology while a rebalance is in progress"));
+        }
+        if self.is_decommission_running().await {
+            return Err(Error::other("cannot hot-reload pool topology while a pool decommission is in progress"));
         }
 
         let current_endpoints = self
@@ -894,71 +1629,88 @@ impl ECStore {
         let target_storage_class = crate::config::storageclass::lookup_config_for_pools(&target_sc_kvs, &target_drive_counts)?;
         let target_storage_class_arc = Arc::new(target_storage_class.clone());
 
-        // Capture existing buckets BEFORE topology swap so we can ensure every
-        // existing bucket directory exists on any newly added pool.
+        // Capture existing buckets BEFORE topology swap (propagating errors!) so every
+        // existing bucket directory exists on newly added pools before traffic cutover.
         let existing_buckets = if mode == TopologyReloadMode::Expand {
-            self.list_buckets_for_metadata_startup().await.unwrap_or_default()
+            self.list_buckets_for_metadata_startup().await?
         } else {
             Vec::new()
         };
 
-        // Capture previous local disk/lock registries so a failure before commit
-        // restores the exact active state cleanly.
-        let previous_endpoints = current_endpoints.clone();
         let previous_pool_count = self.pools.len();
-
-        refresh_local_disks_for_topology_reload(&self.ctx, target_endpoints.clone()).await?;
-        refresh_lock_clients(target_endpoints.clone());
-
-        let build_result: Result<(Arc<ECStore>, usize)> = async {
-            let mut host = server_addr.ip().to_string();
-            if host.is_empty() {
-                host = runtime_sources::rustfs_host().await;
+        let mut old_to_new_pool = HashMap::new();
+        for (new_idx, pool_eps) in target_endpoints.as_ref().iter().enumerate() {
+            if let Some((old_idx, _)) = current_endpoints
+                .as_ref()
+                .iter()
+                .enumerate()
+                .find(|(_, cur)| cur.cmd_line == pool_eps.cmd_line)
+            {
+                old_to_new_pool.insert(old_idx, new_idx);
             }
-            let mut port = server_addr.port().to_string();
-            if port.is_empty() {
-                port = runtime_sources::rustfs_port().to_string();
-            }
-            init_local_peer(&target_endpoints, &host, &port).await;
+        }
 
+        // Stage local disks, lock clients, and local peer identity WITHOUT mutating
+        // any live registry until atomic cutover.
+        let mut staged_locals =
+            runtime_sources::prepare_staged_local_disks_for_reload(&self.ctx, target_endpoints.clone()).await?;
+        let staged_lock_clients = build_staged_lock_clients_map(&target_endpoints);
+        let staged_lock_registry = runtime_sources::LockRegistry::new(staged_lock_clients.clone());
+        let mut host = server_addr.ip().to_string();
+        if host.is_empty() {
+            host = runtime_sources::rustfs_host().await;
+        }
+        let mut port = server_addr.port().to_string();
+        if port.is_empty() {
+            port = runtime_sources::rustfs_port().to_string();
+        }
+        let staged_local_node_name = resolve_local_peer_name(&target_endpoints, &host, &port);
+        let active_remote_hosts = collect_remote_hosts(&current_endpoints);
+        let retained_remote_hosts = collect_remote_hosts(&target_endpoints);
+
+        let mut opened_remote_disks: Vec<DiskStore> = Vec::new();
+        let mut created_sets: Vec<Arc<Sets>> = Vec::new();
+        let mut pool_meta_persisted_by_writer = false;
+
+        let build_result: Result<(Arc<ECStore>, HashSet<String>, usize)> = async {
             let added_cmds: HashSet<&str> = diff.added_pools.iter().map(|p| p.cmd_line.as_str()).collect();
             let mut new_pools = Vec::with_capacity(target_endpoints.as_ref().len());
             let mut new_disk_map = HashMap::with_capacity(target_endpoints.as_ref().len());
-            let mut local_disks = Vec::new();
             let mut pool_meta_bootstrap_authorities = Vec::with_capacity(target_endpoints.as_ref().len());
 
             for (i, pool_eps) in target_endpoints.as_ref().iter().enumerate() {
                 let is_added_pool = added_cmds.contains(pool_eps.cmd_line.as_str());
-                // For a newly added pool, the pool's first endpoint creates format.json
-                // with the cluster's existing deployment_id. If the coordinator is expanding
-                // a remote pool whose nodes haven't formatted yet, allow pool-0 elected writer
-                // to format unformatted drives too when local pool-0 is the coordinator.
-                let pool_first_is_local = pool_first_endpoint_is_local(pool_eps);
-                let coordinator_can_format_new_pool =
-                    is_added_pool && target_endpoints.as_ref().first().is_some_and(pool_first_endpoint_is_local);
-                let allow_format_creator = pool_first_is_local || coordinator_can_format_new_pool;
+                // Single-creator invariant: ONLY the node owning endpoint 0 of pool `i`
+                // may create `format.json` on unformatted drives in pool `i`.
+                let allow_format_creator = pool_first_endpoint_is_local(pool_eps);
 
                 let parity_drives = default_pool_parities
                     .get(i)
                     .copied()
                     .ok_or_else(|| Error::other(format!("topology reload failed to resolve parity for pool {i}")))?;
 
-                let (mut disks, errs) = init_format::init_disks(
+                let (mut disks, errs) = init_format::init_disks_with_staged_locals(
                     &self.ctx,
                     &pool_eps.endpoints,
                     &DiskOption {
                         cleanup: false,
                         health_check: true,
                     },
+                    &staged_locals.local_disk_map,
                 )
                 .await;
+                for disk in disks.iter().flatten() {
+                    if !disk.is_local() {
+                        opened_remote_disks.push(disk.clone());
+                    }
+                }
                 check_disk_fatal_errs(&errs)?;
 
                 let loaded_format = {
                     let mut times = 0_u32;
                     let mut interval = 1_u64;
                     loop {
-                        match init_format::connect_load_init_formats_with_instance_ctx(
+                        match init_format::connect_load_init_formats_staged(
                             &self.ctx,
                             allow_format_creator,
                             &mut disks,
@@ -1004,60 +1756,55 @@ impl ECStore {
                     PoolMetaBootstrapAuthority::None
                 });
 
+                runtime_sources::sync_staged_local_disks_with_quorum(&mut staged_locals, i, pool_eps, &disks);
                 for disk in disks.iter().flatten() {
                     disk.enable_health_check();
-                    if disk.is_local() {
-                        local_disks.push(disk.clone());
-                    }
                 }
 
-                let sets = Sets::new_with_instance_ctx(disks.clone(), pool_eps, &fm, i, parity_drives, self.ctx.clone()).await?;
+                let sets = Sets::new_with_staged_resources(
+                    disks.clone(),
+                    pool_eps,
+                    &fm,
+                    i,
+                    parity_drives,
+                    self.ctx.clone(),
+                    Some(target_setup_type == SetupType::DistErasure),
+                    staged_locals.set_drives.get(i).map(Vec::as_slice),
+                    Some(&staged_lock_registry),
+                    Some(staged_local_node_name.clone()),
+                )
+                .await?;
+                created_sets.push(sets.clone());
                 new_pools.push(sets);
                 new_disk_map.insert(i, disks);
             }
 
-            if target_setup_type != SetupType::DistErasure {
-                runtime_sources::record_local_disks(&self.ctx, local_disks).await;
-            }
-            prewarm_local_disk_id_map_with_instance_ctx(&self.ctx).await;
-
-            // Ensure existing buckets exist on all newly added pools before publishing traffic to them.
+            let mut propagated_names = HashSet::new();
             let mut buckets_propagated = 0usize;
             if mode == TopologyReloadMode::Expand && !existing_buckets.is_empty() {
-                for (pool_idx, pool_sets) in new_pools.iter().enumerate() {
-                    if !added_cmds.contains(pool_sets.endpoints.cmd_line.as_str()) {
-                        continue;
-                    }
-                    for bucket in &existing_buckets {
-                        let opts = MakeBucketOptions {
-                            force_create: true,
-                            ..Default::default()
-                        };
-                        match pool_sets.make_bucket(&bucket.name, &opts).await {
-                            Ok(()) => {
-                                buckets_propagated = buckets_propagated.saturating_add(1);
-                            }
-                            Err(err) if crate::error::is_err_bucket_exists(&err) => {}
-                            Err(err) => {
-                                warn!(
-                                    event = EVENT_TOPOLOGY_RELOAD_STAGE,
-                                    component = LOG_COMPONENT_ECSTORE,
-                                    subsystem = LOG_SUBSYSTEM_TOPOLOGY_RELOAD,
-                                    stage = "propagate_bucket",
-                                    pool_index = pool_idx,
-                                    bucket = %bucket.name,
-                                    error = %err,
-                                    "Failed to create existing bucket on newly added pool during hot-reload"
-                                );
-                                return Err(Error::other(format!(
-                                    "failed to propagate bucket `{}` onto expanded pool {pool_idx}: {err}",
-                                    bucket.name
-                                )));
+                buckets_propagated = buckets_propagated.saturating_add(
+                    propagate_buckets_to_added_pools(&new_pools, &added_cmds, &existing_buckets, &mut propagated_names).await?,
+                );
+            }
+
+            let remapped_rebalance_meta = {
+                let current_rebal = self.rebalance_meta.read().await.clone();
+                current_rebal.map(|mut meta| {
+                    if !meta.pool_stats.is_empty() {
+                        let mut next_stats =
+                            vec![crate::services::rebalance::RebalanceStats::default(); target_endpoints.as_ref().len()];
+                        for (&old_idx, &new_idx) in &old_to_new_pool {
+                            if let Some(stat) = meta.pool_stats.get(old_idx)
+                                && let Some(slot) = next_stats.get_mut(new_idx)
+                            {
+                                *slot = stat.clone();
                             }
                         }
+                        meta.pool_stats = next_stats;
                     }
-                }
-            }
+                    meta
+                })
+            };
 
             let peer_sys = S3PeerSys::new_with_instance_ctx(&target_endpoints, self.ctx.clone());
             let mut candidate_pool_meta = PoolMeta::new(&new_pools, &current_pool_meta)?;
@@ -1077,7 +1824,7 @@ impl ECStore {
                 pools: new_pools,
                 peer_sys,
                 pool_meta: RwLock::new(candidate_pool_meta),
-                rebalance_meta: RwLock::new(self.rebalance_meta.read().await.clone()),
+                rebalance_meta: RwLock::new(remapped_rebalance_meta),
                 decommission_cancelers: RwLock::new(vec![None; target_endpoints.as_ref().len()]),
                 start_gate: Mutex::new(()),
                 pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::new(pool_meta_write_state),
@@ -1098,7 +1845,12 @@ impl ECStore {
             let mut attempt = 0usize;
             loop {
                 match new_ec.init_pool_metadata_for_startup().await {
-                    Ok(_) => break,
+                    Ok(_) => {
+                        if elected_bootstrap_writer {
+                            pool_meta_persisted_by_writer = true;
+                        }
+                        break;
+                    }
                     Err(err) if is_pool_meta_bootstrap_pending(&err) && attempt < NON_WRITER_POOL_META_WAIT_ATTEMPTS => {
                         attempt = attempt.saturating_add(1);
                         tokio::select! {
@@ -1118,23 +1870,57 @@ impl ECStore {
             // S3 traffic to the new generation.
             before_cutover().await?;
 
-            Ok((new_ec, buckets_propagated))
+            Ok((new_ec, propagated_names, buckets_propagated))
         }
         .await;
 
-        let (new_ec, buckets_propagated) = match build_result {
+        let (new_ec, mut propagated_names, mut buckets_propagated) = match build_result {
             Ok(result) => result,
             Err(err) => {
-                // Roll back local disk and lock client registries to the untouched active topology.
-                let _ = refresh_local_disks_for_topology_reload(&self.ctx, previous_endpoints.clone()).await;
-                refresh_lock_clients(previous_endpoints);
+                for sets in created_sets {
+                    sets.stop_endpoint_monitor();
+                }
+                for disk in opened_remote_disks {
+                    let ep = disk.endpoint();
+                    let grid_host = ep.grid_host();
+                    let host_port = ep.host_port();
+                    let _ = disk.close().await;
+                    evict_unretained_peer_connection(&grid_host, &host_port, &active_remote_hosts).await;
+                }
+                runtime_sources::abort_staged_local_disks_for_reload(staged_locals).await;
+                if pool_meta_persisted_by_writer
+                    && let Err(rb_err) = self.rollback_pool_meta_after_failed_reload(&current_pool_meta).await
+                {
+                    warn!(
+                        event = EVENT_TOPOLOGY_RELOAD_STAGE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_TOPOLOGY_RELOAD,
+                        stage = "rollback_pool_meta",
+                        error = %rb_err,
+                        "Failed to roll back pool.bin after aborted staged hot-reload"
+                    );
+                }
                 return Err(err);
             }
         };
 
+        // Hold exclusive `bucket_topology_gate` across the final delta bucket sync
+        // and atomic RCU cutover so concurrent `CreateBucket` operations cannot
+        // straddle old/new generations or miss bucket propagation on expanded pools.
+        let bucket_gate = self.ctx.bucket_topology_gate();
+        let _bucket_cutover_guard = bucket_gate.write().await;
+
+        if mode == TopologyReloadMode::Expand {
+            let added_cmds: HashSet<&str> = diff.added_pools.iter().map(|p| p.cmd_line.as_str()).collect();
+            let latest_buckets = self.list_buckets_for_metadata_startup().await?;
+            buckets_propagated = buckets_propagated.saturating_add(
+                propagate_buckets_to_added_pools(&new_ec.pools, &added_cmds, &latest_buckets, &mut propagated_names).await?,
+            );
+        }
+
         // Pin the retiring store generation to the previous storage class snapshot
         // so any in-flight requests still finishing on `self` never observe a
-        // mismatched pool count after `GLOBAL_STORAGE_CLASS` switches over.
+        // mismatched pool count after the active storage class switches over.
         let previous_storage_class = runtime_sources::storage_class_config_snapshot();
         for pool in &self.pools {
             for set in &pool.disk_set {
@@ -1142,8 +1928,15 @@ impl ECStore {
             }
         }
 
-        // Atomic RCU cutover: publish the new topology, storage class, and generation
-        // store without closing any TCP listeners or interrupting in-flight requests.
+        // Atomic RCU cutover: commit staged local disk registries (including shifted
+        // `pool_idx` on surviving disks and pruned `local_disk_id_map`), lock clients,
+        // positional state, storage class, BucketMetadataSys, and upper-layer handles.
+        let removed_local_disks = runtime_sources::commit_staged_local_disks_for_reload(&self.ctx, staged_locals).await?;
+        self.ctx.reconcile_positional_pool_state(&old_to_new_pool);
+        self.ctx.delete_recovery_hints().reset_on_topology_reload(&old_to_new_pool);
+        runtime_sources::replace_lock_clients(staged_lock_clients);
+        runtime_sources::set_local_node_name(staged_local_node_name).await;
+
         crate::config::set_global_storage_class(target_storage_class);
         for pool in &new_ec.pools {
             for set in &pool.disk_set {
@@ -1154,10 +1947,18 @@ impl ECStore {
         self.ctx.update_erasure_type(target_setup_type).await;
         let node_count = u64::try_from(target_endpoints.get_nodes().len().max(1)).unwrap_or(1);
         self.ctx.replace_bucket_monitor(node_count);
-        self.ctx.rebind_bucket_metadata_store(new_ec.clone()).await;
+        self.ctx.rebind_bucket_metadata_store_sync(&new_ec);
+        self.ctx.set_live_store(&new_ec);
         runtime_sources::replace_object_store(new_ec.clone());
+        on_cutover(new_ec.clone()).await?;
+        drop(_bucket_cutover_guard);
         let _ = replace_global_notification_sys(target_endpoints.clone(), topology_fingerprint).await;
         let generation = self.ctx.advance_topology_generation();
+
+        // Retire Gen-N-1 background monitors/connections and transfer per-generation
+        // background supervisors onto `new_ec`.
+        self.retire(&retained_remote_hosts, removed_local_disks).await;
+        let _ = new_ec.spawn_generation_background_workers(&target_endpoints, &shutdown_token);
 
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let added_pools: Vec<String> = diff.added_pools.iter().map(|p| p.cmd_line.clone()).collect();
@@ -1338,6 +2139,101 @@ mod tests {
             diff.errors.iter().any(|e| e.contains("maintenance mode is `decommission`")),
             "expected mode mismatch error, got {:?}",
             diff.errors
+        );
+    }
+
+    #[test]
+    fn analyze_topology_transition_rejects_surviving_pool_reordering_during_decommission() {
+        let current = EndpointServerPools::from(vec![
+            make_pool(0, "node-a", 4),
+            make_pool(1, "node-b", 4),
+            make_pool(2, "node-c", 4),
+        ]);
+        // Remove Pool 0 (completed), but swap surviving Pool 1 and Pool 2!
+        let target = EndpointServerPools::from(vec![make_pool(0, "node-c", 4), make_pool(1, "node-b", 4)]);
+        let meta = pool_meta_from(&current, &[0]);
+
+        let diff = analyze_topology_transition(&current, &target, &meta, Some(TopologyReloadMode::Decommission));
+        assert_eq!(diff.kind, TopologyTransitionKind::Invalid);
+        assert!(
+            diff.errors.iter().any(|e| e.contains("reordering surviving pools")),
+            "expected surviving pool reordering error, got {:?}",
+            diff.errors
+        );
+    }
+
+    #[test]
+    fn analyze_topology_transition_rejects_local_to_distributed_mode_change() {
+        let mut local_pool = make_pool(0, "local-a", 4);
+        for ep in local_pool.endpoints.as_mut() {
+            ep.is_local = true;
+        }
+        let remote_pool = make_pool(1, "remote-b", 4);
+        let current = EndpointServerPools::from(vec![local_pool.clone()]);
+        let target = EndpointServerPools::from(vec![local_pool, remote_pool]);
+        let meta = pool_meta_from(&current, &[]);
+
+        let diff = analyze_topology_transition(&current, &target, &meta, Some(TopologyReloadMode::Expand));
+        assert_eq!(diff.kind, TopologyTransitionKind::Invalid);
+        assert!(
+            diff.errors
+                .iter()
+                .any(|e| e.contains("cannot transition between single-node local topology and distributed")),
+            "expected local <-> distributed transition error, got {:?}",
+            diff.errors
+        );
+    }
+
+    #[test]
+    fn analyze_topology_transition_rejects_expand_when_completed_decommission_pool_remains() {
+        let current = EndpointServerPools::from(vec![make_pool(0, "node-a", 4), make_pool(1, "node-b", 4)]);
+        let target = EndpointServerPools::from(vec![
+            make_pool(0, "node-a", 4),
+            make_pool(1, "node-b", 4),
+            make_pool(2, "node-c", 4),
+        ]);
+        let meta = pool_meta_from(&current, &[0]);
+
+        let diff = analyze_topology_transition(&current, &target, &meta, Some(TopologyReloadMode::Expand));
+        assert_eq!(diff.kind, TopologyTransitionKind::Invalid);
+        assert!(
+            diff.errors.iter().any(|e| e.contains("has already completed decommission")),
+            "expected completed-decommission blocking error on expand, got {:?}",
+            diff.errors
+        );
+    }
+
+    #[test]
+    fn analyze_topology_transition_rejects_single_drive_erasure_pool() {
+        let current = EndpointServerPools::from(vec![make_pool(0, "node-a", 4)]);
+        let target = EndpointServerPools::from(vec![make_pool(0, "node-a", 4), make_pool(1, "node-single", 1)]);
+        let meta = pool_meta_from(&current, &[]);
+
+        let diff = analyze_topology_transition(&current, &target, &meta, Some(TopologyReloadMode::Expand));
+        assert_eq!(diff.kind, TopologyTransitionKind::Invalid);
+        assert!(
+            diff.errors.iter().any(|e| e.contains("minimum for erasure coding is 4")),
+            "expected drives_per_set < 4 error for 1-drive pool, got {:?}",
+            diff.errors
+        );
+    }
+
+    #[test]
+    fn probe_local_unregistered_disk_sync_is_purely_read_only_without_creating_rustfs_sys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path_str = dir.path().display().to_string();
+        let probe = probe_local_unregistered_disk_sync(1, path_str.clone(), String::new(), path_str, uuid::Uuid::new_v4(), 1, 4);
+        assert!(probe.reachable, "empty candidate directory should be reachable: {probe:?}");
+        assert_eq!(probe.format_state, CandidateDiskFormatState::Unformatted);
+        assert!(probe.total_bytes > 0, "statvfs should report positive total_bytes");
+        assert!(
+            !dir.path().join(RUSTFS_META_BUCKET).exists(),
+            "read-only candidate probe MUST NOT create .rustfs.sys directory"
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).expect("read_dir").collect();
+        assert!(
+            entries.is_empty(),
+            "read-only candidate probe MUST NOT leave any probe or reserve files behind: {entries:?}"
         );
     }
 }

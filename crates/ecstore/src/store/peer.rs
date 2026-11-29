@@ -704,6 +704,7 @@ fn build_lock_clients_map(endpoint_pools: &EndpointServerPools) -> HashMap<Strin
     }
 
     let mut clients = HashMap::new();
+    let existing_map = runtime_sources::global_lock_clients();
     let existing_local = runtime_sources::global_lock_client();
     let mut local_client_handle = existing_local.clone();
 
@@ -727,12 +728,20 @@ fn build_lock_clients_map(endpoint_pools: &EndpointServerPools) -> HashMap<Strin
             }
 
             clients.insert(key, local_client);
+        } else if let Some(existing_remote) = existing_map.as_ref().and_then(|map| map.get(&key)).cloned() {
+            clients.insert(key, existing_remote);
         } else {
             clients.insert(key, Arc::new(RemoteClient::new(endpoint.url.to_string())) as Arc<dyn LockClient>);
         }
     }
 
     clients
+}
+
+/// Build a staged lock-client map for `endpoint_pools` without mutating
+/// the active lock-client registry until atomic hot-reload cutover.
+pub(super) fn build_staged_lock_clients_map(endpoint_pools: &EndpointServerPools) -> HashMap<String, Arc<dyn LockClient>> {
+    build_lock_clients_map(endpoint_pools)
 }
 
 pub fn init_lock_clients(endpoint_pools: EndpointServerPools) {
@@ -771,30 +780,28 @@ fn endpoint_rpc_authority(endpoint: &Endpoint) -> Option<String> {
     })
 }
 
-pub(super) async fn init_local_peer(endpoint_pools: &EndpointServerPools, host: &String, port: &String) {
-    let mut peer_set = Vec::new();
-    endpoint_pools.as_ref().iter().for_each(|endpoints| {
-        endpoints.endpoints.as_ref().iter().for_each(|endpoint| {
+pub(super) fn resolve_local_peer_name(endpoint_pools: &EndpointServerPools, host: &str, port: &str) -> String {
+    for endpoints in endpoint_pools.as_ref() {
+        for endpoint in endpoints.endpoints.as_ref() {
             if endpoint.get_type() == EndpointType::Url
                 && endpoint.is_local
                 && let Some(authority) = endpoint_rpc_authority(endpoint)
             {
-                peer_set.push(authority);
+                return authority;
             }
-        });
-    });
-
-    if peer_set.is_empty() {
-        if !host.is_empty() {
-            runtime_sources::set_local_node_name(format!("{host}:{port}")).await;
-            return;
         }
-
-        runtime_sources::set_local_node_name(format!("127.0.0.1:{port}")).await;
-        return;
     }
 
-    runtime_sources::set_local_node_name(peer_set[0].clone()).await;
+    if !host.is_empty() {
+        return format!("{host}:{port}");
+    }
+
+    format!("127.0.0.1:{port}")
+}
+
+pub(super) async fn init_local_peer(endpoint_pools: &EndpointServerPools, host: &str, port: &str) {
+    let resolved = resolve_local_peer_name(endpoint_pools, host, port);
+    runtime_sources::set_local_node_name(resolved).await;
 }
 
 pub async fn get_disk_infos(disks: &[Option<DiskStore>]) -> Vec<Option<DiskInfo>> {

@@ -779,13 +779,13 @@ pub mod storage {
     #[cfg(feature = "internode-transport")]
     pub use crate::store::external_rpc_disk;
     pub use crate::store::{
-        BootstrapLocalTarget, CandidateDiskFormatState, CandidateDiskProbe, CandidateDiskProbeReport, ECStore,
-        PoolGeometrySummary, SCANNER_PUBLICATION_LEASE_TTL_MS, ScannerDataMovementPauseStatus, TopologyDiff, TopologyReloadMode,
-        TopologyReloadOutcome, TopologyTransitionKind, all_local_disk, all_local_disk_path, analyze_topology_transition,
-        find_local_disk_by_ref, find_local_disk_by_ref_for_rpc, find_local_disk_by_ref_for_scanner_rpc, init_local_disks,
-        init_local_disks_with_instance_ctx, init_lock_clients, prewarm_local_disk_id_map,
-        prewarm_local_disk_id_map_with_instance_ctx, refresh_local_disks_for_topology_reload, refresh_lock_clients,
-        summarize_endpoint_pools, summarize_pool_geometry,
+        BootstrapLocalTarget, CandidateDiskFormatState, CandidateDiskProbe, CandidateDiskProbeReport, DynamicECStoreHandle,
+        ECStore, PoolGeometrySummary, SCANNER_PUBLICATION_LEASE_TTL_MS, ScannerDataMovementPauseStatus, TopologyDiff,
+        TopologyReloadMode, TopologyReloadOutcome, TopologyTransitionKind, all_local_disk, all_local_disk_path,
+        analyze_topology_transition, find_local_disk_by_ref, find_local_disk_by_ref_for_rpc,
+        find_local_disk_by_ref_for_scanner_rpc, init_local_disks, init_local_disks_with_instance_ctx, init_lock_clients,
+        prewarm_local_disk_id_map, prewarm_local_disk_id_map_with_instance_ctx, refresh_local_disks_for_topology_reload,
+        refresh_lock_clients, summarize_endpoint_pools, summarize_pool_geometry,
     };
     pub use crate::store::{HealObjectAbsenceProof, HealObjectStorageResult};
 }

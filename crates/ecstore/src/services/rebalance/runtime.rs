@@ -177,7 +177,10 @@ pub(super) fn rollback_local_rebalance_worker_activation(
 impl ECStore {
     #[tracing::instrument(skip_all)]
     pub async fn start_rebalance(self: &Arc<Self>) -> Result<()> {
+        let movement_start_gate = self.ctx.movement_start_gate();
+        let _instance_start_guard = movement_start_gate.lock().await;
         let _start_guard = self.start_gate.lock().await;
+        self.ensure_not_retired()?;
         let _activation_guard = self.rebalance_activation_write_guard(None, "start rebalance").await?;
         let movement_gate = self.ctx.data_movement_operation_gate();
         let _movement_guard = movement_gate.write().await;

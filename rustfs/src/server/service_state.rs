@@ -130,9 +130,14 @@ impl ServiceStateManager {
     }
 
     /// Notify systemd that a live zero-downtime topology/configuration reload
-    /// has started (`RELOADING=1`). Safe to call only while `Ready`.
+    /// has started (`RELOADING=1` + `MONOTONIC_USEC`). Serialized under
+    /// `published_state` so reload notifications never race with `Stopping`.
     pub fn notify_reloading(&self) {
-        if self.current_state() != ServiceState::Ready {
+        let published_state = match self.published_state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *published_state != Some(ServiceState::Ready) || self.current_state() != ServiceState::Ready {
             return;
         }
         info!(status = SERVICE_STATUS_RELOADING, "RustFS Service is hot-reloading configuration");
@@ -140,9 +145,14 @@ impl ServiceStateManager {
     }
 
     /// Notify systemd that a live reload completed or aborted and the service
-    /// remains ready (`READY=1`).
+    /// remains ready (`READY=1`). Serialized under `published_state` so reload
+    /// completion never overwrites `Stopping`.
     pub fn notify_reloaded(&self) {
-        if self.current_state() != ServiceState::Ready {
+        let published_state = match self.published_state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *published_state != Some(ServiceState::Ready) || self.current_state() != ServiceState::Ready {
             return;
         }
         info!(status = SERVICE_STATUS_RUNNING, "RustFS Service completed hot-reload and remains ready");
@@ -209,18 +219,28 @@ fn notify_systemd_daemon(state: ServiceState) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+fn monotonic_clock_usec() -> Option<u128> {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let sec = u128::try_from(ts.tv_sec).ok()?;
+    let nsec = u128::try_from(ts.tv_nsec).ok()?;
+    Some(sec.saturating_mul(1_000_000).saturating_add(nsec / 1_000))
+}
+
 #[cfg(target_os = "linux")]
 fn notify_systemd_reloading() {
     use libsystemd::daemon::{NotifyState, notify};
     use tracing::{debug, error};
 
-    let result = notify(
-        false,
-        &[
-            NotifyState::Reloading,
-            NotifyState::Status(SERVICE_STATUS_RELOADING.to_string()),
-        ],
-    );
+    let mut states = Vec::with_capacity(3);
+    states.push(NotifyState::Reloading);
+    if let Some(usec) = monotonic_clock_usec() {
+        states.push(NotifyState::Custom(format!("MONOTONIC_USEC={usec}")));
+    }
+    states.push(NotifyState::Status(SERVICE_STATUS_RELOADING.to_string()));
+
+    let result = notify(false, &states);
     if let Err(e) = result {
         error!(status = SERVICE_STATUS_RELOADING, "Failed to notify systemd reloading: {}", e);
     } else {
@@ -302,6 +322,25 @@ mod tests {
         {
             assert_eq!(ShutdownSignal::Sigterm.log_label(), "SIGTERM");
             assert_eq!(ShutdownSignal::Sigint.log_label(), "SIGINT");
+            assert!(monotonic_clock_usec().is_some_and(|usec| usec > 0));
         }
+    }
+
+    #[test]
+    fn reload_notifications_are_ignored_outside_ready_state() {
+        let manager = ServiceStateManager::new();
+        manager.notify_reloading();
+        manager.notify_reloaded();
+        assert_eq!(manager.current_state(), ServiceState::Starting);
+
+        manager.update(ServiceState::Ready);
+        manager.notify_reloading();
+        manager.notify_reloaded();
+        assert_eq!(manager.current_state(), ServiceState::Ready);
+
+        manager.update(ServiceState::Stopping);
+        manager.notify_reloading();
+        manager.notify_reloaded();
+        assert_eq!(manager.current_state(), ServiceState::Stopping);
     }
 }

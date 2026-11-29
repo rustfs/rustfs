@@ -1625,7 +1625,7 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
                 revoke_all_fleet_capability_proofs();
             } else if let Some(err) = publish_fleet_capability_probe_result(
                 remote_version_state_fleet_proof_slot(),
-                &topology_fingerprint,
+                topology_fingerprint,
                 result,
                 Instant::now(),
             ) {
@@ -1634,7 +1634,7 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
             if !topology_conflict
                 && let Some(err) = publish_fleet_capability_probe_result(
                     cross_pool_fence_fleet_proof_slot(),
-                    &topology_fingerprint,
+                    topology_fingerprint,
                     fence_result,
                     Instant::now(),
                 )
@@ -1652,7 +1652,7 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
             if !topology_conflict
                 && let Some(err) = publish_fleet_capability_probe_result(
                     ilm_recovery_export_fleet_proof_slot(),
-                    &topology_fingerprint,
+                    topology_fingerprint,
                     recovery_export_result,
                     Instant::now(),
                 )
@@ -1670,7 +1670,7 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
             if !topology_conflict
                 && let Some(err) = publish_fleet_capability_probe_result(
                     transition_transaction_compaction_fleet_proof_slot(),
-                    &topology_fingerprint,
+                    topology_fingerprint,
                     transition_transaction_compaction_result,
                     Instant::now(),
                 )
@@ -1688,7 +1688,7 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
             if !topology_conflict
                 && let Some(err) = publish_fleet_capability_probe_result(
                     tier_delete_journal_fleet_proof_slot(),
-                    &topology_fingerprint,
+                    topology_fingerprint,
                     journal_result,
                     Instant::now(),
                 )
@@ -1706,7 +1706,7 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
             if !topology_conflict
                 && let Some(err) = publish_fleet_capability_probe_result(
                     decommission_target_fence_fleet_proof_slot(),
-                    &topology_fingerprint,
+                    topology_fingerprint,
                     decommission_target_fence_result,
                     Instant::now(),
                 )
@@ -1724,7 +1724,7 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
             if !topology_conflict
                 && let Some(err) = publish_fleet_capability_probe_result(
                     legacy_transition_state_reconcile_fleet_proof_slot(),
-                    &topology_fingerprint,
+                    topology_fingerprint,
                     reconcile_result,
                     Instant::now(),
                 )

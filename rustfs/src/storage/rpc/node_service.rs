@@ -735,9 +735,19 @@ impl std::fmt::Debug for NodeService {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn make_scanner_control_server() -> scanner_control_service_server::ScannerControlServiceServer<NodeService> {
     let limit = rustfs_protos::scoped_dirty_usage::SCOPED_DIRTY_USAGE_MAX_REQUEST_BYTES as usize;
     scanner_control_service_server::ScannerControlServiceServer::new(make_server())
+        .max_decoding_message_size(limit)
+        .max_encoding_message_size(limit)
+}
+
+pub(crate) fn make_scanner_control_server_for_slot(
+    server_ctx: Arc<ServerContextSlot>,
+) -> scanner_control_service_server::ScannerControlServiceServer<NodeService> {
+    let limit = rustfs_protos::scoped_dirty_usage::SCOPED_DIRTY_USAGE_MAX_REQUEST_BYTES as usize;
+    scanner_control_service_server::ScannerControlServiceServer::new(make_server_for_slot(server_ctx))
         .max_decoding_message_size(limit)
         .max_encoding_message_size(limit)
 }
@@ -760,9 +770,10 @@ pub fn make_server_for_context(context: Option<Arc<runtime_sources::AppContext>>
 }
 
 pub(crate) fn make_server_for_slot(server_ctx: Arc<ServerContextSlot>) -> NodeService {
-    // Unrelated RPCs retain their existing context policy. Target mutations
-    // resolve exclusively through this listener slot on each request.
-    let mut service = make_server();
+    // Do not pin the boot AppContext in `self.context`; resolve dynamically
+    // through `server_ctx` (or `current_app_context`) on every RPC so retired
+    // ECStore generations are released immediately after hot-reload.
+    let mut service = make_server_for_context(None);
     service.server_ctx = Some(server_ctx);
     service
 }
@@ -823,7 +834,7 @@ impl HealControlRpcService {
                 .map_err(|_| Status::internal("heal control topology calculation failed"))?
                 .map_err(|_| Status::failed_precondition("heal control topology is invalid"))?;
             let _ = self.topology_fingerprint.set(fingerprint.clone());
-            return Ok(self.topology_fingerprint.get().unwrap_or(fingerprint));
+            Ok(self.topology_fingerprint.get().unwrap_or(fingerprint))
         }
 
         #[cfg(not(test))]
@@ -856,17 +867,23 @@ pub(crate) async fn initialize_heal_topology_fingerprint(
     .await
 }
 
+/// Compute the heal-control topology fingerprint without mutating live caches,
+/// allowing staged topology hot-reloads to swap caches atomically at cutover.
+pub(crate) async fn compute_heal_topology_fingerprint(endpoint_pools: EndpointServerPools) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
+        .await
+        .map_err(|_| "heal control topology calculation task failed".to_string())?
+}
+
 /// Recompute and atomically replace the server's cached heal-control topology
-/// fingerprint and fleet probe target during a live zero-downtime topology reload.
+/// fingerprint during a live zero-downtime topology reload.
+#[allow(dead_code)]
 pub(crate) async fn refresh_heal_topology_fingerprint(
     cache: Arc<HealTopologyFingerprintCache>,
     endpoint_pools: EndpointServerPools,
 ) -> Result<String, String> {
-    let fingerprint = tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
-        .await
-        .map_err(|_| "heal control topology calculation task failed".to_string())??;
+    let fingerprint = compute_heal_topology_fingerprint(endpoint_pools).await?;
     cache.replace(fingerprint.clone());
-    crate::storage::storage_api::ecstore_notification::replace_remote_version_state_probe_topology(fingerprint.clone());
     Ok(fingerprint)
 }
 
@@ -992,12 +1009,13 @@ async fn execute_heal_control_envelope_with_manager(
 #[derive(Clone, Default)]
 pub struct TierMutationControlRpcService {
     context: Option<Arc<runtime_sources::AppContext>>,
+    server_ctx: Option<Arc<ServerContextSlot>>,
 }
 
 impl std::fmt::Debug for TierMutationControlRpcService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TierMutationControlRpcService")
-            .field("context_present", &self.context.is_some())
+            .field("context_present", &(self.context.is_some() || self.server_ctx.is_some()))
             .finish()
     }
 }
@@ -1005,6 +1023,14 @@ impl std::fmt::Debug for TierMutationControlRpcService {
 pub fn make_tier_mutation_control_server() -> TierMutationControlRpcService {
     TierMutationControlRpcService {
         context: runtime_sources::current_app_context(),
+        server_ctx: None,
+    }
+}
+
+pub(crate) fn make_tier_mutation_control_server_for_slot(server_ctx: Arc<ServerContextSlot>) -> TierMutationControlRpcService {
+    TierMutationControlRpcService {
+        context: None,
+        server_ctx: Some(server_ctx),
     }
 }
 
@@ -1012,12 +1038,25 @@ pub fn make_tier_mutation_control_server() -> TierMutationControlRpcService {
 pub(crate) fn make_tier_mutation_control_server_for_context(
     context: Option<Arc<runtime_sources::AppContext>>,
 ) -> TierMutationControlRpcService {
-    TierMutationControlRpcService { context }
+    TierMutationControlRpcService {
+        context,
+        server_ctx: None,
+    }
 }
 
 impl TierMutationControlRpcService {
     fn resolve_object_store(&self) -> Option<Arc<ECStore>> {
-        let context = self.context.clone().or_else(runtime_sources::current_app_context);
+        if let Some(slot) = self.server_ctx.as_ref()
+            && let Some(store) = slot.installed_object_store()
+        {
+            return Some(store);
+        }
+        let context = self
+            .server_ctx
+            .as_ref()
+            .and_then(|slot| slot.app_context())
+            .or_else(|| self.context.clone())
+            .or_else(runtime_sources::current_app_context);
         runtime_sources::current_object_store_handle_for_context(context.as_deref())
     }
 
@@ -1385,7 +1424,12 @@ impl NodeService {
         {
             return Some(store);
         }
-        let context = self.context.clone().or_else(runtime_sources::current_app_context);
+        let context = self
+            .server_ctx
+            .as_ref()
+            .and_then(|slot| slot.app_context())
+            .or_else(|| self.context.clone())
+            .or_else(runtime_sources::current_app_context);
         runtime_sources::current_object_store_handle_for_context(context.as_deref())
     }
 
@@ -2310,7 +2354,12 @@ impl Node for NodeService {
         if bucket.is_empty() {
             return Err(Status::invalid_argument("bucket is required"));
         }
-        let context = self.context.clone().or_else(runtime_sources::current_app_context);
+        let context = self
+            .server_ctx
+            .as_ref()
+            .and_then(|slot| slot.app_context())
+            .or_else(|| self.context.clone())
+            .or_else(runtime_sources::current_app_context);
         let Some(stats) = runtime_sources::current_replication_stats_handle_for_context(context.as_deref()) else {
             return Ok(Response::new(GetBucketStatsDataResponse {
                 success: false,
@@ -3300,6 +3349,14 @@ impl Node for NodeService {
         log_load_rebalance_meta_response_emitted!(start_rebalance);
 
         if start_rebalance {
+            if let Some(mode) = crate::pool_reload::active_maintenance_mode_reconciled(self.server_ctx.as_ref()).await {
+                let message = format!("cannot start rebalance while cluster pool maintenance mode ({}) is active", mode.as_str());
+                return Ok(Response::new(LoadRebalanceMetaResponse {
+                    error_code: None,
+                    success: false,
+                    error_info: Some(message),
+                }));
+            }
             log_background_rebalance_task_spawned!(start_rebalance);
             if let Some(message) =
                 background_rebalance_start_error_message(retry_rebalance_start_fleet_proof(|| store.start_rebalance()).await)
@@ -3334,13 +3391,21 @@ impl Node for NodeService {
         request: Request<StartDecommissionRequest>,
     ) -> Result<Response<StartDecommissionResponse>, Status> {
         verify_node_mutation_body(&request, "start decommission")?;
-        let Some(store) = runtime_sources::current_object_store_handle() else {
+        let Some(store) = self.resolve_object_store() else {
             return Ok(Response::new(StartDecommissionResponse {
                 success: false,
                 error_info: Some("errServerNotInitialized".to_string()),
                 error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
             }));
         };
+        if matches!(
+            crate::pool_reload::active_maintenance_mode_reconciled(self.server_ctx.as_ref()).await,
+            Some(crate::storage_api::pool_reload::TopologyReloadMode::Expand)
+        ) {
+            return Ok(Response::new(start_decommission_failure_response(Error::other(
+                "cannot start pool decommission while pool expansion maintenance mode is active",
+            ))));
+        }
 
         let mut indices = Vec::with_capacity(request.get_ref().pool_indices.len());
         for idx in request.into_inner().pool_indices {

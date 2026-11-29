@@ -475,9 +475,9 @@ pub use peer::{
     refresh_local_disks_for_topology_reload, refresh_lock_clients,
 };
 pub use reload::{
-    CandidateDiskFormatState, CandidateDiskProbe, CandidateDiskProbeReport, PoolGeometrySummary, TopologyDiff,
-    TopologyReloadMode, TopologyReloadOutcome, TopologyTransitionKind, analyze_topology_transition, summarize_endpoint_pools,
-    summarize_pool_geometry,
+    CandidateDiskFormatState, CandidateDiskProbe, CandidateDiskProbeReport, DynamicECStoreHandle, PoolGeometrySummary,
+    TopologyDiff, TopologyReloadMode, TopologyReloadOutcome, TopologyTransitionKind, analyze_topology_transition,
+    summarize_endpoint_pools, summarize_pool_geometry,
 };
 
 pub struct ECStore {

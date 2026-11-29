@@ -808,7 +808,7 @@ impl Operation for StartDecommission {
         };
 
         if matches!(
-            crate::pool_reload::active_maintenance_mode_for_slot(req.envelope().server_context()),
+            crate::pool_reload::active_maintenance_mode_reconciled(req.envelope().server_context()).await,
             Some(crate::storage_api::pool_reload::TopologyReloadMode::Expand)
         ) {
             log_pool_request_rejected_with_context(
@@ -1178,10 +1178,9 @@ fn map_pool_reload_error(
         crate::pool_reload::PoolReloadError::PreconditionFailed(msg) => {
             S3Error::with_message(S3ErrorCode::PreconditionFailed, format!("Failed to {operation}: {msg}"))
         }
-        crate::pool_reload::PoolReloadError::Internal(_) => S3Error::with_message(
-            S3ErrorCode::InternalError,
-            format!("Failed to {operation}: internal pool reload error"),
-        ),
+        crate::pool_reload::PoolReloadError::Internal(_) => {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("Failed to {operation}: internal pool reload error"))
+        }
     }
 }
 
@@ -1303,14 +1302,7 @@ impl Operation for EnterPoolMaintenance {
         let status = crate::pool_reload::enter_maintenance(req.envelope().server_context(), payload, actor.clone())
             .await
             .map_err(|err| {
-                map_pool_reload_error(
-                    "enter_pool_maintenance",
-                    "enter pool maintenance",
-                    &request_id,
-                    &actor,
-                    &remote_addr,
-                    err,
-                )
+                map_pool_reload_error("enter_pool_maintenance", "enter pool maintenance", &request_id, &actor, &remote_addr, err)
             })?;
 
         let resp = pool_reload_json_response(&status, "enter_pool_maintenance", "enter pool maintenance")?;
@@ -1355,14 +1347,7 @@ impl Operation for ExitPoolMaintenance {
         let outcome = crate::pool_reload::exit_maintenance(req.envelope().server_context(), payload, actor.clone())
             .await
             .map_err(|err| {
-                map_pool_reload_error(
-                    "exit_pool_maintenance",
-                    "exit pool maintenance",
-                    &request_id,
-                    &actor,
-                    &remote_addr,
-                    err,
-                )
+                map_pool_reload_error("exit_pool_maintenance", "exit pool maintenance", &request_id, &actor, &remote_addr, err)
             })?;
 
         let resp = pool_reload_json_response(&outcome, "exit_pool_maintenance", "exit pool maintenance")?;
@@ -1408,14 +1393,7 @@ impl Operation for CheckPoolConfig {
         let report = crate::pool_reload::check_pool_config(req.envelope().server_context(), payload)
             .await
             .map_err(|err| {
-                map_pool_reload_error(
-                    "check_pool_config",
-                    "check pool config",
-                    &request_id,
-                    &actor,
-                    &remote_addr,
-                    err,
-                )
+                map_pool_reload_error("check_pool_config", "check pool config", &request_id, &actor, &remote_addr, err)
             })?;
 
         let resp = pool_reload_json_response(&report, "check_pool_config", "check pool config")?;
@@ -1460,14 +1438,7 @@ impl Operation for PreflightPoolReload {
         let report = crate::pool_reload::preflight_pool_reload(req.envelope().server_context(), payload)
             .await
             .map_err(|err| {
-                map_pool_reload_error(
-                    "preflight_pool_reload",
-                    "preflight pool reload",
-                    &request_id,
-                    &actor,
-                    &remote_addr,
-                    err,
-                )
+                map_pool_reload_error("preflight_pool_reload", "preflight pool reload", &request_id, &actor, &remote_addr, err)
             })?;
 
         let resp = pool_reload_json_response(&report, "preflight_pool_reload", "preflight pool reload")?;

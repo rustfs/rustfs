@@ -36,8 +36,6 @@ use rustfs_io_metrics::walk_metrics::LocalWalkGuard;
 use rustfs_madmin::{info_commands::DiskMetrics, metrics::TimedAction};
 #[cfg(not(test))]
 use std::sync::OnceLock;
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
 use std::{
     collections::HashMap,
     io,
@@ -45,7 +43,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, LazyLock, RwLock as StdRwLock,
-        atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -1629,6 +1627,8 @@ pub struct LocalDiskWrapper {
     physical_admission: Arc<crate::disk::io_admission::PhysicalDiskBinding>,
     /// Whether health checking is enabled
     health_check: bool,
+    /// Ensures `enable_health_check` spawns at most one active monitor per wrapper epoch
+    health_monitor_started: Arc<AtomicBool>,
     /// Cancellation token for monitoring tasks
     cancel_token: CancellationToken,
     /// Retirement belongs to this wrapper instance, not its monitoring policy.
@@ -1785,6 +1785,7 @@ impl LocalDiskWrapper {
             io_admission,
             physical_admission: Arc::new(crate::disk::io_admission::PhysicalDiskBinding::default()),
             health_check: health_check && env_health_check,
+            health_monitor_started: Arc::new(AtomicBool::new(false)),
             cancel_token: CancellationToken::new(),
             retired: CancellationToken::new(),
             disk_id: Arc::new(RwLock::new(None)),
@@ -1967,7 +1968,7 @@ impl LocalDiskWrapper {
     /// Enable health monitoring after disk creation.
     /// Used to defer health checks until after startup format loading completes.
     pub fn enable_health_check(&self) {
-        if !self.health_check {
+        if !self.health_check || self.health_monitor_started.swap(true, Ordering::AcqRel) {
             return;
         }
         let health = Arc::clone(&self.health);

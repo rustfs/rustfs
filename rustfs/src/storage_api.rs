@@ -263,14 +263,16 @@ pub(crate) mod server {
 
         pub(crate) mod tonic_service {
             #[cfg(test)]
+            pub(crate) use crate::storage::storage_api::tonic_service_consumer::make_scanner_control_server;
+            #[cfg(test)]
             pub(crate) use crate::storage::storage_api::tonic_service_consumer::make_server;
             #[cfg(test)]
             pub(crate) use crate::storage::storage_api::tonic_service_consumer::{
                 heal_topology_fingerprint, make_heal_control_server_for_source,
             };
             pub(crate) use crate::storage::storage_api::tonic_service_consumer::{
-                make_heal_control_server_with_cache, make_scanner_control_server, make_server_for_slot,
-                make_tier_mutation_control_server,
+                make_heal_control_server_with_cache, make_scanner_control_server_for_slot, make_server_for_slot,
+                make_tier_mutation_control_server_for_slot,
             };
         }
     }
@@ -512,6 +514,7 @@ pub(crate) mod startup {
         pub(crate) use crate::storage::storage_api::ecstore_config::storageclass::{
             INLINE_BLOCK_ENV, OPTIMIZE_ENV, RRS_ENV, STANDARD_ENV,
         };
+        pub(crate) use crate::storage::storage_api::ecstore_storage::DynamicECStoreHandle;
         #[cfg(feature = "internode-transport")]
         pub(crate) use crate::storage::storage_api::rpc_consumer::{
             ExternalControlService, InstalledControlService, InternodeDataTransport, PeerControlClient,
@@ -604,7 +607,7 @@ pub(crate) mod table {
 }
 
 pub(crate) mod pool_reload {
-    pub(crate) use crate::storage::storage_api::ecstore_config::com::{delete_config, read_config, save_config};
+    pub(crate) use crate::storage::storage_api::ecstore_config::com::{read_config, save_config};
     pub(crate) use crate::storage::storage_api::ecstore_layout::{EndpointServerPools, SetupType};
     pub(crate) use crate::storage::storage_api::ecstore_notification::{
         NotificationSys, has_decommission_target_fence_fleet_proof, trigger_fleet_capability_probe_refresh,
@@ -614,7 +617,7 @@ pub(crate) mod pool_reload {
         CandidateDiskFormatState, CandidateDiskProbeReport, ECStore, PoolGeometrySummary, TopologyDiff, TopologyReloadMode,
         TopologyTransitionKind, analyze_topology_transition, summarize_endpoint_pools,
     };
-    pub(crate) use crate::storage::storage_api::heal_control_startup_consumer::refresh_heal_topology_fingerprint;
+    pub(crate) use crate::storage::storage_api::heal_control_startup_consumer::compute_heal_topology_fingerprint;
     pub(crate) use crate::storage::storage_api::{StorageError, get_global_notification_sys};
 }
 
@@ -634,6 +637,7 @@ pub(crate) mod on_demand_migration {
     pub(crate) use crate::storage::storage_api::ecstore_error::Error as StorageError;
     pub(crate) use crate::storage::storage_api::ecstore_object::WriteCompletion;
     pub(crate) use crate::storage::storage_api::ecstore_set_disk::get_lock_acquire_timeout;
+    pub(crate) use crate::storage::storage_api::ecstore_storage::DynamicECStoreHandle;
 
     #[cfg(test)]
     pub(crate) mod test_support {

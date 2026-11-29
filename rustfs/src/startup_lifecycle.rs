@@ -105,6 +105,7 @@ pub(crate) fn release_embedded_startup_guard() {
 
 pub(crate) struct StartupRuntimeLifecycle {
     pub(crate) server_address: String,
+    pub(crate) server_ctx: Arc<crate::storage_api::server::http::ServerContextSlot>,
     pub(crate) state_manager: Arc<ServiceStateManager>,
     pub(crate) s3_shutdown_tx: Option<ShutdownHandle>,
     pub(crate) console_shutdown_tx: Option<ShutdownHandle>,
@@ -197,6 +198,7 @@ pub(crate) async fn run_startup_runtime_lifecycle(
 ) -> Result<()> {
     let StartupRuntimeLifecycle {
         server_address,
+        server_ctx,
         state_manager,
         s3_shutdown_tx,
         console_shutdown_tx,
@@ -235,9 +237,11 @@ pub(crate) async fn run_startup_runtime_lifecycle(
     let event_notifier_reconciler = start_persisted_event_notifier_reconciler(store.clone(), shutdown_token.clone());
 
     let scanner_cleanup = init_scanner_with_recovery(shutdown_token.clone(), store.clone(), enable_scanner).await;
+    let dynamic_store = store.dynamic_handle();
+    drop(store);
 
     #[cfg(unix)]
-    let _sighup_reload_task = {
+    let sighup_reload_task = {
         let cancel = shutdown_token.clone();
         tokio::spawn(async move {
             let mut stream = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
@@ -256,6 +260,7 @@ pub(crate) async fn run_startup_runtime_lifecycle(
             };
             loop {
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => break,
                     maybe_sig = stream.recv() => {
                         if maybe_sig.is_none() {
@@ -280,7 +285,7 @@ pub(crate) async fn run_startup_runtime_lifecycle(
             capacity: capacity_tasks,
             table_maintenance,
             scanner_cleanup,
-            store,
+            store: dynamic_store,
             table_rename_recovery,
             #[cfg(feature = "internode-transport")]
             peer_control: peer_control.take(),
@@ -288,6 +293,19 @@ pub(crate) async fn run_startup_runtime_lifecycle(
         shutdown_token,
     )
     .await;
+    #[cfg(unix)]
+    if let Err(err) = sighup_reload_task.await {
+        tracing::warn!(
+            target: "rustfs::main::run",
+            event = EVENT_SERVER_SHUTDOWN_STATE,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            result = "sighup_reload_task_join_failed",
+            error = %err,
+            "SIGHUP reload listener task failed to join"
+        );
+    }
+    crate::pool_reload::unregister_runtime(&server_ctx);
     if let Some(recovery) = oidc_recovery
         && let Err(error) = recovery.await
     {

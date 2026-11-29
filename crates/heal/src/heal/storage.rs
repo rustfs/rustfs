@@ -30,8 +30,8 @@ use super::outcome::{HealObjectDisposition, HealObjectIdentity, HealObjectKind, 
 use super::progress::stable_generation;
 pub use super::replacement_execution::ReplacementExecution;
 use super::storage_api::owner::{
-    EcstoreHealLifecycleExpiryContext, PhysicalResourcePlan, ecstore_load_admin_data_usage_from_backend_cached,
-    ecstore_object_store_handle, ecstore_with_background_resource_set,
+    EcstoreDynamicStoreHandle, EcstoreHealLifecycleExpiryContext, PhysicalResourcePlan,
+    ecstore_load_admin_data_usage_from_backend_cached, ecstore_with_background_resource_set,
 };
 use super::storage_api::storage::{
     BucketInfo, BucketOperations, DiskSetSelector, EcstoreHealObjectStorageResult, HealOperations as _, ListOperations as _,
@@ -982,14 +982,14 @@ async fn await_admitted_object<T>(
 
 /// ECStore Heal storage layer implementation
 pub struct ECStoreHealStorage {
-    ecstore: Arc<ECStore>,
+    store_handle: EcstoreDynamicStoreHandle,
     admission: Option<Arc<NodeAdmission>>,
 }
 
 impl ECStoreHealStorage {
     pub fn new(ecstore: Arc<ECStore>) -> Self {
         Self {
-            ecstore,
+            store_handle: ecstore.dynamic_handle(),
             admission: None,
         }
     }
@@ -1002,14 +1002,9 @@ impl ECStoreHealStorage {
     }
 
     /// Resolve the live hot-reloaded `ECStore` generation for this instance
-    /// context, falling back to the initial handle for hermetic unit tests.
+    /// context without pinning retired generations in memory.
     fn live_ecstore(&self) -> Arc<ECStore> {
-        if let Some(live) = ecstore_object_store_handle()
-            && live.same_instance_ctx(&self.ecstore)
-        {
-            return live;
-        }
-        Arc::clone(&self.ecstore)
+        self.store_handle.current()
     }
 
     async fn heal_object_admitted(
@@ -1291,7 +1286,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         opts: &HealOpts,
     ) -> Result<HealStorageObjectResult> {
         let removed = self
-            .ecstore
+            .live_ecstore()
             .purge_delete_marker_with_proof(bucket, object, version_id, purge, opts)
             .await
             .map_err(Error::Storage)?;
@@ -1352,7 +1347,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             |result: &HealStorageObjectResult| result.error.is_none(),
             boxed_object_operation(|| async {
                 let result = self
-                    .ecstore
+                    .live_ecstore()
                     .heal_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
                     .await
                     .map_err(|error| incarnation_storage_error(bucket, expected, error))?;
@@ -1381,7 +1376,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             |result: &HealStorageObjectResult| result.error.is_none(),
             boxed_object_operation(|| async {
                 let result = self
-                    .ecstore
+                    .live_ecstore()
                     .heal_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
                     .await
                     .map_err(|error| incarnation_storage_error(bucket, expected, error))?;
@@ -1408,7 +1403,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             |result: &HealStorageObjectResult| result.error.is_none(),
             boxed_object_operation(|| async {
                 let result = self
-                    .ecstore
+                    .live_ecstore()
                     .heal_mrf_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
                     .await
                     .map_err(|error| incarnation_storage_error(bucket, expected, error))?;
@@ -1707,7 +1702,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             HealLifecycleExpiryContextInner::Test => return Ok(false),
         };
         match self
-            .ecstore
+            .live_ecstore()
             .enqueue_heal_lifecycle_expiry(context, bucket, object, version_id, object_info)
             .await
         {
@@ -1882,7 +1877,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             |result: &HealStorageObjectResult| result.error.is_none(),
             boxed_object_operation(|| async {
                 let result = self
-                    .ecstore
+                    .live_ecstore()
                     .heal_object_with_proof(bucket, object, version_id.unwrap_or(""), opts)
                     .await
                     .map_err(Error::Storage)?;
@@ -2105,8 +2100,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         // Enumerate EVERY version (not just the latest) so old versions and
         // delete-marker-latest objects are healed too.
         let list_info = match self
-            .ecstore
-            .clone()
+            .live_ecstore()
             .list_object_versions(bucket, prefix, marker, version_marker, None, MAX_KEYS)
             .await
         {
@@ -2227,7 +2221,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         let forward_to = decode_disk_walk_token(continuation_token.unwrap_or(""));
 
         let (versions, next_forward, is_truncated) = self
-            .ecstore
+            .live_ecstore()
             .heal_walk_versions_page(
                 pool_idx,
                 set_idx,

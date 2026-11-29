@@ -172,11 +172,17 @@ impl ServerContextSlot {
                 "hot-reloaded application context does not belong to this server foundation",
             ));
         }
-        let current = self.app_context.load_full().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "server application context is not installed yet")
-        })?;
-        self.app_context.store(Some(context));
-        Ok(current)
+        loop {
+            let current = self.app_context.load_full().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "server application context is not installed yet")
+            })?;
+            let prev = self
+                .app_context
+                .compare_and_swap(&Some(Arc::clone(&current)), Some(Arc::clone(&context)));
+            if prev.as_ref().is_some_and(|observed| Arc::ptr_eq(observed, &current)) {
+                return Ok(current);
+            }
+        }
     }
 
     /// Immutable, restricted startup capability; never resolves an ambient store.
