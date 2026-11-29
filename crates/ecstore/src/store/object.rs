@@ -5238,7 +5238,7 @@ impl ECStore {
         Ok(info)
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_copy_object(
         &self,
@@ -5620,7 +5620,7 @@ impl ECStore {
             })
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_delete_object(&self, bucket: &str, object: &str, opts: ObjectOptions) -> Result<ObjectInfo> {
         self.handle_delete_object_with_journal(bucket, object, opts, None).await
     }
@@ -6213,7 +6213,7 @@ impl ECStore {
         Err(StorageError::ObjectNotFound(bucket.to_owned(), object.to_owned()))
     }
 
-    #[instrument(skip(self, objects, opts))]
+    #[instrument(level = "trace", skip(self, objects, opts))]
     pub(super) async fn handle_delete_objects(
         &self,
         bucket: &str,
@@ -7002,7 +7002,7 @@ impl ECStore {
         // Ok((del_objects, del_errs))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_add_partial(&self, bucket: &str, object: &str, version_id: &str) -> Result<()> {
         let object = encode_dir_object(object);
 
@@ -7023,7 +7023,7 @@ impl ECStore {
         Ok(())
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_transition_object(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<()> {
         let object = encode_dir_object(object);
         if self.single_pool() {
@@ -7038,7 +7038,7 @@ impl ECStore {
         self.pools[idx].transition_object(bucket, &object, &opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_restore_transitioned_object(
         self: Arc<Self>,
         bucket: &str,
@@ -7103,7 +7103,7 @@ impl ECStore {
             .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_put_object_metadata(
         &self,
         bucket: &str,
@@ -7213,7 +7213,7 @@ impl ECStore {
         .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_delete_object_version(
         &self,
         bucket: &str,
@@ -7233,7 +7233,7 @@ impl ECStore {
         Err(StorageError::NotImplemented)
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_delete_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         let object = encode_dir_object(object);
         let object_name = object.as_str();

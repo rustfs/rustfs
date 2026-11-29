@@ -659,7 +659,7 @@ impl ECStore {
         })
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_new_multipart_upload(
         &self,
         bucket: &str,
@@ -784,7 +784,7 @@ impl ECStore {
         Ok((res, idx, expected_bucket_incarnation_id))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_copy_object_part(
         &self,
@@ -807,7 +807,7 @@ impl ECStore {
         Err(StorageError::NotImplemented)
     }
 
-    #[instrument(skip(self, data))]
+    #[instrument(level = "trace", skip(self, data))]
     #[hotpath::measure(impl_type = "ECStore")]
     pub(super) async fn handle_put_object_part(
         &self,
@@ -1004,7 +1004,7 @@ impl ECStore {
         Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_abort_multipart_upload(
         &self,
         bucket: &str,
@@ -1348,7 +1348,7 @@ impl ECStore {
         crate::set_disk::SetDisks::evaluate_write_precondition(oi, &http_preconditions, bucket, object, opts)
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_complete_multipart_upload(
         self: Arc<Self>,
         bucket: &str,
