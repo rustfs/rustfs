@@ -45,6 +45,9 @@ pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT: HeaderName =
 pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM: HeaderName =
     HeaderName::from_static("x-amz-server-side-encryption-customer-algorithm");
 
+pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY: HeaderName =
+    HeaderName::from_static("x-amz-server-side-encryption-customer-key");
+
 pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5: HeaderName =
     HeaderName::from_static("x-amz-server-side-encryption-customer-key-md5");
 
@@ -66,7 +69,11 @@ pub type SsecParamsFromHeaders = (Option<String>, Option<String>, Option<String>
 /// Returns an error if an SSE-C header is present but cannot be parsed as valid UTF-8,
 /// ensuring malformed headers do not bypass validation.
 pub fn extract_ssec_params_from_headers(headers: &HeaderMap) -> Result<SsecParamsFromHeaders, SseError> {
-    let algorithm = match headers.get("x-amz-server-side-encryption-customer-algorithm") {
+    if headers.is_empty() {
+        return Ok((None, None, None));
+    }
+
+    let algorithm = match headers.get(X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM) {
         None => Ok(None),
         Some(v) => v
             .to_str()
@@ -74,7 +81,7 @@ pub fn extract_ssec_params_from_headers(headers: &HeaderMap) -> Result<SsecParam
             .map_err(|_| sse_invalid_argument("The x-amz-server-side-encryption-customer-algorithm header must be valid UTF-8.")),
     }?;
 
-    let key = match headers.get("x-amz-server-side-encryption-customer-key") {
+    let key = match headers.get(X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY) {
         None => Ok(None),
         Some(v) => v
             .to_str()
@@ -82,7 +89,7 @@ pub fn extract_ssec_params_from_headers(headers: &HeaderMap) -> Result<SsecParam
             .map_err(|_| sse_invalid_argument("The x-amz-server-side-encryption-customer-key header must be valid UTF-8.")),
     }?;
 
-    let key_md5 = match headers.get("x-amz-server-side-encryption-customer-key-md5") {
+    let key_md5 = match headers.get(X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5) {
         None => Ok(None),
         Some(v) => v
             .to_str()
@@ -99,7 +106,7 @@ pub fn extract_ssec_params_from_headers(headers: &HeaderMap) -> Result<SsecParam
 /// Returns an error if the header is present but cannot be parsed as valid UTF-8,
 /// ensuring malformed headers do not bypass validation.
 pub fn extract_server_side_encryption_from_headers(headers: &HeaderMap) -> Result<Option<String>, SseError> {
-    match headers.get("x-amz-server-side-encryption") {
+    match headers.get(X_AMZ_SERVER_SIDE_ENCRYPTION) {
         None => Ok(None),
         Some(v) => v
             .to_str()
@@ -109,7 +116,7 @@ pub fn extract_server_side_encryption_from_headers(headers: &HeaderMap) -> Resul
 }
 
 pub fn extract_ssekms_context_from_headers(headers: &HeaderMap) -> Result<Option<HashMap<String, String>>, SseError> {
-    let Some(v) = headers.get(AMZ_SERVER_SIDE_ENCRYPTION_KMS_CONTEXT) else {
+    let Some(v) = headers.get(X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT) else {
         return Ok(None);
     };
 
@@ -213,16 +220,22 @@ pub fn validate_sse_headers_for_write(
 
 #[inline]
 pub fn validate_sse_headers_for_read(metadata: &HashMap<String, String>, headers: &HeaderMap) -> Result<(), SseError> {
-    let has_req_ssec = headers.contains_key("x-amz-server-side-encryption-customer-algorithm")
-        || headers.contains_key("x-amz-server-side-encryption-customer-key")
-        || headers.contains_key("x-amz-server-side-encryption-customer-key-md5");
+    if metadata.is_empty() && headers.is_empty() {
+        return Ok(());
+    }
 
-    let has_req_sse = headers.contains_key("x-amz-server-side-encryption")
-        || headers.contains_key("x-amz-server-side-encryption-aws-kms-key-id")
-        || headers.contains_key("x-amz-server-side-encryption-context");
+    let has_req_ssec = !headers.is_empty()
+        && (headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM)
+            || headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY)
+            || headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5));
+
+    let has_req_sse = !headers.is_empty()
+        && (headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION)
+            || headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_AWS_KMS_KEY_ID)
+            || headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT));
 
     let is_object_ssec = stored_ssec_metadata(metadata);
-    let is_object_sse = metadata.contains_key("x-amz-server-side-encryption");
+    let is_object_sse = !metadata.is_empty() && metadata.contains_key("x-amz-server-side-encryption");
 
     if is_object_ssec {
         if has_req_sse {
@@ -321,6 +334,10 @@ pub fn project_sse_read_response_headers(
     sse_customer_algorithm: Option<&String>,
     sse_customer_key_md5: Option<&String>,
 ) -> Result<HeaderMap, SseError> {
+    if metadata.is_empty() {
+        return Ok(HeaderMap::new());
+    }
+
     if metadata.keys().any(|key| {
         key.eq_ignore_ascii_case(AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY)
             || key.eq_ignore_ascii_case(AMZ_SERVER_SIDE_ENCRYPTION_KMS_CONTEXT)
