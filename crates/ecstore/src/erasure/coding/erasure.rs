@@ -246,6 +246,22 @@ impl LegacyReedSolomonEncoder {
             return Ok(());
         }
         let shard_len = shards[0].len();
+        let (data, parity) = shards
+            .split_at_mut_checked(self.data_shards)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing data shards for SIMD encoding"))?;
+        self.with_encoded_parity(data.iter().map(|shard| &**shard), shard_len, |result| {
+            for (output, recovery) in parity.iter_mut().zip(result.recovery_iter()) {
+                output.copy_from_slice(recovery);
+            }
+        })
+    }
+
+    fn with_encoded_parity<'a, T>(
+        &self,
+        data: impl IntoIterator<Item = &'a [u8]>,
+        shard_len: usize,
+        use_parity: impl FnOnce(&reed_solomon_simd::EncoderResult<'_>) -> T,
+    ) -> io::Result<T> {
         let cached_encoder = self
             .encoder_cache
             .write()
@@ -274,7 +290,7 @@ impl LegacyReedSolomonEncoder {
             },
         )?;
         let encoder = &mut workspace.codec;
-        for (i, shard) in shards.iter().enumerate().take(self.data_shards) {
+        for (i, shard) in data.into_iter().enumerate() {
             encoder
                 .add_original_shard(shard)
                 .map_err(|e| io::Error::other(format!("Failed to add shard {i}: {e:?}")))?;
@@ -282,11 +298,7 @@ impl LegacyReedSolomonEncoder {
         let result = encoder
             .encode()
             .map_err(|e| io::Error::other(format!("SIMD encoding failed: {e:?}")))?;
-        for (i, recovery_shard) in result.recovery_iter().enumerate() {
-            if i + self.data_shards < shards.len() {
-                shards[i + self.data_shards].copy_from_slice(recovery_shard);
-            }
-        }
+        let output = use_parity(&result);
         drop(result);
         if self.should_cache_workspace(shard_len) {
             let mut cache = self
@@ -297,7 +309,7 @@ impl LegacyReedSolomonEncoder {
                 *cache = Some(workspace);
             }
         }
-        Ok(())
+        Ok(output)
     }
 
     fn reconstruct_missing_data<S: ShardBytes>(&self, shards: &mut [Option<S>]) -> io::Result<()> {
@@ -412,6 +424,23 @@ impl LegacyReedSolomonEncoder {
 
     fn encode_parity<S: ShardBytes>(&self, shards: &mut [Option<S>]) -> io::Result<()> {
         encode_parity_shards(shards, self.data_shards, self.parity_shards, |shards| self.encode(shards))
+    }
+
+    fn verify_and_rebuild_parity<S: ShardBytes>(&self, shards: &mut [Option<S>]) -> io::Result<Option<usize>> {
+        verify_rebuilt_parity(shards, self.data_shards, |data, parity, shard_len| {
+            self.with_encoded_parity(data.iter().copied(), shard_len, |result| {
+                for (index, (slot, rebuilt)) in parity.iter_mut().zip(result.recovery_iter()).enumerate() {
+                    if let Some(source) = slot {
+                        if source.as_slice() != rebuilt {
+                            return Some(index);
+                        }
+                    } else {
+                        *slot = Some(S::from(rebuilt.to_vec()));
+                    }
+                }
+                None
+            })
+        })
     }
 }
 
@@ -531,6 +560,39 @@ impl ReedSolomonEncoder {
 
     fn encode_parity<S: ShardBytes>(&self, shards: &mut [Option<S>]) -> io::Result<()> {
         encode_parity_shards(shards, self.data_shards, self.parity_shards, |shards| self.encode(shards))
+    }
+
+    fn verify_and_rebuild_parity<S: ShardBytes>(&self, rs: &ReedSolomon, shards: &mut [Option<S>]) -> io::Result<Option<usize>> {
+        verify_rebuilt_parity(shards, self.data_shards, |data, parity, shard_len| {
+            let source_count = parity.iter().flatten().count();
+            let scratch_len = shard_len.checked_mul(source_count).ok_or(io::ErrorKind::OutOfMemory)?;
+            let mut scratch = vec![0; scratch_len];
+
+            let mut source_indices: SmallVec<[usize; 16]> = SmallVec::with_capacity(source_count);
+            let mut remaining = scratch.chunks_exact_mut(shard_len);
+            let mut outputs: SmallVec<[&mut [u8]; 16]> = SmallVec::with_capacity(parity.len());
+            for (index, slot) in parity.iter_mut().enumerate() {
+                if slot.is_some() {
+                    source_indices.push(index);
+                    let output = remaining
+                        .next()
+                        .ok_or_else(|| io::Error::other("missing parity verification scratch"))?;
+                    outputs.push(output);
+                } else {
+                    outputs.push(slot.insert(S::from(vec![0; shard_len])).as_mut_slice());
+                }
+            }
+            rs.encode_sep(data, &mut outputs)
+                .map_err(|error| io::Error::other(format!("Reed-Solomon encode failed: {error:?}")))?;
+            drop(outputs);
+
+            Ok(source_indices
+                .into_iter()
+                .zip(scratch.chunks_exact(shard_len))
+                .find_map(|(index, rebuilt)| {
+                    (!parity[index].as_ref().is_some_and(|source| source.as_slice() == rebuilt)).then_some(index)
+                }))
+        })
     }
 }
 
@@ -652,6 +714,41 @@ where
     }
 
     encode(shard_refs)
+}
+
+// Keep surviving parity read-only. Backends can compare against their own
+// encoding workspace or generate into scratch without copying the sources.
+fn verify_rebuilt_parity<S: ShardBytes>(
+    shards: &mut [Option<S>],
+    data_shards: usize,
+    rebuild: impl FnOnce(&[&[u8]], &mut [Option<S>], usize) -> io::Result<Option<usize>>,
+) -> io::Result<Option<usize>> {
+    let (data, parity) = shards.split_at_mut(data_shards);
+    let shard_len = data
+        .first()
+        .and_then(Option::as_ref)
+        .map(ShardBytes::len)
+        .ok_or_else(|| io::Error::other("missing data shard after reconstruction"))?;
+    let mut inputs: SmallVec<[&[u8]; 16]> = SmallVec::with_capacity(data.len());
+    for slot in data {
+        let shard = slot
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing data shard after reconstruction"))?;
+        if shard.len() != shard_len {
+            return Err(io::Error::other("inconsistent shard length after reconstruction"));
+        }
+        inputs.push(shard.as_slice());
+    }
+    if parity.iter().flatten().any(|shard| shard.len() != shard_len) {
+        return Err(io::Error::other("inconsistent shard length after reconstruction"));
+    }
+    if shard_len == 0 {
+        for slot in parity {
+            slot.get_or_insert_with(|| S::from(Vec::new()));
+        }
+        return Ok(None);
+    }
+    rebuild(&inputs, parity, shard_len)
 }
 
 pub(crate) fn data_reconstruction_required<S>(
@@ -1055,8 +1152,7 @@ impl Erasure {
             return Ok(false);
         }
 
-        let mut source_parity = Vec::new();
-        if missing && matches!(mode, DecodeMode::Verified | DecodeMode::VerifiedLockstep) {
+        let verify_parity = if missing && matches!(mode, DecodeMode::Verified | DecodeMode::VerifiedLockstep) {
             let available = shards.iter().flatten().count();
             if available < self.data_shards || (available == self.data_shards && matches!(mode, DecodeMode::VerifiedLockstep)) {
                 return Err(io::Error::new(
@@ -1064,20 +1160,13 @@ impl Erasure {
                     "insufficient source shards to verify reconstructed data",
                 ));
             }
-            if available > self.data_shards {
-                source_parity.extend(
-                    shards
-                        .iter()
-                        .enumerate()
-                        .skip(self.data_shards)
-                        .filter_map(|(index, shard)| shard.as_ref().map(|shard| (index, shard.as_slice().to_vec()))),
-                );
-            }
-        }
-        let rebuild_parity = matches!(mode, DecodeMode::All) || !source_parity.is_empty();
+            available > self.data_shards
+        } else {
+            false
+        };
         let needs_decode = |shards: &mut [Option<S>]| missing && !recover_empty_payload_data_shards(shards, self.data_shards, 1);
         let geometry = (self.data_shards, self.parity_shards);
-        if self.uses_legacy {
+        let mismatch = if self.uses_legacy {
             let encoder = self
                 .legacy_encoder
                 .as_ref()
@@ -1086,8 +1175,13 @@ impl Erasure {
             if needs_decode(shards) {
                 encoder.reconstruct_missing_data(shards)?;
             }
-            if rebuild_parity {
-                encoder.encode_parity(shards)?;
+            if verify_parity {
+                encoder.verify_and_rebuild_parity(shards)?
+            } else {
+                if matches!(mode, DecodeMode::All) {
+                    encoder.encode_parity(shards)?;
+                }
+                None
             }
         } else {
             let encoder = self
@@ -1102,27 +1196,25 @@ impl Erasure {
             if needs_decode(shards) {
                 ReedSolomonEncoder::reconstruct_missing_data(rs, shards)?;
             }
-            if rebuild_parity {
-                encoder.encode_parity(shards)?;
+            if verify_parity {
+                encoder.verify_and_rebuild_parity(rs, shards)?
+            } else {
+                if matches!(mode, DecodeMode::All) {
+                    encoder.encode_parity(shards)?;
+                }
+                None
             }
-        }
+        };
 
-        for (index, source) in source_parity {
-            let Some(rebuilt) = shards[index].as_ref() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "missing rebuilt parity shard after read verification",
-                ));
-            };
-            if rebuilt.as_slice() != source.as_slice() {
-                warn!(
-                    shard_index = index,
-                    data_shards = self.data_shards,
-                    parity_shards = self.parity_shards,
-                    "erasure decode rejected inconsistent read source shards"
-                );
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "inconsistent read source shards"));
-            }
+        if let Some(index) = mismatch {
+            let index = self.data_shards + index;
+            warn!(
+                shard_index = index,
+                data_shards = self.data_shards,
+                parity_shards = self.parity_shards,
+                "erasure decode rejected inconsistent read source shards"
+            );
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "inconsistent read source shards"));
         }
 
         Ok(missing)
@@ -2303,18 +2395,43 @@ mod tests {
 
     #[test]
     fn decode_data_with_verification_rejects_corrupt_surplus_parity() {
-        let erasure = Erasure::new(3, 2, 128);
-        let data = b"verified reads must fail closed on stale surplus parity";
-        let encoded = erasure.encode_data(data).expect("encode should succeed");
-        let mut shards = optional_shards(&encoded);
-        shards[1] = None;
-        shards[erasure.data_shards].as_mut().expect("parity shard should be present")[0] ^= 0x7d;
+        for uses_legacy in [false, true] {
+            let erasure = Erasure::new_with_options(3, 2, 128, uses_legacy);
+            let data = b"verified reads must fail closed on stale surplus parity";
+            let encoded = erasure.encode_data(data).expect("encode should succeed");
+            let mut shards = optional_shards(&encoded);
+            shards[1] = None;
+            shards[erasure.data_shards].as_mut().expect("source parity")[0] ^= 0x7d;
+            let source_parity = shards[erasure.data_shards..].to_vec();
 
-        let err = erasure
-            .decode_data_with_reconstruction_verification(&mut shards)
-            .expect_err("verified decode must reject inconsistent parity");
+            let err = erasure
+                .decode_data_with_reconstruction_verification(&mut shards)
+                .expect_err("verified decode must reject inconsistent parity");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(&shards[erasure.data_shards..], source_parity);
+        }
+    }
 
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    #[test]
+    fn verified_decode_restores_missing_parity_with_surplus_sources() {
+        for uses_legacy in [false, true] {
+            let erasure = Erasure::new_with_options(4, 3, 128, uses_legacy);
+            for payload in [b"".as_slice(), b"reconstruct both a data shard and a parity shard"] {
+                let encoded = erasure.encode_data(payload).expect("encode should succeed");
+                let expected = optional_shards(&encoded);
+                let mut shards = expected.clone();
+                shards[1] = None;
+                shards[erasure.data_shards + 1] = None;
+
+                assert!(
+                    erasure
+                        .decode_data_with_reconstruction_verification(&mut shards)
+                        .expect("enough sources"),
+                    "data reconstruction must be reported"
+                );
+                assert_eq!(shards, expected);
+            }
+        }
     }
 
     #[test]
