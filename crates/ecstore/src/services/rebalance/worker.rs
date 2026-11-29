@@ -599,7 +599,7 @@ where
 }
 
 impl SetDisks {
-    #[tracing::instrument(skip(self, rx, cb))]
+    #[tracing::instrument(level = "trace", skip(self, rx, cb))]
     pub async fn list_objects_to_rebalance(
         self: &Arc<Self>,
         rx: CancellationToken,

@@ -557,7 +557,7 @@ impl ECStore {
             .map_err(|err| map_multipart_namespace_lock_error(bucket, object, "read", err))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_list_object_parts(
         &self,
         bucket: &str,
@@ -600,7 +600,7 @@ impl ECStore {
         Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_list_multipart_uploads(
         &self,
         bucket: &str,
@@ -990,7 +990,7 @@ impl ECStore {
         Ok(None)
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_get_multipart_info(
         &self,
         bucket: &str,
