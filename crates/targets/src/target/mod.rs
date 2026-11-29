@@ -28,7 +28,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread_local;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::warn;
+
+const LOG_COMPONENT_TARGETS: &str = "targets";
+const LOG_SUBSYSTEM_REPLAY: &str = "replay";
+const EVENT_TARGET_REPLAY_QUEUE_ENTRY_DROPPED: &str = "target_replay_queue_entry_dropped";
 
 pub mod amqp;
 pub mod kafka;
@@ -257,42 +260,37 @@ where
     /// Sends an event from the store using the queued raw body and metadata.
     async fn send_raw_from_store(&self, key: Key, body: Vec<u8>, meta: QueuedPayloadMeta) -> Result<(), TargetError>;
 
-    /// Sends an event from the store.
+    /// Allows the replay worker to load the queued envelope and call
+    /// [`Self::send_raw_from_store`] directly using the worker's store.
+    ///
+    /// Leave this disabled when replay requires a custom [`Self::send_from_store`]
+    /// implementation. The default preserves that override.
+    fn replays_queued_payload(&self) -> bool {
+        false
+    }
+
+    /// Sends an event from the store and removes it after successful delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if queue I/O fails and a dropped error if a
+    /// confirmed invalid entry was removed. Delivery errors leave the entry queued.
     async fn send_from_store(&self, key: Key) -> Result<(), TargetError> {
         let store = self
             .store()
             .ok_or_else(|| TargetError::Configuration("No store configured".to_string()))?;
 
-        let raw = match store.get_raw(&key) {
-            Ok(raw) => raw,
-            Err(StoreError::NotFound) => {
-                // The backing file is missing or empty (a zero-byte file reads as
-                // NotFound). Left in the index it would be "replayed" forever and
-                // permanently occupy a queue slot, eventually rejecting new events
-                // with LimitExceeded. Purge the stale index entry (and any residual
-                // file) before returning.
-                delete_stored_payload(store, &key)?;
-                return Ok(());
+        match deliver_queued_entry(self, store, &key).await? {
+            QueueReplay::Delivered => Ok(()),
+            // Preserve the direct caller's stale-entry cleanup contract.
+            QueueReplay::Missing => delete_stored_payload(store, &key),
+            QueueReplay::ReadError(crate::store::QueueReadError::Removed(_)) => {
+                Err(removed_queued_payload(self, &key, "invalid_encoding"))
             }
-            Err(err) => return Err(TargetError::Storage(format!("Failed to read queued payload from store: {err}"))),
-        };
-
-        let queued = match QueuedPayload::decode(&raw) {
-            Ok(queued) => queued,
-            Err(err) => {
-                delete_stored_payload(store, &key).map_err(|delete_err| {
-                    TargetError::Storage(format!(
-                        "Failed to delete invalid queued payload {key} after decode error '{err}': {delete_err}"
-                    ))
-                })?;
-                self.record_final_failure();
-                warn!("Dropped invalid queued payload {key}: {err}");
-                return Err(TargetError::Dropped(format!("Dropped invalid queued payload {key}: {err}")));
+            QueueReplay::ReadError(crate::store::QueueReadError::Retained(error)) => {
+                Err(TargetError::Storage(format!("Failed to read queued payload from store: {error}")))
             }
-        };
-
-        self.send_raw_from_store(key.clone(), queued.body, queued.meta).await?;
-        delete_stored_payload(store, &key)
+        }
     }
 
     /// Closes the target and releases resources
@@ -483,6 +481,21 @@ impl QueuedPayload {
     }
 
     pub fn decode(raw: &[u8]) -> Result<Self, TargetError> {
+        let (meta, body_start) = Self::decode_header(raw)?;
+        Ok(Self {
+            meta,
+            body: raw[body_start..].to_vec(),
+        })
+    }
+
+    fn decode_owned(mut raw: Vec<u8>) -> Result<Self, TargetError> {
+        let (meta, body_start) = Self::decode_header(&raw)?;
+        raw.copy_within(body_start.., 0);
+        raw.truncate(meta.payload_len);
+        Ok(Self { meta, body: raw })
+    }
+
+    fn decode_header(raw: &[u8]) -> Result<(QueuedPayloadMeta, usize), TargetError> {
         if raw.len() < Self::MAGIC.len() + 4 {
             return Err(TargetError::Serialization("Queued payload is too short".to_string()));
         }
@@ -494,29 +507,27 @@ impl QueuedPayload {
         meta_len_bytes.copy_from_slice(&raw[Self::MAGIC.len()..Self::MAGIC.len() + 4]);
         let meta_len = u32::from_le_bytes(meta_len_bytes) as usize;
         let meta_start = Self::MAGIC.len() + 4;
-        let meta_end = meta_start + meta_len;
-
-        if meta_end > raw.len() {
-            return Err(TargetError::Serialization("Queued payload metadata length exceeds input".to_string()));
-        }
+        let meta_end = meta_start
+            .checked_add(meta_len)
+            .filter(|end| *end <= raw.len())
+            .ok_or_else(|| TargetError::Serialization("Queued payload metadata length exceeds input".to_string()))?;
 
         let meta: QueuedPayloadMeta = serde_json::from_slice(&raw[meta_start..meta_end])
             .map_err(|err| TargetError::Serialization(format!("Failed to deserialize queued payload metadata: {err}")))?;
-        let body = raw[meta_end..].to_vec();
+        let actual_len = raw.len() - meta_end;
 
         // Reject torn/truncated writes: the body length recorded at encode time
         // must match the bytes actually present. Without this, a partially
         // written file (e.g. a crash mid-write) would decode into a silently
         // truncated payload and be delivered as if complete.
-        if body.len() != meta.payload_len {
+        if actual_len != meta.payload_len {
             return Err(TargetError::Serialization(format!(
-                "Queued payload body length mismatch: header declares {} bytes but {} were present",
-                meta.payload_len,
-                body.len()
+                "Queued payload body length mismatch: header declares {} bytes but {actual_len} were present",
+                meta.payload_len
             )));
         }
 
-        Ok(Self { meta, body })
+        Ok((meta, meta_end))
     }
 }
 
@@ -863,6 +874,50 @@ pub(crate) fn mark_target_disconnected_on_connectivity_error(connected: &AtomicB
     if is_connectivity_error(err) {
         connected.store(false, Ordering::SeqCst);
     }
+}
+
+pub(crate) enum QueueReplay {
+    Delivered,
+    Missing,
+    ReadError(crate::store::QueueReadError),
+}
+
+// Replay and direct sends share the envelope decoder and acknowledgement cleanup.
+pub(crate) async fn deliver_queued_entry<E: PluginEvent>(
+    target: &(impl Target<E> + ?Sized),
+    store: &(dyn Store<QueuedPayload, Error = StoreError, Key = Key> + Send),
+    key: &Key,
+) -> Result<QueueReplay, TargetError> {
+    let raw = match crate::store::read_store_entry(store, key) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return Ok(QueueReplay::Missing),
+        Err(error) => return Ok(QueueReplay::ReadError(error)),
+    };
+    let queued = match QueuedPayload::decode_owned(raw) {
+        Ok(queued) => queued,
+        Err(_) => {
+            delete_stored_payload(store, key)?;
+            return Err(removed_queued_payload(target, key, "invalid_payload"));
+        }
+    };
+    target.send_raw_from_store(key.clone(), queued.body, queued.meta).await?;
+    delete_stored_payload(store, key)?;
+    Ok(QueueReplay::Delivered)
+}
+
+fn removed_queued_payload<E: PluginEvent>(target: &(impl Target<E> + ?Sized), key: &Key, reason: &'static str) -> TargetError {
+    target.record_final_failure();
+    tracing::error!(
+        event = EVENT_TARGET_REPLAY_QUEUE_ENTRY_DROPPED,
+        component = LOG_COMPONENT_TARGETS,
+        subsystem = LOG_SUBSYSTEM_REPLAY,
+        result = "dropped",
+        target_id = %target.id(),
+        replay_key = %key,
+        reason,
+        "Invalid queue entry discarded"
+    );
+    TargetError::Dropped(format!("Failed to decode queued entry {key}: {reason}"))
 }
 
 pub(crate) fn delete_stored_payload(
@@ -1577,6 +1632,34 @@ mod tests {
         assert_eq!(store.len(), 0, "stale entry must be removed from the index");
 
         let _ = store.delete();
+    }
+
+    #[tokio::test]
+    async fn send_from_store_drops_corrupt_compressed_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::<QueuedPayload>::new_with_compression(dir.path(), 1, ".event", true);
+        store.open().unwrap();
+        let key = store.put_raw(b"valid Snappy input").unwrap();
+        let path = dir.path().join(key.to_key_string());
+        std::fs::write(&path, [0xff]).unwrap();
+        let target: Box<dyn Target<String> + Send + Sync> =
+            Box::new(crate::testkit::MockTarget::new("primary", "webhook").with_store(Arc::new(store.clone())));
+
+        assert!(matches!(target.send_from_store(key).await, Err(TargetError::Dropped(_))));
+        assert!(!path.exists());
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn queued_payload_owned_decode_reuses_the_input_allocation() {
+        let payload = sample_queued("reuse-allocation");
+        let encoded = payload.encode().unwrap();
+        let original_allocation = encoded.as_ptr();
+        let decoded = QueuedPayload::decode_owned(encoded).unwrap();
+
+        assert_eq!(decoded.body.as_ptr(), original_allocation);
+        assert_eq!(decoded.body, payload.body);
+        assert_eq!(decoded.meta.event_name, payload.meta.event_name);
     }
 
     #[test]

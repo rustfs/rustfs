@@ -3295,7 +3295,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
     type MultipartInfo = MultipartInfo;
     type ListPartsInfo = ListPartsInfo;
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn copy_object_part(
         &self,
         _src_bucket: &str,
@@ -4147,7 +4147,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         result
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn new_multipart_upload(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<MultipartUploadResult> {
         crate::hp_guard!("SetDisks::new_multipart_upload");
         let protect_upload = opts.shard_integrity_write_enabled();
@@ -4375,7 +4375,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             .map(|(info, _)| info)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn abort_multipart_upload(&self, bucket: &str, object: &str, upload_id: &str, opts: &ObjectOptions) -> Result<()> {
         let _upload_guard = self
             .acquire_multipart_upload_write_lock("abort_multipart_upload", bucket, object, upload_id, opts)
@@ -4428,7 +4428,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
     }
 
     // complete_multipart_upload finished
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn complete_multipart_upload(
         self: Arc<Self>,
         bucket: &str,
@@ -5993,7 +5993,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
 
             drop(_object_lock_guard.take()); // release the object lock before multipart cleanup IO.
 
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             pause_multipart_commit(&commit_bucket, &commit_object, MultipartCommitPause::AfterObjectPublication).await;
 
             // backlog#946: reclaim the stale per-part metadata (and any superfluous

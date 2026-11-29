@@ -42,7 +42,14 @@ impl GetObjectReadCondition for ConditionalRead {
         if metadata.bucket != self.bucket || metadata.object != self.object || metadata.delete_marker {
             return false;
         }
-        evaluate_read_preconditions(&self.headers, metadata.etag, metadata.mod_time).is_err()
+        // A stored ETag in sealed form is not the one the client was answered
+        // with, and telling which one it was can need a key. Such a read is
+        // never ended here on an ETag condition: the request layer decides it
+        // against the ETag the response carries.
+        let etag_decided_later = (self.headers.contains_key(http::header::IF_MATCH)
+            || self.headers.contains_key(http::header::IF_NONE_MATCH))
+            && crate::storage::sse::stored_etag_may_be_sealed(metadata.etag);
+        (!etag_decided_later && evaluate_read_preconditions(&self.headers, metadata.etag, metadata.mod_time).is_err())
             || self
                 .part_number
                 .is_some_and(|number| number > 1 && !metadata.parts.iter().any(|part| part.number == number))
@@ -2425,7 +2432,106 @@ fn should_buffer_get_object_in_memory_with_threshold(
     response_content_length <= effective_threshold
 }
 
+pub(super) struct ManagedReadInput<'a> {
+    pub context: &'a super::managed::ManagedObjectContext,
+    pub key: &'a str,
+    pub opts: &'a ObjectOptions,
+    pub range: Option<HTTPRangeSpec>,
+    pub expected: &'a ObjectInfo,
+    pub max_bytes: usize,
+    pub principal: &'a SseKmsPrincipal,
+    pub request_id: &'a str,
+}
+
 impl DefaultObjectUsecase {
+    /// Bounded managed reads use local storage, the ordinary read admission, and SSE checks.
+    /// There is no missing-object fallback to an external source.
+    pub(super) async fn managed_read_bytes_core(
+        &self,
+        input: ManagedReadInput<'_>,
+    ) -> Result<(ObjectInfo, Bytes), super::managed::ManagedObjectError> {
+        use super::managed::ManagedObjectError;
+        use tokio::io::AsyncReadExt as _;
+        let ManagedReadInput {
+            context,
+            key,
+            opts,
+            range,
+            expected,
+            max_bytes,
+            principal,
+            request_id,
+        } = input;
+        let bucket = context.access.bucket().storage_bucket_id().as_str();
+        let mut opts = opts.clone();
+        if principal.is_managed_maintenance() {
+            opts.read_encryption_resolver = Some(crate::app::storage_api::object_usecase::sse::managed_read_encryption_resolver(
+                bucket.to_owned(),
+                key.to_owned(),
+                principal.clone(),
+            ));
+        }
+        let bootstrap = self.init_get_object_bootstrap(bucket, key, request_id)?;
+        let manager = get_concurrency_manager();
+        let _admission = Self::acquire_get_object_io_planning(
+            manager,
+            Some(GetObjectRequestTimeout {
+                wrapper: &bootstrap.wrapper,
+                policy: &bootstrap.timeout_config,
+            }),
+            bucket,
+            key,
+        )
+        .await?;
+        let store = self
+            .object_store()
+            .ok_or_else(|| ApiError::invalid_request("object store is not initialized"))?;
+        let read = async {
+            let reader = store
+                .get_object_reader(bucket, key, range.clone(), HeaderMap::new(), &opts)
+                .await
+                .map_err(ApiError::from)?;
+            context
+                .validate_object(&reader.object_info, key, expected.data_dir, principal)
+                .await?;
+            let full_size = reader.object_info.get_actual_size().map_err(ApiError::from)?;
+            let selected_size = match range.as_ref() {
+                Some(range) => range.get_offset_length(full_size).map_err(ApiError::from)?.1,
+                None => full_size,
+            };
+            let selected_size = usize::try_from(selected_size).map_err(|_| ManagedObjectError::SizeLimitExceeded)?;
+            if selected_size > max_bytes {
+                return Err(ManagedObjectError::SizeLimitExceeded);
+            }
+            let bytes = if let Some(bytes) = reader.buffered_body {
+                bytes
+            } else {
+                let limit = u64::try_from(selected_size)
+                    .map_err(|_| ManagedObjectError::SizeLimitExceeded)?
+                    .checked_add(1)
+                    .ok_or(ManagedObjectError::SizeLimitExceeded)?;
+                let mut bytes = Vec::with_capacity(selected_size);
+                let mut stream = reader.stream.take(limit);
+                tokio::time::timeout(get_object_disk_read_timeout(), stream.read_to_end(&mut bytes))
+                    .await
+                    .map_err(|_| ApiError::from(io::Error::new(io::ErrorKind::TimedOut, "managed object read timed out")))?
+                    .map_err(ApiError::from)?;
+                Bytes::from(bytes)
+            };
+            if bytes.len() != selected_size {
+                return Err(ApiError::from(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "managed object length differs from metadata",
+                ))
+                .into());
+            }
+            Ok((reader.object_info, bytes))
+        };
+        tokio::time::timeout(bootstrap.timeout_config.get_object_timeout, read)
+            .await
+            .map_err(|_| ApiError::from(io::Error::new(io::ErrorKind::TimedOut, "managed object read budget expired")))?
+    }
+
     fn with_get_object_conditions<F: std::future::Future>(
         envelope: &RequestEnvelope,
         input: &GetObjectFields,
@@ -2658,7 +2764,16 @@ impl DefaultObjectUsecase {
                 input.version_id.as_deref(),
             ));
         }
-        let result = check_preconditions(envelope.headers(), info)
+        // An ETag condition is compared with the ETag the response carries,
+        // the only one a client has seen for this object, and a 304 carries
+        // that ETag whichever condition produced it. Resolving it can cost a
+        // key unwrap, so an unconditional request skips it.
+        let response_etag = if has_read_preconditions(envelope.headers()) {
+            crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref()).await
+        } else {
+            None
+        };
+        let result = check_preconditions_with_etag(envelope.headers(), info, response_etag.as_deref().or(info.etag.as_deref()))
             .map_err(|mut error| {
                 if error.message().is_none()
                     && let Some(message) = error.code().default_message()
@@ -2944,7 +3059,12 @@ impl DefaultObjectUsecase {
             .await?;
             let prepared = track_object_read_setup(
                 object_traffic_health.as_deref(),
-                store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
+                Self::with_get_object_conditions(
+                    envelope,
+                    input,
+                    part_number,
+                    store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
+                ),
             )
             .await
             .map_err(map_get_object_reader_error)?;
@@ -3333,7 +3453,12 @@ impl DefaultObjectUsecase {
             .await?;
             let prepared = track_object_read_setup(
                 object_traffic_health.as_deref(),
-                store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
+                Self::with_get_object_conditions(
+                    envelope,
+                    input,
+                    part_number,
+                    store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
+                ),
             )
             .await
             .map_err(map_get_object_reader_error)?;
@@ -4351,9 +4476,10 @@ impl DefaultObjectUsecase {
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_METADATA_FILTER, metadata_filter_start);
         let output_struct_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let parts_count = Self::get_object_parts_count(part_number, &info);
+        let response_etag = crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref()).await;
         let output = GetObjectOutputFacts {
             body: Some(body),
-            etag: info.etag.as_deref().map(ResponseEtag::from_stored),
+            etag: response_etag.as_deref().map(ResponseEtag::from_stored),
             dto: gateway_dto::GetObjectOutput {
                 content_length: Some(http_content_length),
                 last_modified: last_modified.map(timestamp),
@@ -6481,6 +6607,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The storage layer ends a conditional read on the stored ETag before any
+    /// body is opened. A stored ETag in sealed form is not the one the client
+    /// holds, so a build that reads such ETags leaves the ETag conditions on
+    /// it to the request layer; ending the read there would answer a matching
+    /// `If-Match` with no body.
+    #[test]
+    fn storage_layer_leaves_etag_conditions_on_a_sealed_etag_to_the_request_layer() {
+        const SEALED: &str = "20000f00ae1b28a996b85ecef920fb8da6843e2838328dbfef3a9a266201f27ee3f8c64555ea36a2196275c2261d745d";
+        let terminal = |name: http::HeaderName, condition: &str, stored_etag: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_str(condition).expect("condition header"));
+            ConditionalRead {
+                bucket: "bucket".to_owned(),
+                object: "object".to_owned(),
+                headers,
+                part_number: None,
+            }
+            .is_terminal(GetObjectReadMetadata {
+                bucket: "bucket",
+                object: "object",
+                etag: Some(stored_etag),
+                mod_time: None,
+                parts: &[],
+                delete_marker: false,
+            })
+        };
+
+        assert!(terminal(http::header::IF_NONE_MATCH, "\"abc\"", "abc"));
+        assert!(terminal(http::header::IF_MATCH, "\"other\"", "abc"));
+        assert!(!terminal(http::header::IF_MATCH, "\"abc\"", "abc"));
+
+        let decided_by_storage = !cfg!(feature = "m-compatible");
+        let answered = format!("\"{}\"", &SEALED[SEALED.len() - 32..]);
+        assert_eq!(terminal(http::header::IF_MATCH, &answered, SEALED), decided_by_storage);
+        assert_eq!(
+            terminal(http::header::IF_NONE_MATCH, &format!("\"{SEALED}\""), SEALED),
+            decided_by_storage
+        );
     }
 
     #[tokio::test]

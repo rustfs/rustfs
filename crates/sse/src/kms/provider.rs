@@ -14,7 +14,7 @@
 
 //! The data-key provider interface and the per-request choice between the KMS and the local master key.
 
-use crate::error::SseError;
+use crate::error::{SseError, sse_kms_unavailable_error};
 use crate::host::SseHost;
 use crate::kms::kms_backed::KmsSseDekProvider;
 use crate::kms::local::LocalSseDekProvider;
@@ -71,7 +71,7 @@ pub trait SseDekProvider: Send + Sync {
     }
 
     /// Decrypt a DEK from positively identified legacy managed metadata.
-    #[cfg(feature = "rio-v2")]
+    #[cfg(feature = "m-compatible")]
     async fn decrypt_legacy_sse_dek(
         &self,
         encrypted_dek: &[u8],
@@ -93,7 +93,7 @@ pub trait SseDekProvider: Send + Sync {
     /// Defaults to refusing: only a provider holding the MinIO master secret
     /// can serve these, and a provider that cannot must fail rather than fall
     /// back to a decoder that would misread the bytes.
-    #[cfg(feature = "rio-v2")]
+    #[cfg(feature = "m-compatible")]
     async fn decrypt_minio_sse_dek(
         &self,
         _encrypted_dek: &[u8],
@@ -111,13 +111,13 @@ pub trait SseDekProvider: Send + Sync {
 ///
 /// Two writers produce that shape, and nothing in the bytes tells them apart:
 /// MinIO, whose data key is sealed under the static master key, and a RustFS
-/// `rio-v2` build on a backend that persisted its native ciphertext bare.
+/// `m-compatible` build on a backend that persisted its native ciphertext bare.
 /// MinIO's sealing is authenticated, so opening it under the local master key
 /// is a proof rather than a guess: the bare blob is offered to the KMS only
 /// once that has failed, or when no local master key exists to try. Without a
 /// backend that reads bare ciphertext the MinIO route is the only one, exactly
 /// as before.
-#[cfg(feature = "rio-v2")]
+#[cfg(feature = "m-compatible")]
 pub(crate) async fn decrypt_unenveloped_sealed_dek(
     bare_kms: Option<Arc<dyn SseDekProvider + '_>>,
     local: Result<Arc<dyn SseDekProvider>, SseError>,
@@ -150,11 +150,25 @@ pub(crate) async fn kms_sse_dek_provider<'a>(host: &'a dyn SseHost) -> Result<Ar
     Ok(Arc::new(KmsSseDekProvider::new(host).await?))
 }
 
+/// A maintenance unwrap uses only the service captured by its owning host.
+pub(crate) async fn kms_sse_dek_provider_for_operation(
+    host: &dyn SseHost,
+    bound: bool,
+) -> Result<Arc<dyn SseDekProvider + '_>, SseError> {
+    if !bound {
+        return kms_sse_dek_provider(host).await;
+    }
+    if host.encryption_service().await.is_none() {
+        return Err(sse_kms_unavailable_error(host.kms_configured_but_unavailable().await));
+    }
+    Ok(Arc::new(KmsSseDekProvider::new(host).await?))
+}
+
 /// The KMS provider, when its backend may own a stored data key that is not a
 /// RustFS envelope. `None` without a running KMS, which leaves such a key to
 /// the local provider exactly as before.
-pub(crate) async fn bare_data_key_kms_provider<'a>(host: &'a dyn SseHost) -> Option<Arc<dyn SseDekProvider + 'a>> {
-    let provider = kms_sse_dek_provider(host).await.ok()?;
+pub(crate) async fn bare_data_key_kms_provider(host: &dyn SseHost, bound: bool) -> Option<Arc<dyn SseDekProvider + '_>> {
+    let provider = kms_sse_dek_provider_for_operation(host, bound).await.ok()?;
     provider.reads_bare_data_key_ciphertext().await.then_some(provider)
 }
 
@@ -197,7 +211,7 @@ pub(crate) async fn get_sse_dek_provider<'a>(host: &'a dyn SseHost) -> Result<Ar
         return Ok(Arc::new(KmsSseDekProvider::new(host).await?));
     }
 
-    get_local_sse_dek_provider()
+    host.local_sse_dek_provider()
 }
 
 /// Get the local data-key provider, loading and caching it on first use.

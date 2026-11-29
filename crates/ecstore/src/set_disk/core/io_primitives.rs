@@ -6309,7 +6309,7 @@ impl SetDisks {
         }
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     pub(in crate::set_disk) async fn cleanup_multipart_path(&self, paths: &[String]) {
         if paths.is_empty() {
             return;
@@ -6633,7 +6633,7 @@ impl SetDisks {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self, disks, meta), fields(pool_index = self.pool_index, set_index = self.set_index))]
+    #[tracing::instrument(level = "trace", skip(self, disks, meta), fields(pool_index = self.pool_index, set_index = self.set_index))]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::set_disk) async fn rename_part(
         &self,
@@ -6885,7 +6885,7 @@ impl SetDisks {
         disks
     }
 
-    #[tracing::instrument(skip(disks, files))]
+    #[tracing::instrument(level = "trace", skip(disks, files))]
     pub(in crate::set_disk) async fn write_unique_file_info(
         disks: &[Option<DiskStore>],
         org_bucket: &str,
