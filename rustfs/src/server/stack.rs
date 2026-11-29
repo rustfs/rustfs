@@ -53,8 +53,8 @@ pub(super) fn claims_native_admin_read(method: &Method, uri: &Uri) -> bool {
 ///
 /// The route table is shared behind an `Arc` so cloning `S3StackService` across the outer Tower
 /// middleware stack costs a single reference-count bump instead of cloning every mounted host.
-/// Mounted services (`G`, `C`, `W`) must be stateless cloneable router handles (matching
-/// `axum::Router`), where `poll_ready` does not reserve per-clone capacity.
+/// `poll_ready` and `call` detach once via `Arc::make_mut` so Tower readiness and dispatch run on
+/// the same mutable `GatewayServices` instance.
 pub(crate) struct S3StackService<G, C = G, W = G> {
     services: Arc<GatewayServices<G, C, W>>,
 }
@@ -197,37 +197,37 @@ fn bare<R: Default, E>(status: http::StatusCode) -> Answer<R, E> {
 }
 
 impl<G, C, W> GatewayServices<G, C, W> {
-    fn call<B, R, E>(&self, request: Request<B>) -> Answer<R, E>
+    fn call<B, R, E>(&mut self, request: Request<B>) -> Answer<R, E>
     where
-        G: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
-        C: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
-        W: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
+        G: Service<Request<B>, Response = http::Response<R>, Error = E>,
+        C: Service<Request<B>, Response = http::Response<R>, Error = E>,
+        W: Service<Request<B>, Response = http::Response<R>, Error = E>,
         G::Future: Send + 'static,
         C::Future: Send + 'static,
         W::Future: Send + 'static,
         R: Default,
     {
-        if let Some((claim, website)) = &self.native_website
+        if let Some((claim, website)) = &mut self.native_website
             && claim(request.uri(), request.headers())
         {
-            return Box::pin(website.clone().call(request));
+            return Box::pin(website.call(request));
         }
         let claimed = claims_route(request.method(), request.uri(), request.headers());
         if claimed && (request.headers().contains_key("x-auth-token") || request.headers().contains_key("x-storage-token")) {
             return bare(http::StatusCode::FORBIDDEN);
         }
         if claims_native_console_route(request.method(), request.uri()) {
-            if let Some(console) = &self.native_console {
-                return Box::pin(console.clone().call(request));
+            if let Some(console) = &mut self.native_console {
+                return Box::pin(console.call(request));
             }
-            if let Some(reserved_console) = &self.reserved_console {
-                return Box::pin(reserved_console.clone().call(request));
+            if let Some(reserved_console) = &mut self.reserved_console {
+                return Box::pin(reserved_console.call(request));
             }
         }
-        if let Some(admin) = &self.native_admin
+        if let Some(admin) = &mut self.native_admin
             && claims_native_admin_read(request.method(), request.uri())
         {
-            return Box::pin(admin.clone().call(request));
+            return Box::pin(admin.call(request));
         }
         if !claimed {
             let mut request = request;
@@ -237,10 +237,10 @@ impl<G, C, W> GatewayServices<G, C, W> {
             if let Some(authority) = request.uri().authority().cloned() {
                 request.extensions_mut().insert(OriginalS3Authority(authority));
             }
-            return Box::pin(self.s3.clone().call(request));
+            return Box::pin(self.s3.call(request));
         }
-        match &self.control_plane {
-            Some(control_plane) => Box::pin(control_plane.clone().call(request)),
+        match &mut self.control_plane {
+            Some(control_plane) => Box::pin(control_plane.call(request)),
             // Only a selection assembled without its host gets here; it answers, never falls back.
             None => bare(http::StatusCode::NOT_IMPLEMENTED),
         }
@@ -262,25 +262,29 @@ where
     type Future = Answer<R, E>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let services = &self.services;
-        ready!(services.s3.clone().poll_ready(cx))?;
-        for host in [&services.reserved_console, &services.native_admin, &services.control_plane]
-            .into_iter()
-            .flatten()
+        let services = Arc::make_mut(&mut self.services);
+        ready!(services.s3.poll_ready(cx))?;
+        for host in [
+            &mut services.reserved_console,
+            &mut services.native_admin,
+            &mut services.control_plane,
+        ]
+        .into_iter()
+        .flatten()
         {
-            ready!(host.clone().poll_ready(cx))?;
+            ready!(host.poll_ready(cx))?;
         }
-        if let Some(console) = &services.native_console {
-            ready!(console.clone().poll_ready(cx))?;
+        if let Some(console) = &mut services.native_console {
+            ready!(console.poll_ready(cx))?;
         }
-        if let Some((_, website)) = &services.native_website {
-            ready!(website.clone().poll_ready(cx))?;
+        if let Some((_, website)) = &mut services.native_website {
+            ready!(website.poll_ready(cx))?;
         }
         Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, request: Request<B>) -> Self::Future {
-        self.services.call(request)
+        Arc::make_mut(&mut self.services).call(request)
     }
 }
 
