@@ -5086,6 +5086,107 @@ impl SnapshotFileIdentity {
     }
 }
 
+fn metadata_has_active_current_snapshot(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("current-snapshot-id")
+        .and_then(serde_json::Value::as_i64)
+        .is_some_and(|snapshot_id| snapshot_id != -1)
+}
+
+fn metadata_has_ref(metadata: &serde_json::Value, ref_name: &str) -> bool {
+    metadata
+        .get("refs")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|refs| refs.contains_key(ref_name))
+}
+
+fn metadata_has_any_refs(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("refs")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|refs| !refs.is_empty())
+}
+
+fn metadata_has_any_snapshots(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("snapshots")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|snapshots| !snapshots.is_empty())
+}
+
+// `overwrite` and `delete` may initialize an empty table or a brand-new branch without a parent,
+// but must never detach an already-populated `main` or existing ref from its snapshot lineage.
+fn snapshot_requires_parent(
+    operation: &str,
+    snapshot_id: i64,
+    current_metadata: &serde_json::Value,
+    snapshot_state: &serde_json::Value,
+    remaining_updates: &[serde_json::Value],
+) -> bool {
+    match operation {
+        "append" => false,
+        "replace" => true,
+        "overwrite" | "delete" => {
+            let mut lineage_snapshot_ids = BTreeSet::from([snapshot_id]);
+            let mut targets_ref = false;
+            for update in remaining_updates {
+                match update.get("action").and_then(serde_json::Value::as_str) {
+                    Some("add-snapshot") => {
+                        if let Some(child) = update.get("snapshot")
+                            && child
+                                .get("parent-snapshot-id")
+                                .and_then(serde_json::Value::as_i64)
+                                .is_some_and(|parent_id| lineage_snapshot_ids.contains(&parent_id))
+                            && let Some(child_id) = child.get("snapshot-id").and_then(serde_json::Value::as_i64)
+                        {
+                            lineage_snapshot_ids.insert(child_id);
+                        }
+                    }
+                    Some("set-snapshot-ref") => {
+                        let Some(target_id) = update.get("snapshot-id").and_then(serde_json::Value::as_i64) else {
+                            continue;
+                        };
+                        if !lineage_snapshot_ids.contains(&target_id) {
+                            continue;
+                        }
+                        if target_id == snapshot_id {
+                            targets_ref = true;
+                        }
+                        let Some(ref_name) = update.get("ref-name").and_then(serde_json::Value::as_str) else {
+                            return true;
+                        };
+                        if update.get("type").and_then(serde_json::Value::as_str) != Some("branch") {
+                            return true;
+                        }
+                        if ref_name == "main" {
+                            if metadata_has_active_current_snapshot(snapshot_state)
+                                || metadata_has_active_current_snapshot(current_metadata)
+                                || metadata_has_ref(snapshot_state, "main")
+                                || metadata_has_ref(current_metadata, "main")
+                            {
+                                return true;
+                            }
+                        } else if metadata_has_ref(snapshot_state, ref_name) || metadata_has_ref(current_metadata, ref_name) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !targets_ref {
+                return metadata_has_active_current_snapshot(snapshot_state)
+                    || metadata_has_active_current_snapshot(current_metadata)
+                    || metadata_has_any_refs(snapshot_state)
+                    || metadata_has_any_refs(current_metadata)
+                    || metadata_has_any_snapshots(snapshot_state)
+                    || metadata_has_any_snapshots(current_metadata);
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
 async fn validate_table_snapshot_commit_conflicts<B>(
     metadata_backend: &B,
     bucket: &str,
@@ -5097,16 +5198,30 @@ where
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
     let mut snapshot_state = current_metadata.clone();
-    for update in updates {
+    let mut added_snapshot_ids = BTreeSet::new();
+    for (index, update) in updates.iter().enumerate() {
         match update.get("action").and_then(serde_json::Value::as_str) {
             Some("add-snapshot") => {
                 let snapshot = update
                     .get("snapshot")
                     .ok_or_else(|| s3_error!(InvalidRequest, "add-snapshot requires snapshot"))?;
-                validate_snapshot_file_conflicts(metadata_backend, bucket, entry, &snapshot_state, snapshot).await?;
-                apply_add_snapshot_update(&mut snapshot_state, update)?;
+                validate_snapshot_file_conflicts(
+                    metadata_backend,
+                    bucket,
+                    entry,
+                    current_metadata,
+                    &snapshot_state,
+                    snapshot,
+                    &updates[index + 1..],
+                )
+                .await?;
+                added_snapshot_ids.insert(apply_add_snapshot_update(&mut snapshot_state, update)?);
+            }
+            Some("set-snapshot-ref") => {
+                apply_set_snapshot_ref_update(&mut snapshot_state, update, &added_snapshot_ids, 0)?;
             }
             Some("remove-snapshots") => apply_remove_snapshots_update(&mut snapshot_state, update)?,
+            Some("remove-snapshot-ref") => apply_remove_snapshot_ref_update(&mut snapshot_state, update)?,
             _ => {}
         }
     }
@@ -5117,8 +5232,10 @@ async fn validate_snapshot_file_conflicts<B>(
     metadata_backend: &B,
     bucket: &str,
     entry: &crate::table_catalog::TableEntry,
+    current_metadata: &serde_json::Value,
     snapshot_state: &serde_json::Value,
     snapshot: &serde_json::Value,
+    remaining_updates: &[serde_json::Value],
 ) -> S3Result<()>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
@@ -5146,7 +5263,7 @@ where
         snapshot,
         SnapshotChangeContext {
             current_live_files: &parent_live_files,
-            track_existing_files: operation == "replace",
+            track_existing_files: true,
             snapshot_id,
             sequence_number,
         },
@@ -5161,34 +5278,49 @@ where
         }
     }
 
+    let preserves_parent_live_files = !changes.invalid_existing_files
+        && changes.existing_files.len() == parent_live_files.data_files.len() + parent_live_files.delete_files.len();
+
     match operation {
         "append" => {
             if changes.has_deleted_files() || !changes.added_delete_files.is_empty() {
                 return Err(s3_error!(InvalidRequest, "append snapshot cannot delete data files or add delete files"));
             }
-        }
-        "overwrite" | "delete" | "replace" => {
-            if parent_snapshot_id.is_none() {
-                return Err(s3_error!(InvalidRequest, "row-level snapshot operation requires a parent snapshot"));
-            }
-            if operation == "replace" && !changes.has_any_change() {
-                if changes.invalid_existing_files
-                    || changes.existing_files.len() != parent_live_files.data_files.len() + parent_live_files.delete_files.len()
-                {
-                    return Err(s3_error!(
-                        InvalidRequest,
-                        "manifest rewrite must preserve the parent snapshot's live files"
-                    ));
-                }
-            } else if operation == "overwrite" {
-                if !changes.has_any_change() {
-                    return Err(s3_error!(InvalidRequest, "overwrite snapshot operation requires changed files"));
-                }
-            } else if !changes.has_delete_or_row_level_change() {
+            if !preserves_parent_live_files {
                 return Err(s3_error!(
                     InvalidRequest,
-                    "row-level snapshot operation requires deleted data files or added delete files"
+                    "append snapshot must preserve the parent snapshot's live files"
                 ));
+            }
+        }
+        "overwrite" | "delete" | "replace" => {
+            if parent_snapshot_id.is_none()
+                && snapshot_requires_parent(operation, snapshot_id, current_metadata, snapshot_state, remaining_updates)
+            {
+                return Err(s3_error!(InvalidRequest, "row-level snapshot operation requires a parent snapshot"));
+            }
+            if !changes.has_any_change() {
+                if !preserves_parent_live_files {
+                    let message = if operation == "replace" {
+                        "manifest rewrite must preserve the parent snapshot's live files"
+                    } else {
+                        "no-op snapshot must preserve the parent snapshot's live files"
+                    };
+                    return Err(s3_error!(InvalidRequest, "{message}"));
+                }
+            } else {
+                if changes.invalid_existing_files {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "snapshot existing entries must match the parent snapshot's live files"
+                    ));
+                }
+                if operation != "overwrite" && !changes.has_delete_or_row_level_change() {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "row-level snapshot operation requires deleted data files or added delete files"
+                    ));
+                }
             }
             for location in changes.deleted_data_files.iter().chain(changes.deleted_delete_files.iter()) {
                 if !parent_live_files.contains(location) {
