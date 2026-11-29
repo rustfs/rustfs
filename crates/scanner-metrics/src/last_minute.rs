@@ -111,7 +111,7 @@ impl LastMinuteLatency {
             return;
         }
         if t - self.last_sec >= 60 {
-            self.totals = vec![AccElem::default(); 60];
+            self.totals.fill(AccElem::default());
             self.last_sec = t;
             return;
         }

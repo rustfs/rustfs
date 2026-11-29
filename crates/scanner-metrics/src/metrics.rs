@@ -588,10 +588,7 @@ impl ScannerSourceWorkValues {
 
 /// Thread-safe wrapper for LastMinuteLatency backed by a std blocking mutex.
 pub struct LockedLastMinuteLatency {
-    // Arc so Clone is cheap *and* each cloned value stays independent (its own
-    // allocation).  We never hand out the Arc to two Metrics at once; the Arc
-    // is purely a convenience for the Clone impl below.
-    latency: Arc<Mutex<LastMinuteLatency>>,
+    latency: Mutex<LastMinuteLatency>,
 }
 
 impl Default for LockedLastMinuteLatency {
@@ -609,7 +606,7 @@ impl Clone for LockedLastMinuteLatency {
             Err(poisoned) => poisoned.into_inner().clone(),
         };
         Self {
-            latency: Arc::new(Mutex::new(inner)),
+            latency: Mutex::new(inner),
         }
     }
 }
@@ -617,7 +614,7 @@ impl Clone for LockedLastMinuteLatency {
 impl LockedLastMinuteLatency {
     pub fn new() -> Self {
         Self {
-            latency: Arc::new(Mutex::new(LastMinuteLatency::default())),
+            latency: Mutex::new(LastMinuteLatency::default()),
         }
     }
 
@@ -2405,10 +2402,11 @@ impl Metrics {
         let start = SystemTime::now();
         move |_custom: &HashMap<String, String>| {
             let duration = SystemTime::now().duration_since(start).unwrap_or_default();
-            global_metrics().operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-            global_metrics().record_source_work_for_metric(metric, 1);
+            let m = global_metrics();
+            m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
+            m.record_source_work_for_metric(metric, 1);
             if metric_idx < Metric::LastRealtime as usize {
-                global_metrics().latency[metric_idx].add(duration);
+                m.latency[metric_idx].add(duration);
             }
         }
     }
@@ -2420,10 +2418,11 @@ impl Metrics {
         let start = SystemTime::now();
         move |size: u64| {
             let duration = SystemTime::now().duration_since(start).unwrap_or_default();
-            global_metrics().operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-            global_metrics().record_source_work_for_metric(metric, 1);
+            let m = global_metrics();
+            m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
+            m.record_source_work_for_metric(metric, 1);
             if metric_idx < Metric::LastRealtime as usize {
-                global_metrics().latency[metric_idx].add_size(duration, size);
+                m.latency[metric_idx].add_size(duration, size);
             }
         }
     }
@@ -2435,10 +2434,11 @@ impl Metrics {
         let start = SystemTime::now();
         move || {
             let duration = SystemTime::now().duration_since(start).unwrap_or_default();
-            global_metrics().operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-            global_metrics().record_source_work_for_metric(metric, 1);
+            let m = global_metrics();
+            m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
+            m.record_source_work_for_metric(metric, 1);
             if metric_idx < Metric::LastRealtime as usize {
-                global_metrics().latency[metric_idx].add(duration);
+                m.latency[metric_idx].add(duration);
             }
         }
     }
@@ -2452,10 +2452,11 @@ impl Metrics {
             Box::new(move || {
                 let duration = SystemTime::now().duration_since(start).unwrap_or_default();
                 let count = usize_to_u64_saturated(count);
-                global_metrics().operations[metric_idx].fetch_add(count, Ordering::Relaxed);
-                global_metrics().record_source_work_for_metric(metric, count);
+                let m = global_metrics();
+                m.operations[metric_idx].fetch_add(count, Ordering::Relaxed);
+                m.record_source_work_for_metric(metric, count);
                 if metric_idx < Metric::LastRealtime as usize {
-                    global_metrics().latency[metric_idx].add(duration);
+                    m.latency[metric_idx].add(duration);
                 }
             })
         })
@@ -2473,9 +2474,10 @@ impl Metrics {
             Box::new(move || {
                 let duration = SystemTime::now().duration_since(start).unwrap_or_default();
                 let metric_idx = Metric::Ilm as usize;
-                global_metrics().operations[metric_idx].fetch_add(versions, Ordering::Relaxed);
-                global_metrics().actions[a_idx].fetch_add(versions, Ordering::Relaxed);
-                global_metrics().actions_latency[a_idx].add(duration);
+                let m = global_metrics();
+                m.operations[metric_idx].fetch_add(versions, Ordering::Relaxed);
+                m.actions[a_idx].fetch_add(versions, Ordering::Relaxed);
+                m.actions_latency[a_idx].add(duration);
             })
         })
     }
@@ -2484,10 +2486,11 @@ impl Metrics {
     /// No longer async — nothing inside requires it.
     pub fn inc_time(metric: Metric, duration: Duration) {
         let metric_idx = metric as usize;
-        global_metrics().operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-        global_metrics().record_source_work_for_metric(metric, 1);
+        let m = global_metrics();
+        m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
+        m.record_source_work_for_metric(metric, 1);
         if metric_idx < Metric::LastRealtime as usize {
-            global_metrics().latency[metric_idx].add(duration);
+            m.latency[metric_idx].add(duration);
         }
     }
 
@@ -3094,8 +3097,10 @@ impl Metrics {
             value.last_seen = last_seen;
             previous_last_seen
         }) {
-            results.eviction_index.remove(&(previous_last_seen, key.clone()));
-            results.eviction_index.insert((last_seen, key));
+            let mut probe = (previous_last_seen, key);
+            results.eviction_index.remove(&probe);
+            probe.0 = last_seen;
+            results.eviction_index.insert(probe);
             return;
         }
 
