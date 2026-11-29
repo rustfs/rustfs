@@ -48,17 +48,20 @@ impl LogLevel {
             .find(|(name, _)| s.eq_ignore_ascii_case(name))
             .map(|(_, level)| *level)
     }
-}
-
-impl fmt::Display for LogLevel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+    pub const fn as_str(self) -> &'static str {
+        match self {
             LogLevel::Trace => "TRACE",
             LogLevel::Debug => "DEBUG",
             LogLevel::Info => "INFO",
             LogLevel::Warn => "WARN",
             LogLevel::Error => "ERROR",
-        })
+        }
+    }
+}
+
+impl fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -133,6 +136,18 @@ impl LogEvent {
             serde_json::Value::String(s) => s.clone(),
             other => other.to_string(),
         })
+    }
+
+    /// Compare a field's display representation to `expected` without cloning
+    /// JSON string values.
+    pub fn field_display_eq(&self, name: &str, expected: &str) -> bool {
+        match self.fields.get(name) {
+            Some(serde_json::Value::String(s)) => s == expected,
+            Some(serde_json::Value::Bool(b)) => (if *b { "true" } else { "false" }) == expected,
+            Some(serde_json::Value::Null) => expected == "null",
+            Some(other) => other.to_string().as_str() == expected,
+            None => false,
+        }
     }
 }
 
