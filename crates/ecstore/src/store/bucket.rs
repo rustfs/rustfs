@@ -521,6 +521,16 @@ async fn bucket_delete_local_blocker(
     Ok(None)
 }
 
+// Keep the large `handle_make_bucket_inner` state machine out of unoptimized
+// caller poll frames when both `live_store()` and `self` branches are present.
+#[inline(never)]
+fn box_make_bucket_future<F>(make_future: impl FnOnce() -> F) -> std::pin::Pin<Box<F>>
+where
+    F: Future,
+{
+    Box::pin(make_future())
+}
+
 impl ECStore {
     /// Fail the next real creation of this bucket after persisting its intent.
     #[cfg(any(test, feature = "test-util"))]
@@ -1694,11 +1704,11 @@ impl ECStore {
         if let Some(live) = self.ctx.live_store()
             && !std::ptr::eq(Arc::as_ptr(&live), self as *const Self)
         {
-            return Box::pin(live.handle_make_bucket_inner(bucket, opts)).await;
+            return box_make_bucket_future(|| live.handle_make_bucket_inner(bucket, opts, None)).await;
         }
         // Metadata persistence re-enters native PUT/GET. Keep its full state
         // out of the tracing wrapper's poll frame on bounded runtime stacks.
-        Box::pin(self.handle_make_bucket_inner(bucket, opts, None)).await
+        box_make_bucket_future(|| self.handle_make_bucket_inner(bucket, opts, None)).await
     }
 
     /// Create a managed bucket with its complete identity and encryption in the creation intent.
@@ -1720,12 +1730,16 @@ impl ECStore {
         {
             return Err(Error::PreconditionFailed);
         }
-        Box::pin(self.handle_make_bucket_inner(
-            identity.storage_bucket_id().as_str(),
-            opts,
-            Some((identity, encryption_config_xml, tagging_config_xml)),
-        ))
-        .await
+        let gate = self.ctx.bucket_topology_gate();
+        let _topology_guard = gate.read().await;
+        let managed = Some((identity, encryption_config_xml, tagging_config_xml));
+        let bucket = identity.storage_bucket_id().as_str();
+        if let Some(live) = self.ctx.live_store()
+            && !std::ptr::eq(Arc::as_ptr(&live), self as *const Self)
+        {
+            return box_make_bucket_future(|| live.handle_make_bucket_inner(bucket, opts, managed)).await;
+        }
+        box_make_bucket_future(|| self.handle_make_bucket_inner(bucket, opts, managed)).await
     }
 
     async fn handle_make_bucket_inner(

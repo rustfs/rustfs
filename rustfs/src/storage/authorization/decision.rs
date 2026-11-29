@@ -408,7 +408,9 @@ fn can_take_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(
         return false;
     }
     let bucket = req_info.bucket.as_deref().unwrap_or_default();
-    !bucket.is_empty() && !is_reserved_meta_bucket(bucket)
+    !bucket.is_empty()
+        && !is_reserved_meta_bucket(bucket)
+        && !bucket.starts_with(crate::storage::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX)
 }
 
 async fn try_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(req: &R) -> S3Result<bool> {
