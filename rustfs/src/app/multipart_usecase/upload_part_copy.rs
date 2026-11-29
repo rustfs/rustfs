@@ -129,6 +129,25 @@ impl DefaultMultipartUsecase {
         envelope: RequestEnvelope,
         input: UploadPartCopyWriteInput,
     ) -> S3Result<UploadPartCopyWriteOutput> {
+        self.upload_part_copy_body_boxed(envelope, input).await
+    }
+
+    // Construct the storage future outside the instrumented poll frame. The
+    // bucket fence can open an object reader on the same worker stack.
+    #[inline(never)]
+    fn upload_part_copy_body_boxed(
+        &self,
+        envelope: RequestEnvelope,
+        input: UploadPartCopyWriteInput,
+    ) -> impl std::future::Future<Output = S3Result<UploadPartCopyWriteOutput>> + Send + '_ {
+        Box::pin(self.execute_upload_part_copy_body(envelope, input))
+    }
+
+    async fn execute_upload_part_copy_body(
+        &self,
+        envelope: RequestEnvelope,
+        input: UploadPartCopyWriteInput,
+    ) -> S3Result<UploadPartCopyWriteOutput> {
         reject_presigned_multipart_max_total_object_size_for_other_operation(
             envelope.headers(),
             envelope.uri().query(),
@@ -332,10 +351,18 @@ impl DefaultMultipartUsecase {
 
         let resolved_src_version_id = format_copy_source_version_id(src_info.version_id, src_versioned, src_version_suspended);
 
+        // A source condition is compared with the ETag a read of the source
+        // answers with, the only one a client has seen for it. Resolving it
+        // can cost a key unwrap, so a request that names no ETag skips it.
+        let src_answered_etag = if copy_source_if_match.is_some() || copy_source_if_none_match.is_some() {
+            crate::storage::sse::read_response_etag(&src_bucket, &src_key, &src_info.user_defined, src_info.etag.as_deref()).await
+        } else {
+            None
+        };
         if !copy_source_dates.permits_copy(
             copy_source_if_match.as_ref(),
             copy_source_if_none_match.as_ref(),
-            src_info.etag.as_deref(),
+            src_answered_etag.as_deref().or(src_info.etag.as_deref()),
             src_info.mod_time,
         ) {
             return Err(s3_error!(PreconditionFailed));
@@ -377,10 +404,8 @@ impl DefaultMultipartUsecase {
                 ));
             }
         };
-        let (src_reader, _source_cancellation) = prepared_source
-            .into_reader_for_copy()
-            .await
-            .map_err(map_get_object_reader_error)?;
+        let (src_reader, _source_cancellation) =
+            crate::app::object::open_prepared_copy_reader(move || prepared_source.into_reader_for_copy()).await?;
         let src_stream = src_reader.stream;
 
         let is_disk_compressed =

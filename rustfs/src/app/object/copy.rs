@@ -262,10 +262,24 @@ async fn open_copy_source(envelope: &mut RequestEnvelope, params: CopySourceOpen
         // this against the prepared metadata snapshot before `into_reader_for_copy`.
         make_boxed_future(|| authorize_sse_kms_object_read(copy_principal, &prepared_info.user_defined)).await?;
 
+        // Compare the same ETag that HEAD returned, after authorizing the source key.
+        let response_etag = if copy_source_if_match.is_some() || copy_source_if_none_match.is_some() {
+            make_boxed_future(|| {
+                crate::storage::sse::read_response_etag(
+                    src_bucket,
+                    src_key,
+                    &prepared_info.user_defined,
+                    prepared_info.etag.as_deref(),
+                )
+            })
+            .await
+        } else {
+            None
+        };
         if !copy_source_dates.permits_copy(
             copy_source_if_match,
             copy_source_if_none_match,
-            prepared_info.etag.as_deref(),
+            response_etag.as_deref().or(prepared_info.etag.as_deref()),
             prepared_info.mod_time,
         ) {
             return Err(s3_error!(PreconditionFailed));
@@ -273,26 +287,24 @@ async fn open_copy_source(envelope: &mut RequestEnvelope, params: CopySourceOpen
         effective_tags
     };
 
-    // The commit owner is intentionally detached so SetDisk can finish
-    // its rename/cleanup and post-commit publication if the HTTP caller
-    // goes away.  Keep a request-owned guard for the source producer:
-    // cancellation drops the source read promptly, while the detached
-    // commit task retains the guards it needs to complete safely.
-    // Run `into_reader_for_copy` on a fresh task so its deep ECStore read
-    // future does not compound the HTTP gateway + CopyObject stack in debug
-    // builds, while aborting it immediately if the caller is cancelled.
-    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
-    impl<T> Drop for AbortOnDrop<T> {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let mut open_task = AbortOnDrop(spawn_traced_join(make_boxed_future(move || prepared_source.into_reader_for_copy())));
-    let (gr, source_cancellation_guard) = (&mut open_task.0)
+    let (gr, source_cancellation_guard) = open_prepared_copy_reader(move || prepared_source.into_reader_for_copy()).await?;
+    Ok((gr, source_cancellation_guard, effective_tags))
+}
+
+type CopyReader = (GetObjectReader, tokio_util::sync::DropGuard);
+
+/// Open the source on a fresh task so the deep EC reader does not share the
+/// request's polling stack. Dropping the request also cancels a pending open.
+pub(crate) async fn open_prepared_copy_reader<F>(make: impl FnOnce() -> F) -> S3Result<CopyReader>
+where
+    F: std::future::Future<Output = Result<CopyReader, StorageError>> + Send + 'static,
+{
+    let handle = spawn_traced_join(make_boxed_future(make));
+    let reader = tokio_util::task::AbortOnDropHandle::new(handle)
         .await
         .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("copy source reader task failed: {err}")))?
         .map_err(map_get_object_reader_error)?;
-    Ok((gr, source_cancellation_guard, effective_tags))
+    Ok(reader)
 }
 
 impl DefaultObjectUsecase {
@@ -1992,7 +2004,7 @@ mod tests {
             .await
             .expect("preserved meta-replace UUID version must remain readable");
         assert_eq!(meta_preserved.content_type.as_deref(), Some("text/plain"));
-        assert_eq!(meta_preserved.user_defined.get("author").map(String::as_str), Some("alice"));
+        assert_eq!(visible_user_metadata(&meta_preserved.user_defined, "author").as_deref(), Some("alice"));
         assert_eq!(meta_preserved.user_tags.as_str(), "class=secret");
         assert_eq!(meta_preserved.mod_time, Some(original_mod_time));
         assert_eq!(meta_preserved.data_dir, meta_seeded.data_dir);
@@ -2004,7 +2016,7 @@ mod tests {
         assert!(meta_current.version_id.is_none_or(|v| v.is_nil()));
         assert_ne!(meta_current.data_dir, meta_seeded.data_dir);
         assert_eq!(meta_current.content_type.as_deref(), Some("text/html"));
-        assert_eq!(meta_current.user_defined.get("author").map(String::as_str), Some("mallory"));
+        assert_eq!(visible_user_metadata(&meta_current.user_defined, "author").as_deref(), Some("mallory"));
         assert_eq!(meta_current.user_tags.as_str(), "class=secret");
         assert!(meta_current.mod_time > Some(original_mod_time));
         assert_eq!(
@@ -2043,7 +2055,7 @@ mod tests {
             .expect("updated null version should be readable");
         assert_eq!(meta_current_2.data_dir, null_data_dir, "null-to-null self-copy remains zero-copy");
         assert_eq!(meta_current_2.content_type.as_deref(), Some("application/json"));
-        assert_eq!(meta_current_2.user_defined.get("author").map(String::as_str), Some("null-v2"));
+        assert_eq!(visible_user_metadata(&meta_current_2.user_defined, "author").as_deref(), Some("null-v2"));
 
         // 2. Tag-replace-only self-copy (no MetadataDirective) must preserve UUID tags & metadata.
         let tag_resp = gateway
@@ -2089,7 +2101,7 @@ mod tests {
             .expect("preserved tag-replace UUID version must remain readable");
         assert_eq!(tag_preserved.user_tags.as_str(), "class=secret");
         assert_eq!(tag_preserved.content_type.as_deref(), Some("text/plain"));
-        assert_eq!(tag_preserved.user_defined.get("author").map(String::as_str), Some("alice"));
+        assert_eq!(visible_user_metadata(&tag_preserved.user_defined, "author").as_deref(), Some("alice"));
         assert_eq!(tag_preserved.mod_time, Some(original_mod_time));
         assert_eq!(tag_preserved.data_dir, tag_seeded.data_dir);
 
@@ -2100,7 +2112,7 @@ mod tests {
         assert!(tag_current.version_id.is_none_or(|v| v.is_nil()));
         assert_eq!(tag_current.user_tags.as_str(), "class=public");
         assert_eq!(tag_current.content_type.as_deref(), Some("text/plain"));
-        assert_eq!(tag_current.user_defined.get("author").map(String::as_str), Some("alice"));
+        assert_eq!(visible_user_metadata(&tag_current.user_defined, "author").as_deref(), Some("alice"));
         assert!(tag_current.mod_time > Some(original_mod_time));
         assert_eq!(
             read_store_object_bytes(&store, &bucket, "tag-replace.txt", &ObjectOptions::default()).await,
@@ -2160,7 +2172,7 @@ mod tests {
         assert!(sc_current.version_id.is_none_or(|v| v.is_nil()));
         assert_eq!(sc_current.storage_class.as_deref(), Some(storageclass::RRS));
         assert_eq!(sc_current.content_type.as_deref(), Some("text/plain"));
-        assert_eq!(sc_current.user_defined.get("author").map(String::as_str), Some("alice"));
+        assert_eq!(visible_user_metadata(&sc_current.user_defined, "author").as_deref(), Some("alice"));
         assert_eq!(sc_current.user_tags.as_str(), "class=secret");
         assert!(sc_current.mod_time > Some(original_mod_time));
         assert_eq!(
@@ -2216,7 +2228,7 @@ mod tests {
             .expect("read updated unversioned object");
         assert_eq!(unversioned_after.data_dir, unversioned_seeded.data_dir);
         assert_eq!(unversioned_after.content_type.as_deref(), Some("text/markdown"));
-        assert_eq!(unversioned_after.user_defined.get("author").map(String::as_str), Some("bob"));
+        assert_eq!(visible_user_metadata(&unversioned_after.user_defined, "author").as_deref(), Some("bob"));
         assert_eq!(
             read_store_object_bytes(&store, &unversioned_bucket, "plain.txt", &ObjectOptions::default()).await,
             unversioned_payload
@@ -2334,7 +2346,7 @@ mod tests {
             .await
             .expect("pre-exclusion UUID version must remain readable");
         assert_eq!(preserved.content_type.as_deref(), Some("text/plain"));
-        assert_eq!(preserved.user_defined.get("author").map(String::as_str), Some("alice"));
+        assert_eq!(visible_user_metadata(&preserved.user_defined, "author").as_deref(), Some("alice"));
         assert_eq!(preserved.mod_time, Some(original_mod_time));
         assert_eq!(preserved.data_dir, seeded.data_dir);
 
@@ -2344,7 +2356,7 @@ mod tests {
             .expect("new null version under excluded prefix should be readable");
         assert!(current.version_id.is_none_or(|v| v.is_nil()));
         assert_eq!(current.content_type.as_deref(), Some("text/html"));
-        assert_eq!(current.user_defined.get("author").map(String::as_str), Some("mallory"));
+        assert_eq!(visible_user_metadata(&current.user_defined, "author").as_deref(), Some("mallory"));
         assert!(current.mod_time > Some(original_mod_time));
         assert_eq!(read_store_object_bytes(&store, &bucket, key, &ObjectOptions::default()).await, payload);
 
