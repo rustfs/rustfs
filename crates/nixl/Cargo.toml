@@ -20,7 +20,7 @@ workspace = true
 # workspace build touches vendor C/C++ tooling.
 [target.'cfg(target_os = "linux")'.dependencies]
 aws-credential-types = { workspace = true, optional = true }
-aws-sigv4 = { version = "1.2", optional = true }
+aws-sigv4 = { version = "1.6", optional = true }
 base64-simd = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
