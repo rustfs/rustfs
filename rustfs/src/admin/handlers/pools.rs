@@ -1144,15 +1144,45 @@ impl Operation for ClearDecommission {
     }
 }
 
-fn map_pool_reload_error(operation: &str, err: crate::pool_reload::PoolReloadError) -> S3Error {
-    let code = match &err {
-        crate::pool_reload::PoolReloadError::NotInitialized(_) => S3ErrorCode::InternalError,
-        crate::pool_reload::PoolReloadError::InvalidArgument(_) => S3ErrorCode::InvalidArgument,
-        crate::pool_reload::PoolReloadError::Conflict(_) => S3ErrorCode::OperationAborted,
-        crate::pool_reload::PoolReloadError::PreconditionFailed(_) => S3ErrorCode::PreconditionFailed,
-        crate::pool_reload::PoolReloadError::Internal(_) => S3ErrorCode::InternalError,
-    };
-    S3Error::with_message(code, format!("Failed to {operation}: {err}"))
+fn map_pool_reload_error(
+    event: &'static str,
+    operation: &str,
+    request_id: &str,
+    actor: &str,
+    remote_addr: &str,
+    err: crate::pool_reload::PoolReloadError,
+) -> S3Error {
+    tracing::warn!(
+        event = event,
+        component = LOG_COMPONENT_ADMIN_API,
+        subsystem = LOG_SUBSYSTEM_POOL_ADMIN,
+        operation = event,
+        action = event,
+        result = "failed",
+        request_id = %request_id,
+        actor = %actor,
+        remote_addr = %remote_addr,
+        error = %err,
+        "admin pool reload operation failed"
+    );
+    match err {
+        crate::pool_reload::PoolReloadError::NotInitialized(_) => {
+            S3Error::with_message(S3ErrorCode::InternalError, format!("Failed to {operation}: service is not initialized"))
+        }
+        crate::pool_reload::PoolReloadError::InvalidArgument(msg) => {
+            S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Failed to {operation}: {msg}"))
+        }
+        crate::pool_reload::PoolReloadError::Conflict(msg) => {
+            S3Error::with_message(S3ErrorCode::OperationAborted, format!("Failed to {operation}: {msg}"))
+        }
+        crate::pool_reload::PoolReloadError::PreconditionFailed(msg) => {
+            S3Error::with_message(S3ErrorCode::PreconditionFailed, format!("Failed to {operation}: {msg}"))
+        }
+        crate::pool_reload::PoolReloadError::Internal(_) => S3Error::with_message(
+            S3ErrorCode::InternalError,
+            format!("Failed to {operation}: internal pool reload error"),
+        ),
+    }
 }
 
 async fn parse_optional_json_body<T>(req: &mut AdminRequest, operation: &str) -> S3Result<T>
@@ -1209,9 +1239,16 @@ impl Operation for MaintenanceStatusPool {
     // GET <endpoint>/<admin-API>/v3/pools/maintenance/status
     #[tracing::instrument(skip_all)]
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        if req.credentials().is_none() {
-            return Err(pool_admin_missing_credentials_error("load pool maintenance status"));
-        }
+        let request_id = admin_request_id(req.headers()).unwrap_or_default().to_string();
+        let remote_addr = admin_remote_addr(&req).unwrap_or_default();
+        let Some(input_cred) = req.credentials() else {
+            return Err(pool_admin_missing_credentials_error_with_request(
+                "load pool maintenance status",
+                &request_id,
+                &remote_addr,
+            ));
+        };
+        let actor = MaskedAccessKey(input_cred.access_key()).to_string();
 
         authorize_admin_envelope(
             req.envelope(),
@@ -1224,7 +1261,16 @@ impl Operation for MaintenanceStatusPool {
 
         let status = crate::pool_reload::get_maintenance_status(req.envelope().server_context())
             .await
-            .map_err(|err| map_pool_reload_error("load pool maintenance status", err))?;
+            .map_err(|err| {
+                map_pool_reload_error(
+                    "query_pool_maintenance_status",
+                    "load pool maintenance status",
+                    &request_id,
+                    &actor,
+                    &remote_addr,
+                    err,
+                )
+            })?;
 
         let resp = pool_reload_json_response(&status, "query_pool_maintenance_status", "load pool maintenance status")?;
         log_pool_response_emitted!("query_pool_maintenance_status");
@@ -1256,7 +1302,16 @@ impl Operation for EnterPoolMaintenance {
             parse_required_json_body(&mut req, "enter pool maintenance").await?;
         let status = crate::pool_reload::enter_maintenance(req.envelope().server_context(), payload, actor.clone())
             .await
-            .map_err(|err| map_pool_reload_error("enter pool maintenance", err))?;
+            .map_err(|err| {
+                map_pool_reload_error(
+                    "enter_pool_maintenance",
+                    "enter pool maintenance",
+                    &request_id,
+                    &actor,
+                    &remote_addr,
+                    err,
+                )
+            })?;
 
         let resp = pool_reload_json_response(&status, "enter_pool_maintenance", "enter pool maintenance")?;
         info!(
@@ -1299,7 +1354,16 @@ impl Operation for ExitPoolMaintenance {
             parse_optional_json_body(&mut req, "exit pool maintenance").await?;
         let outcome = crate::pool_reload::exit_maintenance(req.envelope().server_context(), payload, actor.clone())
             .await
-            .map_err(|err| map_pool_reload_error("exit pool maintenance", err))?;
+            .map_err(|err| {
+                map_pool_reload_error(
+                    "exit_pool_maintenance",
+                    "exit pool maintenance",
+                    &request_id,
+                    &actor,
+                    &remote_addr,
+                    err,
+                )
+            })?;
 
         let resp = pool_reload_json_response(&outcome, "exit_pool_maintenance", "exit pool maintenance")?;
         info!(
@@ -1327,26 +1391,46 @@ impl Operation for CheckPoolConfig {
     // POST <endpoint>/<admin-API>/v3/pools/config/check
     #[tracing::instrument(skip_all)]
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        if req.credentials().is_none() {
-            return Err(pool_admin_missing_credentials_error("check pool config"));
-        }
+        let request_id = admin_request_id(req.headers()).unwrap_or_default().to_string();
+        let remote_addr = admin_remote_addr(&req).unwrap_or_default();
+        let Some(input_cred) = req.credentials() else {
+            return Err(pool_admin_missing_credentials_error_with_request(
+                "check pool config",
+                &request_id,
+                &remote_addr,
+            ));
+        };
+        let actor = MaskedAccessKey(input_cred.access_key()).to_string();
 
-        authorize_admin_envelope(
-            req.envelope(),
-            vec![
-                Action::AdminAction(AdminAction::ServerInfoAdminAction),
-                Action::AdminAction(AdminAction::DecommissionAdminAction),
-            ],
-        )
-        .await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::DecommissionAdminAction)]).await?;
 
         let payload: crate::pool_reload::PoolConfigCheckRequest = parse_optional_json_body(&mut req, "check pool config").await?;
         let report = crate::pool_reload::check_pool_config(req.envelope().server_context(), payload)
             .await
-            .map_err(|err| map_pool_reload_error("check pool config", err))?;
+            .map_err(|err| {
+                map_pool_reload_error(
+                    "check_pool_config",
+                    "check pool config",
+                    &request_id,
+                    &actor,
+                    &remote_addr,
+                    err,
+                )
+            })?;
 
         let resp = pool_reload_json_response(&report, "check_pool_config", "check pool config")?;
-        log_pool_response_emitted!("check_pool_config");
+        info!(
+            event = EVENT_ADMIN_RESPONSE_EMITTED,
+            component = LOG_COMPONENT_ADMIN_API,
+            subsystem = LOG_SUBSYSTEM_POOL_ADMIN,
+            operation = "check_pool_config",
+            action = "check_pool_config",
+            result = "success",
+            request_id = %request_id,
+            actor = %actor,
+            remote_addr = %remote_addr,
+            "admin response emitted"
+        );
         Ok(resp)
     }
 }
@@ -1358,27 +1442,47 @@ impl Operation for PreflightPoolReload {
     // POST <endpoint>/<admin-API>/v3/pools/preflight
     #[tracing::instrument(skip_all)]
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        if req.credentials().is_none() {
-            return Err(pool_admin_missing_credentials_error("preflight pool reload"));
-        }
+        let request_id = admin_request_id(req.headers()).unwrap_or_default().to_string();
+        let remote_addr = admin_remote_addr(&req).unwrap_or_default();
+        let Some(input_cred) = req.credentials() else {
+            return Err(pool_admin_missing_credentials_error_with_request(
+                "preflight pool reload",
+                &request_id,
+                &remote_addr,
+            ));
+        };
+        let actor = MaskedAccessKey(input_cred.access_key()).to_string();
 
-        authorize_admin_envelope(
-            req.envelope(),
-            vec![
-                Action::AdminAction(AdminAction::ServerInfoAdminAction),
-                Action::AdminAction(AdminAction::DecommissionAdminAction),
-            ],
-        )
-        .await?;
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::DecommissionAdminAction)]).await?;
 
         let payload: crate::pool_reload::PoolPreflightRequest =
             parse_optional_json_body(&mut req, "preflight pool reload").await?;
         let report = crate::pool_reload::preflight_pool_reload(req.envelope().server_context(), payload)
             .await
-            .map_err(|err| map_pool_reload_error("preflight pool reload", err))?;
+            .map_err(|err| {
+                map_pool_reload_error(
+                    "preflight_pool_reload",
+                    "preflight pool reload",
+                    &request_id,
+                    &actor,
+                    &remote_addr,
+                    err,
+                )
+            })?;
 
         let resp = pool_reload_json_response(&report, "preflight_pool_reload", "preflight pool reload")?;
-        log_pool_response_emitted!("preflight_pool_reload");
+        info!(
+            event = EVENT_ADMIN_RESPONSE_EMITTED,
+            component = LOG_COMPONENT_ADMIN_API,
+            subsystem = LOG_SUBSYSTEM_POOL_ADMIN,
+            operation = "preflight_pool_reload",
+            action = "preflight_pool_reload",
+            result = "success",
+            request_id = %request_id,
+            actor = %actor,
+            remote_addr = %remote_addr,
+            "admin response emitted"
+        );
         Ok(resp)
     }
 }
@@ -1406,7 +1510,7 @@ impl Operation for ReloadPools {
         let payload: crate::pool_reload::PoolReloadRequest = parse_optional_json_body(&mut req, "reload pools").await?;
         let outcome = crate::pool_reload::hot_reload_pools(req.envelope().server_context(), payload, actor.clone())
             .await
-            .map_err(|err| map_pool_reload_error("reload pools", err))?;
+            .map_err(|err| map_pool_reload_error("reload_pools", "reload pools", &request_id, &actor, &remote_addr, err))?;
 
         let resp = pool_reload_json_response(&outcome, "reload_pools", "reload pools")?;
         info!(
@@ -2004,8 +2108,8 @@ mod pools_handler_tests {
             ("CancelDecommission", mutate_actions.as_slice()),
             ("ClearDecommission", mutate_actions.as_slice()),
             ("MaintenanceStatusPool", read_actions.as_slice()),
-            ("CheckPoolConfig", read_actions.as_slice()),
-            ("PreflightPoolReload", read_actions.as_slice()),
+            ("CheckPoolConfig", mutate_actions.as_slice()),
+            ("PreflightPoolReload", mutate_actions.as_slice()),
             ("EnterPoolMaintenance", mutate_actions.as_slice()),
             ("ExitPoolMaintenance", mutate_actions.as_slice()),
             ("ReloadPools", mutate_actions.as_slice()),
@@ -2018,6 +2122,8 @@ mod pools_handler_tests {
             "StartDecommission",
             "CancelDecommission",
             "ClearDecommission",
+            "CheckPoolConfig",
+            "PreflightPoolReload",
             "EnterPoolMaintenance",
             "ExitPoolMaintenance",
             "ReloadPools",
