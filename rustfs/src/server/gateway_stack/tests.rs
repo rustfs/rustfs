@@ -1371,3 +1371,147 @@ async fn production_gateway_stack_blocks_presigned_sigv4a_upload_part_replicatio
     );
     assert!(body.contains("<Code>AccessDenied</Code>"), "{body}");
 }
+
+#[test]
+fn early_auth_handoff_enforces_exact_binding_and_one_shot_consumption() {
+    use crate::storage_api::server::http::access::{OdmReadGenerationGuard, ReqInfo};
+
+    let handoff = EarlyAuthHandoff::new();
+    let info = ReqInfo {
+        is_owner: true,
+        ..Default::default()
+    };
+    let mut sample_headers = http::HeaderMap::new();
+    sample_headers.insert(http::header::HOST, http::HeaderValue::from_static("example.test"));
+    let expected_guard = OdmReadGenerationGuard::Failed {
+        code: rustfs_s3_types::S3ErrorCode::NoSuchBucket,
+        message: "captured-pre-authz".to_owned(),
+    };
+    handoff.store(
+        42,
+        Some("ak-1".to_owned()),
+        Some("tok-1".to_owned()),
+        info,
+        Some(sample_headers),
+        Some(AuthorizedReadProof {
+            operation: "GetObject",
+            bucket: "b".to_owned(),
+            key: "k".to_owned(),
+            version_id: Some("v1".to_owned()),
+            odm_read_generation: expected_guard,
+        }),
+    );
+
+    // Header handoff matches server_ctx and is one-shot.
+    assert!(handoff.take_headers(999).is_none(), "wrong server_ctx must not consume headers");
+    let handed_headers = handoff.take_headers(42).expect("matching server_ctx must take headers");
+    assert_eq!(handed_headers.get(http::header::HOST).unwrap(), "example.test");
+    assert!(handoff.take_headers(42).is_none(), "header handoff must be one-shot");
+
+    // Caller binding succeeds once and rejects second consumption.
+    let taken = handoff
+        .take_caller(42, Some("ak-1"), "tok-1")
+        .expect("matching caller must succeed");
+    assert!(taken.is_owner);
+    assert!(handoff.take_caller(42, Some("ak-1"), "tok-1").is_none(), "caller handoff is one-shot");
+
+    // Read proof must match server_ctx, operation, bucket, key, and version_id, preserve its
+    // captured ODM read generation, and be one-shot.
+    let taken_guard = handoff
+        .take_authorized_read(42, "GetObject", "b", "k", Some("v1"))
+        .expect("matching read proof must succeed");
+    match taken_guard {
+        OdmReadGenerationGuard::Failed { code, message } => {
+            assert_eq!(code, rustfs_s3_types::S3ErrorCode::NoSuchBucket);
+            assert_eq!(message, "captured-pre-authz");
+        }
+        other => panic!("expected preserved pre-authz ODM guard, got {other:?}"),
+    }
+    assert!(
+        handoff.take_authorized_read(42, "GetObject", "b", "k", Some("v1")).is_none(),
+        "read proof must be one-shot"
+    );
+
+    // A caller mismatch must also invalidate any stored read proof.
+    handoff.store(
+        42,
+        Some("ak-1".to_owned()),
+        None,
+        ReqInfo::default(),
+        None,
+        Some(AuthorizedReadProof {
+            operation: "GetObject",
+            bucket: "b".to_owned(),
+            key: "k".to_owned(),
+            version_id: None,
+            odm_read_generation: OdmReadGenerationGuard::Unavailable,
+        }),
+    );
+    assert!(handoff.take_caller(42, Some("ak-other"), "").is_none());
+    assert!(
+        handoff.take_authorized_read(42, "GetObject", "b", "k", None).is_none(),
+        "caller mismatch must clear the read proof"
+    );
+
+    // Target mismatch must reject and consume the proof.
+    handoff.store(
+        42,
+        Some("ak-1".to_owned()),
+        None,
+        ReqInfo::default(),
+        None,
+        Some(AuthorizedReadProof {
+            operation: "GetObject",
+            bucket: "b".to_owned(),
+            key: "k".to_owned(),
+            version_id: None,
+            odm_read_generation: OdmReadGenerationGuard::Unavailable,
+        }),
+    );
+    assert!(
+        handoff
+            .take_authorized_read(42, "GetObject", "b", "other-key", None)
+            .is_none()
+    );
+    assert!(handoff.take_authorized_read(42, "GetObject", "b", "k", None).is_none());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn live_root_caches_arc_and_invalidates_on_credential_rotation() {
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    if crate::runtime_sources::current_app_context().is_none() {
+        crate::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
+    }
+    let ambient = crate::runtime_sources::current_app_context().expect("ambient context");
+    let context = Arc::new(crate::runtime_sources::AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
+    assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+        access_key: "cachedrootone".to_owned(),
+        secret_key: "cached-root-secret-one".to_owned(),
+        status: "on".to_owned(),
+        ..Default::default()
+    }));
+    let slot = ServerContextSlot::new();
+    assert!(slot.install(Arc::clone(&context)));
+
+    let lookup = live_root(Arc::clone(&slot));
+    let first = lookup().expect("first root lookup");
+    let second = lookup().expect("second root lookup");
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "unchanged credentials must reuse cached Arc<RootCredentials>"
+    );
+
+    let _ = context.publish_action_credentials(rustfs_credentials::Credentials {
+        access_key: "cachedroottwo".to_owned(),
+        secret_key: "cached-root-secret-two".to_owned(),
+        status: "on".to_owned(),
+        ..Default::default()
+    });
+    let rotated = lookup().expect("rotated root lookup");
+    assert!(
+        !Arc::ptr_eq(&first, &rotated),
+        "credential rotation must invalidate cached Arc<RootCredentials>"
+    );
+    assert_eq!(rotated.access_key(), "cachedroottwo");
+}

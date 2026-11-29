@@ -48,6 +48,16 @@ fn validate_complete_multipart_parts(parts: &[CompletePart]) -> S3Result<()> {
 }
 
 fn normalize_complete_multipart_parts(parts: Vec<CompletePart>) -> S3Result<Vec<CompletePart>> {
+    // Fast path: when all part numbers are valid and strictly increasing,
+    // there are no duplicates and no out-of-order entries.
+    if parts
+        .iter()
+        .all(|part| (1..=MAX_MULTIPART_PART_NUMBER as usize).contains(&part.part_num))
+        && parts.windows(2).all(|window| window[0].part_num < window[1].part_num)
+    {
+        return Ok(parts);
+    }
+
     // For duplicate part numbers, keep the last occurrence from the request.
     // This matches retry/resend semantics where later uploads override earlier ones.
     let mut seen = HashSet::with_capacity(parts.len());
@@ -128,47 +138,54 @@ fn validate_complete_multipart_checksum_type(headers: &HeaderMap, upload_metadat
     Ok(())
 }
 
-fn encode_s3_path(path: &str) -> String {
-    path.split('/')
-        .map(|part| encode(part).to_string())
-        .collect::<Vec<_>>()
-        .join("/")
+fn append_encoded_s3_path(out: &mut String, path: &str) {
+    for (idx, part) in path.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        out.push_str(&encode(part));
+    }
 }
 
-fn extract_request_scheme(headers: &HeaderMap, uri: &Uri) -> String {
-    get_source_scheme(headers)
-        .and_then(|value| {
-            value
-                .split(',')
-                .next()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToOwned::to_owned)
-        })
-        .or_else(|| uri.scheme_str().map(str::to_owned))
-        .unwrap_or_else(|| "http".to_string())
-        .to_ascii_lowercase()
-}
-
-fn extract_request_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+fn extract_request_host<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<&'a str> {
     headers
         .get(http::header::HOST)
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| uri.authority().map(|authority| authority.as_str().to_string()))
+        .or_else(|| uri.authority().map(|authority| authority.as_str()))
 }
 
 fn build_complete_multipart_location(headers: &HeaderMap, uri: &Uri, bucket: &str, key: &str) -> String {
-    let object_path = format!("/{}/{}", encode(bucket), encode_s3_path(key));
-
+    let encoded_bucket = encode(bucket);
     match extract_request_host(headers, uri) {
         Some(host) => {
-            let scheme = extract_request_scheme(headers, uri);
-            format!("{scheme}://{host}{object_path}")
+            let forwarded = get_source_scheme(headers);
+            let scheme = forwarded
+                .as_deref()
+                .and_then(|value| value.split(',').next().map(str::trim).filter(|value| !value.is_empty()))
+                .or_else(|| uri.scheme_str())
+                .unwrap_or("http");
+            let mut out = String::with_capacity(scheme.len() + 3 + host.len() + 1 + encoded_bucket.len() + 1 + key.len());
+            for ch in scheme.chars() {
+                out.push(ch.to_ascii_lowercase());
+            }
+            out.push_str("://");
+            out.push_str(host);
+            out.push('/');
+            out.push_str(&encoded_bucket);
+            out.push('/');
+            append_encoded_s3_path(&mut out, key);
+            out
         }
-        None => object_path,
+        None => {
+            let mut out = String::with_capacity(1 + encoded_bucket.len() + 1 + key.len());
+            out.push('/');
+            out.push_str(&encoded_bucket);
+            out.push('/');
+            append_encoded_s3_path(&mut out, key);
+            out
+        }
     }
 }
 
@@ -260,11 +277,16 @@ impl DefaultMultipartUsecase {
         multipart_upload: Option<rustfs_gateway_types::dto::CompletedMultipartUpload>,
         mut origin: MultipartOrigin,
     ) -> S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)> {
-        let mut owned_headers = origin.headers(&envelope);
-        if origin.is_managed() {
-            owned_headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
-        }
-        let headers = &owned_headers;
+        static MANAGED_COMPLETE_HEADERS: std::sync::LazyLock<HeaderMap> = std::sync::LazyLock::new(|| {
+            let mut h = HeaderMap::with_capacity(1);
+            h.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+            h
+        });
+        let headers = if origin.is_managed() {
+            &*MANAGED_COMPLETE_HEADERS
+        } else {
+            envelope.headers()
+        };
         validate_new_object_key(input.key.as_str(), "CompleteMultipartUpload")?;
         if !origin.is_managed() {
             reject_presigned_multipart_max_total_object_size_for_other_operation(
@@ -552,12 +574,11 @@ impl DefaultMultipartUsecase {
                 None
             };
 
+        let requested_part_number = opts.part_number.unwrap_or(0);
         let complete_commit = spawn_traced_join({
             let store = Arc::clone(&store);
             let bucket = bucket.clone();
             let key = key.clone();
-            let upload_id = upload_id.clone();
-            let opts = opts.clone();
             let table_data_plane_publication_guards = table_data_plane_publication_guards;
             Box::pin(async move {
                 let _origin = origin;
@@ -665,7 +686,9 @@ impl DefaultMultipartUsecase {
         } else {
             None
         };
-        let mpu_version_for_event = mpu_version.clone();
+        let mpu_version_for_event = (!replayed && helper.wants_object_info())
+            .then(|| mpu_version.clone())
+            .flatten();
         // checksum: stored (decrypted) values take precedence over the request's;
         // additional algorithms (XXHash3/64/128, SHA-512, MD5) are echoed as
         // response headers, not as body members (#1261).
@@ -677,7 +700,7 @@ impl DefaultMultipartUsecase {
         let disclose_checksums = (ssec_algorithm.is_none() && ssec_key_md5.is_none()) || customer_key_provided;
         let classified = if disclose_checksums {
             let (checksums, is_multipart) = obj_info
-                .decrypt_checksums(opts.part_number.unwrap_or(0), headers)
+                .decrypt_checksums(requested_part_number, headers)
                 .map_err(ApiError::from)?;
             crate::app::object_usecase::classify_response_checksums(checksums, is_multipart)
         } else {
@@ -773,15 +796,16 @@ impl DefaultMultipartUsecase {
             checksum_header_xxhash128: header("x-amz-checksum-xxhash128"),
             ..Default::default()
         };
-        // Set object info for event notification
-        helper = helper.object(obj_info.clone());
-        if let Some(version_id) = &mpu_version_for_event {
-            helper = helper.version_id(version_id.clone());
-        }
+        // Set object info for event notification only when an event will be emitted.
         if replayed {
             // The object-created event was emitted by the commit that published
             // the version. The retry is still a successful API call.
             helper = helper.suppress_event();
+        } else if helper.wants_object_info() {
+            helper = helper.object(obj_info.clone());
+            if let Some(version_id) = mpu_version_for_event {
+                helper = helper.version_id(version_id);
+            }
         }
         let result = Ok(output);
         let _ = helper.complete_owned(&result, StatusCode::OK, &answer_headers);
@@ -962,6 +986,15 @@ mod tests {
         );
 
         assert_eq!(location, "https://storage.example.com:9000/bucket/dir/file%20name.txt");
+
+        headers.insert("x-forwarded-proto", HeaderValue::from_static(" HTTPS , http"));
+        let location_multi = build_complete_multipart_location(
+            &headers,
+            &Uri::from_static("/bucket/object?uploadId=1"),
+            "bucket",
+            "dir/file name.txt",
+        );
+        assert_eq!(location_multi, "https://storage.example.com:9000/bucket/dir/file%20name.txt");
     }
 
     #[test]

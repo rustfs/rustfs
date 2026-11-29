@@ -146,16 +146,17 @@ pub(crate) fn parse_query_pairs(uri: &Uri) -> Vec<(String, String)> {
 
 /// The first value of `key`, decoded; `Some("")` for a key written without a value.
 pub(crate) fn query_value_exact(uri: &Uri, key: &str) -> Option<String> {
-    parse_query_pairs(uri)
-        .into_iter()
-        .find_map(|(k, v)| if k == key { Some(v) } else { None })
+    let query = uri.query()?;
+    form_urlencoded::parse(query.as_bytes()).find_map(|(k, v)| (k.as_ref() == key).then(|| v.into_owned()))
 }
 
 /// Every value of `key`, decoded and in request order.
 pub(crate) fn query_values_exact(uri: &Uri, key: &str) -> Vec<String> {
-    parse_query_pairs(uri)
-        .into_iter()
-        .filter_map(|(k, v)| if k == key { Some(v) } else { None })
+    let Some(query) = uri.query() else {
+        return Vec::new();
+    };
+    form_urlencoded::parse(query.as_bytes())
+        .filter_map(|(k, v)| (k.as_ref() == key).then(|| v.into_owned()))
         .collect()
 }
 
@@ -407,5 +408,17 @@ mod tests {
 
         let bare: Uri = "/rustfs/admin/v3/kms/keys".parse().expect("uri should parse");
         assert!(extract_query_params(&bare).is_empty());
+        assert_eq!(query_value_exact(&bare, "key"), None);
+        assert!(query_values_exact(&bare, "key").is_empty());
+
+        let multi: Uri = "/rustfs/admin/v3/kms/keys?other=1&tag=a%2Fb&tag=&tag=c+d"
+            .parse()
+            .expect("uri should parse");
+        assert_eq!(query_value_exact(&multi, "tag").as_deref(), Some("a/b"));
+        assert_eq!(query_value_exact(&multi, "missing"), None);
+        assert_eq!(
+            query_values_exact(&multi, "tag"),
+            vec!["a/b".to_string(), String::new(), "c d".to_string()]
+        );
     }
 }

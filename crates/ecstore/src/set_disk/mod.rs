@@ -2900,7 +2900,7 @@ mod prepared_get_object_metadata_tests {
     #[tokio::test]
     #[serial_test::serial(body_cache_hook)]
     async fn prepared_get_object_reader_metadata_reuses_quorum_selected_cache_and_verified_inline_body() {
-        use rustfs_storage_api::ObjectOperations;
+        use crate::storage_api_contracts::object::ObjectOperations;
         let (_dirs, set_disks) = make_local_set_disks(4, 2).await;
         let bucket = "prepared-reader-quorum-cache-inline";
         let object = "inline-4k.bin";
@@ -7449,7 +7449,7 @@ impl SetDisks {
     /// delete-marker shape or remote-tier identity. The caller holds the
     /// source and target object locks; a write quorum is required before the
     /// source cleanup may remove the original record.
-    #[tracing::instrument(skip(self, fi, opts))]
+    #[tracing::instrument(level = "trace", skip(self, fi, opts))]
     pub(crate) async fn decommission_tier_free_version(
         &self,
         bucket: &str,
@@ -7533,7 +7533,7 @@ impl SetDisks {
         Ok(equivalent >= self.default_write_quorum())
     }
 
-    #[tracing::instrument(skip(self, fi, opts))]
+    #[tracing::instrument(level = "trace", skip(self, fi, opts))]
     pub(crate) async fn decommission_tiered_object(
         &self,
         bucket: &str,

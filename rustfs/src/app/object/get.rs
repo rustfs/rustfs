@@ -3083,9 +3083,20 @@ impl DefaultObjectUsecase {
             )
             .await
             .map_err(map_get_object_reader_error)?;
-            let read_setup =
-                Self::finish_get_object_read(envelope, input, manager, bucket, key, rs, part_number, read_start, reader, true)
-                    .await?;
+            let read_setup = Self::finish_get_object_read(
+                envelope,
+                input,
+                manager,
+                bucket,
+                key,
+                rs,
+                part_number,
+                read_start,
+                reader,
+                true,
+                read_principal.as_ref(),
+            )
+            .await?;
             return Ok(GetObjectPreparedRead { io_planning, read_setup });
         }
 
@@ -3176,6 +3187,7 @@ impl DefaultObjectUsecase {
                     read_start,
                     reader,
                     true,
+                    read_principal.as_ref(),
                 )
                 .await?;
                 return Ok(GetObjectPreparedRead {
@@ -3206,6 +3218,7 @@ impl DefaultObjectUsecase {
                     read_start,
                     reader,
                     true,
+                    read_principal.as_ref(),
                 )
                 .await?;
                 return Ok(GetObjectPreparedRead {
@@ -3409,6 +3422,7 @@ impl DefaultObjectUsecase {
                         read_start,
                         reader,
                         true,
+                        read_principal.as_ref(),
                     )
                     .await?;
                     return Ok(GetObjectPreparedRead {
@@ -3487,6 +3501,7 @@ impl DefaultObjectUsecase {
             read_start,
             reader,
             cache_fill_allowed,
+            read_principal.as_ref(),
         )
         .await?;
         // The buffered body has completed storage reads. Release admission
@@ -3515,6 +3530,7 @@ impl DefaultObjectUsecase {
         read_start: std::time::Instant,
         reader: GetObjectReader,
         cache_fill_allowed: bool,
+        read_principal: Option<&SseKmsPrincipal>,
     ) -> S3Result<GetObjectReadSetup> {
         // ODC-16: capture whether the ecstore cache hook already probed this
         // read, so the app layer does not repeat the lookup it ran after fresh
@@ -3600,14 +3616,13 @@ impl DefaultObjectUsecase {
             input.sse_customer_key.is_some()
         );
 
-        let read_principal = SseKmsPrincipal::from_request(envelope);
         let decryption_request = DecryptionRequest {
             bucket,
             key,
             metadata: &info.user_defined,
             sse_customer_key: input.sse_customer_key.as_ref(),
             sse_customer_key_md5: input.sse_customer_key_md5.as_ref(),
-            principal: read_principal.as_ref(),
+            principal: read_principal,
         };
 
         let response_content_length = content_length;

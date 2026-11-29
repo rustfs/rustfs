@@ -258,9 +258,9 @@ pub async fn check_key_valid_with_context(
         return Err(owned_error!(InternalError, "get_global_action_cred {:?}", IamError::IamSysNotInitialized));
     };
 
-    let sys_cred = cred.clone();
-
-    if !constant_time_eq(&cred.access_key, access_key) {
+    let matched_root = constant_time_eq(&cred.access_key, access_key);
+    let sys_cred = if !matched_root {
+        let root_copy = cred.clone();
         let iam_store = match ctx {
             Some(context) if context.iam().is_ready() => Ok(context.iam().handle()),
             Some(_) => Err(()),
@@ -318,13 +318,16 @@ pub async fn check_key_valid_with_context(
         };
 
         cred = u.credentials;
-    }
+        Some(root_copy)
+    } else {
+        None
+    };
 
     let claims = check_claims_from_token_with_context(session_token, &cred, ctx)?;
 
     cred.claims = if !claims.is_empty() { Some(claims) } else { None };
 
-    let owner = has_root_access(&sys_cred, &cred);
+    let owner = has_root_access(sys_cred.as_ref().unwrap_or(&cred), &cred);
     Ok((cred, owner))
 }
 

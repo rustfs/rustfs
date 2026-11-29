@@ -1952,7 +1952,7 @@ async fn await_observed_scanner_cycle(
     wait
 }
 
-#[instrument(skip_all)]
+#[instrument(level = "trace", skip_all)]
 #[hotpath::measure]
 async fn run_data_scanner_cycle_with_budget<S>(
     ctx: &CancellationToken,

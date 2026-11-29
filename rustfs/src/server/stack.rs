@@ -50,9 +50,21 @@ pub(super) fn claims_native_admin_read(method: &Method, uri: &Uri) -> bool {
 }
 
 /// The S3 service of one server: the gateway stack with its website and control-plane services.
-#[derive(Clone)]
+///
+/// The route table is shared behind an `Arc` so cloning `S3StackService` across the outer Tower
+/// middleware stack costs a single reference-count bump instead of cloning every mounted host.
+/// `poll_ready` and `call` detach once via `Arc::make_mut` so Tower readiness and dispatch run on
+/// the same mutable `GatewayServices` instance.
 pub(crate) struct S3StackService<G, C = G, W = G> {
-    services: GatewayServices<G, C, W>,
+    services: Arc<GatewayServices<G, C, W>>,
+}
+
+impl<G, C, W> Clone for S3StackService<G, C, W> {
+    fn clone(&self) -> Self {
+        Self {
+            services: Arc::clone(&self.services),
+        }
+    }
 }
 
 /// The encoded path selected for S3, without the pre-authentication query.
@@ -91,67 +103,85 @@ impl<G> S3StackService<G> {
     /// The stack around the gateway S3 service `s3`, with no other host attached yet.
     pub(crate) fn new(s3: G) -> Self {
         Self {
-            services: GatewayServices {
+            services: Arc::new(GatewayServices {
                 s3,
                 native_website: None,
                 native_console: None,
                 reserved_console: None,
                 native_admin: None,
                 control_plane: None,
-            },
+            }),
         }
     }
 }
 
-impl<G, C, W> S3StackService<G, C, W> {
+impl<G, C, W> S3StackService<G, C, W>
+where
+    G: Clone,
+    C: Clone,
+    W: Clone,
+{
+    fn into_services(self) -> GatewayServices<G, C, W> {
+        Arc::unwrap_or_clone(self.services)
+    }
+
     /// Attaches the native console service.
     pub(crate) fn with_native_console<N>(self, native_console: Option<N>) -> S3StackService<G, N, W> {
-        let services = self.services;
+        let services = self.into_services();
         S3StackService {
-            services: GatewayServices {
+            services: Arc::new(GatewayServices {
                 s3: services.s3,
                 native_website: services.native_website,
                 native_console,
                 reserved_console: services.reserved_console,
                 native_admin: services.native_admin,
                 control_plane: services.control_plane,
-            },
+            }),
         }
     }
 
     /// Attaches the reserved-console SigV4 host used when the native console is disabled on this
     /// listener (e.g. the S3 port while a dedicated console listener serves assets).
-    pub(crate) fn with_reserved_console(mut self, reserved_console: Option<G>) -> Self {
-        self.services.reserved_console = reserved_console;
-        self
+    pub(crate) fn with_reserved_console(self, reserved_console: Option<G>) -> Self {
+        let mut services = self.into_services();
+        services.reserved_console = reserved_console;
+        Self {
+            services: Arc::new(services),
+        }
     }
 
     /// Attaches the website service: every request `claim` selects goes to it before any other
     /// routing.
     pub(crate) fn with_native_website<N>(self, native_website: Option<(HostClaim, N)>) -> S3StackService<G, C, N> {
-        let services = self.services;
+        let services = self.into_services();
         S3StackService {
-            services: GatewayServices {
+            services: Arc::new(GatewayServices {
                 s3: services.s3,
                 native_website,
                 native_console: services.native_console,
                 reserved_console: services.reserved_console,
                 native_admin: services.native_admin,
                 control_plane: services.control_plane,
-            },
+            }),
         }
     }
 
     /// Attaches the signed admin service.
-    pub(crate) fn with_native_admin(mut self, native_admin: Option<G>) -> Self {
-        self.services.native_admin = native_admin;
-        self
+    pub(crate) fn with_native_admin(self, native_admin: Option<G>) -> Self {
+        let mut services = self.into_services();
+        services.native_admin = native_admin;
+        Self {
+            services: Arc::new(services),
+        }
     }
 
     /// Attaches the host of every other claimed route.
-    pub(crate) fn with_control_plane(mut self, control_plane: Option<G>) -> Self {
-        self.services.control_plane = control_plane;
-        self
+    pub(crate) fn with_control_plane(self, control_plane: Option<G>) -> Self {
+        let mut services = self.into_services();
+        services.control_plane = control_plane;
+        Self {
+            services: Arc::new(services),
+        }
     }
 }
 
@@ -219,9 +249,9 @@ impl<G, C, W> GatewayServices<G, C, W> {
 
 impl<G, C, W, B, R, E> Service<Request<B>> for S3StackService<G, C, W>
 where
-    G: Service<Request<B>, Response = http::Response<R>, Error = E>,
-    C: Service<Request<B>, Response = http::Response<R>, Error = E>,
-    W: Service<Request<B>, Response = http::Response<R>, Error = E>,
+    G: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
+    C: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
+    W: Service<Request<B>, Response = http::Response<R>, Error = E> + Clone,
     G::Future: Send + 'static,
     C::Future: Send + 'static,
     W::Future: Send + 'static,
@@ -232,7 +262,7 @@ where
     type Future = Answer<R, E>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let services = &mut self.services;
+        let services = Arc::make_mut(&mut self.services);
         ready!(services.s3.poll_ready(cx))?;
         for host in [
             &mut services.reserved_console,
@@ -254,7 +284,7 @@ where
     }
 
     fn call(&mut self, request: Request<B>) -> Self::Future {
-        self.services.call(request)
+        Arc::make_mut(&mut self.services).call(request)
     }
 }
 
@@ -629,8 +659,8 @@ mod tests {
 
     async fn answered_by_any<C, W>(service: &mut S3StackService<Named, C, W>, request: Request<()>) -> &'static str
     where
-        C: Service<Request<()>, Response = Response<&'static str>, Error = Infallible>,
-        W: Service<Request<()>, Response = Response<&'static str>, Error = Infallible>,
+        C: Service<Request<()>, Response = Response<&'static str>, Error = Infallible> + Clone,
+        W: Service<Request<()>, Response = Response<&'static str>, Error = Infallible> + Clone,
         C::Future: Send + 'static,
         W::Future: Send + 'static,
     {

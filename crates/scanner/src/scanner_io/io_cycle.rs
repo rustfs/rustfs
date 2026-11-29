@@ -177,7 +177,7 @@ impl ScannerIO for ECStore {
 
 #[async_trait::async_trait]
 impl ScannerIOCycle for ECStore {
-    #[tracing::instrument(skip(self, budget, updates))]
+    #[tracing::instrument(level = "trace", skip(self, budget, updates))]
     async fn nsscanner_with_status(
         &self,
         ctx: CancellationToken,

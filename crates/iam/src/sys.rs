@@ -47,7 +47,6 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
-use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 #[cfg(not(test))]
@@ -129,27 +128,25 @@ async fn resolve_policy_plugin_state() -> PolicyPluginState {
     }
 }
 
-static POLICY_PLUGIN_STATE: OnceLock<Arc<RwLock<PolicyPluginState>>> = OnceLock::new();
+static POLICY_PLUGIN_STATE: OnceLock<arc_swap::ArcSwap<PolicyPluginState>> = OnceLock::new();
 
-fn get_policy_plugin_state() -> Arc<RwLock<PolicyPluginState>> {
-    POLICY_PLUGIN_STATE
-        .get_or_init(|| {
-            let configured = opa::is_configured();
-            let state = Arc::new(RwLock::new(if configured {
-                PolicyPluginState::Initializing
-            } else {
-                PolicyPluginState::Disabled
-            }));
-            if configured {
-                let state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let next_state = resolve_policy_plugin_state().await;
-                    *state.write().await = next_state;
-                });
-            }
-            state
-        })
-        .clone()
+fn get_policy_plugin_state() -> &'static arc_swap::ArcSwap<PolicyPluginState> {
+    POLICY_PLUGIN_STATE.get_or_init(|| {
+        let configured = opa::is_configured();
+        let initial = if configured {
+            PolicyPluginState::Initializing
+        } else {
+            PolicyPluginState::Disabled
+        };
+        let state = arc_swap::ArcSwap::from_pointee(initial);
+        if configured {
+            tokio::spawn(async move {
+                let next_state = resolve_policy_plugin_state().await;
+                get_policy_plugin_state().store(Arc::new(next_state));
+            });
+        }
+        state
+    })
 }
 
 #[derive(Clone)]
@@ -590,32 +587,39 @@ impl<T: Store> IamSys<T> {
     }
 
     pub async fn set_policy_plugin_client(client: rustfs_policy::policy::opa::AuthZPlugin) {
-        let policy_plugin_state = get_policy_plugin_state();
-        let mut guard = policy_plugin_state.write().await;
-        *guard = PolicyPluginState::Ready(client);
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Ready(client)));
     }
 
     /// Restricted credentials require the built-in parent/session intersection.
     /// External authorization bypasses that path, so only Disabled is supported.
     pub async fn ensure_restricted_credential_vending() -> Result<()> {
-        if matches!(Self::policy_plugin_state().await, PolicyPluginState::Disabled) {
+        if matches!(**get_policy_plugin_state().load(), PolicyPluginState::Disabled) {
             Ok(())
         } else {
             Err(Error::IAMActionNotAllowed)
         }
     }
 
+    /// Lock-free check for whether an external policy plugin (OPA) is active and ready.
+    pub fn is_policy_plugin_ready() -> bool {
+        matches!(**get_policy_plugin_state().load(), PolicyPluginState::Ready(_))
+    }
+
+    /// Lock-free check for whether `access_key` is a cached STS account.
+    pub fn has_sts_account(&self, access_key: &str) -> bool {
+        self.store.cache.snapshot().sts_accounts.contains_key(access_key)
+    }
+
     pub async fn get_policy_plugin_client() -> Option<rustfs_policy::policy::opa::AuthZPlugin> {
-        let policy_plugin_state = get_policy_plugin_state();
-        let guard = policy_plugin_state.read().await;
-        match &*guard {
+        let guard = get_policy_plugin_state().load();
+        match &**guard {
             PolicyPluginState::Ready(client) => Some(client.clone()),
             PolicyPluginState::Disabled | PolicyPluginState::Initializing | PolicyPluginState::Failed => None,
         }
     }
 
     async fn policy_plugin_state() -> PolicyPluginState {
-        get_policy_plugin_state().read().await.clone()
+        (**get_policy_plugin_state().load()).clone()
     }
 
     pub async fn load_group(&self, name: &str) -> Result<()> {
@@ -3515,7 +3519,7 @@ mod tests {
                 ],
                 async {
                     let previous = IamSys::<StsTestMockStore>::policy_plugin_state().await;
-                    *get_policy_plugin_state().write().await = PolicyPluginState::Disabled;
+                    get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
                     let result = std::panic::AssertUnwindSafe(async {
                         let store = StsTestMockStore::new(true);
                         let iam = IamSys::new(IamCache::new(store).await.expect("initialize Vector IAM fixture"));
@@ -3523,7 +3527,7 @@ mod tests {
                     })
                     .catch_unwind()
                     .await;
-                    *get_policy_plugin_state().write().await = previous;
+                    get_policy_plugin_state().store(Arc::new(previous));
                     if let Err(payload) = result {
                         std::panic::resume_unwind(payload);
                     }
@@ -4102,9 +4106,9 @@ mod tests {
                         .await,
                     Ok(false)
                 ));
-                *get_policy_plugin_state().write().await = PolicyPluginState::Failed;
+                get_policy_plugin_state().store(Arc::new(PolicyPluginState::Failed));
                 assert!(matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)));
-                *get_policy_plugin_state().write().await = PolicyPluginState::Disabled;
+                get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
                 request.is_owner = false;
                 assert!(iam.is_allowed_with_resource_policy(&request, None).await.is_err());
 
@@ -4250,12 +4254,12 @@ mod tests {
                         assert_eq!(input["input"]["identity"]["account"], credential.access_key);
                         assert_eq!(input["input"]["identity"]["is_owner"], false);
                     }
-                    *get_policy_plugin_state().write().await = PolicyPluginState::Failed;
+                    get_policy_plugin_state().store(Arc::new(PolicyPluginState::Failed));
                     assert!(matches!(
                         iam.is_allowed_with_resource_policy(&request, None).await,
                         Err(Error::IamSysNotInitialized)
                     ));
-                    *get_policy_plugin_state().write().await = PolicyPluginState::Disabled;
+                    get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
                 }
             })
             .await;
@@ -4281,7 +4285,7 @@ mod tests {
                 ));
                 attach(&iam, ACCOUNT, Some(policy("Allow", "s3vectors:GetVectors")));
                 assert!(matches!(iam.is_allowed_with_resource_policy(&request, Some(&resource)).await, Ok(true)));
-                *get_policy_plugin_state().write().await = PolicyPluginState::Failed;
+                get_policy_plugin_state().store(Arc::new(PolicyPluginState::Failed));
                 assert!(matches!(
                     iam.is_allowed_with_resource_policy(&request, Some(&resource)).await,
                     Err(Error::IAMActionNotAllowed)
@@ -4406,7 +4410,7 @@ mod tests {
                     assert_eq!(input["input"]["context"]["conditions"]["ResourceTag/project"], json!(["search"]));
                 }
                 for state in [PolicyPluginState::Initializing, PolicyPluginState::Failed] {
-                    *get_policy_plugin_state().write().await = state;
+                    get_policy_plugin_state().store(Arc::new(state));
                     assert!(matches!(
                         iam.is_allowed_with_resource_policy(&request, Some(&resource)).await,
                         Err(Error::IamSysNotInitialized)
@@ -4694,7 +4698,7 @@ mod tests {
             claims: &marked_claims,
             deny_only: false,
         };
-        *get_policy_plugin_state().write().await = PolicyPluginState::Disabled;
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
         let denied = iam.prepare_auth(&args).await;
         let disabled_terminal = matches!(iam.try_eval_prepared(&denied, &args).await, Err(Error::IAMActionNotAllowed));
         let inside = Args {
@@ -4734,13 +4738,13 @@ mod tests {
         // The captured Disabled preparation stays on built-in intersection even
         // if an external policy client becomes ready before evaluation.
         let captured_still_terminal = matches!(iam.try_eval_prepared(&denied, &args).await, Err(Error::IAMActionNotAllowed));
-        *get_policy_plugin_state().write().await = PolicyPluginState::Initializing;
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Initializing));
         let pending = iam.prepare_auth(&args).await;
         let initializing_terminal = matches!(iam.try_eval_prepared(&pending, &args).await, Err(Error::IAMActionNotAllowed));
-        *get_policy_plugin_state().write().await = PolicyPluginState::Failed;
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Failed));
         let failed = iam.prepare_auth(&args).await;
         let failed_terminal = matches!(iam.try_eval_prepared(&failed, &args).await, Err(Error::IAMActionNotAllowed));
-        *get_policy_plugin_state().write().await = previous;
+        get_policy_plugin_state().store(Arc::new(previous));
         assert!(public_allows, "C07_PUBLIC_BUCKET_CONTROL: real public policy permits outside object");
         assert!(
             disabled_terminal && captured_still_terminal,
@@ -4866,7 +4870,7 @@ mod tests {
 
         let groups = None;
         let conditions = HashMap::new();
-        *get_policy_plugin_state().write().await = PolicyPluginState::Disabled;
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
         let mut results = Vec::new();
         for action in [
             AdminAction::ListServiceAccountsAdminAction,
@@ -4899,7 +4903,7 @@ mod tests {
             let ordinary_allowed = iam.is_allowed(&ordinary_args).await;
             results.push((action, terminal, ordinary_allowed));
         }
-        *get_policy_plugin_state().write().await = previous;
+        get_policy_plugin_state().store(Arc::new(previous));
 
         for (action, terminal, ordinary_allowed) in results {
             assert!(
@@ -4925,19 +4929,19 @@ mod tests {
         let active_rejected = IamSys::<StsTestMockStore>::ensure_restricted_credential_vending()
             .await
             .is_err();
-        *get_policy_plugin_state().write().await = PolicyPluginState::Initializing;
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Initializing));
         let initializing_rejected = IamSys::<StsTestMockStore>::ensure_restricted_credential_vending()
             .await
             .is_err();
-        *get_policy_plugin_state().write().await = PolicyPluginState::Failed;
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Failed));
         let failed_rejected = IamSys::<StsTestMockStore>::ensure_restricted_credential_vending()
             .await
             .is_err();
-        *get_policy_plugin_state().write().await = PolicyPluginState::Disabled;
+        get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
         let disabled_allowed = IamSys::<StsTestMockStore>::ensure_restricted_credential_vending()
             .await
             .is_ok();
-        *get_policy_plugin_state().write().await = previous;
+        get_policy_plugin_state().store(Arc::new(previous));
         assert!(
             active_rejected && initializing_rejected && failed_rejected,
             "C07_EXTERNAL_POLICY_BOUND: external authorization cannot bypass minted session scope"
@@ -5016,7 +5020,7 @@ mod tests {
                 outcomes.push((service_account, spoofed_oidc_claims, enabled, correct));
             }
         }
-        *get_policy_plugin_state().write().await = previous;
+        get_policy_plugin_state().store(Arc::new(previous));
         for (service_account, spoofed_oidc_claims, enabled, correct) in outcomes {
             assert!(
                 correct,
@@ -5055,7 +5059,7 @@ mod tests {
         let prepared = iam_sys.prepare_auth(&args).await;
         let needs_initial_tags = prepared.needs_existing_object_tag;
         let needs_secondary_tags = prepared.needs_existing_object_tag_for_args(&args).await;
-        *get_policy_plugin_state().write().await = previous_state;
+        get_policy_plugin_state().store(Arc::new(previous_state));
 
         assert!(needs_initial_tags, "OPA mode must request existing object tags before evaluation");
         assert!(needs_secondary_tags, "OPA mode must request existing object tags for secondary actions");
@@ -5300,7 +5304,7 @@ mod tests {
                     assert!(!iam.is_allowed(&args).await, "ordinary PutBucketTagging must not bypass unreadable tags");
                     outcomes.push(with_bucket_tag_deletion(iam.is_allowed(&args)).await);
                 }
-                *get_policy_plugin_state().write().await = previous;
+                get_policy_plugin_state().store(Arc::new(previous));
                 (outcomes, error, denied)
             },
         )

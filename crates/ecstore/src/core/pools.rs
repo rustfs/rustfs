@@ -22325,7 +22325,7 @@ impl ECStore {
             .map(|_| ())
     }
 
-    #[tracing::instrument(skip(self, rd))]
+    #[tracing::instrument(level = "trace", skip(self, rd))]
     async fn decommission_object(
         self: Arc<Self>,
         pool_idx: usize,
@@ -30667,7 +30667,7 @@ impl SetDisks {
         Ok(!found)
     }
 
-    #[tracing::instrument(skip(self, store, rx, cb_func, entry_error))]
+    #[tracing::instrument(level = "trace", skip(self, store, rx, cb_func, entry_error))]
     #[allow(clippy::too_many_arguments)]
     async fn list_objects_to_decommission(
         self: &Arc<Self>,

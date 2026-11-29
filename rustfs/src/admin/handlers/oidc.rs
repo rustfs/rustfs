@@ -2105,7 +2105,7 @@ mod tests {
         let (nonce_tx, nonce_rx) = tokio::sync::oneshot::channel::<String>();
         let server_base = base.clone();
 
-        let idp_task = tokio::spawn(async move {
+        let idp_server = async move {
             let mut nonce_rx = Some(nonce_rx);
             for expected_path in ["/.well-known/openid-configuration", "/jwks", "/token"] {
                 let (mut stream, _) = tokio::time::timeout(std::time::Duration::from_secs(15), listener.accept())
@@ -2193,7 +2193,7 @@ mod tests {
                 );
                 stream.write_all(response.as_bytes()).await.expect("write mock IdP response");
             }
-        });
+        };
 
         let callback_uri = "http://localhost:9000/rustfs/admin/v3/oidc/callback/default";
         temp_env::async_with_vars(
@@ -2238,6 +2238,7 @@ mod tests {
                     iam,
                     Arc::new(rustfs_kms::KmsServiceManager::new()),
                 ));
+                let idp_task = tokio::spawn(idp_server);
                 let oidc = rustfs_iam::build_oidc_sys_with_extra_root_ca_provider(
                     rustfs_iam::oidc::OidcExtraRootCaProvider::new(|| async {
                         Ok(rustfs_iam::oidc::OidcExtraRootCaMaterial::default())
@@ -2383,10 +2384,9 @@ mod tests {
                     replay_err.message(),
                     Some("code exchange failed: invalid or expired OIDC state")
                 );
+                idp_task.await.expect("mock IdP server should complete cleanly");
             },
         )
         .await;
-
-        idp_task.await.expect("mock IdP server should complete cleanly");
     }
 }
