@@ -1694,7 +1694,7 @@ impl ECStore {
         if let Some(live) = self.ctx.live_store()
             && !std::ptr::eq(Arc::as_ptr(&live), self as *const Self)
         {
-            return Box::pin(live.handle_make_bucket_inner(bucket, opts)).await;
+            return Box::pin(live.handle_make_bucket_inner(bucket, opts, None)).await;
         }
         // Metadata persistence re-enters native PUT/GET. Keep its full state
         // out of the tracing wrapper's poll frame on bounded runtime stacks.
@@ -1720,12 +1720,15 @@ impl ECStore {
         {
             return Err(Error::PreconditionFailed);
         }
-        Box::pin(self.handle_make_bucket_inner(
-            identity.storage_bucket_id().as_str(),
-            opts,
-            Some((identity, encryption_config_xml, tagging_config_xml)),
-        ))
-        .await
+        let gate = self.ctx.bucket_topology_gate();
+        let _topology_guard = gate.read().await;
+        let managed = Some((identity, encryption_config_xml, tagging_config_xml));
+        if let Some(live) = self.ctx.live_store()
+            && !std::ptr::eq(Arc::as_ptr(&live), self as *const Self)
+        {
+            return Box::pin(live.handle_make_bucket_inner(identity.storage_bucket_id().as_str(), opts, managed)).await;
+        }
+        Box::pin(self.handle_make_bucket_inner(identity.storage_bucket_id().as_str(), opts, managed)).await
     }
 
     async fn handle_make_bucket_inner(
