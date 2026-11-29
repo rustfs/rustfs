@@ -44,7 +44,6 @@ pin_project! {
         pub inner: R,
         limit: usize,
         read: usize,
-        scratch: Vec<u8>,
     }
 }
 
@@ -55,12 +54,7 @@ where
 {
     /// Create a new LimitReader wrapping `inner`, with a total read limit of `limit` bytes.
     pub fn new(inner: R, limit: usize) -> Self {
-        Self {
-            inner,
-            limit,
-            read: 0,
-            scratch: Vec::new(),
-        }
+        Self { inner, limit, read: 0 }
     }
 }
 
@@ -88,12 +82,23 @@ where
             }
             poll
         } else {
-            this.scratch.resize(allowed, 0);
-            let mut temp_buf = ReadBuf::new(&mut this.scratch[..allowed]);
-            let poll = this.inner.as_mut().poll_read(cx, &mut temp_buf);
+            let mut limited = buf.take(allowed);
+            let limited_ptr = limited.filled().as_ptr();
+            let poll = this.inner.as_mut().poll_read(cx, &mut limited);
             if let Poll::Ready(Ok(())) = &poll {
-                let n = temp_buf.filled().len();
-                buf.put_slice(temp_buf.filled());
+                if limited.filled().as_ptr() != limited_ptr || limited.capacity() != allowed {
+                    return Poll::Ready(Err(std::io::Error::other("inner AsyncRead replaced ReadBuf")));
+                }
+                let n = limited.filled().len();
+                let init = limited.initialized().len();
+                // SAFETY: `limited` was verified above to still point to the exact `allowed`-byte
+                // prefix of `buf`'s unfilled tail, and `limited` started with `initialized == 0`,
+                // so `init` bytes of that tail were initialized during `poll_read`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    buf.assume_init(init);
+                }
+                buf.advance(n);
                 *this.read += n;
             }
             poll
