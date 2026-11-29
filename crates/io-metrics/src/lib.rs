@@ -2441,6 +2441,17 @@ pub fn record_zero_copy_fallback(reason: &str) {
 // BytesPool Metrics
 // ============================================================================
 
+#[inline]
+fn pool_tier_label(tier: &str) -> std::borrow::Cow<'static, str> {
+    match tier {
+        "small" => std::borrow::Cow::Borrowed("small"),
+        "medium" => std::borrow::Cow::Borrowed("medium"),
+        "large" => std::borrow::Cow::Borrowed("large"),
+        "xlarge" => std::borrow::Cow::Borrowed("xlarge"),
+        other => std::borrow::Cow::Owned(other.to_string()),
+    }
+}
+
 /// Record BytesPool buffer acquisition.
 ///
 /// # Arguments
@@ -2453,13 +2464,14 @@ pub fn record_bytes_pool_acquire(tier: &str, size: usize, from_pool: bool) {
     if !metrics_enabled() {
         return;
     }
-    counter!("rustfs_bytes_pool_acquisitions_total", "tier" => tier.to_string()).increment(1);
-    gauge!("rustfs_bytes_pool_size_bytes", "tier" => tier.to_string()).set(size as f64);
+    let tier_label = pool_tier_label(tier);
+    counter!("rustfs_bytes_pool_acquisitions_total", "tier" => tier_label.clone()).increment(1);
+    gauge!("rustfs_bytes_pool_size_bytes", "tier" => tier_label.clone()).set(size as f64);
 
     if from_pool {
-        counter!("rustfs_bytes_pool_hits_total", "tier" => tier.to_string()).increment(1);
+        counter!("rustfs_bytes_pool_hits_total", "tier" => tier_label).increment(1);
     } else {
-        counter!("rustfs_bytes_pool_misses_total", "tier" => tier.to_string()).increment(1);
+        counter!("rustfs_bytes_pool_misses_total", "tier" => tier_label).increment(1);
     }
 }
 
@@ -2473,7 +2485,7 @@ pub fn record_bytes_pool_return(tier: &str) {
     if !metrics_enabled() {
         return;
     }
-    counter!("rustfs_bytes_pool_returns_total", "tier" => tier.to_string()).increment(1);
+    counter!("rustfs_bytes_pool_returns_total", "tier" => pool_tier_label(tier)).increment(1);
 }
 
 /// Record current BytesPool allocated bytes.
@@ -2487,7 +2499,7 @@ pub fn record_bytes_pool_allocated(tier: &str, bytes: u64) {
     if !metrics_enabled() {
         return;
     }
-    gauge!("rustfs_bytes_pool_allocated_bytes", "tier" => tier.to_string()).set(bytes as f64);
+    gauge!("rustfs_bytes_pool_allocated_bytes", "tier" => pool_tier_label(tier)).set(bytes as f64);
 }
 
 /// Get BytesPool hit rate as a gauge metric.
@@ -2501,7 +2513,7 @@ pub fn record_bytes_pool_hit_rate(tier: &str, hit_rate: f64) {
     if !metrics_enabled() {
         return;
     }
-    gauge!("rustfs_bytes_pool_hit_rate", "tier" => tier.to_string()).set(hit_rate * 100.0);
+    gauge!("rustfs_bytes_pool_hit_rate", "tier" => pool_tier_label(tier)).set(hit_rate * 100.0);
 }
 
 /// Record a BytesPool buffer acquisition attempt.
