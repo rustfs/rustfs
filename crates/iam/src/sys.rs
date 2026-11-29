@@ -3519,7 +3519,7 @@ mod tests {
                 ],
                 async {
                     let previous = IamSys::<StsTestMockStore>::policy_plugin_state().await;
-                    *get_policy_plugin_state().write().await = PolicyPluginState::Disabled;
+                    get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
                     let result = std::panic::AssertUnwindSafe(async {
                         let store = StsTestMockStore::new(true);
                         let iam = IamSys::new(IamCache::new(store).await.expect("initialize Vector IAM fixture"));
@@ -3527,7 +3527,7 @@ mod tests {
                     })
                     .catch_unwind()
                     .await;
-                    *get_policy_plugin_state().write().await = previous;
+                    get_policy_plugin_state().store(Arc::new(previous));
                     if let Err(payload) = result {
                         std::panic::resume_unwind(payload);
                     }
@@ -4106,9 +4106,9 @@ mod tests {
                         .await,
                     Ok(false)
                 ));
-                *get_policy_plugin_state().write().await = PolicyPluginState::Failed;
+                get_policy_plugin_state().store(Arc::new(PolicyPluginState::Failed));
                 assert!(matches!(iam.is_allowed_with_resource_policy(&request, None).await, Ok(true)));
-                *get_policy_plugin_state().write().await = PolicyPluginState::Disabled;
+                get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
                 request.is_owner = false;
                 assert!(iam.is_allowed_with_resource_policy(&request, None).await.is_err());
 
