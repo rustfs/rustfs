@@ -85,7 +85,10 @@ impl Served for dto::CopyObject {
             query_version: version_id.as_deref(),
             tagging: input.tagging.as_deref(),
             tagging_directive: input.tagging_directive.as_ref().map(|value| value.as_str()),
-            retain_until: retain_until_with_offset(input.object_lock_retain_until_date.as_ref(), request.context().object_lock_retain_until_offset_seconds())?,
+            retain_until: retain_until_with_offset(
+                input.object_lock_retain_until_date.as_ref(),
+                request.context().object_lock_retain_until_offset_seconds(),
+            )?,
             legal_hold: input.object_lock_legal_hold_status.is_some(),
             retention: input.object_lock_mode.is_some() || input.object_lock_retain_until_date.is_some(),
         };
@@ -246,7 +249,10 @@ fn copy_input(
         website_redirect_location: input.website_redirect_location,
         object_lock_legal_hold_status: input.object_lock_legal_hold_status.map(|value| value.as_str().to_owned()),
         object_lock_mode: input.object_lock_mode.map(|value| value.as_str().to_owned()),
-        object_lock_retain_until_date: retain_until_with_offset(input.object_lock_retain_until_date.as_ref()), retain_until_offset?,
+        object_lock_retain_until_date: retain_until_with_offset(
+            input.object_lock_retain_until_date.as_ref(),
+            retain_until_offset,
+        )?,
         storage_class: input.storage_class.map(|value| value.as_str().to_owned()),
         checksum_algorithm: input.checksum_algorithm.map(|value| value.as_str().to_owned()),
     })

@@ -471,3 +471,72 @@ async fn listings_keep_stored_names_and_page_boundaries(server: RustFSServer) {
 fn the_gateway_stack_keeps_listing_names_and_boundaries() {
     with_stack(GATEWAY, listings_keep_stored_names_and_page_boundaries);
 }
+
+#[test]
+#[serial_test::serial]
+fn metadata_listings_count_only_after_authorization_and_deferred_refusal() {
+    with_stack(GATEWAY, |server| async move {
+        const BUCKET: &str = "metadata-listing-admission";
+        const USER: &str = "metadatalistingdenied";
+        create_bucket_in_the_store(BUCKET).await;
+        super::create_user_without_a_policy(USER).await;
+        let root = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        let denied = s3_client(&server.endpoint(), USER, super::USER_SECRET_KEY);
+        for versions in [false, true] {
+            let operation = if versions {
+                S3Operation::ListObjectVersions
+            } else {
+                S3Operation::ListObjectsV2
+            };
+            let handled = || {
+                rustfs_io_metrics::s3_op_metrics_snapshot()
+                    .into_iter()
+                    .find(|row| row.op == operation.as_str())
+                    .map_or(0, |row| row.total)
+            };
+            for (client, invalid_sse, expected) in [
+                (&denied, true, Some(("AccessDenied", 403))),
+                (&root, true, Some(("InvalidArgument", 400))),
+                (&root, false, None),
+            ] {
+                let before = handled();
+                let metadata = move |request: &mut aws_smithy_runtime_api::client::orchestrator::HttpRequest| {
+                    let target = format!("{}&metadata=true", request.uri());
+                    request.set_uri(target).expect("metadata listing URI");
+                    if invalid_sse {
+                        request.headers_mut().insert("x-amz-server-side-encryption", "invalid");
+                    }
+                };
+                let result = if versions {
+                    client
+                        .list_object_versions()
+                        .bucket(BUCKET)
+                        .customize()
+                        .mutate_request(metadata)
+                        .send()
+                        .await
+                        .map(|page| page.name().map(str::to_owned))
+                        .map_err(|err| refusal(&err))
+                } else {
+                    client
+                        .list_objects_v2()
+                        .bucket(BUCKET)
+                        .customize()
+                        .mutate_request(metadata)
+                        .send()
+                        .await
+                        .map(|page| page.name().map(str::to_owned))
+                        .map_err(|err| refusal(&err))
+                };
+                if let Some((code, status)) = expected {
+                    assert_eq!(result.unwrap_err(), (Some(code.to_owned()), Some(status)));
+                    assert_eq!(handled(), before);
+                } else {
+                    assert_eq!(result.unwrap().as_deref(), Some(BUCKET));
+                    assert_eq!(handled(), before + 1);
+                }
+            }
+        }
+        server.shutdown().await;
+    });
+}
