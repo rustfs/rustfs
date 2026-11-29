@@ -1652,9 +1652,10 @@ impl<T> IoPriorityQueue<T> {
 
         *last_check = now;
 
-        // Check if low priority queue has requests waiting too long
-        let mut low_queue = self.low_queue.lock().await;
+        // Lock order must match status()/len(): high -> normal -> low -> stats.
+        // Taking low before normal forms an ABBA cycle with those readers.
         let mut normal_queue = self.normal_queue.lock().await;
+        let mut low_queue = self.low_queue.lock().await;
 
         let starvation_threshold = Duration::from_secs(self.config.starvation_threshold_secs);
         let mut starvation_count = 0;
@@ -1741,6 +1742,7 @@ mod tests {
     };
     use rustfs_io_core::io_profile::{AccessPattern, StorageMedia};
     use rustfs_io_metrics::bandwidth::{BandwidthSnapshot, BandwidthTier};
+    use std::sync::Arc;
     use std::time::Duration;
 
     #[tokio::test]
@@ -1826,6 +1828,89 @@ mod tests {
         assert_eq!(req, "low");
         // The request should be boosted to Normal due to starvation prevention
         assert_eq!(priority, IoPriority::Normal);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_io_priority_queue_starvation_lock_order() {
+        let config = IoPriorityQueueConfig {
+            starvation_threshold_secs: 1,
+            starvation_prevention_interval_ms: 0,
+            ..Default::default()
+        };
+        let queue = Arc::new(IoPriorityQueue::new(config));
+        queue.enqueue(IoPriority::Low, "low").await;
+
+        // status()/len() acquire normal before low. Keep normal unavailable and
+        // verify a starvation check does not hold low while waiting for it.
+        let normal_guard = queue.normal_queue.lock().await;
+        let consumer = {
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move { queue.dequeue().await })
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while queue.last_starvation_check.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dequeue never entered the starvation check");
+
+        for _ in 0..64 {
+            assert!(
+                queue.low_queue.try_lock().is_ok(),
+                "check_starvation held low_queue while normal_queue was unavailable"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        drop(normal_guard);
+        let dequeued = tokio::time::timeout(Duration::from_secs(5), consumer)
+            .await
+            .expect("dequeue stalled after normal_queue was released")
+            .expect("dequeue task panicked");
+        assert_eq!(dequeued.map(|(request, _)| request), Some("low"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_io_priority_queue_concurrent_dequeue_status_no_deadlock() {
+        let config = IoPriorityQueueConfig {
+            starvation_threshold_secs: 1,
+            starvation_prevention_interval_ms: 0,
+            ..Default::default()
+        };
+        let queue = Arc::new(IoPriorityQueue::new(config));
+
+        let workers: Vec<_> = (0..8)
+            .map(|worker| {
+                let queue = Arc::clone(&queue);
+                tokio::spawn(async move {
+                    for i in 0..500 {
+                        match (worker + i) % 4 {
+                            0 | 1 => {
+                                queue.enqueue(IoPriority::Low, i).await;
+                            }
+                            2 => {
+                                let _ = queue.status().await;
+                            }
+                            _ => {
+                                let _ = queue.dequeue().await;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for worker in workers {
+                worker.await.expect("worker panicked");
+            }
+        })
+        .await
+        .expect("concurrent dequeue/status workers deadlocked");
+
+        let _ = queue.len().await;
     }
 
     #[tokio::test]
