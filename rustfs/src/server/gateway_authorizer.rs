@@ -30,14 +30,16 @@ use crate::app::{RequestCredentials, RequestEnvelope, RequestHead};
 use crate::auth::{get_session_token, keystone_is_owner};
 use crate::runtime_sources::ServerContextSlot;
 use crate::server::gateway_handlers::{OperationTable, metadata_listing, serves};
-use crate::server::gateway_stack::OwnedKeystoneIdentity;
+use crate::server::gateway_stack::{AuthorizedReadProof, EarlyAuthHandoff, OwnedKeystoneIdentity};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
 use crate::storage_api::server::http::access::access_owned::bucket_core::authorize_delete_bucket;
 use crate::storage_api::server::http::access::access_owned::object_commit::{has_non_empty_request_tags, write_tagging_action};
 use crate::storage_api::server::http::access::access_owned::object_misc::{
     authorize_select_object_content, decide_delete_object,
 };
-use crate::storage_api::server::http::access::access_owned::object_read::authorize_get_object_attributes;
+use crate::storage_api::server::http::access::access_owned::object_read::{
+    authorize_get_object_attributes, capture_odm_read_generation,
+};
 use crate::storage_api::server::http::access::{
     AccessMarkers, AuthorizationRequest, BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard,
     DenialAuditor, ObjectTagConditions, OdmReadGenerationGuard, PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders,
@@ -143,23 +145,103 @@ impl EarlyAuthorizer {
         if let Err(decision) = install_caller(&mut prepared, &self.server_ctx).await {
             return decision;
         }
-        if !matches!(prepared.caller, Caller::Anonymous) && policy_plugin_ready().await {
+        if !matches!(prepared.caller, Caller::Anonymous) && policy_plugin_ready() {
             // An active OPA plugin is an external HTTP webhook evaluated once per check in the
             // handler, after request body/tag validation and without duplicate outbound queries.
+            handoff_early_auth(context, &self.server_ctx, &mut prepared, raw_query.is_empty(), None);
             return Decision::Allow;
         }
+        // Capture the migration source generation before policy evaluation, matching
+        // `authorize_get_object` / `authorize_head_object`, so the early-read proof remains bound
+        // to the bucket incarnation that was actually authorized.
+        let odm_read_generation = match eval {
+            Eval::GetObject | Eval::HeadObject => {
+                Some(capture_odm_read_generation(&self.server_ctx, &prepared.envelope, bucket).await)
+            }
+            _ => None,
+        };
         let mut route = RouteRequest {
             inner: &mut prepared.envelope,
             evaluate_table: true,
         };
-        decision_of(evaluate(&mut route, eval, bucket, key, version.as_deref()).await)
+        let eval_result = evaluate(&mut route, eval, bucket, key, version.as_deref()).await;
+        if eval_result.is_ok() {
+            let read_proof = build_authorized_read_proof(eval, &prepared.envelope, bucket, key, version, odm_read_generation);
+            handoff_early_auth(context, &self.server_ctx, &mut prepared, raw_query.is_empty(), read_proof);
+        }
+        decision_of(eval_result)
     }
 }
 
-async fn policy_plugin_ready() -> bool {
-    rustfs_iam::sys::IamSys::<rustfs_iam::store::object::ObjectStore>::get_policy_plugin_client()
-        .await
-        .is_some()
+fn build_authorized_read_proof(
+    eval: Eval,
+    envelope: &RequestEnvelope,
+    bucket: &str,
+    key: &str,
+    version: Option<String>,
+    odm_read_generation: Option<OdmReadGenerationGuard>,
+) -> Option<AuthorizedReadProof> {
+    // Only reuse early authorization when the wire headers already carried `Host` (HTTP/1.1
+    // and standard HTTP/2); HTTP/2 requests relying on `:authority` -> `Host` synthesis in
+    // `RequestEnvelope::from_gateway` keep full handler re-evaluation.
+    if !envelope.headers().contains_key(http::header::HOST) {
+        return None;
+    }
+    let operation = match eval {
+        Eval::GetObject => dto::GetObject::NAME,
+        Eval::HeadObject if get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() != Some("true") => {
+            dto::HeadObject::NAME
+        }
+        _ => return None,
+    };
+    Some(AuthorizedReadProof {
+        operation,
+        bucket: bucket.to_owned(),
+        key: key.to_owned(),
+        version_id: version,
+        odm_read_generation: odm_read_generation?,
+    })
+}
+
+fn handoff_early_auth(
+    context: &GatewayRequestContext<'_>,
+    server_ctx: &Arc<ServerContextSlot>,
+    prepared: &mut PreparedRequest,
+    unmodified_headers: bool,
+    authorized_read: Option<AuthorizedReadProof>,
+) {
+    let Some(handoff) = context.server_extensions().get::<EarlyAuthHandoff>() else {
+        return;
+    };
+    let access_key = match &prepared.caller {
+        Caller::Anonymous => None,
+        Caller::Signed { access_key } => Some(access_key.clone()),
+        // Keystone requests skip the handoff slot; `admit` validates the host-verified identity directly.
+        Caller::Keystone { .. } => return,
+    };
+    let Some(mut req_info) = prepared.envelope.req_info().cloned() else {
+        return;
+    };
+    req_info.bucket = None;
+    req_info.object = None;
+    req_info.version_id = None;
+    req_info.replication_request_authorized = false;
+    // When `raw_query` is empty, `hoist_signed_query_params` is a no-op so `prepared.envelope`
+    // still holds the exact wire headers built from `header_view.iter_raw()`. Moving it into the
+    // handoff avoids cloning the entire HeaderMap a second time in `RequestEnvelope::from_gateway`.
+    let headers = unmodified_headers.then(|| std::mem::take(prepared.envelope.headers_mut()));
+    handoff.store(
+        Arc::as_ptr(server_ctx) as usize,
+        access_key,
+        prepared.session_token.clone(),
+        req_info,
+        headers,
+        authorized_read,
+    );
+}
+
+fn policy_plugin_ready() -> bool {
+    rustfs_iam::sys::IamSys::<rustfs_iam::store::object::ObjectStore>::is_policy_plugin_ready()
 }
 
 /// Who the gate resolves, classified the way [`super::gateway_handlers::access::admit`] does.
@@ -187,7 +269,7 @@ fn prepare_request(
     raw_query: &str,
     server_ctx: &Arc<ServerContextSlot>,
 ) -> Result<PreparedRequest, Decision> {
-    let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::with_capacity(16);
     for (name, value) in header_view.iter_raw() {
         headers.append(name.clone(), value.clone());
     }

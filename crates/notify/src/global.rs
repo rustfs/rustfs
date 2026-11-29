@@ -176,7 +176,7 @@ pub mod notifier_global {
     ///
     /// # Using
     /// This function is used to notify events in the system, such as object creation, deletion, or updates.
-    #[instrument(skip(args))]
+    #[instrument(level = "trace", skip(args))]
     pub async fn notify(args: EventArgs) {
         // Dependency injection or service positioning mode obtain NotificationSystem instance
         let notification_sys = match notification_system() {
