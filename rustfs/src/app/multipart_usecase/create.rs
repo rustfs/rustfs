@@ -160,8 +160,7 @@ impl DefaultMultipartUsecase {
         mut origin: MultipartOrigin,
     ) -> S3Result<CreateMultipartUploadResult> {
         validate_new_object_key(&input.key, "CreateMultipartUpload")?;
-        let origin_headers = origin.headers(&envelope);
-        let headers = &origin_headers;
+        let headers = origin.headers(&envelope);
         let multipart_max_total_object_size = if origin.is_managed() {
             None
         } else {
