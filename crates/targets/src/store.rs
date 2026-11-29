@@ -217,13 +217,14 @@ impl Key {
 
     /// Builds the filename using the given batch count separator.
     fn to_key_string_with(&self, separator: char) -> String {
-        let name_part = if self.item_count > 1 {
-            format!("{}{separator}{}", self.item_count, self.name)
-        } else {
-            self.name.clone()
-        };
-
-        let mut file_name = name_part;
+        use std::fmt::Write as _;
+        let compress_len = if self.compress { COMPRESS_EXT.len() } else { 0 };
+        let extra = if self.item_count > 1 { 21 } else { 0 };
+        let mut file_name = String::with_capacity(self.name.len() + self.extension.len() + compress_len + extra);
+        if self.item_count > 1 {
+            let _ = write!(file_name, "{}{separator}", self.item_count);
+        }
+        file_name.push_str(&self.name);
         if !self.extension.is_empty() {
             file_name.push_str(&self.extension);
         }
@@ -252,34 +253,34 @@ pub fn parse_key(s: &str) -> Key {
         "target store state"
     );
 
-    let mut name = s.to_string();
-    let mut extension = String::new();
+    let mut rest = s;
     let mut item_count = 1;
     let mut compress = false;
 
     // Check for compressed suffixes
-    if name.ends_with(COMPRESS_EXT) {
+    if let Some(without_compress) = rest.strip_suffix(COMPRESS_EXT) {
         compress = true;
-        name = name[..name.len() - COMPRESS_EXT.len()].to_string();
+        rest = without_compress;
     }
 
     // Number of batch items parsed. The current separator and the legacy one are both accepted so an
     // entry written before the switch to the Windows-safe separator still reads back. The count is
     // stripped only when it exceeds one, mirroring the render side which prefixes the count only for a
     // real batch, so a hostile 1_ or 0_ prefix on a single-item name stays part of the name.
-    if let Some(separator_pos) = name.find([BATCH_COUNT_SEPARATOR, LEGACY_BATCH_COUNT_SEPARATOR])
-        && let Ok(count) = name[..separator_pos].parse::<usize>()
+    if let Some(separator_pos) = rest.find([BATCH_COUNT_SEPARATOR, LEGACY_BATCH_COUNT_SEPARATOR])
+        && let Ok(count) = rest[..separator_pos].parse::<usize>()
         && count > 1
     {
         item_count = count;
-        name = name[separator_pos + 1..].to_string();
+        rest = &rest[separator_pos + 1..];
     }
 
     // Resolve extension
-    if let Some(dot_pos) = name.rfind('.') {
-        extension = name[dot_pos..].to_string();
-        name = name[..dot_pos].to_string();
-    }
+    let (name, extension) = if let Some(dot_pos) = rest.rfind('.') {
+        (rest[..dot_pos].to_string(), rest[dot_pos..].to_string())
+    } else {
+        (rest.to_string(), String::new())
+    };
 
     debug!(
         event = EVENT_TARGET_STORE_STATE,
