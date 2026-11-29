@@ -827,6 +827,11 @@ impl ECStore {
         sys.read().await.get_bucket_policy(bucket).await
     }
 
+    pub async fn get_bucket_authz_snapshot(&self, bucket: &str) -> Result<metadata_sys::BucketAuthzSnapshot> {
+        let sys = metadata_sys::require_bucket_metadata_sys_in(&self.ctx)?;
+        sys.read().await.get_bucket_authz_snapshot(bucket).await
+    }
+
     pub async fn get_bucket_policy_raw(&self, bucket: &str) -> Result<(String, OffsetDateTime)> {
         let sys = metadata_sys::require_bucket_metadata_sys_in(&self.ctx)?;
         sys.read().await.get_bucket_policy_raw(bucket).await

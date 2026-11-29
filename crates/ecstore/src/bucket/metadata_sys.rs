@@ -1574,6 +1574,13 @@ pub(crate) fn bucket_metadata_transaction_lock_key(bucket: &str) -> String {
     format!("bucket-targets/{bucket}/transaction.lock")
 }
 
+/// Lightweight authorization snapshot derived from a single authoritative bucket metadata lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BucketAuthzSnapshot {
+    pub has_policy: bool,
+    pub table_bucket_enabled: bool,
+}
+
 pub async fn get_bucket_policy(bucket: &str) -> Result<(BucketPolicy, OffsetDateTime)> {
     let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
     let bucket_meta_sys = bucket_meta_sys_lock.read().await.clone();
@@ -3313,18 +3320,22 @@ impl BucketMetadataSys {
         Ok(metadata.versioning_config.is_none() && metadata.versioning_config_xml.is_empty())
     }
 
-    pub async fn get_bucket_policy(&self, bucket: &str) -> Result<(BucketPolicy, OffsetDateTime)> {
-        let bm = match self.get_metadata_authority(bucket).await? {
-            BucketMetadataAuthority::Authoritative(bm) => bm,
+    async fn get_authoritative_policy_metadata(&self, bucket: &str) -> Result<Arc<BucketMetadata>> {
+        match self.get_metadata_authority(bucket).await? {
+            BucketMetadataAuthority::Authoritative(bm) => Ok(bm),
             BucketMetadataAuthority::Fabricated => match self.migrate_legacy_metadata(bucket).await? {
-                BucketMetadataAuthority::Authoritative(bm) => bm,
+                BucketMetadataAuthority::Authoritative(bm) => Ok(bm),
                 BucketMetadataAuthority::Fabricated => {
-                    return Err(Error::other(format!("bucket policy metadata is not authoritative: {bucket}")));
+                    Err(Error::other(format!("bucket policy metadata is not authoritative: {bucket}")))
                 }
-                BucketMetadataAuthority::MissingBucket => return Err(Error::ConfigNotFound),
+                BucketMetadataAuthority::MissingBucket => Err(Error::ConfigNotFound),
             },
-            BucketMetadataAuthority::MissingBucket => return Err(Error::ConfigNotFound),
-        };
+            BucketMetadataAuthority::MissingBucket => Err(Error::ConfigNotFound),
+        }
+    }
+
+    pub async fn get_bucket_policy(&self, bucket: &str) -> Result<(BucketPolicy, OffsetDateTime)> {
+        let bm = self.get_authoritative_policy_metadata(bucket).await?;
 
         if let Some(config) = &bm.policy_config {
             Ok((config.clone(), bm.policy_config_updated_at))
@@ -3333,6 +3344,17 @@ impl BucketMetadataSys {
         } else {
             Err(Error::ConfigNotFound)
         }
+    }
+
+    /// Reads both the bucket policy presence and table-bucket marker from a single
+    /// authoritative metadata lookup so authorization avoids repeated cache acquisitions.
+    pub async fn get_bucket_authz_snapshot(&self, bucket: &str) -> Result<BucketAuthzSnapshot> {
+        let bm = self.get_authoritative_policy_metadata(bucket).await?;
+        let has_policy = bm.policy_config.is_some() || !bm.policy_config_json.is_empty();
+        Ok(BucketAuthzSnapshot {
+            has_policy,
+            table_bucket_enabled: bm.table_bucket_enabled(),
+        })
     }
 
     /// Returns the raw JSON string of the bucket policy as originally stored.

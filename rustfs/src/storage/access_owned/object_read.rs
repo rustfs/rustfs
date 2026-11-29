@@ -44,6 +44,27 @@ pub(crate) async fn authorize_get_object<R: AuthorizationRequest + ?Sized>(
     Ok(())
 }
 
+/// Applies handler-side read guards (`OdmReadGenerationGuard`, signed query hoisting, and
+/// `ReqInfo` target binding) after the gateway's early gate already approved the exact same
+/// versioned read policy check.
+pub(crate) async fn finish_early_authorized_read<R: AuthorizationRequest + ?Sized>(
+    server_ctx: &ServerContextSlot,
+    req: &mut R,
+    bucket: &str,
+    key: &str,
+    version_id: Option<&str>,
+) -> S3Result<()> {
+    let source_generation = capture_odm_read_generation(server_ctx, req, bucket).await;
+    let query = req.uri().query().map(str::to_owned);
+    crate::auth::hoist_signed_query_params(req.headers_mut(), query.as_deref())?;
+    let info = req_info_mut(req)?;
+    info.bucket = Some(bucket.to_owned());
+    info.object = Some(key.to_owned());
+    info.version_id = version_id.map(str::to_owned);
+    req.install_odm_read_generation(source_generation);
+    Ok(())
+}
+
 /// Both HEAD edges retain the captured ODM generation and the additional replication decision.
 pub(crate) async fn authorize_head_object<R: AuthorizationRequest + ?Sized>(
     server_ctx: &ServerContextSlot,

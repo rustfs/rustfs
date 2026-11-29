@@ -350,6 +350,7 @@ impl GatewayStack {
         let extensions = request.extensions_mut();
         extensions.remove::<KeystoneEstablished>();
         extensions.remove::<OwnedKeystoneIdentity>();
+        extensions.remove::<EarlyAuthHandoff>();
         let validation = extensions.remove::<rustfs_keystone::KeystoneRequestIdentity>();
         let valid = match (validation, self.keystone_auth.as_ref()) {
             (Some(validation), Some(provider)) => {
@@ -370,6 +371,7 @@ impl GatewayStack {
             (Some(_), None) => false,
             (None, _) => true,
         };
+        extensions.insert(EarlyAuthHandoff::new());
         let secure_transport = attach_host_facts(extensions);
         let refusal_request_id = unsigned_extension_refusal.as_ref().map(|_| {
             extensions
@@ -626,18 +628,128 @@ impl RequestIdCarrier for RequestContext {
     }
 }
 
+/// One-shot per-request handoff from [`super::gateway_authorizer::EarlyAuthorizer`] to
+/// [`super::gateway_handlers`], installed fresh on every request in [`GatewayStack::call`].
+/// Avoids repeating identical credential resolution and policy evaluation on the hot read path
+/// while requiring exact binding to `server_ctx`, caller identity, and operation target.
+#[derive(Clone, Default)]
+pub(in crate::server) struct EarlyAuthHandoff {
+    slot: Arc<parking_lot::Mutex<Option<EarlyAuthHandoffState>>>,
+}
+
+struct EarlyAuthHandoffState {
+    server_ctx_ptr: usize,
+    access_key: Option<String>,
+    session_token: Option<String>,
+    req_info: Option<crate::storage_api::server::http::access::ReqInfo>,
+    headers: Option<http::HeaderMap>,
+    authorized_read: Option<AuthorizedReadProof>,
+}
+
+pub(in crate::server) struct AuthorizedReadProof {
+    pub(in crate::server) operation: &'static str,
+    pub(in crate::server) bucket: String,
+    pub(in crate::server) key: String,
+    pub(in crate::server) version_id: Option<String>,
+}
+
+impl EarlyAuthHandoff {
+    pub(in crate::server) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(in crate::server) fn store(
+        &self,
+        server_ctx_ptr: usize,
+        access_key: Option<String>,
+        session_token: Option<String>,
+        req_info: crate::storage_api::server::http::access::ReqInfo,
+        headers: Option<http::HeaderMap>,
+        authorized_read: Option<AuthorizedReadProof>,
+    ) {
+        *self.slot.lock() = Some(EarlyAuthHandoffState {
+            server_ctx_ptr,
+            access_key,
+            session_token,
+            req_info: Some(req_info),
+            headers,
+            authorized_read,
+        });
+    }
+
+    pub(in crate::server) fn take_headers(&self, server_ctx_ptr: usize) -> Option<http::HeaderMap> {
+        let mut guard = self.slot.lock();
+        let state = guard.as_mut()?;
+        if state.server_ctx_ptr != server_ctx_ptr {
+            return None;
+        }
+        state.headers.take()
+    }
+
+    pub(in crate::server) fn take_caller(
+        &self,
+        server_ctx_ptr: usize,
+        access_key: Option<&str>,
+        session_token: &str,
+    ) -> Option<crate::storage_api::server::http::access::ReqInfo> {
+        let mut guard = self.slot.lock();
+        let state = guard.as_mut()?;
+        let token_matches = state.session_token.as_deref().unwrap_or("") == session_token;
+        if state.server_ctx_ptr != server_ctx_ptr || state.access_key.as_deref() != access_key || !token_matches {
+            *guard = None;
+            return None;
+        }
+        state.req_info.take()
+    }
+
+    pub(in crate::server) fn take_authorized_read(
+        &self,
+        server_ctx_ptr: usize,
+        operation: &'static str,
+        bucket: &str,
+        key: &str,
+        version_id: Option<&str>,
+    ) -> bool {
+        let mut guard = self.slot.lock();
+        let Some(state) = guard.take() else {
+            return false;
+        };
+        if state.server_ctx_ptr != server_ctx_ptr {
+            return false;
+        }
+        state.authorized_read.is_some_and(|proof| {
+            proof.operation == operation
+                && proof.bucket == bucket
+                && proof.key == key
+                && proof.version_id.as_deref() == version_id
+        })
+    }
+}
+
 /// The root credentials of one server as they are now, read strictly from this server's installed
 /// `AppContext` (never falling back to process-global credentials or token-signing keys). `None`
 /// while this server context is uninstalled, lacks root credentials, or cannot verify a signature,
 /// which the adapters answer as unavailable.
 fn live_root(server_ctx: Arc<ServerContextSlot>) -> impl Fn() -> Option<Arc<RootCredentials>> + Send + Sync + 'static {
+    let cached: parking_lot::RwLock<Option<(String, String, Arc<RootCredentials>)>> = parking_lot::RwLock::new(None);
     move || {
         let root = server_ctx.installed_app_context()?.action_credentials().get()?;
+        {
+            let guard = cached.read();
+            if let Some((ak, sk, creds)) = guard.as_ref()
+                && crate::auth::constant_time_eq(ak, &root.access_key)
+                && crate::auth::constant_time_eq(sk, &root.secret_key)
+            {
+                return Some(Arc::clone(creds));
+            }
+        }
         // Match `check_claims_from_token_with_context`: STS session tokens are signed with this
         // server context's root secret rather than a process-global key.
-        RootCredentials::new(&root.access_key, &root.secret_key, &root.secret_key)
+        let built = RootCredentials::new(&root.access_key, &root.secret_key, &root.secret_key)
             .ok()
-            .map(Arc::new)
+            .map(Arc::new)?;
+        *cached.write() = Some((root.access_key, root.secret_key, Arc::clone(&built)));
+        Some(built)
     }
 }
 

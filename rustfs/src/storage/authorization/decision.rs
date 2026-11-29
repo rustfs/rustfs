@@ -358,8 +358,71 @@ pub(crate) async fn authorize_request_core<R: AuthorizationRequest + ?Sized>(
     location_constraint: Option<String>,
     internal_object_authorization: bool,
 ) -> S3Result<()> {
+    if can_take_owner_read_fast_path(req, action, location_constraint.as_deref(), internal_object_authorization)
+        && try_owner_read_fast_path(req).await?
+    {
+        return Ok(());
+    }
     let facts = policy_request_facts(req, action, location_constraint.as_deref())?;
     authorize_request_with_facts(req, &facts, internal_object_authorization).await
+}
+
+/// Checks whether a root/owner object read can be decided from a single bucket metadata snapshot
+/// without building full policy facts/conditions (only when no bucket policy and no table bucket
+/// exist; any policy, table bucket, STS credential, probe, or error falls back to full evaluation).
+fn can_take_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(
+    req: &R,
+    action: Action,
+    location_constraint: Option<&str>,
+    internal_object_authorization: bool,
+) -> bool {
+    if internal_object_authorization
+        || location_constraint.is_some()
+        || req.permission_probe()
+        || req.uri().query().is_some()
+        || !matches!(action, Action::S3Action(S3Action::GetObjectAction | S3Action::GetObjectVersionAction))
+    {
+        return false;
+    }
+    let Some(req_info) = req.req_info() else {
+        return false;
+    };
+    if !req_info.is_owner {
+        return false;
+    }
+    let Some(cred) = req_info.cred.as_ref() else {
+        return false;
+    };
+    if !cred.session_token.is_empty()
+        || cred.is_temp()
+        || cred.is_service_account()
+        || cred
+            .claims
+            .as_ref()
+            .is_some_and(|claims| claims.contains_key(rustfs_iam::sys::PLUGIN_ATTEMPT_CREDENTIAL_CLAIM))
+    {
+        return false;
+    }
+    let bucket = req_info.bucket.as_deref().unwrap_or_default();
+    !bucket.is_empty() && !is_reserved_meta_bucket(bucket)
+}
+
+async fn try_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(req: &R) -> S3Result<bool> {
+    let req_info = req.req_info().ok_or_else(missing_req_info_error)?;
+    let Some(cred) = req_info.cred.as_ref() else {
+        return Ok(false);
+    };
+    let bucket = req_info.bucket.as_deref().unwrap_or_default();
+    let store = request_object_store(req)?;
+    let iam_store = request_iam_store(req)?;
+    if iam_store.has_sts_account(&cred.access_key) {
+        return Ok(false);
+    }
+    match store.get_bucket_authz_snapshot(bucket).await {
+        Ok(snapshot) if !snapshot.has_policy && !snapshot.table_bucket_enabled => Ok(true),
+        Err(StorageError::ConfigNotFound) => Ok(true),
+        _ => Ok(false),
+    }
 }
 
 /// Checks whether a caller may learn that the current object is absent. Only called
