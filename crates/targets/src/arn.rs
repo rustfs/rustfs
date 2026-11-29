@@ -58,11 +58,10 @@ impl FromStr for TargetID {
     type Err = TargetIDError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let parts: Vec<&str> = s.splitn(2, ':').collect();
-        if parts.len() == 2 {
+        if let Some((id, name)) = s.split_once(':') {
             Ok(TargetID {
-                id: parts[0].to_string(),
-                name: parts[1].to_string(),
+                id: id.to_string(),
+                name: name.to_string(),
             })
         } else {
             Err(TargetIDError::InvalidFormat(s.to_string()))
@@ -136,23 +135,31 @@ impl ARN {
             return Err(TargetError::InvalidARN(s.to_string()));
         }
 
-        let tokens: Vec<&str> = s.split(':').collect();
-        if tokens.len() != 6 {
+        let mut tokens = s.split(':');
+        let (Some(_arn), Some(partition), Some(service), Some(region), Some(id), Some(name), None) = (
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+        ) else {
             return Err(TargetError::InvalidARN(s.to_string()));
-        }
+        };
 
-        if tokens[4].is_empty() || tokens[5].is_empty() {
+        if id.is_empty() || name.is_empty() {
             return Err(TargetError::InvalidARN(s.to_string()));
         }
 
         Ok(ARN {
-            region: tokens[3].to_string(),
+            region: region.to_string(),
             target_id: TargetID {
-                id: tokens[4].to_string(),
-                name: tokens[5].to_string(),
+                id: id.to_string(),
+                name: name.to_string(),
             },
-            service: tokens[2].to_string(),   // Service Type
-            partition: tokens[1].to_string(), // Partition
+            service: service.to_string(),     // Service Type
+            partition: partition.to_string(), // Partition
         })
     }
 }
@@ -175,30 +182,29 @@ impl FromStr for ARN {
     type Err = ArnError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let parts: Vec<&str> = s.split(':').collect();
-        if parts.len() < 6 {
+        let mut parts = s.splitn(6, ':');
+        let (Some(prefix), Some(partition), Some(service), Some(region), Some(id), Some(name)) =
+            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(ArnError::InvalidFormat(s.to_string()));
+        };
+
+        if prefix != "arn" {
             return Err(ArnError::InvalidFormat(s.to_string()));
         }
-
-        if parts[0] != "arn" {
-            return Err(ArnError::InvalidFormat(s.to_string()));
-        }
-
-        let partition = parts[1].to_string();
-        let service = parts[2].to_string();
-        let region = parts[3].to_string();
-        let id = parts[4].to_string();
-        let name = parts[5..].join(":"); // The name section may contain colons, although this is not usually the case in SQS ARN
 
         if id.is_empty() || name.is_empty() {
             return Err(ArnError::MissingComponents);
         }
 
         Ok(ARN {
-            target_id: TargetID { id, name },
-            region,
-            service,
-            partition,
+            target_id: TargetID {
+                id: id.to_string(),
+                name: name.to_string(),
+            },
+            region: region.to_string(),
+            service: service.to_string(),
+            partition: partition.to_string(),
         })
     }
 }
