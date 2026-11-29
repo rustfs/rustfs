@@ -73,7 +73,12 @@ members = [
     "crates/zip", # ZIP file handling and compression
     "crates/zstd-compat", # Fixed codec for dependencies requiring zstd 0.13
 ]
-exclude = ["vendor/hyper", "vendor/openidconnect"]
+exclude = [
+    "vendor/hyper",
+    "vendor/openidconnect",
+    "vendor/rustfs-dst-faults",
+    "vendor/rustfs-dst-runtime",
+]
 resolver = "3"
 
 [workspace.package]
@@ -151,6 +156,8 @@ rustfs-test-utils = { path = "crates/test-utils", version = "1.0.5" }
 rustfs-tls-runtime = { path = "crates/tls-runtime", version = "1.0.5" }
 rustfs-utils = { path = "crates/utils", version = "1.0.5" }
 rustfs-zip = { path = "./crates/zip", version = "1.0.5" }
+rustfs-dst-runtime = { path = "vendor/rustfs-dst-runtime", default-features = false }
+rustfs-dst-faults = { path = "vendor/rustfs-dst-faults", default-features = false }
 
 # Pin the gateway and its protocol crates to the same revision.
 rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "5ef262952e66308ef2c01dcee7c487f7497fe4fe", version = "0.44.0", default-features = false }

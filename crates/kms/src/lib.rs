@@ -84,6 +84,17 @@ pub mod service_manager;
 mod time_serde;
 pub mod types;
 
+#[cfg(feature = "fuzzing")]
+pub mod fuzz_exports {
+    pub use crate::encryption::{
+        ciphers::{AesCipher, ChaCha20Cipher, ObjectCipher},
+        dek::{
+            AesDekCrypto, CONTEXT_BINDING_AAD_V1, DataKeyEnvelope, DekCrypto, context_aad, desired_context_binding,
+            envelope_wrap_aad, is_data_key_envelope,
+        },
+    };
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use crate::persisted_observability::UNKNOWN_FIELDS_METRIC;

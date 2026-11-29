@@ -1193,6 +1193,13 @@ pub(super) enum PutObjectCompletion {
 }
 
 impl PutObjectCompletion {
+    fn wants_object_info(&self) -> bool {
+        match self {
+            Self::S3(helper) => helper.wants_object_info(),
+            Self::Internal(event) => event.is_some(),
+        }
+    }
+
     fn object(self, obj_info: ObjectInfo) -> Self {
         match self {
             Self::S3(helper) => Self::S3(helper.object(obj_info)),
@@ -2744,9 +2751,11 @@ impl DefaultObjectUsecase {
                     ));
                 }
             };
-            completion = completion.object(obj_info.clone());
-            if let Some(version_id) = obj_info.version_id {
-                completion = completion.version_id(version_id.to_string());
+            if completion.wants_object_info() {
+                completion = completion.object(obj_info.clone());
+                if let Some(version_id) = obj_info.version_id {
+                    completion = completion.version_id(version_id.to_string());
+                }
             }
             Ok(PutObjectCommitted {
                 obj_info,

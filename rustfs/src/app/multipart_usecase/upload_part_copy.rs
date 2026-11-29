@@ -60,7 +60,7 @@ fn normalize_copy_source_version_id(version_id: Option<&str>) -> S3Result<Option
         Some(v) => {
             let trimmed = v.trim();
             if trimmed.eq_ignore_ascii_case("null") {
-                Ok(Some(Uuid::nil().to_string()))
+                Ok(Some("00000000-0000-0000-0000-000000000000".to_owned()))
             } else if Uuid::parse_str(trimmed).is_ok() {
                 Ok(Some(trimmed.to_string()))
             } else {
@@ -162,10 +162,10 @@ impl DefaultMultipartUsecase {
         let source_bucket = match &input.copy_source {
             CopySourceValue::AccessPoint { .. } => return Err(s3_error!(NotImplemented)),
             CopySourceValue::Outpost { .. } => return Err(s3_error!(NotImplemented)),
-            CopySourceValue::Bucket { bucket, .. } => bucket.to_string(),
+            CopySourceValue::Bucket { bucket, .. } => bucket.as_str(),
         };
         let mut source_generation_opts = ObjectOptions::default();
-        apply_copy_source_bucket_generation_guard(&envelope, &source_bucket, &mut source_generation_opts)?;
+        apply_copy_source_bucket_generation_guard(&envelope, source_bucket, &mut source_generation_opts)?;
         let expected_source_incarnation_id = source_generation_opts.expected_bucket_incarnation_id;
         let (bucket, key) = input.target.resource();
         let (bucket, key) = (bucket.to_owned(), key.to_owned());
@@ -301,10 +301,8 @@ impl DefaultMultipartUsecase {
 
         let src_versioned = BucketVersioningSys::prefix_enabled(&src_bucket, &src_key).await;
         let src_version_suspended = BucketVersioningSys::prefix_suspended(&src_bucket, &src_key).await;
-        let mut src_opts = copy_src_opts(&src_bucket, &src_key, envelope.headers()).map_err(ApiError::from)?;
-        src_opts.version_id = src_version_id.clone();
-        src_opts.versioned = src_versioned;
-        src_opts.version_suspended = src_version_suspended;
+        // Validate copy-source headers for side effects before constructing get_opts.
+        let _ = copy_src_opts(&src_bucket, &src_key, envelope.headers()).map_err(ApiError::from)?;
 
         let h = build_ssec_read_headers(
             copy_source_sse_customer_algorithm.as_ref(),
@@ -312,9 +310,9 @@ impl DefaultMultipartUsecase {
             copy_source_sse_customer_key_md5.as_ref(),
         );
         let get_opts = ObjectOptions {
-            version_id: src_opts.version_id.clone(),
-            versioned: src_opts.versioned,
-            version_suspended: src_opts.version_suspended,
+            version_id: src_version_id,
+            versioned: src_versioned,
+            version_suspended: src_version_suspended,
             expected_bucket_incarnation_id: Some(current_source_incarnation_id),
             ..Default::default()
         };
@@ -335,7 +333,7 @@ impl DefaultMultipartUsecase {
 
         let src_info = prepared_source.object_info();
         if src_info.delete_marker {
-            let error = if src_opts.version_id.is_none() {
+            let error = if get_opts.version_id.is_none() {
                 StorageError::ObjectNotFound(src_bucket.clone(), src_key.clone())
             } else {
                 StorageError::MethodNotAllowed
@@ -432,7 +430,7 @@ impl DefaultMultipartUsecase {
                 .map(|s| s.to_string()),
             _ => None,
         };
-        let (requested_sse, requested_kms_key_id, dst_user_defined) = if has_ssec {
+        let (requested_sse, requested_kms_key_id) = if has_ssec {
             let ssec_material = Box::pin(sse_decryption(DecryptionRequest {
                 bucket: &bucket,
                 key: &key,
@@ -451,7 +449,7 @@ impl DefaultMultipartUsecase {
             };
             write_plan = write_plan.with_encryption(ssec_write);
             // An SSE-C part answers with its customer-key headers only.
-            (None, None, mp_info.user_defined.clone())
+            (None, None)
         } else if let Some(server_side_encryption) = server_side_encryption {
             // Reuse the destination envelope after authorizing this caller against
             // its pinned key above. The source read is separately authorized.
@@ -472,9 +470,9 @@ impl DefaultMultipartUsecase {
                 }
             };
             write_plan = write_plan.with_encryption(managed_write);
-            (Some(server_side_encryption), ssekms_key_id, mp_info.user_defined.clone())
+            (Some(server_side_encryption), ssekms_key_id)
         } else {
-            (None, None, mp_info.user_defined.clone())
+            (None, None)
         };
 
         reader = write_plan.apply(reader, actual_size).map_err(ApiError::from)?;
@@ -503,14 +501,20 @@ impl DefaultMultipartUsecase {
 
         let mut reader = PutObjReader::new(reader);
 
-        dst_opts.user_defined = dst_user_defined;
+        dst_opts.user_defined = mp_info.user_defined;
 
         let part_info = Box::pin(store.put_object_part(&bucket, &key, &upload_id, part_id, &mut reader, &dst_opts))
             .await
             .map_err(ApiError::from)?;
 
-        let copy_checksums = reader.as_hash_reader().content_crc();
-        let checksum_value = |checksum_type: rustfs_rio::ChecksumType| copy_checksums.get(&checksum_type.to_string()).cloned();
+        let mut copy_checksums = reader.as_hash_reader().content_crc();
+        let mut take_checksum = |algorithm_name: &str| {
+            if copy_checksums.is_empty() {
+                None
+            } else {
+                copy_checksums.remove(algorithm_name)
+            }
+        };
 
         Ok(UploadPartCopyWriteOutput {
             e_tag: part_info.etag,
@@ -520,11 +524,11 @@ impl DefaultMultipartUsecase {
             ssekms_key_id: requested_kms_key_id,
             sse_customer_algorithm,
             sse_customer_key_md5,
-            checksum_crc32: checksum_value(rustfs_rio::ChecksumType::CRC32),
-            checksum_crc32c: checksum_value(rustfs_rio::ChecksumType::CRC32C),
-            checksum_sha1: checksum_value(rustfs_rio::ChecksumType::SHA1),
-            checksum_sha256: checksum_value(rustfs_rio::ChecksumType::SHA256),
-            checksum_crc64nvme: checksum_value(rustfs_rio::ChecksumType::CRC64_NVME),
+            checksum_crc32: take_checksum("CRC32"),
+            checksum_crc32c: take_checksum("CRC32C"),
+            checksum_sha1: take_checksum("SHA1"),
+            checksum_sha256: take_checksum("SHA256"),
+            checksum_crc64nvme: take_checksum("CRC64NVME"),
         })
     }
 }

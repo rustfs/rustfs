@@ -165,6 +165,12 @@ pub(crate) fn bind_multipart_proof_snapshot(
                 return Err(DiskError::InconsistentDisk);
             }
             super::Disk::Remote(_) => {}
+            #[cfg(feature = "dst")]
+            super::Disk::Sim(sim) => {
+                if sim.disk_index() != slot {
+                    return Err(DiskError::InconsistentDisk);
+                }
+            }
         }
     }
     Ok(())

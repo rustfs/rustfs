@@ -104,7 +104,13 @@ fn normalize_delete_object_key(key: &str) -> Cow<'_, str> {
     if !key.starts_with('/') {
         return Cow::Borrowed(key);
     }
-    let mut normalized = key.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("/");
+    let mut normalized = String::with_capacity(key.len());
+    for part in key.split('/').filter(|part| !part.is_empty()) {
+        if !normalized.is_empty() {
+            normalized.push('/');
+        }
+        normalized.push_str(part);
+    }
     if key.ends_with('/') {
         normalized.push('/');
     }
@@ -128,17 +134,23 @@ fn successful_delete_audit_objects(
 fn normalize_delete_objects_version_id(
     version_id: Option<String>,
 ) -> std::result::Result<(Option<String>, Option<Uuid>), String> {
-    let version_id = version_id.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    match version_id {
-        Some(id) => {
-            if id.eq_ignore_ascii_case("null") {
-                Ok((Some("null".to_string()), Some(Uuid::nil())))
-            } else {
-                let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-                Ok((Some(id), Some(uuid)))
-            }
-        }
-        None => Ok((None, None)),
+    let Some(raw) = version_id else {
+        return Ok((None, None));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((None, None));
+    }
+    if trimmed.eq_ignore_ascii_case("null") {
+        Ok((Some("null".to_string()), Some(Uuid::nil())))
+    } else {
+        let uuid = Uuid::parse_str(trimmed).map_err(|e| e.to_string())?;
+        let normalized = if trimmed.len() == raw.len() {
+            raw
+        } else {
+            trimmed.to_string()
+        };
+        Ok((Some(normalized), Some(uuid)))
     }
 }
 
@@ -1645,23 +1657,25 @@ impl DefaultObjectUsecase {
         let version_id = obj_info.version_id;
         let response_version_id = delete_response_version_id(version_id, synthetic_version_id);
 
-        let output = gateway_dto::DeleteObjectOutput {
-            delete_marker: Some(delete_marker),
-            version_id: response_version_id.clone(),
-            ..Default::default()
-        };
-
         // `DeleteMarkerCreated` is a creation event; a delete marker removed
         // by an explicit version id is a plain versioned delete (issue #6745).
         let event_name = delete_event_name_for_marker(delete_marker && version_id_clone.is_none());
 
         helper = helper.event_name(event_name);
-        helper = helper
-            .object(ObjectInfo {
-                version_id: version_id.filter(|_| !synthetic_version_id),
-                ..obj_info
-            })
-            .version_id(response_version_id.unwrap_or_default());
+        if helper.wants_object_info() {
+            helper = helper
+                .object(ObjectInfo {
+                    version_id: version_id.filter(|_| !synthetic_version_id),
+                    ..obj_info
+                })
+                .version_id(response_version_id.clone().unwrap_or_default());
+        }
+
+        let output = gateway_dto::DeleteObjectOutput {
+            delete_marker: Some(delete_marker),
+            version_id: response_version_id,
+            ..Default::default()
+        };
 
         let result = Ok(output);
         // Record write operation for capacity management (inline to avoid per-request tokio::spawn overhead)
