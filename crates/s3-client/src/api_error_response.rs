@@ -88,15 +88,10 @@ impl Display for ErrorResponse {
 }
 
 pub fn to_error_response(err: &std::io::Error) -> ErrorResponse {
-    if let Some(err) = err.get_ref() {
-        if err.is::<ErrorResponse>() {
-            err.downcast_ref::<ErrorResponse>().expect("err!").clone()
-        } else {
-            ErrorResponse::default()
-        }
-    } else {
-        ErrorResponse::default()
-    }
+    err.get_ref()
+        .and_then(|err| err.downcast_ref::<ErrorResponse>())
+        .cloned()
+        .unwrap_or_default()
 }
 
 pub fn http_resp_to_error_response(
@@ -106,7 +101,6 @@ pub fn http_resp_to_error_response(
     bucket_name: &str,
     object_name: &str,
 ) -> ErrorResponse {
-    let err_body = String::from_utf8_lossy(&b).to_string();
     if h.is_empty() || !(resp_status.is_client_error() || resp_status.is_server_error()) {
         return ErrorResponse {
             status_code: resp_status,
@@ -117,6 +111,7 @@ pub fn http_resp_to_error_response(
             ..Default::default()
         };
     }
+    let err_body = String::from_utf8_lossy(&b);
     let err_resp_ = quick_xml::de::from_str::<ErrorResponse>(&err_body);
     let mut err_resp = ErrorResponse::default();
     if err_resp_.is_err() {
@@ -171,10 +166,11 @@ pub fn http_resp_to_error_response(
                 };
             }
             _ => {
-                let mut msg = resp_status.to_string();
-                if err_body.len() > 0 {
-                    msg = err_body;
-                }
+                let msg = if err_body.is_empty() {
+                    resp_status.to_string()
+                } else {
+                    err_body.into_owned()
+                };
                 err_resp = ErrorResponse {
                     status_code: resp_status,
                     code: RemoteErrorCode::custom(resp_status.to_string()),
