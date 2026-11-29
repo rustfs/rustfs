@@ -103,11 +103,19 @@ impl DiskMetric {
         self.healing += other.healing;
 
         for (k, v) in other.life_time_ops.iter() {
-            *self.life_time_ops.entry(k.clone()).or_insert(0) += v;
+            if let Some(existing) = self.life_time_ops.get_mut(k.as_str()) {
+                *existing += v;
+            } else {
+                self.life_time_ops.insert(k.clone(), *v);
+            }
         }
 
         for (k, v) in other.last_minute.operations.iter() {
-            self.last_minute.operations.entry(k.clone()).or_default().merge(v);
+            if let Some(existing) = self.last_minute.operations.get_mut(k.as_str()) {
+                existing.merge(v);
+            } else {
+                self.last_minute.operations.insert(k.clone(), v.clone());
+            }
         }
     }
 }
@@ -273,6 +281,10 @@ impl ScannerMaintenanceControlSnapshot {
             self.primary_control = other.primary_control.clone();
         }
 
+        if other.sources.is_empty() {
+            return;
+        }
+
         for source in other.sources.iter() {
             if let Some(existing) = self.sources.iter_mut().find(|existing| existing.source == source.source) {
                 existing.merge(source);
@@ -424,6 +436,9 @@ impl ScannerReplicationRepairSnapshot {
 }
 
 fn merge_source_work_snapshots(target: &mut Vec<ScannerSourceWorkSnapshot>, source: &[ScannerSourceWorkSnapshot]) {
+    if source.is_empty() {
+        return;
+    }
     for work in source {
         if let Some(existing) = target.iter_mut().find(|existing| existing.source == work.source) {
             existing.merge(work);
@@ -438,6 +453,9 @@ fn merge_replication_repair_snapshots(
     target: &mut Vec<ScannerReplicationRepairSnapshot>,
     source: &[ScannerReplicationRepairSnapshot],
 ) {
+    if source.is_empty() {
+        return;
+    }
     for repair in source {
         if let Some(existing) = target
             .iter_mut()
@@ -1009,36 +1027,54 @@ impl ScannerMetrics {
         }
 
         for (k, v) in other.life_time_ops.iter() {
-            *self.life_time_ops.entry(k.clone()).or_default() += v;
+            if let Some(existing) = self.life_time_ops.get_mut(k.as_str()) {
+                *existing += v;
+            } else {
+                self.life_time_ops.insert(k.clone(), *v);
+            }
         }
 
         for (k, v) in other.last_minute.actions.iter() {
-            self.last_minute.actions.entry(k.clone()).or_default().merge(v);
+            if let Some(existing) = self.last_minute.actions.get_mut(k.as_str()) {
+                existing.merge(v);
+            } else {
+                self.last_minute.actions.insert(k.clone(), v.clone());
+            }
         }
 
         for (k, v) in other.life_time_ilm.iter() {
-            *self.life_time_ilm.entry(k.clone()).or_default() += v;
+            if let Some(existing) = self.life_time_ilm.get_mut(k.as_str()) {
+                *existing += v;
+            } else {
+                self.life_time_ilm.insert(k.clone(), *v);
+            }
         }
 
         for (k, v) in other.last_minute.ilm.iter() {
-            self.last_minute.ilm.entry(k.clone()).or_default().merge(v);
-        }
-
-        for source in other.partial_cycles_by_source.iter() {
-            if let Some(existing) = self
-                .partial_cycles_by_source
-                .iter_mut()
-                .find(|existing| existing.source == source.source)
-            {
-                existing.cycles += source.cycles;
+            if let Some(existing) = self.last_minute.ilm.get_mut(k.as_str()) {
+                existing.merge(v);
             } else {
-                self.partial_cycles_by_source.push(source.clone());
+                self.last_minute.ilm.insert(k.clone(), v.clone());
             }
         }
-        self.partial_cycles_by_source
-            .sort_by(|left, right| left.source.cmp(&right.source));
 
-        self.active_paths.extend(other.active_paths.clone());
+        if !other.partial_cycles_by_source.is_empty() {
+            for source in other.partial_cycles_by_source.iter() {
+                if let Some(existing) = self
+                    .partial_cycles_by_source
+                    .iter_mut()
+                    .find(|existing| existing.source == source.source)
+                {
+                    existing.cycles += source.cycles;
+                } else {
+                    self.partial_cycles_by_source.push(source.clone());
+                }
+            }
+            self.partial_cycles_by_source
+                .sort_by(|left, right| left.source.cmp(&right.source));
+        }
+
+        self.active_paths.extend(other.active_paths.iter().cloned());
 
         self.active_paths.sort();
     }
@@ -1256,10 +1292,11 @@ impl RPCMetrics {
             match self.by_destination.as_mut() {
                 Some(s_by_de) => {
                     for (key, value) in by_destination {
-                        s_by_de
-                            .entry(key.to_string())
-                            .and_modify(|v| v.merge(value))
-                            .or_insert_with(|| value.clone());
+                        if let Some(existing) = s_by_de.get_mut(key.as_str()) {
+                            existing.merge(value);
+                        } else {
+                            s_by_de.insert(key.clone(), value.clone());
+                        }
                     }
                 }
                 None => self.by_destination = Some(by_destination.clone()),
@@ -1270,10 +1307,11 @@ impl RPCMetrics {
             match self.by_caller.as_mut() {
                 Some(s_by_caller) => {
                     for (key, value) in by_caller {
-                        s_by_caller
-                            .entry(key.to_string())
-                            .and_modify(|v| v.merge(value))
-                            .or_insert_with(|| value.clone());
+                        if let Some(existing) = s_by_caller.get_mut(key.as_str()) {
+                            existing.merge(value);
+                        } else {
+                            s_by_caller.insert(key.clone(), value.clone());
+                        }
                     }
                 }
                 None => self.by_caller = Some(by_caller.clone()),
@@ -1440,8 +1478,8 @@ impl BatchJobMetrics {
             self.collected_at = other.collected_at;
         }
 
-        for (k, v) in other.jobs.clone().into_iter() {
-            self.jobs.insert(k, v);
+        for (k, v) in &other.jobs {
+            self.jobs.insert(k.clone(), v.clone());
         }
     }
 }
