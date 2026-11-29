@@ -645,7 +645,7 @@ pub(super) async fn wait_for_data_usage_persist_task<T>(
     }
 }
 
-#[instrument(skip(ctx, storeapi))]
+#[instrument(level = "trace", skip(ctx, storeapi))]
 pub async fn store_data_usage_in_backend(
     ctx: CancellationToken,
     storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,

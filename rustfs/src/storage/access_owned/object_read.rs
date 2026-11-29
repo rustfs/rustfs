@@ -21,8 +21,9 @@
 //! Upstream: the legacy hook in `storage/access.rs` and the batch's `server/gateway_handlers/object_read.rs`.
 //! Downstream: the shared shapes in `storage/access.rs`.
 
+pub(crate) use crate::storage::authorization::capture_odm_read_generation;
 use crate::storage::authorization::{
-    AuthorizationRequest, authorize_object_request, authorize_request, capture_odm_read_generation, req_info_mut,
+    AuthorizationRequest, OdmReadGenerationGuard, authorize_object_request, authorize_request, req_info_mut,
 };
 use crate::storage::authorization_actions::versioned_read_action;
 use crate::storage::storage_api::runtime_sources_consumer::ServerContextSlot;
@@ -40,6 +41,26 @@ pub(crate) async fn authorize_get_object<R: AuthorizationRequest + ?Sized>(
 ) -> S3Result<()> {
     let source_generation = capture_odm_read_generation(server_ctx, req, bucket).await;
     authorize_object_request(req, bucket, key, version_id, versioned_read_action(version_id)).await?;
+    req.install_odm_read_generation(source_generation);
+    Ok(())
+}
+
+/// Applies handler-side read guards (signed query hoisting, `ReqInfo` target binding, and the
+/// `OdmReadGenerationGuard` captured before early policy evaluation) after the gateway's early
+/// gate already approved the exact same versioned read policy check.
+pub(crate) fn finish_early_authorized_read<R: AuthorizationRequest + ?Sized>(
+    req: &mut R,
+    bucket: &str,
+    key: &str,
+    version_id: Option<&str>,
+    source_generation: OdmReadGenerationGuard,
+) -> S3Result<()> {
+    let query = req.uri().query().map(str::to_owned);
+    crate::auth::hoist_signed_query_params(req.headers_mut(), query.as_deref())?;
+    let info = req_info_mut(req)?;
+    info.bucket = Some(bucket.to_owned());
+    info.object = Some(key.to_owned());
+    info.version_id = version_id.map(str::to_owned);
     req.install_odm_read_generation(source_generation);
     Ok(())
 }

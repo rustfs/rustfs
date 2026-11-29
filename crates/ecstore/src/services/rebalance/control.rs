@@ -1145,12 +1145,12 @@ impl ECStore {
             .await
     }
 
-    #[tracing::instrument(skip(self, fi))]
+    #[tracing::instrument(level = "trace", skip(self, fi))]
     pub async fn update_pool_stats(&self, pool_index: usize, bucket: String, fi: &FileInfo) -> Result<()> {
         self.update_pool_stats_batch(pool_index, bucket, &[fi]).await
     }
 
-    #[tracing::instrument(skip(self, versions))]
+    #[tracing::instrument(level = "trace", skip(self, versions))]
     pub async fn update_pool_stats_batch(&self, pool_index: usize, bucket: String, versions: &[&FileInfo]) -> Result<()> {
         self.update_pool_stats_batch_for_id(pool_index, bucket, versions, None).await
     }
@@ -1194,7 +1194,7 @@ impl ECStore {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     pub async fn next_rebal_bucket(&self, pool_index: usize, expected_id: &str) -> Result<Option<String>> {
         let rebalance_meta = self.rebalance_meta.read().await;
         ensure_rebalance_worker_active(rebalance_meta.as_ref(), expected_id, "next rebalance bucket")?;
@@ -1210,7 +1210,7 @@ impl ECStore {
         resolve_next_rebalance_bucket(rebalance_meta.as_ref(), pool_index)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     pub async fn bucket_rebalance_done(&self, pool_index: usize, bucket: String, expected_id: &str) -> Result<()> {
         let mut rebalance_meta = self.rebalance_meta.write().await;
         ensure_rebalance_worker_active(rebalance_meta.as_ref(), expected_id, "mark rebalance bucket done")?;
