@@ -400,18 +400,21 @@ impl OperationHelper {
         let bucket = req_info
             .and_then(|info| info.bucket.as_deref())
             .filter(|value| !value.is_empty())
-            .unwrap_or(path_bucket)
-            .to_owned();
+            .unwrap_or(path_bucket);
+        let object_key = req_info
+            .and_then(|info| info.object.as_deref())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(path_object_key);
 
         let trigger = op.as_str();
 
         // Initialize audit builder
         let mut api_builder = ApiDetailsBuilder::new().name(trigger);
         if !bucket.is_empty() {
-            api_builder = api_builder.bucket(&bucket);
+            api_builder = api_builder.bucket(bucket);
         }
         if !object_key.is_empty() {
-            api_builder = api_builder.object(&object_key);
+            api_builder = api_builder.object(object_key);
         }
         // Audit builder
         // Resolve the canonical request context once for both output chains.
@@ -428,14 +431,10 @@ impl OperationHelper {
         // initialize event builder
         // object is a placeholder that must be set later using the `object()` method.
         let event_builder = if notify_enabled {
-            let object_key = req_info
-                .and_then(|info| info.object.as_deref())
-                .filter(|value| !value.is_empty())
-                .unwrap_or(path_object_key)
-                .to_owned();
+            let bucket_owned = bucket.to_owned();
             let event_object = ObjectInfo {
-                bucket: bucket.clone(),
-                name: object_key,
+                bucket: bucket_owned.clone(),
+                name: object_key.to_owned(),
                 ..Default::default()
             };
             let mut req_params = extract_params_header(req.headers);
@@ -451,7 +450,7 @@ impl OperationHelper {
                 .bucket_generation
                 .filter(|guard| guard.bucket == bucket)
                 .map(|guard| guard.incarnation_id);
-            let mut event_builder = EventArgsBuilder::new(event, bucket, convert_ecstore_object_info(event_object))
+            let mut event_builder = EventArgsBuilder::new(event, bucket_owned, convert_ecstore_object_info(event_object))
                 .bucket_incarnation_id(incarnation_id)
                 .host(get_request_host(req.headers))
                 .port(get_request_port(req.headers))

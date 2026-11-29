@@ -3287,27 +3287,27 @@ mod tests {
 
     #[test]
     fn test_normalize_trimmed_version_id_and_ascii_suffix_matching() {
-        assert_eq!(normalize_trimmed_version_id("b", "k", None, false).unwrap(), None);
+        assert_eq!(super::normalize_trimmed_version_id("b", "k", None, false).unwrap(), None);
         assert_eq!(
-            normalize_trimmed_version_id("b", "k", Some("  NuLl  ".to_owned()), false)
+            super::normalize_trimmed_version_id("b", "k", Some("  NuLl  ".to_owned()), false)
                 .unwrap()
                 .as_deref(),
-            Some(NIL_UUID_STR)
+            Some(super::NIL_UUID_STR)
         );
         let valid_uuid = Uuid::new_v4().to_string();
         assert_eq!(
-            normalize_trimmed_version_id("b", "k", Some(valid_uuid.clone()), false)
+            super::normalize_trimmed_version_id("b", "k", Some(valid_uuid.clone()), false)
                 .unwrap()
                 .as_deref(),
             Some(valid_uuid.as_str())
         );
         assert_eq!(
-            normalize_trimmed_version_id("b", "k", Some(format!("  {valid_uuid} \t")), false)
+            super::normalize_trimmed_version_id("b", "k", Some(format!("  {valid_uuid} \t")), false)
                 .unwrap()
                 .as_deref(),
             Some(valid_uuid.as_str())
         );
-        match normalize_trimmed_version_id("b", "k", Some("  bad-version  ".to_owned()), false) {
+        match super::normalize_trimmed_version_id("b", "k", Some("  bad-version  ".to_owned()), false) {
             Err(StorageError::InvalidVersionID(bucket, object, version)) => {
                 assert_eq!(bucket, "b");
                 assert_eq!(object, "k");
@@ -3315,10 +3315,10 @@ mod tests {
             }
             other => panic!("expected InvalidVersionID, got {other:?}"),
         }
-        assert!(normalize_trimmed_version_id("b", "k", Some(String::new()), false).is_err());
+        assert!(super::normalize_trimmed_version_id("b", "k", Some(String::new()), false).is_err());
 
-        assert!(!ends_with_ignore_ascii_case("a.par", ".parquet"));
-        assert!(ends_with_ignore_ascii_case("données/table.PARQUET", ".parquet"));
-        assert!(!ends_with_ignore_ascii_case("données/table.txt", ".parquet"));
+        assert!(!super::ends_with_ignore_ascii_case("a.par", ".parquet"));
+        assert!(super::ends_with_ignore_ascii_case("données/table.PARQUET", ".parquet"));
+        assert!(!super::ends_with_ignore_ascii_case("données/table.txt", ".parquet"));
     }
 }
