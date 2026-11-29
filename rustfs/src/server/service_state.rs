@@ -236,7 +236,7 @@ fn notify_systemd_reloading() {
     let mut states = Vec::with_capacity(3);
     states.push(NotifyState::Reloading);
     if let Some(usec) = monotonic_clock_usec() {
-        states.push(NotifyState::Custom(format!("MONOTONIC_USEC={usec}")));
+        states.push(NotifyState::Other(format!("MONOTONIC_USEC={usec}")));
     }
     states.push(NotifyState::Status(SERVICE_STATUS_RELOADING.to_string()));
 
