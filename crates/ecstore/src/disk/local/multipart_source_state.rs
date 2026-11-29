@@ -175,6 +175,36 @@ impl ValidatedOwnedCertificate {
 }
 
 impl LocalDisk {
+    pub(super) async fn get_disk_slot_and_cohort(&self, disk_id: Uuid) -> Result<(usize, usize, Vec<Uuid>)> {
+        {
+            let format_info = self.format_info.read().await;
+            if let Some(cached) = &format_info.slot_cohort
+                && cached.disk_id == disk_id
+                && cached.data.as_ptr() == format_info.data.as_ptr()
+                && cached.data.len() == format_info.data.len()
+            {
+                return Ok((cached.set, cached.physical_slot, cached.disk_ids.clone()));
+            }
+        }
+        let format_bytes = self.format_info.read().await.data.clone();
+        let format = crate::disk::format::FormatV3::try_from(format_bytes.as_ref()).map_err(|_| DiskError::CorruptedBackend)?;
+        let (set, physical_slot) = format.find_disk_index_by_disk_id(disk_id)?;
+        let disk_ids = format.erasure.sets.get(set).ok_or(DiskError::CorruptedBackend)?.clone();
+        {
+            let mut format_info = self.format_info.write().await;
+            if format_info.data.as_ptr() == format_bytes.as_ptr() && format_info.data.len() == format_bytes.len() {
+                format_info.slot_cohort = Some(super::CachedSlotCohort {
+                    disk_id,
+                    data: format_bytes,
+                    set,
+                    physical_slot,
+                    disk_ids: disk_ids.clone(),
+                });
+            }
+        }
+        Ok((set, physical_slot, disk_ids))
+    }
+
     pub(super) async fn open_multipart_source_store(
         &self,
         path: &str,
@@ -195,12 +225,9 @@ impl LocalDisk {
             .await?
             .filter(|id| !id.is_nil())
             .ok_or(DiskError::UnformattedDisk)?;
-        let format = self.format_info.read().await.data.clone();
-        let format = crate::disk::format::FormatV3::try_from(format.as_ref()).map_err(|_| DiskError::CorruptedBackend)?;
-        let (set, physical_slot) = format.find_disk_index_by_disk_id(disk_id)?;
-        let disk_ids = format.erasure.sets.get(set).ok_or(DiskError::CorruptedBackend)?.clone();
+        let (_set, physical_slot, disk_ids) = self.get_disk_slot_and_cohort(disk_id).await?;
         if (self.endpoint.disk_idx >= 0 && self.endpoint.disk_idx as usize != physical_slot)
-            || (self.endpoint.set_idx >= 0 && self.endpoint.set_idx as usize != set)
+            || (self.endpoint.set_idx >= 0 && self.endpoint.set_idx as usize != _set)
         {
             return Err(DiskError::ConditionalDeleteConflict);
         }
@@ -1690,10 +1717,8 @@ impl LocalDisk {
         if self.root != proof.root || self.io_root() != proof.base || self.get_disk_id().await? != Some(proof.disk_id) {
             return Err(DiskError::ConditionalDeleteConflict);
         }
-        let format = self.format_info.read().await.data.clone();
-        let format = crate::disk::format::FormatV3::try_from(format.as_ref()).map_err(|_| DiskError::CorruptedBackend)?;
-        let (set, slot) = format.find_disk_index_by_disk_id(proof.disk_id)?;
-        if slot != proof.physical_slot || format.erasure.sets.get(set) != Some(&proof.disk_ids) {
+        let (_set, slot, cohort) = self.get_disk_slot_and_cohort(proof.disk_id).await?;
+        if slot != proof.physical_slot || cohort != proof.disk_ids {
             return Err(DiskError::ConditionalDeleteConflict);
         }
         let volume = proof.publication.lineage.bucket.clone();
@@ -2859,10 +2884,7 @@ impl LocalDisk {
             .await?
             .filter(|id| !id.is_nil())
             .ok_or(DiskError::UnformattedDisk)?;
-        let format = self.format_info.read().await.data.clone();
-        let format = crate::disk::format::FormatV3::try_from(format.as_ref()).map_err(|_| DiskError::CorruptedBackend)?;
-        let (set, slot) = format.find_disk_index_by_disk_id(disk_id)?;
-        let cohort = format.erasure.sets.get(set).ok_or(DiskError::CorruptedBackend)?;
+        let (_set, slot, cohort) = self.get_disk_slot_and_cohort(disk_id).await?;
         if anchor.protocol_version != MULTIPART_SOURCE_PROTOCOL_VERSION
             || anchor.disk_id != disk_id
             || anchor.physical_slot != slot
