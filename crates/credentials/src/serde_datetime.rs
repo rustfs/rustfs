@@ -27,8 +27,7 @@ fn legacy_format() -> &'static format_description::OwnedFormatItem {
             "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond] [offset_hour sign:mandatory]:[offset_minute]:[offset_second]",
         )
         .expect("legacy format description is valid")
-    });
-    LEGACY_FORMAT.get().expect("initialized above")
+    })
 }
 
 fn parse_rfc3339_or_legacy(s: &str) -> Result<OffsetDateTime, time::Error> {
