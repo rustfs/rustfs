@@ -1686,7 +1686,7 @@ impl ReplicationResyncer {
         (results_tx, results_fut)
     }
 
-    #[instrument(skip(cancellation_token, storage))]
+    #[instrument(level = "trace", skip(cancellation_token, storage))]
     pub async fn resync_bucket<S: ReplicationStorage>(
         self: Arc<Self>,
         cancellation_token: CancellationToken,
