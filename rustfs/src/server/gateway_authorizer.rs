@@ -37,7 +37,9 @@ use crate::storage_api::server::http::access::access_owned::object_commit::{has_
 use crate::storage_api::server::http::access::access_owned::object_misc::{
     authorize_select_object_content, decide_delete_object,
 };
-use crate::storage_api::server::http::access::access_owned::object_read::authorize_get_object_attributes;
+use crate::storage_api::server::http::access::access_owned::object_read::{
+    authorize_get_object_attributes, capture_odm_read_generation,
+};
 use crate::storage_api::server::http::access::{
     AccessMarkers, AuthorizationRequest, BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard,
     DenialAuditor, ObjectTagConditions, OdmReadGenerationGuard, PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders,
@@ -149,13 +151,22 @@ impl EarlyAuthorizer {
             handoff_early_auth(context, &self.server_ctx, &mut prepared, raw_query.is_empty(), None);
             return Decision::Allow;
         }
+        // Capture the migration source generation before policy evaluation, matching
+        // `authorize_get_object` / `authorize_head_object`, so the early-read proof remains bound
+        // to the bucket incarnation that was actually authorized.
+        let odm_read_generation = match eval {
+            Eval::GetObject | Eval::HeadObject => {
+                Some(capture_odm_read_generation(&self.server_ctx, &prepared.envelope, bucket).await)
+            }
+            _ => None,
+        };
         let mut route = RouteRequest {
             inner: &mut prepared.envelope,
             evaluate_table: true,
         };
         let eval_result = evaluate(&mut route, eval, bucket, key, version.as_deref()).await;
         if eval_result.is_ok() {
-            let read_proof = build_authorized_read_proof(eval, &prepared.envelope, bucket, key, version);
+            let read_proof = build_authorized_read_proof(eval, &prepared.envelope, bucket, key, version, odm_read_generation);
             handoff_early_auth(context, &self.server_ctx, &mut prepared, raw_query.is_empty(), read_proof);
         }
         decision_of(eval_result)
@@ -168,6 +179,7 @@ fn build_authorized_read_proof(
     bucket: &str,
     key: &str,
     version: Option<String>,
+    odm_read_generation: Option<OdmReadGenerationGuard>,
 ) -> Option<AuthorizedReadProof> {
     // Only reuse early authorization when the wire headers already carried `Host` (HTTP/1.1
     // and standard HTTP/2); HTTP/2 requests relying on `:authority` -> `Host` synthesis in
@@ -187,6 +199,7 @@ fn build_authorized_read_proof(
         bucket: bucket.to_owned(),
         key: key.to_owned(),
         version_id: version,
+        odm_read_generation: odm_read_generation?,
     })
 }
 

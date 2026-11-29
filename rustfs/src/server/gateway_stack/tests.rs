@@ -1374,7 +1374,7 @@ async fn production_gateway_stack_blocks_presigned_sigv4a_upload_part_replicatio
 
 #[test]
 fn early_auth_handoff_enforces_exact_binding_and_one_shot_consumption() {
-    use crate::storage_api::server::http::access::ReqInfo;
+    use crate::storage_api::server::http::access::{OdmReadGenerationGuard, ReqInfo};
 
     let handoff = EarlyAuthHandoff::new();
     let info = ReqInfo {
@@ -1383,6 +1383,10 @@ fn early_auth_handoff_enforces_exact_binding_and_one_shot_consumption() {
     };
     let mut sample_headers = http::HeaderMap::new();
     sample_headers.insert(http::header::HOST, http::HeaderValue::from_static("example.test"));
+    let expected_guard = OdmReadGenerationGuard::Failed {
+        code: rustfs_s3_types::S3ErrorCode::NoSuchBucket,
+        message: "captured-pre-authz".to_owned(),
+    };
     handoff.store(
         42,
         Some("ak-1".to_owned()),
@@ -1394,6 +1398,7 @@ fn early_auth_handoff_enforces_exact_binding_and_one_shot_consumption() {
             bucket: "b".to_owned(),
             key: "k".to_owned(),
             version_id: Some("v1".to_owned()),
+            odm_read_generation: expected_guard,
         }),
     );
 
@@ -1410,10 +1415,20 @@ fn early_auth_handoff_enforces_exact_binding_and_one_shot_consumption() {
     assert!(taken.is_owner);
     assert!(handoff.take_caller(42, Some("ak-1"), "tok-1").is_none(), "caller handoff is one-shot");
 
-    // Read proof must match server_ctx, operation, bucket, key, and version_id, and is one-shot.
-    assert!(handoff.take_authorized_read(42, "GetObject", "b", "k", Some("v1")));
+    // Read proof must match server_ctx, operation, bucket, key, and version_id, preserve its
+    // captured ODM read generation, and be one-shot.
+    let taken_guard = handoff
+        .take_authorized_read(42, "GetObject", "b", "k", Some("v1"))
+        .expect("matching read proof must succeed");
+    match taken_guard {
+        OdmReadGenerationGuard::Failed { code, message } => {
+            assert_eq!(code, rustfs_s3_types::S3ErrorCode::NoSuchBucket);
+            assert_eq!(message, "captured-pre-authz");
+        }
+        other => panic!("expected preserved pre-authz ODM guard, got {other:?}"),
+    }
     assert!(
-        !handoff.take_authorized_read(42, "GetObject", "b", "k", Some("v1")),
+        handoff.take_authorized_read(42, "GetObject", "b", "k", Some("v1")).is_none(),
         "read proof must be one-shot"
     );
 
@@ -1429,11 +1444,12 @@ fn early_auth_handoff_enforces_exact_binding_and_one_shot_consumption() {
             bucket: "b".to_owned(),
             key: "k".to_owned(),
             version_id: None,
+            odm_read_generation: OdmReadGenerationGuard::Unavailable,
         }),
     );
     assert!(handoff.take_caller(42, Some("ak-other"), "").is_none());
     assert!(
-        !handoff.take_authorized_read(42, "GetObject", "b", "k", None),
+        handoff.take_authorized_read(42, "GetObject", "b", "k", None).is_none(),
         "caller mismatch must clear the read proof"
     );
 
@@ -1449,10 +1465,15 @@ fn early_auth_handoff_enforces_exact_binding_and_one_shot_consumption() {
             bucket: "b".to_owned(),
             key: "k".to_owned(),
             version_id: None,
+            odm_read_generation: OdmReadGenerationGuard::Unavailable,
         }),
     );
-    assert!(!handoff.take_authorized_read(42, "GetObject", "b", "other-key", None));
-    assert!(!handoff.take_authorized_read(42, "GetObject", "b", "k", None));
+    assert!(
+        handoff
+            .take_authorized_read(42, "GetObject", "b", "other-key", None)
+            .is_none()
+    );
+    assert!(handoff.take_authorized_read(42, "GetObject", "b", "k", None).is_none());
 }
 
 #[tokio::test]

@@ -651,6 +651,9 @@ pub(in crate::server) struct AuthorizedReadProof {
     pub(in crate::server) bucket: String,
     pub(in crate::server) key: String,
     pub(in crate::server) version_id: Option<String>,
+    /// Migration source generation captured prior to early policy evaluation so recreating the
+    /// bucket between early authorization and handler entry cannot rebind the read to a new bucket.
+    pub(in crate::server) odm_read_generation: crate::storage_api::server::http::access::OdmReadGenerationGuard,
 }
 
 impl EarlyAuthHandoff {
@@ -709,20 +712,19 @@ impl EarlyAuthHandoff {
         bucket: &str,
         key: &str,
         version_id: Option<&str>,
-    ) -> bool {
+    ) -> Option<crate::storage_api::server::http::access::OdmReadGenerationGuard> {
         let mut guard = self.slot.lock();
-        let Some(state) = guard.take() else {
-            return false;
-        };
+        let state = guard.take()?;
         if state.server_ctx_ptr != server_ctx_ptr {
-            return false;
+            return None;
         }
-        state.authorized_read.is_some_and(|proof| {
-            proof.operation == operation
-                && proof.bucket == bucket
-                && proof.key == key
-                && proof.version_id.as_deref() == version_id
-        })
+        let proof = state.authorized_read?;
+        if proof.operation == operation && proof.bucket == bucket && proof.key == key && proof.version_id.as_deref() == version_id
+        {
+            Some(proof.odm_read_generation)
+        } else {
+            None
+        }
     }
 }
 

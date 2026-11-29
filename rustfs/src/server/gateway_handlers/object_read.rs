@@ -49,15 +49,16 @@ impl Served for dto::HeadObject {
         let key = input.key.as_str();
         let version_id = input.version_id.as_deref();
         if get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() != Some("true")
-            && request
-                .context()
-                .transport_extensions()
-                .get::<EarlyAuthHandoff>()
-                .is_some_and(|handoff| {
-                    handoff.take_authorized_read(Arc::as_ptr(&server_ctx) as usize, Self::NAME, bucket, key, version_id)
-                })
+            && let Some(source_generation) =
+                request
+                    .context()
+                    .transport_extensions()
+                    .get::<EarlyAuthHandoff>()
+                    .and_then(|handoff| {
+                        handoff.take_authorized_read(Arc::as_ptr(&server_ctx) as usize, Self::NAME, bucket, key, version_id)
+                    })
         {
-            return finish_early_authorized_read(&server_ctx, envelope, bucket, key, version_id).await;
+            return finish_early_authorized_read(envelope, bucket, key, version_id, source_generation);
         }
         authorize_head_object(&server_ctx, envelope, bucket, key, version_id).await
     }
@@ -80,15 +81,15 @@ impl Served for dto::GetObject {
         let bucket = input.bucket.as_str();
         let key = input.key.as_str();
         let version_id = input.version_id.as_deref();
-        if request
+        if let Some(source_generation) = request
             .context()
             .transport_extensions()
             .get::<EarlyAuthHandoff>()
-            .is_some_and(|handoff| {
+            .and_then(|handoff| {
                 handoff.take_authorized_read(Arc::as_ptr(&server_ctx) as usize, Self::NAME, bucket, key, version_id)
             })
         {
-            return finish_early_authorized_read(&server_ctx, envelope, bucket, key, version_id).await;
+            return finish_early_authorized_read(envelope, bucket, key, version_id, source_generation);
         }
         authorize_get_object(&server_ctx, envelope, bucket, key, version_id).await
     }
