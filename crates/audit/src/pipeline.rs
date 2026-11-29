@@ -480,17 +480,17 @@ impl AuditRuntimeFacade {
                                 "audit replay retry budget exhausted, entry stays queued and retries"
                             );
                         }
-                        ReplayEvent::UnreadableEntry { key, error, target } => {
-                            warn!(
+                        ReplayEvent::UnreadableEntry { key, target, .. } => {
+                            error!(
                                 event = EVENT_AUDIT_REPLAY_DROPPED,
                                 component = LOG_COMPONENT_AUDIT,
                                 subsystem = LOG_SUBSYSTEM_PIPELINE,
                                 target_id = %target.id(),
                                 replay_key = %key,
-                                error = %error,
                                 reason = "unreadable_entry",
                                 "audit replay delivery"
                             );
+                            observability::record_target_failure();
                         }
                     }
                 })
