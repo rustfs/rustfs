@@ -941,7 +941,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[derive(Default)]
-    struct CaptureEarlyEnvelope(std::sync::OnceLock<Uri>);
+    struct CaptureEarlyEnvelope(std::sync::Mutex<Vec<(Uri, http::HeaderValue)>>);
 
     impl Authorizer for CaptureEarlyEnvelope {
         fn authorize_route<'a>(
@@ -966,7 +966,10 @@ mod tests {
                     .query()
                     .is_none()
             );
-            self.0.set(prepared.envelope.uri().clone()).unwrap();
+            self.0
+                .lock()
+                .unwrap()
+                .push((prepared.envelope.uri().clone(), prepared.envelope.headers()[http::header::HOST].clone()));
             Box::pin(async { Decision::Deny })
         }
 
@@ -1003,14 +1006,34 @@ mod tests {
             async move { Ok::<_, Infallible>(service.call_bytes(request).await.map(|_| ())) }
         });
         let target = "/photos//a%20b%2Bc.jpg?versionId=first%2B";
-        let request = http::Request::get(target)
-            .header("host", "localhost")
-            .header("x-original-uri", "/unrelated")
-            .body(bytes::Bytes::new())
-            .unwrap();
-        let response = S3StackService::new(s3).oneshot(request).await.unwrap();
-        assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
-        assert_eq!(probe.0.get(), Some(&target.parse::<Uri>().unwrap()));
+        let service = S3StackService::new(s3);
+        let absolute = format!("https://localhost:9001{target}");
+        for (version, uri, header, expected_host) in [
+            (http::Version::HTTP_11, target, Some("localhost"), "localhost"),
+            (http::Version::HTTP_2, absolute.as_str(), None, "localhost:9001"),
+            (http::Version::HTTP_3, absolute.as_str(), None, "localhost:9001"),
+        ] {
+            let mut request = http::Request::get(uri)
+                .version(version)
+                .header("x-original-uri", "/unrelated");
+            if let Some(host) = header {
+                request = request.header(http::header::HOST, host);
+            }
+            let response = service
+                .clone()
+                .oneshot(request.body(bytes::Bytes::new()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+            let (received, host) = probe
+                .0
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("early authorization received the request");
+            assert_eq!(received, target.parse::<Uri>().unwrap());
+            assert_eq!(host, expected_host);
+        }
     }
 
     #[test]

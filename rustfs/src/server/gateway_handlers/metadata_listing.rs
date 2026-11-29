@@ -92,22 +92,22 @@ impl Listings {
     /// metric count, and the listing.
     async fn serve<O: Listing>(&self, request: Req<O>) -> HandlerResult<O> {
         let mut envelope = access::admit(&self.server_ctx, request.context())
-                .await
-            .map_err(handler_error);?
+            .await
+            .map_err(handler_error)?;
         let bucket = request
             .context()
             .bucket()
-            .ok_or_else(|| handler_error( s3_error!(InternalError, "the listing names no bucket")))?
+            .ok_or_else(|| handler_error(s3_error!(InternalError, "the listing names no bucket")))?
             .as_str()
             .to_owned();
         let authorized = metadata_listing::authorize(&mut envelope, O::LISTING, &bucket).await;
         let deferred = request.sse().deferred_refusal().map(|refusal| refusal.error().clone());
         super::authorized_then(authorized, deferred, || {
-           record_s3_op(O::METRIC);
-           async move { 
+            record_s3_op(O::METRIC);
+            async move {
                 let body = metadata_listing::answer(&envelope, O::LISTING, bucket).await?;
                 Ok(Resp::new(AdminResponse::bytes("application/xml", body)))
-        }
+            }
         })
         .await
     }
