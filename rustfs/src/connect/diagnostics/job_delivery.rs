@@ -37,7 +37,7 @@ use crate::connect::report_upload::ReportUploadClient;
 use crate::connect::telemetry::{TelemetryDelivery, TelemetryTransport};
 
 const PROTOCOL_VERSION: &str = "v1";
-const MAX_EXECUTABLE_BYTES: u64 = 2_147_483_648;
+const MAX_EXECUTABLE_BYTES: u64 = 8_589_934_592;
 const INITIAL_DELIVERY_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_DELIVERY_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
@@ -408,9 +408,13 @@ pub(super) async fn executable_provenance() -> Result<ProfileProvenance, &'stati
 
 fn hash_current_executable() -> Result<String, ()> {
     let path = std::env::current_exe().map_err(|_| ())?;
+    hash_executable_file(&path, MAX_EXECUTABLE_BYTES)
+}
+
+fn hash_executable_file(path: &Path, max_bytes: u64) -> Result<String, ()> {
     let mut file = File::open(path).map_err(|_| ())?;
     let metadata = file.metadata().map_err(|_| ())?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_EXECUTABLE_BYTES {
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > max_bytes {
         return Err(());
     }
     let mut hasher = Sha256::new();
@@ -422,7 +426,7 @@ fn hash_current_executable() -> Result<String, ()> {
             break;
         }
         total = total.checked_add(u64::try_from(read).map_err(|_| ())?).ok_or(())?;
-        if total > MAX_EXECUTABLE_BYTES {
+        if total > max_bytes {
             return Err(());
         }
         hasher.update(&buffer[..read]);
@@ -450,7 +454,7 @@ fn enabled_build_features() -> Vec<String> {
         (cfg!(feature = "metrics-gpu"), "metrics-gpu"),
         (cfg!(feature = "offline-enrollment-e2e-root"), "offline-enrollment-e2e-root"),
         (cfg!(feature = "pyroscope"), "pyroscope"),
-        (cfg!(feature = "rio-v2"), "rio-v2"),
+        (cfg!(feature = "m-compatible"), "m-compatible"),
         (cfg!(feature = "sftp"), "sftp"),
         (cfg!(feature = "swift"), "swift"),
         (cfg!(feature = "tracing-chunk-debug"), "tracing-chunk-debug"),
@@ -825,5 +829,23 @@ mod tests {
         store.save(&job_id, &JobState::Active).expect("active state");
         fs::set_permissions(store.path(&job_id), fs::Permissions::from_mode(0o640)).expect("permissions");
         assert!(store.load(&job_id).is_err());
+    }
+
+    #[tokio::test]
+    async fn executable_provenance_and_size_boundaries_hold() {
+        let provenance = executable_provenance().await.expect("current test binary provenance");
+        assert_eq!(provenance.executable_sha256().len(), 64);
+
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let empty = temporary.path().join("empty.bin");
+        fs::write(&empty, b"").expect("write empty file");
+        assert!(hash_executable_file(&empty, 16).is_err());
+
+        let exact = temporary.path().join("exact.bin");
+        fs::write(&exact, b"0123456789abcdef").expect("write exact-limit file");
+        let digest = hash_executable_file(&exact, 16).expect("exact max_bytes file must hash");
+        assert_eq!(digest.len(), 64);
+        assert!(hash_executable_file(&exact, 15).is_err());
+        assert!(hash_executable_file(temporary.path(), MAX_EXECUTABLE_BYTES).is_err());
     }
 }

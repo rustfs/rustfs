@@ -71,9 +71,7 @@ pub(crate) use super::storage_api::object_usecase::concurrency::{
 #[cfg(test)]
 use super::storage_api::object_usecase::contract::http::HTTPPreconditions;
 use super::storage_api::object_usecase::contract::namespace::NamespaceLocking;
-#[cfg(test)]
-use super::storage_api::object_usecase::contract::object::ObjectIO as _;
-use super::storage_api::object_usecase::contract::object::{ListOperations as _, ObjectOperations as _};
+use super::storage_api::object_usecase::contract::object::{ListOperations as _, ObjectIO as _, ObjectOperations as _};
 use super::storage_api::object_usecase::contract::range::HTTPRangeSpec;
 use super::storage_api::object_usecase::data_usage::{
     quota_object_size, record_bucket_delete_marker_memory, record_bucket_object_delete_memory,
@@ -128,10 +126,10 @@ pub(crate) use super::storage_api::object_usecase::{
 };
 use super::storage_api::object_usecase::{ECStore, OldCurrentSize};
 use super::storage_api::object_usecase::{
-    RFC1123, check_preconditions, parse_object_lock_legal_hold_native, parse_object_lock_retention_native,
-    parse_part_number_i32_to_usize, remove_object_lock_metadata_for_copy, strip_managed_encryption_metadata,
-    validate_bucket_exists, validate_new_object_key, validate_object_key, validate_sse_headers_for_read,
-    validate_sse_headers_for_write, validate_ssec_for_read,
+    RFC1123, check_preconditions, check_preconditions_with_etag, parse_object_lock_legal_hold_native,
+    parse_object_lock_retention_native, parse_part_number_i32_to_usize, remove_object_lock_metadata_for_copy,
+    strip_managed_encryption_metadata, validate_bucket_exists, validate_new_object_key, validate_object_key,
+    validate_sse_headers_for_read, validate_sse_headers_for_write, validate_ssec_for_read,
 };
 use crate::app::runtime_sources::{
     AppContext, current_app_context, current_notify_interface_for_context, current_object_data_cache_for_context,
@@ -226,6 +224,16 @@ mod head;
 pub(crate) use head::ResponseEtag;
 pub(crate) use head::{HeadObjectFields, HeadObjectOutputFacts};
 mod internal_put;
+mod managed;
+mod managed_maintenance;
+#[cfg(test)]
+pub(crate) use managed::tests::{managed_request_fixture, managed_request_fixture_with_encryption};
+pub(crate) use managed::{ManagedEncryption, ManagedMultipartUpload, ManagedObjectContext, ManagedObjectError};
+pub(crate) use managed_maintenance::{
+    ManagedDeleteOutcome, ManagedMaintenanceAdmission, ManagedMaintenanceAuditContext, ManagedMaintenanceAuthorizer,
+    ManagedMaintenanceContext, ManagedMaintenanceIdentityRef, ManagedMaintenancePreparationPurpose, ManagedRetiredObject,
+    ManagedRetirementDeletePermit, ManagedRetirementDeletePermitParts,
+};
 mod native_body;
 mod on_demand_migration_put;
 pub(crate) mod post_body;
@@ -241,6 +249,7 @@ pub(crate) mod shared;
 mod test_support;
 mod veeam_sosapi;
 
+pub(crate) use self::copy::open_prepared_copy_reader;
 #[cfg(test)]
 pub(crate) use self::delete::*;
 pub(crate) use self::extract::*;
@@ -403,6 +412,6 @@ impl DefaultObjectUsecase {
             let _ = context.object_store();
         }
 
-        crate::app::select_object::execute_select_object_content(envelope, input).await
+        Box::pin(crate::app::select_object::execute_select_object_content(envelope, input)).await
     }
 }
