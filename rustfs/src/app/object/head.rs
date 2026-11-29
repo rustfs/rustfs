@@ -491,14 +491,15 @@ impl DefaultObjectUsecase {
             bucket,
             key,
             version_id,
-            part_number,
+            part_number: raw_part_number,
             range,
-            ..
-        } = input.clone();
+            sse_customer_key,
+            sse_customer_key_md5,
+        } = input;
         // Validate object key
         validate_object_key(&key, "HEAD")?;
         // Parse part number from Option<i32> to Option<usize> with validation
-        let part_number: Option<usize> = parse_part_number_i32_to_usize(part_number, "HEAD")?;
+        let part_number: Option<usize> = parse_part_number_i32_to_usize(raw_part_number, "HEAD")?;
 
         let rs = range.map(byte_range_to_http_range_spec).transpose()?;
 
@@ -527,7 +528,7 @@ impl DefaultObjectUsecase {
             return result;
         }
 
-        let mut opts: ObjectOptions = get_opts(&bucket, &key, version_id, part_number, req.headers())
+        let mut opts: ObjectOptions = get_opts(&bucket, &key, version_id.clone(), part_number, req.headers())
             .await
             .map_err(ApiError::from)?;
         if is_lockless_cache_bucket(&bucket) {
@@ -568,13 +569,13 @@ impl DefaultObjectUsecase {
                             &bucket,
                             &key,
                             &opts,
-                            input.part_number,
+                            raw_part_number,
                         ))
                         .await
                     {
                         let response = read_answer(&bucket, req.method(), req.headers(), output).await;
                         let result = Ok(response);
-                        complete_read(helper.version_id(input.version_id.clone().unwrap_or_default()), &result);
+                        complete_read(helper.version_id(version_id.unwrap_or_default()), &result);
                         return result;
                     }
                     if let Some(miss) = odm_miss
@@ -629,7 +630,7 @@ impl DefaultObjectUsecase {
 
             // Validate SSE-C: if the object was encrypted with a customer-provided key,
             // the caller must supply the matching key even for HEAD requests (per S3 spec).
-            validate_ssec_for_read(&info.user_defined, input.sse_customer_key.as_ref(), input.sse_customer_key_md5.as_ref())?;
+            validate_ssec_for_read(&info.user_defined, sse_customer_key.as_ref(), sse_customer_key_md5.as_ref())?;
         }
 
         // The ETag this response carries is the one the conditions are compared
@@ -657,14 +658,14 @@ impl DefaultObjectUsecase {
             ApiError::from(e)
         })?;
 
-        let metadata_map = info.user_defined.clone();
+        let metadata_map = &info.user_defined;
         let HeadSseResponseFields {
             server_side_encryption,
             sse_customer_algorithm,
             sse_customer_key_md5,
             sse_kms_key_id,
-        } = head_sse_response_fields(&metadata_map, input.sse_customer_key_md5.as_ref());
-        let storage_class = response_storage_class_name(&info, &metadata_map);
+        } = head_sse_response_fields(metadata_map, sse_customer_key_md5.as_ref());
+        let storage_class = response_storage_class_name(&info, metadata_map);
         // checksum: classify once; additional algorithms (XXHash3/64/128, SHA-512, MD5)
         // land in `extra` and are emitted as raw headers below (s3s has no typed field).
         let ResponseChecksums {
@@ -717,10 +718,7 @@ impl DefaultObjectUsecase {
             website_redirect_location,
             expires: expires.map(Into::into),
             last_modified,
-            metadata: filter_object_metadata(&metadata_map)
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
+            metadata: filter_object_metadata(metadata_map).unwrap_or_default().into_iter().collect(),
             version_id: s3_response_version_id(info.version_id),
             server_side_encryption,
             sse_customer_algorithm,
@@ -745,11 +743,11 @@ impl DefaultObjectUsecase {
             etag: response_etag.as_deref().map(ResponseEtag::from_stored),
         };
 
-        let version_id = input.version_id.clone().unwrap_or_default();
+        let has_version_id = version_id.is_some();
         if let Some(event_info) = event_info {
             helper = helper.object(event_info);
         }
-        helper = helper.version_id(version_id);
+        helper = helper.version_id(version_id.unwrap_or_default());
 
         // NOTE ON CORS:
         // Bucket-level CORS headers are intentionally applied only for object retrieval
@@ -770,7 +768,7 @@ impl DefaultObjectUsecase {
 
         // Add x-amz-tagging-count header if object has tags
         // Per S3 API spec, this header should be present in HEAD object response when tags exist
-        let tagging_action = if input.version_id.is_some() {
+        let tagging_action = if has_version_id {
             S3Action::GetObjectVersionTaggingAction
         } else {
             S3Action::GetObjectTaggingAction
@@ -859,7 +857,7 @@ impl DefaultObjectUsecase {
             response.headers.insert(header_name, header_value);
         }
         if info.replication_status != ReplicationStatusType::Empty
-            && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_BUCKET_REPLICATION_STATUS.to_ascii_lowercase().as_bytes())
+            && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_BUCKET_REPLICATION_STATUS.as_bytes())
             && let Ok(header_value) = HeaderValue::from_str(info.replication_status.as_str())
         {
             response.headers.insert(header_name, header_value);

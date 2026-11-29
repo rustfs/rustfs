@@ -3518,8 +3518,8 @@ mod tests {
                     ("no_proxy", Some("127.0.0.1,localhost")),
                 ],
                 async {
-                    let plugin_state = get_policy_plugin_state();
-                    let previous = plugin_state.swap(Arc::new(PolicyPluginState::Disabled));
+                    let previous = IamSys::<StsTestMockStore>::policy_plugin_state().await;
+                    get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
                     let result = std::panic::AssertUnwindSafe(async {
                         let store = StsTestMockStore::new(true);
                         let iam = IamSys::new(IamCache::new(store).await.expect("initialize Vector IAM fixture"));
@@ -3527,7 +3527,7 @@ mod tests {
                     })
                     .catch_unwind()
                     .await;
-                    plugin_state.store(previous);
+                    get_policy_plugin_state().store(Arc::new(previous));
                     if let Err(payload) = result {
                         std::panic::resume_unwind(payload);
                     }

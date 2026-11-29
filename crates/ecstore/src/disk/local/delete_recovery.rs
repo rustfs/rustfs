@@ -329,49 +329,67 @@ pub(in crate::disk) fn generation(mut canonical: FileInfo) -> Result<crate::disk
     // Only schema-declared string fields and the inline presence marker are
     // aliases here. Unknown suffixes and opaque binary fields stay distinct.
     use rustfs_utils::http::metadata_compat as compat;
-    for suffix in [
-        compat::SUFFIX_INLINE_DATA,
-        compat::SUFFIX_COMPRESSION,
-        compat::SUFFIX_COMPRESSION_SIZE,
-        compat::SUFFIX_ACTUAL_SIZE,
-        compat::SUFFIX_ACTUAL_OBJECT_SIZE,
-        compat::SUFFIX_ACTUAL_OBJECT_SIZE_CAP,
-        compat::SUFFIX_TRANSITION_STATUS,
-        compat::SUFFIX_TRANSITIONED_OBJECTNAME,
-        compat::SUFFIX_TRANSITION_TIER,
-        compat::SUFFIX_TRANSITIONED_VERSION_STATE,
-        compat::SUFFIX_TRANSITION_TIER_DESTINATION_ID,
-        compat::SUFFIX_PURGESTATUS,
-        compat::SUFFIX_REPLICA_STATUS,
-        compat::SUFFIX_REPLICATION_STATUS,
-        compat::SUFFIX_REPLICA_TIMESTAMP,
-        compat::SUFFIX_REPLICATION_TIMESTAMP,
-        compat::SUFFIX_TAGGING_TIMESTAMP,
-        compat::SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP,
-        compat::SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP,
-    ] {
-        if canonical.metadata.is_empty() {
-            break;
-        }
-        if !compat::contains_key_str(&canonical.metadata, suffix) {
-            continue;
-        }
-        // Identity compares persisted bytes, including a consistently empty field.
-        // Conflicting aliases still cannot identify a unique generation.
-        let rustfs_key = compat::internal_key_rustfs(suffix);
-        let minio_key = format!("{}{suffix}", compat::MINIO_INTERNAL_PREFIX);
-        let mut value = None;
-        for (key, candidate) in &canonical.metadata {
-            if !key.eq_ignore_ascii_case(&rustfs_key) && !key.eq_ignore_ascii_case(&minio_key) {
-                continue;
+    if canonical.metadata.keys().any(|k| compat::is_internal_key(k)) {
+        for suffix in [
+            compat::SUFFIX_INLINE_DATA,
+            compat::SUFFIX_COMPRESSION,
+            compat::SUFFIX_COMPRESSION_SIZE,
+            compat::SUFFIX_ACTUAL_SIZE,
+            compat::SUFFIX_ACTUAL_OBJECT_SIZE,
+            compat::SUFFIX_ACTUAL_OBJECT_SIZE_CAP,
+            compat::SUFFIX_TRANSITION_STATUS,
+            compat::SUFFIX_TRANSITIONED_OBJECTNAME,
+            compat::SUFFIX_TRANSITION_TIER,
+            compat::SUFFIX_TRANSITIONED_VERSION_STATE,
+            compat::SUFFIX_TRANSITION_TIER_DESTINATION_ID,
+            compat::SUFFIX_PURGESTATUS,
+            compat::SUFFIX_REPLICA_STATUS,
+            compat::SUFFIX_REPLICATION_STATUS,
+            compat::SUFFIX_REPLICA_TIMESTAMP,
+            compat::SUFFIX_REPLICATION_TIMESTAMP,
+            compat::SUFFIX_TAGGING_TIMESTAMP,
+            compat::SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP,
+            compat::SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP,
+        ] {
+            // Identity compares persisted bytes, including a consistently empty field.
+            // Conflicting aliases still cannot identify a unique generation.
+            let mut value = None;
+            let mut exact_rustfs = false;
+            let mut exact_minio = false;
+            for (key, candidate) in &canonical.metadata {
+                let is_rustfs = key.len() == compat::RUSTFS_INTERNAL_PREFIX.len() + suffix.len()
+                    && compat::starts_with_ignore_ascii_case(key, compat::RUSTFS_INTERNAL_PREFIX)
+                    && key.as_bytes()[compat::RUSTFS_INTERNAL_PREFIX.len()..].eq_ignore_ascii_case(suffix.as_bytes());
+                let is_minio = !is_rustfs
+                    && key.len() == compat::MINIO_INTERNAL_PREFIX.len() + suffix.len()
+                    && compat::starts_with_ignore_ascii_case(key, compat::MINIO_INTERNAL_PREFIX)
+                    && key.as_bytes()[compat::MINIO_INTERNAL_PREFIX.len()..].eq_ignore_ascii_case(suffix.as_bytes());
+                if !is_rustfs && !is_minio {
+                    continue;
+                }
+                if value.is_some_and(|current: &String| current != candidate) {
+                    return Err(DiskError::FileCorrupt);
+                }
+                value = Some(candidate);
+                if is_rustfs
+                    && key.starts_with(compat::RUSTFS_INTERNAL_PREFIX)
+                    && &key[compat::RUSTFS_INTERNAL_PREFIX.len()..] == suffix
+                {
+                    exact_rustfs = true;
+                } else if is_minio
+                    && key.starts_with(compat::MINIO_INTERNAL_PREFIX)
+                    && &key[compat::MINIO_INTERNAL_PREFIX.len()..] == suffix
+                {
+                    exact_minio = true;
+                }
             }
-            if value.is_some_and(|current: &String| current != candidate) {
-                return Err(DiskError::FileCorrupt);
+            if let Some(value) = value
+                && !(exact_rustfs && exact_minio && !matches!(suffix, compat::SUFFIX_COMPRESSION | compat::SUFFIX_ACTUAL_SIZE))
+            {
+                let value = value.clone();
+                compat::insert_str(&mut canonical.metadata, suffix, value);
             }
-            value = Some(candidate);
         }
-        let value = value.ok_or(DiskError::FileCorrupt)?.clone();
-        compat::insert_str(&mut canonical.metadata, suffix, value);
     }
     fn sort_json_in_place(value: &mut serde_json::Value) {
         match value {
@@ -2367,12 +2385,23 @@ impl LocalDisk {
                     .await?
             }
         };
-        let surviving: HashSet<_> = plan
-            .versions
-            .iter()
-            .map(|version| (version.header.version_id, std::mem::discriminant(&version.header.version_type)))
-            .collect();
-        deleted_headers.retain(|header| !surviving.contains(header));
+        if !plan.versions.is_empty() {
+            if plan.versions.len() <= 8 {
+                deleted_headers.retain(|header| {
+                    !plan
+                        .versions
+                        .iter()
+                        .any(|v| (v.header.version_id, std::mem::discriminant(&v.header.version_type)) == *header)
+                });
+            } else {
+                let surviving: HashSet<_> = plan
+                    .versions
+                    .iter()
+                    .map(|version| (version.header.version_id, std::mem::discriminant(&version.header.version_type)))
+                    .collect();
+                deleted_headers.retain(|header| !surviving.contains(header));
+            }
+        }
         let deleted_versions = deleted_headers.into_iter().map(|(id, _)| id.unwrap_or_default()).collect();
         let requests = requests
             .iter()
@@ -3286,12 +3315,23 @@ impl LocalDisk {
                             check_path_length(old_path.to_string_lossy().as_ref())?;
                             old_path_to_verify = Some(old_path);
                         }
-                        let surviving: HashSet<_> = meta
-                            .versions
-                            .iter()
-                            .map(|v| (v.header.version_id, std::mem::discriminant(&v.header.version_type)))
-                            .collect();
-                        deleted_headers.retain(|header| !surviving.contains(header));
+                        if !meta.versions.is_empty() {
+                            if meta.versions.len() <= 8 {
+                                deleted_headers.retain(|header| {
+                                    !meta
+                                        .versions
+                                        .iter()
+                                        .any(|v| (v.header.version_id, std::mem::discriminant(&v.header.version_type)) == *header)
+                                });
+                            } else {
+                                let surviving: HashSet<_> = meta
+                                    .versions
+                                    .iter()
+                                    .map(|v| (v.header.version_id, std::mem::discriminant(&v.header.version_type)))
+                                    .collect();
+                                deleted_headers.retain(|header| !surviving.contains(header));
+                            }
+                        }
                         let deleted_versions = deleted_headers.into_iter().map(|(id, _)| id.unwrap_or_default()).collect();
                         let target = (!meta.versions.is_empty()).then(|| meta.marshal_msg()).transpose()?;
                         let DeleteObjectDirScanOutcome {

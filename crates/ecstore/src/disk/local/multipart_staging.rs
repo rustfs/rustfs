@@ -563,7 +563,6 @@ impl LocalDisk {
             cleaned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fresh_source_head: None,
         };
-        let canonical_metadata = self.io_get_object_path(RUSTFS_META_MULTIPART_BUCKET, &format!("{source_path}/xl.meta"))?;
         let source_object = self.io_get_object_path(RUSTFS_META_MULTIPART_BUCKET, source_path)?;
         let private_object = staging.io_path.clone();
         let base = self.io_root().to_path_buf();
@@ -581,6 +580,10 @@ impl LocalDisk {
             let (raw, source, from_active_cache) = if let Some((raw, source)) = cached_head {
                 (raw, source, true)
             } else {
+                let canonical_metadata = source_object.join(crate::disk::STORAGE_FORMAT_FILE);
+                if std::fs::symlink_metadata(&canonical_metadata).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    return Err(std::io::Error::from(DiskError::InvalidPath));
+                }
                 let raw = os::read_multipart_source_metadata(&canonical_metadata, &base, &publication_root).map_err(|error| {
                     // A retired source has no authority for this delayed completion.
                     // Preserve confinement and other I/O failures as their real errors.
