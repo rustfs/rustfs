@@ -253,8 +253,8 @@ jobs:
         (github.event_name == 'workflow_dispatch' &&
           (github.event.inputs.profile == 'smoke' || github.event.inputs.profile == 'both'))
       )
-    # Runs prebuilt binary on matching self-hosted runner architecture.
-    runs-on: sm-standard-4
+    # Runs only the downloaded prebuilt binary on matching Ubuntu 24.04 x86_64; needs no Cargo cache or self-hosted disk.
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -362,8 +362,8 @@ jobs:
       inputs.mode == '' && (github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' &&
         (github.event.inputs.profile == 'nightly' || github.event.inputs.profile == 'both')))
-    # Runs prebuilt binary on matching self-hosted runner architecture.
-    runs-on: sm-standard-4
+    # Runs only the downloaded prebuilt binary on matching Ubuntu 24.04 x86_64; needs no Cargo cache or self-hosted disk.
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false

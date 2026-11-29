@@ -80,15 +80,8 @@ jobs:
       # unattended in any clone that enables it.
       MINIO_ROOT_USER: rustfsodminterop
       MINIO_ROOT_PASSWORD: rustfsodminteropsecret
-      RUSTFS_ODM_INTEROP_PROVIDER: minio
-      RUSTFS_ODM_INTEROP_ENDPOINT: http://127.0.0.1:9100
-      RUSTFS_ODM_INTEROP_REGION: auto
-      RUSTFS_ODM_INTEROP_BUCKET: odm-interop-source
-      RUSTFS_ODM_INTEROP_PATH_STYLE: path
-      RUSTFS_ODM_INTEROP_ACCESS_KEY: rustfsodminterop
-      RUSTFS_ODM_INTEROP_SECRET_KEY: rustfsodminteropsecret
-      RUSTFS_ODM_INTEROP_BACKFILL_OBJECTS: "5000"
-      RUSTFS_ODM_INTEROP_REPORT_DIR: ${{ github.workspace }}/artifacts/odm-interop/minio/cases
+      MINIO_INTEROP_ENDPOINT: http://127.0.0.1:9100
+      MINIO_INTEROP_BUCKET: odm-interop-source
       NEXTEST_LISTING: ${{ github.workspace }}/artifacts/odm-interop/minio/selection.json
     steps:
       - name: Checkout repository
@@ -99,8 +92,8 @@ jobs:
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
-          cache-shared-key: ci-odm-interop
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-shared-key: ci-e2e-distributed-hosted
+          cache-save-if: 'false'
           install-build-packaging-tools: 'false'
 
       - name: Start MinIO source
@@ -131,8 +124,8 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ env.MINIO_ROOT_PASSWORD }}
           AWS_DEFAULT_REGION: us-east-1
         run: |
-          aws --endpoint-url "${RUSTFS_ODM_INTEROP_ENDPOINT}" \
-            s3api create-bucket --bucket "${RUSTFS_ODM_INTEROP_BUCKET}"
+          aws --endpoint-url "${MINIO_INTEROP_ENDPOINT}" \
+            s3api create-bucket --bucket "${MINIO_INTEROP_BUCKET}"
 
       - name: Build the RustFS binary under test
         run: python3 scripts/e2e_binary.py build --bins
@@ -147,6 +140,16 @@ jobs:
 
       - name: Run the interop cases against MinIO
         env:
+          # Scoped to the runtime step so RUSTFS_* does not alter rust-cache's key hash.
+          RUSTFS_ODM_INTEROP_PROVIDER: minio
+          RUSTFS_ODM_INTEROP_ENDPOINT: ${{ env.MINIO_INTEROP_ENDPOINT }}
+          RUSTFS_ODM_INTEROP_REGION: auto
+          RUSTFS_ODM_INTEROP_BUCKET: ${{ env.MINIO_INTEROP_BUCKET }}
+          RUSTFS_ODM_INTEROP_PATH_STYLE: path
+          RUSTFS_ODM_INTEROP_ACCESS_KEY: ${{ env.MINIO_ROOT_USER }}
+          RUSTFS_ODM_INTEROP_SECRET_KEY: ${{ env.MINIO_ROOT_PASSWORD }}
+          RUSTFS_ODM_INTEROP_BACKFILL_OBJECTS: "5000"
+          RUSTFS_ODM_INTEROP_REPORT_DIR: ${{ github.workspace }}/artifacts/odm-interop/minio/cases
           RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/rustfs-e2e-logs
         run: python3 scripts/e2e_binary.py run -- cargo nextest run --profile e2e-odm-interop -p e2e_test --no-tests=fail
 
@@ -155,7 +158,7 @@ jobs:
         uses: ./.github/actions/odm-interop-report
         with:
           provider: minio
-          cases-dir: ${{ env.RUSTFS_ODM_INTEROP_REPORT_DIR }}
+          cases-dir: ${{ github.workspace }}/artifacts/odm-interop/minio/cases
           junit: target/nextest/e2e-odm-interop/junit.xml
           output: artifacts/odm-interop/minio/report.json
 
@@ -204,14 +207,6 @@ jobs:
             secret_prefix: GCS_HMAC
             path_style: virtual
     env:
-      RUSTFS_ODM_INTEROP_PROVIDER: ${{ matrix.provider }}
-      RUSTFS_ODM_INTEROP_PATH_STYLE: ${{ matrix.path_style }}
-      RUSTFS_ODM_INTEROP_ENDPOINT: ${{ secrets[format('ODM_INTEROP_{0}_ENDPOINT', matrix.secret_prefix)] }}
-      RUSTFS_ODM_INTEROP_REGION: ${{ secrets[format('ODM_INTEROP_{0}_REGION', matrix.secret_prefix)] }}
-      RUSTFS_ODM_INTEROP_BUCKET: ${{ secrets[format('ODM_INTEROP_{0}_BUCKET', matrix.secret_prefix)] }}
-      RUSTFS_ODM_INTEROP_ACCESS_KEY: ${{ secrets[format('ODM_INTEROP_{0}_ACCESS_KEY_ID', matrix.secret_prefix)] }}
-      RUSTFS_ODM_INTEROP_SECRET_KEY: ${{ secrets[format('ODM_INTEROP_{0}_SECRET_ACCESS_KEY', matrix.secret_prefix)] }}
-      RUSTFS_ODM_INTEROP_REPORT_DIR: ${{ github.workspace }}/artifacts/odm-interop/${{ matrix.provider }}/cases
       NEXTEST_LISTING: ${{ github.workspace }}/artifacts/odm-interop/${{ matrix.provider }}/selection.json
     steps:
       # Absent secrets are the normal state, not a failure: the lane reports
@@ -220,13 +215,19 @@ jobs:
       # secret's existence.
       - name: Check for provider credentials
         id: credentials
+        env:
+          ODM_ENDPOINT: ${{ secrets[format('ODM_INTEROP_{0}_ENDPOINT', matrix.secret_prefix)] }}
+          ODM_REGION: ${{ secrets[format('ODM_INTEROP_{0}_REGION', matrix.secret_prefix)] }}
+          ODM_BUCKET: ${{ secrets[format('ODM_INTEROP_{0}_BUCKET', matrix.secret_prefix)] }}
+          ODM_ACCESS_KEY: ${{ secrets[format('ODM_INTEROP_{0}_ACCESS_KEY_ID', matrix.secret_prefix)] }}
+          ODM_SECRET_KEY: ${{ secrets[format('ODM_INTEROP_{0}_SECRET_ACCESS_KEY', matrix.secret_prefix)] }}
         run: |
           set -euo pipefail
-          if [ -z "${RUSTFS_ODM_INTEROP_ENDPOINT}" ] \
-            || [ -z "${RUSTFS_ODM_INTEROP_REGION}" ] \
-            || [ -z "${RUSTFS_ODM_INTEROP_BUCKET}" ] \
-            || [ -z "${RUSTFS_ODM_INTEROP_ACCESS_KEY}" ] \
-            || [ -z "${RUSTFS_ODM_INTEROP_SECRET_KEY}" ]; then
+          if [ -z "${ODM_ENDPOINT}" ] \
+            || [ -z "${ODM_REGION}" ] \
+            || [ -z "${ODM_BUCKET}" ] \
+            || [ -z "${ODM_ACCESS_KEY}" ] \
+            || [ -z "${ODM_SECRET_KEY}" ]; then
             echo "present=false" >> "$GITHUB_OUTPUT"
             {
               echo "### On-demand migration interop: \`${{ matrix.provider }}\`"
@@ -250,7 +251,7 @@ jobs:
         if: steps.credentials.outputs.present == 'true'
         uses: ./.github/actions/setup
         with:
-          cache-shared-key: ci-odm-interop
+          cache-shared-key: ci-e2e-distributed-hosted
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
 
@@ -276,6 +277,15 @@ jobs:
 
       - name: Run the three-case minimum
         if: steps.credentials.outputs.present == 'true'
+        env:
+          RUSTFS_ODM_INTEROP_PROVIDER: ${{ matrix.provider }}
+          RUSTFS_ODM_INTEROP_PATH_STYLE: ${{ matrix.path_style }}
+          RUSTFS_ODM_INTEROP_ENDPOINT: ${{ secrets[format('ODM_INTEROP_{0}_ENDPOINT', matrix.secret_prefix)] }}
+          RUSTFS_ODM_INTEROP_REGION: ${{ secrets[format('ODM_INTEROP_{0}_REGION', matrix.secret_prefix)] }}
+          RUSTFS_ODM_INTEROP_BUCKET: ${{ secrets[format('ODM_INTEROP_{0}_BUCKET', matrix.secret_prefix)] }}
+          RUSTFS_ODM_INTEROP_ACCESS_KEY: ${{ secrets[format('ODM_INTEROP_{0}_ACCESS_KEY_ID', matrix.secret_prefix)] }}
+          RUSTFS_ODM_INTEROP_SECRET_KEY: ${{ secrets[format('ODM_INTEROP_{0}_SECRET_ACCESS_KEY', matrix.secret_prefix)] }}
+          RUSTFS_ODM_INTEROP_REPORT_DIR: ${{ github.workspace }}/artifacts/odm-interop/${{ matrix.provider }}/cases
         run: |
           python3 scripts/e2e_binary.py run -- cargo nextest run --profile e2e-odm-interop -p e2e_test \
             -E "${CLOUD_CASE_FILTER}" --no-tests=fail
@@ -285,7 +295,7 @@ jobs:
         uses: ./.github/actions/odm-interop-report
         with:
           provider: ${{ matrix.provider }}
-          cases-dir: ${{ env.RUSTFS_ODM_INTEROP_REPORT_DIR }}
+          cases-dir: ${{ github.workspace }}/artifacts/odm-interop/${{ matrix.provider }}/cases
           junit: target/nextest/e2e-odm-interop/junit.xml
           output: artifacts/odm-interop/${{ matrix.provider }}/report.json
 

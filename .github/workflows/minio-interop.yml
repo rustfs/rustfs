@@ -57,6 +57,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 jobs:
   minio-interop:
     name: MinIO interop (EC + SSE read parity)
@@ -65,8 +69,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      # Fixed 32-byte test KMS key baked into the fixture lab; not a secret.
-      RUSTFS_MINIO_STATIC_KMS_KEY_B64: IyqsU3kMFloCNup4BsZtf/rmfHVcTgznO2F25CkEH1g=
       # Single definition of "the interop tests", shared by the guard step and
       # the run step so the two cannot drift apart.
       #
@@ -91,10 +93,14 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-minio-interop
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-shared-key: ci-e2e-distributed-hosted
+          cache-save-if: 'false'
 
       - name: Generate real MinIO fixtures via Docker
+        env:
+          # Fixed 32-byte test KMS key baked into the fixture lab; not a secret.
+          # Kept at step level so RUSTFS_* does not alter the rust-cache key hash.
+          RUSTFS_MINIO_STATIC_KMS_KEY_B64: IyqsU3kMFloCNup4BsZtf/rmfHVcTgznO2F25CkEH1g=
         run: bash crates/rio-v2/tests/minio_fixture_lab/capture_via_docker.sh
 
       # `binary(...)` at least dies loudly when nothing matches, but `test(...)`
@@ -122,6 +128,8 @@ jobs:
           fi
 
       - name: Run MinIO interop reader tests
+        env:
+          RUSTFS_MINIO_STATIC_KMS_KEY_B64: IyqsU3kMFloCNup4BsZtf/rmfHVcTgznO2F25CkEH1g=
         run: |
           cargo nextest run --run-ignored ignored-only --no-tests=fail \
             -p "$INTEROP_PACKAGE" --features "$INTEROP_FEATURES" \
