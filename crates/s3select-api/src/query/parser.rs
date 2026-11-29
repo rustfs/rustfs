@@ -14,11 +14,12 @@
 
 use std::{
     collections::VecDeque,
+    ops::ControlFlow,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use datafusion::sql::sqlparser::{
-    ast::Expr,
+    ast::{Expr, Statement, visit_expressions},
     dialect::Dialect,
     keywords::Keyword,
     parser::{Parser as SqlParser, ParserError},
@@ -121,6 +122,18 @@ pub fn validate_set_operator_budget(tokens: &[Token]) -> Result<(), ParserError>
         }
     }
     Ok(())
+}
+
+/// Rejects dotted identifiers that sqlparser builds outside its recursion budget.
+pub fn validate_compound_identifier_depth(statement: &Statement) -> Result<(), ParserError> {
+    visit_expressions(statement, |expr| match expr {
+        Expr::CompoundIdentifier(parts) if parts.len() > MAX_SELECT_FIELD_ACCESS_DEPTH => {
+            ControlFlow::Break(ParserError::RecursionLimitExceeded)
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .break_value()
+    .map_or(Ok(()), Err)
 }
 
 pub trait Parser {

@@ -24,7 +24,7 @@ use rustfs_s3select_api::{
     QueryError,
     query::{
         ast::ExtStatement,
-        parser::{Parser as RustFsParser, validate_set_operator_budget},
+        parser::{Parser as RustFsParser, validate_compound_identifier_depth, validate_set_operator_budget},
     },
 };
 
@@ -108,7 +108,9 @@ impl<'a> ExtParser<'a> {
 
     /// Parse a new expression
     fn parse_statement(&mut self) -> Result<ExtStatement> {
-        Ok(ExtStatement::SqlStatement(Box::new(self.parser.parse_statement()?)))
+        let statement = self.parser.parse_statement()?;
+        validate_compound_identifier_depth(&statement)?;
+        Ok(ExtStatement::SqlStatement(Box::new(statement)))
     }
 
     // Report unexpected token
