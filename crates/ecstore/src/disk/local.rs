@@ -38945,6 +38945,29 @@ mod test {
         eprintln!("SKIP {name}: io_uring unavailable (restricted environment)");
     }
 
+    /// Waits until native reads have retired and `memory` reports exactly
+    /// `used` bytes, returning whether that happened within the deadline.
+    ///
+    /// The driver thread counts a read out of `in_flight` before it drops the
+    /// completed entry, and that entry's owner still holds the read's memory
+    /// receipt. `in_flight == 0` therefore does not mean the receipt has been
+    /// refunded yet. Callers assert the exact figure afterwards, so a timeout
+    /// reports the retained bytes instead of a bare deadline.
+    #[cfg(target_os = "linux")]
+    async fn uring_memory_settled(
+        backend: &UringBackend,
+        memory: &crate::disk::io_admission::BackgroundMemoryBudget,
+        used: u64,
+    ) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while backend.driver.stats().in_flight != 0 || memory.snapshot().used != used {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn uring_open_job_retains_resources_after_cancellation() {
@@ -39261,22 +39284,23 @@ mod test {
                 } else {
                     8192
                 };
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while backend.driver.stats().in_flight != 0 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("native completion retired");
                 let expected = u64::try_from(expected).expect("test capacity");
+                // Chunked reads: the last chunk's owner may still hold its
+                // receipt on top of the assembled result.
+                let retired = uring_memory_settled(&backend, &memory, expected).await;
                 assert_eq!(memory.snapshot().used, expected, "padding remains in the returned allocation");
+                assert!(retired, "native completion retired");
                 let slice = bytes.slice(3..7);
                 drop(bytes);
                 memory.set_sampled_limit(0, Duration::ZERO);
                 assert_eq!(slice.as_ref(), &content[20..24]);
                 assert_eq!(memory.snapshot().used, expected);
                 drop(slice);
+                // Single-operation reads: the owner shares the returned
+                // allocation's receipt, so it is refunded when both are gone.
+                let retired = uring_memory_settled(&backend, &memory, 0).await;
                 assert_eq!(memory.snapshot().used, 0);
+                assert!(retired, "native owner retired");
 
                 // The descriptor cache still reports the original length, so
                 // this failure reaches the native read and returns short data.
@@ -39379,14 +39403,9 @@ mod test {
             assert_eq!(bytes.as_ref(), &[41; 8192]);
             assert_eq!(backend.driver.stats().submitted, submitted + 2);
             drop(bytes);
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while backend.driver.stats().in_flight != 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("native completion retired");
+            let retired = uring_memory_settled(&backend, &memory, 0).await;
             assert_eq!(memory.snapshot().used, 0);
+            assert!(retired, "native completion retired");
             println!("URING_MEMORY_DENIAL_OK");
         });
     }
