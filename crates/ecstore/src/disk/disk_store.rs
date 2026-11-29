@@ -1902,6 +1902,15 @@ impl LocalDiskWrapper {
         self.health.runtime_state()
     }
 
+    pub(crate) fn is_faulty(&self) -> bool {
+        self.health.is_faulty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_recovery_success_for_test(&self) -> bool {
+        self.health.mark_recovery_success(&self.disk.endpoint(), "test_probe")
+    }
+
     pub fn offline_duration_secs(&self) -> Option<u64> {
         self.health.offline_duration().map(|duration| duration.as_secs())
     }
@@ -2465,7 +2474,22 @@ impl LocalDiskWrapper {
     }
 
     pub(crate) fn has_clean_active_multipart_source(&self, upload_or_part_path: &str, part_path: bool) -> bool {
-        self.disk.has_clean_active_multipart_source(upload_or_part_path, part_path)
+        !self.health.is_faulty()
+            && !self.retired.is_cancelled()
+            && self.disk.has_clean_active_multipart_source(upload_or_part_path, part_path)
+    }
+
+    pub(crate) fn has_active_multipart_source_matching(
+        &self,
+        upload_path: &str,
+        expected_data_dir: Option<uuid::Uuid>,
+        expected_mod_time: Option<::time::OffsetDateTime>,
+    ) -> bool {
+        !self.health.is_faulty()
+            && !self.retired.is_cancelled()
+            && self
+                .disk
+                .has_active_multipart_source_matching(upload_path, expected_data_dir, expected_mod_time)
     }
 
     pub(crate) async fn try_publish_prepared_delete_local(
@@ -2976,7 +3000,7 @@ impl DiskAPI for LocalDiskWrapper {
     async fn is_online(&self) -> bool {
         // A matching format does not make a handle usable while its I/O gate is faulty.
         // Reconnect must renew it even if its old recovery monitor has stopped.
-        if self.health.is_faulty() {
+        if self.is_faulty() {
             return false;
         }
         let Ok(Some(disk_id)) = self.get_disk_id().await else {

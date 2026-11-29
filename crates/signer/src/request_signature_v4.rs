@@ -12,12 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bytes::BytesMut;
 use http::HeaderMap;
 use http::Uri;
 use http::request;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
 use std::sync::LazyLock;
 use time::{OffsetDateTime, macros::format_description};
 use tracing::warn;
@@ -28,7 +26,7 @@ use super::utils::{HostAddrError, sign_v4_trim_all, try_get_host_addr};
 use rustfs_utils::crypto::{hex, hex_sha256, hmac_sha256};
 
 const SIGNING_KEY_CACHE_CAPACITY: usize = 1024;
-type SigningKeyCacheKey = ([u8; 32], String, String, String);
+type SigningKeyCacheKey = ([u8; 32], String, [u8; 8], String);
 
 // Keep the cache bounded and avoid retaining raw secret access keys.
 static SIGNING_KEY_CACHE: LazyLock<std::sync::Mutex<HashMap<SigningKeyCacheKey, [u8; 32]>>> =
@@ -80,11 +78,26 @@ fn fail<B>(request: request::Request<B>, error: SignV4Error) -> SignOutcome<B> {
     Err(Box::new(SignFailure { request, error }))
 }
 
+#[inline]
+fn format_yyyymmdd_bytes(t: OffsetDateTime) -> [u8; 8] {
+    let year = t.year().unsigned_abs();
+    let month = u8::from(t.month());
+    let day = t.day();
+    [
+        b'0' + ((year / 1000) % 10) as u8,
+        b'0' + ((year / 100) % 10) as u8,
+        b'0' + ((year / 10) % 10) as u8,
+        b'0' + (year % 10) as u8,
+        b'0' + (month / 10) % 10,
+        b'0' + month % 10,
+        b'0' + (day / 10) % 10,
+        b'0' + day % 10,
+    ]
+}
+
+#[cfg(test)]
 fn format_yyyymmdd(t: OffsetDateTime) -> String {
-    let mut value = String::with_capacity(8);
-    // Build YYYYMMDD directly from date components to avoid formatter fallbacks.
-    let _ = write!(value, "{:04}{:02}{:02}", t.year(), u8::from(t.month()), t.day());
-    value
+    String::from_utf8(format_yyyymmdd_bytes(t).to_vec()).expect("ASCII date digits are valid UTF-8")
 }
 
 fn format_amz_datetime(t: OffsetDateTime) -> SignResult<String> {
@@ -94,11 +107,11 @@ fn format_amz_datetime(t: OffsetDateTime) -> SignResult<String> {
 }
 
 pub fn get_signing_key(secret: &str, loc: &str, t: OffsetDateTime, service_type: &str) -> [u8; 32] {
-    let date_value = format_yyyymmdd(t);
+    let date_bytes = format_yyyymmdd_bytes(t);
     let cache_key = (
         hmac_sha256(b"rustfs-signing-key-cache", secret),
         loc.to_string(),
-        date_value.clone(),
+        date_bytes,
         service_type.to_string(),
     );
 
@@ -110,9 +123,10 @@ pub fn get_signing_key(secret: &str, loc: &str, t: OffsetDateTime, service_type:
     }
 
     // Cache miss: compute signing key
-    let mut s = "AWS4".to_string();
+    let mut s = String::with_capacity(4 + secret.len());
+    s.push_str("AWS4");
     s.push_str(secret);
-    let date = hmac_sha256(s.into_bytes(), date_value.into_bytes());
+    let date = hmac_sha256(s.as_bytes(), date_bytes);
     let location = hmac_sha256(date, loc);
     let service = hmac_sha256(location, service_type);
     let signing_key = hmac_sha256(service, "aws4_request");
@@ -135,8 +149,10 @@ pub fn get_signature(signing_key: [u8; 32], string_to_sign: &str) -> String {
 }
 
 pub fn get_scope(location: &str, t: OffsetDateTime, service_type: &str) -> String {
-    let mut ans = String::from("");
-    ans.push_str(format_yyyymmdd(t).as_str());
+    let date_bytes = format_yyyymmdd_bytes(t);
+    let date_str = std::str::from_utf8(&date_bytes).expect("ASCII date digits are valid UTF-8");
+    let mut ans = String::with_capacity(8 + 1 + location.len() + 1 + service_type.len() + "/aws4_request".len());
+    ans.push_str(date_str);
     ans.push('/');
     ans.push_str(location);
     ans.push('/');
@@ -146,10 +162,18 @@ pub fn get_scope(location: &str, t: OffsetDateTime, service_type: &str) -> Strin
 }
 
 fn get_credential(access_key_id: &str, location: &str, t: OffsetDateTime, service_type: &str) -> String {
-    let scope = get_scope(location, t, service_type);
-    let mut s = access_key_id.to_string();
+    let date_bytes = format_yyyymmdd_bytes(t);
+    let date_str = std::str::from_utf8(&date_bytes).expect("ASCII date digits are valid UTF-8");
+    let mut s =
+        String::with_capacity(access_key_id.len() + 1 + 8 + 1 + location.len() + 1 + service_type.len() + "/aws4_request".len());
+    s.push_str(access_key_id);
     s.push('/');
-    s.push_str(&scope);
+    s.push_str(date_str);
+    s.push('/');
+    s.push_str(location);
+    s.push('/');
+    s.push_str(service_type);
+    s.push_str("/aws4_request");
     s
 }
 
@@ -170,40 +194,38 @@ fn try_get_hashed_payload<B>(req: &request::Request<B>) -> SignResult<String> {
 /// The headers signed here carry credential material (`x-amz-security-token`, SSE-C keys),
 /// so neither the names nor the values may be written to any log sink.
 fn try_get_canonical_headers<B>(req: &request::Request<B>, ignored_headers: &HashSet<&'static str>) -> SignResult<String> {
-    let mut headers = Vec::<String>::new();
-    let mut vals = HashMap::<String, Vec<String>>::new();
-    for k in req.headers().keys() {
+    let req_headers = req.headers();
+    let mut headers = Vec::<String>::with_capacity(req_headers.keys_len() + 1);
+    let mut vals = HashMap::<String, Vec<String>>::with_capacity(req_headers.keys_len());
+    for k in req_headers.keys() {
         if ignored_headers.contains(k.as_str()) {
             continue;
         }
-        headers.push(k.as_str().to_lowercase());
-        let vv = req
-            .headers()
+        let key_lower = k.as_str().to_lowercase();
+        let vv = req_headers
             .get_all(k)
             .iter()
             .map(|e| {
-                let value = std::str::from_utf8(e.as_bytes()).map_err(|_| SignV4Error::InvalidHeaderValue {
-                    name: k.as_str().to_lowercase(),
-                })?;
+                let value =
+                    std::str::from_utf8(e.as_bytes()).map_err(|_| SignV4Error::InvalidHeaderValue { name: key_lower.clone() })?;
                 if value.chars().any(|ch| !ch.is_ascii() && ch.is_whitespace()) {
-                    return Err(SignV4Error::InvalidHeaderValue {
-                        name: k.as_str().to_lowercase(),
-                    });
+                    return Err(SignV4Error::InvalidHeaderValue { name: key_lower.clone() });
                 }
                 Ok(value.to_string())
             })
             .collect::<SignResult<Vec<String>>>()?;
-        vals.insert(k.as_str().to_lowercase(), vv);
+        headers.push(key_lower.clone());
+        vals.insert(key_lower, vv);
     }
-    if !header_exists("host", &headers) {
+    if !vals.contains_key("host") {
         headers.push("host".to_string());
     }
     headers.sort();
 
-    let mut buf = BytesMut::new();
+    let mut buf = String::with_capacity(headers.len() * 32);
     for k in headers {
-        let _ = buf.write_str(&k);
-        let _ = buf.write_char(':');
+        buf.push_str(&k);
+        buf.push(':');
         let k: &str = &k;
         match k {
             "host" => {
@@ -215,8 +237,8 @@ fn try_get_canonical_headers<B>(req: &request::Request<B>, ignored_headers: &Has
                         reason: "request uri has no host".to_string(),
                     },
                 })?;
-                let _ = buf.write_str(&host_addr);
-                let _ = buf.write_char('\n');
+                buf.push_str(&host_addr);
+                buf.push('\n');
             }
             _ => {
                 let Some(values) = vals.get(k) else {
@@ -224,15 +246,15 @@ fn try_get_canonical_headers<B>(req: &request::Request<B>, ignored_headers: &Has
                 };
                 for (idx, v) in values.iter().enumerate() {
                     if idx > 0 {
-                        let _ = buf.write_char(',');
+                        buf.push(',');
                     }
-                    let _ = buf.write_str(&sign_v4_trim_all(v));
+                    buf.push_str(&sign_v4_trim_all(v));
                 }
-                let _ = buf.write_char('\n');
+                buf.push('\n');
             }
         }
     }
-    String::from_utf8(buf.to_vec()).map_err(|err| SignV4Error::CanonicalUtf8 { reason: err.to_string() })
+    Ok(buf)
 }
 
 fn header_exists(key: &str, headers: &[String]) -> bool {

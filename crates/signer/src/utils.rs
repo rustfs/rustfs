@@ -61,8 +61,14 @@ fn uri_host_addr<B>(req: &request::Request<B>) -> Option<String> {
 }
 
 pub fn sign_v4_trim_all(input: &str) -> String {
-    let ss = input.split_whitespace().collect::<Vec<_>>();
-    ss.join(" ")
+    let mut out = String::with_capacity(input.len());
+    for (idx, word) in input.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 pub fn stable_sort_by_first<T>(v: &mut [(T, T)])

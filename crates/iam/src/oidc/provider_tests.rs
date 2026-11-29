@@ -672,6 +672,7 @@ async fn oidc_explicit_issuer_preserves_dns_policy_rejection() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn oidc_discovery_rejects_plaintext_http_for_non_loopback_hosts() {
     let config = build_mocked_oidc_provider_config("default", "http://idp.example.com/.well-known/openid-configuration");
     let http_client = ReqwestHttpClient::with_policy(OutboundPolicy::default());
