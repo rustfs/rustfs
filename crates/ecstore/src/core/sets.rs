@@ -742,7 +742,7 @@ impl Sets {
 impl BucketOperations for Sets {
     type Error = Error;
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
         for set in &self.disk_set {
             set.make_bucket(bucket, opts).await?;
@@ -750,7 +750,7 @@ impl BucketOperations for Sets {
 
         Ok(())
     }
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_bucket_info(&self, bucket: &str, opts: &BucketOptions) -> Result<BucketInfo> {
         let mut first_err = None;
         for set in &self.disk_set {
@@ -764,7 +764,7 @@ impl BucketOperations for Sets {
         Err(first_err.unwrap_or_else(|| StorageError::BucketNotFound(bucket.to_string())))
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn list_bucket(&self, opts: &BucketOptions) -> Result<Vec<BucketInfo>> {
         let mut buckets = HashMap::new();
         let mut first_err = None;
@@ -792,7 +792,7 @@ impl BucketOperations for Sets {
         Ok(buckets)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn delete_bucket(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
         for set in &self.disk_set {
             set.delete_bucket(bucket, opts).await?;
@@ -957,7 +957,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
         self.get_disks_by_key(object).put_object_metadata(bucket, object, opts).await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<String> {
         self.get_disks_by_key(object).get_object_tags(bucket, object, opts).await
     }
@@ -1005,7 +1005,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
     type MultipartInfo = MultipartInfo;
     type ListPartsInfo = ListPartsInfo;
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn list_multipart_uploads(
         &self,
         bucket: &str,
@@ -1111,7 +1111,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
             .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_multipart_info(
         &self,
         bucket: &str,
@@ -1334,7 +1334,7 @@ impl crate::storage_api_contracts::heal::HealOperations for Sets {
             .heal_object(bucket, object, version_id, opts)
             .await
     }
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_pool_and_set(&self, id: &str) -> Result<(Option<usize>, Option<usize>, Option<usize>)> {
         for (set_idx, set) in self.format.erasure.sets.iter().enumerate() {
             for (disk_idx, disk_id) in set.iter().enumerate() {
