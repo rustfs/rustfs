@@ -29,7 +29,8 @@ documentation = "https://docs.rs/rustfs-s3select-query/latest/rustfs_s3select_qu
 workspace = true
 
 [features]
-default = []
+default = ["parquet"]
+parquet = ["rustfs-s3select-api/parquet", "datafusion/parquet"]
 hotpath = [
     "hotpath/hotpath",
     "hotpath/tokio",
@@ -42,11 +43,11 @@ hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu", "rustfs-s3select-api/hotpath-cp
 
 [dependencies]
 hotpath.workspace = true
-rustfs-s3select-api = { workspace = true }
+rustfs-s3select-api = { workspace = true, default-features = false }
 async-trait.workspace = true
 bytes.workspace = true
 csv-core.workspace = true
-datafusion = { workspace = true, default-features = false, features = ["parquet", "recursive_protection", "sql"] }
+datafusion = { workspace = true, default-features = false, features = ["recursive_protection", "sql"] }
 derive_builder = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }

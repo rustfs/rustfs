@@ -950,6 +950,8 @@ impl ECStore {
                 disk.as_ref().is_some_and(|disk| match disk.as_ref() {
                     crate::disk::Disk::Local(wrapper) => wrapper.get_disk().usage_watch_binding.matches(&self.ctx.usage_watches),
                     crate::disk::Disk::Remote(_) => false,
+                    #[cfg(feature = "dst")]
+                    crate::disk::Disk::Sim(_) => false,
                 })
             });
         drop(local_disks);

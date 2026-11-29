@@ -301,6 +301,17 @@ fn rename_tail_heal_suppressed_for_e2e(bucket: &str, object: Option<&str>) -> bo
 }
 
 impl SetDisks {
+    #[cfg(feature = "dst")]
+    pub fn invalidate_metadata_cache_for_dst(&self) {
+        self.get_object_metadata_cache.invalidate_all();
+        for g in self.get_object_metadata_cache_generations.iter() {
+            g.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Ok(mut hc) = self.disk_health_cache.try_write() {
+            hc.clear();
+        }
+    }
+
     pub(super) async fn require_current_restore_operation_id(
         &self,
         bucket: &str,

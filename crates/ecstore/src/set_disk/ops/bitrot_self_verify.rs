@@ -139,6 +139,12 @@ impl WrittenBitrotShards<'_> {
                         let reader = local.read_file(RUSTFS_META_TMP_BUCKET, &path).await?;
                         coding::bitrot_verify(reader, encoded_size, target.logical_shard_size, algo, target.shard_size).await?;
                     }
+                    #[cfg(feature = "dst")]
+                    Disk::Sim(sim) => {
+                        let path = format!("{directory}/part.{number}");
+                        let reader = sim.read_file(RUSTFS_META_TMP_BUCKET, &path).await?;
+                        coding::bitrot_verify(reader, encoded_size, target.logical_shard_size, algo, target.shard_size).await?;
+                    }
                     Disk::Remote(peer) => {
                         let fi = staged_part_file_info(layout, index + 1, number, *part_size, target.shard_size)?;
                         let response = peer.verify_staged_part(directory, &fi, encoded_size).await?;

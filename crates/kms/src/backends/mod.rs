@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! KMS backend implementations
+#![cfg_attr(not(feature = "vault"), allow(dead_code))]
 
 use crate::error::{KmsError, Result};
 use crate::types::*;
@@ -25,11 +26,14 @@ pub mod aws;
 #[cfg(test)]
 mod contract_tests;
 pub mod local;
-#[cfg(test)]
+#[cfg(all(test, feature = "vault"))]
 pub(crate) mod scripted_vault;
 pub mod static_kms;
+#[cfg(feature = "vault")]
 pub mod vault;
+#[cfg(feature = "vault")]
 pub(crate) mod vault_credentials;
+#[cfg(feature = "vault")]
 pub mod vault_transit;
 
 /// Refuse a key identifier that cannot be used as a single path segment.
@@ -1000,6 +1004,7 @@ mod tests {
         insta::assert_json_snapshot!("local_backend_capabilities", capabilities_snapshot(backend.capabilities()));
     }
 
+    #[cfg(feature = "vault")]
     #[tokio::test]
     async fn vault_kv2_backend_capabilities_golden() {
         let config = KmsConfig::vault(
@@ -1015,6 +1020,7 @@ mod tests {
         insta::assert_json_snapshot!("vault_kv2_backend_capabilities", capabilities_snapshot(backend.capabilities()));
     }
 
+    #[cfg(feature = "vault")]
     #[tokio::test]
     async fn vault_transit_backend_capabilities_golden() {
         let config = KmsConfig::vault_transit(
