@@ -5281,8 +5281,13 @@ mod tests {
                 "x-amz-server-side-encryption-customer-key-md5",
                 HeaderValue::from_str(&key_md5).expect("customer key MD5 is a valid header"),
             );
-            if let Some((name, etag)) = condition {
-                headers.insert(name, HeaderValue::from_str(&format!("\"{etag}\"")).expect("condition header"));
+            if let Some((name, value)) = condition {
+                let value = if name == http::header::IF_MATCH || name == http::header::IF_NONE_MATCH {
+                    format!("\"{value}\"")
+                } else {
+                    value.to_owned()
+                };
+                headers.insert(name, HeaderValue::from_str(&value).expect("condition header"));
             }
             headers
         };
@@ -5342,6 +5347,31 @@ mod tests {
             get(Some((http::header::IF_NONE_MATCH, answered))).await.err(),
         ] {
             let not_modified = not_modified.expect("If-None-Match with the ETag HEAD answered with is a 304");
+            assert_eq!(not_modified.code(), &OwnedS3ErrorCode::NotModified);
+            assert_eq!(not_modified.headers().expect("304 validators")["etag"], quoted.as_str());
+        }
+
+        // A date condition names no ETag, and its 304 still carries the ETag
+        // HEAD answers with, not the stored form.
+        let last_modified = head(None)
+            .await
+            .expect("unconditional HEAD")
+            .output
+            .dto
+            .last_modified
+            .expect("HEAD answers with Last-Modified");
+        let http_date: &'static str = Box::leak(
+            time::OffsetDateTime::from_unix_timestamp(last_modified.secs())
+                .expect("Last-Modified is a valid time")
+                .format(&super::super::RFC1123)
+                .expect("HTTP date")
+                .into_boxed_str(),
+        );
+        for not_modified in [
+            head(Some((http::header::IF_MODIFIED_SINCE, http_date))).await.err(),
+            get(Some((http::header::IF_MODIFIED_SINCE, http_date))).await.err(),
+        ] {
+            let not_modified = not_modified.expect("If-Modified-Since with the Last-Modified HEAD answered with is a 304");
             assert_eq!(not_modified.code(), &OwnedS3ErrorCode::NotModified);
             assert_eq!(not_modified.headers().expect("304 validators")["etag"], quoted.as_str());
         }

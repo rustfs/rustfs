@@ -2616,11 +2616,10 @@ impl DefaultObjectUsecase {
             ));
         }
         // An ETag condition is compared with the ETag the response carries,
-        // the only one a client has seen for this object. Resolving it can
-        // cost a key unwrap, so a request that names no ETag skips it.
-        let names_etag = envelope.headers().contains_key(http::header::IF_MATCH)
-            || envelope.headers().contains_key(http::header::IF_NONE_MATCH);
-        let response_etag = if names_etag {
+        // the only one a client has seen for this object, and a 304 carries
+        // that ETag whichever condition produced it. Resolving it can cost a
+        // key unwrap, so an unconditional request skips it.
+        let response_etag = if has_read_preconditions(envelope.headers()) {
             crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref()).await
         } else {
             None
