@@ -295,24 +295,40 @@ impl SseKmsPrincipalExt for SseKmsPrincipal {
     }
 
     fn from_request<R: AuthorizationRequest + ?Sized>(req: &R) -> Option<Self> {
-        let req_info = req.req_info()?;
-        let cred = req_info.cred.as_ref();
-
-        let principal = SseKmsPrincipal::new(
-            cred.map(|cred| cred.access_key.clone()).unwrap_or_default(),
-            cred.and_then(|cred| cred.groups.clone()),
-            req_info.is_owner,
-            cred.map(|cred| cred.claims_or_empty().clone()).unwrap_or_default(),
-            cred.map(|cred| resource_free_condition_values(req, cred)).unwrap_or_default(),
-        );
-        let principal = match request_context_from_req(req) {
-            Some(context) => principal.with_request_id(&context.request_id),
-            None => principal,
-        };
         #[cfg(test)]
-        let principal = principal.with_test_hooks(req.test_extensions().get::<TestAuthorizationHooks>().cloned());
-        Some(principal)
+        let need_policy_context = true;
+        #[cfg(not(test))]
+        let need_policy_context = rustfs_sse::startup::key_policy_enforced();
+
+        from_request_with_policy_context(req, need_policy_context)
     }
+}
+
+fn from_request_with_policy_context<R: AuthorizationRequest + ?Sized>(
+    req: &R,
+    need_policy_context: bool,
+) -> Option<SseKmsPrincipal> {
+    let req_info = req.req_info()?;
+    let cred = req_info.cred.as_ref();
+
+    let principal = SseKmsPrincipal::new(
+        cred.map(|cred| cred.access_key.clone()).unwrap_or_default(),
+        cred.filter(|_| need_policy_context).and_then(|cred| cred.groups.clone()),
+        req_info.is_owner,
+        cred.filter(|_| need_policy_context)
+            .map(|cred| cred.claims_or_empty().clone())
+            .unwrap_or_default(),
+        cred.filter(|_| need_policy_context)
+            .map(|cred| resource_free_condition_values(req, cred))
+            .unwrap_or_default(),
+    );
+    let principal = match request_context_from_req(req) {
+        Some(context) => principal.with_request_id(&context.request_id),
+        None => principal,
+    };
+    #[cfg(test)]
+    let principal = principal.with_test_hooks(req.test_extensions().get::<TestAuthorizationHooks>().cloned());
+    Some(principal)
 }
 
 /// Managed SSE resolved from a bucket default encryption rule on a write path.
@@ -387,6 +403,9 @@ pub async fn authorize_sse_kms_object_read(
     principal: Option<&SseKmsPrincipal>,
     metadata: &HashMap<String, String>,
 ) -> Result<(), ApiError> {
+    if metadata.is_empty() {
+        return Ok(());
+    }
     let metadata = normalize_metadata_for_resolution(metadata)
         .map_err(|error| map_get_object_reader_error(StorageError::Io(std::io::Error::other(error))))?;
     Ok(rustfs_sse::authorize_sse_kms_object_read(&HOST, principal, &metadata).await?)
@@ -923,6 +942,41 @@ mod tests {
         assert!(principal.account().is_empty());
         assert!(principal.groups().is_none());
         assert!(principal.claims().is_empty());
+
+        let mut cred = rustfs_credentials::Credentials {
+            access_key: "alice".to_string(),
+            groups: Some(vec!["devs".to_string()]),
+            ..Default::default()
+        };
+        cred.claims = Some(HashMap::from([("dept".to_string(), serde_json::Value::from("storage"))]));
+        let mut auth_ext = http::Extensions::new();
+        auth_ext.insert(crate::storage::req_info::ReqInfo {
+            cred: Some(cred),
+            is_owner: false,
+            ..Default::default()
+        });
+        let auth_env = crate::app::RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method: http::Method::GET,
+                uri: http::Uri::from_static("/bucket/object"),
+                headers: http::HeaderMap::new(),
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            auth_ext,
+        );
+        let fast = super::from_request_with_policy_context(&auth_env, false).expect("fast principal");
+        assert_eq!(fast.account(), "alice");
+        assert!(fast.groups().is_none());
+        assert!(fast.claims().is_empty());
+        assert!(fast.conditions().is_empty());
+
+        let full = super::from_request_with_policy_context(&auth_env, true).expect("full principal");
+        assert_eq!(full.account(), "alice");
+        assert_eq!(full.groups().as_deref(), Some(&["devs".to_string()][..]));
+        assert_eq!(full.claims().get("dept"), Some(&serde_json::Value::from("storage")));
+        assert!(!full.conditions().is_empty());
     }
 
     /// The read path squeezes the S3 classification through ecstore's
