@@ -39,7 +39,6 @@ use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
 use rustfs_utils::http::AMZ_CONTENT_SHA256;
 use rustfs_utils::path::is_dir_object;
 use std::collections::HashMap;
-use std::sync::LazyLock;
 use tracing::error;
 use uuid::Uuid;
 
@@ -164,6 +163,34 @@ pub async fn del_opts(
     del_opts_with_versioning(bucket, object, vid, headers, metadata, &versioning_cfg, false)
 }
 
+const NIL_UUID_STR: &str = "00000000-0000-0000-0000-000000000000";
+
+fn normalize_trimmed_version_id(
+    bucket: &str,
+    object: &str,
+    vid: Option<String>,
+    log_invalid_del: bool,
+) -> Result<Option<String>> {
+    let Some(raw) = vid else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("null") {
+        return Ok(Some(NIL_UUID_STR.to_owned()));
+    }
+    if trimmed != NIL_UUID_STR && Uuid::parse_str(trimmed).is_err() {
+        if log_invalid_del {
+            error!("del_opts: invalid version id: {} error: invalid UUID format", trimmed);
+        }
+        return Err(StorageError::InvalidVersionID(bucket.to_owned(), object.to_owned(), trimmed.to_owned()));
+    }
+    if trimmed.len() == raw.len() {
+        Ok(Some(raw))
+    } else {
+        Ok(Some(trimmed.to_owned()))
+    }
+}
+
 /// Like [`del_opts`], but derives versioning state from an already-fetched
 /// configuration so batch callers (DeleteObjects) resolve the bucket's
 /// versioning once per request instead of once per key.
@@ -185,25 +212,9 @@ pub fn del_opts_with_versioning(
     };
     let synthetic_version_id = is_dir_object(object) && vid.is_none();
 
-    let vid = vid.map(|v| v.as_str().trim().to_owned());
-
     // Handle AWS S3 special case: "null" string represents null version ID
     // When VersionId='null' is specified, it means delete the object with null version ID
-    let vid = if let Some(ref id) = vid {
-        if id.eq_ignore_ascii_case("null") {
-            // Convert "null" to Uuid::nil() string representation
-            Some(Uuid::nil().to_string())
-        } else {
-            // Validate UUID format for other version IDs
-            if *id != Uuid::nil().to_string() && Uuid::parse_str(id.as_str()).is_err() {
-                error!("del_opts: invalid version id: {} error: invalid UUID format", id);
-                return Err(StorageError::InvalidVersionID(bucket.to_owned(), object.to_owned(), id.clone()));
-            }
-            Some(id.clone())
-        }
-    } else {
-        None
-    };
+    let vid = normalize_trimmed_version_id(bucket, object, vid, true)?;
 
     let mut opts = if replication_request_authorized {
         put_opts_from_headers_with_replication_authorization(headers, metadata, replication_request_authorized)
@@ -227,7 +238,7 @@ pub fn del_opts_with_versioning(
         }
     };
 
-    opts.version_id = synthetic_version_id.then(|| Uuid::nil().to_string()).or(vid);
+    opts.version_id = synthetic_version_id.then(|| NIL_UUID_STR.to_owned()).or(vid);
     opts.synthetic_version_id = synthetic_version_id;
     opts.version_suspended = version_suspended;
     opts.versioned = versioned;
@@ -254,30 +265,14 @@ pub async fn get_opts(
     let versioned = versioning_cfg.prefix_enabled(object);
     let version_suspended = versioning_cfg.prefix_suspended(object);
 
-    let vid = vid.map(|v| v.as_str().trim().to_owned());
-
-    let nil_uuid_str = Uuid::nil().to_string();
-
-    let vid = match vid {
-        Some(ref id) => {
-            if id.eq_ignore_ascii_case("null") {
-                Some(nil_uuid_str.clone())
-            } else {
-                if id.as_str() != nil_uuid_str.as_str() && Uuid::parse_str(id).is_err() {
-                    return Err(StorageError::InvalidVersionID(bucket.to_owned(), object.to_owned(), id.clone()));
-                }
-                Some(id.clone())
-            }
-        }
-        None => None,
-    };
+    let vid = normalize_trimmed_version_id(bucket, object, vid, false)?;
 
     let mut opts = get_default_opts(headers, HashMap::new(), false)
         .map_err(|err| StorageError::InvalidArgument(bucket.to_owned(), object.to_owned(), err.to_string()))?;
 
     opts.version_id = {
-        if is_dir_object(object) && vid.is_none() {
-            Some(nil_uuid_str)
+        if vid.is_none() && is_dir_object(object) {
+            Some(NIL_UUID_STR.to_owned())
         } else {
             vid
         }
@@ -401,28 +396,14 @@ pub async fn put_opts_with_replication_authorization(
     // (MinIO-compatible replication senders, including RustFS itself, put it
     // in the versionId query); normalize it to the internal nil-UUID
     // representation exactly like get_opts / del_opts do.
-    let vid = vid.map(|v| {
-        let id = v.as_str().trim();
-        if id.eq_ignore_ascii_case("null") {
-            Uuid::nil().to_string()
-        } else {
-            id.to_owned()
-        }
-    });
-
-    if let Some(ref id) = vid
-        && *id != Uuid::nil().to_string()
-        && let Err(_err) = Uuid::parse_str(id.as_str())
-    {
-        return Err(StorageError::InvalidVersionID(bucket.to_owned(), object.to_owned(), id.clone()));
-    }
+    let vid = normalize_trimmed_version_id(bucket, object, vid, false)?;
 
     let mut opts = put_opts_from_headers_with_replication_authorization(headers, metadata, replication_request_authorized)
         .map_err(|err| StorageError::InvalidArgument(bucket.to_owned(), object.to_owned(), err.to_string()))?;
 
     opts.version_id = {
-        if is_dir_object(object) && vid.is_none() {
-            Some(Uuid::nil().to_string())
+        if vid.is_none() && is_dir_object(object) {
+            Some(NIL_UUID_STR.to_owned())
         } else {
             vid
         }
@@ -739,16 +720,23 @@ pub fn extract_metadata_from_mime(headers: &HeaderMap<HeaderValue>, metadata: &m
 /// the value with "aws-chunked" stripped, or None if nothing remains.
 pub(crate) fn normalize_content_encoding_for_storage(value: &str) -> Option<String> {
     let trimmed = value.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("aws-chunked") {
         return None;
     }
-    let normalized: String = trimmed
+    if !trimmed.contains(',') {
+        return Some(trimmed.to_owned());
+    }
+    let mut normalized = String::with_capacity(trimmed.len());
+    for part in trimmed
         .split(',')
-        .map(|s| s.trim())
-        .filter(|s| !s.eq_ignore_ascii_case("aws-chunked"))
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("aws-chunked"))
+    {
+        if !normalized.is_empty() {
+            normalized.push_str(", ");
+        }
+        normalized.push_str(part);
+    }
     if normalized.is_empty() { None } else { Some(normalized) }
 }
 
@@ -772,24 +760,23 @@ const ARCHIVE_CONTENT_ENCODING_BLOCKED_SUFFIXES: &[&str] = &[
 const ARCHIVE_CONTENT_ENCODING_BLOCKED_CONTENT_TYPES: &[&str] =
     &["application/zip", "application/x-zip-compressed", "application/x-tar"];
 
+#[inline]
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    haystack.len() >= suffix.len() && haystack.as_bytes()[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 fn is_archive_object_name_for_content_encoding(object_name: &str) -> bool {
-    let object_name = object_name.to_ascii_lowercase();
     ARCHIVE_CONTENT_ENCODING_BLOCKED_SUFFIXES
         .iter()
-        .any(|suffix| object_name.ends_with(suffix))
+        .any(|suffix| ends_with_ignore_ascii_case(object_name, suffix))
 }
 
 fn is_archive_content_type_for_content_encoding(content_type: &str) -> bool {
-    let main_type = content_type
-        .split(';')
-        .next()
-        .unwrap_or(content_type)
-        .trim()
-        .to_ascii_lowercase();
+    let main_type = content_type.split(';').next().unwrap_or(content_type).trim();
 
     ARCHIVE_CONTENT_ENCODING_BLOCKED_CONTENT_TYPES
         .iter()
-        .any(|candidate| main_type == *candidate)
+        .any(|candidate| main_type.eq_ignore_ascii_case(candidate))
 }
 
 pub(crate) fn validate_archive_content_encoding(
@@ -907,15 +894,15 @@ pub fn extract_metadata_from_mime_with_object_name(
 
         for hd in SUPPORTED_HEADERS.iter() {
             if k.as_str() == *hd {
-                let raw = String::from_utf8_lossy(v.as_bytes()).to_string();
+                let raw = String::from_utf8_lossy(v.as_bytes());
                 if *hd == "content-encoding" {
                     if let Some(normalized) = normalize_content_encoding_for_storage(&raw) {
                         metadata.insert(k.to_string(), normalized);
                     }
                 } else {
-                    metadata.insert(k.to_string(), raw);
+                    metadata.insert(k.to_string(), raw.into_owned());
                 }
-                continue;
+                break;
             }
         }
     }
@@ -1022,24 +1009,22 @@ pub(crate) fn filter_object_metadata(metadata: &HashMap<String, String>) -> Opti
 
 /// Detects content type from object name based on file extension.
 pub(crate) fn detect_content_type_from_object_name(object_name: &str) -> String {
-    let lower_name = object_name.to_lowercase();
-
-    // Check for Parquet files specifically
-    if lower_name.ends_with(".parquet") {
+    // Check for Parquet files specifically without allocating a lowercase String copy.
+    if ends_with_ignore_ascii_case(object_name, ".parquet") {
         return "application/vnd.apache.parquet".to_owned();
     }
 
     // Special handling for other data formats that mime_guess doesn't know
-    if lower_name.ends_with(".avro") {
+    if ends_with_ignore_ascii_case(object_name, ".avro") {
         return "application/avro".to_owned();
     }
-    if lower_name.ends_with(".orc") {
+    if ends_with_ignore_ascii_case(object_name, ".orc") {
         return "application/orc".to_owned();
     }
-    if lower_name.ends_with(".feather") {
+    if ends_with_ignore_ascii_case(object_name, ".feather") {
         return "application/feather".to_owned();
     }
-    if lower_name.ends_with(".arrow") {
+    if ends_with_ignore_ascii_case(object_name, ".arrow") {
         return "application/arrow".to_owned();
     }
 
@@ -1048,23 +1033,21 @@ pub(crate) fn detect_content_type_from_object_name(object_name: &str) -> String 
 }
 
 /// List of supported headers.
-static SUPPORTED_HEADERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-    vec![
-        "content-type",
-        "cache-control",
-        "content-language",
-        "content-encoding",
-        "content-disposition",
-        "x-amz-storage-class",
-        "x-amz-tagging",
-        "expires",
-        "x-amz-replication-status",
-        // Object Lock headers - required for S3 Object Lock functionality
-        AMZ_OBJECT_LOCK_MODE_LOWER,
-        AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER,
-        AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER,
-    ]
-});
+const SUPPORTED_HEADERS: &[&str] = &[
+    "content-type",
+    "cache-control",
+    "content-language",
+    "content-encoding",
+    "content-disposition",
+    "x-amz-storage-class",
+    "x-amz-tagging",
+    "expires",
+    "x-amz-replication-status",
+    // Object Lock headers - required for S3 Object Lock functionality
+    AMZ_OBJECT_LOCK_MODE_LOWER,
+    AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER,
+    AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER,
+];
 
 /// Parse copy source range string in format "bytes=start-end"
 pub fn parse_copy_source_range(range_str: &str) -> S3Result<HTTPRangeSpec> {
@@ -1170,7 +1153,7 @@ fn skip_content_sha256_cksum_with_query(headers: &HeaderMap<HeaderValue>, query:
         return true;
     };
 
-    let value = header_value;
+    let value = header_value.as_ref();
 
     // If x-amz-content-sha256 is set and the value is not
     // 'UNSIGNED-PAYLOAD' we should validate the content sha256.
@@ -1217,51 +1200,51 @@ fn get_content_sha256_cksum_with_query(
         // For a presigned request we look at the query param for sha256.
         // X-Amz-Content-Sha256, if not set in presigned requests, checksum
         // will default to 'UNSIGNED-PAYLOAD'.
-        (UNSIGNED_PAYLOAD.to_string(), get_content_sha256_value(headers, query, true))
+        (UNSIGNED_PAYLOAD, get_content_sha256_value(headers, query, true))
     } else {
         // X-Amz-Content-Sha256, if not set in signed requests, checksum
         // will default to sha256([]byte("")).
         (
-            EMPTY_STRING_SHA256_HASH.to_string(),
+            EMPTY_STRING_SHA256_HASH,
             headers
                 .get(AMZ_CONTENT_SHA256)
-                .and_then(|v| v.to_str().ok().map(str::to_owned)),
+                .and_then(|v| v.to_str().ok().map(std::borrow::Cow::Borrowed)),
         )
     };
 
     // We found 'X-Amz-Content-Sha256' return the captured value.
     if let Some(header_value) = content_sha256 {
-        return header_value;
+        return header_value.into_owned();
     }
 
     // We couldn't find 'X-Amz-Content-Sha256'.
-    default_sha256_cksum
+    default_sha256_cksum.to_owned()
 }
 
-fn get_content_sha256_value(
-    headers: &HeaderMap<HeaderValue>,
-    query: Option<&str>,
+fn get_content_sha256_value<'a>(
+    headers: &'a HeaderMap<HeaderValue>,
+    query: Option<&'a str>,
     include_query_for_presigned: bool,
-) -> Option<String> {
+) -> Option<std::borrow::Cow<'a, str>> {
     if include_query_for_presigned && is_request_presigned_signature_v4_with_query(query) {
         return query
             .and_then(|q| {
                 url::form_urlencoded::parse(q.as_bytes())
                     .find(|(name, _)| name.eq_ignore_ascii_case("x-amz-content-sha256"))
-                    .map(|(_, value)| value.into_owned())
+                    .map(|(_, value)| value)
             })
             .or_else(|| {
                 headers
                     .get(AMZ_CONTENT_SHA256)
                     .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned)
+                    .map(std::borrow::Cow::Borrowed)
             });
     }
 
     headers
         .get(AMZ_CONTENT_SHA256)
         .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
+        .map(std::borrow::Cow::Borrowed)
 }
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -3300,5 +3283,42 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-amz-content-sha256", HeaderValue::from_static(PAYLOAD_SHA256));
         assert_eq!(super::get_content_sha256_with_query(&headers, None), None);
+    }
+
+    #[test]
+    fn test_normalize_trimmed_version_id_and_ascii_suffix_matching() {
+        assert_eq!(normalize_trimmed_version_id("b", "k", None, false).unwrap(), None);
+        assert_eq!(
+            normalize_trimmed_version_id("b", "k", Some("  NuLl  ".to_owned()), false)
+                .unwrap()
+                .as_deref(),
+            Some(NIL_UUID_STR)
+        );
+        let valid_uuid = Uuid::new_v4().to_string();
+        assert_eq!(
+            normalize_trimmed_version_id("b", "k", Some(valid_uuid.clone()), false)
+                .unwrap()
+                .as_deref(),
+            Some(valid_uuid.as_str())
+        );
+        assert_eq!(
+            normalize_trimmed_version_id("b", "k", Some(format!("  {valid_uuid} \t")), false)
+                .unwrap()
+                .as_deref(),
+            Some(valid_uuid.as_str())
+        );
+        match normalize_trimmed_version_id("b", "k", Some("  bad-version  ".to_owned()), false) {
+            Err(StorageError::InvalidVersionID(bucket, object, version)) => {
+                assert_eq!(bucket, "b");
+                assert_eq!(object, "k");
+                assert_eq!(version, "bad-version");
+            }
+            other => panic!("expected InvalidVersionID, got {other:?}"),
+        }
+        assert!(normalize_trimmed_version_id("b", "k", Some(String::new()), false).is_err());
+
+        assert!(!ends_with_ignore_ascii_case("a.par", ".parquet"));
+        assert!(ends_with_ignore_ascii_case("données/table.PARQUET", ".parquet"));
+        assert!(!ends_with_ignore_ascii_case("données/table.txt", ".parquet"));
     }
 }

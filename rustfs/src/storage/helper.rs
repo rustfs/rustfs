@@ -383,22 +383,7 @@ impl OperationHelper {
         let audit_enabled = audit_enabled || probe_enabled;
         #[cfg(test)]
         let notify_enabled = notify_enabled || (!audit_only && probe_enabled);
-        if audit_only && !audit_enabled {
-            // Nothing to record and no metric to bump: skip the path parsing below.
-            return Self::Disabled;
-        }
-
-        let path = req.uri.path().trim_start_matches('/');
-        let mut segs = path.splitn(2, '/');
-        let path_bucket = segs.next().unwrap_or("").to_string();
-        let path_object_key = segs.next().unwrap_or("").to_string();
-        let req_info = req.req_info;
-        let bucket = req_info
-            .and_then(|info| info.bucket.clone())
-            .filter(|value| !value.is_empty())
-            .unwrap_or(path_bucket);
-
-        // Fast path: when both chains are disabled, avoid audit/notify builder work.
+        // Fast path: when both chains are disabled, avoid path splitting and builder allocations.
         if !audit_enabled && !notify_enabled {
             return Self::Disabled;
         }
@@ -406,11 +391,17 @@ impl OperationHelper {
         if audit_enabled {
             counter!("rustfs_log_chain_audit_total").increment(1);
         }
-        // Parse path -> bucket/object
-        let object_key = req_info
-            .and_then(|info| info.object.clone())
+
+        let path = req.uri.path().trim_start_matches('/');
+        let mut segs = path.splitn(2, '/');
+        let path_bucket = segs.next().unwrap_or("");
+        let path_object_key = segs.next().unwrap_or("");
+        let req_info = req.req_info;
+        let bucket = req_info
+            .and_then(|info| info.bucket.as_deref())
             .filter(|value| !value.is_empty())
-            .unwrap_or(path_object_key);
+            .unwrap_or(path_bucket)
+            .to_owned();
 
         let trigger = op.as_str();
 
@@ -434,24 +425,28 @@ impl OperationHelper {
         let audit_builder =
             audit_enabled.then(|| request_audit_builder(req, event, trigger, api_builder.clone().build(), &request_id));
 
-        let event_object = ObjectInfo {
-            bucket: bucket.clone(),
-            name: object_key,
-            ..Default::default()
-        };
-
-        let mut req_params = extract_params_header(req.headers);
-        if let Some(principal_id) = req_info
-            .and_then(|info| info.cred.as_ref())
-            .map(|cred| cred.access_key.clone())
-            .filter(|value| !value.is_empty())
-        {
-            req_params.entry("principalId".to_string()).or_insert(principal_id);
-        }
-
         // initialize event builder
         // object is a placeholder that must be set later using the `object()` method.
         let event_builder = if notify_enabled {
+            let object_key = req_info
+                .and_then(|info| info.object.as_deref())
+                .filter(|value| !value.is_empty())
+                .unwrap_or(path_object_key)
+                .to_owned();
+            let event_object = ObjectInfo {
+                bucket: bucket.clone(),
+                name: object_key,
+                ..Default::default()
+            };
+            let mut req_params = extract_params_header(req.headers);
+            if let Some(principal_id) = req_info
+                .and_then(|info| info.cred.as_ref())
+                .map(|cred| cred.access_key.as_str())
+                .filter(|value| !value.is_empty())
+                && !req_params.contains_key("principalId")
+            {
+                req_params.insert("principalId".to_string(), principal_id.to_owned());
+            }
             let incarnation_id = req
                 .bucket_generation
                 .filter(|guard| guard.bucket == bucket)
