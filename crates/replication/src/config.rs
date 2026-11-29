@@ -763,7 +763,7 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
         // orders same-destination pairs is not transitive, and the standard
         // library sort panics on such inputs past its insertion-sort
         // threshold (backlog#2367 C-1).
-        rules.sort_by(|a, b| compare_actionable_rules(a, b));
+        rules.sort_by(compare_actionable_rules);
 
         rules
     }
