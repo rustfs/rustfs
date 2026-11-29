@@ -636,6 +636,7 @@ where
 /// Number of keys accumulated before the worker flushes a replay batch.
 const REPLAY_BATCH_SIZE: usize = 16;
 const REPLAY_STORAGE_RETRY_DELAY: Duration = Duration::from_secs(2);
+const REPLAY_SCAN_INTERVAL: Duration = Duration::from_millis(100);
 const EVENT_TARGET_REPLAY_QUEUE_ENTRY_RETAINED: &str = "target_replay_queue_entry_retained";
 const LOG_COMPONENT_TARGETS: &str = "targets";
 const LOG_SUBSYSTEM_REPLAY: &str = "replay";
@@ -643,20 +644,34 @@ const LOG_SUBSYSTEM_REPLAY: &str = "replay";
 struct DeferredEntry {
     retry_at: Instant,
     listed: bool,
+    reported: bool,
 }
 
 fn defer_replay_entry(
     deferred: &mut HashMap<Key, DeferredEntry>,
     key: &Key,
     target_id: impl FnOnce() -> TargetID,
-    reason: &'static str,
+    reason: Option<&'static str>,
 ) {
     let retry_at = Instant::now() + REPLAY_STORAGE_RETRY_DELAY;
-    if let Some(entry) = deferred.get_mut(key) {
+    let report = if let Some(entry) = deferred.get_mut(key) {
         entry.retry_at = retry_at;
         entry.listed = true;
+        let report = !entry.reported;
+        entry.reported |= reason.is_some();
+        report
     } else {
-        deferred.insert(key.clone(), DeferredEntry { retry_at, listed: true });
+        deferred.insert(
+            key.clone(),
+            DeferredEntry {
+                retry_at,
+                listed: true,
+                reported: reason.is_some(),
+            },
+        );
+        true
+    };
+    if let Some(reason) = reason.filter(|_| report) {
         tracing::error!(
             event = EVENT_TARGET_REPLAY_QUEUE_ENTRY_RETAINED,
             component = LOG_COMPONENT_TARGETS,
@@ -708,6 +723,7 @@ async fn stream_replay_worker<E>(
 
     let mut batch_keys = Vec::with_capacity(REPLAY_BATCH_SIZE);
     let mut deferred: HashMap<Key, DeferredEntry> = HashMap::new();
+    let mut postponed_scan: Option<(u64, Instant)> = None;
     let mut last_flush = tokio::time::Instant::now();
     // Seeded one interval back so the first eligible tick runs the removal. Near host boot the
     // seed is now and the first removal waits one interval.
@@ -745,14 +761,25 @@ async fn stream_replay_worker<E>(
             last_prune = tokio::time::Instant::now();
         }
 
+        let revision = if deferred.is_empty() { None } else { store.replay_revision() };
+        if let Some((listed_revision, retry_at)) = postponed_scan
+            && revision == Some(listed_revision)
+            && let Some(wait) = retry_at.checked_duration_since(Instant::now())
+            && !wait.is_zero()
+        {
+            if sleep_or_cancelled(REPLAY_SCAN_INTERVAL.min(wait), &mut cancel_rx).await {
+                return;
+            }
+            continue;
+        }
+
+        postponed_scan = None;
         let keys = store.list();
+        let mut earliest_retry = None;
+        let mut saw_ready_key = false;
         // An entry removed by another store user should not keep retry state alive.
         deferred.retain(|_, entry| std::mem::take(&mut entry.listed));
-        let scan_delay = if keys.is_empty() {
-            idle_sleep
-        } else {
-            Duration::from_millis(100)
-        };
+        let scan_delay = if keys.is_empty() { idle_sleep } else { REPLAY_SCAN_INTERVAL };
 
         for key in keys {
             if cancel_rx.try_recv().is_ok() {
@@ -774,9 +801,11 @@ async fn stream_replay_worker<E>(
             if let Some(entry) = deferred.get_mut(&key) {
                 entry.listed = true;
                 if Instant::now() < entry.retry_at {
+                    earliest_retry = Some(earliest_retry.map_or(entry.retry_at, |at: Instant| at.min(entry.retry_at)));
                     continue;
                 }
             }
+            saw_ready_key = true;
 
             // Partial batches carry across scans. Skip pending keys before reading their files.
             if batch_keys.contains(&key) {
@@ -823,6 +852,11 @@ async fn stream_replay_worker<E>(
             last_flush = tokio::time::Instant::now();
         }
 
+        // There is no batch to flush. Cheap revision checks still discover
+        // enqueues on the normal cadence, so older faults cannot delay new work.
+        if !saw_ready_key && batch_keys.is_empty() {
+            postponed_scan = revision.zip(earliest_retry);
+        }
         if sleep_or_cancelled(scan_delay, &mut cancel_rx).await {
             return;
         }
@@ -882,13 +916,23 @@ where
             let result = replay_attempt(store, target.as_ref(), key, retry_count == 0).await;
             drop(permit);
 
+            // Delivery errors from a reachable store end the storage incident,
+            // even if the target still needs to retry the send.
+            if !matches!(
+                &result,
+                Ok(QueueReplay::Missing | QueueReplay::ReadError(QueueReadError::Retained(_))) | Err(TargetError::Storage(_))
+            ) {
+                deferred.remove(key);
+            }
+
             match result {
                 Ok(QueueReplay::Missing) => {
-                    deferred.remove(key);
+                    // A missing path can reappear when an operator restores the
+                    // queue directory. Keep its slot and retry without an alarm.
+                    defer_replay_entry(deferred, key, || target.id(), None);
                     break;
                 }
                 Ok(QueueReplay::ReadError(QueueReadError::Removed(error))) => {
-                    deferred.remove(key);
                     target.record_final_failure();
                     hook(ReplayEvent::UnreadableEntry {
                         error,
@@ -904,11 +948,10 @@ where
                         StoreError::Io(_) => "read_io_error",
                         _ => "store_unavailable",
                     };
-                    defer_replay_entry(deferred, key, || target.id(), reason);
+                    defer_replay_entry(deferred, key, || target.id(), Some(reason));
                     break;
                 }
                 Ok(QueueReplay::Delivered) => {
-                    deferred.remove(key);
                     hook(ReplayEvent::Delivered {
                         key: key.clone(),
                         target: target.clone(),
@@ -953,11 +996,10 @@ where
                         break;
                     }
                     TargetError::Storage(_) => {
-                        defer_replay_entry(deferred, key, || target.id(), "dispatch_storage_error");
+                        defer_replay_entry(deferred, key, || target.id(), Some("dispatch_storage_error"));
                         break;
                     }
                     TargetError::Dropped(reason) => {
-                        deferred.remove(key);
                         hook(ReplayEvent::Dropped {
                             key: key.clone(),
                             reason,
@@ -1560,6 +1602,7 @@ mod tests {
             fail_del: Arc<std::sync::atomic::AtomicBool>,
             delete_attempts: Arc<Semaphore>,
             read_attempts: Arc<AtomicUsize>,
+            list_attempts: Arc<AtomicUsize>,
         }
 
         impl Store<QueuedPayload> for FailingFailedStore {
@@ -1601,7 +1644,11 @@ mod tests {
                 self.inner.delete()
             }
             fn list(&self) -> Vec<Self::Key> {
+                self.list_attempts.fetch_add(1, Ordering::SeqCst);
                 self.inner.list()
+            }
+            fn replay_revision(&self) -> Option<u64> {
+                self.inner.replay_revision()
             }
             fn len(&self) -> usize {
                 self.inner.len()
@@ -1731,12 +1778,14 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn raw_replay_reads_once_and_does_not_count_a_missing_entry_as_delivered() {
+        async fn raw_replay_reads_once_and_parks_a_missing_entry_until_retry_or_enqueue() {
             let dir = tempfile::tempdir().unwrap();
             let inner = QueueStore::<QueuedPayload>::new_with_compression(dir.path(), 4, ".test", true);
             inner.open().unwrap();
             let missing = seed_entry(&inner, "missing");
-            std::fs::remove_file(dir.path().join(missing.to_key_string())).unwrap();
+            let path = dir.path().join(missing.to_key_string());
+            let parked = dir.path().join("parked");
+            std::fs::rename(&path, &parked).unwrap();
             let healthy = seed_entry(&inner, "healthy");
             let store = FailingFailedStore {
                 inner: inner.clone(),
@@ -1744,6 +1793,7 @@ mod tests {
                 fail_del: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 delete_attempts: Arc::new(Semaphore::new(0)),
                 read_attempts: Arc::new(AtomicUsize::new(0)),
+                list_attempts: Arc::new(AtomicUsize::new(0)),
             };
             let mut target = ProgrammedTarget::new(None, inner.clone());
             target.raw_replay = true;
@@ -1773,9 +1823,56 @@ mod tests {
             assert_eq!(store.read_attempts.load(Ordering::SeqCst), 2, "one read for each listed key");
             assert_eq!(target.raw_sends.load(Ordering::SeqCst), 1);
             assert_eq!(target.send_calls.load(Ordering::SeqCst), 0);
-            assert_eq!(inner.list(), [missing]);
+            assert_eq!(inner.list().as_slice(), std::slice::from_ref(&missing));
+
+            // Allow one scan to recognize that only the deferred key remains.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let scans = store.list_attempts.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(store.list_attempts.load(Ordering::SeqCst), scans);
+            assert_eq!(store.read_attempts.load(Ordering::SeqCst), 2);
+
+            let new_event = seed_entry(&inner, "new");
+            let delivered = tokio::time::timeout(Duration::from_millis(350), delivered_rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(delivered, Some(new_event));
+            assert_eq!(store.read_attempts.load(Ordering::SeqCst), 3);
+
+            // Restoring the path does not change the index revision. Time alone
+            // must wake replay and let it deliver the original entry.
+            std::fs::rename(&parked, &path).unwrap();
+            let delivered = tokio::time::timeout(Duration::from_secs(2), delivered_rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(delivered, Some(missing));
+            assert_eq!(store.read_attempts.load(Ordering::SeqCst), 4);
+            assert!(inner.is_empty());
             cancel.send(()).await.unwrap();
             worker.await.unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_delivery_error_ends_the_previous_storage_incident() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = QueueStore::<QueuedPayload>::new_with_compression(dir.path(), 1, ".test", false);
+            store.open().unwrap();
+            let key = seed_entry(&store, "storage-recovered");
+            let target = Arc::new(ProgrammedTarget::new(
+                Some(TargetError::Network("delivery failed".to_string())),
+                store.clone(),
+            ));
+            let mut batch = vec![key.clone()];
+            let mut deferred = std::collections::HashMap::new();
+            super::super::defer_replay_entry(&mut deferred, &key, || target.id.clone(), Some("read_io_error"));
+            let hook: super::super::ReplayHook<String> = Arc::new(|_| Box::pin(async {}));
+            let (_cancel, mut cancel_rx) = mpsc::channel(1);
+
+            assert!(
+                !super::super::process_replay_batch(&store, &mut batch, &mut deferred, target, &hook, None, &mut cancel_rx).await
+            );
+            assert!(deferred.is_empty());
+            assert_eq!(store.list(), [key]);
         }
 
         #[test]
@@ -1793,6 +1890,7 @@ mod tests {
                 fail_del: fail_del.clone(),
                 delete_attempts: Arc::new(Semaphore::new(0)),
                 read_attempts: Arc::new(AtomicUsize::new(0)),
+                list_attempts: Arc::new(AtomicUsize::new(0)),
             };
 
             assert!(matches!(
@@ -2192,6 +2290,7 @@ mod tests {
                 fail_del: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 delete_attempts: Arc::new(Semaphore::new(0)),
                 read_attempts: Arc::new(AtomicUsize::new(0)),
+                list_attempts: Arc::new(AtomicUsize::new(0)),
             };
             // The target's terminal move writes through the rejecting failed handle, so the injected
             // failure is what the move hits.
@@ -2250,6 +2349,7 @@ mod tests {
                 fail_del: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 delete_attempts: Arc::new(Semaphore::new(0)),
                 read_attempts: Arc::new(AtomicUsize::new(0)),
+                list_attempts: Arc::new(AtomicUsize::new(0)),
             };
             let target = Arc::new(ProgrammedTarget::new(
                 Some(TargetError::JetStreamPublish {
@@ -2299,6 +2399,7 @@ mod tests {
                 fail_del: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 delete_attempts: Arc::new(Semaphore::new(0)),
                 read_attempts: Arc::new(AtomicUsize::new(0)),
+                list_attempts: Arc::new(AtomicUsize::new(0)),
             };
             let target = Arc::new(ProgrammedTarget::new(
                 Some(TargetError::JetStreamPublish {

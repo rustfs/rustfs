@@ -387,6 +387,15 @@ where
     /// Lists all keys in the store
     fn list(&self) -> Vec<Self::Key>;
 
+    /// Reports the revision of the indexed keys shared by this store's clones.
+    ///
+    /// Implementations returning a revision must advance it with each index
+    /// change. Replay may defer rebuilding an unchanged listing until its next
+    /// retry is due. External changes to file readability are retried on time.
+    fn replay_revision(&self) -> Option<u64> {
+        None
+    }
+
     /// Returns the number of items in the store
     fn len(&self) -> usize;
 
@@ -434,6 +443,7 @@ pub struct QueueStore<T> {
     file_ext: String,
     compress: bool,
     entries: Arc<RwLock<HashMap<String, u64>>>, // key -> persisted file bytes
+    replay_revision: Arc<AtomicU64>,
     pending_entries: Arc<AtomicU64>,
     /// Cached count of complete failed-store entries, shared across clones. Initialized by one
     /// directory read in open() and kept current by the failed-store write, the capacity trim, and
@@ -459,6 +469,7 @@ impl<T> Clone for QueueStore<T> {
             file_ext: self.file_ext.clone(),
             compress: self.compress,
             entries: Arc::clone(&self.entries),
+            replay_revision: Arc::clone(&self.replay_revision),
             pending_entries: Arc::clone(&self.pending_entries),
             failed_count: Arc::clone(&self.failed_count),
             failed_store_guard: Arc::clone(&self.failed_store_guard),
@@ -518,6 +529,7 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> QueueStore<T> {
             file_ext: file_ext.to_string(),
             compress,
             entries: Arc::new(RwLock::new(HashMap::with_capacity((entry_limit as usize).min(MAX_PREALLOC_CAPACITY)))),
+            replay_revision: Arc::new(AtomicU64::new(0)),
             pending_entries: Arc::new(AtomicU64::new(0)),
             failed_count: Arc::new(AtomicU64::new(0)),
             failed_store_guard: Arc::new(Mutex::new(())),
@@ -742,6 +754,7 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> QueueStore<T> {
             .write()
             .map_err(|_| StoreError::Internal("Failed to acquire write lock on entries".to_string()))?;
         entries.insert(key.to_key_string(), size);
+        self.replay_revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -918,6 +931,9 @@ where
             .map_err(|_| StoreError::Internal("Failed to acquire write lock on entries".to_string()))?;
         self.pending_entries.store(0, Ordering::SeqCst);
         let mut live_bytes = 0_u64;
+        // Even a failed reopen can change the index after this point. list()
+        // takes the same lock and therefore observes the completed mutation.
+        self.replay_revision.fetch_add(1, Ordering::Release);
         entries_map.clear();
         for entry in dir_entries {
             let entry = entry.map_err(|error| io_error_with_path(&self.directory, error))?;
@@ -1158,7 +1174,9 @@ where
             None
         };
         self.release_bytes(removed_current.unwrap_or_default() + removed_legacy.unwrap_or_default());
-        if removed_current.is_none() && removed_legacy.is_none() {
+        if removed_current.is_some() || removed_legacy.is_some() {
+            self.replay_revision.fetch_add(1, Ordering::Release);
+        } else {
             debug!(
                 event = EVENT_TARGET_STORE_STATE,
                 component = LOG_COMPONENT_TARGETS,
@@ -1196,6 +1214,7 @@ where
             Err(err) => return Err(StoreError::Io(err)),
         }
         entries.clear();
+        self.replay_revision.fetch_add(1, Ordering::Release);
         self.pending_entries.store(0, Ordering::SeqCst);
         self.failed_count.store(0, Ordering::SeqCst);
         self.failed_bytes.store(0, Ordering::SeqCst);
@@ -1234,6 +1253,10 @@ where
         entries_vec.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name).then_with(|| a.1.cmp(&b.1)));
 
         entries_vec.into_iter().map(|(key, _)| key).collect()
+    }
+
+    fn replay_revision(&self) -> Option<u64> {
+        Some(self.replay_revision.load(Ordering::Acquire))
     }
 
     fn len(&self) -> usize {
@@ -1429,6 +1452,29 @@ mod tests {
         sync::{Arc, Barrier},
         thread,
     };
+
+    #[test]
+    fn replay_revision_tracks_index_changes_across_clones() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::<String>::new_with_compression(dir.path(), 1, ".event", false);
+        let writer = store.clone();
+        let initial = store.replay_revision();
+        writer.open().unwrap();
+        let opened = store.replay_revision();
+        assert_ne!(opened, initial);
+
+        let key = writer.put_raw(b"event").unwrap();
+        let written = store.replay_revision();
+        assert_ne!(written, opened);
+        assert!(matches!(writer.put_raw(b"blocked"), Err(StoreError::LimitExceeded)));
+        assert_eq!(store.replay_revision(), written);
+
+        writer.del(&key).unwrap();
+        let removed = store.replay_revision();
+        assert_ne!(removed, written);
+        writer.delete().unwrap();
+        assert_ne!(store.replay_revision(), removed);
+    }
 
     #[test]
     fn raw_read_io_error_is_preserved() {
