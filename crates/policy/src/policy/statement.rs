@@ -67,13 +67,17 @@ fn build_resource(action: &Action, bucket: &str, object: &str, bucket_resource_o
         )
     ) && bucket_resource_only;
 
-    let mut resource = String::from(bucket);
     if bucket_resource_only || object.is_empty() {
+        let mut resource = String::with_capacity(bucket.len() + 1);
+        resource.push_str(bucket);
         resource.push('/');
         return resource;
     }
 
-    if !object.starts_with('/') {
+    let needs_sep = !object.starts_with('/');
+    let mut resource = String::with_capacity(bucket.len() + usize::from(needs_sep) + object.len());
+    resource.push_str(bucket);
+    if needs_sep {
         resource.push('/');
     }
     resource.push_str(object);
@@ -118,9 +122,9 @@ impl<'a> RequestedKmsKey<'a> {
     }
 
     pub fn parse(identifier: &'a str) -> Self {
-        let fields: Vec<&str> = identifier.splitn(6, ':').collect();
-        let resource = match fields.as_slice() {
-            ["arn", _partition, "kms", _region, _account, resource] => *resource,
+        let mut fields = identifier.splitn(6, ':');
+        let resource = match (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some("arn"), Some(_partition), Some("kms"), Some(_region), Some(_account), Some(resource)) => resource,
             _ if identifier.starts_with(Resource::KMS_ALIAS_SEGMENT) => return Self::Alias,
             _ => return Self::Key(identifier),
         };
@@ -219,6 +223,13 @@ impl Statement {
         Some(ActionFamily::Mixed)
     }
 
+    fn resources_contain_variables(&self) -> bool {
+        self.resources
+            .iter()
+            .chain(self.not_resources.iter())
+            .any(Resource::contains_variables)
+    }
+
     /// Resource scope check for KMS statements, which match `arn:aws:kms:::key/<key_id>`
     /// patterns instead of the bucket/object path grammar used by S3 statements.
     ///
@@ -227,7 +238,7 @@ impl Statement {
     /// left empty; [`RequestedKmsKey`] reduces it to the key id the patterns are written
     /// against. An empty `args.object` means the caller did not scope the request to a
     /// key, which preserves the legacy match-every-key behaviour.
-    async fn kms_key_scope_matches(&self, args: &Args<'_>, resolver: &VariableResolver) -> bool {
+    async fn kms_key_scope_matches(&self, args: &Args<'_>, resolver: Option<&VariableResolver>) -> bool {
         if self.not_resources.iter().any(|resource| matches!(resource, Resource::All)) {
             return false;
         }
@@ -290,12 +301,13 @@ impl Statement {
             }
         };
         let requested = format!("{}{}", Resource::KMS_KEY_SEGMENT, key_id);
+        let dyn_resolver = resolver.map(|r| r as &dyn super::variables::PolicyVariableResolver);
 
         if !kms_resources.is_empty() {
             let mut matched = false;
             for resource in kms_resources {
                 if resource
-                    .is_match_with_unresolved(&requested, args.conditions, Some(resolver), matches!(self.effect, Effect::Deny))
+                    .is_match_with_unresolved(&requested, args.conditions, dyn_resolver, matches!(self.effect, Effect::Deny))
                     .await
                 {
                     matched = true;
@@ -309,7 +321,7 @@ impl Statement {
 
         for resource in kms_not_resources {
             if resource
-                .is_match_with_unresolved(&requested, args.conditions, Some(resolver), matches!(self.effect, Effect::Allow))
+                .is_match_with_unresolved(&requested, args.conditions, dyn_resolver, matches!(self.effect, Effect::Allow))
                 .await
             {
                 return false;
@@ -322,6 +334,10 @@ impl Statement {
     /// Returns true when this statement would reach `conditions.evaluate_with_resolver` in
     /// [`Statement::is_allowed`] (including the KMS resource path). Does not evaluate conditions.
     pub(crate) async fn request_reaches_condition_eval(&self, args: &Args<'_>, resolver: &VariableResolver) -> bool {
+        self.request_reaches_condition_eval_optional(args, Some(resolver)).await
+    }
+
+    async fn request_reaches_condition_eval_optional(&self, args: &Args<'_>, resolver: Option<&VariableResolver>) -> bool {
         let deny = matches!(self.effect, Effect::Deny);
         if !self.actions.statement_covers(&self.not_actions, &args.action, deny) {
             return false;
@@ -331,21 +347,22 @@ impl Statement {
             return self.kms_key_scope_matches(args, resolver).await;
         }
 
+        if self.resources.is_empty() && self.not_resources.is_empty() && !self.is_admin() && !self.is_sts() {
+            return false;
+        }
+
         let resource = build_resource(
             &args.action,
             args.bucket,
             args.object,
             self.conditions.references_key_name(&KeyName::S3(S3KeyName::S3Prefix)),
         );
-
-        if self.resources.is_empty() && self.not_resources.is_empty() && !self.is_admin() && !self.is_sts() {
-            return false;
-        }
+        let dyn_resolver = resolver.map(|r| r as &dyn super::variables::PolicyVariableResolver);
 
         if !self.resources.is_empty()
             && !self
                 .resources
-                .is_match_with_unresolved(&resource, args.conditions, Some(resolver), deny)
+                .is_match_with_unresolved(&resource, args.conditions, dyn_resolver, deny)
                 .await
             && !self.skips_resource_match_for_args(args)
         {
@@ -355,7 +372,7 @@ impl Statement {
         if !self.not_resources.is_empty()
             && self
                 .not_resources
-                .is_match_with_unresolved(&resource, args.conditions, Some(resolver), !deny)
+                .is_match_with_unresolved(&resource, args.conditions, dyn_resolver, !deny)
                 .await
             && !self.skips_resource_match_for_args(args)
         {
@@ -366,10 +383,20 @@ impl Statement {
     }
 
     pub async fn is_allowed(&self, args: &Args<'_>) -> bool {
+        let deny = matches!(self.effect, Effect::Deny);
+        if !self.actions.statement_covers(&self.not_actions, &args.action, deny) {
+            return self.effect.is_allowed(false);
+        }
+
+        if !self.resources_contain_variables() && self.conditions.is_empty() {
+            let check = self.request_reaches_condition_eval_optional(args, None).await;
+            return self.effect.is_allowed(check);
+        }
+
         let resolver = variable_resolver_for_policy_args(args);
 
         let check = 'c: {
-            if !self.request_reaches_condition_eval(args, &resolver).await {
+            if !self.request_reaches_condition_eval_optional(args, Some(&resolver)).await {
                 break 'c false;
             }
 
