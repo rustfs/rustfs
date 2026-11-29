@@ -27,9 +27,8 @@
 //! Downstream: IAM, the bucket policy system, and the denial auditor.
 
 use super::conditions::{
-    authorization_conditions_with_internal, bucket_policy_needs_existing_object_tag_from_hint,
-    load_bucket_policy_existing_object_tag_hint, maybe_merge_object_tag_conditions, request_authz_facts, request_principal,
-    root_access_key,
+    LoadedBucketPolicy, authorization_conditions_with_internal, bucket_policy_needs_existing_object_tag_from_hint,
+    load_bucket_policy_and_tag_hint, maybe_merge_object_tag_conditions, request_authz_facts, request_principal, root_access_key,
 };
 use super::guards::load_bucket_config_mutation_snapshot;
 use super::table_data_plane::{
@@ -42,7 +41,7 @@ use crate::storage::authorization_actions::versioned_read_action;
 use crate::storage::denial_audit::DenialAuditor;
 use crate::storage::storage_api::ecstore_bucket::utils::is_meta_bucketname;
 use crate::storage::storage_api::runtime_sources_consumer::ServerContextSlot;
-use crate::storage::{PolicySys, StorageError, is_err_bucket_not_found};
+use crate::storage::{ECStore, PolicySys, StorageError, is_err_bucket_not_found};
 use http::HeaderMap;
 use rustfs_iam::error::Error as IamError;
 use rustfs_policy::policy::BucketPolicyArgs;
@@ -276,9 +275,14 @@ pub(crate) async fn authorize_request<R: AuthorizationRequest + ?Sized>(req: &mu
     // hoist into the query string. POST uploads authenticate multipart form
     // fields only, never URL query parameters, so they must never hoist from
     // the query string (rustfs/rustfs#9142, rustfs/backlog#3143).
-    if !req.is_post_object() {
-        let query = req.uri().query().map(str::to_owned);
-        crate::auth::hoist_signed_query_params(req.headers_mut(), query.as_deref())?;
+    if !req.is_post_object()
+        && let Some(query) = req
+            .uri()
+            .query()
+            .filter(|q| crate::auth::query_may_carry_hoistable_amz_param(q))
+            .map(str::to_owned)
+    {
+        crate::auth::hoist_signed_query_params(req.headers_mut(), Some(query.as_str()))?;
     }
     let internal_object_authorization = req.internal_object_authorization();
     authorize_request_core(req, action, None, internal_object_authorization).await
@@ -470,6 +474,21 @@ pub(super) fn is_reserved_meta_bucket(bucket: &str) -> bool {
         || (bytes.len() >= 10 && bytes[..10].eq_ignore_ascii_case(b".minio.sys"))
 }
 
+async fn is_allowed_by_bucket_policy(
+    store: &ECStore,
+    cached: &mut Option<LoadedBucketPolicy>,
+    args: &BucketPolicyArgs<'_>,
+) -> Result<bool, StorageError> {
+    if cached.is_none() {
+        if !args.bucket.is_empty() {
+            *cached = Some(LoadedBucketPolicy::load(store, args.bucket).await);
+        } else {
+            return PolicySys::try_is_allowed_for_store(store, args).await;
+        }
+    }
+    cached.as_mut().expect("loaded above").is_allowed(store, args).await
+}
+
 async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
     req: &mut R,
     facts: &AuthzFacts,
@@ -521,8 +540,11 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         let needs_tag_from_iam = prepared.needs_existing_object_tag;
 
         let deny_accounts = bucket_policy_deny_accounts(cred);
+        let mut cached_bucket_policy: Option<LoadedBucketPolicy> = None;
         let bucket_tag_hint = if !bucket.is_empty() && !object.is_empty() {
-            Some(load_bucket_policy_existing_object_tag_hint(store.as_ref(), bucket.as_str(), action).await)
+            let (hint, loaded) = load_bucket_policy_and_tag_hint(store.as_ref(), bucket.as_str(), action).await;
+            cached_bucket_policy = Some(loaded);
+            Some(hint)
         } else {
             None
         };
@@ -576,10 +598,16 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         let check_explicit_iam_deny = prepared.combined_policy_for_view().is_some();
 
         let probe_bucket_policy = if req.permission_probe() && !bucket.is_empty() {
-            match store.get_bucket_policy(&bucket).await {
-                Ok((policy, _)) => Some(policy),
-                Err(error) if error == StorageError::ConfigNotFound || is_err_bucket_not_found(&error) => None,
-                Err(_) => return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query is unavailable")),
+            if cached_bucket_policy.is_none() {
+                cached_bucket_policy = Some(LoadedBucketPolicy::load(store.as_ref(), &bucket).await);
+            }
+            match cached_bucket_policy.as_ref().expect("loaded above") {
+                LoadedBucketPolicy::Present(policy) => Some(policy.clone()),
+                LoadedBucketPolicy::Missing => None,
+                LoadedBucketPolicy::Error(Some(error)) if is_err_bucket_not_found(error) => None,
+                LoadedBucketPolicy::Error(_) => {
+                    return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query is unavailable"));
+                }
             }
         } else {
             None
@@ -656,8 +684,9 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         if !bucket_name.is_empty() && !owner_can_bypass_deny {
             // A bucket-policy Deny naming a user also binds their STS sessions and service accounts.
             for &account in &deny_accounts {
-                if !PolicySys::try_is_allowed_for_store(
+                if !is_allowed_by_bucket_policy(
                     store.as_ref(),
+                    &mut cached_bucket_policy,
                     &BucketPolicyArgs {
                         bucket: bucket_name,
                         action,
@@ -769,8 +798,9 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
             }
         }
 
-        let policy_allowed_fallback = PolicySys::try_is_allowed_for_store(
+        let policy_allowed_fallback = is_allowed_by_bucket_policy(
             store.as_ref(),
+            &mut cached_bucket_policy,
             &BucketPolicyArgs {
                 bucket: bucket.as_str(),
                 action,
@@ -809,8 +839,11 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         let mut conditions = authorization_conditions_with_internal(req, &principal, facts, internal_object_authorization)?;
 
         let no_groups: Option<Vec<String>> = None;
+        let mut cached_bucket_policy: Option<LoadedBucketPolicy> = None;
         let bucket_tag_hint = if !bucket.is_empty() && !object.is_empty() {
-            Some(load_bucket_policy_existing_object_tag_hint(store.as_ref(), bucket.as_str(), action).await)
+            let (hint, loaded) = load_bucket_policy_and_tag_hint(store.as_ref(), bucket.as_str(), action).await;
+            cached_bucket_policy = Some(loaded);
+            Some(hint)
         } else {
             None
         };
@@ -852,8 +885,9 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         let bucket_name = bucket.as_str();
 
         if !bucket_name.is_empty()
-            && !PolicySys::try_is_allowed_for_store(
+            && !is_allowed_by_bucket_policy(
                 store.as_ref(),
+                &mut cached_bucket_policy,
                 &BucketPolicyArgs {
                     bucket: bucket_name,
                     action,
@@ -872,8 +906,9 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         }
 
         if action != Action::S3Action(S3Action::ListAllMyBucketsAction) {
-            let policy_allowed = PolicySys::try_is_allowed_for_store(
+            let policy_allowed = is_allowed_by_bucket_policy(
                 store.as_ref(),
+                &mut cached_bucket_policy,
                 &BucketPolicyArgs {
                     bucket: bucket.as_str(),
                     action,
@@ -891,8 +926,9 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
             // Keep this compatibility fallback inside the same public-access gate.
             let policy_allowed = policy_allowed
                 || (action == Action::S3Action(S3Action::ListBucketVersionsAction)
-                    && PolicySys::try_is_allowed_for_store(
+                    && is_allowed_by_bucket_policy(
                         store.as_ref(),
+                        &mut cached_bucket_policy,
                         &BucketPolicyArgs {
                             bucket: bucket.as_str(),
                             action: Action::S3Action(S3Action::ListBucketAction),
