@@ -7625,7 +7625,10 @@ mod tests {
             Ok(_) => panic!("an older generic S3 driver must not operate a Wasabi compatibility envelope"),
             Err(err) => err,
         };
-        assert!(err.to_string().contains("missing a host"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            format!("tier endpoint is not allowed: outbound URL scheme '{EXTERNAL_TIER_VERSION_WASABI_V1}' is not allowed")
+        );
 
         let mut generic_s3 = old_node_rewrite.clone();
         generic_s3

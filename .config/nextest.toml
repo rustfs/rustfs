@@ -162,10 +162,10 @@ setup = 'ecstore-base-stack'
 filter = 'binary(lifecycle_integration_test) | (package(rustfs) & test(/^app::lifecycle_transition_api_test::/))'
 setup = 'lifecycle-large-stack'
 
-# This conditional GET fixture composes real-store futures that overflowed
-# the default Linux test-thread stack.
+# These conditional GET and delete-marker fixtures overflowed the default
+# Linux test-thread stack while composing real-store futures.
 [[profile.default.scripts]]
-filter = 'package(rustfs) & test(=app::object::get::tests::conditional_get_304_uses_metadata_without_decoding_damaged_data)'
+filter = 'package(rustfs) & (test(=app::object::get::tests::conditional_get_304_uses_metadata_without_decoding_damaged_data) | test(=app::delete_objects_stat_gating_test::batch_delete_can_purge_an_explicit_delete_marker_version))'
 setup = 'ecstore-large-stack'
 
 # These heal fixtures compose deep real-store recovery futures that can
@@ -507,10 +507,10 @@ setup = 'ecstore-base-stack'
 filter = 'binary(lifecycle_integration_test) | (package(rustfs) & test(/^app::lifecycle_transition_api_test::/))'
 setup = 'lifecycle-large-stack'
 
-# This conditional GET fixture composes real-store futures that overflowed
-# the default Linux test-thread stack.
+# These conditional GET and delete-marker fixtures overflowed the default
+# Linux test-thread stack while composing real-store futures.
 [[profile.ci.scripts]]
-filter = 'package(rustfs) & test(=app::object::get::tests::conditional_get_304_uses_metadata_without_decoding_damaged_data)'
+filter = 'package(rustfs) & (test(=app::object::get::tests::conditional_get_304_uses_metadata_without_decoding_damaged_data) | test(=app::delete_objects_stat_gating_test::batch_delete_can_purge_an_explicit_delete_marker_version))'
 setup = 'ecstore-large-stack'
 
 # These heal fixtures compose deep real-store recovery futures that can
