@@ -88,7 +88,7 @@ shift 2
         self.repo = Repository(Path(self.temp.name))
 
     def test_dependency_graph_includes_renamed_target_dev_build_and_proc_macro_edges(self):
-        packages, graph = gate.cargo_graph(self.repo.root, self.repo.base)
+        _, graph, members = gate.cargo_graph(self.repo.root, self.repo.base)
         self.assertEqual(graph['consumer'], {'leaf', 'macro'})
         self.assertEqual(gate.closure({'leaf'}, graph, reverse=True), {'leaf', 'consumer', 'rustfs'})
         self.assertEqual(gate.closure({'macro'}, graph, reverse=True), {'macro', 'consumer', 'rustfs'})
@@ -97,8 +97,31 @@ shift 2
         self.assertEqual(plan['proposed']['packages'], ['consumer', 'core', 'leaf', 'rustfs'])
         self.assertFalse(plan['proposed']['connect'])
         self.assertTrue(plan['connect'])
-        self.assertEqual(plan['packages'], sorted(set(packages) - {'e2e_test'}))
+        self.assertEqual(plan['packages'], sorted(members - {'e2e_test'}))
         self.assertEqual(plan['policy']['rollout'], 'shadow')
+
+    def test_excluded_path_dependencies_influence_selection_without_becoming_targets(self):
+        manifest = self.repo.root / 'Cargo.toml'
+        self.repo.write('Cargo.toml', manifest.read_text().replace('[workspace.dependencies]',
+                        'exclude = ["vendor/*"]\n[workspace.dependencies]'))
+        self.repo.write('consumer/Cargo.toml',
+                        (self.repo.root / 'consumer/Cargo.toml').read_text()
+                        + '[dependencies]\nfaults = {path="../vendor/faults"}\nimplicit = {path="../implicit"}\n')
+        self.repo.write('vendor/faults/Cargo.toml', '[package]\nname="faults"\nversion="0.1.0"\n'
+                        '[dependencies]\nruntime = {path="../runtime"}\n')
+        self.repo.write('vendor/runtime/Cargo.toml', '[package]\nname="runtime"\nversion="0.1.0"\n')
+        self.repo.write('implicit/Cargo.toml', '[package]\nname="implicit"\nversion="0.1.0"\n')
+        self.repo.write(gate.POLICY_PATH, json.dumps(dict(self.repo.policy, rollout='enforced')))
+        baseline = self.repo.commit()
+
+        self.repo.write('vendor/runtime/src/lib.rs', '// changed\n')
+        head = self.repo.commit()
+        plan = self.repo.plan(head, base=baseline)
+        self.assertFalse(plan['full_validation'])
+        self.assertEqual(plan['packages'], ['consumer', 'core', 'rustfs'])
+
+        full = self.repo.plan(head, base=baseline, event='push')
+        self.assertEqual(full['packages'], ['consumer', 'core', 'implicit', 'leaf', 'macro', 'rustfs'])
 
     def test_deleted_or_moved_source_keeps_original_dependents(self):
         (self.repo.root / 'leaf/src/lib.rs').rename(self.repo.root / 'core/src/moved.rs')
@@ -352,7 +375,7 @@ shift 2
     def test_actual_workflow_bootstrap_never_executes_pr_policy_and_upgrades_legacy_output(self):
         workflow = gate.workflow_document((Path(gate.__file__).resolve().parent.parent / '.github/workflows/ci.yml').read_text())
         body = next(step['run'] for step in workflow['jobs']['classify-changes']['steps'] if step.get('id') == 'scope')
-        self.repo.write('scripts/ci_gate.py', "import os\nwith open(os.environ['GITHUB_OUTPUT'], 'a') as output: output.write('mode=docs\\npackages=[\"core\"]\\nplan={}\\ngateway_smoke=false\\n')\n")
+        self.repo.write('scripts/ci_gate.py', "import os\nwith open(os.environ['GITHUB_OUTPUT'], 'a') as output: output.write('mode=docs\\npackages=[\"core\"]\\nplan={}\\nplan_contract=11\\n')\n")
         base = self.repo.commit()
         self.repo.write('scripts/ci_gate.py', 'raise SystemExit(71)\n')
         head = self.repo.commit()
