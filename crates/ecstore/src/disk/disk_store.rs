@@ -66,6 +66,8 @@ pub async fn wait_for_multipart_index_bootstrap(disk: &crate::disk::DiskStore) -
             Ok(())
         }
         crate::disk::Disk::Remote(_) => Err(DiskError::MethodNotAllowed),
+        #[cfg(feature = "dst")]
+        crate::disk::Disk::Sim(_) => Ok(()),
     }
 }
 

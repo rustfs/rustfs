@@ -9219,6 +9219,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
+name = "rand_distr"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8615d50dcf34fa31f7ab52692afec947c4dd0ab803cc87cb3b0b4570ff7463"
+dependencies = [
+ "num-traits",
+ "rand 0.9.5",
+]
+
+[[package]]
 name = "rand_pcg"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10195,6 +10205,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustfs-dst-faults"
+version = "0.1.0"
+source = "git+https://github.com/rustfs/DST.git?rev=3bacc22a7a5a2bc32a2cf84515ad31e883cc3b18#3bacc22a7a5a2bc32a2cf84515ad31e883cc3b18"
+dependencies = [
+ "rustfs-dst-runtime",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tracing",
+]
+
+[[package]]
+name = "rustfs-dst-runtime"
+version = "0.1.0"
+source = "git+https://github.com/rustfs/DST.git?rev=3bacc22a7a5a2bc32a2cf84515ad31e883cc3b18#3bacc22a7a5a2bc32a2cf84515ad31e883cc3b18"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "rand 0.9.5",
+ "rand_chacha 0.9.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "turmoil",
+ "uuid",
+]
+
+[[package]]
 name = "rustfs-ecstore"
 version = "1.0.5"
 dependencies = [
@@ -10260,6 +10301,8 @@ dependencies = [
  "rustfs-credentials",
  "rustfs-crypto",
  "rustfs-data-usage",
+ "rustfs-dst-faults",
+ "rustfs-dst-runtime",
  "rustfs-erasure-codec",
  "rustfs-filemeta",
  "rustfs-gateway-types",
@@ -12132,6 +12175,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "scoped-tls"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13388,6 +13437,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -13867,6 +13917,21 @@ dependencies = [
  "rustls-pki-types",
  "sha1 0.10.7",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "turmoil"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0061c28f1469e94771bb8aa626ce6b29265c2fb5034115046a170b0cba2e33d2"
+dependencies = [
+ "bytes",
+ "indexmap 2.14.2",
+ "rand 0.9.5",
+ "rand_distr",
+ "scoped-tls",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

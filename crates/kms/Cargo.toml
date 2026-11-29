@@ -111,6 +111,7 @@ tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [features]
 default = []
+fuzzing = []
 hotpath = [
     "hotpath/hotpath",
     "hotpath/tokio",

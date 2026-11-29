@@ -871,7 +871,7 @@ pub(crate) async fn begin(
             set_index: Some(set_index),
         });
     }
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(any(test, feature = "test-util", feature = "dst"))]
     if ctx.bucket_metadata_sys().is_none() {
         return Ok(QuotaContext {
             store: None,

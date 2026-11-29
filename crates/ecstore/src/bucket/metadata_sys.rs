@@ -1990,9 +1990,9 @@ pub(crate) fn needs_commit_metadata_snapshot(
         && !(opts.is_lockless_cache_write() && opts.quota_admission.is_none());
     #[cfg(test)]
     let base_required = base_required && opts.quota_admission.is_none();
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(any(test, feature = "test-util", feature = "dst"))]
     let base_required = base_required && ctx.bucket_metadata_sys().is_some();
-    #[cfg(not(any(test, feature = "test-util")))]
+    #[cfg(not(any(test, feature = "test-util", feature = "dst")))]
     let _ = ctx;
     base_required
 }
@@ -2070,7 +2070,7 @@ pub(crate) async fn get_bucket_quota_limit_and_incarnation_in(
     ctx: &crate::runtime::instance::InstanceContext,
     bucket: &str,
 ) -> Result<Option<(u64, Option<Uuid>)>> {
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(any(test, feature = "test-util", feature = "dst"))]
     if ctx.bucket_metadata_sys().is_none() {
         return Ok(None);
     }

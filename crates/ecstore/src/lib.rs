@@ -93,6 +93,11 @@ pub fn mark_get_metadata_read_version_coalescing_service_ready() {
     runtime::global::mark_get_metadata_read_version_coalescing_service_ready();
 }
 
+#[cfg(feature = "fuzzing")]
+pub mod fuzz_exports {
+    pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
+}
+
 #[cfg(test)]
 mod rio_tests {
     #[test]

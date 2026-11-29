@@ -53,6 +53,9 @@ allow-git = [
     # NIXL bindings fork pinned for the optional RustFS RDMA transport.
     # owner: houseme  review: 2027-02
     "https://github.com/houseme/nixl",
+    # Deterministic simulation runtime & fault injection pinned for opt-in `ecstore/dst` testing.
+    # owner: loverustfs  review: 2027-02
+    "https://github.com/rustfs/DST.git",
 ]
 
 [bans]

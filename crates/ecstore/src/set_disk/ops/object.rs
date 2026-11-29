@@ -25980,6 +25980,8 @@ mod put_object_tmp_cleanup_tests {
             .map(|disk| match disk.as_ref() {
                 disk::Disk::Local(local) => local,
                 disk::Disk::Remote(_) => panic!("hermetic fixture must use local disks"),
+                #[cfg(feature = "dst")]
+                disk::Disk::Sim(_) => panic!("hermetic fixture must use local disks"),
             })
             .collect();
         let before: Vec<_> = local_disks

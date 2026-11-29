@@ -60,6 +60,11 @@ async fn recover_on_disk(
             let _namespace_owner = namespace_owner;
             remote.recover_multipart_source(request).await
         }
+        #[cfg(feature = "dst")]
+        crate::disk::Disk::Sim(sim) => {
+            let _namespace_owner = namespace_owner;
+            sim.recover_multipart_source(request).await
+        }
     }
 }
 

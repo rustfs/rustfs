@@ -660,6 +660,8 @@ impl RecoveryPass {
                 let renewed = match scan.source.disk.as_ref() {
                     crate::disk::Disk::Local(local) => local.get_disk().renew_delete_recovery_cursor(&bucket.bucket, cursor),
                     crate::disk::Disk::Remote(_) => false,
+                    #[cfg(feature = "dst")]
+                    crate::disk::Disk::Sim(_) => false,
                 };
                 if !renewed {
                     bucket.cursor = None;

@@ -122,6 +122,11 @@ hotpath-cpu = [
 # injection, xl.meta transition assertions) via `api::tier::test_util`.
 # Enable only from `[dev-dependencies]` (rustfs/backlog#1148 ilm-6).
 test-util = []
+# Deterministic Simulation Testing backend (`DstSimDisk` over `SimDiskIo`).
+# Off by default so production builds carry zero extra dependencies or branches.
+dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults"]
+# Exposes internal bitrot/shard framing types to `fuzz/` targets only.
+fuzzing = []
 # Observes real startup CAS only in the dedicated E2E binary.
 e2e-test-hooks = []
 
@@ -133,6 +138,8 @@ rustfs-filemeta.workspace = true
 rustfs-utils = { workspace = true, features = ["full"] }
 rustfs-rio.workspace = true
 rustfs-rio-v2 = { workspace = true, optional = true }
+rustfs-dst-runtime = { git = "https://github.com/rustfs/DST.git", rev = "3bacc22a7a5a2bc32a2cf84515ad31e883cc3b18", default-features = false, optional = true }
+rustfs-dst-faults = { git = "https://github.com/rustfs/DST.git", rev = "3bacc22a7a5a2bc32a2cf84515ad31e883cc3b18", optional = true }
 rustfs-storage-api.workspace = true
 rustfs-config = { workspace = true, features = ["notify", "audit", "server-config-model"] }
 rustfs-concurrency.workspace = true
