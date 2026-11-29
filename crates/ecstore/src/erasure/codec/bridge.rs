@@ -15,6 +15,7 @@
 use crate::erasure::codec::shard_buf::ShardBytes;
 use crate::erasure::codec::workspace::RustfsCodecDecodeWorkspace;
 use crate::erasure::coding::Erasure;
+use crate::erasure::coding::erasure::{validate_data_only_shards, validate_shard_count};
 use rustfs_erasure_codec::galois_8::ReedSolomon;
 use smallvec::SmallVec;
 use std::io;
@@ -56,32 +57,19 @@ pub(crate) trait ErasureDecodeEngine: Send + Sync + 'static {
 }
 
 fn data_shards_complete<S: ShardBytes>(shards: &[Option<S>], data_shards: usize) -> bool {
-    shards.len() >= data_shards && shards.iter().take(data_shards).all(Option::is_some)
+    shards.get(..data_shards).is_some_and(|data| data.iter().all(Option::is_some))
 }
 
-fn recover_empty_payload_data_shards<S: ShardBytes>(
-    shards: &mut [Option<S>],
-    data_shards: usize,
-    parity_shards: usize,
-) -> io::Result<bool> {
-    let expected_shards = data_shards + parity_shards;
-    if shards.len() != expected_shards {
-        return Err(io::Error::other(format!(
-            "invalid shard count: got {}, expected {}",
-            shards.len(),
-            expected_shards
-        )));
-    }
-
+fn recover_empty_payload_data_shards<S: ShardBytes>(shards: &mut [Option<S>], data_shards: usize) -> bool {
     let mut present_shards = 0usize;
     for shard in shards.iter().filter_map(Option::as_ref) {
         present_shards += 1;
         if !shard.is_empty() {
-            return Ok(false);
+            return false;
         }
     }
     if present_shards == 0 || present_shards < data_shards {
-        return Ok(false);
+        return false;
     }
 
     for shard in shards.iter_mut().take(data_shards) {
@@ -90,7 +78,7 @@ fn recover_empty_payload_data_shards<S: ShardBytes>(
         }
     }
 
-    Ok(true)
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +151,7 @@ impl ErasureDecodeEngine for LegacyEcDecodeEngine {
         shards: &mut [Option<S>],
         _workspace: &mut Self::Workspace,
     ) -> io::Result<&'static str> {
+        validate_shard_count(shards.len(), self.erasure.total_shard_count())?;
         if data_shards_complete(shards, self.erasure.data_shards) {
             return Ok(GET_RECONSTRUCT_OUTCOME_SKIP_DATA_COMPLETE);
         }
@@ -190,13 +179,9 @@ impl RustfsCodecDecodeEngine {
         })
     }
 
-    fn codec(&self) -> io::Result<Option<Arc<ReedSolomon>>> {
-        if self.parity_shards == 0 {
-            return Ok(None);
-        }
-
+    fn codec(&self) -> io::Result<Arc<ReedSolomon>> {
         if let Some(codec) = self.codec.get() {
-            return Ok(Some(Arc::clone(codec)));
+            return Ok(Arc::clone(codec));
         }
 
         let codec = Arc::new(
@@ -204,9 +189,9 @@ impl RustfsCodecDecodeEngine {
                 .map_err(|err| io::Error::other(format!("Failed to create RustFS codec decode engine: {err:?}")))?,
         );
         if self.codec.set(Arc::clone(&codec)).is_err() {
-            return Ok(self.codec.get().map(Arc::clone).or(Some(codec)));
+            return Ok(self.codec.get().map_or(codec, Arc::clone));
         }
-        Ok(Some(codec))
+        Ok(codec)
     }
 
     fn needs_source_parity_verification<S: ShardBytes>(&self, shards: &[Option<S>]) -> bool {
@@ -291,45 +276,49 @@ impl ErasureDecodeEngine for RustfsCodecDecodeEngine {
         shards: &mut [Option<S>],
         _workspace: &mut Self::Workspace,
     ) -> io::Result<&'static str> {
+        if self.parity_shards == 0 {
+            validate_data_only_shards(shards, self.data_shards)?;
+            return Ok(GET_RECONSTRUCT_OUTCOME_SKIP_DATA_COMPLETE);
+        }
+        validate_shard_count(shards.len(), self.data_shards + self.parity_shards)?;
         if data_shards_complete(shards, self.data_shards) {
             return Ok(GET_RECONSTRUCT_OUTCOME_SKIP_DATA_COMPLETE);
         }
-        if recover_empty_payload_data_shards(shards, self.data_shards, self.parity_shards)? {
+        if recover_empty_payload_data_shards(shards, self.data_shards) {
             return Ok(GET_RECONSTRUCT_OUTCOME_SKIP_EMPTY_PAYLOAD);
         }
 
-        if let Some(codec) = self.codec()? {
-            let needs_source_parity_verification = self.needs_source_parity_verification(shards);
-            // The codec works on plain vectors: hand it the shard bytes (a
-            // move for heap buffers, a copy out of arena blocks) and put the
-            // results back. Reconstruction is the rare path, so the copy is
-            // acceptable.
-            let mut owned: Vec<Option<Vec<u8>>> = shards.iter_mut().map(|slot| slot.take().map(S::into_vec)).collect();
-            let vec_shards = owned.as_mut_slice();
-            if needs_source_parity_verification {
-                // Rebuild missing parity together with missing data so the
-                // shard set is complete for `verify`. Rebuilt parity is
-                // consistent with the reconstructed data by construction, so
-                // the verification below is equivalent to checking only the
-                // originally-present source parity — the same semantics as the
-                // legacy `decode_data_with_reconstruction_verification` path.
-                // Rebuilding only data here would leave missing parity slots
-                // as `None` and misreport a recoverable degraded read (for
-                // example one missing data shard plus one missing parity
-                // shard) as an inconsistent-source failure.
-                codec
-                    .reconstruct_opt(vec_shards)
-                    .map_err(|err| io::Error::other(format!("RustFS codec reconstruct failed: {err:?}")))?;
-            } else {
-                codec
-                    .reconstruct_data_opt(vec_shards)
-                    .map_err(|err| io::Error::other(format!("RustFS codec reconstruct failed: {err:?}")))?;
-            }
-            for (slot, shard) in shards.iter_mut().zip(owned) {
-                *slot = shard.map(S::from);
-            }
-            self.verify_source_parity(&codec, shards, needs_source_parity_verification)?;
+        let codec = self.codec()?;
+        let needs_source_parity_verification = self.needs_source_parity_verification(shards);
+        // The codec works on plain vectors: hand it the shard bytes (a
+        // move for heap buffers, a copy out of arena blocks) and put the
+        // results back. Reconstruction is the rare path, so the copy is
+        // acceptable.
+        let mut owned: Vec<Option<Vec<u8>>> = shards.iter_mut().map(|slot| slot.take().map(S::into_vec)).collect();
+        let vec_shards = owned.as_mut_slice();
+        if needs_source_parity_verification {
+            // Rebuild missing parity together with missing data so the
+            // shard set is complete for `verify`. Rebuilt parity is
+            // consistent with the reconstructed data by construction, so
+            // the verification below is equivalent to checking only the
+            // originally-present source parity — the same semantics as the
+            // legacy `decode_data_with_reconstruction_verification` path.
+            // Rebuilding only data here would leave missing parity slots
+            // as `None` and misreport a recoverable degraded read (for
+            // example one missing data shard plus one missing parity
+            // shard) as an inconsistent-source failure.
+            codec
+                .reconstruct_opt(vec_shards)
+                .map_err(|err| io::Error::other(format!("RustFS codec reconstruct failed: {err:?}")))?;
+        } else {
+            codec
+                .reconstruct_data_opt(vec_shards)
+                .map_err(|err| io::Error::other(format!("RustFS codec reconstruct failed: {err:?}")))?;
         }
+        for (slot, shard) in shards.iter_mut().zip(owned) {
+            *slot = shard.map(S::from);
+        }
+        self.verify_source_parity(&codec, shards, needs_source_parity_verification)?;
 
         Ok(GET_RECONSTRUCT_OUTCOME_RUSTFS_CALLED)
     }
@@ -774,19 +763,33 @@ mod tests {
     }
 
     #[test]
-    fn rustfs_codec_decode_engine_returns_called_without_parity_codec() {
+    fn streaming_decode_engines_reject_incomplete_zero_parity_shards() {
+        fn check<E: ErasureDecodeEngine>(engine: &E) {
+            let mut workspace = engine.prepare_workspace(4).expect("workspace should be prepared");
+            for malformed in [
+                vec![None, Some(vec![2; 4])],
+                vec![Some(vec![2; 4]); 3],
+                vec![None, Some(Vec::new())],
+            ] {
+                let mut shards = malformed.clone();
+                let error = engine
+                    .reconstruct_into(&mut shards, &mut workspace)
+                    .expect_err("invalid shard set");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(shards, malformed);
+            }
+
+            let mut shards = vec![Some(vec![2; 4]); 2];
+            let outcome = engine.reconstruct_into(&mut shards, &mut workspace).expect("complete data");
+            assert_eq!(outcome, GET_RECONSTRUCT_OUTCOME_SKIP_DATA_COMPLETE);
+            assert_eq!(shards, vec![Some(vec![2; 4]); 2]);
+        }
+
         let erasure = Erasure::new(2, 0, 16);
         let engine = RustfsCodecDecodeEngine::new(&erasure).expect("engine should be created");
-        let mut workspace = engine.prepare_workspace(4).expect("workspace should be prepared");
-        let mut shards = vec![None, Some(vec![2, 2, 2, 2])];
-
-        let outcome = engine
-            .reconstruct_into(&mut shards, &mut workspace)
-            .expect("zero parity engine should not allocate codec");
-
-        assert_eq!(outcome, GET_RECONSTRUCT_OUTCOME_RUSTFS_CALLED);
-        assert!(shards[0].is_none());
+        check(&engine);
         assert!(!engine.codec_is_initialized());
+        check(&LegacyEcDecodeEngine::new(erasure));
     }
 
     #[test]
