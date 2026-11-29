@@ -71,9 +71,7 @@ pub(crate) use super::storage_api::object_usecase::concurrency::{
 #[cfg(test)]
 use super::storage_api::object_usecase::contract::http::HTTPPreconditions;
 use super::storage_api::object_usecase::contract::namespace::NamespaceLocking;
-#[cfg(test)]
-use super::storage_api::object_usecase::contract::object::ObjectIO as _;
-use super::storage_api::object_usecase::contract::object::{ListOperations as _, ObjectOperations as _};
+use super::storage_api::object_usecase::contract::object::{ListOperations as _, ObjectIO as _, ObjectOperations as _};
 use super::storage_api::object_usecase::contract::range::HTTPRangeSpec;
 use super::storage_api::object_usecase::data_usage::{
     quota_object_size, record_bucket_delete_marker_memory, record_bucket_object_delete_memory,
@@ -226,6 +224,16 @@ mod head;
 pub(crate) use head::ResponseEtag;
 pub(crate) use head::{HeadObjectFields, HeadObjectOutputFacts};
 mod internal_put;
+mod managed;
+mod managed_maintenance;
+#[cfg(test)]
+pub(crate) use managed::tests::{managed_request_fixture, managed_request_fixture_with_encryption};
+pub(crate) use managed::{ManagedEncryption, ManagedMultipartUpload, ManagedObjectContext, ManagedObjectError};
+pub(crate) use managed_maintenance::{
+    ManagedDeleteOutcome, ManagedMaintenanceAdmission, ManagedMaintenanceAuditContext, ManagedMaintenanceAuthorizer,
+    ManagedMaintenanceContext, ManagedMaintenanceIdentityRef, ManagedMaintenancePreparationPurpose, ManagedRetiredObject,
+    ManagedRetirementDeletePermit, ManagedRetirementDeletePermitParts,
+};
 mod native_body;
 mod on_demand_migration_put;
 pub(crate) mod post_body;
@@ -404,6 +412,6 @@ impl DefaultObjectUsecase {
             let _ = context.object_store();
         }
 
-        crate::app::select_object::execute_select_object_content(envelope, input).await
+        Box::pin(crate::app::select_object::execute_select_object_content(envelope, input)).await
     }
 }

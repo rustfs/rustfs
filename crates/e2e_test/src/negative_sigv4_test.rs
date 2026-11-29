@@ -785,6 +785,71 @@ async fn valid_header_sigv4_request_succeeds() -> Result<(), Box<dyn std::error:
     assert_eq!(resp.status().as_u16(), 200, "correctly signed GET should succeed");
     let bytes = resp.bytes().await?;
     assert_eq!(bytes.as_ref(), expected, "GET body must match stored object");
+
+    let no_proxy_http = aws_smithy_http_client::Builder::new().build_with_connector_fn(|settings, components| {
+        let mut builder =
+            aws_smithy_http_client::Connector::builder().proxy_config(aws_smithy_http_client::proxy::ProxyConfig::disabled());
+        builder.set_connector_settings(settings.cloned());
+        builder.set_sleep_impl(components.and_then(|runtime| runtime.sleep_impl()));
+        builder.build_http()
+    });
+    let vector_client = aws_sdk_s3vectors::Client::from_conf(
+        aws_sdk_s3vectors::Config::builder()
+            .behavior_version(aws_sdk_s3vectors::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3vectors::config::Region::new(REGION))
+            .endpoint_url(&env.url)
+            .credentials_provider(aws_sdk_s3vectors::config::Credentials::new(
+                &env.access_key,
+                &env.secret_key,
+                None,
+                None,
+                "live-e2e-active-vector",
+            ))
+            .http_client(no_proxy_http)
+            .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+            .build(),
+    );
+    let vec_bucket = "live-e2e-vector-bucket";
+    let initial_vec_list = vector_client.list_vector_buckets().prefix(vec_bucket).send().await?;
+    assert!(
+        initial_vec_list.vector_buckets().is_empty(),
+        "fresh live server must have no {vec_bucket} Vector bucket"
+    );
+    let created_vec = vector_client
+        .create_vector_bucket()
+        .vector_bucket_name(vec_bucket)
+        .send()
+        .await?;
+    let expected_arn = format!("arn:aws:s3vectors:{REGION}::bucket/{vec_bucket}");
+    assert_eq!(created_vec.vector_bucket_arn(), Some(expected_arn.as_str()));
+
+    let listed_vec = vector_client.list_vector_buckets().prefix(vec_bucket).send().await?;
+    assert_eq!(listed_vec.vector_buckets().len(), 1);
+    assert_eq!(listed_vec.vector_buckets()[0].vector_bucket_name(), vec_bucket);
+
+    let s3_buckets = env.create_s3_client().list_buckets().send().await?;
+    assert!(s3_buckets.buckets().iter().any(|b| b.name() == Some(BUCKET)));
+    assert!(
+        !s3_buckets.buckets().iter().any(|b| b.name() == Some(vec_bucket)),
+        "Vector buckets must stay isolated from ordinary S3 ListBuckets"
+    );
+
+    vector_client
+        .delete_vector_bucket()
+        .vector_bucket_name(vec_bucket)
+        .send()
+        .await?;
+    let after_delete_vec = vector_client.list_vector_buckets().prefix(vec_bucket).send().await?;
+    assert!(after_delete_vec.vector_buckets().is_empty());
+
+    let post_vector_resp = send_signed(&env, reqwest::Method::GET, &path, &headers, None).await?;
+    assert_eq!(
+        post_vector_resp.status().as_u16(),
+        200,
+        "ordinary S3 GET must remain healthy alongside active Vector calls"
+    );
+    assert_eq!(post_vector_resp.bytes().await?.as_ref(), expected);
+
     info!("valid header SigV4 control passed");
     Ok(())
 }

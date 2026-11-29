@@ -2645,7 +2645,10 @@ impl<R> Drop for ProducerCancellationReader<R> {
     }
 }
 
-fn data_read_metadata_early_stop_request_shape_allowed(range: &Option<HTTPRangeSpec>, opts: &ObjectOptions) -> bool {
+pub(in crate::set_disk) fn data_read_metadata_early_stop_request_shape_allowed(
+    range: &Option<HTTPRangeSpec>,
+    opts: &ObjectOptions,
+) -> bool {
     range.is_none()
         && opts.part_number.is_none()
         && opts.version_id.is_none()
@@ -4577,7 +4580,7 @@ impl SetDisks {
     /// fall back to degraded accounting, never assume "absent". The extra
     /// value is deliberately *not* part of `ObjectInfo`, which feeds S3
     /// responses, event payloads, replication, and ILM verbatim.
-    #[tracing::instrument(skip(self, data,))]
+    #[tracing::instrument(level = "trace", skip(self, data,))]
     pub async fn put_object_with_old_current_size(
         &self,
         bucket: &str,
@@ -5280,7 +5283,10 @@ impl SetDisks {
                 let expected = source_bucket_incarnation_id
                     .ok_or_else(|| Error::other("destructive PUT is missing its bucket incarnation"))?;
                 let store = metadata_sys::object_store_in(&self.ctx).await?;
-                let snapshot = store.object_lock_config_snapshot_for_single_put(bucket).await?;
+                let snapshot = match opts.bucket_lifecycle_lock_fence.as_ref() {
+                    Some(fence) => store.object_lock_config_snapshot_under_lifecycle_fence(bucket, fence).await?,
+                    None => store.object_lock_config_snapshot_for_single_put(bucket).await?,
+                };
                 if !snapshot.is_valid_for_destructive_put(store.id, bucket, expected) {
                     return Err(Error::other("PUT bucket generation or configuration changed while staging"));
                 }
@@ -9693,7 +9699,7 @@ impl SetDisks {
 
         Ok(ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended))
     }
-    #[tracing::instrument(skip(self, delete_marker_purge, commit_context))]
+    #[tracing::instrument(level = "trace", skip(self, delete_marker_purge, commit_context))]
     async fn delete_object_version_with_purge(
         &self,
         bucket: &str,
@@ -10187,7 +10193,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
     type ObjectToDelete = ObjectToDelete;
     type DeletedObject = DeletedObject;
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn copy_object(
         &self,
         src_bucket: &str,
@@ -10519,7 +10525,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             src_opts.versioned || src_opts.version_suspended,
         ))
     }
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn delete_object_version(&self, bucket: &str, object: &str, fi: &FileInfo, force_del_marker: bool) -> Result<()> {
         let source_bucket_incarnation_id = if is_meta_bucketname(bucket) {
             None
@@ -10544,7 +10550,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         result
     }
 
-    #[tracing::instrument(skip(self, objects, opts))]
+    #[tracing::instrument(level = "trace", skip(self, objects, opts))]
     async fn delete_objects(
         &self,
         bucket: &str,
@@ -11757,7 +11763,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         (del_objects, del_errs, accounting)
     }
 
-    #[tracing::instrument(skip(self, opts))]
+    #[tracing::instrument(level = "trace", skip(self, opts))]
     async fn delete_object(&self, bucket: &str, object: &str, mut opts: ObjectOptions) -> Result<ObjectInfo> {
         opts.ensure_delete_recovery_work_budget();
         let _scope_outcome_guard = opts
@@ -12412,7 +12418,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         Ok(oi)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn add_partial(&self, bucket: &str, object: &str, version_id: &str) -> Result<()> {
         let source_bucket_incarnation_id = if is_meta_bucketname(bucket) {
             None
@@ -12423,7 +12429,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn put_object_metadata(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         let replication_validate_only = opts
             .replication_status_writeback
@@ -13417,13 +13423,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn delete_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         self.update_object_tags_locked("delete_object_tags", bucket, object, "", opts)
             .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn verify_object_integrity(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<()> {
         let get_object_reader = <Self as crate::storage_api_contracts::object::ObjectIO>::get_object_reader(
             self,

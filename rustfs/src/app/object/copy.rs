@@ -313,8 +313,13 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: CopyObjectWriteInput,
     ) -> impl std::future::Future<Output = S3Result<CopyObjectWriteOutput>> + Send + Unpin + '_ {
-        let body = self.execute_copy_object_body_boxed(envelope, input);
-        futures::future::lazy(move |_| body.instrument(tracing::debug_span!("execute_copy_object"))).flatten()
+        Box::pin(
+            futures::future::lazy(move |_| {
+                self.execute_copy_object_body_boxed(envelope, input)
+                    .instrument(tracing::debug_span!("execute_copy_object"))
+            })
+            .flatten(),
+        )
     }
 
     // Construct the large business future outside its caller's polling frame.
@@ -509,14 +514,14 @@ impl DefaultObjectUsecase {
         };
         apply_copy_source_bucket_generation_guard(&envelope, &src_bucket, &mut src_get_opts)?;
 
-        let mut dst_opts = copy_dst_opts_with_replication_authorization(
+        let mut dst_opts = Box::pin(copy_dst_opts_with_replication_authorization(
             &bucket,
             &key,
             dest_version_id.clone(),
             envelope.headers(),
             HashMap::new(),
             replication_request_authorized(&envelope),
-        )
+        ))
         .await
         .map_err(ApiError::from)?;
         apply_bucket_generation_guard(&envelope, &bucket, &mut dst_opts)?;
@@ -544,15 +549,14 @@ impl DefaultObjectUsecase {
             current_source_incarnation_id,
             destination_bucket_lifecycle_guard_storage,
             current_destination_incarnation_id,
-        ) = store
-            .acquire_copy_bucket_incarnation_fences(
-                &src_bucket,
-                src_get_opts.expected_bucket_incarnation_id,
-                &bucket,
-                dst_opts.expected_bucket_incarnation_id,
-            )
-            .await
-            .map_err(ApiError::from)?;
+        ) = Box::pin(store.acquire_copy_bucket_incarnation_fences(
+            &src_bucket,
+            src_get_opts.expected_bucket_incarnation_id,
+            &bucket,
+            dst_opts.expected_bucket_incarnation_id,
+        ))
+        .await
+        .map_err(ApiError::from)?;
         let destination_bucket_lifecycle_guard = destination_bucket_lifecycle_guard_storage
             .as_ref()
             .unwrap_or(&source_bucket_lifecycle_guard);
@@ -576,18 +580,21 @@ impl DefaultObjectUsecase {
         // Bucket metadata uses the bucket name as its namespace-lock key. Load
         // every copy-time bucket snapshot before a same-object key can collide
         // with that key (for example, copying `bucket/bucket` onto itself).
-        let bucket_sse_config = load_bucket_default_sse_config(&bucket).await?;
-        let object_lock_config_state = load_bucket_object_lock_config_state(&bucket).await?;
+        let bucket_sse_config = Box::pin(load_bucket_default_sse_config(&bucket)).await?;
+        let object_lock_config_state = Box::pin(load_bucket_object_lock_config_state(&bucket)).await?;
         if self_copy_lock && dst_lock_object == bucket {
-            dst_opts.object_lock_config_snapshot =
-                Some(store.object_lock_config_snapshot(&bucket).await.map_err(ApiError::from)?);
+            dst_opts.object_lock_config_snapshot = Some(
+                Box::pin(store.object_lock_config_snapshot(&bucket))
+                    .await
+                    .map_err(ApiError::from)?,
+            );
         }
         // Hold the self-copy namespace write lock before opening the source reader, including
         // expected-current historical copies. With lock optimization disabled, the source
         // stream retains its read guard until EOF; taking the write lock later in ECStore
         // would self-deadlock before the copy can consume that stream.
         let _self_copy_lock_guard = if self_copy_lock {
-            let guard = acquire_self_copy_namespace_lock(store.as_ref(), &bucket, &key).await?;
+            let guard = Box::pin(acquire_self_copy_namespace_lock(store.as_ref(), &bucket, &key)).await?;
             src_opts.no_lock = true;
             src_get_opts.no_lock = true;
             dst_opts.no_lock = true;
@@ -608,7 +615,7 @@ impl DefaultObjectUsecase {
                 && object_lock_checks_required_for_state(&object_lock_config_state));
         let previous_current_sizes: Option<Option<(u64, Result<u64, StorageError>)>> = if copy_prelookup_required {
             let mut current_opts: ObjectOptions = internal_object_info_lookup_opts(
-                get_opts(&bucket, &key, dest_version_id.clone(), None, envelope.headers())
+                Box::pin(get_opts(&bucket, &key, dest_version_id.clone(), None, envelope.headers()))
                     .await
                     .map_err(ApiError::from)?,
             );
@@ -933,13 +940,12 @@ impl DefaultObjectUsecase {
 
         src_info.user_defined = Arc::new(user_defined);
 
-        let quota_check = self
-            .check_bucket_quota(
-                &bucket,
-                QuotaOperation::CopyObject,
-                u64::try_from(actual_size).map_err(|_| S3Error::new(S3ErrorCode::UnexpectedContent))?,
-            )
-            .await?;
+        let quota_check = Box::pin(self.check_bucket_quota(
+            &bucket,
+            QuotaOperation::CopyObject,
+            u64::try_from(actual_size).map_err(|_| S3Error::new(S3ErrorCode::UnexpectedContent))?,
+        ))
+        .await?;
         let quota_enabled = quota_check.as_ref().is_some_and(|result| result.quota_limit.is_some());
         if let Some(quota_check) = quota_check.as_ref() {
             apply_quota_admission(&mut dst_opts, quota_check)?;
@@ -971,7 +977,7 @@ impl DefaultObjectUsecase {
             let src_opts = src_opts.clone();
             let dst_opts = dst_opts.clone();
             let table_data_plane_publication_guards = table_data_plane_publication_guards;
-            async move {
+            Box::pin(async move {
                 let _source_bucket_lifecycle_guard = source_bucket_lifecycle_guard;
                 let _destination_bucket_lifecycle_guard_storage = destination_bucket_lifecycle_guard_storage;
                 let _self_copy_lock_guard = _self_copy_lock_guard;
@@ -1001,7 +1007,12 @@ impl DefaultObjectUsecase {
                     .await;
                 }
 
-                maybe_enqueue_transition_immediate(&oi, LcEventSrc::S3CopyObject, dst_opts.expected_bucket_incarnation_id).await;
+                Box::pin(maybe_enqueue_transition_immediate(
+                    &oi,
+                    LcEventSrc::S3CopyObject,
+                    dst_opts.expected_bucket_incarnation_id,
+                ))
+                .await;
                 let _ = invalidate_object_data_cache_after_copy_success(&cache_adapter, &bucket, &key).await;
 
                 let dest_versioned = dst_opts.versioned;
@@ -1029,7 +1040,7 @@ impl DefaultObjectUsecase {
                     rustfs_scanner::SegmentInvalidationProducerIdentity::PutObject,
                 );
                 Ok::<_, S3Error>((oi, dest_versioned))
-            }
+            })
         });
         let (oi, dest_versioned) = copy_commit.await.map_err(|err| {
             S3Error::with_message(S3ErrorCode::InternalError, format!("copy object commit owner task failed: {err}"))
@@ -2370,6 +2381,113 @@ mod tests {
             )
             .await
             .expect("clean up excluded-prefix test bucket");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn execute_copy_object_owned_future_is_heap_boxed_and_fits_2mib_stack() {
+        std::thread::Builder::new()
+            .name("copy-2mib-stack-regression".to_owned())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build current-thread runtime on 2 MiB stack");
+                runtime.block_on(async {
+                    use crate::app::storage_api::test::contract::bucket::{
+                        BucketOperations as _, DeleteBucketOptions, MakeBucketOptions,
+                    };
+
+                    let (store, context) = real_store_test_context().await;
+                    let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
+                    let probe_fut = usecase.execute_copy_object_owned(
+                        copy_envelope(HeaderMap::new()),
+                        copy_input("probe-bucket", "src.txt", "dst.txt", None),
+                    );
+                    assert_eq!(
+                        std::mem::size_of_val(&probe_fut),
+                        std::mem::size_of::<usize>(),
+                        "execute_copy_object_owned must return a single-pointer heap-boxed future"
+                    );
+                    drop(probe_fut);
+
+                    let slot = crate::app::runtime_sources::ServerContextSlot::new();
+                    assert!(slot.install(Arc::clone(&context)));
+                    let gateway = crate::server::TestGateway::over(&context, slot);
+                    let bucket = format!("copy-2mib-stack-{}", Uuid::new_v4());
+                    let key = "self-copy-2mib.txt";
+                    let payload = b"bounded 2 MiB stack self-copy".to_vec();
+
+                    store
+                        .make_bucket(
+                            &bucket,
+                            &MakeBucketOptions {
+                                versioning_enabled: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("create versioned bucket on 2 MiB stack");
+                    let seeded = store
+                        .put_object(
+                            &bucket,
+                            key,
+                            &mut PutObjReader::from_vec(payload.clone()),
+                            &ObjectOptions {
+                                versioned: true,
+                                user_defined: HashMap::from([("content-type".to_owned(), "text/plain".to_owned())]),
+                                write_completion: crate::app::storage_api::object_usecase::WriteCompletion::TailDrained,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("seed UUID version on 2 MiB stack");
+                    let preserved_vid = seeded.version_id.expect("seeded UUID version");
+                    publish_bucket_versioning_xml(
+                        &store,
+                        &bucket,
+                        b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
+                    )
+                    .await;
+
+                    let resp = gateway
+                        .signed(
+                            Method::PUT,
+                            &format!("/{bucket}/{key}"),
+                            vec![
+                                ("x-amz-copy-source", format!("/{bucket}/{key}")),
+                                ("x-amz-metadata-directive", "REPLACE".to_owned()),
+                                ("content-type", "application/octet-stream".to_owned()),
+                            ],
+                            Bytes::new(),
+                        )
+                        .await
+                        .expect("materialized self-copy via TestGateway on 2 MiB stack");
+                    assert_eq!(resp.status(), http::StatusCode::OK);
+                    assert_eq!(
+                        resp.headers()
+                            .get("x-amz-copy-source-version-id")
+                            .and_then(|v| v.to_str().ok()),
+                        Some(preserved_vid.to_string().as_str())
+                    );
+                    assert_eq!(read_store_object_bytes(&store, &bucket, key, &ObjectOptions::default()).await, payload);
+
+                    store
+                        .delete_bucket(
+                            &bucket,
+                            &DeleteBucketOptions {
+                                force: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("cleanup 2 MiB stack test bucket");
+                });
+            })
+            .expect("spawn 2 MiB stack regression thread")
+            .join()
+            .expect("2 MiB stack self-copy thread must not overflow");
     }
 
     #[tokio::test]

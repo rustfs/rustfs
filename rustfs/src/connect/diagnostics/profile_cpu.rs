@@ -744,11 +744,13 @@ mod local_cpu {
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     fn load_executable_symbols(cancel: &CancellationToken) -> Result<HashSet<String>, ProfileError> {
+        const MAX_EXECUTABLE_BYTES: u64 = 8_589_934_592;
+
         check_cancel(cancel)?;
         let path = std::env::current_exe().map_err(|_| ProfileError::SourceUnavailable)?;
         let executable = std::fs::File::open(path).map_err(|_| ProfileError::SourceUnavailable)?;
         let size = executable.metadata().map_err(|_| ProfileError::SourceUnavailable)?.len();
-        if size == 0 || size > 1_073_741_824 {
+        if size == 0 || size > MAX_EXECUTABLE_BYTES {
             return Err(ProfileError::SourceUnavailable);
         }
         let cache = object::read::ReadCache::new(executable);

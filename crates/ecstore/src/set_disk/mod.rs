@@ -2896,6 +2896,71 @@ mod prepared_get_object_metadata_tests {
 
         assert_eq!(restored, payload);
     }
+
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn prepared_get_object_reader_metadata_reuses_quorum_selected_cache_and_verified_inline_body() {
+        use rustfs_storage_api::ObjectOperations;
+        let (_dirs, set_disks) = make_local_set_disks(4, 2).await;
+        let bucket = "prepared-reader-quorum-cache-inline";
+        let object = "inline-4k.bin";
+        let payload = vec![b'k'; 4096];
+        let write_opts = ObjectOptions {
+            no_lock: true,
+            ..Default::default()
+        };
+
+        set_disks
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket should be created");
+        let mut put_reader = PutObjReader::from_vec(payload.clone());
+        set_disks
+            .put_object(bucket, object, &mut put_reader, &write_opts)
+            .await
+            .expect("inline object should be written");
+
+        let read_opts = ObjectOptions {
+            no_lock: true,
+            metadata_cache_safe: true,
+            ..Default::default()
+        };
+        // Prime GET_OBJECT_METADATA_CACHE via HEAD (`get_object_info`), which publishes a
+        // QuorumSelected entry with `verified_inline_body`.
+        let head_info = set_disks
+            .get_object_info(bucket, object, &read_opts)
+            .await
+            .expect("HEAD should succeed and populate QuorumSelected cache entry");
+        assert_eq!(head_info.size, payload.len() as i64);
+
+        let calls = disk_call_counters::observe(object);
+        let metadata = set_disks
+            .prepare_get_object_reader_metadata(bucket, object, &None, &read_opts)
+            .await
+            .expect("prepared reader metadata should hit QuorumSelected cache");
+        assert_eq!(
+            calls.total(disk_call_counters::KIND_READ_VERSION),
+            0,
+            "prepared GET reader metadata must reuse QuorumSelected cache entry from HEAD without re-reading xl.meta"
+        );
+
+        let mut reader = set_disks
+            .get_object_reader_with_prepared_metadata(bucket, object, None, HeaderMap::new(), &read_opts, metadata)
+            .await
+            .expect("prepared inline reader should open");
+        assert_eq!(
+            calls.total(disk_call_counters::KIND_BODY_DECODE),
+            0,
+            "prepared inline reader must reuse verified_inline_body without re-running erasure decode"
+        );
+        let mut restored = Vec::new();
+        reader
+            .stream
+            .read_to_end(&mut restored)
+            .await
+            .expect("prepared inline body should stream");
+        assert_eq!(restored, payload);
+    }
 }
 
 impl SetDisks {
@@ -2922,6 +2987,25 @@ impl SetDisks {
     ) -> Result<PreparedGetObjectMetadata> {
         let snapshot = self
             .get_object_fileinfo_for_object_read(bucket, object, opts, true, false)
+            .await?;
+        let object_info = build_get_object_info(snapshot.fi(), bucket, object, opts.versioned || opts.version_suspended);
+        Ok(PreparedGetObjectMetadata {
+            snapshot,
+            object_info: Some(object_info),
+        })
+    }
+
+    pub(crate) async fn prepare_get_object_reader_metadata(
+        &self,
+        bucket: &str,
+        object: &str,
+        range: &Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+    ) -> Result<PreparedGetObjectMetadata> {
+        let allow_early_stop = (!opts.no_lock || opts.metadata_cache_safe)
+            && ops::object::data_read_metadata_early_stop_request_shape_allowed(range, opts);
+        let snapshot = self
+            .get_object_fileinfo_for_get_object_reader(bucket, object, opts, true, allow_early_stop)
             .await?;
         let object_info = build_get_object_info(snapshot.fi(), bucket, object, opts.versioned || opts.version_suspended);
         Ok(PreparedGetObjectMetadata {

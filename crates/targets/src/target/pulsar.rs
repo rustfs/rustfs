@@ -440,6 +440,10 @@ impl<E> Target<E> for PulsarTarget<E>
 where
     E: PluginEvent,
 {
+    fn replays_queued_payload(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> TargetID {
         self.id.clone()
     }
