@@ -25,7 +25,7 @@
 //! check" row, or a remainder the handler still decides. A backend failure is indeterminate.
 //! An operation the table serves with no row is denied.
 
-use super::stack::OriginalS3Path;
+use super::stack::{OriginalS3Authority, OriginalS3Path};
 use crate::app::{RequestCredentials, RequestEnvelope, RequestHead};
 use crate::auth::{get_session_token, keystone_is_owner};
 use crate::runtime_sources::ServerContextSlot;
@@ -190,6 +190,12 @@ fn prepare_request(
     let mut headers = HeaderMap::new();
     for (name, value) in header_view.iter_raw() {
         headers.append(name.clone(), value.clone());
+    }
+    if !headers.contains_key(http::header::HOST)
+        && let Some(authority) = context.server_extensions().get::<OriginalS3Authority>()
+    {
+        let host = http::HeaderValue::from_str(authority.0.as_str()).map_err(|_| Decision::Indeterminate)?;
+        headers.insert(http::header::HOST, host);
     }
     let uri =
         request_uri(context.server_extensions().get::<OriginalS3Path>(), raw_query).map_err(|()| Decision::Indeterminate)?;
@@ -681,6 +687,9 @@ impl AuthorizationRequest for RouteRequest<'_> {
     fn policy_headers(&self) -> &HeaderMap {
         AuthorizationRequest::policy_headers(self.inner)
     }
+    fn is_post_object(&self) -> bool {
+        AuthorizationRequest::is_post_object(self.inner)
+    }
     fn install_post_object_policy_headers(&mut self, headers: PostObjectPolicyHeaders) {
         AuthorizationRequest::install_post_object_policy_headers(self.inner, headers);
     }
@@ -938,7 +947,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[derive(Default)]
-    struct CaptureEarlyEnvelope(std::sync::OnceLock<Uri>);
+    struct CaptureEarlyEnvelope(std::sync::Mutex<Vec<(Uri, http::HeaderValue)>>);
 
     impl Authorizer for CaptureEarlyEnvelope {
         fn authorize_route<'a>(
@@ -963,7 +972,10 @@ mod tests {
                     .query()
                     .is_none()
             );
-            self.0.set(prepared.envelope.uri().clone()).unwrap();
+            self.0
+                .lock()
+                .unwrap()
+                .push((prepared.envelope.uri().clone(), prepared.envelope.headers()[http::header::HOST].clone()));
             Box::pin(async { Decision::Deny })
         }
 
@@ -1000,14 +1012,34 @@ mod tests {
             async move { Ok::<_, Infallible>(service.call_bytes(request).await.map(|_| ())) }
         });
         let target = "/photos//a%20b%2Bc.jpg?versionId=first%2B";
-        let request = http::Request::get(target)
-            .header("host", "localhost")
-            .header("x-original-uri", "/unrelated")
-            .body(bytes::Bytes::new())
-            .unwrap();
-        let response = S3StackService::new(s3).oneshot(request).await.unwrap();
-        assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
-        assert_eq!(probe.0.get(), Some(&target.parse::<Uri>().unwrap()));
+        let service = S3StackService::new(s3);
+        let absolute = format!("https://localhost:9001{target}");
+        for (version, uri, header, expected_host) in [
+            (http::Version::HTTP_11, target, Some("localhost"), "localhost"),
+            (http::Version::HTTP_2, absolute.as_str(), None, "localhost:9001"),
+            (http::Version::HTTP_3, absolute.as_str(), None, "localhost:9001"),
+        ] {
+            let mut request = http::Request::get(uri)
+                .version(version)
+                .header("x-original-uri", "/unrelated");
+            if let Some(host) = header {
+                request = request.header(http::header::HOST, host);
+            }
+            let response = service
+                .clone()
+                .oneshot(request.body(bytes::Bytes::new()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+            let (received, host) = probe
+                .0
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("early authorization received the request");
+            assert_eq!(received, target.parse::<Uri>().unwrap());
+            assert_eq!(host, expected_host);
+        }
     }
 
     #[test]

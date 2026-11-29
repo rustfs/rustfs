@@ -84,7 +84,7 @@ impl Host {
     }
 
     pub fn equal(&self, other: &Host) -> bool {
-        self.to_string() == other.to_string()
+        self == other
     }
 }
 
@@ -111,7 +111,7 @@ pub fn extract_req_params_header(head: &HeaderMap) -> HashMap<String, String> {
 /// [`REDACTED_SECRET`] so secrets never reach downstream audit/notification
 /// sinks. Non-sensitive headers keep their existing behavior.
 pub fn extract_params_header(head: &HeaderMap) -> HashMap<String, String> {
-    let mut params = HashMap::new();
+    let mut params = HashMap::with_capacity(head.keys_len());
     for (key, value) in head.iter() {
         let name = key.as_str();
         if is_sensitive_header(name) {
@@ -221,10 +221,11 @@ pub fn parse_host(s: &str) -> Result<Host, NetError> {
         if !(1..=253).contains(&host.len()) {
             return false;
         }
-        for (i, label) in host.split('.').enumerate() {
-            if i + 1 == host.split('.').count() && label.is_empty() {
-                continue;
-            }
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if trimmed.is_empty() {
+            return false;
+        }
+        for label in trimmed.split('.') {
             if !(1..=63).contains(&label.len()) || !HOST_LABEL_REGEX.is_match(label) {
                 return false;
             }
@@ -586,6 +587,13 @@ mod tests {
         let host = result.expect("operation should succeed");
         assert_eq!(host.name, "example.com");
         assert_eq!(host.port, Some(443));
+
+        let fqdn = parse_host("example.com.:443").expect("FQDN with trailing dot should succeed");
+        assert_eq!(fqdn.name, "example.com.");
+        assert_eq!(fqdn.port, Some(443));
+
+        assert!(matches!(parse_host("."), Err(NetError::InvalidHost)));
+        assert!(matches!(parse_host(".:80"), Err(NetError::InvalidHost)));
     }
 
     #[test]

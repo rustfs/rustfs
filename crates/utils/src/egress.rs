@@ -450,12 +450,88 @@ impl OutboundPolicy {
     }
 
     pub fn validate_url(&self, url: &Url) -> Result<(), OutboundPolicyError> {
-        self.validate_target(url).map(|_| ())
+        self.validate_target(url, false, false).map(|_| ())
     }
 
     pub fn resolver_for(&self, url: &Url) -> Result<OutboundDnsResolver, OutboundPolicyError> {
-        let target = self.validate_target(url)?;
+        let target = self.validate_target(url, false, false)?;
         Ok(OutboundDnsResolver::new(target.host, target.allow_restricted))
+    }
+
+    /// Validate an outbound URL while allowing non-metadata private storage endpoints
+    /// (RFC1918 and IPv6 ULA excluding cloud metadata addresses).
+    pub fn validate_url_allow_private(&self, url: &Url) -> Result<(), OutboundPolicyError> {
+        self.validate_storage_url(url, true, false)
+    }
+
+    /// Validate an outbound storage endpoint URL with explicit private-network and
+    /// loopback opt-ins. Link-local, metadata, unspecified, and translation ranges
+    /// remain unconditionally forbidden.
+    pub fn validate_storage_url(&self, url: &Url, allow_private: bool, allow_loopback: bool) -> Result<(), OutboundPolicyError> {
+        self.validate_target(url, allow_private, allow_loopback).map(|_| ())
+    }
+
+    /// Virtual-hosted S3 requests may connect to the endpoint or its bucket subdomain.
+    /// Each needs its own exact origin allowance to use restricted addresses.
+    pub fn resolver_for_virtual_bucket(&self, endpoint: &Url, bucket: &str) -> Result<OutboundDnsResolver, OutboundPolicyError> {
+        let mut resolver = self.resolver_for(endpoint)?;
+        let host = format!("{bucket}.{}", endpoint.host_str().ok_or(OutboundPolicyError::MissingHost)?);
+        let mut target = endpoint.clone();
+        target.set_host(Some(&host)).map_err(|_| OutboundPolicyError::ForbiddenHost {
+            host,
+            reason: "invalid tier bucket hostname",
+        })?;
+        let target = self.validate_target(&target, false, false)?;
+        if target.allow_restricted {
+            resolver.allowed_restricted_hosts.push(target.host);
+        }
+        Ok(resolver)
+    }
+
+    /// Validate an outbound URL and construct a connection-time DNS resolver that allows
+    /// non-metadata private storage endpoints while still blocking loopback, link-local,
+    /// metadata, unspecified, shared, and special-use addresses (including via DNS rebinding).
+    pub fn resolver_for_allow_private(&self, url: &Url) -> Result<OutboundDnsResolver, OutboundPolicyError> {
+        self.resolver_for_storage_endpoint(url, true, false)
+    }
+
+    /// Validate a storage endpoint URL and construct a connection-time DNS resolver with
+    /// explicit private-network and loopback opt-ins.
+    pub fn resolver_for_storage_endpoint(
+        &self,
+        url: &Url,
+        allow_private: bool,
+        allow_loopback: bool,
+    ) -> Result<OutboundDnsResolver, OutboundPolicyError> {
+        let target = self.validate_target(url, allow_private, allow_loopback)?;
+        Ok(OutboundDnsResolver::with_options(
+            target.host,
+            target.allow_restricted,
+            allow_private,
+            allow_loopback,
+        ))
+    }
+
+    /// Validate a URL and resolve + filter its current DNS addresses against this policy.
+    ///
+    /// Prefer binding [`Self::resolver_for`] (or [`Self::resolver_for_allow_private`]) directly
+    /// to the HTTP client's connection-time DNS resolver whenever the transport supports it, so
+    /// DNS rebinding between validation and connection is also prevented.
+    pub async fn resolve_and_validate_url(&self, url: &Url) -> std::io::Result<Vec<SocketAddr>> {
+        let resolver = self
+            .resolver_for(url)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::PermissionDenied, err))?;
+        let host = normalized_host(url)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, OutboundPolicyError::MissingHost))?;
+        let port = url.port_or_known_default().unwrap_or(0);
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let mut addrs = resolver.resolve_host(&host).await?;
+        for addr in &mut addrs {
+            addr.set_port(port);
+        }
+        Ok(addrs)
     }
 
     /// Configures `builder` for a single outbound request to `url` using system proxy settings.
@@ -505,7 +581,7 @@ impl OutboundPolicy {
         dns_override: Option<OutboundDnsLookup>,
         builder: reqwest::ClientBuilder,
     ) -> Result<reqwest::ClientBuilder, OutboundClientError> {
-        let target = self.validate_target(url)?;
+        let target = self.validate_target(url, false, false)?;
 
         if !target.bypass_proxy
             && let Some(matched_proxy) = proxy_matcher.match_target(&target, url)?
@@ -530,7 +606,12 @@ impl OutboundPolicy {
         Ok(builder.no_proxy().dns_resolver(target_resolver))
     }
 
-    fn validate_target(&self, url: &Url) -> Result<ValidatedTarget, OutboundPolicyError> {
+    fn validate_target(
+        &self,
+        url: &Url,
+        allow_private: bool,
+        allow_loopback: bool,
+    ) -> Result<ValidatedTarget, OutboundPolicyError> {
         validate_http_url_shape(url)?;
         let raw_host = url.host_str().ok_or(OutboundPolicyError::MissingHost)?;
         let normalized = normalize_host_str(raw_host);
@@ -542,9 +623,9 @@ impl OutboundPolicy {
         let is_ipv6 = parsed_ip.is_some_and(|ip| ip.is_ipv6());
         let bypass_proxy = host == "localhost" || parsed_ip.is_some_and(is_loopback_ip);
         let classification = if host == "localhost" {
-            Err("loopback host")
+            if allow_loopback { Ok(()) } else { Err("loopback host") }
         } else if let Some(ip) = parsed_ip {
-            validate_policy_ip(ip)
+            validate_policy_ip_with_options(ip, allow_private, allow_loopback)
         } else {
             Ok(())
         };
@@ -578,7 +659,9 @@ impl OutboundPolicy {
 #[derive(Clone)]
 pub struct OutboundDnsResolver {
     peer_kind: OutboundPeerKind,
-    allowed_restricted_host: Option<String>,
+    allowed_restricted_hosts: Vec<String>,
+    allow_private: bool,
+    allow_loopback_host: Option<String>,
     lookup_override: Option<OutboundDnsLookup>,
 }
 
@@ -586,7 +669,9 @@ impl fmt::Debug for OutboundDnsResolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OutboundDnsResolver")
             .field("peer_kind", &self.peer_kind)
-            .field("allowed_restricted_host", &self.allowed_restricted_host)
+            .field("allowed_restricted_hosts", &self.allowed_restricted_hosts)
+            .field("allow_private", &self.allow_private)
+            .field("allow_loopback_host", &self.allow_loopback_host)
             .field("has_lookup_override", &self.lookup_override.is_some())
             .finish()
     }
@@ -594,9 +679,15 @@ impl fmt::Debug for OutboundDnsResolver {
 
 impl OutboundDnsResolver {
     fn new(host: String, allow_restricted: bool) -> Self {
+        Self::with_options(host, allow_restricted, false, false)
+    }
+
+    fn with_options(host: String, allow_restricted: bool, allow_private: bool, allow_loopback: bool) -> Self {
         Self {
             peer_kind: OutboundPeerKind::Target,
-            allowed_restricted_host: allow_restricted.then_some(host),
+            allowed_restricted_hosts: if allow_restricted { vec![host.clone()] } else { Vec::new() },
+            allow_private,
+            allow_loopback_host: allow_loopback.then_some(host),
             lookup_override: None,
         }
     }
@@ -609,7 +700,9 @@ impl OutboundDnsResolver {
     pub fn for_proxy() -> Self {
         Self {
             peer_kind: OutboundPeerKind::Proxy,
-            allowed_restricted_host: None,
+            allowed_restricted_hosts: Vec::new(),
+            allow_private: false,
+            allow_loopback_host: None,
             lookup_override: None,
         }
     }
@@ -646,62 +739,94 @@ impl OutboundDnsResolver {
             }
         }))
     }
+
+    /// Inject a DNS lookup for a caller while applying the same address policy.
+    #[doc(hidden)]
+    pub fn with_resolve_override<F>(self, lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<Vec<SocketAddr>> + Send + Sync + 'static,
+    {
+        self.with_lookup_override(Arc::new(lookup))
+    }
+
+    /// Filter resolved addresses for `host` according to this resolver's outbound policy.
+    pub fn filter_resolved_addresses(&self, host: &str, addresses: Vec<SocketAddr>) -> std::io::Result<Vec<SocketAddr>> {
+        let normalized_host = host.trim_end_matches('.').trim_matches(['[', ']']).to_ascii_lowercase();
+        if addresses.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("DNS resolution for '{normalized_host}' returned no addresses"),
+            ));
+        }
+
+        let allow_restricted = self.allowed_restricted_hosts.contains(&normalized_host);
+        let allow_loopback = self.allow_loopback_host.as_deref() == Some(normalized_host.as_str());
+        let mut recoverable = false;
+        let addrs = addresses
+            .into_iter()
+            .filter(|address| match self.peer_kind {
+                OutboundPeerKind::Proxy => validate_policy_ip(address.ip())
+                    .err()
+                    .is_none_or(proxy_restricted_reason_allowed),
+                OutboundPeerKind::Target => {
+                    match validate_policy_ip_with_options(address.ip(), self.allow_private, allow_loopback) {
+                        Ok(()) => true,
+                        Err(reason) => {
+                            let can_override = restricted_reason_can_be_overridden(reason);
+                            recoverable |= can_override;
+                            allow_restricted && can_override
+                        }
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        if addrs.is_empty() {
+            let rejection = match self.peer_kind {
+                OutboundPeerKind::Target => OutboundDnsPolicyRejection::new(normalized_host, recoverable),
+                OutboundPeerKind::Proxy => OutboundDnsPolicyRejection::new_proxy(normalized_host),
+            };
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, rejection));
+        }
+        Ok(addrs)
+    }
+
+    /// Perform a fresh uncached DNS lookup for `host` and filter every returned address
+    /// against this resolver's outbound policy.
+    pub async fn resolve_host(&self, host: &str) -> std::io::Result<Vec<SocketAddr>> {
+        let normalized_host = host.trim_end_matches('.').trim_matches(['[', ']']).to_ascii_lowercase();
+        let overridden = self.lookup_override.as_ref().and_then(|lookup| lookup(&normalized_host));
+        let addresses = if let Some(addresses) = overridden {
+            addresses
+        } else {
+            // Do not use the cached resolver in `crate::net`: every new connection must
+            // classify the addresses returned at that boundary so DNS rebinding fails closed.
+            tokio::net::lookup_host((normalized_host.as_str(), 0))
+                .await
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::NotFound, err))?
+                .collect()
+        };
+
+        self.filter_resolved_addresses(&normalized_host, addresses)
+    }
 }
 
 impl reqwest::dns::Resolve for OutboundDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().trim_end_matches('.').to_ascii_lowercase();
-        let peer_kind = self.peer_kind;
-        let allow_restricted =
-            peer_kind == OutboundPeerKind::Target && self.allowed_restricted_host.as_deref() == Some(host.as_str());
-        let lookup_override = self.lookup_override.clone();
+        let resolver = self.clone();
+        let host = name.as_str().to_string();
         Box::pin(async move {
-            let overridden = lookup_override.as_ref().and_then(|lookup| lookup(&host));
-
-            let addresses = if let Some(addresses) = overridden {
-                addresses
-            } else {
-                // Do not use the cached resolver in `crate::net`: every new connection must
-                // classify the addresses returned at that boundary so DNS rebinding fails closed.
-                tokio::net::lookup_host((host.as_str(), 0))
-                    .await
-                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::NotFound, err))?
-                    .collect()
-            };
-            if addresses.is_empty() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("DNS resolution for '{host}' returned no addresses"),
-                )
-                .into());
-            }
-            let mut allow_origin_can_recover = false;
-            let addrs = addresses
-                .into_iter()
-                .filter(|address| match validate_policy_ip(address.ip()) {
-                    Ok(()) => true,
-                    Err(reason) => match peer_kind {
-                        OutboundPeerKind::Target => {
-                            let recoverable = restricted_reason_can_be_overridden(reason);
-                            allow_origin_can_recover |= recoverable;
-                            allow_restricted && recoverable
-                        }
-                        OutboundPeerKind::Proxy => proxy_restricted_reason_allowed(reason),
-                    },
-                })
-                .collect::<Vec<_>>();
-            if addrs.is_empty() {
-                let rejection = match peer_kind {
-                    OutboundPeerKind::Target => OutboundDnsPolicyRejection::new(host, allow_origin_can_recover),
-                    OutboundPeerKind::Proxy => OutboundDnsPolicyRejection::new_proxy(host),
-                };
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, rejection).into());
-            }
+            let addrs = resolver.resolve_host(&host).await?;
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
 
+/// Syntax and literal-IP preflight check for outbound URLs.
+///
+/// This helper rejects `localhost` and forbidden literal IP addresses, but does not
+/// resolve hostnames or prevent DNS rebinding. Callers making outbound HTTP requests to
+/// hostname-bearing URLs must pair URL validation with [`OutboundPolicy::resolver_for`]
+/// at the connection boundary.
 pub fn validate_outbound_url(url: &Url) -> Result<(), OutboundUrlError> {
     let Some(raw_host) = url.host_str() else {
         return Err(OutboundUrlError::MissingHost);
@@ -804,6 +929,41 @@ fn restricted_reason_can_be_overridden(reason: &str) -> bool {
 
 fn proxy_restricted_reason_allowed(reason: &str) -> bool {
     matches!(reason, "loopback host" | "loopback address" | "private address" | "shared address")
+}
+
+fn validate_policy_ip_with_options(ip: IpAddr, allow_private: bool, allow_loopback: bool) -> Result<(), &'static str> {
+    match validate_policy_ip(ip) {
+        Ok(()) => Ok(()),
+        Err("private address") if allow_private && is_storage_private_ip(ip) => Ok(()),
+        Err("loopback address") if allow_loopback && is_direct_loopback_ip(ip) => Ok(()),
+        Err(reason) => Err(reason),
+    }
+}
+
+fn is_storage_private_ip(ip: IpAddr) -> bool {
+    if is_metadata_endpoint(ip) {
+        return false;
+    }
+    let ip = match ip {
+        IpAddr::V6(v6) => {
+            if v6.is_unique_local() {
+                return true;
+            }
+            match embedded_ipv4(v6) {
+                Some(v4) => IpAddr::V4(v4),
+                None => return false,
+            }
+        }
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    };
+    !is_metadata_endpoint(ip) && matches!(ip, IpAddr::V4(v4) if v4.is_private())
+}
+
+fn is_direct_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback() || embedded_ipv4(v6).is_some_and(|v4| v4.is_loopback()),
+    }
 }
 
 fn validate_policy_ip(ip: IpAddr) -> Result<(), &'static str> {
@@ -994,6 +1154,36 @@ mod tests {
     use std::net::{IpAddr, SocketAddr};
     use std::sync::{Arc, Mutex};
     use url::Url;
+
+    #[test]
+    fn virtual_bucket_dns_checks_the_exact_origin_for_private_addresses() {
+        let endpoint = Url::parse("https://oss.example.test:8443").unwrap();
+        let policy = OutboundPolicy::from_allowed_origins(
+            "https://oss.example.test:8443,https://archive.oss.example.test:8443,https://other.oss.example.test:443",
+        )
+        .unwrap();
+        let private = vec!["10.10.0.8:0".parse::<SocketAddr>().unwrap()];
+        for (bucket, allowed) in [("archive", true), ("other", false)] {
+            let resolver = policy.resolver_for_virtual_bucket(&endpoint, bucket).unwrap();
+            assert_eq!(
+                resolver
+                    .filter_resolved_addresses("oss.example.test", private.clone())
+                    .unwrap(),
+                private
+            );
+            assert_eq!(
+                resolver
+                    .filter_resolved_addresses(&format!("{bucket}.oss.example.test"), private.clone())
+                    .is_ok(),
+                allowed
+            );
+            assert!(
+                resolver
+                    .filter_resolved_addresses("unlisted.oss.example.test", private.clone())
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn validate_outbound_url_allows_public_hostname() {
@@ -2233,5 +2423,74 @@ mod tests {
                 "proxy policy error leaked secret: {err_text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn resolver_for_allow_private_permits_private_storage_but_blocks_loopback_and_metadata() {
+        let policy = OutboundPolicy::default();
+        let endpoint = Url::parse("https://private-tier.internal:9443").expect("endpoint should parse");
+        let resolver = policy
+            .resolver_for_allow_private(&endpoint)
+            .expect("private-storage policy should accept hostname")
+            .with_resolve_override(|host| match host {
+                "private-tier.internal" => Some(vec![
+                    SocketAddr::new("10.20.30.40".parse().expect("RFC1918"), 0),
+                    SocketAddr::new("fd12:3456::1".parse().expect("ULA"), 0),
+                    SocketAddr::new("127.0.0.1".parse().expect("loopback"), 0),
+                    SocketAddr::new("169.254.169.254".parse().expect("metadata"), 0),
+                    SocketAddr::new("fd00:ec2::254".parse().expect("ipv6 metadata"), 0),
+                    SocketAddr::new("64:ff9b::a00:1".parse().expect("nat64 private"), 0),
+                    SocketAddr::new("2002:a00:1::".parse().expect("6to4 private"), 0),
+                ]),
+                "rebound-loopback.internal" => Some(vec![SocketAddr::new("127.0.0.1".parse().expect("loopback"), 0)]),
+                "rebound-metadata.internal" => Some(vec![SocketAddr::new("169.254.169.254".parse().expect("metadata"), 0)]),
+                _ => None,
+            });
+
+        let resolved = resolver
+            .resolve_host("private-tier.internal")
+            .await
+            .expect("RFC1918 and non-metadata ULA answers should remain");
+        let ips = resolved.into_iter().map(|addr| addr.ip()).collect::<Vec<_>>();
+        assert_eq!(
+            ips,
+            vec![
+                "10.20.30.40".parse::<std::net::IpAddr>().expect("RFC1918"),
+                "fd12:3456::1".parse::<std::net::IpAddr>().expect("ULA"),
+            ]
+        );
+
+        let loopback_err = resolver
+            .resolve_host("rebound-loopback.internal")
+            .await
+            .expect_err("loopback DNS rebind must fail closed even in private-storage mode");
+        assert_eq!(loopback_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(find_outbound_dns_policy_rejection(&loopback_err).is_some());
+
+        let metadata_err = resolver
+            .resolve_host("rebound-metadata.internal")
+            .await
+            .expect_err("metadata DNS rebind must fail closed even in private-storage mode");
+        assert_eq!(metadata_err.kind(), std::io::ErrorKind::PermissionDenied);
+        let rejection = find_outbound_dns_policy_rejection(&metadata_err).expect("typed metadata rejection");
+        assert!(!rejection.allow_origin_can_recover());
+    }
+
+    #[tokio::test]
+    async fn resolve_and_validate_url_blocks_literal_and_hostname_forbidden_targets() {
+        let policy = OutboundPolicy::default();
+        let loopback = Url::parse("http://127.0.0.1:9000/test").expect("loopback URL");
+        let err = policy
+            .resolve_and_validate_url(&loopback)
+            .await
+            .expect_err("literal loopback must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let public_ip = Url::parse("https://8.8.8.8:8443/test").expect("public IP URL");
+        let addrs = policy
+            .resolve_and_validate_url(&public_ip)
+            .await
+            .expect("public literal IP should resolve without DNS");
+        assert_eq!(addrs, vec![SocketAddr::new("8.8.8.8".parse().expect("ip"), 8443)]);
     }
 }

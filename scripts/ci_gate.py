@@ -641,7 +641,16 @@ def check_lint_lane(jobs: dict) -> list[str]:
 
 def ci_dev_workflows(root: Path) -> tuple[dict[str, dict], dict]:
     """The jobs of every workflow that reads ci-dev, by file name, and cache-warm.yml's jobs."""
-    readers = {name: workflow_document((root / ".github/workflows" / name).read_text())["jobs"] for name in ("ci.yml", "reference-parity.yml")}
+    reader_files = (
+        "ci.yml",
+        "dual-stack-nightly.yml",
+        "e2e-replication-nightly.yml",
+        "fuzz.yml",
+        "gateway-acceptance.yml",
+        "mint.yml",
+        "reference-parity.yml",
+    )
+    readers = {name: workflow_document((root / ".github/workflows" / name).read_text())["jobs"] for name in reader_files}
     return readers, workflow_document((root / ".github/workflows/cache-warm.yml").read_text())["jobs"]
 
 

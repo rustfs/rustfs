@@ -681,10 +681,10 @@ jobs:
           # Dedicated key: rust-cache cannot tell runner images apart, so
           # sharing a key with an sm-standard lane would let two different
           # system images overwrite each other's artifacts (same reasoning as
-          # ci.yml's ci-uring lane). Saved from this nightly job itself so the
-          # next night starts warm.
+          # ci.yml's ci-uring lane). Saved from main runs so the next night
+          # starts warm without branch dispatches polluting the cache quota.
           cache-shared-key: kms-vault-lane
-          cache-save-if: 'true'
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           install-build-packaging-tools: 'false'
           install-test-tools: 'false'
 

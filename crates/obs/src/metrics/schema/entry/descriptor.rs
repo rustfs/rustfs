@@ -53,9 +53,9 @@ impl MetricDescriptor {
     /// Get the full metric name in Prometheus style: <namespace>_<subsystem>_<name>
     pub fn get_full_metric_name(&self) -> String {
         let namespace = self.namespace.as_str();
-        let formatted_subsystem = self.subsystem.as_str();
+        let formatted_subsystem = self.subsystem.as_metric_str();
 
-        format!("{}_{}_{}", namespace, formatted_subsystem, self.name.as_str())
+        format!("{}_{}_{}", namespace, formatted_subsystem, self.name.as_metric_str())
     }
 
     /// check whether the label is in the label set

@@ -108,10 +108,9 @@ impl KeystoneAuthProvider {
         }
 
         // Cache token
+        let keystone_token = Arc::new(keystone_token);
         if self.enable_cache {
-            self.token_cache
-                .insert(token.to_string(), Arc::new(keystone_token.clone()))
-                .await;
+            self.token_cache.insert(token.to_string(), Arc::clone(&keystone_token)).await;
         }
 
         info!(
@@ -163,8 +162,9 @@ impl KeystoneAuthProvider {
         let keystone_token = self.ec2_to_keystone_token(&ec2_cred).await?;
 
         // Cache
+        let keystone_token = Arc::new(keystone_token);
         if self.enable_cache {
-            self.ec2_cache.insert(cache_key, Arc::new(keystone_token.clone())).await;
+            self.ec2_cache.insert(cache_key, Arc::clone(&keystone_token)).await;
         }
 
         info!(
@@ -194,7 +194,7 @@ impl KeystoneAuthProvider {
         let groups = Some(token.roles.clone());
 
         // Add Keystone-specific claims
-        let mut claims = HashMap::new();
+        let mut claims = HashMap::with_capacity(8);
         claims.insert("keystone_user_id".to_string(), json!(token.user_id));
         claims.insert("keystone_username".to_string(), json!(token.username));
         if let Some(ref proj_id) = token.project_id {

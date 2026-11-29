@@ -580,7 +580,6 @@ jobs:
         mode: [default, fips]
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-      CARGO_BUILD_JOBS: "2"
     steps:
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -591,7 +590,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-fips-provider
+          cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
 
@@ -605,6 +604,8 @@ jobs:
 
       - name: Verify provider installation
         shell: bash
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: |
           args=()
           if [[ '${{ matrix.mode }}' == 'fips' ]]; then

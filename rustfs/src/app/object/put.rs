@@ -1292,6 +1292,53 @@ impl Drop for PutObjectCommitted {
     }
 }
 
+#[inline(never)]
+fn apply_hoisted_put_headers(input: &mut PutObjectWriteInput, headers: &HeaderMap) -> S3Result<()> {
+    if input.storage_class.is_none() {
+        input.storage_class = super::shared::optional_header_string(headers, "x-amz-storage-class")?;
+    }
+    if input.tagging.is_none() {
+        input.tagging = super::shared::optional_header_string(headers, "x-amz-tagging")?;
+    }
+    if input.website_redirect_location.is_none() {
+        input.website_redirect_location = super::shared::optional_header_string(headers, "x-amz-website-redirect-location")?;
+    }
+    if input.object_lock_legal_hold_status.is_none() {
+        input.object_lock_legal_hold_status = super::shared::optional_header_string(headers, AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER)?;
+    }
+    if input.object_lock_mode.is_none() {
+        input.object_lock_mode = super::shared::optional_header_string(headers, AMZ_OBJECT_LOCK_MODE_LOWER)?;
+    }
+    if input.object_lock_retain_until_date.is_none() {
+        input.object_lock_retain_until_date = super::shared::optional_object_lock_retain_until_from_headers(headers)?;
+    }
+    if input.ssekms_key_id.is_none() {
+        input.ssekms_key_id = super::shared::optional_header_string(headers, "x-amz-server-side-encryption-aws-kms-key-id")?;
+    }
+    if input.checksum_crc32.is_none() {
+        input.checksum_crc32 = super::shared::optional_header_string(headers, "x-amz-checksum-crc32")?;
+    }
+    if input.checksum_crc32c.is_none() {
+        input.checksum_crc32c = super::shared::optional_header_string(headers, "x-amz-checksum-crc32c")?;
+    }
+    if input.checksum_sha1.is_none() {
+        input.checksum_sha1 = super::shared::optional_header_string(headers, "x-amz-checksum-sha1")?;
+    }
+    if input.checksum_sha256.is_none() {
+        input.checksum_sha256 = super::shared::optional_header_string(headers, "x-amz-checksum-sha256")?;
+    }
+    if input.checksum_crc64nvme.is_none() {
+        input.checksum_crc64nvme = super::shared::optional_header_string(headers, "x-amz-checksum-crc64nvme")?;
+    }
+    if input.checksum_algorithm.is_none() {
+        input.checksum_algorithm = match super::shared::optional_header_string(headers, "x-amz-sdk-checksum-algorithm")? {
+            Some(value) => Some(value),
+            None => super::shared::optional_header_string(headers, "x-amz-checksum-algorithm")?,
+        };
+    }
+    Ok(())
+}
+
 impl DefaultObjectUsecase {
     fn should_use_large_put_concurrency_tuning(size: i64) -> bool {
         size >= DEFAULT_PUT_LARGE_CONCURRENCY_TUNING_MIN_SIZE_BYTES
@@ -1361,6 +1408,10 @@ impl DefaultObjectUsecase {
             envelope.verified_presigned().is_some(),
         )?;
         let is_post_object = envelope.post_object().is_some() || envelope.is_gateway_post();
+        let mut input = input;
+        if !is_post_object {
+            apply_hoisted_put_headers(&mut input, envelope.headers())?;
+        }
         if is_post_object && is_post_object_sse_kms_requested(&input, envelope.headers()) {
             return Err(rustfs_s3_types::s3_error!(
                 NotImplemented,
@@ -5267,6 +5318,324 @@ mod tests {
         }
     }
 
+    /// The stored ETag form of a single-part customer-key object on an imported
+    /// drive set; a response shows its last 32 characters.
+    #[cfg(feature = "m-compatible")]
+    const SEALED_ETAG: &str = "20000f00ae1b28a996b85ecef920fb8da6843e2838328dbfef3a9a266201f27ee3f8c64555ea36a2196275c2261d745d";
+
+    #[cfg(feature = "m-compatible")]
+    struct SealedEtagObject {
+        store: Arc<ECStore>,
+        bucket: String,
+        encoded_key: String,
+        key_md5: String,
+        payload: Bytes,
+    }
+
+    /// Writes `ledger.csv` under a customer key and gives it [`SEALED_ETAG`]
+    /// as its stored ETag, the way such an object arrives on an imported
+    /// drive set.
+    #[cfg(feature = "m-compatible")]
+    async fn customer_key_object_with_sealed_etag(bucket_prefix: &str) -> SealedEtagObject {
+        use md5::{Digest as _, Md5};
+
+        let context = crate::storage::storage_api::bootstrap_instance_ctx();
+        assert!(
+            context.object_encryption_resolver().is_some(),
+            "real SSE-C reads need the production encryption resolver"
+        );
+        let (store, bucket) = crate::app::gating_test_env::durable_quota_test_bucket(bucket_prefix, 1 << 20).await;
+        let object = "ledger.csv";
+
+        let customer_key = [0x2a_u8; 32];
+        let encoded_key = base64_simd::STANDARD.encode_to_string(customer_key);
+        let key_md5 = {
+            let mut hasher = Md5::new();
+            hasher.update(customer_key);
+            base64_simd::STANDARD.encode_to_string(hasher.finalize())
+        };
+        let payload = Bytes::from_static(b"customer-key protected payload");
+        Box::pin(DefaultObjectUsecase::from_global().execute_put_object_owned(
+            method_only_put_envelope(),
+            PutObjectWriteInput {
+                sse_customer_algorithm: Some("AES256".to_string()),
+                sse_customer_key: Some(encoded_key.clone()),
+                sse_customer_key_md5: Some(key_md5.clone()),
+                ..put_bytes(bucket.clone(), object, payload.clone())
+            },
+        ))
+        .await
+        .expect("SSE-C PUT");
+        store
+            .put_object_metadata(
+                &bucket,
+                object,
+                &ObjectOptions {
+                    eval_metadata: Some(HashMap::from([("etag".to_owned(), SEALED_ETAG.to_owned())])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("store the sealed ETag form");
+        let stored = store
+            .get_object_info(&bucket, object, &ObjectOptions::default())
+            .await
+            .expect("stored object");
+        assert_eq!(stored.etag.as_deref(), Some(SEALED_ETAG), "the fixture must reach the read path sealed");
+
+        SealedEtagObject {
+            store,
+            bucket,
+            encoded_key,
+            key_md5,
+            payload,
+        }
+    }
+
+    /// A client can only send back the ETag a read answered with. Where the
+    /// stored ETag is sealed that is not the stored one, and a conditional GET
+    /// or HEAD has to compare the one the client holds: the ETag from HEAD
+    /// must satisfy `If-Match` and turn `If-None-Match` into a 304.
+    #[cfg(feature = "m-compatible")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn etag_answered_by_head_round_trips_through_conditional_reads_of_a_sealed_etag() {
+        const SEALED: &str = SEALED_ETAG;
+        let SealedEtagObject {
+            bucket,
+            encoded_key,
+            key_md5,
+            payload,
+            ..
+        } = customer_key_object_with_sealed_etag("sealed-etag-round-trip").await;
+        let object = "ledger.csv";
+        let usecase = DefaultObjectUsecase::from_global();
+
+        let read_headers = |condition: Option<(http::HeaderName, &str)>| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-amz-server-side-encryption-customer-algorithm", HeaderValue::from_static("AES256"));
+            headers.insert(
+                "x-amz-server-side-encryption-customer-key",
+                HeaderValue::from_str(&encoded_key).expect("encoded customer key is a valid header"),
+            );
+            headers.insert(
+                "x-amz-server-side-encryption-customer-key-md5",
+                HeaderValue::from_str(&key_md5).expect("customer key MD5 is a valid header"),
+            );
+            if let Some((name, value)) = condition {
+                let value = if name == http::header::IF_MATCH || name == http::header::IF_NONE_MATCH {
+                    format!("\"{value}\"")
+                } else {
+                    value.to_owned()
+                };
+                headers.insert(name, HeaderValue::from_str(&value).expect("condition header"));
+            }
+            headers
+        };
+        let head = |condition: Option<(http::HeaderName, &'static str)>| {
+            let input = rustfs_gateway_types::dto::HeadObjectInput {
+                sse_customer_algorithm: Some("AES256".to_owned()),
+                sse_customer_key: Some(SseCustomerKey::new(encoded_key.clone())),
+                sse_customer_key_md5: Some(key_md5.clone()),
+                ..head_object_input(&bucket, object, None)
+            };
+            let envelope = head_envelope(read_headers(condition), http::Extensions::new());
+            let usecase = &usecase;
+            async move { Box::pin(crate::app::test_seams::head_object_gateway(usecase, envelope, input)).await }
+        };
+        let get = |condition: Option<(http::HeaderName, &'static str)>| {
+            let input = rustfs_gateway_types::dto::GetObjectInput {
+                sse_customer_algorithm: Some("AES256".to_owned()),
+                sse_customer_key: Some(SseCustomerKey::new(encoded_key.clone())),
+                sse_customer_key_md5: Some(key_md5.clone()),
+                ..get_object_input(&bucket, object, None)
+            };
+            let envelope = get_envelope(read_headers(condition), http::Extensions::new());
+            let usecase = &usecase;
+            async move { Box::pin(get_object_gateway(usecase, envelope, input)).await }
+        };
+
+        let answered: &'static str = Box::leak(
+            head(None)
+                .await
+                .expect("unconditional HEAD")
+                .output
+                .etag
+                .expect("HEAD answers with an ETag")
+                .opaque
+                .into_boxed_str(),
+        );
+        assert_eq!(
+            answered,
+            &SEALED[SEALED.len() - 32..],
+            "HEAD answers with the presented ETag, not the stored form"
+        );
+
+        // If-Match with the ETag HEAD answered with: both reads go through.
+        head(Some((http::header::IF_MATCH, answered)))
+            .await
+            .expect("HEAD If-Match with the ETag HEAD answered with");
+        let matched = get(Some((http::header::IF_MATCH, answered)))
+            .await
+            .expect("GET If-Match with the ETag HEAD answered with");
+        assert_eq!(matched.output.etag.as_ref().map(|etag| etag.opaque.as_str()), Some(answered));
+        assert_eq!(read_get_body(matched.output.body.expect("GET body")).await, payload);
+
+        // If-None-Match with it: both reads are a 304 that carries the same ETag.
+        let quoted = format!("\"{answered}\"");
+        for not_modified in [
+            head(Some((http::header::IF_NONE_MATCH, answered))).await.err(),
+            get(Some((http::header::IF_NONE_MATCH, answered))).await.err(),
+        ] {
+            let not_modified = not_modified.expect("If-None-Match with the ETag HEAD answered with is a 304");
+            assert_eq!(not_modified.code(), &OwnedS3ErrorCode::NotModified);
+            assert_eq!(not_modified.headers().expect("304 validators")["etag"], quoted.as_str());
+        }
+
+        // A date condition names no ETag, and its 304 still carries the ETag
+        // HEAD answers with, not the stored form.
+        let last_modified = head(None)
+            .await
+            .expect("unconditional HEAD")
+            .output
+            .dto
+            .last_modified
+            .expect("HEAD answers with Last-Modified");
+        let http_date: &'static str = Box::leak(
+            time::OffsetDateTime::from_unix_timestamp(last_modified.secs())
+                .expect("Last-Modified is a valid time")
+                .format(&super::super::RFC1123)
+                .expect("HTTP date")
+                .into_boxed_str(),
+        );
+        for not_modified in [
+            head(Some((http::header::IF_MODIFIED_SINCE, http_date))).await.err(),
+            get(Some((http::header::IF_MODIFIED_SINCE, http_date))).await.err(),
+        ] {
+            let not_modified = not_modified.expect("If-Modified-Since with the Last-Modified HEAD answered with is a 304");
+            assert_eq!(not_modified.code(), &OwnedS3ErrorCode::NotModified);
+            assert_eq!(not_modified.headers().expect("304 validators")["etag"], quoted.as_str());
+        }
+
+        // The stored form was never shown to a client and matches nothing.
+        for precondition_failed in [
+            head(Some((http::header::IF_MATCH, SEALED))).await.err(),
+            get(Some((http::header::IF_MATCH, SEALED))).await.err(),
+        ] {
+            assert_eq!(
+                precondition_failed.expect("If-Match with the stored form fails").code(),
+                &OwnedS3ErrorCode::PreconditionFailed
+            );
+        }
+        let unmatched = get(Some((http::header::IF_NONE_MATCH, SEALED)))
+            .await
+            .expect("If-None-Match with the stored form reads the object");
+        assert_eq!(read_get_body(unmatched.output.body.expect("GET body")).await, payload);
+    }
+
+    /// The same holds for the source conditions of a copy: the ETag HEAD
+    /// answered with for the source satisfies `x-amz-copy-source-if-match` on
+    /// CopyObject and UploadPartCopy, and the stored form matches nothing.
+    #[cfg(feature = "m-compatible")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn etag_answered_by_head_satisfies_copy_source_conditions_on_a_sealed_etag() {
+        use super::super::{CopyObjectWriteInput, CopySourceCondition};
+        use crate::app::multipart_usecase::{DefaultMultipartUsecase, UploadPartCopyWriteInput, UploadPartTarget};
+        use crate::storage::storage_api::contract::multipart::MultipartOperations as _;
+        use rustfs_gateway_types::CopySourceValue;
+
+        let SealedEtagObject {
+            store,
+            bucket,
+            encoded_key,
+            key_md5,
+            payload,
+        } = customer_key_object_with_sealed_etag("sealed-etag-copy-source").await;
+        let answered = &SEALED_ETAG[SEALED_ETAG.len() - 32..];
+        let source = || CopySourceValue::Bucket {
+            bucket: bucket.clone(),
+            key: "ledger.csv".to_owned(),
+            version_id: None,
+        };
+        let strong = |etag: &str| Some(CopySourceCondition::Strong(etag.to_owned()));
+
+        let usecase = DefaultObjectUsecase::from_global();
+        let copy =
+            |destination: &'static str, if_match: Option<CopySourceCondition>, if_none_match: Option<CopySourceCondition>| {
+                let input = CopyObjectWriteInput {
+                    bucket: bucket.clone(),
+                    key: destination.to_owned(),
+                    copy_source: Some(source()),
+                    copy_source_sse_customer_algorithm: Some("AES256".to_owned()),
+                    copy_source_sse_customer_key: Some(encoded_key.clone()),
+                    copy_source_sse_customer_key_md5: Some(key_md5.clone()),
+                    copy_source_if_match: if_match,
+                    copy_source_if_none_match: if_none_match,
+                    ..Default::default()
+                };
+                usecase.execute_copy_object_owned(method_only_put_envelope(), input)
+            };
+        copy("copied.csv", strong(answered), None)
+            .await
+            .expect("CopyObject with the ETag HEAD answered with for the source");
+        let mut copied = store
+            .get_object_reader(&bucket, "copied.csv", None, HeaderMap::new(), &ObjectOptions::default())
+            .await
+            .expect("copied object");
+        let mut plaintext = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut copied.stream, &mut plaintext)
+            .await
+            .expect("copied body");
+        assert_eq!(plaintext, payload, "the copy reads the source plaintext");
+        for (refused, why) in [
+            (copy("refused.csv", strong(SEALED_ETAG), None).await, "if-match with the stored form"),
+            (copy("refused.csv", None, strong(answered)).await, "if-none-match with the answered ETag"),
+        ] {
+            let error = refused.err().unwrap_or_else(|| panic!("CopyObject must refuse {why}"));
+            assert_eq!(error.code(), &OwnedS3ErrorCode::PreconditionFailed, "{why}");
+        }
+
+        let multipart = DefaultMultipartUsecase::from_global();
+        let upload = store
+            .new_multipart_upload(&bucket, "assembled.csv", &ObjectOptions::default())
+            .await
+            .expect("multipart upload");
+        let copy_part = |if_match: Option<CopySourceCondition>, if_none_match: Option<CopySourceCondition>| {
+            let input = UploadPartCopyWriteInput {
+                target: UploadPartTarget::Legacy {
+                    bucket: bucket.clone(),
+                    key: "assembled.csv".to_owned(),
+                    upload_id: upload.upload_id.clone(),
+                },
+                part_number: 1,
+                copy_source: source(),
+                copy_source_range: None,
+                copy_source_if_match: if_match,
+                copy_source_if_none_match: if_none_match,
+                copy_source_dates: Default::default(),
+                sse_customer_algorithm: None,
+                sse_customer_key: None,
+                sse_customer_key_md5: None,
+                copy_source_sse_customer_algorithm: Some("AES256".to_owned()),
+                copy_source_sse_customer_key: Some(encoded_key.clone()),
+                copy_source_sse_customer_key_md5: Some(key_md5.clone()),
+            };
+            let multipart = &multipart;
+            async move { Box::pin(multipart.execute_upload_part_copy_owned(method_only_put_envelope(), input)).await }
+        };
+        copy_part(strong(answered), None)
+            .await
+            .expect("UploadPartCopy with the ETag HEAD answered with for the source");
+        for (refused, why) in [
+            (copy_part(strong(SEALED_ETAG), None).await, "if-match with the stored form"),
+            (copy_part(None, strong(answered)).await, "if-none-match with the answered ETag"),
+        ] {
+            let error = refused.err().unwrap_or_else(|| panic!("UploadPartCopy must refuse {why}"));
+            assert_eq!(error.code(), &OwnedS3ErrorCode::PreconditionFailed, "{why}");
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn quota_rejects_ciphertext_replication_before_polling_the_body() {
@@ -6331,5 +6700,96 @@ mod oversize_single_upload_tests {
         let err = reject_oversize_single_upload(ceiling + 1).expect_err("one byte over must be rejected");
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::EntityTooLarge);
         assert_eq!(err.message(), Some("Your proposed upload exceeds the maximum allowed object size."));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn put_object_echoes_and_verifies_hoisted_checksum_headers() {
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+
+        let (store, context) = crate::app::object::test_support::real_store_test_context().await;
+        let usecase = DefaultObjectUsecase::with_context(Some(context));
+        let bucket = format!("put-hoisted-checksum-{}", Uuid::new_v4());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+
+        let payload = b"hoisted-put-checksum-payload";
+        let expected_sha256 = {
+            use sha2::{Digest, Sha256};
+            base64_simd::STANDARD.encode_to_string(Sha256::digest(payload))
+        };
+
+        // 1. Hoisted checksum + algorithm in headers (with DTO checksum fields None) succeeds and echoes checksum.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-amz-checksum-sha256",
+            http::HeaderValue::from_str(&expected_sha256).expect("sha256 header"),
+        );
+        headers.insert("x-amz-sdk-checksum-algorithm", http::HeaderValue::from_static("SHA256"));
+        let envelope = crate::app::RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method: http::Method::PUT,
+                uri: http::Uri::from_static("/bucket/checked.txt"),
+                headers,
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            http::Extensions::new(),
+        );
+        let input = PutObjectWriteInput {
+            bucket: bucket.clone(),
+            key: "checked.txt".to_owned(),
+            body: Some(NativeBody::from_bytes(Bytes::from_static(payload))),
+            content_length: Some(payload.len() as i64),
+            ..Default::default()
+        };
+        let output = Box::pin(usecase.execute_put_object_owned(envelope, input))
+            .await
+            .expect("PUT with hoisted checksum should succeed");
+        assert_eq!(output.checksum_sha256.as_deref(), Some(expected_sha256.as_str()));
+
+        // 2. Mismatched hoisted checksum fails validation.
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(
+            "x-amz-checksum-sha256",
+            http::HeaderValue::from_static("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        );
+        bad_headers.insert("x-amz-sdk-checksum-algorithm", http::HeaderValue::from_static("SHA256"));
+        let bad_envelope = crate::app::RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method: http::Method::PUT,
+                uri: http::Uri::from_static("/bucket/bad.txt"),
+                headers: bad_headers,
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            http::Extensions::new(),
+        );
+        let bad_input = PutObjectWriteInput {
+            bucket: bucket.clone(),
+            key: "bad.txt".to_owned(),
+            body: Some(NativeBody::from_bytes(Bytes::from_static(payload))),
+            content_length: Some(payload.len() as i64),
+            ..Default::default()
+        };
+        let err = Box::pin(usecase.execute_put_object_owned(bad_envelope, bad_input))
+            .await
+            .expect_err("PUT with mismatched hoisted checksum must fail");
+        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::BadDigest);
+
+        store
+            .delete_bucket(
+                &bucket,
+                &DeleteBucketOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("clean up hoisted checksum bucket");
     }
 }

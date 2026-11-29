@@ -108,13 +108,25 @@ pub const AMZ_RUSTFS_SNOWBALL_IGNORE_ERRORS: &str = "X-Amz-Meta-Rustfs-Snowball-
 /// Transport controls must not become commands when stored metadata is sent to a tier.
 /// Accepts both persisted metadata names and their HTTP header spellings.
 pub fn is_snowball_transport_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    let name = key.strip_prefix("x-amz-meta-").unwrap_or(&key);
-    name == "snowball-auto-extract"
-        || key == "x-amz-snowball-auto-extract"
+    let name = if key.len() >= "x-amz-meta-".len()
+        && key
+            .get(.."x-amz-meta-".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-amz-meta-"))
+    {
+        &key["x-amz-meta-".len()..]
+    } else {
+        key
+    };
+    name.eq_ignore_ascii_case("snowball-auto-extract")
+        || key.eq_ignore_ascii_case("x-amz-snowball-auto-extract")
         || ["snowball-prefix", "snowball-ignore-dirs", "snowball-ignore-errors"]
             .iter()
-            .any(|suffix| name.ends_with(suffix))
+            .any(|suffix| {
+                name.len() >= suffix.len()
+                    && name
+                        .get(name.len() - suffix.len()..)
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+            })
 }
 
 // Object lock enabled
@@ -210,14 +222,24 @@ pub trait HeaderExt {
 
 impl HeaderExt for HashMap<String, String> {
     fn lookup(&self, s: &str) -> Option<&str> {
-        let train = s.to_case(Case::Train);
+        if self.is_empty() {
+            return None;
+        }
+        if let Some(v) = self.get(s) {
+            return Some(v);
+        }
         let lower = s.to_ascii_lowercase();
-        let keys = [s, lower.as_str(), train.as_str()];
-
-        for key in keys {
-            if let Some(v) = self.get(key) {
-                return Some(v);
-            }
+        if lower != s
+            && let Some(v) = self.get(lower.as_str())
+        {
+            return Some(v);
+        }
+        let train = s.to_case(Case::Train);
+        if train != s
+            && train != lower
+            && let Some(v) = self.get(train.as_str())
+        {
+            return Some(v);
         }
 
         None
@@ -252,6 +274,19 @@ static SUPPORTED_HEADERS: LazyLock<HashMap<String, bool>> = LazyLock::new(|| {
     m.insert("x-amz-replication-status".to_string(), true);
     m
 });
+const SUPPORTED_HEADER_NAMES: &[&str] = &[
+    "content-type",
+    "cache-control",
+    "content-encoding",
+    "content-disposition",
+    "content-language",
+    "x-amz-website-redirect-location",
+    "x-amz-object-lock-mode",
+    "x-amz-metadata-directive",
+    "x-amz-object-lock-retain-until-date",
+    "expires",
+    "x-amz-replication-status",
+];
 const SSE_HEADERS: &[&str] = &[
     AMZ_SERVER_SIDE_ENCRYPTION,
     AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID,
@@ -261,15 +296,29 @@ const SSE_HEADERS: &[&str] = &[
     AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
 ];
 
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 pub fn is_standard_query_value(qs_key: &str) -> bool {
     *SUPPORTED_QUERY_VALUES.get(qs_key).unwrap_or(&false)
 }
 
 pub fn is_storageclass_header(header_key: &str) -> bool {
-    header_key.to_lowercase() == AMZ_STORAGE_CLASS.to_lowercase()
+    header_key.eq_ignore_ascii_case(AMZ_STORAGE_CLASS)
+        || (!header_key.is_ascii() && header_key.to_lowercase() == AMZ_STORAGE_CLASS)
 }
 
 pub fn is_standard_header(header_key: &str) -> bool {
+    if header_key.is_ascii() {
+        if !header_key.bytes().any(|b| b.is_ascii_uppercase()) {
+            return SUPPORTED_HEADERS.contains_key(header_key);
+        }
+        return SUPPORTED_HEADER_NAMES
+            .iter()
+            .any(|header| header_key.eq_ignore_ascii_case(header));
+    }
     *SUPPORTED_HEADERS.get(&header_key.to_lowercase()).unwrap_or(&false)
 }
 
@@ -280,6 +329,13 @@ pub fn is_sse_header(header_key: &str) -> bool {
 }
 
 pub fn is_amz_header(header_key: &str) -> bool {
+    if header_key.is_ascii() {
+        return starts_with_ignore_ascii_case(header_key, "x-amz-meta-")
+            || starts_with_ignore_ascii_case(header_key, "x-amz-grant-")
+            || header_key.eq_ignore_ascii_case("x-amz-acl")
+            || is_sse_header(header_key)
+            || starts_with_ignore_ascii_case(header_key, "x-amz-checksum-");
+    }
     let key = header_key.to_lowercase();
     key.starts_with("x-amz-meta-")
         || key.starts_with("x-amz-grant-")
@@ -289,11 +345,13 @@ pub fn is_amz_header(header_key: &str) -> bool {
 }
 
 pub fn is_rustfs_header(header_key: &str) -> bool {
-    header_key.to_lowercase().starts_with("x-rustfs-")
+    starts_with_ignore_ascii_case(header_key, "x-rustfs-")
+        || (!header_key.is_ascii() && header_key.to_lowercase().starts_with("x-rustfs-"))
 }
 
 pub fn is_minio_header(header_key: &str) -> bool {
-    header_key.to_lowercase().starts_with("x-minio-")
+    starts_with_ignore_ascii_case(header_key, "x-minio-")
+        || (!header_key.is_ascii() && header_key.to_lowercase().starts_with("x-minio-"))
 }
 
 #[cfg(test)]

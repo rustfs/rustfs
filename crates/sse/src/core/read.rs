@@ -20,6 +20,7 @@ use crate::core::keying::metadata::stored_ssec_metadata;
 use crate::core::keying::stored::{
     StoredManagedKey, open_under_customer_key, open_under_stored_data_key, recognize_stored_managed_key,
 };
+use crate::core::keying::{SealedEtag, has_sealed_etag_form, open_sealed_etag, sealed_etag};
 use crate::core::request::{SseKmsPrincipal, operation_host};
 use crate::core::s3::authorization::authorize_sse_kms_key;
 use crate::core::s3::headers::{SseReadResponseHeaders, managed_sse_public_header};
@@ -120,11 +121,12 @@ pub async fn sse_decryption(host: &dyn SseHost, request: DecryptionRequest<'_>) 
 /// Contract, mirrored from [`sse_decryption`] item by item:
 /// - SSE-C: missing request key/MD5 and stored/request MD5 mismatch fail with
 ///   the same errors and precedence, and the provided key is fully validated.
-/// - Managed SSE: per-key `kms:Decrypt` authorization runs ahead of every other
-///   failure mode, and the request's KMS audit summary records the same
-///   scheme/key/version/outcome fields the unwrap-based path recorded. The
-///   success outcome is honest because a failed unwrap aborts the read in the
-///   object layer before response classification is ever reached.
+/// - Managed SSE: client-initiated reads authorize `kms:Decrypt` ahead of
+///   unwrapping via [`authorize_sse_kms_object_read`]; this check retains the
+///   same authorization as defense in depth and records the request's KMS audit
+///   summary (scheme/key/version/outcome). The success outcome is honest
+///   because a failed unwrap aborts the read in the object layer before
+///   response classification is ever reached.
 /// - Objects without SSE metadata — and managed metadata whose scheme cannot
 ///   be established in this build — classify as `None`, exactly where
 ///   [`sse_decryption`] returned `None`.
@@ -161,20 +163,17 @@ pub async fn classify_sse_read_response(
         return Ok(None);
     };
 
-    // Ahead of every other failure mode, so a denied caller learns nothing
-    // about the key beyond "not yours".
+    // Defense in depth after the pre-unwrap authorization in the S3 read layer.
     if let Err(error) =
         authorize_sse_kms_key(host, request.principal, stored.sse_type, KmsAction::DecryptAction, &kms_key_id).await
     {
-        if let Some((sse_type, key_id)) = stored_managed_encryption_key(request.metadata) {
-            record_managed_kms_outcome(
-                request.principal,
-                sse_type,
-                Some(&key_id),
-                || stored_envelope_master_key_version(request.metadata),
-                Err(&error),
-            );
-        }
+        record_managed_kms_outcome(
+            request.principal,
+            stored.sse_type,
+            Some(&kms_key_id),
+            || stored_envelope_master_key_version(request.metadata),
+            Err(&error),
+        );
         return Err(error);
     }
 
@@ -192,8 +191,139 @@ pub async fn classify_sse_read_response(
         sse_customer_key_md5: None,
         // The key id was needed above to authorize the read, but an AES256
         // object's wrapping key is internal: only aws:kms objects advertise it.
-        ssekms_key_id: matches!(stored.sse_type, SSEType::SseKms).then_some(kms_key_id),
+        ssekms_key_id: matches!(stored.sse_type, SSEType::SseKms).then(|| stored.response_kms_key_id(kms_key_id)),
     }))
+}
+
+/// Authorize `kms:Decrypt` for a client read before the object layer unwraps
+/// the stored data key.
+///
+/// Uses the same managed-key recognition and default-key resolution as
+/// [`sse_decryption`] and [`classify_sse_read_response`], so a denied caller
+/// receives `AccessDenied` before KMS is called and cannot distinguish a
+/// missing, disabled, pending-deletion, or corrupted key from an unauthorized
+/// one.
+pub async fn authorize_sse_kms_object_read(
+    host: &dyn SseHost,
+    principal: Option<&SseKmsPrincipal>,
+    metadata: &HashMap<String, String>,
+) -> Result<(), SseError> {
+    let host = operation_host(host, principal);
+    let Some((stored, kms_key_id)) = resolve_stored_managed_key(host, metadata).await else {
+        return Ok(());
+    };
+
+    let result = authorize_sse_kms_key(host, principal, stored.sse_type, KmsAction::DecryptAction, &kms_key_id).await;
+    // Only a denial is recorded here: an allowed read goes on to unwrap the key,
+    // and that operation reports its own outcome.
+    if let Err(error) = &result {
+        record_managed_kms_outcome(
+            principal,
+            stored.sse_type,
+            Some(&kms_key_id),
+            || stored_envelope_master_key_version(metadata),
+            Err(error),
+        );
+    }
+
+    result
+}
+
+/// Response headers for a metadata-only read of an object that stores none of
+/// the public SSE headers.
+///
+/// RustFS persists the public scheme headers with every encrypted write, and a
+/// metadata-only read answers with them as stored; such an object classifies
+/// as `None` here. MinIO persists only its internal sealed-key slots and
+/// synthesizes the public headers onto each response, so for a MinIO-written
+/// object the scheme is inferred from the slot, the way
+/// [`classify_sse_read_response`] infers it for a full read.
+///
+/// `None` also covers a plaintext object and — in a build without the MinIO
+/// read path — every object whose scheme only the sealed-key slot names.
+///
+/// No key is unwrapped and nothing is authorized here: this reports how the
+/// object is stored, exactly as the stored-header path does. For SSE-C the
+/// request's customer-key MD5 is echoed because MinIO stores none; it is the
+/// value the request declared, which the caller has checked against the
+/// request's key but which only an unseal can prove against the object.
+pub fn classify_unrecorded_sse_response(
+    metadata: &HashMap<String, String>,
+    sse_customer_key_md5: Option<&String>,
+) -> Option<SseReadResponseHeaders> {
+    if metadata.contains_key("x-amz-server-side-encryption")
+        || metadata.contains_key("x-amz-server-side-encryption-customer-algorithm")
+    {
+        return None;
+    }
+
+    if stored_ssec_metadata(metadata) {
+        return Some(SseReadResponseHeaders {
+            server_side_encryption: String::from(AMZ_ENCRYPTION_AES),
+            sse_customer_algorithm: Some(String::from(stored_ssec_algorithm(metadata))),
+            sse_customer_key_md5: sse_customer_key_md5.cloned(),
+            ssekms_key_id: None,
+        });
+    }
+
+    let stored = recognize_stored_managed_key(metadata)?;
+    let ssekms_key_id = if matches!(stored.sse_type, SSEType::SseKms) {
+        stored
+            .recorded_kms_key_id
+            .clone()
+            .map(|kms_key_id| stored.response_kms_key_id(kms_key_id))
+    } else {
+        None
+    };
+    Some(SseReadResponseHeaders {
+        server_side_encryption: managed_sse_public_header(stored.sse_type).to_string(),
+        sse_customer_algorithm: None,
+        sse_customer_key_md5: None,
+        ssekms_key_id,
+    })
+}
+
+/// The ETag a client is shown for an object whose stored ETag MinIO sealed.
+///
+/// MinIO stores the ETag of a single-part SSE object encrypted under the object
+/// key and never returns that stored form (`cmd/encryption-v1.go`,
+/// `getDecryptedETag`): an SSE-S3 object is answered with the unsealed content
+/// MD5, an SSE-KMS or SSE-C object with the last 32 hex characters of the
+/// sealed value. Returning the stored form instead changes the ETag every
+/// client recorded before the drives moved to RustFS.
+///
+/// `None` means the stored ETag is what the client sees: it is not sealed, the
+/// object is a multipart upload (its ETag is stored as shown), the object does
+/// not carry MinIO's sealed object key, or — for SSE-S3 — the object key could
+/// not be recovered. MinIO falls back to the stored value in that last case
+/// too, and the read itself reports the key failure.
+///
+/// Only an SSE-S3 object costs a data-key unwrap. SSE-S3 keys carry no per-key
+/// authorization, and the unwrap is not recorded in the KMS audit summary: it
+/// serves the response of a read that is recorded on its own.
+pub async fn sealed_etag_for_response(host: &dyn SseHost, request: DecryptionRequest<'_>, stored_etag: &str) -> Option<String> {
+    let sealed = match sealed_etag(request.metadata, stored_etag)? {
+        SealedEtag::Shown(etag) => return Some(etag),
+        SealedEtag::UnderObjectKey(sealed) => sealed,
+    };
+
+    let host = operation_host(host, request.principal);
+    let (stored, kms_key_id) = resolve_stored_managed_key(host, request.metadata).await?;
+    let bound = request.principal.is_some_and(|principal| principal.maintenance.is_some());
+    let (opened, _) = open_under_stored_data_key(host, request.bucket, request.key, &stored, &kms_key_id, bound)
+        .await
+        .ok()?;
+    open_sealed_etag(opened.key_kind, opened.key_bytes, &sealed)
+}
+
+/// Whether [`sealed_etag_for_response`] may answer with an ETag other than
+/// `stored_etag`, judged from the ETag alone and without a key.
+///
+/// For a caller that has to decide before it can await the answer: `false`
+/// means the stored ETag is the one a response carries, `true` that only
+/// [`sealed_etag_for_response`] can tell.
+pub fn stored_etag_may_be_sealed(stored_etag: &str) -> bool {
+    has_sealed_etag_form(stored_etag)
 }
 
 /// Recognize a stored managed-SSE object and name the key it is read under.

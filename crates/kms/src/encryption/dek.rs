@@ -321,6 +321,9 @@ struct DataKeyEnvelopeMarker {
 /// is exactly how the object layer ended up serializing a `HashMap` directly
 /// while the Static backend was already canonicalizing.
 pub fn context_aad(context: &HashMap<String, String>) -> Result<Vec<u8>> {
+    if context.len() <= 1 {
+        return serde_json::to_vec(context).map_err(Into::into);
+    }
     let canonical: BTreeMap<&str, &str> = context.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
     serde_json::to_vec(&canonical).map_err(Into::into)
 }
