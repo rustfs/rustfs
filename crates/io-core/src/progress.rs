@@ -28,8 +28,8 @@ pub struct OperationProgress {
     pub total_size: Option<u64>,
     /// Bytes processed.
     bytes_processed: AtomicU64,
-    /// Last update time.
-    last_update: std::sync::Mutex<Instant>,
+    /// Last update timestamp as elapsed nanoseconds since `start_time`.
+    last_update_nanos: AtomicU64,
     /// Stale timeout.
     stale_timeout: Duration,
     /// Start time for transfer rate calculation.
@@ -42,26 +42,28 @@ impl OperationProgress {
         Self {
             total_size,
             bytes_processed: AtomicU64::new(0),
-            last_update: std::sync::Mutex::new(Instant::now()),
+            last_update_nanos: AtomicU64::new(0),
             stale_timeout,
             start_time: Instant::now(),
         }
     }
 
+    #[inline]
+    fn record_update_time(&self) {
+        let elapsed_nanos = self.start_time.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.last_update_nanos.store(elapsed_nanos, Ordering::Relaxed);
+    }
+
     /// Update progress.
     pub fn update(&self, bytes: u64) {
         self.bytes_processed.store(bytes, Ordering::Relaxed);
-        if let Ok(mut last) = self.last_update.lock() {
-            *last = Instant::now();
-        }
+        self.record_update_time();
     }
 
     /// Add to progress.
     pub fn add(&self, bytes: u64) {
         self.bytes_processed.fetch_add(bytes, Ordering::Relaxed);
-        if let Ok(mut last) = self.last_update.lock() {
-            *last = Instant::now();
-        }
+        self.record_update_time();
     }
 
     /// Get current progress.
@@ -71,11 +73,8 @@ impl OperationProgress {
 
     /// Check if progress is stale.
     pub fn is_stale(&self) -> bool {
-        if let Ok(last) = self.last_update.lock() {
-            last.elapsed() > self.stale_timeout
-        } else {
-            false
-        }
+        let last_nanos = self.last_update_nanos.load(Ordering::Relaxed);
+        self.start_time.elapsed().saturating_sub(Duration::from_nanos(last_nanos)) > self.stale_timeout
     }
 
     /// Get progress percentage.

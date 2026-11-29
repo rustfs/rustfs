@@ -139,7 +139,11 @@ if [ "$BUILD_ONLY" = "1" ]; then
     exit 0
 fi
 
-toolchain=$(rustc +nightly --version 2>/dev/null || rustc --version 2>/dev/null || printf 'unknown')
+if [ "$USE_PREBUILT_BINARY" = "1" ]; then
+    toolchain=${FUZZ_BUILD_TOOLCHAIN:-$(RUSTUP_AUTO_INSTALL=0 rustc +nightly --version 2>/dev/null || printf 'prebuilt')}
+else
+    toolchain=$(RUSTUP_AUTO_INSTALL=0 rustc +nightly --version 2>/dev/null || RUSTUP_AUTO_INSTALL=0 rustc --version 2>/dev/null || printf 'unknown')
+fi
 
 # Phase 2: run each target (incremental — no recompilation if already built)
 for target in $targets; do

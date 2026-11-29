@@ -410,6 +410,41 @@ fn lifecycle_mod_time(obj: &ObjectOpts) -> Option<OffsetDateTime> {
     None
 }
 
+fn filter_rules_refs<'a>(
+    config: &'a PersistedLifecycleConfiguration,
+    obj: &ObjectOpts,
+) -> Option<Vec<&'a PersistedLifecycleRule>> {
+    if obj.name.is_empty() {
+        return None;
+    }
+    let mut rules = Vec::with_capacity(config.rules.len());
+    let mut decoded_tags: Option<HashMap<String, String>> = None;
+    let obj_size = i64::try_from(obj.size).unwrap_or(i64::MAX);
+    for rule in config.rules.iter() {
+        if rule.status.as_str() == "Disabled" {
+            continue;
+        }
+        if let Some(rule_prefix) = lifecycle_rule_prefix(rule)
+            && !obj.name.starts_with(rule_prefix)
+        {
+            continue;
+        }
+        if let Some(filter) = rule.filter.as_ref() {
+            if crate::rule::requires_tag_matching(filter) {
+                let tags = decoded_tags.get_or_insert_with(|| crate::tagging::decode_tags_to_map(&obj.user_tags));
+                if !crate::rule::test_tags_with_map(filter, tags) {
+                    continue;
+                }
+            }
+            if !obj.delete_marker && !<PersistedLifecycleFilter as Filter>::by_size(filter, obj_size) {
+                continue;
+            }
+        }
+        rules.push(rule);
+    }
+    Some(rules)
+}
+
 #[async_trait::async_trait]
 pub trait Lifecycle {
     async fn has_transition(&self) -> bool;
@@ -649,32 +684,7 @@ impl Lifecycle for PersistedLifecycleConfiguration {
     }
 
     async fn filter_rules(&self, obj: &ObjectOpts) -> Option<Vec<PersistedLifecycleRule>> {
-        if obj.name.is_empty() {
-            return None;
-        }
-        let mut rules = Vec::<PersistedLifecycleRule>::new();
-        for rule in self.rules.iter() {
-            if rule.status.as_str() == "Disabled" {
-                continue;
-            }
-            if let Some(rule_prefix) = lifecycle_rule_prefix(rule)
-                && !obj.name.starts_with(rule_prefix)
-            {
-                continue;
-            }
-            if let Some(filter) = rule.filter.as_ref() {
-                if !<PersistedLifecycleFilter as Filter>::test_tags(filter, &obj.user_tags) {
-                    continue;
-                }
-                if !obj.delete_marker
-                    && !<PersistedLifecycleFilter as Filter>::by_size(filter, i64::try_from(obj.size).unwrap_or(i64::MAX))
-                {
-                    continue;
-                }
-            }
-            rules.push(rule.clone());
-        }
-        Some(rules)
+        filter_rules_refs(self, obj).map(|rules| rules.into_iter().cloned().collect())
     }
 
     async fn eval(&self, obj: &ObjectOpts) -> Event {
@@ -696,13 +706,13 @@ impl Lifecycle for PersistedLifecycleConfiguration {
             return Event::default();
         }
 
-        let Some(lc_rules) = self.filter_rules(obj).await else {
+        let Some(lc_rules) = filter_rules_refs(self, obj) else {
             return Event::default();
         };
 
         let mut event: Option<Event> = None;
         for rule in lc_rules {
-            let Some(expiration) = rule.expiration else {
+            let Some(expiration) = rule.expiration.as_ref() else {
                 continue;
             };
             if expiration.expired_object_delete_marker.is_some_and(|v| v) {
@@ -718,7 +728,7 @@ impl Lifecycle for PersistedLifecycleConfiguration {
 
             let predicted = Event {
                 action: IlmAction::DeleteAction,
-                rule_id: rule.id.unwrap_or_default(),
+                rule_id: rule.id.clone().unwrap_or_default(),
                 due: Some(due),
                 noncurrent_days: 0,
                 newer_noncurrent_versions: 0,
@@ -752,8 +762,8 @@ impl Lifecycle for PersistedLifecycleConfiguration {
             events.push(event);
         }
 
-        if let Some(ref lc_rules) = self.filter_rules(obj).await {
-            for rule in lc_rules.iter() {
+        if let Some(lc_rules) = filter_rules_refs(self, obj) {
+            for rule in lc_rules {
                 // A retention count that PUT validation would have rejected can
                 // only come from older persistence or an import. Take no action
                 // for the rule instead of allowing another action on the same
@@ -764,7 +774,7 @@ impl Lifecycle for PersistedLifecycleConfiguration {
                         component = LOG_COMPONENT_ECSTORE,
                         subsystem = LOG_SUBSYSTEM_LIFECYCLE,
                         object = %obj.name,
-                        rule_id = %rule.id.clone().unwrap_or_default(),
+                        rule_id = %rule.id.as_deref().unwrap_or_default(),
                         reason = "corrupt_newer_noncurrent_versions",
                         "Skipped lifecycle evaluation for a rule with an invalid retention count"
                     );
@@ -997,14 +1007,13 @@ impl Lifecycle for PersistedLifecycleConfiguration {
             // failed transition has an earlier deadline. Within each action class,
             // prefer the earliest deadline using a deterministic total order.
             let event = events
-                .iter()
+                .into_iter()
                 .min_by_key(|event| {
                     (
                         ilm_action_priority_rank(&event.action),
                         event.due.unwrap_or(OffsetDateTime::UNIX_EPOCH).unix_timestamp(),
                     )
                 })
-                .cloned()
                 .unwrap_or_default();
             return event;
         }
@@ -1013,8 +1022,8 @@ impl Lifecycle for PersistedLifecycleConfiguration {
     }
 
     async fn noncurrent_versions_expiration_limit(self: Arc<Self>, obj: &ObjectOpts) -> Event {
-        if let Some(filter_rules) = self.filter_rules(obj).await {
-            for rule in filter_rules.iter() {
+        if let Some(filter_rules) = filter_rules_refs(&self, obj) {
+            for rule in filter_rules {
                 if let Some(ref noncurrent_version_expiration) = rule.noncurrent_version_expiration {
                     return if let Some(newer_noncurrent_versions) = noncurrent_version_expiration.newer_noncurrent_versions {
                         // Zero means "no count constraint"; a negative count is

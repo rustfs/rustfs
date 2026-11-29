@@ -434,6 +434,7 @@ const COPY_SOURCE_PATH: &str = "copy-source-contract/source%25%3Fkey";
 
 async fn copy_contract(server: super::RustFSServer) {
     use aws_sdk_s3::types::{ChecksumAlgorithm, ChecksumMode, MetadataDirective, TaggingDirective};
+    use rustfs_storage_api::ObjectOperations as _;
 
     let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
     for bucket in [COPY_SOURCE_BUCKET, COPY_DEST_BUCKET, "sthree-copy-contract"] {
@@ -522,6 +523,37 @@ async fn copy_contract(server: super::RustFSServer) {
         .await
         .unwrap();
     assert!(tags.tag_set().is_empty());
+
+    const LOCK_BUCKET: &str = "copy-lock-offset";
+    const RETAIN_UNTIL: &str = "x-amz-object-lock-retain-until-date";
+    const CUTOFF: &str = "2099-01-02T13:00:00.123456789-05:00";
+    client
+        .create_bucket()
+        .bucket(LOCK_BUCKET)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await
+        .unwrap();
+    client
+        .copy_object()
+        .bucket(LOCK_BUCKET)
+        .key("retained")
+        .copy_source(COPY_SOURCE_PATH)
+        .customize()
+        .mutate_request(|request| {
+            request.headers_mut().insert("x-amz-object-lock-mode", "GOVERNANCE");
+            request.headers_mut().insert(RETAIN_UNTIL, CUTOFF);
+        })
+        .send()
+        .await
+        .expect("copy with a non-UTC retain-until date");
+    let info = super::get_global_app_context()
+        .unwrap()
+        .object_store()
+        .get_object_info(LOCK_BUCKET, "retained", &rustfs_ecstore::api::object::ObjectOptions::default())
+        .await
+        .expect("read the committed copy");
+    assert_eq!(info.user_defined.get(RETAIN_UNTIL).map(String::as_str), Some(CUTOFF));
 
     let etag = source.e_tag().unwrap();
     let weak = format!("W/{etag}");

@@ -78,7 +78,7 @@ pub async fn resume_audit_system() -> AuditResult<()> {
 
 /// Dispatch an audit log entry to all targets
 pub async fn dispatch_audit_log(entry: Arc<AuditEntry>) -> AuditResult<()> {
-    let Some(system) = audit_system() else {
+    let Some(system) = AUDIT_SYSTEM.get() else {
         debug!(
             event = EVENT_AUDIT_ENTRY_DROPPED,
             component = LOG_COMPONENT_AUDIT,
@@ -119,7 +119,7 @@ pub async fn reload_audit_config(config: Config) -> AuditResult<()> {
 
 /// Returns per-target audit delivery metrics for Prometheus collection.
 pub async fn audit_target_metrics() -> Vec<AuditTargetMetricSnapshot> {
-    if let Some(system) = audit_system() {
+    if let Some(system) = AUDIT_SYSTEM.get() {
         system.snapshot_target_metrics().await
     } else {
         Vec::new()
@@ -128,7 +128,7 @@ pub async fn audit_target_metrics() -> Vec<AuditTargetMetricSnapshot> {
 
 /// Check if the global audit system is running
 pub async fn is_audit_system_running() -> bool {
-    if let Some(system) = audit_system() {
+    if let Some(system) = AUDIT_SYSTEM.get() {
         system.is_running().await
     } else {
         false

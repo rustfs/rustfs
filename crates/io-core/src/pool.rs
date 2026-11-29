@@ -293,7 +293,7 @@ impl PoolTier {
             max_buffers,
             semaphore: Arc::new(Semaphore::new(max_buffers)),
             name,
-            available_buffers: Mutex::new(Vec::new()),
+            available_buffers: Mutex::new(Vec::with_capacity(max_buffers)),
             metrics,
             acquire_metrics_lock: Mutex::new(()),
             tier_total_acquires: AtomicU64::new(0),

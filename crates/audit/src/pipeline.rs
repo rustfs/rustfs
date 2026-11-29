@@ -36,6 +36,16 @@ const EVENT_AUDIT_REPLAY_RETRY_EXHAUSTED: &str = "audit_replay_retry_exhausted";
 const EVENT_AUDIT_REPLAY_DROPPED: &str = "audit_replay_dropped";
 const EVENT_AUDIT_REPLAY_STREAM_STATUS: &str = "audit_replay_stream_status";
 
+fn into_shared_entity_target(entry: Arc<AuditEntry>) -> Arc<EntityTarget<AuditEntry>> {
+    let data = Arc::try_unwrap(entry).unwrap_or_else(|arc| (*arc).clone());
+    Arc::new(EntityTarget {
+        object_name: data.api.name.clone().unwrap_or_default(),
+        bucket_name: data.api.bucket.clone().unwrap_or_default(),
+        event_name: data.event,
+        data,
+    })
+}
+
 #[derive(Clone)]
 pub struct AuditPipeline {
     registry: Arc<Mutex<crate::AuditRegistry>>,
@@ -73,20 +83,13 @@ impl AuditPipeline {
             targets
         };
 
-        let mut tasks = Vec::new();
+        let shared_entity = into_shared_entity_target(entry);
+        let mut tasks = Vec::with_capacity(targets.len());
 
         for target in targets {
-            let entity_target = EntityTarget {
-                object_name: entry.api.name.clone().unwrap_or_default(),
-                bucket_name: entry.api.bucket.clone().unwrap_or_default(),
-                event_name: entry.event,
-                data: (*entry).clone(),
-            };
+            let entity_target = Arc::clone(&shared_entity);
 
-            let task = async move {
-                let result = target.save(Arc::new(entity_target)).await;
-                (target.id().to_string(), result)
-            };
+            let task = async move { target.save(entity_target).await.map_err(|e| (target.id().to_string(), e)) };
 
             tasks.push(task);
         }
@@ -96,13 +99,13 @@ impl AuditPipeline {
         let mut errors = Vec::new();
         let mut success_count = 0;
 
-        for (target_key, result) in results {
+        for result in results {
             match result {
                 Ok(_) => {
                     success_count += 1;
                     observability::record_target_success();
                 }
-                Err(e) => {
+                Err((target_key, e)) => {
                     error!(
                         event = EVENT_AUDIT_DISPATCH_FAILED,
                         component = LOG_COMPONENT_AUDIT,
@@ -182,21 +185,17 @@ impl AuditPipeline {
             targets
         };
 
-        let mut tasks = Vec::new();
+        let entry_count = entries.len();
+        let shared_entities: Arc<[Arc<EntityTarget<AuditEntry>>]> = entries.into_iter().map(into_shared_entity_target).collect();
+        let mut tasks = Vec::with_capacity(targets.len());
         for target in targets {
-            let entries_clone: Vec<_> = entries.iter().map(Arc::clone).collect();
+            let entries_clone = Arc::clone(&shared_entities);
 
             let task = async move {
                 let mut success_count = 0;
                 let mut errors = Vec::new();
-                for entry in entries_clone {
-                    let entity_target = EntityTarget {
-                        object_name: entry.api.name.clone().unwrap_or_default(),
-                        bucket_name: entry.api.bucket.clone().unwrap_or_default(),
-                        event_name: entry.event,
-                        data: (*entry).clone(),
-                    };
-                    match target.save(Arc::new(entity_target)).await {
+                for entity_target in entries_clone.iter() {
+                    match target.save(Arc::clone(entity_target)).await {
                         Ok(_) => {
                             success_count += 1;
                             observability::record_target_success();
@@ -207,7 +206,12 @@ impl AuditPipeline {
                         }
                     }
                 }
-                (target.id().to_string(), success_count, errors)
+                let target_id = if errors.is_empty() {
+                    String::new()
+                } else {
+                    target.id().to_string()
+                };
+                (target_id, success_count, errors)
             };
             tasks.push(task);
         }
@@ -239,7 +243,7 @@ impl AuditPipeline {
             event = EVENT_AUDIT_BATCH_DISPATCH_COMPLETED,
             component = LOG_COMPONENT_AUDIT,
             subsystem = LOG_SUBSYSTEM_PIPELINE,
-            entry_count = entries.len(),
+            entry_count = entry_count,
             success_count = total_success,
             error_count = total_errors,
             duration_ms = dispatch_time.as_millis() as u64,
@@ -254,7 +258,7 @@ impl AuditPipeline {
                 event = EVENT_AUDIT_BATCH_DISPATCH_FAILED,
                 component = LOG_COMPONENT_AUDIT,
                 subsystem = LOG_SUBSYSTEM_PIPELINE,
-                entry_count = entries.len(),
+                entry_count = entry_count,
                 error_count = total_errors,
                 duration_ms = dispatch_time.as_millis() as u64,
                 "All audit targets failed to receive audit batch"

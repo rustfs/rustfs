@@ -129,6 +129,25 @@ impl DefaultMultipartUsecase {
         envelope: RequestEnvelope,
         input: UploadPartCopyWriteInput,
     ) -> S3Result<UploadPartCopyWriteOutput> {
+        self.upload_part_copy_body_boxed(envelope, input).await
+    }
+
+    // Construct the storage future outside the instrumented poll frame. The
+    // bucket fence can open an object reader on the same worker stack.
+    #[inline(never)]
+    fn upload_part_copy_body_boxed(
+        &self,
+        envelope: RequestEnvelope,
+        input: UploadPartCopyWriteInput,
+    ) -> impl std::future::Future<Output = S3Result<UploadPartCopyWriteOutput>> + Send + '_ {
+        Box::pin(self.execute_upload_part_copy_body(envelope, input))
+    }
+
+    async fn execute_upload_part_copy_body(
+        &self,
+        envelope: RequestEnvelope,
+        input: UploadPartCopyWriteInput,
+    ) -> S3Result<UploadPartCopyWriteOutput> {
         reject_presigned_multipart_max_total_object_size_for_other_operation(
             envelope.headers(),
             envelope.uri().query(),
@@ -160,7 +179,7 @@ impl DefaultMultipartUsecase {
             part_number,
             copy_source_if_match,
             copy_source_if_none_match,
-            copy_source_dates,
+            mut copy_source_dates,
             sse_customer_algorithm,
             sse_customer_key,
             sse_customer_key_md5,
@@ -183,11 +202,16 @@ impl DefaultMultipartUsecase {
         let src_version_id = normalize_copy_source_version_id(raw_src_version_id.as_deref())?;
         validate_upload_part_copy_source_key(&src_key)?;
 
-        let rs = if let Some(range_str) = copy_source_range {
-            Some(parse_copy_source_range(&range_str)?)
-        } else {
-            None
+        let headers = envelope.headers();
+        let copy_source_if_match = CopySourceCondition::with_header(copy_source_if_match, headers, "x-amz-copy-source-if-match")?;
+        let copy_source_if_none_match =
+            CopySourceCondition::with_header(copy_source_if_none_match, headers, "x-amz-copy-source-if-none-match")?;
+        copy_source_dates.merge_headers(headers)?;
+        let copy_source_range = match copy_source_range {
+            Some(range) => Some(range),
+            None => crate::app::object::shared::optional_header_string(headers, "x-amz-copy-source-range")?,
         };
+        let rs = copy_source_range.as_deref().map(parse_copy_source_range).transpose()?;
 
         let part_id = parse_upload_part_number(part_number)?;
 
@@ -380,10 +404,8 @@ impl DefaultMultipartUsecase {
                 ));
             }
         };
-        let (src_reader, _source_cancellation) = prepared_source
-            .into_reader_for_copy()
-            .await
-            .map_err(map_get_object_reader_error)?;
+        let (src_reader, _source_cancellation) =
+            crate::app::object::open_prepared_copy_reader(move || prepared_source.into_reader_for_copy()).await?;
         let src_stream = src_reader.stream;
 
         let is_disk_compressed =

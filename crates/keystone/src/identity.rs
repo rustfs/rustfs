@@ -97,13 +97,12 @@ impl KeystoneIdentityMapper {
             return prefixed_bucket.to_string();
         }
 
-        if let Some(proj_id) = project_id {
-            let prefix = format!("{}:", proj_id);
-            if prefixed_bucket.starts_with(&prefix) {
-                let unprefixed = prefixed_bucket[prefix.len()..].to_string();
-                debug!("Removed tenant prefix: {} -> {}", prefixed_bucket, unprefixed);
-                return unprefixed;
-            }
+        if let Some(proj_id) = project_id
+            && let Some(rest) = prefixed_bucket.strip_prefix(proj_id).and_then(|rest| rest.strip_prefix(':'))
+        {
+            let unprefixed = rest.to_string();
+            debug!("Removed tenant prefix: {} -> {}", prefixed_bucket, unprefixed);
+            return unprefixed;
         }
 
         prefixed_bucket.to_string()
@@ -116,8 +115,7 @@ impl KeystoneIdentityMapper {
         }
 
         if let Some(proj_id) = project_id {
-            let prefix = format!("{}:", proj_id);
-            bucket.starts_with(&prefix)
+            bucket.strip_prefix(proj_id).is_some_and(|rest| rest.starts_with(':'))
         } else {
             !bucket.contains(':') // No project ID, only unprefixed buckets
         }

@@ -138,13 +138,11 @@ impl ChecksumMode {
         }
         p.sort_by_key(|part| part.part_num);
         let c = self.base();
-        let mut crc_bytes = Vec::<u8>::with_capacity(p.len() * self.raw_byte_len());
         let mut h = self.hasher()?;
         for part in p.iter() {
             let part_checksum = part.checksum_raw(&c)?;
-            crc_bytes.extend(part_checksum);
+            h.update(&part_checksum);
         }
-        h.update(crc_bytes.as_ref());
         let hash = h.finalize();
         Ok(Checksum {
             checksum_type: *self,

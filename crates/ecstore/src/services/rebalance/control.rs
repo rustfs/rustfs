@@ -1,11 +1,11 @@
 use super::meta::{
-    RebalanceMetaMergeOutcome, RebalanceMetadataLoadError, clone_first_arc, clone_rebalance_pool_stats,
-    defer_bucket_in_rebalance_queue, ensure_valid_rebalance_pool_index, invalid_rebalance_pool_index_error,
-    is_rebalance_actively_running, is_rebalance_conflicting_with_decommission, mark_rebalance_bucket_done, merge_rebalance_meta,
-    percent_free_ratio, rebalance_metadata_not_initialized_error, record_rebalance_cleanup_warning_in_meta,
-    record_rebalance_stop_propagation_snapshot, resolve_next_rebalance_bucket, rollback_rebalance_start_meta_snapshot_for_id,
-    should_accept_rebalance_stats_update, should_pool_participate, stop_rebalance_meta_snapshot_for_id,
-    validate_init_rebalance_state,
+    RebalanceMetaMergeOutcome, RebalanceMetadataLoadError, clear_rebalance_cancel_token, clone_first_arc,
+    clone_rebalance_pool_stats, defer_bucket_in_rebalance_queue, ensure_valid_rebalance_pool_index,
+    invalid_rebalance_pool_index_error, is_rebalance_actively_running, is_rebalance_conflicting_with_decommission,
+    mark_rebalance_bucket_done, merge_rebalance_meta, percent_free_ratio, rebalance_metadata_not_initialized_error,
+    record_rebalance_cleanup_warning_in_meta, record_rebalance_stop_propagation_snapshot, resolve_next_rebalance_bucket,
+    rollback_rebalance_start_meta_snapshot_for_id, should_accept_rebalance_stats_update, should_pool_participate,
+    stop_rebalance_meta_snapshot_for_id, validate_init_rebalance_state,
 };
 use super::worker::{
     rebalance_max_attempts, rebalance_meta_lock_error, resolve_load_rebalance_stats_update_result,
@@ -794,20 +794,25 @@ impl ECStore {
         let _movement_guard = acquire_gate_within(budget, REBALANCE_REFRESH_MOVEMENT_GATE, movement_gate.write()).await?;
         let loaded = resolve_rebalance_meta_load_result(meta.load(pool).await)?;
         if loaded {
-            let movement_changed = rebalance_movement_snapshot_changed(self.rebalance_meta.read().await.as_ref(), &meta);
-            {
+            let movement_changed = {
                 let mut rebalance_meta = self.rebalance_meta.write().await;
-                if let Some(current) = rebalance_meta.as_ref()
+                let before = rebalance_meta.clone();
+                if let Some(current) = rebalance_meta.as_mut()
+                    && !current.id.is_empty()
                     && current.id == meta.id
                 {
-                    meta.cancel = current.cancel.clone();
-                    meta.activation_gate = Arc::clone(&current.activation_gate);
-                    meta.stop_requested = current.stop_requested;
+                    merge_rebalance_meta(current, &meta);
+                } else {
+                    clear_rebalance_cancel_token(rebalance_meta.as_mut());
+                    *rebalance_meta = Some(meta);
                 }
-                *rebalance_meta = Some(meta);
 
-                drop(rebalance_meta);
-            }
+                match (before.as_ref(), rebalance_meta.as_ref()) {
+                    (None, None) => false,
+                    (None, Some(_)) | (Some(_), None) => true,
+                    (Some(before), Some(after)) => rebalance_movement_snapshot_changed(Some(before), after),
+                }
+            };
 
             if movement_changed {
                 self.ctx.advance_data_movement_operation_epoch();
@@ -3016,5 +3021,157 @@ mod tests {
         assert_eq!(refreshed.id, "new-terminal-id");
         assert_eq!(refreshed.pool_stats[0].info.status, RebalStatus::Completed);
         assert!(refreshed.cancel.is_none());
+    }
+
+    #[tokio::test]
+    async fn load_rebalance_meta_merges_completed_pool_without_clobbering_active_pool_progress() {
+        let rebalance_id = "rebalance-multipool-peer-merge";
+        let now = OffsetDateTime::from_unix_timestamp(2_000).expect("test timestamp should be valid");
+        let persisted_meta = RebalanceMeta {
+            id: rebalance_id.to_string(),
+            percent_free_goal: 0.5,
+            pool_stats: vec![
+                RebalanceStats {
+                    participating: true,
+                    rebalanced_buckets: vec!["worm-bucket".to_string()],
+                    num_objects: 9,
+                    num_versions: 9,
+                    bytes: 8_192,
+                    info: RebalanceInfo {
+                        status: RebalStatus::Completed,
+                        start_time: Some(now),
+                        end_time: Some(now),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                RebalanceStats {
+                    participating: true,
+                    buckets: vec!["local-bucket".to_string(), "pending-bucket".to_string()],
+                    num_objects: 2,
+                    num_versions: 2,
+                    bytes: 1_024,
+                    info: RebalanceInfo {
+                        status: RebalStatus::Started,
+                        start_time: Some(now),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (_temp_dirs, _coordinator, peer) =
+            crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(Some(persisted_meta)).await;
+
+        let active_cancel = tokio_util::sync::CancellationToken::new();
+        let peer_gate = {
+            let mut meta = peer.rebalance_meta.write().await;
+            let meta = meta.as_mut().expect("peer rebalance metadata should be initialized");
+            meta.cancel = Some(active_cancel.clone());
+            meta.pool_stats = vec![
+                RebalanceStats {
+                    participating: true,
+                    buckets: vec!["worm-bucket".to_string()],
+                    info: RebalanceInfo {
+                        status: RebalStatus::Started,
+                        start_time: Some(now),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                RebalanceStats {
+                    participating: true,
+                    buckets: vec!["pending-bucket".to_string()],
+                    rebalanced_buckets: vec!["local-bucket".to_string()],
+                    num_objects: 7,
+                    num_versions: 7,
+                    bytes: 4_096,
+                    info: RebalanceInfo {
+                        status: RebalStatus::Started,
+                        start_time: Some(now),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ];
+            Arc::clone(&meta.activation_gate)
+        };
+
+        assert!(peer.is_pool_rebalancing(0).await, "pool 0 starts rebalancing on peer");
+        assert!(peer.is_pool_rebalancing(1).await, "pool 1 starts rebalancing on peer");
+        let epoch_before = peer.ctx.data_movement_operation_epoch();
+
+        peer.load_rebalance_meta()
+            .await
+            .expect("peer should reload persisted rebalance metadata");
+
+        assert!(
+            !peer.is_pool_rebalancing(0).await,
+            "completed pool 0 must stop reporting rebalancing on peer after reload"
+        );
+        assert!(peer.is_pool_rebalancing(1).await, "active pool 1 must remain rebalancing");
+        assert!(
+            peer.ctx.data_movement_operation_epoch() > epoch_before,
+            "transitioning pool 0 to Completed on peer must advance movement epoch"
+        );
+
+        let meta = peer.rebalance_meta.read().await;
+        let meta = meta.as_ref().expect("peer rebalance metadata should remain present");
+        assert!(Arc::ptr_eq(&peer_gate, &meta.activation_gate));
+        assert!(meta.cancel.as_ref().is_some_and(|token| !token.is_cancelled()));
+        assert_eq!(meta.pool_stats[0].info.status, RebalStatus::Completed);
+        assert_eq!(meta.pool_stats[0].num_objects, 9);
+        assert_eq!(meta.pool_stats[0].bytes, 8_192);
+        assert!(meta.pool_stats[0].buckets.is_empty());
+        assert_eq!(meta.pool_stats[0].rebalanced_buckets, vec!["worm-bucket".to_string()]);
+        assert_eq!(meta.pool_stats[1].info.status, RebalStatus::Started);
+        assert_eq!(meta.pool_stats[1].num_objects, 7);
+        assert_eq!(meta.pool_stats[1].num_versions, 7);
+        assert_eq!(meta.pool_stats[1].bytes, 4_096);
+        assert_eq!(meta.pool_stats[1].rebalanced_buckets, vec!["local-bucket".to_string()]);
+        assert_eq!(meta.pool_stats[1].buckets, vec!["pending-bucket".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn load_rebalance_meta_does_not_regress_local_completed_pool_to_started() {
+        let rebalance_id = "rebalance-no-regress-terminal";
+        let now = OffsetDateTime::from_unix_timestamp(3_000).expect("test timestamp should be valid");
+        let (_temp_dirs, store) = crate::services::rebalance::test_store_with_persisted_rebalance_meta(RebalanceMeta {
+            id: rebalance_id.to_string(),
+            pool_stats: vec![RebalanceStats {
+                participating: true,
+                info: RebalanceInfo {
+                    status: RebalStatus::Started,
+                    start_time: Some(now),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await;
+        {
+            let mut meta = store.rebalance_meta.write().await;
+            let meta = meta.as_mut().expect("local rebalance metadata should be present");
+            meta.pool_stats[0].info.status = RebalStatus::Completed;
+            meta.pool_stats[0].info.end_time = Some(now);
+        }
+
+        let epoch_before = store.ctx.data_movement_operation_epoch();
+        store
+            .load_rebalance_meta()
+            .await
+            .expect("stale persisted Started state should merge cleanly");
+
+        assert!(!store.is_pool_rebalancing(0).await, "local Completed pool must not regress to Started");
+        assert_eq!(
+            store.ctx.data_movement_operation_epoch(),
+            epoch_before,
+            "no-op terminal reload must not advance movement epoch unnecessarily"
+        );
+        let meta = store.rebalance_meta.read().await;
+        let meta = meta.as_ref().expect("local rebalance metadata should remain present");
+        assert_eq!(meta.pool_stats[0].info.status, RebalStatus::Completed);
     }
 }
