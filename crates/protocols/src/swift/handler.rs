@@ -137,7 +137,7 @@ where
         self.s3_service.poll_ready(cx).map_err(Into::into)
     }
 
-    #[instrument(skip(self, req), fields(method = %req.method(), uri = %req.uri()))]
+    #[instrument(level = "trace", skip(self, req), fields(method = %req.method(), uri = %req.uri()))]
     fn call(&mut self, req: Request<B>) -> Self::Future {
         // Try to parse as Swift request - only clone method if needed
         let method = req.method();

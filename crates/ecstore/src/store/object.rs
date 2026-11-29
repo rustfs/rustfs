@@ -2096,6 +2096,24 @@ fn delete_only_releases_capacity(opts: &ObjectOptions) -> bool {
     !opts.versioned && !opts.version_suspended || opts.version_id.is_some()
 }
 
+fn store_delete_object_lock_state<'a>(
+    bucket: &str,
+    opts: &'a ObjectOptions,
+) -> Option<&'a crate::bucket::metadata_sys::ObjectLockConfigState> {
+    if is_meta_bucketname(bucket)
+        || opts.transition.expire_restored
+        || (opts.version_id.is_none() && opts.versioned && !opts.version_suspended)
+    {
+        return None;
+    }
+    let state = opts.object_lock_config_snapshot.as_deref()?.state();
+    match state {
+        crate::bucket::metadata_sys::ObjectLockConfigState::ConfirmedAbsent => None,
+        crate::bucket::metadata_sys::ObjectLockConfigState::Configured { .. }
+        | crate::bucket::metadata_sys::ObjectLockConfigState::Fabricated => Some(state),
+    }
+}
+
 fn batch_delete_creates_latest_marker(object: &ObjectToDelete, delete_config_snapshot: &DeleteReplicationConfigSnapshot) -> bool {
     if object.version_id.is_some() {
         return false;
@@ -3350,7 +3368,7 @@ impl ECStore {
         Ok(Arc::new(snapshot))
     }
 
-    pub(super) async fn object_lock_config_snapshot_under_lifecycle_fence(
+    pub(crate) async fn object_lock_config_snapshot_under_lifecycle_fence(
         &self,
         bucket: &str,
         lifecycle_fence: &NamespaceLockFence,
@@ -3496,7 +3514,9 @@ impl ECStore {
 
         let (metadata, pool) = if self.single_pool() {
             let pool = Arc::clone(&self.pools[0]);
-            let metadata = pool.prepare_get_object_reader_metadata(bucket, &object, &opts).await?;
+            let metadata = pool
+                .prepare_get_object_reader_metadata_for_range(bucket, &object, &range, &opts)
+                .await?;
             (metadata, pool)
         } else {
             // Keep the large multi-pool selection future off the caller stack.
@@ -4705,7 +4725,7 @@ impl ECStore {
         })
     }
 
-    #[instrument(skip(self, fi, opts))]
+    #[instrument(level = "trace", skip(self, fi, opts))]
     pub(crate) async fn decommission_tiered_object(
         self: &Arc<Self>,
         bucket: &str,
@@ -5220,7 +5240,7 @@ impl ECStore {
         Ok(info)
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_copy_object(
         &self,
@@ -5336,9 +5356,16 @@ impl ECStore {
                         &capacity_object,
                         dst_opts.clone(),
                         |opts| async move {
-                            self.pools[pool_idx]
-                                .copy_object(src_bucket, &src_object, dst_bucket, &dst_object, src_info, src_opts, &opts)
-                                .await
+                            Box::pin(self.pools[pool_idx].copy_object(
+                                src_bucket,
+                                &src_object,
+                                dst_bucket,
+                                &dst_object,
+                                src_info,
+                                src_opts,
+                                &opts,
+                            ))
+                            .await
                         },
                     )
                     .await
@@ -5367,9 +5394,16 @@ impl ECStore {
                             &capacity_object,
                             dst_opts.clone(),
                             |opts| async move {
-                                self.pools[pool_idx]
-                                    .copy_object(src_bucket, &src_object, dst_bucket, &dst_object, src_info, src_opts, &opts)
-                                    .await
+                                Box::pin(self.pools[pool_idx].copy_object(
+                                    src_bucket,
+                                    &src_object,
+                                    dst_bucket,
+                                    &dst_object,
+                                    src_info,
+                                    src_opts,
+                                    &opts,
+                                ))
+                                .await
                             },
                         )
                         .await
@@ -5385,9 +5419,13 @@ impl ECStore {
                 }
                 return if let Some(reader) = src_info.put_object_reader.as_mut() {
                     let receipt_sink = install_tier_free_version_receipt_sink(&mut put_opts);
-                    let result = self.pools[pool_idx]
-                        .put_object_with_old_current_size(dst_bucket, &dst_object, reader, &put_opts)
-                        .await;
+                    let result = Box::pin(self.pools[pool_idx].put_object_with_old_current_size(
+                        dst_bucket,
+                        &dst_object,
+                        reader,
+                        &put_opts,
+                    ))
+                    .await;
                     enqueue_recorded_tier_free_versions(self, receipt_sink).await;
                     result
                 } else {
@@ -5412,9 +5450,13 @@ impl ECStore {
                             crate::bucket::metadata_sys::object_store_if_initialized_in(&self.ctx).await;
                     }
                     let receipt_sink = install_tier_free_version_receipt_sink(&mut put_opts);
-                    let result = self.pools[pool_idx]
-                        .put_object_with_old_current_size(dst_bucket, &dst_object, reader, &put_opts)
-                        .await;
+                    let result = Box::pin(self.pools[pool_idx].put_object_with_old_current_size(
+                        dst_bucket,
+                        &dst_object,
+                        reader,
+                        &put_opts,
+                    ))
+                    .await;
                     enqueue_recorded_tier_free_versions(self, receipt_sink).await;
                     return result;
                 }
@@ -5428,9 +5470,16 @@ impl ECStore {
                         &capacity_object,
                         dst_opts.clone(),
                         |opts| async move {
-                            self.pools[pool_idx]
-                                .copy_object(src_bucket, &src_object, dst_bucket, &dst_object, src_info, src_opts, &opts)
-                                .await
+                            Box::pin(self.pools[pool_idx].copy_object(
+                                src_bucket,
+                                &src_object,
+                                dst_bucket,
+                                &dst_object,
+                                src_info,
+                                src_opts,
+                                &opts,
+                            ))
+                            .await
                         },
                     )
                     .await
@@ -5455,9 +5504,13 @@ impl ECStore {
 
         if let Some(put_object_reader) = src_info.put_object_reader.as_mut() {
             let receipt_sink = install_tier_free_version_receipt_sink(&mut put_opts);
-            let result = self.pools[pool_idx]
-                .put_object_with_old_current_size(dst_bucket, dst_object_name, put_object_reader, &put_opts)
-                .await;
+            let result = Box::pin(self.pools[pool_idx].put_object_with_old_current_size(
+                dst_bucket,
+                dst_object_name,
+                put_object_reader,
+                &put_opts,
+            ))
+            .await;
             enqueue_recorded_tier_free_versions(self, receipt_sink).await;
             return result;
         }
@@ -5577,13 +5630,113 @@ impl ECStore {
         objects: Vec<ObjectToDelete>,
         opts: ObjectOptions,
     ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
+        self.delete_objects_with_journal_owned(bucket, objects, opts, None).await
+    }
+
+    /// Delete exact unversioned bodies while retaining a previously acquired lifecycle owner.
+    ///
+    /// Cancellation detaches the waiter; the owned mutation retains the supplied guard
+    /// through its native transaction tail. Retry uncertain outcomes through exact journal
+    /// recovery. Receipts describe committed deletion only and do not prove missing bodies.
+    ///
+    /// # Errors
+    /// Returns per-target errors for invalid exact identities, unsupported delete modes,
+    /// mismatched store/bucket owners, lost protection, or ordinary delete failures.
+    pub async fn delete_objects_with_tier_delete_journal_and_accounting_under_bucket_fence(
+        self: &Arc<Self>,
+        bucket: &str,
+        objects: Vec<ObjectToDelete>,
+        opts: ObjectOptions,
+        lifecycle_owner: Arc<BucketIncarnationFenceGuard>,
+    ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
+        let exact_targets = !objects.is_empty()
+            && objects.iter().all(|target| {
+                target.version_id.is_none()
+                    && !target.synthetic_version_id
+                    && target.delete_condition.is_none()
+                    && target.delete_marker_replication_status.is_none()
+                    && target.version_purge_status.is_none()
+                    && target.version_purge_statuses.is_none()
+                    && target.replicate_decision_str.is_none()
+                    && target
+                        .expected_identity
+                        .as_ref()
+                        .is_some_and(|identity| identity.data_dir.is_some_and(|id| !id.is_nil()) && !identity.delete_marker)
+            });
+        if !exact_targets
+            || !opts.expected_bucket_incarnation_id.is_some_and(|id| !id.is_nil())
+            || opts.version_id.is_some()
+            || opts.versioned
+            || opts.version_suspended
+            || opts.no_lock
+            || opts.delete_prefix
+            || opts.delete_prefix_object
+            || opts.recursive_delete_targets.is_some()
+            || opts.lifecycle_delete_all.is_some()
+            || opts.lifecycle_expiry_policy.is_some()
+            || opts.expiration.expire
+            || opts
+                .object_lock_delete
+                .as_ref()
+                .is_some_and(|options| options.bypass_governance)
+            || opts.replication_request
+            || opts.delete_replication.is_some()
+            || opts.data_movement
+            || opts.data_movement_transferred_tier_versions.is_some()
+            || opts.delete_marker
+            || opts.synthetic_version_id
+            || opts.tier_delete_dispatch_authorization.is_some()
+        {
+            return return_batch_delete_lock_error_with_accounting(
+                &objects,
+                StorageError::InvalidArgument(
+                    bucket.to_owned(),
+                    String::new(),
+                    "guarded deletion requires exact unversioned object identities".to_owned(),
+                ),
+            );
+        }
+        if let Err(error) = self.validate_bucket_incarnation_fence(&lifecycle_owner, bucket) {
+            return return_batch_delete_lock_error_with_accounting(&objects, error);
+        }
+        let (deleted, errors, mut accounting) = self
+            .delete_objects_with_journal_owned(bucket, objects, opts, Some(lifecycle_owner))
+            .await;
+        // The ordinary idempotent path can return an empty accounting projection
+        // for a missing source. Only an observed current-body removal proves this
+        // exact unversioned mutation committed.
+        for (receipt, error) in accounting.iter_mut().zip(&errors) {
+            if error.is_some()
+                || receipt
+                    .as_ref()
+                    .is_some_and(|value| !value.removed_current_object || value.version_id.is_some())
+            {
+                *receipt = None;
+            }
+        }
+        (deleted, errors, accounting)
+    }
+
+    async fn delete_objects_with_journal_owned(
+        self: &Arc<Self>,
+        bucket: &str,
+        objects: Vec<ObjectToDelete>,
+        opts: ObjectOptions,
+        lifecycle_owner: Option<Arc<BucketIncarnationFenceGuard>>,
+    ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
         let store = Arc::clone(self);
         let bucket = bucket.to_owned();
         let object_count = objects.len();
         self.ctx
             .run_detached_mutation(async move {
                 let result = store
-                    .handle_delete_objects_with_journal_and_accounting(&bucket, objects, opts, Some(Arc::clone(&store)))
+                    .handle_delete_objects_with_journal_and_accounting_with_guard(
+                        &bucket,
+                        objects,
+                        opts,
+                        Some(Arc::clone(&store)),
+                        lifecycle_owner,
+                    )
                     .await;
                 let success_count = result.1.iter().filter(|err| err.is_none()).count();
                 if success_count > 0 {
@@ -5602,7 +5755,7 @@ impl ECStore {
             })
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_delete_object(&self, bucket: &str, object: &str, opts: ObjectOptions) -> Result<ObjectInfo> {
         self.handle_delete_object_with_journal(bucket, object, opts, None).await
     }
@@ -5630,6 +5783,63 @@ impl ECStore {
             result
         })
         .await
+    }
+
+    /// Read-only Object Lock admission check against a single pool that writer
+    /// lookup or batch deletion would otherwise skip (for example, an active
+    /// rebalance source pool). WORM immutability (`PrefixAccessDenied`) must take
+    /// precedence over rebalance/suspension `SlowDown` or skipped-pool `NotFound`.
+    async fn check_pool_object_lock_for_delete(
+        &self,
+        pool: &Sets,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+        state: &crate::bucket::metadata_sys::ObjectLockConfigState,
+        no_lock: bool,
+    ) -> Result<()> {
+        let bypass_governance = opts
+            .object_lock_delete
+            .as_ref()
+            .is_some_and(|delete_opts| delete_opts.bypass_governance);
+        let mut lookup_opts = version_aware_lookup_opts(opts, no_lock);
+        lookup_opts.metadata_cache_safe = false;
+        lookup_opts.http_preconditions = None;
+        lookup_opts.skip_decommissioned = false;
+        lookup_opts.skip_rebalancing = false;
+
+        let check_null_slot = match pool.get_object_info(bucket, object, &lookup_opts).await {
+            Ok(obj_info) => {
+                opts.precondition_check(&obj_info)?;
+                if check_object_lock_for_deletion_with_state(state, &obj_info, bypass_governance)?.is_some() {
+                    return Err(StorageError::PrefixAccessDenied(bucket.to_owned(), object.to_owned()));
+                }
+                opts.version_id.is_none() && obj_info.version_id.is_some_and(|version| !version.is_nil())
+            }
+            Err(StorageError::MethodNotAllowed) => opts.version_id.is_none(),
+            Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => opts.version_id.is_none(),
+            Err(err) if is_err_read_quorum(&err) => return Err(StorageError::ErasureWriteQuorum),
+            Err(err) => return Err(err),
+        };
+
+        if check_null_slot {
+            let mut null_opts = lookup_opts;
+            null_opts.version_id = Some(Uuid::nil().to_string());
+            null_opts.metadata_chg = true;
+            match pool.get_object_info(bucket, object, &null_opts).await {
+                Ok(existing) => {
+                    if check_object_lock_for_deletion_with_state(state, &existing, bypass_governance)?.is_some() {
+                        return Err(StorageError::PrefixAccessDenied(bucket.to_owned(), object.to_owned()));
+                    }
+                }
+                Err(StorageError::MethodNotAllowed) => {}
+                Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {}
+                Err(err) if is_err_read_quorum(&err) => return Err(StorageError::ErasureWriteQuorum),
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(())
     }
 
     fn handle_delete_object_with_journal_inner_boxed<'a>(
@@ -5974,6 +6184,15 @@ impl ECStore {
             }
         }
 
+        if !creates_latest_marker && let Some(lock_state) = store_delete_object_lock_state(bucket, &opts) {
+            for pool in &self.pools {
+                if self.is_suspended(pool.pool_idx).await || self.is_pool_rebalancing(pool.pool_idx).await {
+                    self.check_pool_object_lock_for_delete(pool, bucket, object, &opts, lock_state, opts.no_lock)
+                        .await?;
+                }
+            }
+        }
+
         // Determine which pool contains it
         let existing_pool_info = if creates_latest_marker {
             self.get_pool_info_for_delete_marker(bucket, object, &gopts).await
@@ -6129,7 +6348,7 @@ impl ECStore {
         Err(StorageError::ObjectNotFound(bucket.to_owned(), object.to_owned()))
     }
 
-    #[instrument(skip(self, objects, opts))]
+    #[instrument(level = "trace", skip(self, objects, opts))]
     pub(super) async fn handle_delete_objects(
         &self,
         bucket: &str,
@@ -6159,6 +6378,19 @@ impl ECStore {
         opts: ObjectOptions,
         tier_journal_api: Option<Arc<ECStore>>,
     ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
+        self.handle_delete_objects_with_journal_and_accounting_with_guard(bucket, objects, opts, tier_journal_api, None)
+            .await
+    }
+
+    fn handle_delete_objects_with_journal_and_accounting_with_guard<'a>(
+        &'a self,
+        bucket: &'a str,
+        objects: Vec<ObjectToDelete>,
+        opts: ObjectOptions,
+        tier_journal_api: Option<Arc<ECStore>>,
+        lifecycle_owner: Option<Arc<BucketIncarnationFenceGuard>>,
+    ) -> impl std::future::Future<Output = (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>)> + Send + 'a
+    {
         Box::pin(async move {
             let count = objects.len();
             let mut deleted = vec![DeletedObject::default(); count];
@@ -6189,7 +6421,13 @@ impl ECStore {
             }
             let receipt_sink = install_tier_free_version_receipt_sink(&mut opts);
             let (valid_deleted, valid_errors, valid_accounting) = self
-                .handle_delete_objects_with_journal_and_accounting_inner(bucket, valid_objects, opts, tier_journal_api)
+                .handle_delete_objects_with_journal_and_accounting_inner(
+                    bucket,
+                    valid_objects,
+                    opts,
+                    tier_journal_api,
+                    lifecycle_owner,
+                )
                 .await;
             enqueue_recorded_tier_free_versions(self, receipt_sink).await;
             for (index, ((object, error), receipt)) in valid_indices
@@ -6202,7 +6440,6 @@ impl ECStore {
             }
             (deleted, errors, accounting)
         })
-        .await
     }
 
     /// Each phase owns separate disk transactions, receipts, and rollback.
@@ -6295,6 +6532,57 @@ impl ECStore {
             None
         };
 
+        let batch_lock_state = if is_meta_bucketname(bucket) || opts.transition.expire_restored {
+            None
+        } else {
+            opts.object_lock_config_snapshot.as_deref().and_then(|snapshot| {
+                let state = snapshot.state();
+                match state {
+                    crate::bucket::metadata_sys::ObjectLockConfigState::ConfirmedAbsent => None,
+                    crate::bucket::metadata_sys::ObjectLockConfigState::Configured { .. }
+                    | crate::bucket::metadata_sys::ObjectLockConfigState::Fabricated => Some(state),
+                }
+            })
+        };
+        if let Some(lock_state) = batch_lock_state {
+            for pool in self.pools.iter() {
+                if !self.is_pool_rebalancing(pool.pool_idx).await {
+                    continue;
+                }
+                let guarded_generations = pool_generations.get(&pool.pool_idx);
+                for &idx in indices {
+                    if del_errs[idx].is_some() {
+                        continue;
+                    }
+                    let object = &objects[idx];
+                    if guarded_generations.is_some_and(|generations| generations.contains_key(&object.object_name)) {
+                        continue;
+                    }
+                    let decoded_name = decode_dir_object(&object.object_name);
+                    let (versioned, version_suspended) = delete_config_snapshot.versioning_config().delete_state(&decoded_name);
+                    if object.version_id.is_none() && versioned && !version_suspended {
+                        continue;
+                    }
+                    let mut item_opts = (*opts).clone();
+                    item_opts.versioned = versioned;
+                    item_opts.version_suspended = version_suspended;
+                    item_opts.version_id = object.version_id.map(|version| version.to_string());
+                    item_opts.http_preconditions = None;
+                    if let Err(err) = self
+                        .check_pool_object_lock_for_delete(pool, bucket, &object.object_name, &item_opts, lock_state, true)
+                        .await
+                    {
+                        del_objects[idx] = DeletedObject {
+                            object_name: object.object_name.clone(),
+                            version_id: object.version_id,
+                            ..Default::default()
+                        };
+                        del_errs[idx] = Some(err);
+                    }
+                }
+            }
+        }
+
         let mut futures = Vec::with_capacity(self.pools.len());
         for pool in self.pools.iter() {
             let rebalancing = self.is_pool_rebalancing(pool.pool_idx).await;
@@ -6307,7 +6595,8 @@ impl ECStore {
                 .iter()
                 .map(|&idx| (idx, &objects[idx]))
                 .filter(|(idx, object)| {
-                    routes[*idx].targets(pool.pool_idx)
+                    del_errs[*idx].is_none()
+                        && routes[*idx].targets(pool.pool_idx)
                         // A newly rebalancing pool still owes every admitted
                         // conditional key its guarded mutation. Ordinary keys
                         // retain the existing rebalance skip behavior.
@@ -6374,6 +6663,7 @@ impl ECStore {
         objects: Vec<ObjectToDelete>,
         opts: ObjectOptions,
         tier_journal_api: Option<Arc<ECStore>>,
+        lifecycle_owner: Option<Arc<BucketIncarnationFenceGuard>>,
     ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
         // encode object name
         let objects: Vec<ObjectToDelete> = objects
@@ -6387,7 +6677,16 @@ impl ECStore {
         let mut opts = opts;
         opts.conditional_delete_generations = None;
         opts.tier_delete_journal_api = tier_journal_api;
-        let _bucket_lifecycle_guard = if is_meta_bucketname(bucket) {
+        // Lock order: lifecycle (owned or borrowed), metadata, then data objects.
+        // A borrowed guard must not queue another reader behind a lifecycle writer.
+        let _bucket_lifecycle_guard = if let Some(guard) = lifecycle_owner {
+            if let Err(error) = self.validate_bucket_incarnation_fence(&guard, bucket) {
+                return return_batch_delete_lock_error_with_accounting(&objects, error);
+            }
+            guard.attach_to_object_options(&mut opts);
+            opts.delete_mutation_owner = Some(Arc::new((opts.delete_mutation_owner.take(), guard)));
+            None
+        } else if is_meta_bucketname(bucket) {
             None
         } else {
             match self.acquire_bucket_lifecycle_read_lock(bucket).await {
@@ -6866,7 +7165,7 @@ impl ECStore {
         // Ok((del_objects, del_errs))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_add_partial(&self, bucket: &str, object: &str, version_id: &str) -> Result<()> {
         let object = encode_dir_object(object);
 
@@ -6887,7 +7186,7 @@ impl ECStore {
         Ok(())
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_transition_object(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<()> {
         let object = encode_dir_object(object);
         if self.single_pool() {
@@ -6902,7 +7201,7 @@ impl ECStore {
         self.pools[idx].transition_object(bucket, &object, &opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_restore_transitioned_object(
         self: Arc<Self>,
         bucket: &str,
@@ -6967,7 +7266,7 @@ impl ECStore {
             .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_put_object_metadata(
         &self,
         bucket: &str,
@@ -7026,7 +7325,7 @@ impl ECStore {
         result
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_get_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<String> {
         let object = encode_dir_object(object);
 
@@ -7077,7 +7376,7 @@ impl ECStore {
         .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_delete_object_version(
         &self,
         bucket: &str,
@@ -7097,7 +7396,7 @@ impl ECStore {
         Err(StorageError::NotImplemented)
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_delete_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         let object = encode_dir_object(object);
         let object_name = object.as_str();
@@ -14540,6 +14839,125 @@ mod missing_key_delete_quorum_tests {
         })
         .await;
     }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn guarded_exact_delete_cancellation_retains_actual_lifecycle_and_dispatch_owners() {
+        use crate::disk::os::prepared_publication_test_hooks as hooks;
+        use crate::disk::{DiskAPI, ReadOptions};
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "guarded-delete-cancel-owner";
+        let key = "object";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("fixture bucket");
+        let mut reader = PutObjReader::from_vec(vec![0x56; 1024 * 1024]);
+        let info = store
+            .put_object(
+                bucket,
+                key,
+                &mut reader,
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("external body");
+        let incarnation = get_cached_bucket_incarnation_id_in(&store.ctx, bucket)
+            .await
+            .expect("incarnation");
+        let lifecycle = Arc::new(
+            store
+                .acquire_bucket_incarnation_fence(bucket, incarnation)
+                .await
+                .expect("lifecycle guard"),
+        );
+        let dispatch_lock = store
+            .handle_new_ns_lock(bucket, "job-dispatch")
+            .await
+            .expect("dispatch namespace");
+        let dispatch = Arc::new(
+            dispatch_lock
+                .get_read_lock(Duration::from_secs(10))
+                .await
+                .expect("dispatch owner"),
+        );
+        let owner = Arc::new((lifecycle.clone(), dispatch.clone()));
+        let observed_owner = Arc::downgrade(&owner);
+        let mut options = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            delete_mutation_owner: Some(owner),
+            ..Default::default()
+        };
+        options.add_namespace_lock_guard(&dispatch);
+        drop(dispatch);
+        let disks = store.pools[0].disk_set[0].disk_inventory().await;
+        let disk = disks[0].as_ref().expect("online disk");
+        let native = disk
+            .read_version("", bucket, key, "", &ReadOptions::default())
+            .await
+            .expect("physical metadata");
+        assert!(!native.inline_data(), "pause must target a real external payload");
+        let crate::disk::Disk::Local(local) = disk.as_ref() else { panic!("local disk fixture") };
+        let part = local
+            .get_disk()
+            .get_object_path_for_io(bucket, key)
+            .expect("exact object path")
+            .join(native.data_dir.expect("data directory").to_string())
+            .join("part.1");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let hook = hooks::install_at(hooks::Stage::Remove, &part, move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let deleting = store.clone();
+        let delete = tokio::spawn(async move {
+            deleting
+                .delete_objects_with_tier_delete_journal_and_accounting_under_bucket_fence(
+                    bucket,
+                    vec![
+                        ObjectToDelete {
+                            object_name: key.to_owned(),
+                            ..Default::default()
+                        }
+                        .with_expected_identity(info.data_dir, info.mod_time, false),
+                    ],
+                    options,
+                    lifecycle,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .expect("native cleanup reached")
+            .expect("pause observed");
+        delete.abort();
+        assert!(delete.await.expect_err("cancelled outer waiter").is_cancelled());
+        assert!(observed_owner.upgrade().is_some(), "physical tail must retain actual supplied owners");
+        let dispatch_result = dispatch_lock.get_write_lock(Duration::from_millis(100)).await;
+        assert!(dispatch_result.is_err(), "dispatch writer remains excluded after cancellation");
+        let lifecycle_lock = store
+            .handle_new_ns_lock(bucket, crate::storage_api_contracts::bucket::BUCKET_LIFECYCLE_LOCK_OBJECT)
+            .await
+            .expect("lifecycle namespace");
+        let lifecycle_result = lifecycle_lock.get_write_lock(Duration::from_millis(100)).await;
+        assert!(lifecycle_result.is_err(), "lifecycle writer remains excluded after cancellation");
+        drop(release);
+        drop(hook);
+        let _dispatch = dispatch_lock
+            .get_write_lock(Duration::from_secs(10))
+            .await
+            .expect("native tail releases dispatch owner");
+        let _lifecycle = lifecycle_lock
+            .get_write_lock(Duration::from_secs(10))
+            .await
+            .expect("native tail releases lifecycle owner");
+        assert!(observed_owner.upgrade().is_none(), "complete owner drains with physical work");
+    }
 }
 
 /// The bulk-delete lock rounds are batched and per key: one `lock_batch` wave
@@ -14584,6 +15002,163 @@ mod batch_delete_lock_tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn guarded_exact_delete_rejects_changed_body_and_missing_identity() {
+        let bucket = "guarded-delete-identity";
+        let (_dirs, store) = seeded_store(bucket).await;
+        let incarnation = get_cached_bucket_incarnation_id_in(&store.ctx, bucket)
+            .await
+            .expect("bucket incarnation");
+        let guard = Arc::new(
+            store
+                .acquire_bucket_incarnation_fence(bucket, incarnation)
+                .await
+                .expect("lifecycle fence"),
+        );
+        for expected in [None, Some(Uuid::new_v4())] {
+            let target = ObjectToDelete {
+                object_name: "a-object".to_owned(),
+                ..Default::default()
+            }
+            .with_expected_identity(expected, None, false);
+            let (_, errors, receipts) = store
+                .delete_objects_with_tier_delete_journal_and_accounting_under_bucket_fence(
+                    bucket,
+                    vec![target],
+                    ObjectOptions {
+                        expected_bucket_incarnation_id: Some(incarnation),
+                        ..Default::default()
+                    },
+                    guard.clone(),
+                )
+                .await;
+            assert!(errors[0].is_some(), "missing or changed body identity must refuse deletion");
+            assert!(receipts[0].is_none(), "refused delete cannot release accounting");
+            store
+                .get_object_info_for_delete(bucket, "a-object", &ObjectOptions::default())
+                .await
+                .expect("replacement remains readable");
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_exact_delete_rejects_foreign_owner_and_changed_timestamp() {
+        let bucket = "guarded-delete-foreign-owner";
+        let (_dirs, store) = seeded_store(bucket).await;
+        let (_other_dirs, other) = seeded_store("guarded-delete-other-store").await;
+        let incarnation = get_cached_bucket_incarnation_id_in(&store.ctx, bucket)
+            .await
+            .expect("bucket incarnation");
+        let other_incarnation = get_cached_bucket_incarnation_id_in(&other.ctx, "guarded-delete-other-store")
+            .await
+            .expect("other incarnation");
+        let foreign = Arc::new(
+            other
+                .acquire_bucket_incarnation_fence("guarded-delete-other-store", other_incarnation)
+                .await
+                .expect("foreign guard"),
+        );
+        let info = store
+            .get_object_info_for_delete(bucket, "a-object", &ObjectOptions::default())
+            .await
+            .expect("exact object");
+        let target = ObjectToDelete {
+            object_name: "a-object".to_owned(),
+            ..Default::default()
+        }
+        .with_expected_identity(info.data_dir, info.mod_time, false);
+        let options = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            ..Default::default()
+        };
+        let (_, errors, receipts) = store
+            .delete_objects_with_tier_delete_journal_and_accounting_under_bucket_fence(
+                bucket,
+                vec![target.clone()],
+                options.clone(),
+                foreign,
+            )
+            .await;
+        assert!(
+            matches!(errors[0], Some(StorageError::PreconditionFailed)),
+            "a real foreign guard grants no access"
+        );
+        assert!(receipts[0].is_none());
+        let guard = Arc::new(
+            store
+                .acquire_bucket_incarnation_fence(bucket, incarnation)
+                .await
+                .expect("current guard"),
+        );
+        let changed_time =
+            target.with_expected_identity(info.data_dir, info.mod_time.map(|time| time + time::Duration::nanoseconds(1)), false);
+        let (_, errors, receipts) = store
+            .delete_objects_with_tier_delete_journal_and_accounting_under_bucket_fence(bucket, vec![changed_time], options, guard)
+            .await;
+        assert!(
+            matches!(errors[0], Some(StorageError::PreconditionFailed)),
+            "timestamp is part of exact identity"
+        );
+        assert!(receipts[0].is_none());
+        let remaining = store
+            .get_object_info_for_delete(bucket, "a-object", &ObjectOptions::default())
+            .await
+            .expect("original body remains");
+        assert_eq!((remaining.data_dir, remaining.mod_time), (info.data_dir, info.mod_time));
+    }
+
+    #[tokio::test]
+    async fn guarded_exact_delete_borrows_lifecycle_with_queued_writer() {
+        let bucket = "guarded-delete-order";
+        let (_dirs, store) = seeded_store(bucket).await;
+        let incarnation = get_cached_bucket_incarnation_id_in(&store.ctx, bucket)
+            .await
+            .expect("bucket incarnation");
+        let guard = Arc::new(
+            store
+                .acquire_bucket_incarnation_fence(bucket, incarnation)
+                .await
+                .expect("lifecycle fence"),
+        );
+        let info = store
+            .get_object_info_for_delete(bucket, "a-object", &ObjectOptions::default())
+            .await
+            .expect("exact metadata");
+        let target = ObjectToDelete {
+            object_name: "a-object".to_owned(),
+            ..Default::default()
+        }
+        .with_expected_identity(info.data_dir, info.mod_time, false);
+        let writer = store.acquire_bucket_lifecycle_write_lock(bucket);
+        tokio::pin!(writer);
+        assert!(
+            futures::poll!(&mut writer).is_pending(),
+            "writer must queue behind actual lifecycle owner"
+        );
+        let (_, errors, receipts) = tokio::time::timeout(
+            Duration::from_secs(10),
+            store.delete_objects_with_tier_delete_journal_and_accounting_under_bucket_fence(
+                bucket,
+                vec![target],
+                ObjectOptions {
+                    expected_bucket_incarnation_id: Some(incarnation),
+                    ..Default::default()
+                },
+                guard.clone(),
+            ),
+        )
+        .await
+        .expect("borrowed guard must not reacquire behind writer");
+        assert!(errors[0].is_none(), "exact deletion outcome: {errors:?}");
+        assert!(receipts[0].is_some(), "committed body has accounting receipt");
+        assert!(futures::poll!(&mut writer).is_pending(), "caller still owns lifecycle guard");
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(10), &mut writer)
+            .await
+            .expect("writer resumes after owner release")
+            .expect("lifecycle writer");
     }
 
     #[tokio::test]

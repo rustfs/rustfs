@@ -77,10 +77,15 @@ fn canonical_bucket_path(bucket: &str, object_key: &str) -> String {
 }
 
 fn request_encryption_context(context: &ObjectEncryptionContext) -> HashMap<String, String> {
+    if context.encryption_context.is_empty() {
+        let mut enc_context = HashMap::with_capacity(1);
+        enc_context.insert(context.bucket.clone(), canonical_bucket_path(&context.bucket, &context.object_key));
+        return enc_context;
+    }
     let mut enc_context = context.encryption_context.clone();
-    enc_context
-        .entry(context.bucket.clone())
-        .or_insert_with(|| canonical_bucket_path(&context.bucket, &context.object_key));
+    if !enc_context.contains_key(context.bucket.as_str()) {
+        enc_context.insert(context.bucket.clone(), canonical_bucket_path(&context.bucket, &context.object_key));
+    }
     enc_context
 }
 

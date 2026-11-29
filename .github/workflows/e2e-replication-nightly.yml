@@ -51,6 +51,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+# Matches ci.yml and cache-warm.yml so all three jobs restore ci-dev on sm-standard-4
+# without writing separate multi-GB nightly caches into the 10GB repository quota.
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 jobs:
   repl-nightly:
     if: github.repository == 'rustfs/rustfs'
@@ -62,7 +68,6 @@ jobs:
     timeout-minutes: 45
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-      RUSTFS_BUILD_FEATURES: ""
     steps:
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -73,8 +78,8 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-e2e-repl
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-shared-key: ci-dev-ea7eec74fe14
+          cache-save-if: 'false'
           install-build-packaging-tools: 'false'
 
       # The STS dual-node test requires awscurl and fails if it is unavailable.
@@ -93,6 +98,8 @@ jobs:
 
       # Build once and carry its source/binary identity into the test invocation.
       - name: Build rustfs binary
+        env:
+          RUSTFS_BUILD_FEATURES: ""
         run: |
           python3 scripts/e2e_binary.py build --bins --features "$RUSTFS_BUILD_FEATURES"
 
@@ -105,6 +112,7 @@ jobs:
 
       - name: Run replication e2e nightly suite
         env:
+          RUSTFS_BUILD_FEATURES: ""
           RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/rustfs-e2e-repl-nightly-logs
         run: python3 scripts/e2e_binary.py run --features "$RUSTFS_BUILD_FEATURES" -- cargo nextest run --profile e2e-repl-nightly -p e2e_test
 
@@ -137,7 +145,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-e2e-nightly
+          cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
 
@@ -177,7 +185,6 @@ jobs:
     timeout-minutes: 90
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-      RUSTFS_BUILD_FEATURES: ftps,webdav,sftp
     steps:
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -188,7 +195,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-e2e-protocols
+          cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
 
@@ -199,6 +206,8 @@ jobs:
           ss -tn state CLOSE-WAIT >/dev/null
 
       - name: Build protocol server
+        env:
+          RUSTFS_BUILD_FEATURES: ftps,webdav,sftp
         run: python3 scripts/e2e_binary.py build --features "$RUSTFS_BUILD_FEATURES"
 
       # The suite owns fixed protocol ports and serializes its internal cases.
@@ -211,6 +220,7 @@ jobs:
 
       - name: Run protocol e2e nightly suite
         env:
+          RUSTFS_BUILD_FEATURES: ftps,webdav,sftp
           RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/rustfs-protocol-e2e-logs
         run: |
           set -o pipefail

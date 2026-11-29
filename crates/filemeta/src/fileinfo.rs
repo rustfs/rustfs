@@ -140,7 +140,7 @@ impl Serialize for ObjectPartInfo {
 
 impl ObjectPartInfo {
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(256);
         self.serialize(&mut Serializer::new(&mut buf))?;
         Ok(buf)
     }

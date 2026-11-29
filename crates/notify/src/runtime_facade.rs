@@ -29,13 +29,14 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 const LOG_COMPONENT_NOTIFY: &str = "notify";
 const LOG_SUBSYSTEM_RUNTIME: &str = "runtime";
 const EVENT_NOTIFY_RUNTIME_LIFECYCLE: &str = "notify_runtime_lifecycle";
 const EVENT_NOTIFY_RUNTIME_SHUTDOWN_FAILED: &str = "notify_runtime_shutdown_failed";
 const EVENT_NOTIFY_REPLAY_RETRY_EXHAUSTED: &str = "notify_replay_retry_exhausted";
+const EVENT_NOTIFY_REPLAY_DROPPED: &str = "notify_replay_dropped";
 const TARGET_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct DetachedNotifyRuntime {
@@ -99,7 +100,18 @@ impl NotifyRuntimeFacade {
                             target.record_final_failure();
                             metrics.increment_failed();
                         }
-                        ReplayEvent::UnreadableEntry { .. } => {}
+                        ReplayEvent::UnreadableEntry { key, target, .. } => {
+                            error!(
+                                event = EVENT_NOTIFY_REPLAY_DROPPED,
+                                component = LOG_COMPONENT_NOTIFY,
+                                subsystem = LOG_SUBSYSTEM_RUNTIME,
+                                result = "dropped",
+                                target_id = %target.id(),
+                                replay_key = %key,
+                                reason = "invalid_queue_entry",
+                                "Invalid notification queue entry discarded"
+                            );
+                        }
                     }
                 })
             }),

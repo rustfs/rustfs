@@ -98,9 +98,8 @@ fn enforce_hard_limit(entries: &mut HashMap<Uuid, CapacityScopeEntry>, max_len: 
 }
 
 fn merge_capacity_scopes(existing: &mut CapacityScope, incoming: CapacityScope) {
-    let mut seen: HashSet<CapacityScopeDisk> = existing.disks.iter().cloned().collect();
     for disk in incoming.disks {
-        if seen.insert(disk.clone()) {
+        if !existing.disks.contains(&disk) {
             existing.disks.push(disk);
         }
     }

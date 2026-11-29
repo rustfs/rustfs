@@ -153,17 +153,17 @@ rustfs-utils = { path = "crates/utils", version = "1.0.5" }
 rustfs-zip = { path = "./crates/zip", version = "1.0.5" }
 
 # Pin the gateway and its protocol crates to the same revision.
-rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b", version = "0.42.0", default-features = false }
-rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b", version = "0.2.0", default-features = false }
+rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "5ef262952e66308ef2c01dcee7c487f7497fe4fe", version = "0.44.0", default-features = false }
+rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "5ef262952e66308ef2c01dcee7c487f7497fe4fe", version = "0.2.0", default-features = false }
 # The gateway framework itself, consumed for its extension traits by the ring-2
 # adapter. `default-features = false` keeps the `server` feature, and with it the
 # server crate, out of the build.
-rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b", version = "0.67.0", default-features = false }
+rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "5ef262952e66308ef2c01dcee7c487f7497fe4fe", version = "0.70.0", default-features = false }
 # Test-only: builds the `EffectiveHost` a host-resolution test queries with.
-rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b", default-features = false }
-rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b", version = "0.64.0", default-features = false }
-rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b", version = "0.1.0", default-features = false }
-rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b", version = "0.13.0", default-features = false }
+rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "5ef262952e66308ef2c01dcee7c487f7497fe4fe", default-features = false }
+rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "5ef262952e66308ef2c01dcee7c487f7497fe4fe", version = "0.67.0", default-features = false }
+rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "5ef262952e66308ef2c01dcee7c487f7497fe4fe", version = "0.1.0", default-features = false }
+rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "5ef262952e66308ef2c01dcee7c487f7497fe4fe", version = "0.15.0", default-features = false }
 
 # Async Runtime and Networking
 async-channel = "2.5.0"
@@ -283,6 +283,7 @@ aws-credential-types = { version = "1.3.1" }
 aws-sdk-kms = { default-features = false, version = "1.133.0" }
 aws-sdk-s3 = { default-features = false, version = "1.161.0" }
 aws-sdk-sts = { default-features = false, version = "1.128.0" }
+aws-sdk-s3vectors = { default-features = false, version = "=1.49.0" }
 aws-smithy-async = { version = "1.3.1" }
 aws-smithy-http-client = { default-features = false, version = "1.5.3" }
 aws-smithy-runtime-api = { version = "1.22.0" }
@@ -314,6 +315,13 @@ hex-simd = "0.8.0"
 highway = { version = "1.3.0" }
 hostname = "0.4.2"
 ipnetwork = { version = "0.21.1" }
+lance = { version = "=14.0.2", default-features = false }
+lance-arrow = { version = "=14.0.2", default-features = false }
+lance-core = { version = "=14.0.2", default-features = false }
+lance-file = { version = "=14.0.2", default-features = false }
+lance-index = { version = "=14.0.2", default-features = false }
+lance-io = { version = "=14.0.2", default-features = false }
+lance-table = { version = "=14.0.2", default-features = false }
 lazy_static = "1.5.1"
 libc = "0.2.191"
 cxx = "1"
@@ -333,6 +341,7 @@ netif = "0.1.6"
 num_cpus = { version = "1.17.0" }
 nvml-wrapper = "0.13.0"
 object = { version = "=0.41.0", default-features = false }
+object_store_lance = { package = "object_store", version = "=0.14.2", default-features = false }
 parking_lot = "0.13.0"
 same-file = "1.0.6"
 path-absolutize = "4.0.1"
@@ -449,6 +458,13 @@ debug = 0
 strip = "symbols"
 split-debuginfo = "off"
 
+# Keep `codegen-units = 1` across storage, erasure-coding, crypto, and I/O
+# workspace crates while letting the top-level `rustfs` server crate (forced to
+# recompile on every release/nightly build via `touch rustfs/build.rs`) fan out
+# LLVM codegen and ThinLTO across multi-core release runners.
+[profile.release.package.rustfs]
+codegen-units = 16
+
 [profile.production]
 inherits = "release"
 
@@ -461,6 +477,8 @@ strip = "none"
 [patch.crates-io]
 # Remove after Hyper releases HTTP/2 Expect support (hyperium/hyper#4217).
 hyper = { path = "vendor/hyper" }
+lance-bitpacking = { git = "https://github.com/GatewayJ/lance", rev = "35a95d99a1f413d9cad0427837ee6939974a1570" }
 # Remove after openidconnect releases an rsa >= 0.10 build (ramosbugs/openidconnect-rs#140).
 openidconnect = { path = "vendor/openidconnect" }
+simba = { git = "https://github.com/GatewayJ/simba", rev = "e2dbec306b6f30593d105c4410582a77196fda37" }
 zstd = { path = "crates/zstd-compat" }

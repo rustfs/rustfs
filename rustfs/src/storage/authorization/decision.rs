@@ -272,14 +272,14 @@ pub(crate) fn audit_request_denial<R: AuthorizationRequest + ?Sized>(
 
 /// Authorizes the request based on the action and credentials.
 pub(crate) async fn authorize_request<R: AuthorizationRequest + ?Sized>(req: &mut R, action: Action) -> S3Result<()> {
-    // Restore the `x-amz-meta-*` user metadata the SigV4 presigners hoist into
-    // the query string. This runs after s3s has verified the signature — its own
-    // verifier rejects an `x-amz-*` header outside `SignedHeaders`, which is
-    // exactly what a hoisted parameter becomes — and before policy evaluation and
-    // the handler read request properties, so every operation sees one request
-    // shape (rustfs/rustfs#9142).
-    let query = req.uri().query().map(str::to_owned);
-    crate::auth::hoist_signed_query_params(req.headers_mut(), query.as_deref())?;
+    // Restore allowlisted `x-amz-*` request properties that SigV4 presigners
+    // hoist into the query string. POST uploads authenticate multipart form
+    // fields only, never URL query parameters, so they must never hoist from
+    // the query string (rustfs/rustfs#9142, rustfs/backlog#3143).
+    if !req.is_post_object() {
+        let query = req.uri().query().map(str::to_owned);
+        crate::auth::hoist_signed_query_params(req.headers_mut(), query.as_deref())?;
+    }
     let internal_object_authorization = req.internal_object_authorization();
     authorize_request_core(req, action, None, internal_object_authorization).await
 }
@@ -358,8 +358,71 @@ pub(crate) async fn authorize_request_core<R: AuthorizationRequest + ?Sized>(
     location_constraint: Option<String>,
     internal_object_authorization: bool,
 ) -> S3Result<()> {
+    if can_take_owner_read_fast_path(req, action, location_constraint.as_deref(), internal_object_authorization)
+        && try_owner_read_fast_path(req).await?
+    {
+        return Ok(());
+    }
     let facts = policy_request_facts(req, action, location_constraint.as_deref())?;
     authorize_request_with_facts(req, &facts, internal_object_authorization).await
+}
+
+/// Checks whether a root/owner object read can be decided from a single bucket metadata snapshot
+/// without building full policy facts/conditions (only when no bucket policy and no table bucket
+/// exist; any policy, table bucket, STS credential, probe, or error falls back to full evaluation).
+fn can_take_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(
+    req: &R,
+    action: Action,
+    location_constraint: Option<&str>,
+    internal_object_authorization: bool,
+) -> bool {
+    if internal_object_authorization
+        || location_constraint.is_some()
+        || req.permission_probe()
+        || req.uri().query().is_some()
+        || !matches!(action, Action::S3Action(S3Action::GetObjectAction | S3Action::GetObjectVersionAction))
+    {
+        return false;
+    }
+    let Some(req_info) = req.req_info() else {
+        return false;
+    };
+    if !req_info.is_owner {
+        return false;
+    }
+    let Some(cred) = req_info.cred.as_ref() else {
+        return false;
+    };
+    if !cred.session_token.is_empty()
+        || cred.is_temp()
+        || cred.is_service_account()
+        || cred
+            .claims
+            .as_ref()
+            .is_some_and(|claims| claims.contains_key(rustfs_iam::sys::PLUGIN_ATTEMPT_CREDENTIAL_CLAIM))
+    {
+        return false;
+    }
+    let bucket = req_info.bucket.as_deref().unwrap_or_default();
+    !bucket.is_empty() && !is_reserved_meta_bucket(bucket)
+}
+
+async fn try_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(req: &R) -> S3Result<bool> {
+    let req_info = req.req_info().ok_or_else(missing_req_info_error)?;
+    let Some(cred) = req_info.cred.as_ref() else {
+        return Ok(false);
+    };
+    let bucket = req_info.bucket.as_deref().unwrap_or_default();
+    let store = request_object_store(req)?;
+    let iam_store = request_iam_store(req)?;
+    if iam_store.has_sts_account(&cred.access_key) {
+        return Ok(false);
+    }
+    match store.get_bucket_authz_snapshot(bucket).await {
+        Ok(snapshot) if !snapshot.has_policy && !snapshot.table_bucket_enabled => Ok(true),
+        Err(StorageError::ConfigNotFound) => Ok(true),
+        _ => Ok(false),
+    }
 }
 
 /// Checks whether a caller may learn that the current object is absent. Only called
@@ -438,6 +501,10 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
     // policies (`arn:aws:s3:::*`) would otherwise match them.
     if is_reserved_meta_bucket(bucket.as_str()) {
         return Err(denial.deny(req, "reserved_bucket", action));
+    }
+
+    if bucket.starts_with(crate::storage::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX) {
+        return Err(denial.deny(req, "managed_bucket_requires_managed_access", action));
     }
 
     let store = request_object_store(req)?;

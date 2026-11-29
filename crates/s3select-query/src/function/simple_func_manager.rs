@@ -136,8 +136,8 @@ pub struct SimpleFunctionMetadataManager {
 impl Default for SimpleFunctionMetadataManager {
     fn default() -> Self {
         let mut func_meta_manager = Self {
-            scalar_functions: Default::default(),
-            aggregate_functions: Default::default(),
+            scalar_functions: HashMap::with_capacity(ALLOWED_SCALAR_FUNCTIONS.len() + 16),
+            aggregate_functions: HashMap::with_capacity(ALLOWED_AGGREGATE_FUNCTIONS.len()),
             window_functions: Default::default(),
         };
         for udf in SessionStateDefaults::default_scalar_functions() {
@@ -179,6 +179,9 @@ impl FunctionMetadataManager for SimpleFunctionMetadataManager {
     }
 
     fn udf(&self, name: &str) -> QueryResult<Arc<ScalarUDF>> {
+        if self.scalar_functions.is_empty() {
+            return Err(QueryError::FunctionExists { name: name.to_string() });
+        }
         let result = self.scalar_functions.get(&name.to_uppercase());
 
         result
@@ -187,6 +190,9 @@ impl FunctionMetadataManager for SimpleFunctionMetadataManager {
     }
 
     fn udaf(&self, name: &str) -> QueryResult<Arc<AggregateUDF>> {
+        if self.aggregate_functions.is_empty() {
+            return Err(QueryError::FunctionNotExists { name: name.to_string() });
+        }
         let result = self.aggregate_functions.get(&name.to_uppercase());
 
         result
@@ -195,6 +201,9 @@ impl FunctionMetadataManager for SimpleFunctionMetadataManager {
     }
 
     fn udwf(&self, name: &str) -> QueryResult<Arc<WindowUDF>> {
+        if self.window_functions.is_empty() {
+            return Err(QueryError::FunctionNotExists { name: name.to_string() });
+        }
         let result = self.window_functions.get(&name.to_uppercase());
 
         result

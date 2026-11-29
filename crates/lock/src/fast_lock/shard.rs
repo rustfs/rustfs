@@ -134,19 +134,18 @@ impl LockShard {
 
     /// Acquire lock with fast path optimization
     pub async fn acquire_lock(&self, request: &ObjectLockRequest) -> Result<(), LockResult> {
-        let start_time = Instant::now();
         if publication::applies(&request.key) {
-            return self.acquire_publication(request, start_time).await;
+            return self.acquire_publication(request, Instant::now()).await;
         }
 
-        // Try fast path first
+        // Try fast path first without sampling Instant::now()
         if let Some(_state) = self.try_fast_path(request) {
             self.metrics.record_fast_path_success();
             return Ok(());
         }
 
         // Slow path with waiting
-        self.acquire_lock_slow_path(request, start_time).await
+        self.acquire_lock_slow_path(request, Instant::now()).await
     }
 
     fn publication_ticket(&self, request: &ObjectLockRequest) -> Option<PublicationTicket> {

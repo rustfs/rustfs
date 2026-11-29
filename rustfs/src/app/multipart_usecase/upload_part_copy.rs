@@ -129,6 +129,25 @@ impl DefaultMultipartUsecase {
         envelope: RequestEnvelope,
         input: UploadPartCopyWriteInput,
     ) -> S3Result<UploadPartCopyWriteOutput> {
+        self.upload_part_copy_body_boxed(envelope, input).await
+    }
+
+    // Construct the storage future outside the instrumented poll frame. The
+    // bucket fence can open an object reader on the same worker stack.
+    #[inline(never)]
+    fn upload_part_copy_body_boxed(
+        &self,
+        envelope: RequestEnvelope,
+        input: UploadPartCopyWriteInput,
+    ) -> impl std::future::Future<Output = S3Result<UploadPartCopyWriteOutput>> + Send + '_ {
+        Box::pin(self.execute_upload_part_copy_body(envelope, input))
+    }
+
+    async fn execute_upload_part_copy_body(
+        &self,
+        envelope: RequestEnvelope,
+        input: UploadPartCopyWriteInput,
+    ) -> S3Result<UploadPartCopyWriteOutput> {
         reject_presigned_multipart_max_total_object_size_for_other_operation(
             envelope.headers(),
             envelope.uri().query(),
@@ -160,7 +179,7 @@ impl DefaultMultipartUsecase {
             part_number,
             copy_source_if_match,
             copy_source_if_none_match,
-            copy_source_dates,
+            mut copy_source_dates,
             sse_customer_algorithm,
             sse_customer_key,
             sse_customer_key_md5,
@@ -183,11 +202,16 @@ impl DefaultMultipartUsecase {
         let src_version_id = normalize_copy_source_version_id(raw_src_version_id.as_deref())?;
         validate_upload_part_copy_source_key(&src_key)?;
 
-        let rs = if let Some(range_str) = copy_source_range {
-            Some(parse_copy_source_range(&range_str)?)
-        } else {
-            None
+        let headers = envelope.headers();
+        let copy_source_if_match = CopySourceCondition::with_header(copy_source_if_match, headers, "x-amz-copy-source-if-match")?;
+        let copy_source_if_none_match =
+            CopySourceCondition::with_header(copy_source_if_none_match, headers, "x-amz-copy-source-if-none-match")?;
+        copy_source_dates.merge_headers(headers)?;
+        let copy_source_range = match copy_source_range {
+            Some(range) => Some(range),
+            None => crate::app::object::shared::optional_header_string(headers, "x-amz-copy-source-range")?,
         };
+        let rs = copy_source_range.as_deref().map(parse_copy_source_range).transpose()?;
 
         let part_id = parse_upload_part_number(part_number)?;
 
@@ -202,15 +226,14 @@ impl DefaultMultipartUsecase {
             current_source_incarnation_id,
             destination_bucket_lifecycle_guard_storage,
             current_destination_incarnation_id,
-        ) = store
-            .acquire_copy_bucket_incarnation_fences(
-                &src_bucket,
-                expected_source_incarnation_id,
-                &bucket,
-                expected_destination_incarnation_id,
-            )
-            .await
-            .map_err(ApiError::from)?;
+        ) = Box::pin(store.acquire_copy_bucket_incarnation_fences(
+            &src_bucket,
+            expected_source_incarnation_id,
+            &bucket,
+            expected_destination_incarnation_id,
+        ))
+        .await
+        .map_err(ApiError::from)?;
         let destination_bucket_lifecycle_guard = destination_bucket_lifecycle_guard_storage
             .as_ref()
             .unwrap_or(&source_bucket_lifecycle_guard);
@@ -306,8 +329,7 @@ impl DefaultMultipartUsecase {
             .into());
         }
 
-        let prepared_source = store
-            .prepare_get_object_reader(&src_bucket, &src_key, rs.clone(), h, &get_opts)
+        let prepared_source = Box::pin(store.prepare_get_object_reader(&src_bucket, &src_key, rs.clone(), h, &get_opts))
             .await
             .map_err(map_get_object_reader_error)?;
 
@@ -327,10 +349,18 @@ impl DefaultMultipartUsecase {
 
         let resolved_src_version_id = format_copy_source_version_id(src_info.version_id, src_versioned, src_version_suspended);
 
+        // A source condition is compared with the ETag a read of the source
+        // answers with, the only one a client has seen for it. Resolving it
+        // can cost a key unwrap, so a request that names no ETag skips it.
+        let src_answered_etag = if copy_source_if_match.is_some() || copy_source_if_none_match.is_some() {
+            crate::storage::sse::read_response_etag(&src_bucket, &src_key, &src_info.user_defined, src_info.etag.as_deref()).await
+        } else {
+            None
+        };
         if !copy_source_dates.permits_copy(
             copy_source_if_match.as_ref(),
             copy_source_if_none_match.as_ref(),
-            src_info.etag.as_deref(),
+            src_answered_etag.as_deref().or(src_info.etag.as_deref()),
             src_info.mod_time,
         ) {
             return Err(s3_error!(PreconditionFailed));
@@ -372,10 +402,8 @@ impl DefaultMultipartUsecase {
                 ));
             }
         };
-        let (src_reader, _source_cancellation) = prepared_source
-            .into_reader_for_copy()
-            .await
-            .map_err(map_get_object_reader_error)?;
+        let (src_reader, _source_cancellation) =
+            crate::app::object::open_prepared_copy_reader(move || prepared_source.into_reader_for_copy()).await?;
         let src_stream = src_reader.stream;
 
         let is_disk_compressed =
@@ -405,14 +433,14 @@ impl DefaultMultipartUsecase {
             _ => None,
         };
         let (requested_sse, requested_kms_key_id, dst_user_defined) = if has_ssec {
-            let ssec_material = sse_decryption(DecryptionRequest {
+            let ssec_material = Box::pin(sse_decryption(DecryptionRequest {
                 bucket: &bucket,
                 key: &key,
                 metadata: &mp_info.user_defined,
                 sse_customer_key: sse_customer_key.as_ref(),
                 sse_customer_key_md5: sse_customer_key_md5.as_ref(),
                 principal: None,
-            })
+            }))
             .await?
             .ok_or_else(|| ApiError::from(StorageError::other("Missing SSE-C session material")))?;
             let ssec_write = match ssec_material.key_kind {
@@ -427,14 +455,14 @@ impl DefaultMultipartUsecase {
         } else if let Some(server_side_encryption) = server_side_encryption {
             // Reuse the destination envelope after authorizing this caller against
             // its pinned key above. The source read is separately authorized.
-            let managed_material = sse_decryption(DecryptionRequest {
+            let managed_material = Box::pin(sse_decryption(DecryptionRequest {
                 bucket: &bucket,
                 key: &key,
                 metadata: &mp_info.user_defined,
                 sse_customer_key: None,
                 sse_customer_key_md5: None,
                 principal: None,
-            })
+            }))
             .await?
             .ok_or_else(|| ApiError::from(StorageError::other("Missing managed SSE session material")))?;
             let managed_write = match managed_material.key_kind {
@@ -477,8 +505,7 @@ impl DefaultMultipartUsecase {
 
         dst_opts.user_defined = dst_user_defined;
 
-        let part_info = store
-            .put_object_part(&bucket, &key, &upload_id, part_id, &mut reader, &dst_opts)
+        let part_info = Box::pin(store.put_object_part(&bucket, &key, &upload_id, part_id, &mut reader, &dst_opts))
             .await
             .map_err(ApiError::from)?;
 

@@ -41,6 +41,11 @@ concurrency:
 permissions:
   contents: read
 
+# Matches ci.yml and cache-warm.yml so build restores the warmed ci-dev cache.
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 defaults:
   run:
     shell: bash
@@ -64,7 +69,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-dev
+          cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
 
@@ -81,9 +86,25 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Archive E2E test binaries
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: python3 scripts/ci_test_artifact.py build --configuration e2e --archive "$RUNNER_TEMP/e2e-tests.tar.zst"
+
+      - name: Upload E2E test binaries
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dual-stack-e2e-binaries
+          overwrite: true
+          path: ${{ runner.temp }}/e2e-tests.tar.zst*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
   leg:
     name: ${{ matrix.profile }}
     needs: [ build ]
+    # Retain the producer workspace_root and image for ci_test_artifact.py verify.
     runs-on: sm-standard-4
     timeout-minutes: 120
     strategy:
@@ -98,13 +119,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Rust environment
-        uses: ./.github/actions/setup
+      - name: Install verification runtime
+        uses: ./.github/actions/test-runtime
+
+      - name: Download E2E test binaries
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          rust-version: stable
-          cache-shared-key: ci-dev
-          cache-save-if: 'false'
-          install-build-packaging-tools: 'false'
+          name: dual-stack-e2e-binaries
+          path: ${{ runner.temp }}
+
+      - name: Verify E2E archive identity
+        run: python3 scripts/ci_test_artifact.py verify --configuration e2e --archive "$RUNNER_TEMP/e2e-tests.tar.zst"
 
       - name: Download the binary
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -192,11 +217,12 @@ jobs:
             test -f "$RUSTFS_PERSISTENCE_CLOCK_LIBRARY"
             export RUSTFS_PERSISTENCE_REFERENCE_BINARY="$PERSISTENCE_REFERENCE_BINARY"
           fi
-          chmod +x target/debug/rustfs
           filter='not test(/^(dual_stack_differential|fake_s3_target|distributed_startup_regression_test)::/)'
           filter="$filter & not test(/^upgrade_compatibility_test::upgrade_write_readiness_tests::/)"
           filter="$filter & not test(=list_objects_v2_pagination_test::tests::test_list_objects_v2_deadline_rejects_unresponsive_peer)"
-          python3 scripts/e2e_binary.py run --features e2e-test-hooks -- cargo nextest run --profile "$PROFILE" -p e2e_test -E "$filter"
+          cargo nextest list --profile "$PROFILE" --archive-file "$RUNNER_TEMP/e2e-tests.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --extract-to "$GITHUB_WORKSPACE" --extract-overwrite -E "$filter" --message-format json > "$RUNNER_TEMP/dual-stack-${PROFILE}-list.json"
+          chmod +x target/debug/rustfs
+          python3 scripts/e2e_binary.py run --features e2e-test-hooks -- cargo nextest run --profile "$PROFILE" --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" -E "$filter"
 
       - name: Upload the leg
         if: always()

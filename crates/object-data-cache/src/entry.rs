@@ -19,19 +19,30 @@ use crate::key::ObjectDataCacheKey;
 
 const ENTRY_OVERHEAD_BYTES: u64 = 64;
 
-/// Estimates the weighted capacity charged for a key and planned body.
-pub(crate) fn projected_weight(key: &ObjectDataCacheKey, body_bytes: u64) -> u64 {
-    let key_bytes = key
-        .bucket
-        .len()
-        .saturating_add(key.object.len())
-        .saturating_add(key.version_id.len())
-        .saturating_add(key.etag.len());
+/// Estimates the weighted capacity charged for key component lengths and a planned body.
+#[inline]
+pub(crate) fn projected_weight_from_lengths(
+    bucket_len: usize,
+    object_len: usize,
+    version_id_len: usize,
+    etag_len: usize,
+    body_bytes: u64,
+) -> u64 {
+    let key_bytes = bucket_len
+        .saturating_add(object_len)
+        .saturating_add(version_id_len)
+        .saturating_add(etag_len);
 
     u64::try_from(key_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(body_bytes)
         .saturating_add(ENTRY_OVERHEAD_BYTES)
+}
+
+/// Estimates the weighted capacity charged for a key and planned body.
+#[inline]
+pub(crate) fn projected_weight(key: &ObjectDataCacheKey, body_bytes: u64) -> u64 {
+    projected_weight_from_lengths(key.bucket.len(), key.object.len(), key.version_id.len(), key.etag.len(), body_bytes)
 }
 
 /// Cached object body entry.

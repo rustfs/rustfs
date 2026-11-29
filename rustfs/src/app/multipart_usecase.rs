@@ -65,7 +65,7 @@ use super::storage_api::multipart_usecase::sse::{
     build_ssec_read_headers, encryption_material_to_metadata, extract_server_side_encryption_from_headers,
     extract_ssec_params_from_headers, extract_ssekms_context_from_headers, get_buffer_size_opt_in,
     load_bucket_object_lock_config_state, map_get_object_reader_error, mark_encrypted_multipart_metadata,
-    multipart_completion_authorization, sse_decryption, sse_prepare_encryption,
+    multipart_completion_authorization, requested_sse_kms_key_id, sse_decryption, sse_prepare_encryption,
 };
 use super::storage_api::multipart_usecase::{
     StorageObjectOptions as ObjectOptions, StoragePutObjReader as PutObjReader, validate_new_object_key,
@@ -136,6 +136,95 @@ mod upload_part_copy;
 pub(crate) use upload_part_copy::{UploadPartCopyWriteInput, UploadPartCopyWriteOutput};
 mod upload_values;
 pub(crate) use upload_values::{UploadPartTarget, UploadPartWriteInput, UploadPartWriteOutput};
+
+pub(crate) enum MultipartOrigin {
+    Request,
+    Managed {
+        context: Box<crate::app::object::ManagedObjectContext>,
+        principal: Box<SseKmsPrincipal>,
+        completion: Option<OperationHelper>,
+        lifecycle_guard: Arc<crate::app::storage_api::managed::BucketIncarnationFenceGuard>,
+    },
+}
+
+impl MultipartOrigin {
+    fn take_completion(&mut self) -> Option<OperationHelper> {
+        match self {
+            Self::Request => None,
+            Self::Managed { completion, .. } => completion.take(),
+        }
+    }
+
+    fn principal(&self, request: &crate::app::RequestEnvelope) -> Option<SseKmsPrincipal> {
+        match self {
+            Self::Request => SseKmsPrincipal::from_request(request),
+            Self::Managed { principal, .. } => Some(principal.as_ref().clone()),
+        }
+    }
+
+    fn is_managed(&self) -> bool {
+        match self {
+            Self::Request => false,
+            Self::Managed { .. } => true,
+        }
+    }
+
+    fn headers(&self, request: &crate::app::RequestEnvelope) -> HeaderMap {
+        if self.is_managed() {
+            HeaderMap::new()
+        } else {
+            request.headers().clone()
+        }
+    }
+
+    fn apply_bucket_guard(
+        &self,
+        request: &crate::app::RequestEnvelope,
+        bucket: &str,
+        opts: &mut ObjectOptions,
+    ) -> rustfs_s3_types::S3Result<()> {
+        match self {
+            Self::Request => apply_bucket_generation_guard(request, bucket, opts),
+            Self::Managed {
+                context,
+                lifecycle_guard,
+                ..
+            } => {
+                if context.access().bucket().storage_bucket_id().as_str() != bucket || lifecycle_guard.is_lock_lost() {
+                    return Err(ApiError::from(StorageError::PreconditionFailed).into());
+                }
+                opts.expected_bucket_incarnation_id = Some(context.access().bucket().incarnation().as_uuid());
+                lifecycle_guard.attach_to_object_options(opts);
+                Ok(())
+            }
+        }
+    }
+
+    fn unencrypted(&self) -> bool {
+        match self {
+            Self::Request => false,
+            Self::Managed { context, .. } => context.encryption() == &crate::app::object::ManagedEncryption::Unencrypted,
+        }
+    }
+
+    async fn validate_encryption(
+        &self,
+        _key: &str,
+        _metadata: &HashMap<String, String>,
+        _principal: Option<&SseKmsPrincipal>,
+    ) -> Result<(), ApiError> {
+        match self {
+            Self::Request => Ok(()),
+            Self::Managed { context, .. } => context
+                .validate_encryption_metadata(_key, _metadata, _principal.ok_or_else(ApiError::access_denied)?)
+                .await
+                .map_err(|error| match error {
+                    crate::app::object::ManagedObjectError::Api(error) => error,
+                    other => ApiError::other(other),
+                }),
+        }
+    }
+}
 
 #[cfg(test)]
 fn merge_part_encryption_metadata(
@@ -405,7 +494,7 @@ mod tests {
                 .expect("decrypt session one")
                 .expect("part one material");
                 let mut encrypted_one = Vec::new();
-                #[cfg(feature = "rio-v2")]
+                #[cfg(feature = "m-compatible")]
                 let mut part_one_reader = match part_one_material.key_kind {
                     EncryptionKeyKind::Object => EncryptReader::new_multipart_with_object_key(
                         Cursor::new(part_one_plaintext.clone()),
@@ -419,7 +508,7 @@ mod tests {
                         1,
                     ),
                 };
-                #[cfg(not(feature = "rio-v2"))]
+                #[cfg(not(feature = "m-compatible"))]
                 let mut part_one_reader = EncryptReader::new_multipart(
                     Cursor::new(part_one_plaintext.clone()),
                     part_one_material.key_bytes,
@@ -443,7 +532,7 @@ mod tests {
                 .expect("decrypt session two")
                 .expect("part two material");
                 let mut encrypted_two = Vec::new();
-                #[cfg(feature = "rio-v2")]
+                #[cfg(feature = "m-compatible")]
                 let mut part_two_reader = match part_two_material.key_kind {
                     EncryptionKeyKind::Object => EncryptReader::new_multipart_with_object_key(
                         Cursor::new(part_two_plaintext.clone()),
@@ -457,7 +546,7 @@ mod tests {
                         2,
                     ),
                 };
-                #[cfg(not(feature = "rio-v2"))]
+                #[cfg(not(feature = "m-compatible"))]
                 let mut part_two_reader = EncryptReader::new_multipart(
                     Cursor::new(part_two_plaintext.clone()),
                     part_two_material.key_bytes,
@@ -508,7 +597,7 @@ mod tests {
                 .expect("managed decryption material");
 
                 let plaintext_size = multipart_plaintext_size(&parts, -1);
-                #[cfg(feature = "rio-v2")]
+                #[cfg(feature = "m-compatible")]
                 let decrypted_stream = match decryption_material.key_kind {
                     EncryptionKeyKind::Object => boxed_reader(DecryptReader::new_multipart_with_object_key(
                         wrap_reader(Cursor::new(encrypted_stream)),
@@ -522,7 +611,7 @@ mod tests {
                         multipart_part_numbers(&parts),
                     )),
                 };
-                #[cfg(not(feature = "rio-v2"))]
+                #[cfg(not(feature = "m-compatible"))]
                 let decrypted_stream = boxed_reader(DecryptReader::new_multipart(
                     wrap_reader(Cursor::new(encrypted_stream)),
                     decryption_material.key_bytes,
@@ -1102,6 +1191,25 @@ mod tests {
             assert_eq!(
                 sse_kms_completion_headers,
                 ["x-amz-server-side-encryption", "x-amz-server-side-encryption-aws-kms-key-id"]
+            );
+
+            // A plain key name sent behind an AWS-style ARN prefix opens a session under
+            // that key, and every later response names the key by its id.
+            let (arn_prefixed, _) = multipart_sse_responses(
+                &bucket,
+                "sse-kms-arn-prefixed-key-name",
+                Some(ServerSideEncryption::AWS_KMS.as_str()),
+                Some(&format!("arn:aws:kms:{}", kms_key.key_id)),
+                None,
+            )
+            .await;
+            assert_eq!(
+                arn_prefixed,
+                every_multipart_response(|| SseResponseFields {
+                    server_side_encryption: Some("aws:kms".to_string()),
+                    ssekms_key_id: Some(kms_key.key_id.clone()),
+                    ..Default::default()
+                })
             );
             manager.stop().await.expect("stop local KMS");
         });

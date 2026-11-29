@@ -148,25 +148,41 @@ impl DefaultMultipartUsecase {
         input: CreateMultipartUploadFields,
         query_version_id: Option<String>,
     ) -> S3Result<CreateMultipartUploadResult> {
+        self.create_multipart_with_origin(envelope, input, query_version_id, MultipartOrigin::Request)
+            .await
+    }
+
+    pub(crate) async fn create_multipart_with_origin(
+        &self,
+        envelope: RequestEnvelope,
+        input: CreateMultipartUploadFields,
+        query_version_id: Option<String>,
+        mut origin: MultipartOrigin,
+    ) -> S3Result<CreateMultipartUploadResult> {
         validate_new_object_key(&input.key, "CreateMultipartUpload")?;
-        let headers = envelope.headers();
-        let multipart_max_total_object_size = parse_presigned_multipart_max_total_object_size(
-            headers,
-            envelope.uri().query(),
-            envelope.verified_sigv4().is_some(),
-        )?;
-        reject_presigned_put_max_content_length_for_other_operation(
-            headers,
-            envelope.uri().query(),
-            envelope.verified_presigned().is_some(),
-        )?;
-        let helper = OperationHelper::from_view(
-            &envelope.audit_view(),
-            EventName::ObjectCreatedCreateMultipartUpload,
-            S3Operation::CreateMultipartUpload,
-        )
-        .suppress_event();
-        let replication_authorized = replication_request_authorized(&envelope);
+        let origin_headers = origin.headers(&envelope);
+        let headers = &origin_headers;
+        let multipart_max_total_object_size = if origin.is_managed() {
+            None
+        } else {
+            parse_presigned_multipart_max_total_object_size(headers, envelope.uri().query(), envelope.verified_sigv4().is_some())?
+        };
+        if !origin.is_managed() {
+            reject_presigned_put_max_content_length_for_other_operation(
+                headers,
+                envelope.uri().query(),
+                envelope.verified_presigned().is_some(),
+            )?;
+        }
+        let helper = origin.take_completion().unwrap_or_else(|| {
+            OperationHelper::from_view(
+                &envelope.audit_view(),
+                EventName::ObjectCreatedCreateMultipartUpload,
+                S3Operation::CreateMultipartUpload,
+            )
+            .suppress_event()
+        });
+        let replication_authorized = !origin.is_managed() && replication_request_authorized(&envelope);
         let CreateMultipartUploadFields {
             bucket,
             key,
@@ -184,12 +200,46 @@ impl DefaultMultipartUsecase {
         } = input;
 
         let server_side_encryption = server_side_encryption.or(extract_server_side_encryption_from_headers(headers)?);
-        let ssekms_key_id = ssekms_key_id.or_else(|| {
-            headers
-                .get("x-amz-server-side-encryption-aws-kms-key-id")
-                .and_then(|value| value.to_str().ok())
-                .map(ToOwned::to_owned)
-        });
+        // `arn:aws:kms:<name>` names the key `<name>` (see `requested_sse_kms_key_id`).
+        // Reduced here, where the request's own value is still apart from the bucket
+        // default and before the KMS authorization check, so the session is authorized,
+        // keyed and recorded under one key id. UploadPart and CompleteMultipartUpload
+        // take the key id from the session's recorded metadata, so they need no
+        // reduction of their own. The bucket default's key id is used as configured.
+        let ssekms_key_id = if origin.is_managed() {
+            ssekms_key_id
+        } else {
+            ssekms_key_id
+                .or_else(|| {
+                    headers
+                        .get("x-amz-server-side-encryption-aws-kms-key-id")
+                        .and_then(|value| value.to_str().ok())
+                        .map(ToOwned::to_owned)
+                })
+                .map(requested_sse_kms_key_id)
+        };
+        let storage_class = match storage_class {
+            Some(value) => Some(value),
+            None => crate::app::object::shared::optional_header_string(headers, "x-amz-storage-class")?,
+        };
+        let tagging = match tagging {
+            Some(value) => Some(value),
+            None => crate::app::object::shared::optional_header_string(headers, "x-amz-tagging")?,
+        };
+        let object_lock_legal_hold_status = match object_lock_legal_hold_status {
+            Some(value) => Some(value),
+            None => {
+                crate::app::object::shared::optional_header_string(headers, rustfs_utils::http::AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER)?
+            }
+        };
+        let object_lock_mode = match object_lock_mode {
+            Some(value) => Some(value),
+            None => crate::app::object::shared::optional_header_string(headers, rustfs_utils::http::AMZ_OBJECT_LOCK_MODE_LOWER)?,
+        };
+        let object_lock_retain_until_date = match object_lock_retain_until_date {
+            Some(value) => Some(value),
+            None => crate::app::object::shared::optional_object_lock_retain_until_from_headers(headers)?,
+        };
 
         // Validate storage class if provided
         if let Some(storage_class) = storage_class.as_deref()
@@ -198,8 +248,10 @@ impl DefaultMultipartUsecase {
             return Err(s3_error!(InvalidStorageClass, "The storage class you specified is not valid."));
         }
 
-        reject_veeam_sosapi_mutation(|| self.object_store(), &bucket, &key).await?;
-        validate_table_catalog_object_mutation(&bucket, &key).await?;
+        if !origin.is_managed() {
+            reject_veeam_sosapi_mutation(|| self.object_store(), &bucket, &key).await?;
+            validate_table_catalog_object_mutation(&bucket, &key).await?;
+        }
 
         let Some(store) = self.object_store() else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
@@ -216,14 +268,18 @@ impl DefaultMultipartUsecase {
         if let Some(limit) = multipart_max_total_object_size {
             insert_str(&mut metadata, SUFFIX_MAX_TOTAL_OBJECT_SIZE, limit.to_string());
         }
-        if bucket_uses_xxh3_etag(&bucket) {
+        if !origin.is_managed() && bucket_uses_xxh3_etag(&bucket) {
             insert_str(&mut metadata, SUFFIX_ETAG_ALGORITHM, ETAG_ALGORITHM_XXH3.to_string());
         }
 
         let has_explicit_object_lock_retention = object_lock_mode.is_some()
             || object_lock_retain_until_date.is_some()
             || has_replication_retention_update(headers, replication_authorized);
-        let object_lock_config_state = load_bucket_object_lock_config_state(&bucket).await?;
+        let object_lock_config_state = if origin.is_managed() {
+            metadata_sys::ObjectLockConfigState::ConfirmedAbsent
+        } else {
+            load_bucket_object_lock_config_state(&bucket).await?
+        };
         if let Some(object_lock_metadata) = build_put_like_object_lock_metadata_native(
             &bucket,
             &object_lock_config_state,
@@ -247,7 +303,7 @@ impl DefaultMultipartUsecase {
 
         // The session data key is generated here, so this is where a multipart upload is held
         // to the KMS key it names. Parts and completion also authorize their own caller.
-        let session_principal = SseKmsPrincipal::from_request(&envelope);
+        let session_principal = origin.principal(&envelope);
         let encryption_request = PrepareEncryptionRequest {
             bucket: &bucket,
             key: &key,
@@ -284,11 +340,14 @@ impl DefaultMultipartUsecase {
             insert_str(&mut metadata, SUFFIX_REPLICATION_PRESERVE_CIPHERTEXT, "true".to_string());
         }
 
-        let prepared_material = if ciphertext_passthrough {
+        let prepared_material = if ciphertext_passthrough || origin.unencrypted() {
             None
         } else {
             sse_prepare_encryption(encryption_request).await?
         };
+        if origin.is_managed() && !origin.unencrypted() && prepared_material.is_none() {
+            return Err(s3_error!(InternalError, "requested managed encryption material is unavailable"));
+        }
         let (effective_sse, effective_kms_key_id) = match prepared_material {
             Some(material) => {
                 let server_side_encryption = Some(material.server_side_encryption.clone());
@@ -319,11 +378,17 @@ impl DefaultMultipartUsecase {
         }
 
         let mt2 = metadata.clone();
-        let mut opts: ObjectOptions =
+        let mut opts: ObjectOptions = if origin.is_managed() {
+            ObjectOptions {
+                user_defined: metadata,
+                ..Default::default()
+            }
+        } else {
             put_opts_with_replication_authorization(&bucket, &key, query_version_id, headers, metadata, replication_authorized)
                 .await
-                .map_err(ApiError::from)?;
-        apply_bucket_generation_guard(&envelope, &bucket, &mut opts)?;
+                .map_err(ApiError::from)?
+        };
+        origin.apply_bucket_guard(&envelope, &bucket, &mut opts)?;
         let shard_integrity_rollout =
             rustfs_utils::get_env_bool(rustfs_config::ENV_SHARD_INTEGRITY_WRITE, rustfs_config::DEFAULT_SHARD_INTEGRITY_WRITE)
                 && rustfs_utils::get_env_bool(
@@ -366,23 +431,24 @@ impl DefaultMultipartUsecase {
             );
         }
 
-        let dsc =
-            must_replicate_object(&bucket, &key, &mt2, "".to_string(), opts.delete_marker_replication_status(), opts.clone())
-                .await;
-        if dsc.replicate_any() {
-            insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
-            insert_str(
-                &mut opts.user_defined,
-                SUFFIX_REPLICATION_TIMESTAMP,
-                jiff::ZonedDateTime::now().to_string(),
-            );
-            insert_str(
-                &mut opts.user_defined,
-                SUFFIX_REPLICATION_STATUS,
-                dsc.pending_status().unwrap_or_default(),
-            );
+        if !origin.is_managed() {
+            let dsc =
+                must_replicate_object(&bucket, &key, &mt2, "".to_string(), opts.delete_marker_replication_status(), opts.clone())
+                    .await;
+            if dsc.replicate_any() {
+                insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
+                insert_str(
+                    &mut opts.user_defined,
+                    SUFFIX_REPLICATION_TIMESTAMP,
+                    jiff::ZonedDateTime::now().to_string(),
+                );
+                insert_str(
+                    &mut opts.user_defined,
+                    SUFFIX_REPLICATION_STATUS,
+                    dsc.pending_status().unwrap_or_default(),
+                );
+            }
         }
-
         if !super::super::object::shared::put_like_write_creates_new_version(&opts)
             && super::super::object::shared::object_lock_checks_required_for_state(&object_lock_config_state)
         {
@@ -679,7 +745,14 @@ mod tests {
             ))
             .await
             .expect("configure test KMS");
-            for allowed in [false, true] {
+            // The key is authorized and used under its id however the request spells it:
+            // a peer may send a plain key name behind an AWS-style ARN prefix.
+            for (requested_key_id, object, allowed) in [
+                (key_id, "plain-key-id", false),
+                (key_id, "plain-key-id", true),
+                ("arn:aws:kms:multipart-test-key", "arn-prefixed-key-id", false),
+                ("arn:aws:kms:multipart-test-key", "arn-prefixed-key-id", true),
+            ] {
                 let authorizer = RecordingKmsKeyAuthorizer::new(allowed);
                 let mut extensions = Extensions::new();
                 extensions.insert(ReqInfo {
@@ -706,7 +779,7 @@ mod tests {
                 );
                 let fields = CreateMultipartUploadFields {
                     bucket: bucket.clone(),
-                    key: "object".to_owned(),
+                    key: object.to_owned(),
                     metadata: None,
                     tagging: None,
                     storage_class: None,
@@ -714,24 +787,29 @@ mod tests {
                     sse_customer_algorithm: None,
                     sse_customer_key: None,
                     sse_customer_key_md5: None,
-                    ssekms_key_id: Some(key_id.to_owned()),
+                    ssekms_key_id: Some(requested_key_id.to_owned()),
                     object_lock_legal_hold_status: None,
                     object_lock_mode: None,
                     object_lock_retain_until_date: None,
                 };
                 let result = usecase.execute_create_multipart_upload(envelope, fields, None).await;
                 let uploads = store
-                    .list_multipart_uploads(&bucket, "", None, None, None, 100)
+                    .list_multipart_uploads(&bucket, object, None, None, None, 100)
                     .await
                     .expect("list uploads after KMS decision")
                     .uploads;
-                assert_eq!(uploads.len(), usize::from(allowed));
-                assert_eq!(authorizer.calls(), [(KmsAction::GenerateDataKeyAction, key_id.to_owned())]);
+                assert_eq!(uploads.len(), usize::from(allowed), "requested {requested_key_id}");
+                assert_eq!(
+                    authorizer.calls(),
+                    [(KmsAction::GenerateDataKeyAction, key_id.to_owned())],
+                    "requested {requested_key_id}"
+                );
                 if allowed {
                     let Ok(output) = result else {
-                        panic!("KMS authorizes the selected key");
+                        panic!("KMS authorizes the selected key, requested as {requested_key_id}");
                     };
                     assert_eq!(output.upload_id.as_str(), uploads[0].upload_id.as_str());
+                    assert_eq!(output.ssekms_key_id.as_deref(), Some(key_id), "requested {requested_key_id}");
                 } else {
                     let Err(error) = result else {
                         panic!("KMS denied the selected key");

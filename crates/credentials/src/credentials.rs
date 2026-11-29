@@ -282,9 +282,10 @@ pub fn try_get_rpc_token() -> std::io::Result<String> {
     }
 
     let env_secret = env::var(ENV_RPC_SECRET).ok();
-    let global_access = get_global_access_key_opt();
-    let global_secret = get_global_secret_key_opt();
-    let secret = resolve_rpc_secret(env_secret.as_deref(), global_access.as_deref(), global_secret.as_deref())
+    let active = GLOBAL_ACTIVE_CRED.get();
+    let global_access = active.map(|cred| cred.access_key.as_str());
+    let global_secret = active.map(|cred| cred.secret_key.as_str());
+    let secret = resolve_rpc_secret(env_secret.as_deref(), global_access, global_secret)
         .ok_or_else(|| Error::other(RPC_SECRET_REQUIRED_MESSAGE))?;
 
     match GLOBAL_RUSTFS_RPC_SECRET.set(secret.clone()) {
@@ -308,19 +309,34 @@ pub struct Masked<'a>(pub Option<&'a str>);
 impl<'a> fmt::Debug for Masked<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
-            None => Ok(()),
-            Some(s) => {
-                let len = s.chars().count();
-                if len == 0 {
-                    Ok(())
-                } else if len == 1 {
-                    write!(f, "***")
+            None | Some("") => Ok(()),
+            Some(s) if s.is_ascii() => {
+                let bytes = s.as_bytes();
+                let len = bytes.len();
+                if len == 1 {
+                    f.write_str("***")
                 } else if len == 2 {
-                    let first = s.chars().next().ok_or(fmt::Error)?;
+                    write!(f, "{}***|{}", char::from(bytes[0]), len)
+                } else {
+                    write!(f, "{}***{}|{}", char::from(bytes[0]), char::from(bytes[len - 1]), len)
+                }
+            }
+            Some(s) => {
+                let mut chars = s.chars();
+                let Some(first) = chars.next() else {
+                    return Ok(());
+                };
+                let mut len = 1usize;
+                let mut last = first;
+                for ch in chars {
+                    len += 1;
+                    last = ch;
+                }
+                if len == 1 {
+                    f.write_str("***")
+                } else if len == 2 {
                     write!(f, "{}***|{}", first, len)
                 } else {
-                    let first = s.chars().next().ok_or(fmt::Error)?;
-                    let last = s.chars().last().ok_or(fmt::Error)?;
                     write!(f, "{}***{}|{}", first, last, len)
                 }
             }
@@ -402,14 +418,7 @@ impl Credentials {
     }
 
     pub fn is_expired(&self) -> bool {
-        if self.expiration.is_none() {
-            return false;
-        }
-
-        self.expiration
-            .as_ref()
-            .map(|e| OffsetDateTime::now_utc() > *e)
-            .unwrap_or(false)
+        self.expiration.is_some_and(|e| OffsetDateTime::now_utc() > e)
     }
 
     pub fn is_temp(&self) -> bool {
@@ -417,22 +426,16 @@ impl Credentials {
     }
 
     pub fn is_service_account(&self) -> bool {
-        self.claims
-            .as_ref()
-            .map(|x| x.get(IAM_POLICY_CLAIM_NAME_SA).is_some_and(|_| !self.parent_user.is_empty()))
-            .unwrap_or_default()
+        !self.parent_user.is_empty() && self.claims.as_ref().is_some_and(|x| x.contains_key(IAM_POLICY_CLAIM_NAME_SA))
     }
 
     pub fn is_implied_policy(&self) -> bool {
-        if self.is_service_account() {
-            return self
+        !self.parent_user.is_empty()
+            && self
                 .claims
                 .as_ref()
-                .map(|x| x.get(IAM_POLICY_CLAIM_NAME_SA).is_some_and(|v| v == INHERITED_POLICY_TYPE))
-                .unwrap_or_default();
-        }
-
-        false
+                .and_then(|x| x.get(IAM_POLICY_CLAIM_NAME_SA))
+                .is_some_and(|v| v == INHERITED_POLICY_TYPE)
     }
 
     pub fn is_valid(&self) -> bool {

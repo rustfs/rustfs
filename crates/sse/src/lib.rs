@@ -62,6 +62,9 @@
 //! }
 //! ```
 
+#[cfg(test)]
+mod managed_operation_tests;
+
 mod core;
 mod error;
 mod host;
@@ -79,22 +82,26 @@ pub use crate::core::keying::metadata::{
     ConflictingEncryptionMetadata, encryption_material_to_metadata, mark_encrypted_multipart_metadata,
     normalize_encryption_metadata_case, stored_ssec_metadata, strip_managed_encryption_metadata,
 };
-pub use crate::core::read::{DecryptionRequest, classify_sse_read_response, sse_decryption};
+pub use crate::core::read::{
+    DecryptionRequest, authorize_sse_kms_object_read, classify_sse_read_response, classify_unrecorded_sse_response,
+    sealed_etag_for_response, sse_decryption, stored_etag_may_be_sealed,
+};
 pub use crate::core::request::SseKmsPrincipal;
 #[cfg(any(test, feature = "test-util"))]
 pub use crate::core::request::TestAuthorizationHooks;
 pub use crate::core::rewrap::{ObjectDekRewrapOutcome, rewrap_object_encryption_metadata};
-pub use crate::core::s3::authorization::{authorize_sse_kms_multipart_write, authorize_sse_kms_object_read};
+pub use crate::core::s3::authorization::authorize_sse_kms_multipart_write;
 pub use crate::core::s3::headers::{
     SseReadResponseHeaders, SsecParamsFromHeaders, build_ssec_read_headers, extract_server_side_encryption_from_headers,
     extract_ssec_params_from_headers, extract_ssekms_context_from_headers, project_sse_read_response_headers,
-    validate_sse_headers_for_read, validate_sse_headers_for_write,
+    requested_sse_kms_key_id, validate_sse_headers_for_read, validate_sse_headers_for_write,
 };
 pub use crate::core::s3::scheme::{DEFAULT_SSE_ALGORITHM, bucket_default_write_sse};
 pub use crate::core::s3::ssec::{ssec_invalid_request, validate_ssec_for_read};
 pub use crate::core::write::{EncryptionRequest, PrepareEncryptionRequest, sse_encryption, sse_prepare_encryption};
 pub use crate::error::{KMS_KEY_NOT_FOUND_ERROR_CODE, SseError, data_plane_kms_error};
 pub use crate::host::{BucketDefaultEncryption, BucketEncryption, KmsKeyAuthorizer, SseHost};
+pub use crate::kms::decrypt_kms_sealed_config;
 pub use crate::kms::local::LocalSseDekProvider;
 #[cfg(any(test, feature = "test-util"))]
 pub use crate::kms::local::TestSseDekProvider;

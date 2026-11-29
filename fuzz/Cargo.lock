@@ -6589,7 +6589,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-stream"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b#b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b"
+source = "git+https://github.com/rustfs/gateway.git?rev=5ef262952e66308ef2c01dcee7c487f7497fe4fe#5ef262952e66308ef2c01dcee7c487f7497fe4fe"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -6599,8 +6599,8 @@ dependencies = [
 
 [[package]]
 name = "rustfs-gateway-types"
-version = "0.42.0+aws.2026-10-02"
-source = "git+https://github.com/rustfs/gateway.git?rev=b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b#b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b"
+version = "0.44.0+aws.2026-10-02"
+source = "git+https://github.com/rustfs/gateway.git?rev=5ef262952e66308ef2c01dcee7c487f7497fe4fe#5ef262952e66308ef2c01dcee7c487f7497fe4fe"
 dependencies = [
  "bytes",
  "crc-fast",
@@ -6622,7 +6622,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-xml"
 version = "0.4.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b#b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b"
+source = "git+https://github.com/rustfs/gateway.git?rev=5ef262952e66308ef2c01dcee7c487f7497fe4fe#5ef262952e66308ef2c01dcee7c487f7497fe4fe"
 dependencies = [
  "quick-xml 0.41.0",
 ]
@@ -7247,6 +7247,7 @@ dependencies = [
  "hmac 0.13.0",
  "http",
  "hyper",
+ "hyper-util",
  "local-ip-address",
  "lz4",
  "netif",

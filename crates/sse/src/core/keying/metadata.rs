@@ -17,7 +17,7 @@
 use crate::core::keying::context::encode_minio_kms_context;
 use crate::core::keying::direct::{record_customer_key_nonce, record_wrapped_data_key};
 use crate::core::keying::material::{EncryptionKeyKind, EncryptionMaterial};
-#[cfg(feature = "rio-v2")]
+#[cfg(feature = "m-compatible")]
 use crate::core::keying::object::{record_data_key_in_minio_slots, record_sealed_customer_key};
 use crate::error::SseError;
 use base64_simd::STANDARD as BASE64_STANDARD;
@@ -57,6 +57,10 @@ impl std::error::Error for ConflictingEncryptionMetadata {}
 pub fn normalize_encryption_metadata_case(
     metadata: &HashMap<String, String>,
 ) -> Result<Cow<'_, HashMap<String, String>>, ConflictingEncryptionMetadata> {
+    if metadata.is_empty() {
+        return Ok(Cow::Borrowed(metadata));
+    }
+
     const CANONICAL_KEYS: &[&str] = &[
         "x-amz-server-side-encryption",
         "x-amz-server-side-encryption-aws-kms-key-id",
@@ -81,9 +85,10 @@ pub fn normalize_encryption_metadata_case(
     ];
 
     let needs_normalization = metadata.keys().any(|key| {
-        CANONICAL_KEYS
-            .iter()
-            .any(|canonical| key != canonical && key.eq_ignore_ascii_case(canonical))
+        key.len() >= INTERNAL_ENCRYPTION_IV_HEADER.len()
+            && CANONICAL_KEYS
+                .iter()
+                .any(|canonical| key.len() == canonical.len() && key != canonical && key.eq_ignore_ascii_case(canonical))
     });
     if !needs_normalization {
         return Ok(Cow::Borrowed(metadata));
@@ -118,12 +123,12 @@ pub fn encryption_material_to_metadata(material: &EncryptionMaterial) -> Result<
         SSEType::SseC => {
             record_ssec_scheme(&mut metadata, material);
 
-            // A `rio-v2` build seals an object key instead, so a Direct key there is a
+            // An `m-compatible` build seals an object key instead, so a Direct key there is a
             // multipart session created without its customer key.
             if material.key_kind == EncryptionKeyKind::Direct {
                 record_customer_key_nonce(&mut metadata, material.base_nonce);
             }
-            #[cfg(feature = "rio-v2")]
+            #[cfg(feature = "m-compatible")]
             if let Some(sealed) = &material.managed_sealed_key {
                 record_sealed_customer_key(&mut metadata, sealed);
             }
@@ -138,7 +143,7 @@ pub fn encryption_material_to_metadata(material: &EncryptionMaterial) -> Result<
             if material.key_kind == EncryptionKeyKind::Direct {
                 record_wrapped_data_key(&mut metadata, wrapped_data_key, material.base_nonce, material.algorithm.as_str());
             }
-            #[cfg(feature = "rio-v2")]
+            #[cfg(feature = "m-compatible")]
             record_data_key_in_minio_slots(&mut metadata, material, wrapped_data_key);
         }
     }
@@ -202,6 +207,10 @@ fn record_managed_scheme(metadata: &mut HashMap<String, String>, material: &Encr
 /// Encryption metadata describes the physical source representation and must never be
 /// inherited by a plaintext destination or by a destination using a different key.
 pub fn strip_managed_encryption_metadata(metadata: &mut HashMap<String, String>) {
+    if metadata.is_empty() {
+        return;
+    }
+
     const KEYS: [&str; 21] = [
         "x-amz-server-side-encryption",
         "x-amz-server-side-encryption-aws-kms-key-id",
@@ -247,14 +256,15 @@ pub fn mark_encrypted_multipart_metadata(metadata: &mut HashMap<String, String>)
 /// the resolver's fail-closed diagnosis instead of demanding customer keys
 /// they could not use.
 pub fn stored_ssec_metadata(metadata: &HashMap<String, String>) -> bool {
-    metadata.contains_key("x-amz-server-side-encryption-customer-algorithm") || minio_sealed_ssec_metadata(metadata)
+    !metadata.is_empty()
+        && (metadata.contains_key("x-amz-server-side-encryption-customer-algorithm") || minio_sealed_ssec_metadata(metadata))
 }
 
 /// True when the object carries MinIO's SSE-C sealed-key slot — the shape that
 /// stores no customer-key MD5 and proves the key through the AEAD unseal
 /// instead.
 pub(crate) fn minio_sealed_ssec_metadata(metadata: &HashMap<String, String>) -> bool {
-    cfg!(feature = "rio-v2") && metadata.contains_key(MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER)
+    cfg!(feature = "m-compatible") && metadata.contains_key(MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER)
 }
 
 /// Recodes a stored MinIO KMS context value (base64-wrapped JSON) into the

@@ -819,10 +819,13 @@ where
     }
     let _ = invalidate_object_data_cache_before_mutation(&context.cache_adapter, &context.bucket, &key).await;
 
-    let (obj_info, backfilled_old_current_size) = match context
-        .store
-        .put_object_with_old_current_size(&context.bucket, &key, &mut reader, &opts)
-        .await
+    let (obj_info, backfilled_old_current_size) = match Box::pin(context.store.put_object_with_old_current_size(
+        &context.bucket,
+        &key,
+        &mut reader,
+        &opts,
+    ))
+    .await
     {
         Ok(result) => result,
         Err(error) => {
@@ -876,7 +879,7 @@ where
             };
         }
     };
-    match commit_extract_member_inner(context, member, foreground_permit).await {
+    match Box::pin(commit_extract_member_inner(context, member, foreground_permit)).await {
         Ok(success) => ExtractCommitOutcome {
             archive_seq,
             event: Some(success.event),
@@ -2057,8 +2060,7 @@ fn validate_put_object_extract_entry_path(path: &str, limits: ArchiveLimits) -> 
     if path.len() > limits.max_path_length {
         return Err(s3_error!(
             InvalidArgument,
-            "Archive entry path exceeds limit for {}: length={}, limit={}",
-            path,
+            "Archive entry path exceeds limit: length={}, limit={}",
             path.len(),
             limits.max_path_length
         ));
@@ -2503,7 +2505,7 @@ impl DefaultObjectUsecase {
                 has_explicit_object_lock_retention,
             ));
             let mut opts = extract_try!(
-                put_opts_with_replication_authorization(
+                Box::pin(put_opts_with_replication_authorization(
                     &bucket,
                     &fpath,
                     // The DTO version is applied with any PAX override below, then
@@ -2513,7 +2515,7 @@ impl DefaultObjectUsecase {
                     &member_request_headers,
                     metadata.clone(),
                     replication_authorized,
-                )
+                ))
                 .await
                 .map_err(ApiError::from)
             );
@@ -2648,7 +2650,7 @@ impl DefaultObjectUsecase {
                 &mut opts,
             ));
             if let Some(material) = extract_try!(
-                sse_encryption(EncryptionRequest {
+                Box::pin(sse_encryption(EncryptionRequest {
                     bucket: &bucket,
                     key: &fpath,
                     server_side_encryption: effective_sse.clone(),
@@ -2659,7 +2661,7 @@ impl DefaultObjectUsecase {
                     sse_customer_key_md5: sse_customer_key_md5.clone(),
                     content_size: actual_size,
                     principal: extract_principal.as_ref(),
-                })
+                }))
                 .await
             ) {
                 effective_sse = Some(material.server_side_encryption.clone());
@@ -2687,14 +2689,14 @@ impl DefaultObjectUsecase {
 
             // One immutable decision drives both the pending metadata and the
             // post-commit schedule, matching the regular PUT contract.
-            let replication = must_replicate_object(
+            let replication = Box::pin(must_replicate_object(
                 &bucket,
                 &fpath,
                 &opts.user_defined,
                 "".to_string(),
                 opts.delete_marker_replication_status(),
                 opts.clone(),
-            )
+            ))
             .await;
             if replication.replicate_any() {
                 insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
@@ -4649,8 +4651,8 @@ mod tests {
                 .unwrap();
 
         assert_eq!(metadata.get("content-type").map(String::as_str), Some("text/plain"));
-        assert_eq!(metadata.get("owner").map(String::as_str), Some("alice"));
-        assert_eq!(metadata.get("project").map(String::as_str), Some("alpha-demo"));
+        assert_eq!(visible_user_metadata(&metadata, "owner").as_deref(), Some("alice"));
+        assert_eq!(visible_user_metadata(&metadata, "project").as_deref(), Some("alpha-demo"));
         assert_eq!(metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("classification=public"));
         assert!(!metadata.contains_key("x-amz-tagging"));
         assert_eq!(metadata.get(AMZ_OBJECT_LOCK_MODE_LOWER).map(String::as_str), Some("GOVERNANCE"));
@@ -5020,7 +5022,9 @@ mod tests {
         local
             .overlay_record("minio.metadata.x-amz-tagging", "classification=public")
             .expect("local tags should parse");
+        // The outer request's user metadata, in the shape the PUT path stores it.
         let mut local_metadata = HashMap::from([("owner".to_string(), "outer".to_string())]);
+        namespace_reserved_user_metadata(&mut local_metadata);
         let authorization = apply_extract_pax_overrides(
             &local,
             "bucket",
@@ -5030,9 +5034,9 @@ mod tests {
             &mut ObjectOptions::default(),
         )
         .expect("local PAX metadata should apply");
-        assert_eq!(local_metadata.get("owner").map(String::as_str), Some("local"));
+        assert_eq!(visible_user_metadata(&local_metadata, "owner").as_deref(), Some("local"));
         assert_eq!(local_metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("classification=public"));
-        assert!(!local_metadata.contains_key("snowball-auto-extract"));
+        assert_eq!(visible_user_metadata(&local_metadata, "snowball-auto-extract"), None);
         assert!(!authorization.headers.contains_key(AMZ_SNOWBALL_EXTRACT));
     }
 
@@ -5333,6 +5337,17 @@ mod tests {
 
         let err = validate_put_object_extract_entry_path("toolong-path", limits).unwrap_err();
         assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+
+        let long_path = format!("{}.txt", "a".repeat(1100));
+        let default_limits = ArchiveLimits::default();
+        let err = validate_put_object_extract_entry_path(&long_path, default_limits).unwrap_err();
+        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+        let message = err.message().expect("overlong path error message");
+        assert!(
+            message.len() <= 1024,
+            "overlong archive path error must stay within gateway message ceiling: len={}",
+            message.len()
+        );
     }
 
     #[test]
