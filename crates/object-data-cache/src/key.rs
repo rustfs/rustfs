@@ -12,10 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Canonical synthetic version id for unversioned or latest-only object bodies.
 pub const NULL_VERSION_ID: &str = "null";
+
+static NULL_VERSION_ID_ARC: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(NULL_VERSION_ID));
+
+#[inline]
+fn intern_version_id(version_id: Option<&str>) -> Arc<str> {
+    match version_id {
+        None | Some(NULL_VERSION_ID) => Arc::clone(&NULL_VERSION_ID_ARC),
+        Some(version_id) => Arc::from(version_id),
+    }
+}
 
 /// Response body variant supported by the cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -94,7 +104,7 @@ impl ObjectDataCacheKey {
         Self {
             bucket: bucket.into(),
             object: object.into(),
-            version_id: version_id.map_or_else(|| Arc::<str>::from(NULL_VERSION_ID), Arc::<str>::from),
+            version_id: intern_version_id(version_id),
             etag: etag.into(),
             size,
             data_dir_u128,

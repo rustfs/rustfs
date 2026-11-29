@@ -286,9 +286,13 @@ async fn unclassified_typed_error_preserves_original_response() {
         .call(request(Method::POST, "/UnknownAction"))
         .await;
     assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(response.headers()["content-type"], "application/xml");
-    assert!(response.headers().get("x-amzn-errortype").is_none());
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(response.headers()["x-amzn-errortype"], "NotImplemented");
     let original = response.extensions().get::<S3Error>().expect("unclassified refusal");
     assert_eq!(original.code(), Some(&GatewayErrorCode::NOT_IMPLEMENTED));
+    let body = response.into_body().collect().await.expect("JSON error").to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("gateway REST-JSON");
+    assert!(body.get("__type").is_none(), "unmapped refusal must keep native Gateway JSON: {body}");
+    assert!(body["message"].is_string());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

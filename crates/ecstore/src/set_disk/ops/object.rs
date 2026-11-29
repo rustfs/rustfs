@@ -3324,21 +3324,21 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                 let object_size = usize::try_from(object_info.size)
                     .map_err(|_| to_object_err(Error::other("two-phase GET object size is invalid"), vec![bucket, object]))?;
                 let mut output = Vec::with_capacity(object_size);
-                let (fi, files, disks, late_metadata_fanout) = snapshot.into_owned_with_late_metadata_fanout();
+                let (fi, files, disks, late_metadata_fanout) = snapshot.into_shuffled_read_parts();
                 let expected_identity = super::super::read::LateMetadataIdentity::from_file_info(&fi);
                 let late_metadata_fanout = late_metadata_fanout.ok_or_else(|| {
                     to_object_err(Error::other("two-phase GET fallback context is missing"), vec![bucket, object])
                 })?;
-                let initial_result = Self::get_object_with_fileinfo(
+                let initial_result = Self::get_object_with_shuffled_fileinfo(
                     bucket,
                     object,
                     Arc::clone(&self.erasure_cache),
                     0,
                     object_info.size,
                     &mut output,
-                    fi,
+                    &fi,
                     files,
-                    &disks,
+                    disks,
                     self.set_index,
                     self.pool_index,
                     opts.skip_verify_bitrot,
@@ -3423,13 +3423,14 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         );
         record_get_direct_memory_decision(object_class, direct_memory_decision, size_bucket);
         if let GetDirectMemoryDecision::Use { object_size } = direct_memory_decision {
-            if let Some(body) = Self::try_get_object_direct_data_shards_with_fileinfo(
+            if let Some(body) = Self::try_get_object_direct_data_shards_with_fileinfo_and_shuffled(
                 bucket,
                 object,
                 Arc::clone(&self.erasure_cache),
                 fi,
                 files,
                 disks,
+                snapshot.shuffled_non_inline(),
                 opts.skip_verify_bitrot,
                 object_class.as_str(),
                 size_bucket,
@@ -3458,17 +3459,17 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
             }
 
             let mut output = Vec::with_capacity(object_size);
-            let (fi, files, disks) = snapshot.into_owned();
-            Self::get_object_with_fileinfo(
+            let (fi, files, disks, _) = snapshot.into_shuffled_read_parts();
+            Self::get_object_with_shuffled_fileinfo(
                 bucket,
                 object,
                 Arc::clone(&self.erasure_cache),
                 0,
                 object_info.size,
                 &mut output,
-                fi,
+                &fi,
                 files,
-                &disks,
+                disks,
                 self.set_index,
                 self.pool_index,
                 opts.skip_verify_bitrot,
@@ -3519,13 +3520,14 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         )
         .is_some()
         {
-            match Self::get_object_mid_size_reader_with_fileinfo(
+            match Self::get_object_mid_size_reader_with_fileinfo_and_shuffled(
                 bucket,
                 object,
                 Arc::clone(&self.erasure_cache),
                 fi,
                 files,
                 disks,
+                snapshot.shuffled_non_inline(),
                 self.set_index,
                 self.pool_index,
                 opts.skip_verify_bitrot,
@@ -3566,13 +3568,14 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
 
         match codec_streaming_gate.decision {
             GetCodecStreamingDecision::Use => {
-                match Self::get_object_decode_reader_with_fileinfo(
+                match Self::get_object_decode_reader_with_fileinfo_and_shuffled(
                     bucket,
                     object,
                     Arc::clone(&self.erasure_cache),
                     fi,
                     files,
                     disks,
+                    snapshot.shuffled_non_inline(),
                     self.set_index,
                     self.pool_index,
                     opts.skip_verify_bitrot,
@@ -3681,7 +3684,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         // The producer runs in a separate Tokio task, so carry the caller's
         // read policy across the task boundary explicitly. Tokio task-local
         // values are not inherited by spawned tasks.
-        let (fi, files, disks) = snapshot.into_owned();
+        let (fi, files, disks, _) = snapshot.into_shuffled_read_parts();
         let context = Arc::new(LegacyProducerContext {
             bucket: bucket.to_owned(),
             object: object.to_owned(),
@@ -3764,9 +3767,9 @@ struct LegacyProducerContext {
     bucket: String,
     object: String,
     erasure_cache: Arc<super::super::ErasureCache>,
-    fi: FileInfo,
-    files: Vec<FileInfo>,
-    disks: Vec<Option<DiskStore>>,
+    fi: super::super::ReadFileInfoOwner,
+    files: Arc<Vec<FileInfo>>,
+    disks: Arc<Vec<Option<DiskStore>>>,
     set_index: usize,
     pool_index: usize,
     skip_verify: bool,
@@ -3799,16 +3802,16 @@ async fn run_legacy_producer_segment(
     // embedding the whole read pipeline inline there overflows a 2 MiB stack.
     let read = Box::pin(crate::set_disk::with_get_object_read_policy(
         context.read_policy,
-        SetDisks::get_object_with_fileinfo(
+        SetDisks::get_object_with_shuffled_fileinfo(
             &context.bucket,
             &context.object,
             Arc::clone(&context.erasure_cache),
             offset,
             length,
             &mut writer,
-            context.fi.clone(),
-            context.files.clone(),
-            &context.disks,
+            &context.fi,
+            Arc::clone(&context.files),
+            Arc::clone(&context.disks),
             context.set_index,
             context.pool_index,
             context.skip_verify,
@@ -4009,9 +4012,9 @@ mod legacy_producer_stack_tests {
             bucket: "bucket".to_owned(),
             object: "object".to_owned(),
             erasure_cache: Arc::new(super::super::super::ErasureCache::new()),
-            fi: FileInfo::default(),
-            files: Vec::new(),
-            disks: Vec::new(),
+            fi: crate::set_disk::ReadFileInfoOwner::Direct(Box::default()),
+            files: Arc::new(Vec::new()),
+            disks: Arc::new(Vec::new()),
             set_index: 0,
             pool_index: 0,
             skip_verify: false,
@@ -4722,11 +4725,7 @@ impl SetDisks {
             rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, SUFFIX_RESTORE_OPERATION_ID);
             rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, SUFFIX_RESTORE_WORKER_LOCK);
         }
-        let WriteLayout {
-            data_drives,
-            parity_drives,
-            write_quorum,
-        } = resolve_write_layout(
+        let layout = resolve_write_layout(
             &storage_class_config,
             self.pool_index,
             disks.len(),
@@ -4734,14 +4733,22 @@ impl SetDisks {
             user_defined.get(metadata_keys::STORAGE_CLASS).map(String::as_str),
             opts.max_parity,
         )?;
-
-        // if filtered_online < write_quorum {
-        //     warn!(
-        //         "online disk snapshot {} below write quorum {} for {}/{}; returning erasure write quorum error",
-        //         filtered_online, write_quorum, bucket, object
-        //     );
-        //     return Err(to_object_err(Error::ErasureWriteQuorum, vec![bucket, object]));
-        // }
+        // A zero-parity pool's metadata paths always require every slot.
+        let WriteLayout {
+            data_drives,
+            parity_drives,
+            write_quorum,
+        } = if storage_class_config.degraded_put_parity_enabled()
+            && self.default_parity_count > 0
+            && !is_meta_bucketname(bucket)
+            && !opts.data_movement
+            && !opts.restore_copyback
+            && expected_restore_operation_id.is_none()
+        {
+            layout.with_degraded_put_parity(&disks)
+        } else {
+            layout
+        };
 
         let mut fi = FileInfo::new([bucket, object].join("/").as_str(), data_drives, parity_drives);
         if let Some(block_size) = requested_ec_block_size {
@@ -4760,7 +4767,8 @@ impl SetDisks {
             fi.version_id = Some(Uuid::new_v4());
         }
 
-        fi.data_dir = Some(Uuid::new_v4());
+        let data_dir = Uuid::new_v4();
+        fi.data_dir = Some(data_dir);
 
         // Never inherit a frame-layout marker: an incoming one (replication
         // passthrough, data movement) describes some other object identity and
@@ -4787,9 +4795,6 @@ impl SetDisks {
         let mut shuffle_disks = Self::shuffle_disks_owned(disks, &fi.erasure.distribution);
 
         let tmp_dir = Uuid::new_v4().to_string();
-
-        let tmp_data_dir = format!("{}/{}", tmp_dir, fi.data_dir.ok_or(Error::FileCorrupt)?);
-        let tmp_object = format!("{tmp_data_dir}/part.1");
 
         let (operation_cancellation, mut commit_cancellation_handoff_tx, cancellation_wait) =
             if let Some(cancellation) = opts.put_object_cancellation.clone() {
@@ -4851,6 +4856,17 @@ impl SetDisks {
             }
             let write_path = classify_put_write_path(is_inline_buffer, put_object_size, fi.erasure.block_size);
             let direct_inline_commit = matches!(write_path, SmallWritePath::Inline);
+            // Buffered writers keep their shards in memory. Disk writers and
+            // verification share the staged part path and its parent.
+            let part_suffix = "/part.1";
+            let tmp_object = if is_inline_buffer {
+                String::new()
+            } else {
+                let mut uuid_buffer = Uuid::encode_buffer();
+                let data_dir = data_dir.as_hyphenated().encode_lower(&mut uuid_buffer);
+                [tmp_dir.as_str(), "/", data_dir, part_suffix].concat()
+            };
+            let tmp_data_dir = tmp_object.strip_suffix(part_suffix).unwrap_or_default();
             rustfs_io_metrics::record_put_object_path(write_path.metric_label());
             let writer_setup_stage_start = collect_stage_timing.then(Instant::now);
             let (mut writers, errors) = if direct_inline_commit {
@@ -4873,47 +4889,42 @@ impl SetDisks {
                 }
                 (std::iter::repeat_with(|| None).take(shuffle_disks.len()).collect(), errors)
             } else {
-                let writer_futs: Vec<_> = shuffle_disks
-                    .iter()
-                    .map(|disk_op| {
-                        let tmp_obj = tmp_object.clone();
-                        async move {
-                            if let Some(disk) = disk_op
-                                && disk.is_online().await
-                            {
-                                match create_bitrot_writer_with_orig_volume(
-                                    is_inline_buffer,
-                                    Some(disk),
-                                    bucket,
-                                    RUSTFS_META_TMP_BUCKET,
-                                    &tmp_obj,
-                                    shard_file_size,
-                                    frame_size,
-                                    HashAlgorithm::HighwayHash256S,
-                                )
-                                .await
-                                {
-                                    Ok(writer) => (Some(writer), None),
-                                    Err(err) => {
-                                        warn!(
-                                            event = EVENT_SET_DISK_WRITE,
-                                            component = LOG_COMPONENT_ECSTORE,
-                                            subsystem = LOG_SUBSYSTEM_SET_DISK,
-                                            disk = ?disk,
-                                            state = "bitrot_writer_skipped",
-                                            error = ?err,
-                                            "Set disk bitrot writer skipped"
-                                        );
-                                        (None, Some(err))
-                                    }
-                                }
-                            } else {
-                                (None, Some(DiskError::DiskNotFound))
+                let tmp_object = tmp_object.as_str();
+                let writer_results = join_all(shuffle_disks.iter().map(|disk_op| async move {
+                    if let Some(disk) = disk_op
+                        && disk.is_online().await
+                    {
+                        match create_bitrot_writer_with_orig_volume(
+                            is_inline_buffer,
+                            Some(disk),
+                            bucket,
+                            RUSTFS_META_TMP_BUCKET,
+                            tmp_object,
+                            shard_file_size,
+                            frame_size,
+                            HashAlgorithm::HighwayHash256S,
+                        )
+                        .await
+                        {
+                            Ok(writer) => (Some(writer), None),
+                            Err(err) => {
+                                warn!(
+                                    event = EVENT_SET_DISK_WRITE,
+                                    component = LOG_COMPONENT_ECSTORE,
+                                    subsystem = LOG_SUBSYSTEM_SET_DISK,
+                                    disk = ?disk,
+                                    state = "bitrot_writer_skipped",
+                                    error = ?err,
+                                    "Set disk bitrot writer skipped"
+                                );
+                                (None, Some(err))
                             }
                         }
-                    })
-                    .collect();
-                let writer_results = join_all(writer_futs).await;
+                    } else {
+                        (None, Some(DiskError::DiskNotFound))
+                    }
+                }))
+                .await;
                 let mut writers = Vec::with_capacity(writer_results.len());
                 let mut errors = Vec::with_capacity(writer_results.len());
                 for (writer, error) in writer_results {
@@ -5096,15 +5107,13 @@ impl SetDisks {
             // drop it below reconstructable quorum (backlog#852 / #799 B3).
             // `rename_data` re-checks write quorum over the surviving disks and
             // rolls back if too few remain.
-            let committed_shards = if matches!(write_path, SmallWritePath::Inline) {
-                shuffle_disks.iter().filter(|disk| disk.is_some()).count()
-            } else {
-                drop_failed_writer_disks(&mut shuffle_disks, &writers)
-            };
-            if committed_shards < write_quorum {
-                return Err(Error::other(format!(
-                    "put_object write quorum unavailable after encode: {committed_shards} shard(s) committed, need {write_quorum}"
-                )));
+            if !direct_inline_commit {
+                let committed_shards = drop_failed_writer_disks(&mut shuffle_disks, &writers);
+                if committed_shards < write_quorum {
+                    return Err(Error::other(format!(
+                        "put_object write quorum unavailable after encode: {committed_shards} shard(s) committed, need {write_quorum}"
+                    )));
+                }
             }
 
             let part_integrity = if let Some(integrity) = integrity {
@@ -5112,16 +5121,17 @@ impl SetDisks {
                     integrity.set_inline_metadata(&mut fi)?;
                     integrity.part
                 } else {
-                    integrity
-                        .write(&mut shuffle_disks, bucket, RUSTFS_META_TMP_BUCKET, &tmp_data_dir)
-                        .await?
+                    let part = integrity
+                        .write(&mut shuffle_disks, bucket, RUSTFS_META_TMP_BUCKET, tmp_data_dir)
+                        .await?;
+                    if shuffle_disks.iter().filter(|disk| disk.is_some()).count() < write_quorum {
+                        return Err(Error::ErasureWriteQuorum);
+                    }
+                    part
                 })
             } else {
                 None
             };
-            if shuffle_disks.iter().filter(|disk| disk.is_some()).count() < write_quorum {
-                return Err(Error::ErasureWriteQuorum);
-            }
             if let Some(inline_proof) =
                 rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY)
             {
@@ -5157,6 +5167,26 @@ impl SetDisks {
             fi.mod_time = mod_time;
             fi.size = w_size as i64;
             fi.versioned = opts.versioned || opts.version_suspended;
+            let actual_size_prepopulated = if !opts.replication_request && actual_size >= 0 {
+                let observed_size = u64::try_from(actual_size).map_err(|_| Error::PartMissingOrCorrupt)?;
+                let transformed =
+                    contains_key_str(&fi.metadata, SUFFIX_COMPRESSION) || should_persist_encryption_original_size(&fi.metadata);
+                let server_observed_size = if transformed {
+                    observed_size
+                } else {
+                    observed_size.max(u64::try_from(w_size).map_err(|_| Error::PartMissingOrCorrupt)?)
+                };
+                actual_size = i64::try_from(server_observed_size).map_err(|_| Error::PartMissingOrCorrupt)?;
+                let size_str = server_observed_size.to_string();
+                if should_persist_encryption_original_size(&fi.metadata) {
+                    fi.metadata
+                        .insert("x-rustfs-encryption-original-size".to_string(), size_str.clone());
+                }
+                insert_str(&mut fi.metadata, SUFFIX_ACTUAL_SIZE, size_str);
+                true
+            } else {
+                false
+            };
             fi.add_object_part(1, etag, w_size, mod_time, actual_size, index_op, None);
             fi.parts[0].integrity = part_integrity;
             fi.persist_shard_integrity()?;
@@ -5223,7 +5253,7 @@ impl SetDisks {
                         WrittenBitrotShards::Inline(&parts_metadatas)
                     } else {
                         WrittenBitrotShards::Staged {
-                            directory: &tmp_data_dir,
+                            directory: tmp_data_dir,
                             layout: &parts_metadatas[response_metadata_slot].erasure,
                             part_size: w_size,
                         }
@@ -5826,7 +5856,7 @@ impl SetDisks {
                         }
                     }
                 }
-            } else if actual_size >= 0 {
+            } else if actual_size >= 0 && !actual_size_prepopulated {
                 let observed_size = u64::try_from(actual_size).map_err(|_| Error::PartMissingOrCorrupt)?;
                 let persisted_metadata = &parts_metadatas[response_metadata_slot].metadata;
                 let transformed = contains_key_str(persisted_metadata, SUFFIX_COMPRESSION)
@@ -5837,12 +5867,13 @@ impl SetDisks {
                     observed_size.max(u64::try_from(w_size).map_err(|_| Error::PartMissingOrCorrupt)?)
                 };
                 actual_size = i64::try_from(server_observed_size).map_err(|_| Error::PartMissingOrCorrupt)?;
+                let size_str = server_observed_size.to_string();
                 for metadata in &mut parts_metadatas {
-                    insert_str(&mut metadata.metadata, SUFFIX_ACTUAL_SIZE, server_observed_size.to_string());
+                    insert_str(&mut metadata.metadata, SUFFIX_ACTUAL_SIZE, size_str.clone());
                     if should_persist_encryption_original_size(&metadata.metadata) {
                         metadata
                             .metadata
-                            .insert("x-rustfs-encryption-original-size".to_string(), server_observed_size.to_string());
+                            .insert("x-rustfs-encryption-original-size".to_string(), size_str.clone());
                     }
                     if let Some(part) = metadata.parts.first_mut() {
                         part.actual_size = actual_size;
@@ -5902,8 +5933,7 @@ impl SetDisks {
                 );
                 prepared
             } else {
-                let tokens = vec![None; shuffle_disks.len()];
-                (shuffle_disks, tokens)
+                (shuffle_disks, Vec::new())
             };
             let commit_context_prepare_started = rustfs_io_metrics::put_stage_timer();
             let transaction_epoch =
@@ -5976,6 +6006,7 @@ impl SetDisks {
                 namespace_lock_acquired_to_commit_ready_started,
             );
 
+            let slow_rename_trace_id = crate::set_disk::core::io_primitives::capture_slow_rename_trace_id();
             let commit = move |commit_submit_to_closure_enter_started: Option<Instant>,
                                cancellation: Option<CancellationToken>| async move {
                 let write_context = write_context;
@@ -6265,6 +6296,7 @@ impl SetDisks {
                         commit_scanner_publication_lease_tokens.as_ref(),
                     )
                     .with_publication_scope(commit_scanner_publication_scope.clone())
+                    .with_slow_trace_id(slow_rename_trace_id)
                     .with_quorum_bounded_dispatch(bound_rename_dispatch)
                     .with_rollback_receipt(commit_rollback_receipt.clone())
                     .with_namespace_commit_guard(
@@ -6304,7 +6336,7 @@ impl SetDisks {
                             rename_commit.tail_drain.is_none() && rename_commit.old_current_source_all_successful_checked,
                         );
                     }
-                    commit_set.record_capacity_scope_if_needed(commit_capacity_scope_token, &rename_commit.capacity_disks);
+                    commit_set.record_capacity_scope_if_needed(commit_capacity_scope_token, rename_commit.capacity_disks());
                     // Install the tail watcher before any post-commit await. The
                     // latch keeps namespace guards through their prior handoff point.
                     needs_immediate_heal = rename_commit.needs_immediate_heal();
@@ -6333,10 +6365,14 @@ impl SetDisks {
                         let heal_set = commit_set.clone();
                         let cleanup_set = commit_set.clone();
                         let cleanup_tmp_dir = commit_tmp_dir.clone();
-                        let fence_disks = commit_disks.clone();
-                        let fence_tokens = quota_fence_tokens.clone();
-                        let fence_bucket = commit_bucket.clone();
-                        let fence_object = commit_object.clone();
+                        let tail_quota_fences = quota_mutation_fence.then(|| {
+                            (
+                                commit_disks.clone(),
+                                quota_fence_tokens.clone(),
+                                commit_bucket.clone(),
+                                commit_object.clone(),
+                            )
+                        });
                         let (guard_release_tx, guard_release_rx) = tokio::sync::oneshot::channel();
                         rename_guard_release = Some(guard_release_tx);
                         let cleanup_reservation = commit_cleanup_reservation.clone();
@@ -6354,7 +6390,7 @@ impl SetDisks {
                             ),
                             request,
                             move || async move {
-                                if quota_mutation_fence {
+                                if let Some((fence_disks, fence_tokens, fence_bucket, fence_object)) = tail_quota_fences {
                                     let _ = SetDisks::release_quota_mutation_fences(
                                         &fence_disks,
                                         &fence_tokens,
@@ -19457,6 +19493,7 @@ mod transition_commit_failure_tests {
                     fi,
                     parts_metadata,
                     online_disks,
+                    shuffled_non_inline: None,
                     read_quorum: 2,
                     verified_inline_body: None,
                     distributed_fence_proof: None,
@@ -23186,8 +23223,9 @@ mod heterogeneous_pool_put_tests {
         hermetic_set_disks_isolated as hermetic_set_disks,
     };
     use super::*;
-    use crate::config::storageclass::lookup_config_for_pools_without_env;
+    use crate::config::storageclass::{OPTIMIZE_ENV, lookup_config_for_pools, lookup_config_for_pools_without_env};
     use crate::disk::ReadOptions;
+    use crate::disk::health_state::RuntimeDriveHealthState;
     use crate::services::notification_sys::install_remote_version_state_fleet_proof_for_test;
     use rustfs_config::server_config::KVS;
     use serial_test::serial;
@@ -23235,6 +23273,141 @@ mod heterogeneous_pool_put_tests {
 
     fn large_payload(fill: u8) -> Vec<u8> {
         vec![fill; 1024 * 1024]
+    }
+
+    #[tokio::test]
+    #[serial(storage_class_env)]
+    async fn degraded_put_parity_persists_layout_and_preserves_commit_floor() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks_for_pool_with_default_parity(12, 0, 4).await;
+        let bucket = "degraded-put-layout";
+        make_bucket(&disk_stores, bucket).await;
+        let kvs = KVS::new();
+        let fixed = lookup_config_for_pools_without_env(&kvs, &[12]).expect("default storage class should resolve");
+        let upgraded = temp_env::with_vars(
+            [
+                (OPTIMIZE_ENV, Some("degraded_put_parity")),
+                (crate::config::storageclass::STANDARD_ENV, None),
+                (crate::config::storageclass::RRS_ENV, None),
+                (crate::config::storageclass::INLINE_BLOCK_ENV, None),
+            ],
+            || lookup_config_for_pools(&kvs, &[12]).expect("opt-in storage class should resolve"),
+        );
+        let opts = ObjectOptions {
+            write_completion: WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        let payload = [large_payload(0x3c), large_payload(0xa7)].concat();
+        let put = |object| {
+            let mut reader = PutObjReader::from_vec(payload.clone());
+            let set = &set_disks;
+            let opts = &opts;
+            async move { set.put_object(bucket, object, &mut reader, opts).await }
+        };
+        let check_layout = |object, data, parity, first_missing| {
+            let disks = &disk_stores;
+            async move {
+                for (index, disk) in disks.iter().enumerate() {
+                    let stored = disk.read_version("", bucket, object, "", &ReadOptions::default()).await;
+                    if index < first_missing {
+                        let fi = stored.expect("participating drive should persist object metadata");
+                        assert_eq!(
+                            (fi.erasure.data_blocks, fi.erasure.parity_blocks),
+                            (data, parity),
+                            "{object}, slot {index}"
+                        );
+                        let data_dir = fi.data_dir.expect("test object should be stored out-of-line");
+                        assert!(data_dir_exists(disk, bucket, object, data_dir).await, "{object}, slot {index}");
+                    } else {
+                        assert!(matches!(stored, Err(DiskError::FileNotFound)), "{object}, slot {index}: {stored:?}");
+                    }
+                }
+            }
+        };
+
+        set_disks.set_test_storage_class_config(upgraded.clone());
+        put("healthy").await.expect("healthy PUT should commit");
+        check_layout("healthy", 8, 4, 12).await;
+
+        let barrier = PutObjectCommitBarrier::install(bucket, "late-failure", PutObjectCommitPause::AfterNamespace);
+        let late_put = put("late-failure");
+        let (_, result) = tokio::join!(
+            async {
+                barrier.wait_until_paused().await;
+                disk_stores[11].force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+                barrier.release();
+            },
+            late_put,
+        );
+        result.expect("the remaining drives should commit after a late failure");
+        disk_stores[11].force_runtime_state_for_test(RuntimeDriveHealthState::Online);
+        check_layout("late-failure", 8, 4, 11).await;
+
+        set_disks.set_test_storage_class_config(fixed.clone());
+        set_disks.disks.write().await[11] = None;
+        put("fixed").await.expect("fixed-layout PUT should commit with 11 drives");
+        check_layout("fixed", 8, 4, 11).await;
+
+        set_disks.set_test_storage_class_config(upgraded);
+        set_disks.disks.write().await[11] = Some(disk_stores[11].clone());
+        let disk = &disk_stores[11];
+        disk.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+        put("upgraded-while-offline")
+            .await
+            .expect("a known offline handle should raise parity");
+        let crate::disk::Disk::Local(local) = disk.as_ref() else {
+            panic!("the hermetic disk must be local");
+        };
+        assert!(!local.mark_recovery_success_for_test());
+        assert_eq!(disk.runtime_state(), RuntimeDriveHealthState::Returning);
+        assert!(!disk.is_online().await);
+        put("upgraded")
+            .await
+            .expect("a recovering handle still blocked for I/O should raise parity");
+        disk_stores[11].force_runtime_state_for_test(RuntimeDriveHealthState::Online);
+        check_layout("upgraded-while-offline", 7, 5, 11).await;
+        check_layout("upgraded", 7, 5, 11).await;
+
+        set_disks.disks.write().await[8..].fill(None);
+        put("capped").await.expect("eight commits should satisfy the original quorum");
+        check_layout("capped", 6, 6, 8).await;
+
+        let barrier = PutObjectCommitBarrier::install(bucket, "commit-below-floor", PutObjectCommitPause::AfterNamespace);
+        let (_, result) = tokio::join!(
+            async {
+                barrier.wait_until_paused().await;
+                disk_stores[7].force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+                barrier.release();
+            },
+            put("commit-below-floor"),
+        );
+        result.expect_err("losing the eighth drive after encoding must abort the commit");
+        disk_stores[7].force_runtime_state_for_test(RuntimeDriveHealthState::Online);
+        check_layout("commit-below-floor", 0, 0, 0).await;
+
+        set_disks.disks.write().await[7] = None;
+        put("below-floor")
+            .await
+            .expect_err("seven commits must not satisfy the original eight-drive quorum");
+        check_layout("below-floor", 0, 0, 0).await;
+
+        set_disks.set_test_storage_class_config(fixed);
+        let mut object_reader = set_disks
+            .get_object_reader(bucket, "upgraded", None, HeaderMap::new(), &opts)
+            .await
+            .expect("seven remaining shards should serve the upgraded object after disabling the option");
+        let mut restored = Vec::new();
+        object_reader
+            .stream
+            .read_to_end(&mut restored)
+            .await
+            .expect("upgraded object should stream");
+        assert_eq!(restored, payload);
+        assert!(
+            set_disks
+                .get_object_reader(bucket, "fixed", None, HeaderMap::new(), &opts)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

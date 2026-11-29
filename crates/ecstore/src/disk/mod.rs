@@ -465,6 +465,18 @@ impl Disk {
         }
     }
 
+    pub(crate) fn has_active_multipart_source_matching(
+        &self,
+        upload_path: &str,
+        expected_data_dir: Option<Uuid>,
+        expected_mod_time: Option<time::OffsetDateTime>,
+    ) -> bool {
+        match self {
+            Self::Local(disk) => disk.has_active_multipart_source_matching(upload_path, expected_data_dir, expected_mod_time),
+            Self::Remote(_) => false,
+        }
+    }
+
     pub(crate) async fn try_publish_prepared_delete_local(
         &self,
         volume: &str,
@@ -1483,6 +1495,13 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.runtime_state(),
             Disk::Remote(remote_disk) => remote_disk.runtime_state(),
+        }
+    }
+
+    pub(crate) fn is_faulty(&self) -> bool {
+        match self {
+            Disk::Local(local_disk) => local_disk.is_faulty(),
+            Disk::Remote(remote_disk) => remote_disk.is_faulty(),
         }
     }
 
@@ -2700,6 +2719,11 @@ pub struct DeleteRecoveryInspection {
     pub current_versions: Vec<DeleteRecoveryVersionIdentity>,
     pub backup_digest: Option<DeleteRecoveryDigest>,
     pub rollback_data_complete: bool,
+    /// For a journaled transaction, the commit can be applied to this drive's
+    /// live metadata. For a journal-less `LegacyAmbiguous` residue, the backup
+    /// belongs to an overwritten generation that this drive's live metadata
+    /// supersedes. The wire shape is closed, so the second meaning shares this
+    /// field; peers that predate it always report `false` there.
     pub commit_data_safe: bool,
     pub explicit_delete_safe: bool,
     pub fingerprint: DeleteRecoveryDigest,

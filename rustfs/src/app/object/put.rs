@@ -1848,12 +1848,15 @@ impl DefaultObjectUsecase {
         );
 
         let original_sse = server_side_encryption.clone();
-        let (mut effective_sse, mut effective_kms_key_id) = resolve_bucket_default_sse(
-            bucket_sse_config.as_ref().map(|(config, _timestamp)| config),
-            server_side_encryption,
-            ssekms_key_id,
-            sse_customer_algorithm.is_some() || sse_customer_key.is_some() || sse_customer_key_md5.is_some(),
-        );
+        let (mut effective_sse, mut effective_kms_key_id) = match &origin {
+            PutObjectOrigin::Managed { .. } => (server_side_encryption, ssekms_key_id),
+            PutObjectOrigin::S3 { .. } | PutObjectOrigin::Internal { .. } => resolve_bucket_default_sse(
+                bucket_sse_config.as_ref().map(|(config, _timestamp)| config),
+                server_side_encryption,
+                ssekms_key_id,
+                sse_customer_algorithm.is_some() || sse_customer_key.is_some() || sse_customer_key_md5.is_some(),
+            ),
+        };
         debug!(
             target: "rustfs::app::object_usecase",
             component = "app",

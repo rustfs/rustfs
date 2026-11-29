@@ -718,14 +718,14 @@ where
         let policy_docs = Arc::clone(&cache.policy_docs);
         drop(cache);
 
-        for policy in MappedPolicy::new(name).to_slice() {
+        for policy in name.split(',') {
             if policy.is_empty() {
                 continue;
             }
 
-            if let Some(v) = policy_docs.get(&policy).cloned() {
-                policies.push(policy);
-                to_merge.push(v.policy);
+            if let Some(v) = policy_docs.get(policy) {
+                policies.push(policy.to_string());
+                to_merge.push(v.policy.clone());
             } else {
                 miss_policies.push(policy);
             }
@@ -734,7 +734,7 @@ where
         if !miss_policies.is_empty() {
             let mut m = HashMap::new();
             for policy in miss_policies {
-                let _ = self.api.load_policy_doc(&policy, &mut m).await;
+                let _ = self.api.load_policy_doc(policy, &mut m).await;
             }
 
             self.cache.with_write_lock(|cache| {
@@ -747,7 +747,12 @@ where
             });
         }
 
-        (policies.join(","), Policy::merge_policies(to_merge))
+        let joined = if policies.len() == 1 {
+            policies.pop().unwrap_or_default()
+        } else {
+            policies.join(",")
+        };
+        (joined, Policy::merge_policies(to_merge))
     }
 
     pub async fn list_policy_docs(&self, bucket_name: &str) -> Result<HashMap<String, PolicyDoc>> {

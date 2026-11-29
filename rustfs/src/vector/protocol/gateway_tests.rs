@@ -735,10 +735,9 @@ fn signed_double_encoded_tags_delete(
     let stamp = AmzDate::parse("20260102T030405Z").expect("fixed date");
     let scope = SigningScope::new(stamp.day(), "us-east-1", SigService::S3Vectors).expect("scope");
     let mut signer = SigV4Signer::new(SigningCredentials::new(TEST_ACCESS_KEY, TEST_SECRET).expect("credentials"), scope);
-    let double_encoded_path = wire_path.replace('%', "%25");
     let signing = SigningRequest::new(
         &Method::DELETE,
-        &double_encoded_path,
+        wire_path,
         query,
         &headers,
         accepted.host().raw_for_signing(),
