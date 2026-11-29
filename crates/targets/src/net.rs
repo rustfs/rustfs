@@ -223,7 +223,7 @@ pub fn parse_host(s: &str) -> Result<Host, NetError> {
         }
         let trimmed = host.strip_suffix('.').unwrap_or(host);
         if trimmed.is_empty() {
-            return true;
+            return false;
         }
         for label in trimmed.split('.') {
             if !(1..=63).contains(&label.len()) || !HOST_LABEL_REGEX.is_match(label) {
@@ -587,6 +587,13 @@ mod tests {
         let host = result.expect("operation should succeed");
         assert_eq!(host.name, "example.com");
         assert_eq!(host.port, Some(443));
+
+        let fqdn = parse_host("example.com.:443").expect("FQDN with trailing dot should succeed");
+        assert_eq!(fqdn.name, "example.com.");
+        assert_eq!(fqdn.port, Some(443));
+
+        assert!(matches!(parse_host("."), Err(NetError::InvalidHost)));
+        assert!(matches!(parse_host(".:80"), Err(NetError::InvalidHost)));
     }
 
     #[test]
