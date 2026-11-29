@@ -197,7 +197,7 @@ fn resolve_queue_dir_with<'a>(queue_dir: &'a str, store_root: Option<&str>, plat
 }
 
 /// Represents a key for an entry in the store
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Eq, Hash, PartialEq)]
 pub struct Key {
     /// The name of the key (UUID)
     pub name: String,
@@ -303,6 +303,11 @@ pub fn parse_key(s: &str) -> Key {
     }
 }
 
+/// Returns whether an entry can be read, removing it only on a confirmed decoding error.
+///
+/// # Errors
+///
+/// Returns the decoding error after removal, or the storage error if reading or removal failed.
 pub fn ensure_store_entry_raw_readable<T>(
     store: &(dyn Store<T, Error = StoreError, Key = Key> + Send),
     key: &Key,
@@ -310,18 +315,35 @@ pub fn ensure_store_entry_raw_readable<T>(
 where
     T: Send + Sync + 'static + Clone + Serialize,
 {
+    read_store_entry(store, key)
+        .map(|raw| raw.is_some())
+        .map_err(|error| match error {
+            QueueReadError::Removed(error) | QueueReadError::Retained(error) => error,
+        })
+}
+
+pub(crate) enum QueueReadError {
+    Removed(StoreError),
+    Retained(StoreError),
+}
+
+pub(crate) fn read_store_entry<T>(
+    store: &(dyn Store<T, Error = StoreError, Key = Key> + Send),
+    key: &Key,
+) -> Result<Option<Vec<u8>>, QueueReadError>
+where
+    T: Send + Sync + 'static + Clone + Serialize,
+{
     match store.get_raw(key) {
-        Ok(_) => Ok(true),
-        Err(StoreError::NotFound) => Ok(false),
-        Err(err) => {
-            match store.del(key) {
-                Ok(()) | Err(StoreError::NotFound) => {}
-                Err(del_err) => {
-                    return Err(StoreError::Internal(format!("Failed to remove unreadable store entry {key}: {del_err}")));
-                }
-            }
-            Err(err)
-        }
+        Ok(raw) => Ok(Some(raw)),
+        Err(StoreError::NotFound) => Ok(None),
+        Err(err @ (StoreError::Compression(_) | StoreError::Deserialization(_))) => match store.del(key) {
+            Ok(()) | Err(StoreError::NotFound) => Err(QueueReadError::Removed(err)),
+            Err(del_err) => Err(QueueReadError::Retained(StoreError::Internal(format!(
+                "Failed to remove unreadable store entry {key}: {del_err}"
+            )))),
+        },
+        Err(err) => Err(QueueReadError::Retained(err)),
     }
 }
 
@@ -364,6 +386,15 @@ where
 
     /// Lists all keys in the store
     fn list(&self) -> Vec<Self::Key>;
+
+    /// Reports the revision of the indexed keys shared by this store's clones.
+    ///
+    /// Implementations returning a revision must advance it with each index
+    /// change. Replay may defer rebuilding an unchanged listing until its next
+    /// retry is due. External changes to file readability are retried on time.
+    fn replay_revision(&self) -> Option<u64> {
+        None
+    }
 
     /// Returns the number of items in the store
     fn len(&self) -> usize;
@@ -412,6 +443,7 @@ pub struct QueueStore<T> {
     file_ext: String,
     compress: bool,
     entries: Arc<RwLock<HashMap<String, u64>>>, // key -> persisted file bytes
+    replay_revision: Arc<AtomicU64>,
     pending_entries: Arc<AtomicU64>,
     /// Cached count of complete failed-store entries, shared across clones. Initialized by one
     /// directory read in open() and kept current by the failed-store write, the capacity trim, and
@@ -437,6 +469,7 @@ impl<T> Clone for QueueStore<T> {
             file_ext: self.file_ext.clone(),
             compress: self.compress,
             entries: Arc::clone(&self.entries),
+            replay_revision: Arc::clone(&self.replay_revision),
             pending_entries: Arc::clone(&self.pending_entries),
             failed_count: Arc::clone(&self.failed_count),
             failed_store_guard: Arc::clone(&self.failed_store_guard),
@@ -496,6 +529,7 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> QueueStore<T> {
             file_ext: file_ext.to_string(),
             compress,
             entries: Arc::new(RwLock::new(HashMap::with_capacity((entry_limit as usize).min(MAX_PREALLOC_CAPACITY)))),
+            replay_revision: Arc::new(AtomicU64::new(0)),
             pending_entries: Arc::new(AtomicU64::new(0)),
             failed_count: Arc::new(AtomicU64::new(0)),
             failed_store_guard: Arc::new(Mutex::new(())),
@@ -720,6 +754,7 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> QueueStore<T> {
             .write()
             .map_err(|_| StoreError::Internal("Failed to acquire write lock on entries".to_string()))?;
         entries.insert(key.to_key_string(), size);
+        self.replay_revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -896,6 +931,9 @@ where
             .map_err(|_| StoreError::Internal("Failed to acquire write lock on entries".to_string()))?;
         self.pending_entries.store(0, Ordering::SeqCst);
         let mut live_bytes = 0_u64;
+        // Even a failed reopen can change the index after this point. list()
+        // takes the same lock and therefore observes the completed mutation.
+        self.replay_revision.fetch_add(1, Ordering::Release);
         entries_map.clear();
         for entry in dir_entries {
             let entry = entry.map_err(|error| io_error_with_path(&self.directory, error))?;
@@ -1136,7 +1174,9 @@ where
             None
         };
         self.release_bytes(removed_current.unwrap_or_default() + removed_legacy.unwrap_or_default());
-        if removed_current.is_none() && removed_legacy.is_none() {
+        if removed_current.is_some() || removed_legacy.is_some() {
+            self.replay_revision.fetch_add(1, Ordering::Release);
+        } else {
             debug!(
                 event = EVENT_TARGET_STORE_STATE,
                 component = LOG_COMPONENT_TARGETS,
@@ -1174,6 +1214,7 @@ where
             Err(err) => return Err(StoreError::Io(err)),
         }
         entries.clear();
+        self.replay_revision.fetch_add(1, Ordering::Release);
         self.pending_entries.store(0, Ordering::SeqCst);
         self.failed_count.store(0, Ordering::SeqCst);
         self.failed_bytes.store(0, Ordering::SeqCst);
@@ -1204,13 +1245,18 @@ where
         // single run and after a restart, because it derives purely from the
         // persisted filename rather than from coarse, clock-dependent file
         // mtimes. The full filename is used as a deterministic tie-breaker.
-        let mut entries_vec: Vec<(String, String)> = entries
+        let mut entries_vec: Vec<_> = entries
             .keys()
-            .map(|file_name| (parse_key(file_name).name, file_name.clone()))
+            .map(|file_name| (parse_key(file_name), file_name.clone()))
             .collect();
-        entries_vec.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        drop(entries);
+        entries_vec.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name).then_with(|| a.1.cmp(&b.1)));
 
-        entries_vec.into_iter().map(|(_, file_name)| parse_key(&file_name)).collect()
+        entries_vec.into_iter().map(|(key, _)| key).collect()
+    }
+
+    fn replay_revision(&self) -> Option<u64> {
+        Some(self.replay_revision.load(Ordering::Acquire))
     }
 
     fn len(&self) -> usize {
@@ -1406,6 +1452,62 @@ mod tests {
         sync::{Arc, Barrier},
         thread,
     };
+
+    #[test]
+    fn replay_revision_tracks_index_changes_across_clones() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::<String>::new_with_compression(dir.path(), 1, ".event", false);
+        let writer = store.clone();
+        let initial = store.replay_revision();
+        writer.open().unwrap();
+        let opened = store.replay_revision();
+        assert_ne!(opened, initial);
+
+        let key = writer.put_raw(b"event").unwrap();
+        let written = store.replay_revision();
+        assert_ne!(written, opened);
+        assert!(matches!(writer.put_raw(b"blocked"), Err(StoreError::LimitExceeded)));
+        assert_eq!(store.replay_revision(), written);
+
+        writer.del(&key).unwrap();
+        let removed = store.replay_revision();
+        assert_ne!(removed, written);
+        writer.delete().unwrap();
+        assert_ne!(store.replay_revision(), removed);
+    }
+
+    #[test]
+    fn raw_read_io_error_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::<String>::new_with_compression(dir.path(), 4, ".event", true);
+        store.open().unwrap();
+        let key = store.put_raw(b"valid").unwrap();
+        let path = store.file_path(&key);
+        let saved = path.with_extension("saved");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        assert!(matches!(ensure_store_entry_raw_readable(&store, &key), Err(StoreError::Io(_))));
+        assert_eq!(store.len(), 1);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&saved, &path).unwrap();
+        assert_eq!(store.get_raw(&key).unwrap(), b"valid");
+    }
+
+    #[test]
+    fn corrupt_compressed_entry_is_removed_and_releases_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::<String>::new_with_compression(dir.path(), 1, ".event", true);
+        store.open().unwrap();
+        let key = store.put_raw(b"valid").unwrap();
+        let path = store.file_path(&key);
+        std::fs::write(&path, [0xff]).unwrap();
+
+        assert!(matches!(ensure_store_entry_raw_readable(&store, &key), Err(StoreError::Compression(_))));
+        assert!(!path.exists());
+        assert!(store.is_empty());
+        assert!(store.put_raw(b"new").is_ok());
+    }
 
     #[test]
     fn logical_default_queue_dirs_resolve_under_the_configured_root() {
