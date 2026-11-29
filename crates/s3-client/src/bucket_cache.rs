@@ -205,9 +205,8 @@ async fn process_bucket_location_response<C: crate::transition_api::TransitionCo
     //if resp != nil {
     if resp.status() != StatusCode::OK {
         let resp_status = resp.status();
-        let h = resp.headers().clone();
 
-        let err_resp = http_resp_to_error_response(resp_status, &h, vec![], bucket_name, "");
+        let err_resp = http_resp_to_error_response(resp_status, resp.headers(), vec![], bucket_name, "");
         match err_resp.code {
                 RemoteErrorCode::NOT_IMPLEMENTED => {
                     match err_resp.server.as_str() {
