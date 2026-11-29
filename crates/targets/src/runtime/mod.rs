@@ -34,6 +34,7 @@ use std::{collections::HashMap, fmt::Debug};
 use std::{future::Future, pin::Pin, time::Duration};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 fn join_failure_reason(error: &tokio::task::JoinError) -> &'static str {
@@ -635,6 +636,40 @@ where
 /// Number of readable entries accumulated before a replay batch is flushed under a single semaphore
 /// permit.
 const REPLAY_BATCH_SIZE: usize = 16;
+const REPLAY_STORAGE_RETRY_DELAY: Duration = Duration::from_secs(2);
+const EVENT_TARGET_REPLAY_QUEUE_ENTRY_RETAINED: &str = "target_replay_queue_entry_retained";
+const LOG_COMPONENT_TARGETS: &str = "targets";
+const LOG_SUBSYSTEM_REPLAY: &str = "replay";
+
+struct DeferredEntry {
+    retry_at: Instant,
+    listed: bool,
+}
+
+fn defer_replay_entry(
+    deferred: &mut HashMap<Key, DeferredEntry>,
+    key: &Key,
+    target_id: impl FnOnce() -> TargetID,
+    reason: &'static str,
+) {
+    let retry_at = Instant::now() + REPLAY_STORAGE_RETRY_DELAY;
+    if let Some(entry) = deferred.get_mut(key) {
+        entry.retry_at = retry_at;
+        entry.listed = true;
+    } else {
+        deferred.insert(key.clone(), DeferredEntry { retry_at, listed: true });
+        tracing::error!(
+            event = EVENT_TARGET_REPLAY_QUEUE_ENTRY_RETAINED,
+            component = LOG_COMPONENT_TARGETS,
+            subsystem = LOG_SUBSYSTEM_REPLAY,
+            result = "retry_deferred",
+            target_id = %target_id(),
+            replay_key = %key,
+            reason,
+            "Queue entry retry deferred after storage error"
+        );
+    }
+}
 
 /// Sleeps for `dur` unless a cancel signal arrives first. Returns `true` if
 /// cancellation was observed. Used so idle waits, inter-scan pauses, and retry
@@ -673,6 +708,7 @@ async fn stream_replay_worker<E>(
     const FAILED_STORE_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
     let mut batch_keys = Vec::with_capacity(REPLAY_BATCH_SIZE);
+    let mut deferred: HashMap<Key, DeferredEntry> = HashMap::new();
     let mut last_flush = tokio::time::Instant::now();
     // Seeded one interval back so the first eligible tick runs the removal. Near host boot the
     // seed is now and the first removal waits one interval.
@@ -711,59 +747,87 @@ async fn stream_replay_worker<E>(
         }
 
         let keys = store.list();
-        if keys.is_empty() {
-            if !batch_keys.is_empty() && last_flush.elapsed() >= batch_timeout {
-                if process_replay_batch(&*store, &mut batch_keys, target.clone(), &hook, semaphore.clone(), &mut cancel_rx).await
-                {
-                    return;
-                }
-                last_flush = tokio::time::Instant::now();
-            }
-            if sleep_or_cancelled(idle_sleep, &mut cancel_rx).await {
-                return;
-            }
-            continue;
-        }
+        // An entry removed by another store user should not keep retry state alive.
+        deferred.retain(|_, entry| std::mem::take(&mut entry.listed));
+        let scan_delay = if keys.is_empty() {
+            idle_sleep
+        } else {
+            Duration::from_millis(100)
+        };
 
         for key in keys {
             if cancel_rx.try_recv().is_ok() {
                 if !batch_keys.is_empty() {
-                    process_replay_batch(&*store, &mut batch_keys, target.clone(), &hook, semaphore.clone(), &mut cancel_rx)
-                        .await;
+                    process_replay_batch(
+                        &*store,
+                        &mut batch_keys,
+                        &mut deferred,
+                        target.clone(),
+                        &hook,
+                        semaphore.clone(),
+                        &mut cancel_rx,
+                    )
+                    .await;
                 }
                 return;
             }
 
+            if let Some(entry) = deferred.get_mut(&key) {
+                entry.listed = true;
+                if Instant::now() < entry.retry_at {
+                    continue;
+                }
+            }
+
+            // Partial batches carry across scans. Skip pending keys before reading their files.
+            if batch_keys.contains(&key) {
+                continue;
+            }
+
             match ensure_store_entry_raw_readable(&*store, &key) {
                 Ok(true) => {}
-                Ok(false) => continue,
-                Err(err) => {
+                Ok(false) => {
+                    deferred.remove(&key);
+                    continue;
+                }
+                Err(error @ (StoreError::Compression(_) | StoreError::Deserialization(_))) => {
+                    deferred.remove(&key);
+                    target.record_final_failure();
                     hook(ReplayEvent::UnreadableEntry {
-                        error: err,
+                        error,
                         key,
                         target: target.clone(),
                     })
                     .await;
                     continue;
                 }
-            }
-
-            // Skip keys already pending in the current batch: an un-flushed
-            // partial batch carries across scans, and `store.list()` keeps
-            // returning not-yet-delivered keys, so without this guard the same
-            // key would be enqueued repeatedly.
-            if batch_keys
-                .iter()
-                .any(|pending: &Key| pending.to_key_string() == key.to_key_string())
-            {
-                continue;
+                Err(error) => {
+                    let reason = match error {
+                        StoreError::Io(ref source) if source.kind() == std::io::ErrorKind::PermissionDenied => {
+                            "permission_denied"
+                        }
+                        StoreError::Io(_) => "read_io_error",
+                        _ => "store_unavailable",
+                    };
+                    defer_replay_entry(&mut deferred, &key, || target.id(), reason);
+                    continue;
+                }
             }
 
             batch_keys.push(key);
             // Flush once a full batch has accumulated or the batch has aged past
             // batch_timeout — real size/time-based batching, not once-per-entry.
             if batch_keys.len() >= REPLAY_BATCH_SIZE || last_flush.elapsed() >= batch_timeout {
-                if process_replay_batch(&*store, &mut batch_keys, target.clone(), &hook, semaphore.clone(), &mut cancel_rx).await
+                if process_replay_batch(
+                    &*store,
+                    &mut batch_keys,
+                    &mut deferred,
+                    target.clone(),
+                    &hook,
+                    semaphore.clone(),
+                    &mut cancel_rx,
+                )
+                .await
                 {
                     return;
                 }
@@ -774,13 +838,23 @@ async fn stream_replay_worker<E>(
         // Flush a partial batch that has aged past batch_timeout, so a lone or slow-arriving entry is
         // delivered rather than stranded waiting for a full batch to accumulate.
         if !batch_keys.is_empty() && last_flush.elapsed() >= batch_timeout {
-            if process_replay_batch(&*store, &mut batch_keys, target.clone(), &hook, semaphore.clone(), &mut cancel_rx).await {
+            if process_replay_batch(
+                &*store,
+                &mut batch_keys,
+                &mut deferred,
+                target.clone(),
+                &hook,
+                semaphore.clone(),
+                &mut cancel_rx,
+            )
+            .await
+            {
                 return;
             }
             last_flush = tokio::time::Instant::now();
         }
 
-        if sleep_or_cancelled(Duration::from_millis(100), &mut cancel_rx).await {
+        if sleep_or_cancelled(scan_delay, &mut cancel_rx).await {
             return;
         }
     }
@@ -796,6 +870,7 @@ async fn stream_replay_worker<E>(
 async fn process_replay_batch<E>(
     store: &(dyn Store<QueuedPayload, Error = StoreError, Key = Key> + Send),
     batch_keys: &mut Vec<Key>,
+    deferred: &mut HashMap<Key, DeferredEntry>,
     target: SharedTarget<E>,
     hook: &ReplayHook<E>,
     semaphore: Option<Arc<Semaphore>>,
@@ -840,6 +915,7 @@ where
 
             match result {
                 Ok(_) => {
+                    deferred.remove(key);
                     hook(ReplayEvent::Delivered {
                         key: key.clone(),
                         target: target.clone(),
@@ -883,7 +959,12 @@ where
                         }
                         break;
                     }
+                    TargetError::Storage(_) => {
+                        defer_replay_entry(deferred, key, || target.id(), "dispatch_storage_error");
+                        break;
+                    }
                     TargetError::Dropped(reason) => {
+                        deferred.remove(key);
                         hook(ReplayEvent::Dropped {
                             key: key.clone(),
                             reason,
@@ -1531,6 +1612,7 @@ mod tests {
                 TargetError::NotConnected => TargetError::NotConnected,
                 TargetError::Timeout(value) => TargetError::Timeout(value.clone()),
                 TargetError::Dropped(value) => TargetError::Dropped(value.clone()),
+                TargetError::Storage(value) => TargetError::Storage(value.clone()),
                 TargetError::JetStreamPublish { retryable, detail } => TargetError::JetStreamPublish {
                     retryable: *retryable,
                     detail: detail.clone(),
@@ -1621,6 +1703,67 @@ mod tests {
             }
             let _ = cancel_tx.send(()).await;
             let _ = worker.await;
+        }
+
+        #[test]
+        fn corrupt_entry_remains_queued_when_cleanup_fails() {
+            let dir = tempfile::tempdir().unwrap();
+            let inner = QueueStore::<QueuedPayload>::new_with_compression(dir.path(), 1, ".test", true);
+            inner.open().unwrap();
+            let key = seed_entry(&inner, "corrupt-but-retained");
+            let path = dir.path().join(key.to_key_string());
+            std::fs::write(&path, [0xff]).unwrap();
+            let fail_del = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let store = FailingFailedStore {
+                inner,
+                fail_put_failed_raw: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                fail_del: fail_del.clone(),
+                delete_attempts: Arc::new(Semaphore::new(0)),
+            };
+
+            assert!(matches!(
+                crate::store::ensure_store_entry_raw_readable(&store, &key),
+                Err(StoreError::Internal(_))
+            ));
+            assert!(path.is_file());
+            assert_eq!(store.len(), 1);
+
+            fail_del.store(false, Ordering::SeqCst);
+            assert!(matches!(
+                crate::store::ensure_store_entry_raw_readable(&store, &key),
+                Err(StoreError::Compression(_))
+            ));
+            assert!(store.is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn dispatch_storage_errors_wait_between_attempts_and_never_report_a_drop() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = QueueStore::<QueuedPayload>::new_with_compression(dir.path(), 64, ".test", false);
+            store.open().unwrap();
+            let key = seed_entry(&store, "dispatch-storage-error");
+            let target = Arc::new(ProgrammedTarget::new(
+                Some(TargetError::Storage("queue read failed".to_string())),
+                store.clone(),
+            ));
+            let tally = Arc::new(ReplayTally::default());
+            let start = tokio::time::Instant::now();
+
+            run_worker_until(&mut store, target.clone(), tally.clone(), |_| {
+                let attempts = target.send_calls.load(Ordering::SeqCst);
+                let elapsed = start.elapsed();
+                if elapsed == Duration::from_secs(1) {
+                    assert_eq!(attempts, 1, "the failed entry must stay out of pending batches during cooldown");
+                }
+                elapsed >= Duration::from_secs(3)
+            })
+            .await;
+
+            assert_eq!(target.send_calls.load(Ordering::SeqCst), 2);
+            assert!(store.get_raw(&key).is_ok());
+            assert_eq!(tally.permanent_failure.load(Ordering::SeqCst), 0);
+            assert_eq!(tally.dropped.load(Ordering::SeqCst), 0);
+            assert_eq!(tally.unreadable.load(Ordering::SeqCst), 0);
         }
 
         // A retryable JetStream publish error retries within the bound and, on exhaustion, leaves the

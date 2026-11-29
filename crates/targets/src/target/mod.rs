@@ -28,7 +28,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread_local;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::warn;
+
+const LOG_COMPONENT_TARGETS: &str = "targets";
+const LOG_SUBSYSTEM_REPLAY: &str = "replay";
+const EVENT_TARGET_REPLAY_QUEUE_ENTRY_DROPPED: &str = "target_replay_queue_entry_dropped";
 
 pub mod amqp;
 pub mod kafka;
@@ -257,42 +260,48 @@ where
     /// Sends an event from the store using the queued raw body and metadata.
     async fn send_raw_from_store(&self, key: Key, body: Vec<u8>, meta: QueuedPayloadMeta) -> Result<(), TargetError>;
 
-    /// Sends an event from the store.
+    /// Sends an event from the store and removes it after successful delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if queue I/O fails and a dropped error if a
+    /// confirmed invalid entry was removed. Delivery errors leave the entry queued.
     async fn send_from_store(&self, key: Key) -> Result<(), TargetError> {
         let store = self
             .store()
             .ok_or_else(|| TargetError::Configuration("No store configured".to_string()))?;
 
-        let raw = match store.get_raw(&key) {
-            Ok(raw) => raw,
-            Err(StoreError::NotFound) => {
-                // The backing file is missing or empty (a zero-byte file reads as
-                // NotFound). Left in the index it would be "replayed" forever and
-                // permanently occupy a queue slot, eventually rejecting new events
-                // with LimitExceeded. Purge the stale index entry (and any residual
-                // file) before returning.
-                delete_stored_payload(store, &key)?;
-                return Ok(());
+        let reason = match crate::store::read_store_entry(store, &key) {
+            Ok(Some(raw)) => match QueuedPayload::decode(&raw) {
+                Ok(queued) => {
+                    self.send_raw_from_store(key.clone(), queued.body, queued.meta).await?;
+                    return delete_stored_payload(store, &key);
+                }
+                Err(_) => {
+                    delete_stored_payload(store, &key)?;
+                    "invalid_payload"
+                }
+            },
+            Ok(None) => {
+                // Reclaim the queue slot when the backing file is missing or empty.
+                return delete_stored_payload(store, &key);
             }
+            Err(StoreError::Compression(_) | StoreError::Deserialization(_)) => "invalid_encoding",
             Err(err) => return Err(TargetError::Storage(format!("Failed to read queued payload from store: {err}"))),
         };
 
-        let queued = match QueuedPayload::decode(&raw) {
-            Ok(queued) => queued,
-            Err(err) => {
-                delete_stored_payload(store, &key).map_err(|delete_err| {
-                    TargetError::Storage(format!(
-                        "Failed to delete invalid queued payload {key} after decode error '{err}': {delete_err}"
-                    ))
-                })?;
-                self.record_final_failure();
-                warn!("Dropped invalid queued payload {key}: {err}");
-                return Err(TargetError::Dropped(format!("Dropped invalid queued payload {key}: {err}")));
-            }
-        };
-
-        self.send_raw_from_store(key.clone(), queued.body, queued.meta).await?;
-        delete_stored_payload(store, &key)
+        self.record_final_failure();
+        tracing::error!(
+            event = EVENT_TARGET_REPLAY_QUEUE_ENTRY_DROPPED,
+            component = LOG_COMPONENT_TARGETS,
+            subsystem = LOG_SUBSYSTEM_REPLAY,
+            result = "dropped",
+            target_id = %self.id(),
+            replay_key = %key,
+            reason,
+            "Invalid queue entry discarded"
+        );
+        Err(TargetError::Dropped(format!("Failed to decode queued entry {key}: {reason}")))
     }
 
     /// Closes the target and releases resources
@@ -1577,6 +1586,22 @@ mod tests {
         assert_eq!(store.len(), 0, "stale entry must be removed from the index");
 
         let _ = store.delete();
+    }
+
+    #[tokio::test]
+    async fn send_from_store_drops_corrupt_compressed_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::<QueuedPayload>::new_with_compression(dir.path(), 1, ".event", true);
+        store.open().unwrap();
+        let key = store.put_raw(b"valid Snappy input").unwrap();
+        let path = dir.path().join(key.to_key_string());
+        std::fs::write(&path, [0xff]).unwrap();
+        let target: Box<dyn Target<String> + Send + Sync> =
+            Box::new(crate::testkit::MockTarget::new("primary", "webhook").with_store(Arc::new(store.clone())));
+
+        assert!(matches!(target.send_from_store(key).await, Err(TargetError::Dropped(_))));
+        assert!(!path.exists());
+        assert!(store.is_empty());
     }
 
     #[test]

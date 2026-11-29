@@ -197,7 +197,7 @@ fn resolve_queue_dir_with<'a>(queue_dir: &'a str, store_root: Option<&str>, plat
 }
 
 /// Represents a key for an entry in the store
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Eq, Hash, PartialEq)]
 pub struct Key {
     /// The name of the key (UUID)
     pub name: String,
@@ -303,6 +303,11 @@ pub fn parse_key(s: &str) -> Key {
     }
 }
 
+/// Returns whether an entry can be read, removing it only on a confirmed decoding error.
+///
+/// # Errors
+///
+/// Returns the decoding error after removal, or the storage error if reading or removal failed.
 pub fn ensure_store_entry_raw_readable<T>(
     store: &(dyn Store<T, Error = StoreError, Key = Key> + Send),
     key: &Key,
@@ -310,18 +315,24 @@ pub fn ensure_store_entry_raw_readable<T>(
 where
     T: Send + Sync + 'static + Clone + Serialize,
 {
+    read_store_entry(store, key).map(|raw| raw.is_some())
+}
+
+pub(crate) fn read_store_entry<T>(
+    store: &(dyn Store<T, Error = StoreError, Key = Key> + Send),
+    key: &Key,
+) -> Result<Option<Vec<u8>>, StoreError>
+where
+    T: Send + Sync + 'static + Clone + Serialize,
+{
     match store.get_raw(key) {
-        Ok(_) => Ok(true),
-        Err(StoreError::NotFound) => Ok(false),
-        Err(err) => {
-            match store.del(key) {
-                Ok(()) | Err(StoreError::NotFound) => {}
-                Err(del_err) => {
-                    return Err(StoreError::Internal(format!("Failed to remove unreadable store entry {key}: {del_err}")));
-                }
-            }
-            Err(err)
-        }
+        Ok(raw) => Ok(Some(raw)),
+        Err(StoreError::NotFound) => Ok(None),
+        Err(err @ (StoreError::Compression(_) | StoreError::Deserialization(_))) => match store.del(key) {
+            Ok(()) | Err(StoreError::NotFound) => Err(err),
+            Err(del_err) => Err(StoreError::Internal(format!("Failed to remove unreadable store entry {key}: {del_err}"))),
+        },
+        Err(err) => Err(err),
     }
 }
 
@@ -1406,6 +1417,39 @@ mod tests {
         sync::{Arc, Barrier},
         thread,
     };
+
+    #[test]
+    fn raw_read_io_error_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::<String>::new_with_compression(dir.path(), 4, ".event", true);
+        store.open().unwrap();
+        let key = store.put_raw(b"valid").unwrap();
+        let path = store.file_path(&key);
+        let saved = path.with_extension("saved");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        assert!(matches!(ensure_store_entry_raw_readable(&store, &key), Err(StoreError::Io(_))));
+        assert_eq!(store.len(), 1);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&saved, &path).unwrap();
+        assert_eq!(store.get_raw(&key).unwrap(), b"valid");
+    }
+
+    #[test]
+    fn corrupt_compressed_entry_is_removed_and_releases_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueueStore::<String>::new_with_compression(dir.path(), 1, ".event", true);
+        store.open().unwrap();
+        let key = store.put_raw(b"valid").unwrap();
+        let path = store.file_path(&key);
+        std::fs::write(&path, [0xff]).unwrap();
+
+        assert!(matches!(ensure_store_entry_raw_readable(&store, &key), Err(StoreError::Compression(_))));
+        assert!(!path.exists());
+        assert!(store.is_empty());
+        assert!(store.put_raw(b"new").is_ok());
+    }
 
     #[test]
     fn logical_default_queue_dirs_resolve_under_the_configured_root() {
