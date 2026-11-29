@@ -274,8 +274,8 @@ anyhow = "1.0.105"
 arc-swap = "1.9.5"
 rustfs-tokio-tar = { version = "0.7.1" }
 # Candidate Snowball parser versions exercised by rustfs-zip compatibility fixtures.
-tar-codec = "0.0.16"
-tar-framing = "0.0.16"
+tar-codec = "0.0.17"
+tar-framing = "0.0.17"
 atoi = "3.1.1"
 atomic_enum = "0.3.0"
 aws-config = { version = "1.13.4" }
@@ -298,7 +298,7 @@ crossbeam-queue = "0.3.14"
 crossbeam-channel = "0.5.17"
 crossbeam-deque = "0.8.8"
 crossbeam-utils = "0.8.23"
-datafusion = { default-features = false, version = "55.3.0" }
+datafusion = { default-features = false, version = "56.0.0" }
 derive_builder = "0.20.2"
 ed25519-dalek = "3.0.0"
 enumset = "1.1.15"
@@ -424,8 +424,8 @@ dav-server = "0.12.0"
 
 # Performance Analysis and Memory Profiling
 rustfs-mimalloc = { version = "0.7.5" }
-# Preserve Unicode focus filters until rustfs/backlog#2302 is resolved.
-hotpath = { version = "0.32.1", default-features = false }
+# Preserve method names in existing HOTPATH_FOCUS filters and reports.
+hotpath = { version = "=0.32.1", default-features = false }
 # Snapshot testing for output format regression detection
 insta = { version = "1.49" }
 
