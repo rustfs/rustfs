@@ -1669,10 +1669,8 @@ impl<T> IoPriorityQueue<T> {
             queued
         } else if let Some(queued) = state.normal.pop_front() {
             queued
-        } else if let Some(queued) = state.low.pop_front() {
-            queued
         } else {
-            return None;
+            state.low.pop_front()?
         };
 
         state.record_dequeue(&queued);
