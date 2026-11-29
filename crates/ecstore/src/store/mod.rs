@@ -1560,7 +1560,7 @@ impl ECStore {
             self.handle_copy_object(src_bucket, src_object, dst_bucket, dst_object, src_info, src_opts, dst_opts)
         })
         .await?;
-        let result = enqueue_transition_after_write(self, Ok(oi), LcEventSrc::S3CopyObject, dst_opts)
+        let result = Box::pin(enqueue_transition_after_write(self, Ok(oi), LcEventSrc::S3CopyObject, dst_opts))
             .await
             .map(|oi| (oi, old_current_size));
         if result.is_ok() {

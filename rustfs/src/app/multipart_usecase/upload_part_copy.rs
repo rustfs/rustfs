@@ -226,15 +226,14 @@ impl DefaultMultipartUsecase {
             current_source_incarnation_id,
             destination_bucket_lifecycle_guard_storage,
             current_destination_incarnation_id,
-        ) = store
-            .acquire_copy_bucket_incarnation_fences(
-                &src_bucket,
-                expected_source_incarnation_id,
-                &bucket,
-                expected_destination_incarnation_id,
-            )
-            .await
-            .map_err(ApiError::from)?;
+        ) = Box::pin(store.acquire_copy_bucket_incarnation_fences(
+            &src_bucket,
+            expected_source_incarnation_id,
+            &bucket,
+            expected_destination_incarnation_id,
+        ))
+        .await
+        .map_err(ApiError::from)?;
         let destination_bucket_lifecycle_guard = destination_bucket_lifecycle_guard_storage
             .as_ref()
             .unwrap_or(&source_bucket_lifecycle_guard);
@@ -330,8 +329,7 @@ impl DefaultMultipartUsecase {
             .into());
         }
 
-        let prepared_source = store
-            .prepare_get_object_reader(&src_bucket, &src_key, rs.clone(), h, &get_opts)
+        let prepared_source = Box::pin(store.prepare_get_object_reader(&src_bucket, &src_key, rs.clone(), h, &get_opts))
             .await
             .map_err(map_get_object_reader_error)?;
 
@@ -435,14 +433,14 @@ impl DefaultMultipartUsecase {
             _ => None,
         };
         let (requested_sse, requested_kms_key_id, dst_user_defined) = if has_ssec {
-            let ssec_material = sse_decryption(DecryptionRequest {
+            let ssec_material = Box::pin(sse_decryption(DecryptionRequest {
                 bucket: &bucket,
                 key: &key,
                 metadata: &mp_info.user_defined,
                 sse_customer_key: sse_customer_key.as_ref(),
                 sse_customer_key_md5: sse_customer_key_md5.as_ref(),
                 principal: None,
-            })
+            }))
             .await?
             .ok_or_else(|| ApiError::from(StorageError::other("Missing SSE-C session material")))?;
             let ssec_write = match ssec_material.key_kind {
@@ -457,14 +455,14 @@ impl DefaultMultipartUsecase {
         } else if let Some(server_side_encryption) = server_side_encryption {
             // Reuse the destination envelope after authorizing this caller against
             // its pinned key above. The source read is separately authorized.
-            let managed_material = sse_decryption(DecryptionRequest {
+            let managed_material = Box::pin(sse_decryption(DecryptionRequest {
                 bucket: &bucket,
                 key: &key,
                 metadata: &mp_info.user_defined,
                 sse_customer_key: None,
                 sse_customer_key_md5: None,
                 principal: None,
-            })
+            }))
             .await?
             .ok_or_else(|| ApiError::from(StorageError::other("Missing managed SSE session material")))?;
             let managed_write = match managed_material.key_kind {
@@ -507,8 +505,7 @@ impl DefaultMultipartUsecase {
 
         dst_opts.user_defined = dst_user_defined;
 
-        let part_info = store
-            .put_object_part(&bucket, &key, &upload_id, part_id, &mut reader, &dst_opts)
+        let part_info = Box::pin(store.put_object_part(&bucket, &key, &upload_id, part_id, &mut reader, &dst_opts))
             .await
             .map_err(ApiError::from)?;
 

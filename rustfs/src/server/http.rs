@@ -1501,14 +1501,14 @@ where
 }
 
 /// The error of the S3 service under the middleware.
-type EdgeError = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) type EdgeError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The body of the S3 service under the middleware: whatever the gateway, the native console or a
 /// refusal written in this file answers, behind one type the middleware is written against.
 pub(crate) struct EdgeBody(http_body_util::combinators::UnsyncBoxBody<Bytes, EdgeError>);
 
 impl EdgeBody {
-    fn new<B>(body: B) -> Self
+    pub(super) fn new<B>(body: B) -> Self
     where
         B: http_body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<EdgeError>,
@@ -1567,7 +1567,8 @@ type S3Gateway = GatewayEdgeService;
 
 /// The S3 service mounted under the middleware: the gateway stack with its claimed-route hosts
 /// (`server/stack.rs`).
-type S3EdgeService = S3StackService<S3Gateway, NativeConsoleEdgeService, NativeWebsiteEdgeService>;
+type GatewayS3Service = S3StackService<S3Gateway, NativeConsoleEdgeService, NativeWebsiteEdgeService>;
+type S3EdgeService = super::vector::VectorDispatch<GatewayS3Service>;
 
 /// The gateway stack under the middleware, answering in the middleware's body and error types.
 #[derive(Clone)]
@@ -1679,7 +1680,7 @@ fn assemble_s3_stack(
     config: &config::Config,
     website: Option<crate::app::website::WebsiteHost>,
     assembly: GatewayAssembly,
-) -> Result<S3EdgeService> {
+) -> Result<GatewayS3Service> {
     let server_ctx = Arc::clone(&assembly.server_ctx);
     let native_admin = GatewayEdgeService(GatewayStack::assemble_admin(assembly.clone()).map_err(Error::other)?);
     let router = admin::make_admin_router(config.console_enable, Arc::clone(&server_ctx))?;
@@ -2392,6 +2393,21 @@ async fn start_http_server_inner(
             keystone_auth: keystone_provider_in_configuration().map_err(Error::other)?,
         },
     )?;
+    let vector_service = super::vector::assemble(
+        super::vector::VectorAssembly {
+            server_ctx: Arc::clone(&server_ctx),
+            root_access_key: config.access_key.clone(),
+            root_secret_key: config.secret_key.clone(),
+            region: config.region.clone(),
+            body_read_timeout: http_request_body_read_timeout,
+        },
+        crate::vector::lance::ManifestIoLimits {
+            max_manifest_bytes: std::num::NonZeroU64::new(64 * 1024 * 1024).expect("positive manifest read limit"),
+            max_concurrent_reads: std::num::NonZeroUsize::new(4).expect("positive manifest concurrency"),
+        },
+        std::num::NonZeroUsize::new(3).expect("positive Vector write attempt limit"),
+    );
+    let s3_service = super::vector::VectorDispatch::new(s3_service, vector_service);
     #[cfg(feature = "http3")]
     let http3_server = if let Some(server_config) = http3_server_config {
         let h3_s3_service = s3_service.clone();
@@ -3876,6 +3892,430 @@ mod tests {
             drop(stalled_guard);
         })
         .await;
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn production_http_server_serves_ordinary_s3_and_vector_routes() {
+        crate::app::gating_test_env::run_large_stack_test("production-http-s3-and-vector-routes", || async {
+            use aws_sdk_s3::error::ProvideErrorMetadata as _;
+            use aws_sdk_s3::primitives::ByteStream;
+            use aws_sdk_s3vectors::operation::RequestId as _;
+            use aws_sdk_s3vectors::types::{DataType, DistanceMetric, PutInputVector, VectorData};
+            use aws_smithy_types::Document;
+            use std::collections::HashMap;
+
+            const ROOT_AK: &str = "prodhttpvectorroot";
+            const ROOT_SK: &str = "prod-http-vector-root-secret";
+
+            let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+            let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+            let context = Arc::new(crate::runtime_sources::AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
+            let region = context
+                .region()
+                .get()
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| rustfs_config::RUSTFS_REGION.to_owned());
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: ROOT_AK.to_owned(),
+                secret_key: ROOT_SK.to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(Arc::clone(&context)));
+
+            let mut cfg = config::Config::new("127.0.0.1:0", Vec::new());
+            cfg.console_enable = false;
+            cfg.access_key = ROOT_AK.to_owned();
+            cfg.secret_key = ROOT_SK.to_owned();
+            cfg.region = Some(region.clone());
+
+            let readiness = Arc::new(GlobalReadiness::new());
+            readiness.mark_stage(rustfs_common::SystemStage::FullReady);
+            let (mut shutdown, address) = start_http_server(&cfg, readiness, slot)
+                .await
+                .expect("start reconciled production HTTP listener");
+            let endpoint = format!("http://{address}");
+
+            let no_proxy_client = || {
+                aws_smithy_http_client::Builder::new().build_with_connector_fn(|settings, components| {
+                    let mut builder = aws_smithy_http_client::Connector::builder()
+                        .proxy_config(aws_smithy_http_client::proxy::ProxyConfig::disabled());
+                    builder.set_connector_settings(settings.cloned());
+                    builder.set_sleep_impl(components.and_then(|runtime| runtime.sleep_impl()));
+                    builder.build_http()
+                })
+            };
+
+            let s3_cfg = aws_sdk_s3::Config::builder()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3::config::Region::new(region.clone()))
+                .endpoint_url(&endpoint)
+                .force_path_style(true)
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(ROOT_AK, ROOT_SK, None, None, "prod-http-s3"))
+                .http_client(no_proxy_client())
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build();
+            let s3 = aws_sdk_s3::Client::from_conf(s3_cfg);
+
+            let vector_cfg = aws_sdk_s3vectors::Config::builder()
+                .behavior_version(aws_sdk_s3vectors::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3vectors::config::Region::new(region.clone()))
+                .endpoint_url(&endpoint)
+                .credentials_provider(aws_sdk_s3vectors::config::Credentials::new(
+                    ROOT_AK,
+                    ROOT_SK,
+                    None,
+                    None,
+                    "prod-http-s3vectors",
+                ))
+                .http_client(no_proxy_client())
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build();
+            let vectors = aws_sdk_s3vectors::Client::from_conf(vector_cfg);
+
+            let bucket = format!("prod-http-s3-{}", uuid::Uuid::new_v4());
+            let vector_bucket = format!("prod-http-vec-{}", uuid::Uuid::new_v4().simple());
+            let empty_vector_bucket = format!("prod-http-empty-{}", uuid::Uuid::new_v4().simple());
+
+            // (a) Ordinary S3 routes succeed on the reconciled GatewayStack + outer HTTP stack,
+            // including keys shaped like Vector action names and `/tags/...` paths.
+            s3.create_bucket()
+                .bucket(&bucket)
+                .send()
+                .await
+                .expect("CreateBucket over production HTTP stack");
+            let keys = [
+                ("ordinary.txt", b"integrated-s3-payload".as_slice()),
+                ("CreateVectorBucket", b"s3-action-named-key".as_slice()),
+                ("tags/arn:aws:s3vectors:us-east-1::bucket/probe", b"s3-tags-key".as_slice()),
+            ];
+            for (key, payload) in keys {
+                let put = s3
+                    .put_object()
+                    .bucket(&bucket)
+                    .key(key)
+                    .body(ByteStream::from(payload.to_vec()))
+                    .send()
+                    .await
+                    .expect("PutObject over production HTTP stack");
+                assert!(put.e_tag().is_some(), "PutObject must return ETag for {key}");
+                let got = s3
+                    .get_object()
+                    .bucket(&bucket)
+                    .key(key)
+                    .send()
+                    .await
+                    .expect("GetObject over production HTTP stack");
+                let body = got.body.collect().await.expect("collect GetObject body").into_bytes();
+                assert_eq!(body.as_ref(), payload, "GetObject payload mismatch for {key}");
+            }
+
+            // (b) External `s3vectors` routes succeed end-to-end over the production HTTP stack.
+            let expected_bucket_arn = format!("arn:aws:s3vectors:{region}::bucket/{vector_bucket}");
+            let created_vec = vectors
+                .create_vector_bucket()
+                .vector_bucket_name(&vector_bucket)
+                .send()
+                .await
+                .expect("CreateVectorBucket over production HTTP stack");
+            assert_eq!(created_vec.vector_bucket_arn(), Some(expected_bucket_arn.as_str()));
+            assert!(
+                created_vec.request_id().is_some_and(|id| !id.is_empty()),
+                "ExternalRequestContextLayer must stamp x-amz-request-id on Vector responses"
+            );
+
+            let listed_vec = vectors
+                .list_vector_buckets()
+                .prefix(&vector_bucket)
+                .send()
+                .await
+                .expect("ListVectorBuckets over production HTTP stack");
+            assert_eq!(listed_vec.vector_buckets().len(), 1);
+            assert_eq!(listed_vec.vector_buckets()[0].vector_bucket_name(), vector_bucket);
+
+            let full_vec_list = vectors
+                .list_vector_buckets()
+                .send()
+                .await
+                .expect("unfiltered ListVectorBuckets over production HTTP stack");
+            assert!(
+                !full_vec_list
+                    .vector_buckets()
+                    .iter()
+                    .any(|item| item.vector_bucket_name() == bucket),
+                "ordinary S3 bucket must not appear in ListVectorBuckets"
+            );
+
+            vectors
+                .tag_resource()
+                .resource_arn(&expected_bucket_arn)
+                .tags("env", "prod-http")
+                .tags("team", "storage")
+                .send()
+                .await
+                .expect("TagResource on /tags/{resourceArn}");
+            let tags_before = vectors
+                .list_tags_for_resource()
+                .resource_arn(&expected_bucket_arn)
+                .send()
+                .await
+                .expect("ListTagsForResource before UntagResource");
+            assert_eq!(
+                tags_before.tags(),
+                &HashMap::from([
+                    ("env".to_owned(), "prod-http".to_owned()),
+                    ("team".to_owned(), "storage".to_owned()),
+                ])
+            );
+            vectors
+                .untag_resource()
+                .resource_arn(&expected_bucket_arn)
+                .tag_keys("team")
+                .send()
+                .await
+                .expect("UntagResource on /tags/{resourceArn}");
+            let tags_after = vectors
+                .list_tags_for_resource()
+                .resource_arn(&expected_bucket_arn)
+                .send()
+                .await
+                .expect("ListTagsForResource after UntagResource");
+            assert_eq!(tags_after.tags(), &HashMap::from([("env".to_owned(), "prod-http".to_owned())]));
+
+            let created_index = vectors
+                .create_index()
+                .vector_bucket_name(&vector_bucket)
+                .index_name("embeddings")
+                .data_type(DataType::Float32)
+                .dimension(3)
+                .distance_metric(DistanceMetric::Cosine)
+                .send()
+                .await
+                .expect("CreateIndex over production HTTP stack");
+            let index_arn = created_index
+                .index_arn()
+                .expect("CreateIndex must return indexArn")
+                .to_owned();
+            assert_eq!(index_arn, format!("{expected_bucket_arn}/index/embeddings"));
+
+            let topic_meta =
+                |value: &str| Document::Object(HashMap::from([("topic".to_owned(), Document::String(value.to_owned()))]));
+            vectors
+                .put_vectors()
+                .index_arn(&index_arn)
+                .vectors(
+                    PutInputVector::builder()
+                        .key("vec-alpha")
+                        .data(VectorData::Float32(vec![1.0, 0.0, 0.0]))
+                        .metadata(topic_meta("alpha"))
+                        .build()
+                        .expect("build vec-alpha"),
+                )
+                .vectors(
+                    PutInputVector::builder()
+                        .key("vec-beta")
+                        .data(VectorData::Float32(vec![0.0, 1.0, 0.0]))
+                        .metadata(topic_meta("beta"))
+                        .build()
+                        .expect("build vec-beta"),
+                )
+                .send()
+                .await
+                .expect("PutVectors over production HTTP stack");
+
+            let fetched = vectors
+                .get_vectors()
+                .index_arn(&index_arn)
+                .keys("vec-alpha")
+                .return_data(true)
+                .return_metadata(true)
+                .send()
+                .await
+                .expect("GetVectors over production HTTP stack");
+            assert_eq!(fetched.vectors().len(), 1);
+            assert_eq!(fetched.vectors()[0].key(), "vec-alpha");
+            assert_eq!(
+                fetched.vectors()[0]
+                    .data()
+                    .and_then(|d| d.as_float32().ok())
+                    .map(Vec::as_slice),
+                Some([1.0_f32, 0.0, 0.0].as_slice())
+            );
+            assert_eq!(fetched.vectors()[0].metadata(), Some(&topic_meta("alpha")));
+
+            let queried = vectors
+                .query_vectors()
+                .index_arn(&index_arn)
+                .top_k(2)
+                .query_vector(VectorData::Float32(vec![1.0, 0.0, 0.0]))
+                .return_distance(true)
+                .return_metadata(true)
+                .send()
+                .await
+                .expect("QueryVectors over production HTTP stack");
+            assert_eq!(queried.vectors().len(), 2);
+            assert_eq!(queried.vectors()[0].key(), "vec-alpha");
+            assert!(queried.vectors()[0].distance().expect("distance") < 1.0e-5);
+            assert_eq!(queried.vectors()[0].metadata(), Some(&topic_meta("alpha")));
+            assert_eq!(queried.vectors()[1].key(), "vec-beta");
+
+            // Empty Vector bucket lifecycle works immediately without background maintenance.
+            vectors
+                .create_vector_bucket()
+                .vector_bucket_name(&empty_vector_bucket)
+                .send()
+                .await
+                .expect("CreateVectorBucket for empty lifecycle");
+            vectors
+                .delete_vector_bucket()
+                .vector_bucket_name(&empty_vector_bucket)
+                .send()
+                .await
+                .expect("DeleteVectorBucket on empty Vector bucket");
+            let deleted_lookup = vectors
+                .get_vector_bucket()
+                .vector_bucket_name(&empty_vector_bucket)
+                .send()
+                .await
+                .expect_err("deleted empty Vector bucket must return 404 NotFoundException");
+            assert_eq!(deleted_lookup.raw_response().map(|r| r.status().as_u16()), Some(404));
+            assert_eq!(deleted_lookup.code(), Some("NotFoundException"));
+
+            // (c) Bidirectional S3 <-> Vector isolation and presigned `s3vectors` routing.
+            let vector_handle = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(Some(Arc::clone(&context)))
+                .resolve_bucket_handle(
+                    crate::app::storage_api::managed::BucketKind::Vector,
+                    &crate::app::storage_api::managed::AccountNamespaceId::try_new(String::new()).expect("account namespace"),
+                    &region,
+                    &crate::app::storage_api::managed::BucketPublicName::try_new(vector_bucket.clone()).expect("public name"),
+                )
+                .await
+                .expect("resolve persisted Vector bucket handle");
+            let internal_storage_bucket = vector_handle.storage_bucket_id().as_str();
+
+            let s3_buckets = s3.list_buckets().send().await.expect("S3 ListBuckets");
+            assert!(s3_buckets.buckets().iter().any(|b| b.name() == Some(bucket.as_str())));
+            assert!(
+                !s3_buckets
+                    .buckets()
+                    .iter()
+                    .any(|b| b.name() == Some(vector_bucket.as_str()) || b.name() == Some(internal_storage_bucket)),
+                "Vector public and internal storage buckets must be hidden from ordinary S3 ListBuckets"
+            );
+
+            let vec_public_head = s3
+                .head_bucket()
+                .bucket(&vector_bucket)
+                .send()
+                .await
+                .expect_err("ordinary S3 HeadBucket on Vector public name must fail");
+            assert_eq!(vec_public_head.raw_response().map(|r| r.status().as_u16()), Some(404));
+
+            let vec_internal_list = s3
+                .list_objects_v2()
+                .bucket(internal_storage_bucket)
+                .send()
+                .await
+                .expect_err("ordinary S3 ListObjectsV2 on Vector storage bucket must fail");
+            assert_eq!(vec_internal_list.raw_response().map(|r| r.status().as_u16()), Some(403));
+            assert_eq!(vec_internal_list.code(), Some("AccessDenied"));
+
+            let vec_internal_put = s3
+                .put_object()
+                .bucket(internal_storage_bucket)
+                .key("probe.bin")
+                .body(ByteStream::from_static(b"forbidden"))
+                .send()
+                .await
+                .expect_err("ordinary S3 PutObject on Vector storage bucket must fail");
+            assert_eq!(vec_internal_put.raw_response().map(|r| r.status().as_u16()), Some(403));
+            assert_eq!(vec_internal_put.code(), Some("AccessDenied"));
+
+            let raw_http = reqwest::Client::builder().no_proxy().build().expect("no-proxy client");
+            let presigned_vector = raw_http
+                .get(format!(
+                    "{endpoint}/tags/object?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={ROOT_AK}%2F20261128%2F{region}%2Fs3vectors%2Faws4_request&X-Amz-Date=20261128T000000Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=00"
+                ))
+                .send()
+                .await
+                .expect("send presigned s3vectors probe");
+            assert_eq!(presigned_vector.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                presigned_vector
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/json")
+            );
+            assert_eq!(
+                presigned_vector
+                    .headers()
+                    .get("x-amzn-errortype")
+                    .and_then(|v| v.to_str().ok()),
+                Some("AccessDeniedException")
+            );
+            assert!(
+                presigned_vector
+                    .headers()
+                    .get("x-amz-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|id| !id.is_empty())
+            );
+
+            // (d) Cleanup Vector index/vectors, verify post-Vector ordinary S3 health, cleanup S3, and shut down cleanly.
+            vectors
+                .delete_vectors()
+                .index_arn(&index_arn)
+                .keys("vec-alpha")
+                .keys("vec-beta")
+                .send()
+                .await
+                .expect("DeleteVectors over production HTTP stack");
+            vectors
+                .delete_index()
+                .index_arn(&index_arn)
+                .send()
+                .await
+                .expect("DeleteIndex over production HTTP stack");
+
+            for (key, payload) in [
+                ("ordinary.txt", b"integrated-s3-payload".as_slice()),
+                ("tags/arn:aws:s3vectors:us-east-1::bucket/probe", b"s3-tags-key".as_slice()),
+            ] {
+                let after = s3
+                    .get_object()
+                    .bucket(&bucket)
+                    .key(key)
+                    .send()
+                    .await
+                    .expect("GetObject after active Vector operations");
+                let after_bytes = after
+                    .body
+                    .collect()
+                    .await
+                    .expect("collect post-vector GetObject")
+                    .into_bytes();
+                assert_eq!(after_bytes.as_ref(), payload);
+            }
+
+            for (key, _) in keys {
+                s3.delete_object()
+                    .bucket(&bucket)
+                    .key(key)
+                    .send()
+                    .await
+                    .expect("cleanup test object");
+            }
+            s3.delete_bucket().bucket(&bucket).send().await.expect("cleanup test bucket");
+
+            shutdown.signal();
+            tokio::time::timeout(Duration::from_secs(5), shutdown.wait_checked())
+                .await
+                .expect("production HTTP listener shutdown deadline")
+                .expect("production HTTP listener clean join");
+        });
     }
 
     mod native_admin_tests {
