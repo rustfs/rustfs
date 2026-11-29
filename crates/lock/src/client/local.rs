@@ -22,9 +22,8 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{
-    CACHE_FENCE_SHARD_COUNT, CacheFenceStamp, FastLockGuard, GlobalLockManager, LockClient, LockId, LockInfo, LockManager,
-    LockMetadata, LockPriority, LockRequest, LockResponse, LockStats, LockStatus, LockType, Result,
-    types::cache_fence_shard_index,
+    CACHE_FENCE_SHARD_COUNT, CacheFenceStamp, FastLockGuard, GlobalLockManager, LockClient, LockId, LockInfo, LockMetadata,
+    LockPriority, LockRequest, LockResponse, LockStats, LockStatus, LockType, Result, types::cache_fence_shard_index,
 };
 
 /// Default shard count for guard storage (must be power of 2)
@@ -316,10 +315,11 @@ impl LocalClient {
         };
         let reclaim_elapsed = started.elapsed();
 
+        let owner_arc: Arc<str> = Arc::from(request.owner.as_str());
         let build_lock_request = |acquire_timeout| match request.lock_type {
-            LockType::Exclusive => crate::ObjectLockRequest::new_write(request.resource.clone(), request.owner.clone())
+            LockType::Exclusive => crate::ObjectLockRequest::new_write(request.resource.clone(), owner_arc.clone())
                 .with_acquire_timeout(acquire_timeout),
-            LockType::Shared => crate::ObjectLockRequest::new_read(request.resource.clone(), request.owner.clone())
+            LockType::Shared => crate::ObjectLockRequest::new_read(request.resource.clone(), owner_arc.clone())
                 .with_acquire_timeout(acquire_timeout),
         };
 
@@ -333,7 +333,8 @@ impl LocalClient {
             // The backend uses its own relative wait; enforce the caller's
             // absolute budget across that entire future as well. Dropping an
             // uncompleted manager acquisition releases its publication ticket.
-            let acquired = match timeout_at(acquire_deadline, lock_manager.acquire_lock(build_lock_request(remaining))).await {
+            let acquired = match timeout_at(acquire_deadline, lock_manager.acquire_lock_fast(build_lock_request(remaining))).await
+            {
                 Ok(acquired) => acquired,
                 Err(_) => return Err(LocalAcquireFailure::Timeout),
             };
@@ -789,7 +790,7 @@ impl LockClient for LocalClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GlobalLockManager, LockClient, LockRequest, LockType};
+    use crate::{GlobalLockManager, LockClient, LockManager, LockRequest, LockType};
     use futures::FutureExt;
     use std::task::Poll;
 

@@ -110,8 +110,6 @@ impl FastLockGuard {
             if success {
                 self.released = true;
                 record_lock_held_release(self.mode);
-                // Unregister the guard after successful release
-                shard.unregister_guard(self.guard_id);
                 self.record_physical_release();
             }
             success
@@ -185,14 +183,10 @@ impl Drop for FastLockGuard {
                 }
                 if success {
                     record_lock_held_release(self.mode);
-                }
-                // Always unregister the guard to prevent leaks, regardless of release success
-                shard.unregister_guard(self.guard_id);
-                if success {
                     self.record_physical_release();
                 }
-            } else {
-                // If guard was already released or disabled, just unregister it
+            } else if self.disabled && !self.released {
+                // If guard was disabled and not yet released, unregister it
                 shard.unregister_guard(self.guard_id);
             }
         }
