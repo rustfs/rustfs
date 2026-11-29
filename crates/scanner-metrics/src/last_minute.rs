@@ -111,7 +111,12 @@ impl LastMinuteLatency {
             return;
         }
         if t - self.last_sec >= 60 {
-            self.totals = vec![AccElem::default(); 60];
+            if self.totals.len() == 60 {
+                self.totals.fill(AccElem::default());
+            } else {
+                self.totals.clear();
+                self.totals.resize(60, AccElem::default());
+            }
             self.last_sec = t;
             return;
         }
@@ -235,6 +240,26 @@ mod tests {
             assert_eq!(elem.size, 0);
             assert_eq!(elem.n, 0);
         }
+    }
+
+    #[test]
+    fn test_last_minute_latency_forward_to_large_gap_restores_drained_buffer() {
+        let mut latency = LastMinuteLatency::default();
+        let _ = std::mem::take(&mut latency.totals);
+        assert!(latency.totals.is_empty());
+
+        latency.forward_to(60);
+        assert_eq!(latency.totals.len(), 60);
+
+        let sample = AccElem {
+            total: 5,
+            size: 42,
+            n: 1,
+        };
+        latency.add_all(60, &sample);
+        assert_eq!(latency.totals[0].total, 5);
+        assert_eq!(latency.totals[0].size, 42);
+        assert_eq!(latency.totals[0].n, 1);
     }
 
     #[test]
