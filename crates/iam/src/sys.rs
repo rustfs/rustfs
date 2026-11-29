@@ -585,7 +585,20 @@ impl<T: Store> IamSys<T> {
     pub fn sync_metrics_snapshot(&self) -> IamSyncMetricsSnapshot {
         self.store.sync_metrics_snapshot()
     }
+}
 
+impl IamSys<crate::store::object::ObjectStore> {
+    /// Atomically rebind the IAM storage backend to a successor `ECStore`
+    /// generation after a live pool topology hot-reload.
+    pub fn rebind_store(&self, store: Arc<crate::IamStore>) {
+        self.store.api.rebind_store(store);
+    }
+}
+
+impl<T> IamSys<T>
+where
+    T: Store,
+{
     pub async fn set_policy_plugin_client(client: rustfs_policy::policy::opa::AuthZPlugin) {
         get_policy_plugin_state().store(Arc::new(PolicyPluginState::Ready(client)));
     }

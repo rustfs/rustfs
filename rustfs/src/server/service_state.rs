@@ -23,6 +23,7 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 const SERVICE_STATUS_STARTING: &str = "Starting";
 const SERVICE_STATUS_RUNNING: &str = "Running";
+const SERVICE_STATUS_RELOADING: &str = "Reloading";
 const SERVICE_STATUS_STOPPING: &str = "Stopping";
 const SERVICE_STATUS_STOPPED: &str = "Stopped";
 
@@ -128,6 +129,36 @@ impl ServiceStateManager {
         self.state.load(Ordering::SeqCst)
     }
 
+    /// Notify systemd that a live zero-downtime topology/configuration reload
+    /// has started (`RELOADING=1` + `MONOTONIC_USEC`). Serialized under
+    /// `published_state` so reload notifications never race with `Stopping`.
+    pub fn notify_reloading(&self) {
+        let published_state = match self.published_state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *published_state != Some(ServiceState::Ready) || self.current_state() != ServiceState::Ready {
+            return;
+        }
+        info!(status = SERVICE_STATUS_RELOADING, "RustFS Service is hot-reloading configuration");
+        notify_systemd_reloading();
+    }
+
+    /// Notify systemd that a live reload completed or aborted and the service
+    /// remains ready (`READY=1`). Serialized under `published_state` so reload
+    /// completion never overwrites `Stopping`.
+    pub fn notify_reloaded(&self) {
+        let published_state = match self.published_state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *published_state != Some(ServiceState::Ready) || self.current_state() != ServiceState::Ready {
+            return;
+        }
+        info!(status = SERVICE_STATUS_RUNNING, "RustFS Service completed hot-reload and remains ready");
+        notify_systemd_daemon(ServiceState::Ready);
+    }
+
     fn notify_systemd(&self, state: ServiceState) {
         match state {
             ServiceState::Starting => {
@@ -186,6 +217,43 @@ fn notify_systemd_daemon(state: ServiceState) {
     } else {
         debug!(%status, ?state, "Successfully notified systemd");
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+fn monotonic_clock_usec() -> Option<u128> {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let sec = u128::try_from(ts.tv_sec).ok()?;
+    let nsec = u128::try_from(ts.tv_nsec).ok()?;
+    Some(sec.saturating_mul(1_000_000).saturating_add(nsec / 1_000))
+}
+
+#[cfg(target_os = "linux")]
+fn notify_systemd_reloading() {
+    use libsystemd::daemon::{NotifyState, notify};
+    use tracing::{debug, error};
+
+    let mut states = Vec::with_capacity(3);
+    states.push(NotifyState::Reloading);
+    if let Some(usec) = monotonic_clock_usec() {
+        states.push(NotifyState::Custom(format!("MONOTONIC_USEC={usec}")));
+    }
+    states.push(NotifyState::Status(SERVICE_STATUS_RELOADING.to_string()));
+
+    let result = notify(false, &states);
+    if let Err(e) = result {
+        error!(status = SERVICE_STATUS_RELOADING, "Failed to notify systemd reloading: {}", e);
+    } else {
+        debug!(status = SERVICE_STATUS_RELOADING, "Successfully notified systemd reloading");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn notify_systemd_reloading() {
+    info!(
+        status = SERVICE_STATUS_RELOADING,
+        "Systemd reload notifications are not available on this platform"
+    );
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -254,6 +322,25 @@ mod tests {
         {
             assert_eq!(ShutdownSignal::Sigterm.log_label(), "SIGTERM");
             assert_eq!(ShutdownSignal::Sigint.log_label(), "SIGINT");
+            assert!(monotonic_clock_usec().is_some_and(|usec| usec > 0));
         }
+    }
+
+    #[test]
+    fn reload_notifications_are_ignored_outside_ready_state() {
+        let manager = ServiceStateManager::new();
+        manager.notify_reloading();
+        manager.notify_reloaded();
+        assert_eq!(manager.current_state(), ServiceState::Starting);
+
+        manager.update(ServiceState::Ready);
+        manager.notify_reloading();
+        manager.notify_reloaded();
+        assert_eq!(manager.current_state(), ServiceState::Ready);
+
+        manager.update(ServiceState::Stopping);
+        manager.notify_reloading();
+        manager.notify_reloaded();
+        assert_eq!(manager.current_state(), ServiceState::Stopping);
     }
 }

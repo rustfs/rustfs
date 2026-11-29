@@ -118,6 +118,22 @@ impl ProofVerificationContext {
         }
     }
 
+    /// Atomically replace the active local endpoint set on a committed live
+    /// topology hot-reload so removed pools' endpoints are pruned cleanly.
+    pub(crate) fn replace_topology(&self, candidate: &Self) -> Result<()> {
+        match (self, candidate) {
+            (Self::RpcOnly, Self::RpcOnly) => Ok(()),
+            (Self::Local(existing), Self::Local(next)) => {
+                if !Arc::ptr_eq(existing, next) {
+                    let endpoints = next.endpoints.read().clone();
+                    *existing.endpoints.write() = endpoints;
+                }
+                Ok(())
+            }
+            _ => Err(DiskError::InconsistentDisk),
+        }
+    }
+
     pub(crate) fn validate_endpoint(&self, endpoint: &super::endpoint::Endpoint) -> Result<()> {
         if let Self::Local(authority) = self
             && (!endpoint.is_local || !authority.endpoints.read().contains(endpoint))

@@ -131,7 +131,7 @@ pub(crate) async fn init_startup_runtime_services(
     init_notification_runtime(endpoint_pools, buckets).await?;
     let enable_scanner = init_background_service_runtime(store.clone()).await?;
     init_observability_runtime(store.clone(), ctx.clone()).await;
-    let heartbeat = start_heartbeat_runtime(heartbeat_config.clone(), heartbeat_nodes, &ctx)?;
+    let heartbeat = start_heartbeat_runtime(heartbeat_config.clone(), heartbeat_nodes, store.clone(), &ctx)?;
     let inventory = start_inventory_runtime(heartbeat_config, heartbeat_nodes, inventory_drives, store, &ctx)?;
 
     let table_maintenance = maintenance_config
@@ -174,6 +174,7 @@ where
 fn start_heartbeat_runtime(
     config: Option<HeartbeatConfig>,
     node_count: Option<usize>,
+    store: Arc<ECStore>,
     shutdown: &CancellationToken,
 ) -> Result<Option<HeartbeatRuntime>> {
     let Some(config) = config else {
@@ -182,11 +183,24 @@ fn start_heartbeat_runtime(
     if !config.transport_enabled() {
         return Ok(None);
     }
-    let summary = u16::try_from(node_count.unwrap_or_default())
+    let fallback_nodes = node_count.unwrap_or_default();
+    let initial_summary = u16::try_from(fallback_nodes)
         .ok()
         .and_then(|total| CoarseNodeSummary::new(total, 0, 0).ok())
         .ok_or_else(|| std::io::Error::other("Connect heartbeat node count is outside protocol bounds"))?;
-    spawn_heartbeat_runtime(Some(config), shutdown, move || summary).map_err(startup_heartbeat_error)
+    let dynamic_store = store.dynamic_handle();
+    drop(store);
+    spawn_heartbeat_runtime(Some(config), shutdown, move || {
+        let current_nodes = dynamic_store
+            .current()
+            .active_topology_node_and_drive_counts()
+            .map_or(fallback_nodes, |(nodes, _)| nodes);
+        u16::try_from(current_nodes)
+            .ok()
+            .and_then(|total| CoarseNodeSummary::new(total, 0, 0).ok())
+            .unwrap_or(initial_summary)
+    })
+    .map_err(startup_heartbeat_error)
 }
 
 fn startup_heartbeat_error(error: HeartbeatError) -> std::io::Error {
@@ -203,13 +217,18 @@ fn start_inventory_runtime(
     let Some(config) = config else {
         return Ok(None);
     };
-    let node_count = node_count.unwrap_or_default();
-    let expected_drive_count = expected_drive_count.unwrap_or_default();
+    let fallback_node_count = node_count.unwrap_or_default();
+    let fallback_drive_count = expected_drive_count.unwrap_or_default();
+    let dynamic_store = store.dynamic_handle();
+    drop(store);
     spawn_inventory_runtime(Some(config), InventorySchedule::default(), shutdown, move || {
-        let store = store.clone();
+        let live_store = dynamic_store.current();
         async move {
-            let info = StorageAdminApi::storage_info(store.as_ref()).await;
-            inventory_snapshot(node_count, expected_drive_count, info)
+            let (live_nodes, live_drives) = live_store
+                .active_topology_node_and_drive_counts()
+                .unwrap_or((fallback_node_count, fallback_drive_count));
+            let info = StorageAdminApi::storage_info(live_store.as_ref()).await;
+            inventory_snapshot(live_nodes, live_drives, info)
         }
     })
     .map_err(std::io::Error::other)

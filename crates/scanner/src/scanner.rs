@@ -1134,10 +1134,26 @@ pub async fn init_scanner_with_recovery(
                 "Scanner recovery intent startup discovery failed"
             );
         }
-        return Some(init_data_scanner_task_with_storage(ctx, storeapi, runtime_guard).await);
+        let dynamic_store = storeapi.dynamic_handle();
+        drop(storeapi);
+        return Some(
+            init_data_scanner_task_with_store_provider(
+                ctx,
+                move || {
+                    let current = dynamic_store.current();
+                    let generation = current.topology_generation();
+                    (current, generation)
+                },
+                runtime_guard,
+            )
+            .await,
+        );
     }
+    let dynamic_store = storeapi.dynamic_handle();
+    drop(storeapi);
     Some(tokio::spawn(async move {
-        if let Err(error) = run_scanner_usage_recovery_intents_for_startup(ctx.clone(), storeapi.clone()).await {
+        let initial_store = dynamic_store.current();
+        if let Err(error) = run_scanner_usage_recovery_intents_for_startup(ctx.clone(), initial_store).await {
             warn!(
                 target: "rustfs::scanner",
                 event = EVENT_SCANNER_PERSIST_STATE,
@@ -1148,7 +1164,9 @@ pub async fn init_scanner_with_recovery(
                 "Scanner recovery intent startup discovery failed"
             );
         }
-        if let Err(error) = resume_scanner_cycle_cleanup(ctx, storeapi).await {
+        let cleanup_store = dynamic_store.current();
+        drop(dynamic_store);
+        if let Err(error) = resume_scanner_cycle_cleanup(ctx, cleanup_store).await {
             warn!(
                 target: "rustfs::scanner",
                 event = EVENT_SCANNER_PERSIST_STATE,
@@ -1173,13 +1191,26 @@ where
 async fn init_data_scanner_task_with_storage<S>(
     ctx: CancellationToken,
     storeapi: Arc<S>,
-    mut runtime_guard: ScannerRuntimeGuard,
+    runtime_guard: ScannerRuntimeGuard,
 ) -> tokio::task::JoinHandle<()>
 where
     S: ScannerStorage,
 {
+    init_data_scanner_task_with_store_provider(ctx, move || (storeapi.clone(), 0), runtime_guard).await
+}
+
+async fn init_data_scanner_task_with_store_provider<S, F>(
+    ctx: CancellationToken,
+    store_provider: F,
+    mut runtime_guard: ScannerRuntimeGuard,
+) -> tokio::task::JoinHandle<()>
+where
+    S: ScannerStorage,
+    F: Fn() -> (Arc<S>, u64) + Send + Sync + 'static,
+{
     let startup = runtime_guard.startup_token();
-    let (startup_features, startup_maintenance_generation) = configure_scanner_defaults(&ctx, &storeapi).await;
+    let (startup_store, mut last_topology_generation) = store_provider();
+    let (startup_features, startup_maintenance_generation) = configure_scanner_defaults(&ctx, &startup_store).await;
     // Force init global sleeper so config is read once at startup.
     let _ = &*SCANNER_SLEEPER;
     if let Err(err) = refresh_scanner_runtime_config_from_global() {
@@ -1196,14 +1227,18 @@ where
 
     runtime_guard.mark_initialized();
     let replication_active = startup_features.replication;
+    drop(startup_store);
     let ctx_clone = ctx;
-    let storeapi_clone = storeapi;
     tokio::spawn(async move {
         let _runtime_guard = runtime_guard;
+        let initial_usage_state = {
+            let (startup_probe_store, _) = store_provider();
+            async move { initial_scanner_startup_usage_state(&startup_probe_store, replication_active).await }
+        };
         if !wait_for_scanner_startup(
             startup,
             &ctx_clone,
-            initial_scanner_startup_usage_state(&storeapi_clone, replication_active),
+            initial_usage_state,
             replication_active,
             startup_maintenance_generation.unwrap_or_else(scanner_maintenance_generation),
             randomized_cycle_delay_for,
@@ -1222,11 +1257,16 @@ where
                 break;
             }
 
+            let (cycle_store, topology_generation) = store_provider();
+            if topology_generation != last_topology_generation {
+                last_topology_generation = topology_generation;
+                service_continuation = None;
+            }
             let runtime_generation = scanner_runtime_config_generation();
             let maintenance_generation = scanner_maintenance_generation();
             let run_result = run_data_scanner_with_maintenance_state(
                 ctx_clone.clone(),
-                storeapi_clone.clone(),
+                cycle_store,
                 startup_features,
                 startup_maintenance_generation,
                 startup,

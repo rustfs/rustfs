@@ -260,11 +260,13 @@ pub(crate) fn start_persisted_event_notifier_reconciler(
     store: std::sync::Arc<rustfs_notify::NotifyStore>,
     cancellation: CancellationToken,
 ) -> JoinHandle<()> {
+    let dynamic_store = store.dynamic_handle();
+    drop(store);
     spawn(run_persisted_event_notifier_reconciler(
         cancellation,
         EVENT_NOTIFIER_RECONCILE_INTERVAL,
         move || {
-            let store = store.clone();
+            let store = dynamic_store.current();
             async move { reconcile_event_notifier_from_store(store).await }
         },
     ))

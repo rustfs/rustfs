@@ -208,7 +208,7 @@ pub(crate) mod runtime {
         crate::storage::storage_api::get_global_lock_client()
     }
 
-    pub(crate) fn get_global_lock_clients() -> Option<&'static HashMap<String, Arc<dyn rustfs_lock::client::LockClient>>> {
+    pub(crate) fn get_global_lock_clients() -> Option<Arc<HashMap<String, Arc<dyn rustfs_lock::client::LockClient>>>> {
         crate::storage::storage_api::get_global_lock_clients()
     }
 

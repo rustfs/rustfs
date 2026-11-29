@@ -578,6 +578,9 @@ pub(crate) async fn run_recovery_disposition_maintenance_pass(
 }
 
 pub(crate) async fn run_recovery_disposition_maintenance_loop(api: Arc<ECStore>, cancel_token: CancellationToken) {
+    let instance_ctx = api.ctx.clone();
+    let fallback_api = Arc::downgrade(&api);
+    drop(api);
     let mut interval = tokio::time::interval(RECOVERY_DISPOSITION_MAINTENANCE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut marker = None;
@@ -594,6 +597,9 @@ pub(crate) async fn run_recovery_disposition_maintenance_loop(api: Arc<ECStore>,
         } else if cancel_token.is_cancelled() {
             return;
         }
+        let Some(api) = instance_ctx.live_store().or_else(|| fallback_api.upgrade()) else {
+            return;
+        };
         let now_unix_nanos = match now_unix_nanos() {
             Ok(now) => now,
             Err(_) => {
