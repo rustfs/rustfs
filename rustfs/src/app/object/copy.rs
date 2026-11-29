@@ -2407,8 +2407,8 @@ mod tests {
                     );
                     assert_eq!(
                         std::mem::size_of_val(&probe_fut),
-                        2 * std::mem::size_of::<usize>(),
-                        "execute_copy_object_owned must return a two-word BoxFuture"
+                        std::mem::size_of::<usize>(),
+                        "execute_copy_object_owned must return a single-pointer heap-boxed future"
                     );
                     drop(probe_fut);
 

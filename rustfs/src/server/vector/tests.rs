@@ -187,10 +187,7 @@ async fn production_dispatch_routes_vector_requests_to_vector_gateway() {
     for (name, value) in signed.headers() {
         request = request.header(name, value);
     }
-    let mut request = request
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Full::new(bytes::Bytes::from_static(body)))
-        .unwrap();
+    let mut request = request.body(Full::new(bytes::Bytes::from_static(body))).unwrap();
     request
         .extensions_mut()
         .insert(crate::app::storage_api::vector_usecase::RequestContext::fallback());
