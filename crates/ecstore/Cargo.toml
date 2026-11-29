@@ -138,8 +138,8 @@ rustfs-filemeta.workspace = true
 rustfs-utils = { workspace = true, features = ["full"] }
 rustfs-rio.workspace = true
 rustfs-rio-v2 = { workspace = true, optional = true }
-rustfs-dst-runtime = { git = "https://github.com/rustfs/DST.git", rev = "3bacc22a7a5a2bc32a2cf84515ad31e883cc3b18", default-features = false, optional = true }
-rustfs-dst-faults = { git = "https://github.com/rustfs/DST.git", rev = "3bacc22a7a5a2bc32a2cf84515ad31e883cc3b18", optional = true }
+rustfs-dst-runtime = { workspace = true, optional = true }
+rustfs-dst-faults = { workspace = true, optional = true }
 rustfs-storage-api.workspace = true
 rustfs-config = { workspace = true, features = ["notify", "audit", "server-config-model"] }
 rustfs-concurrency.workspace = true

@@ -502,6 +502,8 @@ impl Disk {
         match self {
             Self::Local(disk) => disk.has_active_multipart_source_matching(upload_path, expected_data_dir, expected_mod_time),
             Self::Remote(_) => false,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => false,
         }
     }
 
@@ -1754,6 +1756,8 @@ impl Disk {
         match self {
             Disk::Local(local_disk) => local_disk.is_faulty(),
             Disk::Remote(remote_disk) => remote_disk.is_faulty(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => false,
         }
     }
 

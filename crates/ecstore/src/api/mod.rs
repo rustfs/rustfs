@@ -852,9 +852,4 @@ pub mod dst {
         rng::{RngSource, SimRng},
     };
     pub use rustfs_heal_contracts::heal_channel::{DriveState, HealOpts, HealScanMode};
-    pub use rustfs_storage_api::{
-        BucketInfo, BucketOperations, BucketOptions, CompletePart, DeleteAccounting, DeleteBucketOptions, DeletedObject,
-        HTTPPreconditions, HTTPRangeSpec, HealOperations, ListOperations, MakeBucketOptions, MultipartOperations, ObjectIO,
-        ObjectOperations, ObjectToDelete,
-    };
 }

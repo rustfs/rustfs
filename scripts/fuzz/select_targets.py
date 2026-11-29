@@ -44,6 +44,12 @@ MAX_BUDGET_SECONDS = 3600
 ALL_TARGETS = (
     "archive_extract",
     "bucket_validation",
+    "fuzz_bitrot_framing",
+    "fuzz_filemeta_decode",
+    "fuzz_iam_policy_eval",
+    "fuzz_kms_envelope",
+    "fuzz_s3_select_sql",
+    "fuzz_s3_sigv4_and_xml",
     "local_metadata",
     "notify_xml",
     "path_containment",
@@ -68,6 +74,19 @@ FULL_TRIGGER_PATTERNS = (
 TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "archive_extract": ("crates/utils/**",),
     "bucket_validation": ("crates/ecstore/**", "crates/utils/**"),
+    "fuzz_bitrot_framing": ("crates/ecstore/**", "crates/utils/**"),
+    "fuzz_filemeta_decode": ("crates/filemeta/**", "crates/utils/**"),
+    "fuzz_iam_policy_eval": ("crates/policy/**", "crates/security-governance/**"),
+    "fuzz_kms_envelope": ("crates/kms/**", "crates/rio/**", "crates/sse/**", "crates/utils/**"),
+    "fuzz_s3_select_sql": ("crates/s3select-api/**", "crates/s3select-query/**"),
+    "fuzz_s3_sigv4_and_xml": (
+        "crates/ecstore/**",
+        "crates/lifecycle/**",
+        "crates/notify/**",
+        "crates/signer/**",
+        "crates/utils/**",
+        "rustfs/src/auth.rs",
+    ),
     "local_metadata": ("crates/filemeta/**", "crates/utils/**"),
     "notify_xml": ("crates/notify/**",),
     "path_containment": ("crates/ecstore/**", "crates/utils/**"),
@@ -340,9 +359,9 @@ class SelectTargetsTests(unittest.TestCase):
     def test_signer_notify_and_auth_paths_select_expected_targets_and_mutants(self) -> None:
         registered = list(ALL_TARGETS)
         for path, expected_targets in (
-            ("crates/signer/src/request_signature_v4.rs", ["sigv4_request"]),
-            ("crates/notify/src/rules/xml_config.rs", ["notify_xml"]),
-            ("rustfs/src/auth.rs", ["sigv4_request"]),
+            ("crates/signer/src/request_signature_v4.rs", ["fuzz_s3_sigv4_and_xml", "sigv4_request"]),
+            ("crates/notify/src/rules/xml_config.rs", ["fuzz_s3_sigv4_and_xml", "notify_xml"]),
+            ("rustfs/src/auth.rs", ["fuzz_s3_sigv4_and_xml", "sigv4_request"]),
         ):
             with self.subTest(path=path):
                 result = select_from_changed_files(
@@ -430,7 +449,7 @@ class SelectTargetsTests(unittest.TestCase):
 
     def test_manifest_matches_selector_and_direct_deps_are_covered(self) -> None:
         registered = load_manifest_targets(ROOT)
-        self.assertEqual(len(registered), 7)
+        self.assertEqual(len(registered), 13)
         manifest = tomllib.loads((ROOT / "fuzz/Cargo.toml").read_text(encoding="utf-8"))
         all_rule_paths = {p for rules in TARGET_PATH_RULES.values() for p in rules}
         for dep in manifest.get("dependencies", {}).values():

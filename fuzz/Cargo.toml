@@ -22,17 +22,16 @@ libfuzzer-sys = "0.4"
 quick-xml = { version = "0.42.0", features = ["serialize", "serde-types", "encoding"] }
 rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"] }
 rustfs-filemeta = { path = "../crates/filemeta" }
-rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "b4ea5ca3638dfbb0e3f34a6db99db534433dfe1b", version = "0.42.0", default-features = false }
-rustfs-kms = { path = "../crates/kms", features = ["fuzzing"] }
+rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"] }
 rustfs-lifecycle = { path = "../crates/lifecycle" }
 rustfs-notify = { path = "../crates/notify" }
 rustfs-policy = { path = "../crates/policy" }
 rustfs-rio = { path = "../crates/rio" }
-rustfs-s3select-api = { path = "../crates/s3select-api" }
-rustfs-s3select-query = { path = "../crates/s3select-query" }
+rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false }
+rustfs-s3select-query = { path = "../crates/s3select-query", default-features = false }
 rustfs-security-governance = { path = "../crates/security-governance" }
 rustfs-signer = { path = "../crates/signer" }
-rustfs-sse = { path = "../crates/sse" }
+rustfs-sse = { path = "../crates/sse", default-features = false }
 rustfs-utils = { path = "../crates/utils", features = ["compress", "path", "http"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"

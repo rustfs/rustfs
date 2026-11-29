@@ -19,7 +19,7 @@
 //! deterministically exercise all 6 fuzzers on stable `cargo test` without
 //! requiring nightly `-Zsanitizer=fuzzer`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::{Arc, OnceLock};
 
@@ -27,15 +27,15 @@ use arbitrary::{Arbitrary, Unstructured};
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use quick_xml::events::Event as XmlEvent;
-use rustfs_ecstore::fuzz_exports::{BitrotReader, BitrotWriter, bitrot_verify};
-use rustfs_filemeta::{ErasureAlgo, ErasureInfo, FileInfo, FileInfoOpts, FileMeta, InlineData, get_file_info};
-use rustfs_gateway_types::{
+use rustfs_ecstore::fuzz_exports::{
+    BitrotReader, BitrotWriter, bitrot_verify,
     cors_tagging::{parse_cors, parse_tagging},
     persistence::{
         PersistedLifecycleExpiration, PersistedObjectLockConfiguration, parse_bucket_encryption, parse_lifecycle_legacy_dates,
         parse_object_lock, parse_public_access_block, parse_replication, parse_versioning, serialize_lifecycle_legacy_dates,
     },
 };
+use rustfs_filemeta::{ErasureAlgo, ErasureInfo, FileInfo, FileInfoOpts, FileMeta, InlineData, get_file_info};
 use rustfs_kms::fuzz_exports::{
     AesCipher, AesDekCrypto, CONTEXT_BINDING_AAD_V1, ChaCha20Cipher, DataKeyEnvelope, DekCrypto, ObjectCipher, context_aad,
     desired_context_binding, envelope_wrap_aad, is_data_key_envelope,
@@ -128,18 +128,18 @@ fn assert_sorts_before_total_order(fm: &FileMeta) {
     for (i, a) in headers.iter().enumerate() {
         assert!(!a.sorts_before(a), "sorts_before must be irreflexive");
         for (j, b) in headers.iter().enumerate() {
-            let ab = a.sorts_before(b);
-            let ba = b.sorts_before(a);
-            if ab {
-                assert!(!ba, "sorts_before antisymmetry violated at ({i}, {j})");
+            let a_before_b = a.sorts_before(b);
+            let b_before_a = b.sorts_before(a);
+            if a_before_b {
+                assert!(!b_before_a, "sorts_before antisymmetry violated at ({i}, {j})");
             }
             if *a == *b {
-                assert!(!ab && !ba, "equal headers must never sort strictly before each other");
+                assert!(!a_before_b && !b_before_a, "equal headers must never sort strictly before each other");
             } else {
-                assert!(ab ^ ba, "distinct FileMetaVersionHeaders must have strict total order");
+                assert!(a_before_b ^ b_before_a, "distinct FileMetaVersionHeaders must have strict total order");
             }
             for (k, c) in headers.iter().enumerate() {
-                if ab && b.sorts_before(c) {
+                if a_before_b && b.sorts_before(c) {
                     assert!(a.sorts_before(c), "sorts_before transitivity violated at ({i}, {j}, {k})");
                 }
             }
@@ -602,7 +602,7 @@ pub fn fuzz_iam_policy_eval(data: &[u8]) {
                 stmts.push(Statement {
                     sid: ID::default(),
                     effect: effect.clone(),
-                    actions: ActionSet(vec![Action::S3Action(s3_act.clone())]),
+                    actions: ActionSet(vec![Action::S3Action(s3_act)]),
                     not_actions: ActionSet(Vec::new()),
                     resources: ResourceSet(vec![res.clone()]),
                     conditions: functions.clone(),
@@ -705,7 +705,7 @@ pub fn fuzz_iam_policy_eval(data: &[u8]) {
             let bp_args = BucketPolicyArgs {
                 account: "alice",
                 groups: &groups,
-                action: args.action.clone(),
+                action: args.action,
                 bucket: "prod-bkt",
                 conditions: &conds,
                 is_owner: false,
@@ -785,7 +785,7 @@ pub fn fuzz_kms_envelope(data: &[u8]) {
         for (k, v) in spec.context_pairs.iter().take(6) {
             meta_map.insert(clamp_utf8(k, 48).to_string(), clamp_utf8(v, 48).to_string());
         }
-        let _ = normalize_encryption_metadata_case(&mut meta_map);
+        let _ = normalize_encryption_metadata_case(&meta_map);
 
         // Permutation invariance of `context_aad` + `AesDekCrypto` AAD binding
         let mut ctx_forward = HashMap::new();
@@ -1083,7 +1083,7 @@ pub fn fuzz_s3_sigv4_and_xml(data: &[u8]) {
             ..Default::default()
         });
         lc.rules[0].noncurrent_version_expiration = spec.noncurrent_keep.map(|keep| {
-            rustfs_gateway_types::persistence::PersistedNoncurrentVersionExpiration {
+            rustfs_ecstore::fuzz_exports::persistence::PersistedNoncurrentVersionExpiration {
                 newer_noncurrent_versions: Some(keep),
                 noncurrent_days: Some(7),
             }
@@ -1268,7 +1268,7 @@ pub fn fuzz_s3_select_sql(data: &[u8]) {
 
     let sql = match spec.query_shape % 5 {
         0 => format!("SELECT * FROM S3Object LIMIT {limit}"),
-        1 => format!("SELECT COUNT(*) FROM S3Object"),
+        1 => "SELECT COUNT(*) FROM S3Object".to_string(),
         2 if is_csv => format!("SELECT name, department FROM S3Object WHERE CAST(age AS INT) >= {min_age} LIMIT {limit}"),
         2 => format!("SELECT s.name FROM S3Object s LIMIT {limit}"),
         3 => "SELECT LOWER('RustFS'), 1 + 2 * 3 FROM S3Object LIMIT 1".to_string(),
@@ -1377,9 +1377,4 @@ pub fn verify_s3_select_dos_guards() {
         parser.parse(&wide_sql).is_err(),
         ">1024 projection columns in S3 Select SQL must be rejected"
     );
-
-    // Unused BTreeMap import guard check for deterministic AAD helper consistency
-    let mut m = BTreeMap::new();
-    m.insert("k", "v");
-    assert_eq!(m.len(), 1);
 }

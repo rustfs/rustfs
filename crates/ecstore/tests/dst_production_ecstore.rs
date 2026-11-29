@@ -20,22 +20,20 @@
 
 #![cfg(feature = "dst")]
 
+mod storage_api;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use http::HeaderMap;
-use rustfs_ecstore::api::{
-    disk::{DiskAPI, ReadOptions, STORAGE_FORMAT_FILE},
-    dst::{
-        BucketOperations, CHECK_PART_FILE_CORRUPT, CHECK_PART_SUCCESS, CrashPoint, CrashSemantics, DstSimSetFixture,
-        HealOperations, HealOpts, HealScanMode, MakeBucketOptions, ObjectIO, ObjectOperations, RngSource, SimRng,
-        dst_object_options, load_format_erasure, make_dst_sim_set_disks,
-    },
-    error::is_err_object_not_found,
-    object::{BLOCK_SIZE_V2, ObjectOptions, PutObjReader},
-};
 use rustfs_filemeta::FileMeta;
 use sha2::{Digest, Sha256};
+use storage_api::dst_production_ecstore::{
+    BLOCK_SIZE_V2, BucketOperations, CHECK_PART_FILE_CORRUPT, CHECK_PART_SUCCESS, CrashPoint, CrashSemantics, DiskAPI,
+    DstSimSetFixture, EcstoreResult, Error as EcstoreError, HealOperations, HealOpts, HealScanMode, MakeBucketOptions, ObjectIO,
+    ObjectOperations, ObjectOptions, PutObjReader, ReadOptions, RngSource, STORAGE_FORMAT_FILE, SimDiskIoTrait, SimRng,
+    dst_object_options, is_err_object_not_found, load_format_erasure, make_dst_sim_set_disks,
+};
 use tokio::io::AsyncReadExt;
 
 fn deterministic_payload(seed: u64, tag: &str, len: usize) -> Vec<u8> {
@@ -57,12 +55,7 @@ fn tail_drained_opts() -> ObjectOptions {
     dst_object_options()
 }
 
-async fn put_bytes(
-    fixture: &DstSimSetFixture,
-    bucket: &str,
-    key: &str,
-    payload: &[u8],
-) -> rustfs_ecstore::api::error::Result<()> {
+async fn put_bytes(fixture: &DstSimSetFixture, bucket: &str, key: &str, payload: &[u8]) -> EcstoreResult<()> {
     let mut reader = PutObjReader::from_vec(payload.to_vec());
     let info = fixture
         .set_disks
@@ -72,17 +65,13 @@ async fn put_bytes(
     Ok(())
 }
 
-async fn get_bytes(fixture: &DstSimSetFixture, bucket: &str, key: &str) -> rustfs_ecstore::api::error::Result<Vec<u8>> {
+async fn get_bytes(fixture: &DstSimSetFixture, bucket: &str, key: &str) -> EcstoreResult<Vec<u8>> {
     let mut reader = fixture
         .set_disks
         .get_object_reader(bucket, key, None, HeaderMap::new(), &ObjectOptions::default())
         .await?;
     let mut buf = Vec::new();
-    reader
-        .stream
-        .read_to_end(&mut buf)
-        .await
-        .map_err(rustfs_ecstore::api::error::Error::from)?;
+    reader.stream.read_to_end(&mut buf).await.map_err(EcstoreError::from)?;
     Ok(buf)
 }
 
@@ -102,7 +91,7 @@ fn find_part1_rel_path(fixture: &DstSimSetFixture, disk_idx: usize, bucket: &str
 // ============================================================================
 #[tokio::test]
 async fn dst_prod_test1_quorum_put_get_delete_offline_and_enospc() {
-    for &seed in &[0xA11CE_0001_u64, 0xA11CE_0002_u64, 0xA11CE_0003_u64] {
+    for &seed in &[0x000A_11CE_0001_u64, 0x000A_11CE_0002_u64, 0x000A_11CE_0003_u64] {
         let fixture = make_dst_sim_set_disks(seed, 4, 2, None)
             .await
             .expect("dst sim 4-drive SetDisks should initialize");
@@ -279,12 +268,12 @@ async fn dst_prod_test2_physical_bitrot_highwayhash_detect_reconstruct_and_heal(
             .expect("put multi-stripe object");
 
         // 1. Pre-fault verification: every drive passes production HighwayHash256S `verify_file`
-        for slot in 0..drives {
-            let fi = fixture.disks[slot]
+        for disk in fixture.disks.iter().take(drives) {
+            let fi = disk
                 .read_version("", bucket, key, "", &ReadOptions::default())
                 .await
                 .expect("read_version on healthy drive");
-            let check = fixture.disks[slot]
+            let check = disk
                 .verify_file(bucket, key, &fi)
                 .await
                 .expect("verify_file on healthy drive");
@@ -350,15 +339,12 @@ async fn dst_prod_test2_physical_bitrot_highwayhash_detect_reconstruct_and_heal(
 
         // 5. Post-heal proof: ALL drives now pass HighwayHash256S `verify_file` (`CHECK_PART_SUCCESS`),
         //    AND taking the untouched drives offline proves the healed shards serve valid data!
-        for slot in 0..drives {
-            let fi = fixture.disks[slot]
+        for (slot, disk) in fixture.disks.iter().enumerate().take(drives) {
+            let fi = disk
                 .read_version("", bucket, key, "", &ReadOptions::default())
                 .await
                 .expect("post-heal read_version");
-            let check = fixture.disks[slot]
-                .verify_file(bucket, key, &fi)
-                .await
-                .expect("post-heal verify_file");
+            let check = disk.verify_file(bucket, key, &fi).await.expect("post-heal verify_file");
             assert_eq!(
                 check.results,
                 vec![CHECK_PART_SUCCESS],
@@ -368,9 +354,9 @@ async fn dst_prod_test2_physical_bitrot_highwayhash_detect_reconstruct_and_heal(
 
         // Take `parity` previously-healthy drives offline so GET is forced to read the healed drives!
         let mut offlined = 0;
-        for slot in 0..drives {
+        for (slot, sim_disk) in fixture.sim_disks.iter().enumerate().take(drives) {
             if !rot_slots.contains(&slot) && offlined < parity {
-                fixture.sim_disks[slot].set_online(false);
+                sim_disk.set_online(false);
                 offlined += 1;
             }
         }
@@ -433,7 +419,7 @@ async fn dst_prod_test3_alice_power_loss_crash_consistency_old_or_new_never_mixe
         // subset & 512B sector-tear reconstruction during power loss, then crash all 4 drives!
         for (slot, sim) in fixture.sim_disks.iter().enumerate() {
             let dirty_tmp = format!(".rustfs.sys/tmp/inflight-unfsynced-{slot}/part.1");
-            rustfs_ecstore::api::dst::DiskIo::write_file(sim.sim(), &dirty_tmp, Bytes::from(vec![0xEE; 16 * 1024 + 333]))
+            SimDiskIoTrait::write_file(sim.sim(), &dirty_tmp, Bytes::from(vec![0xEE; 16 * 1024 + 333]))
                 .await
                 .expect("stage dirty temp file");
         }
@@ -478,9 +464,9 @@ async fn dst_prod_test3_alice_power_loss_crash_consistency_old_or_new_never_mixe
             fixture.crash_and_reboot_all();
 
             // INVARIANT 1: Zero `xl.meta` (`FileMeta`) structural corruption on ANY drive!
-            for slot in 0..4 {
+            for (slot, sim_disk) in fixture.sim_disks.iter().enumerate().take(4) {
                 let xl_rel = format!("{bucket}/{key}/{STORAGE_FORMAT_FILE}");
-                if let Ok(raw) = rustfs_ecstore::api::dst::DiskIo::read_file(fixture.sim_disks[slot].sim(), &xl_rel).await {
+                if let Ok(raw) = SimDiskIoTrait::read_file(sim_disk.sim(), &xl_rel).await {
                     let parsed = FileMeta::load(&raw);
                     assert!(
                         parsed.is_ok(),
@@ -720,13 +706,13 @@ async fn execute_chaos_seed(seed: u64) -> [u8; 32] {
                 final_hasher.update(&bytes);
 
                 // Every drive's xl.meta must parse cleanly, and non-inline parts must pass verify_file!
-                for slot in 0..4 {
-                    let fi = fixture.disks[slot]
+                for disk in fixture.disks.iter().take(4) {
+                    let fi = disk
                         .read_version("", bucket, key, "", &ReadOptions::default())
                         .await
                         .expect("healthy xl.meta on every drive after final heal");
                     if !fi.inline_data() && fi.size > 0 {
-                        let check = fixture.disks[slot]
+                        let check = disk
                             .verify_file(bucket, key, &fi)
                             .await
                             .expect("verify_file after final heal");

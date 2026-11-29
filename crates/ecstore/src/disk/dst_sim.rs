@@ -159,7 +159,6 @@ impl SimBufferedWriter {
             let sim = self.sim.clone();
             let path = self.rel_path.clone();
             let data = Bytes::from(self.buf.clone());
-            self.dirty = false;
             *guard = Some(Box::pin(async move { sim.write_file(&path, data).await }));
         }
         if let Some(fut) = guard.as_mut() {
@@ -168,6 +167,7 @@ impl SimBufferedWriter {
                 Poll::Ready(res) => {
                     *guard = None;
                     res.map_err(sim_to_io_err)?;
+                    self.dirty = false;
                 }
             }
         }
@@ -224,6 +224,7 @@ pub struct DstSimDisk {
     crash_registry: CrashRegistry,
     scanning: Arc<AtomicU32>,
     delete_tx_lock: Arc<tokio::sync::Mutex<()>>,
+    cas_lock: Arc<tokio::sync::Mutex<()>>,
     configured_capacity: Arc<RwLock<Option<u64>>>,
 }
 
@@ -277,6 +278,7 @@ impl DstSimDisk {
             crash_registry,
             scanning: Arc::new(AtomicU32::new(0)),
             delete_tx_lock: Arc::new(tokio::sync::Mutex::new(())),
+            cas_lock: Arc::new(tokio::sync::Mutex::new(())),
             configured_capacity: Arc::new(RwLock::new(None)),
         }
     }
@@ -427,7 +429,7 @@ impl DstSimDisk {
 
     fn delete_tx_path(volume: &str, tx: Uuid) -> Result<String> {
         let vol = clean_rel(volume);
-        if vol.is_empty() || vol.contains("..") {
+        if vol.is_empty() || vol.split('/').any(|seg| seg == "..") {
             return Err(DiskError::InvalidPath);
         }
         Ok(format!("{DST_DELETE_TX_DIR}/{vol}/{tx}.json"))
@@ -831,7 +833,7 @@ impl DiskAPI for DstSimDisk {
     async fn make_volume(&self, volume: &str) -> Result<()> {
         self.ensure_online()?;
         let vol = clean_rel(volume);
-        if vol.is_empty() || vol.contains("..") {
+        if vol.is_empty() || vol.split('/').any(|seg| seg == "..") {
             return Err(DiskError::InvalidPath);
         }
         if self.sim.stat(vol).await.is_ok() {
@@ -1873,6 +1875,7 @@ impl DiskAPI for DstSimDisk {
         expected: Option<Bytes>,
         replacement: Option<Bytes>,
     ) -> Result<ConditionalFileUpdate> {
+        let _cas_guard = self.cas_lock.lock().await;
         self.ensure_online()?;
         self.ensure_volume_exists(volume).await?;
         let rel = join_vol_path(volume, path)?;
@@ -1889,10 +1892,13 @@ impl DiskAPI for DstSimDisk {
         match replacement {
             Some(bytes) => self.write_durable_file(&rel, bytes).await?,
             None => {
-                let _ = self.sim.remove_file(&rel).await;
+                match self.sim.remove_file(&rel).await {
+                    Ok(()) | Err(SimErr::NotFound(_)) => {}
+                    Err(e) => return Err(map_sim_err(e)),
+                }
                 let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
                 if !parent.is_empty() && self.sim.stat(parent).await.is_ok() {
-                    let _ = self.sim.fsync_dir(parent).await;
+                    self.sim.fsync_dir(parent).await.map_err(map_sim_err)?;
                 }
             }
         }
@@ -1993,12 +1999,12 @@ pub async fn make_dst_sim_set_disks(
     // Derive deterministic deployment & drive UUIDs from `seed` so identical seeds
     // yield bit-identical cluster topologies and shard distributions.
     format.id = root_rng.gen_uuid_v4();
-    for slot in 0..drive_count {
+    for slot_id in format.erasure.sets[0].iter_mut().take(drive_count) {
         let mut id = root_rng.gen_uuid_v4();
         if id.is_nil() {
             id = Uuid::from_u128(1);
         }
-        format.erasure.sets[0][slot] = id;
+        *slot_id = id;
     }
 
     let mut sim_disks = Vec::with_capacity(drive_count);
@@ -2071,4 +2077,88 @@ pub async fn make_dst_sim_set_disks(
         crash_registry,
         instance_ctx,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn sim_buffered_writer_retains_dirty_state_after_failed_flush() {
+        let disk = DstSimDisk::new("node0", 0, 0, 0, 0x1234);
+        disk.make_volume("bkt").await.expect("make_volume");
+
+        let mut writer = disk.create_file("", "bkt", "obj.bin", -1).await.expect("create_file");
+        writer.write_all(&[0xAB; 64]).await.expect("buffer write");
+
+        // Cap capacity below buffered payload size so flush fails inside poll_commit with ENOSPC
+        disk.set_capacity_bytes(Some(16));
+        let flush_err = writer.flush().await.expect_err("flush must fail under ENOSPC");
+        assert_eq!(flush_err.kind(), ErrorKind::StorageFull);
+
+        // A subsequent shutdown while still out of space MUST NOT silently report Ok(())
+        let shutdown_err = writer
+            .shutdown()
+            .await
+            .expect_err("shutdown must retry dirty buffer and surface ENOSPC");
+        assert_eq!(shutdown_err.kind(), ErrorKind::StorageFull);
+
+        // Once space is restored, retrying flush/shutdown commits the buffered bytes cleanly
+        disk.set_capacity_bytes(Some(4096));
+        writer.shutdown().await.expect("shutdown should succeed after space recovery");
+        let persisted = disk.read_all("bkt", "obj.bin").await.expect("read_all");
+        assert_eq!(persisted.as_ref(), &[0xAB; 64]);
+    }
+
+    #[tokio::test]
+    async fn compare_and_update_file_serializes_concurrent_cas_racers() {
+        let disk = DstSimDisk::new("node0", 0, 0, 0, 0x5678);
+        disk.make_volume("cas-bkt").await.expect("make_volume");
+        let initial = Bytes::from_static(b"gen-0");
+        assert_eq!(
+            disk.compare_and_update_file("cas-bkt", "state.json", None, Some(initial.clone()))
+                .await
+                .expect("seed cas"),
+            ConditionalFileUpdate::Updated
+        );
+
+        let mut tasks = Vec::new();
+        for idx in 0..16u8 {
+            let d = disk.clone();
+            let exp = initial.clone();
+            let next = Bytes::from(vec![b'g', idx]);
+            tasks.push(tokio::spawn(async move {
+                d.compare_and_update_file("cas-bkt", "state.json", Some(exp), Some(next))
+                    .await
+                    .expect("cas call")
+            }));
+        }
+
+        let mut updated = 0usize;
+        let mut mismatch = 0usize;
+        for t in tasks {
+            match t.await.expect("join") {
+                ConditionalFileUpdate::Updated => updated += 1,
+                ConditionalFileUpdate::Mismatch => mismatch += 1,
+                other => panic!("unexpected CAS outcome: {other:?}"),
+            }
+        }
+        assert_eq!(updated, 1, "strict CAS linearizability allows exactly one winner");
+        assert_eq!(mismatch, 15);
+    }
+
+    #[tokio::test]
+    async fn volume_and_delete_tx_paths_allow_dotdot_substrings_but_reject_parent_segments() {
+        let disk = DstSimDisk::new("node0", 0, 0, 0, 0x9ABC);
+        disk.make_volume("my..valid..vol")
+            .await
+            .expect("volume containing '..' substring should succeed");
+        let tx = Uuid::from_u128(42);
+        assert!(DstSimDisk::delete_tx_path("my..valid..vol", tx).is_ok());
+
+        assert!(matches!(disk.make_volume("..").await, Err(DiskError::InvalidPath)));
+        assert!(matches!(disk.make_volume("a/../b").await, Err(DiskError::InvalidPath)));
+        assert!(matches!(DstSimDisk::delete_tx_path("../escape", tx), Err(DiskError::InvalidPath)));
+    }
 }
