@@ -23,9 +23,9 @@ pub mod tls;
 use crate::Target;
 use crate::arn::TargetID;
 use crate::plugin::PluginEvent;
-use crate::store::{Key, Store, ensure_store_entry_raw_readable};
-use crate::target::QueuedPayload;
+use crate::store::{Key, QueueReadError, Store, read_store_entry};
 use crate::target::TargetDeliverySnapshot;
+use crate::target::{QueueReplay, QueuedPayload, deliver_queued_entry};
 use crate::target::{TargetHealth, TargetHealthReason, TargetHealthState};
 use crate::{StoreError, TargetError};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -633,8 +633,7 @@ where
     (cancel_tx, join)
 }
 
-/// Number of readable entries accumulated before a replay batch is flushed under a single semaphore
-/// permit.
+/// Number of keys accumulated before the worker flushes a replay batch.
 const REPLAY_BATCH_SIZE: usize = 16;
 const REPLAY_STORAGE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const EVENT_TARGET_REPLAY_QUEUE_ENTRY_RETAINED: &str = "target_replay_queue_entry_retained";
@@ -784,36 +783,6 @@ async fn stream_replay_worker<E>(
                 continue;
             }
 
-            match ensure_store_entry_raw_readable(&*store, &key) {
-                Ok(true) => {}
-                Ok(false) => {
-                    deferred.remove(&key);
-                    continue;
-                }
-                Err(error @ (StoreError::Compression(_) | StoreError::Deserialization(_))) => {
-                    deferred.remove(&key);
-                    target.record_final_failure();
-                    hook(ReplayEvent::UnreadableEntry {
-                        error,
-                        key,
-                        target: target.clone(),
-                    })
-                    .await;
-                    continue;
-                }
-                Err(error) => {
-                    let reason = match error {
-                        StoreError::Io(ref source) if source.kind() == std::io::ErrorKind::PermissionDenied => {
-                            "permission_denied"
-                        }
-                        StoreError::Io(_) => "read_io_error",
-                        _ => "store_unavailable",
-                    };
-                    defer_replay_entry(&mut deferred, &key, || target.id(), reason);
-                    continue;
-                }
-            }
-
             batch_keys.push(key);
             // Flush once a full batch has accumulated or the batch has aged past
             // batch_timeout — real size/time-based batching, not once-per-entry.
@@ -910,11 +879,35 @@ where
                 },
             };
 
-            let result = target.send_from_store(key.clone()).await;
+            let result = replay_attempt(store, target.as_ref(), key, retry_count == 0).await;
             drop(permit);
 
             match result {
-                Ok(_) => {
+                Ok(QueueReplay::Missing) => {
+                    deferred.remove(key);
+                    break;
+                }
+                Ok(QueueReplay::ReadError(QueueReadError::Removed(error))) => {
+                    deferred.remove(key);
+                    target.record_final_failure();
+                    hook(ReplayEvent::UnreadableEntry {
+                        error,
+                        key: key.clone(),
+                        target: target.clone(),
+                    })
+                    .await;
+                    break;
+                }
+                Ok(QueueReplay::ReadError(QueueReadError::Retained(error))) => {
+                    let reason = match error {
+                        StoreError::Io(source) if source.kind() == std::io::ErrorKind::PermissionDenied => "permission_denied",
+                        StoreError::Io(_) => "read_io_error",
+                        _ => "store_unavailable",
+                    };
+                    defer_replay_entry(deferred, key, || target.id(), reason);
+                    break;
+                }
+                Ok(QueueReplay::Delivered) => {
                     deferred.remove(key);
                     hook(ReplayEvent::Delivered {
                         key: key.clone(),
@@ -1000,6 +993,28 @@ where
 
     batch_keys.clear();
     cancelled
+}
+
+async fn replay_attempt<E: PluginEvent>(
+    store: &(dyn Store<QueuedPayload, Error = StoreError, Key = Key> + Send),
+    target: &(dyn Target<E> + Send + Sync),
+    key: &Key,
+    first_attempt: bool,
+) -> Result<QueueReplay, TargetError> {
+    if target.replays_queued_payload() {
+        return deliver_queued_entry(target, store, key).await;
+    }
+
+    // Custom senders still own delivery and acknowledgement. Check the raw
+    // entry once before their first attempt, as on the compatibility path.
+    if first_attempt {
+        match read_store_entry(store, key) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(QueueReplay::Missing),
+            Err(error) => return Ok(QueueReplay::ReadError(error)),
+        }
+    }
+    target.send_from_store(key.clone()).await.map(|()| QueueReplay::Delivered)
 }
 
 /// Sleeps the exponential backoff for a retry attempt, with key-derived jitter. Returns `true` if a
@@ -1388,6 +1403,8 @@ mod tests {
             id: TargetID,
             error: Option<Arc<TargetError>>,
             send_calls: Arc<AtomicUsize>,
+            raw_sends: Arc<AtomicUsize>,
+            raw_replay: bool,
             in_flight: Arc<AtomicUsize>,
             max_in_flight: Arc<AtomicUsize>,
             send_gate: Arc<Semaphore>,
@@ -1415,6 +1432,8 @@ mod tests {
                     id: TargetID::new("target-a".to_string(), "nats".to_string()),
                     error: error.map(Arc::new),
                     send_calls: Arc::new(AtomicUsize::new(0)),
+                    raw_sends: Arc::new(AtomicUsize::new(0)),
+                    raw_replay: false,
                     in_flight: Arc::new(AtomicUsize::new(0)),
                     max_in_flight: Arc::new(AtomicUsize::new(0)),
                     send_gate,
@@ -1466,6 +1485,9 @@ mod tests {
         where
             E: PluginEvent,
         {
+            fn replays_queued_payload(&self) -> bool {
+                self.raw_replay
+            }
             fn id(&self) -> TargetID {
                 self.id.clone()
             }
@@ -1476,6 +1498,7 @@ mod tests {
                 Ok(())
             }
             async fn send_raw_from_store(&self, _key: Key, _body: Vec<u8>, _meta: QueuedPayloadMeta) -> Result<(), TargetError> {
+                self.raw_sends.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
             async fn send_from_store(&self, key: Key) -> Result<(), TargetError> {
@@ -1536,6 +1559,7 @@ mod tests {
             fail_put_failed_raw: Arc<std::sync::atomic::AtomicBool>,
             fail_del: Arc<std::sync::atomic::AtomicBool>,
             delete_attempts: Arc<Semaphore>,
+            read_attempts: Arc<AtomicUsize>,
         }
 
         impl Store<QueuedPayload> for FailingFailedStore {
@@ -1561,6 +1585,7 @@ mod tests {
                 self.inner.get_multiple(key)
             }
             fn get_raw(&self, key: &Self::Key) -> Result<Vec<u8>, Self::Error> {
+                self.read_attempts.fetch_add(1, Ordering::SeqCst);
                 self.inner.get_raw(key)
             }
             fn del(&self, key: &Self::Key) -> Result<(), Self::Error> {
@@ -1705,6 +1730,54 @@ mod tests {
             let _ = worker.await;
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn raw_replay_reads_once_and_does_not_count_a_missing_entry_as_delivered() {
+            let dir = tempfile::tempdir().unwrap();
+            let inner = QueueStore::<QueuedPayload>::new_with_compression(dir.path(), 4, ".test", true);
+            inner.open().unwrap();
+            let missing = seed_entry(&inner, "missing");
+            std::fs::remove_file(dir.path().join(missing.to_key_string())).unwrap();
+            let healthy = seed_entry(&inner, "healthy");
+            let store = FailingFailedStore {
+                inner: inner.clone(),
+                fail_put_failed_raw: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                fail_del: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delete_attempts: Arc::new(Semaphore::new(0)),
+                read_attempts: Arc::new(AtomicUsize::new(0)),
+            };
+            let mut target = ProgrammedTarget::new(None, inner.clone());
+            target.raw_replay = true;
+            let target = Arc::new(target);
+            let (delivered_tx, mut delivered_rx) = mpsc::unbounded_channel();
+            let hook: super::super::ReplayHook<String> = Arc::new(move |event| {
+                let delivered_tx = delivered_tx.clone();
+                Box::pin(async move {
+                    if let ReplayEvent::Delivered { key, .. } = event {
+                        delivered_tx.send(key).unwrap();
+                    }
+                })
+            });
+            let (cancel, worker) = super::super::start_replay_worker(
+                Box::new(store.clone()),
+                target.clone(),
+                hook,
+                None,
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+            );
+
+            let delivered = tokio::time::timeout(Duration::from_secs(1), delivered_rx.recv())
+                .await
+                .unwrap();
+            assert_eq!(delivered, Some(healthy));
+            assert_eq!(store.read_attempts.load(Ordering::SeqCst), 2, "one read for each listed key");
+            assert_eq!(target.raw_sends.load(Ordering::SeqCst), 1);
+            assert_eq!(target.send_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(inner.list(), [missing]);
+            cancel.send(()).await.unwrap();
+            worker.await.unwrap();
+        }
+
         #[test]
         fn corrupt_entry_remains_queued_when_cleanup_fails() {
             let dir = tempfile::tempdir().unwrap();
@@ -1719,6 +1792,7 @@ mod tests {
                 fail_put_failed_raw: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fail_del: fail_del.clone(),
                 delete_attempts: Arc::new(Semaphore::new(0)),
+                read_attempts: Arc::new(AtomicUsize::new(0)),
             };
 
             assert!(matches!(
@@ -2117,6 +2191,7 @@ mod tests {
                 fail_put_failed_raw: fail_flag.clone(),
                 fail_del: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 delete_attempts: Arc::new(Semaphore::new(0)),
+                read_attempts: Arc::new(AtomicUsize::new(0)),
             };
             // The target's terminal move writes through the rejecting failed handle, so the injected
             // failure is what the move hits.
@@ -2174,6 +2249,7 @@ mod tests {
                 fail_put_failed_raw: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fail_del: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 delete_attempts: Arc::new(Semaphore::new(0)),
+                read_attempts: Arc::new(AtomicUsize::new(0)),
             };
             let target = Arc::new(ProgrammedTarget::new(
                 Some(TargetError::JetStreamPublish {
@@ -2222,6 +2298,7 @@ mod tests {
                 fail_put_failed_raw: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fail_del: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 delete_attempts: Arc::new(Semaphore::new(0)),
+                read_attempts: Arc::new(AtomicUsize::new(0)),
             };
             let target = Arc::new(ProgrammedTarget::new(
                 Some(TargetError::JetStreamPublish {

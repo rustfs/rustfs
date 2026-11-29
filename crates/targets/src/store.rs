@@ -315,13 +315,22 @@ pub fn ensure_store_entry_raw_readable<T>(
 where
     T: Send + Sync + 'static + Clone + Serialize,
 {
-    read_store_entry(store, key).map(|raw| raw.is_some())
+    read_store_entry(store, key)
+        .map(|raw| raw.is_some())
+        .map_err(|error| match error {
+            QueueReadError::Removed(error) | QueueReadError::Retained(error) => error,
+        })
+}
+
+pub(crate) enum QueueReadError {
+    Removed(StoreError),
+    Retained(StoreError),
 }
 
 pub(crate) fn read_store_entry<T>(
     store: &(dyn Store<T, Error = StoreError, Key = Key> + Send),
     key: &Key,
-) -> Result<Option<Vec<u8>>, StoreError>
+) -> Result<Option<Vec<u8>>, QueueReadError>
 where
     T: Send + Sync + 'static + Clone + Serialize,
 {
@@ -329,10 +338,12 @@ where
         Ok(raw) => Ok(Some(raw)),
         Err(StoreError::NotFound) => Ok(None),
         Err(err @ (StoreError::Compression(_) | StoreError::Deserialization(_))) => match store.del(key) {
-            Ok(()) | Err(StoreError::NotFound) => Err(err),
-            Err(del_err) => Err(StoreError::Internal(format!("Failed to remove unreadable store entry {key}: {del_err}"))),
+            Ok(()) | Err(StoreError::NotFound) => Err(QueueReadError::Removed(err)),
+            Err(del_err) => Err(QueueReadError::Retained(StoreError::Internal(format!(
+                "Failed to remove unreadable store entry {key}: {del_err}"
+            )))),
         },
-        Err(err) => Err(err),
+        Err(err) => Err(QueueReadError::Retained(err)),
     }
 }
 
@@ -1215,13 +1226,14 @@ where
         // single run and after a restart, because it derives purely from the
         // persisted filename rather than from coarse, clock-dependent file
         // mtimes. The full filename is used as a deterministic tie-breaker.
-        let mut entries_vec: Vec<(String, String)> = entries
+        let mut entries_vec: Vec<_> = entries
             .keys()
-            .map(|file_name| (parse_key(file_name).name, file_name.clone()))
+            .map(|file_name| (parse_key(file_name), file_name.clone()))
             .collect();
-        entries_vec.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        drop(entries);
+        entries_vec.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name).then_with(|| a.1.cmp(&b.1)));
 
-        entries_vec.into_iter().map(|(_, file_name)| parse_key(&file_name)).collect()
+        entries_vec.into_iter().map(|(key, _)| key).collect()
     }
 
     fn len(&self) -> usize {
