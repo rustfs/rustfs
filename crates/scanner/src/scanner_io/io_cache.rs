@@ -403,7 +403,7 @@ pub(super) fn source_turn_bucket_observations(
 
 #[async_trait::async_trait]
 impl ScannerIOCache for SetDisks {
-    #[tracing::instrument(skip(self, budget, request, updates))]
+    #[tracing::instrument(level = "trace", skip(self, budget, request, updates))]
     async fn nsscanner_cache_turn(
         self: Arc<Self>,
         ctx: CancellationToken,

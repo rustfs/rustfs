@@ -3936,7 +3936,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         result
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn list_object_parts(
         &self,
         bucket: &str,
@@ -4097,7 +4097,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         Ok(ret)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn list_multipart_uploads(
         &self,
         bucket: &str,
@@ -4362,7 +4362,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         })
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_multipart_info(
         &self,
         bucket: &str,
