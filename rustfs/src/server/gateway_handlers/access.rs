@@ -24,6 +24,7 @@
 
 use crate::app::RequestEnvelope;
 use crate::runtime_sources::ServerContextSlot;
+use crate::server::gateway_stack::EarlyAuthHandoff;
 use crate::storage_api::server::http::access::{
     VerifiedSignature, admit_operation, authorize_bucket_config_mutation as authorize_config_mutation,
     authorize_bucket_tag_deletion as authorize_tag_deletion, resolve_req_info,
@@ -55,6 +56,7 @@ pub(super) fn admit<'a>(
         .is_some_and(|scheme| scheme.family() == SigFamily::V2);
     let operation = context.operation();
     let envelope = RequestEnvelope::from_gateway(context, server_ctx, signature);
+    let early_handoff = context.transport_extensions().get::<EarlyAuthHandoff>().cloned();
     let keystone = context.header_token_principal().map(|_| {
         super::envelope::keystone_identity(context).map(|identity| (identity.credentials().clone(), identity.had_session_token()))
     });
@@ -74,6 +76,12 @@ pub(super) fn admit<'a>(
             info.is_owner = crate::auth::keystone_is_owner(&credentials);
             info.cred = Some(credentials);
             info.keystone_session_present = Some(had_session_token);
+            info
+        } else if let Some(mut info) = early_handoff
+            .as_ref()
+            .and_then(|handoff| handoff.take_caller(Arc::as_ptr(server_ctx) as usize, access_key.as_deref(), &session_token))
+        {
+            info.request_context = envelope.request_context().cloned();
             info
         } else {
             resolve_req_info(server_ctx, access_key.as_deref(), &session_token, envelope.request_context().cloned()).await?
