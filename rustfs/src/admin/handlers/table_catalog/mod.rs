@@ -5143,10 +5143,9 @@ fn snapshot_has_manifest_references(snapshot: &serde_json::Value) -> bool {
         .get("manifests")
         .and_then(serde_json::Value::as_array)
         .is_some_and(|manifests| {
-            !manifests.is_empty()
-                && manifests
-                    .iter()
-                    .all(|manifest| manifest.as_str().is_some_and(|manifest| !manifest.is_empty()))
+            manifests
+                .iter()
+                .all(|manifest| manifest.as_str().is_some_and(|manifest| !manifest.is_empty()))
         })
 }
 
@@ -5160,6 +5159,14 @@ struct SnapshotLiveFiles {
 impl SnapshotLiveFiles {
     fn contains(&self, location: &str) -> bool {
         self.data_files.contains_key(location) || self.delete_files.contains_key(location)
+    }
+
+    fn live_file_count(&self) -> usize {
+        self.data_files.len() + self.delete_files.len()
+    }
+
+    fn live_identity(&self, location: &str) -> Option<&SnapshotFileIdentity> {
+        self.data_files.get(location).or_else(|| self.delete_files.get(location))
     }
 
     fn identity(
@@ -5183,6 +5190,7 @@ struct SnapshotFileChanges {
     deleted_delete_files: BTreeSet<String>,
     existing_files: BTreeSet<String>,
     invalid_existing_files: bool,
+    min_live_data_sequence_number: Option<i64>,
 }
 
 impl SnapshotFileChanges {
@@ -5192,10 +5200,24 @@ impl SnapshotFileChanges {
         current_live_files: &SnapshotLiveFiles,
         partition_spec_id: i32,
     ) {
+        if reference.object_kind == crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile {
+            self.record_live_data_sequence(reference.sequence_number.unwrap_or(0));
+        }
         self.invalid_existing_files |= !current_live_files
             .identity(&reference.location, &reference.object_kind)
             .is_some_and(|identity| identity.matches_existing_reference(&reference, partition_spec_id));
         self.invalid_existing_files |= !self.existing_files.insert(reference.location);
+    }
+
+    fn record_live_data_sequence(&mut self, sequence_number: i64) {
+        self.min_live_data_sequence_number = Some(
+            self.min_live_data_sequence_number
+                .map_or(sequence_number, |current| current.min(sequence_number)),
+        );
+    }
+
+    fn preserves_live_files(&self, parent_live_files: &SnapshotLiveFiles) -> bool {
+        !self.invalid_existing_files && self.existing_files.len() == parent_live_files.live_file_count()
     }
 
     fn has_delete_or_row_level_change(&self) -> bool {
@@ -5213,7 +5235,6 @@ impl SnapshotFileChanges {
 
 struct SnapshotChangeContext<'a> {
     current_live_files: &'a SnapshotLiveFiles,
-    track_existing_files: bool,
     snapshot_id: i64,
     sequence_number: i64,
 }
@@ -5309,7 +5330,6 @@ where
         snapshot,
         SnapshotChangeContext {
             current_live_files: &parent_live_files,
-            track_existing_files: operation == "replace",
             snapshot_id,
             sequence_number,
         },
@@ -5323,41 +5343,76 @@ where
             ));
         }
     }
+    for location in changes.deleted_data_files.iter().chain(changes.deleted_delete_files.iter()) {
+        if changes.existing_files.contains(location) {
+            return Err(s3_error!(InvalidRequest, "snapshot cannot mark the same file as existing and deleted"));
+        }
+    }
 
     match operation {
         "append" => {
-            if changes.has_deleted_files() || !changes.added_delete_files.is_empty() {
+            if !changes.deleted_data_files.is_empty() || !changes.added_delete_files.is_empty() {
                 return Err(s3_error!(InvalidRequest, "append snapshot cannot delete data files or add delete files"));
             }
-        }
-        "overwrite" | "delete" | "replace" => {
-            if parent_snapshot_id.is_none() {
-                return Err(s3_error!(InvalidRequest, "row-level snapshot operation requires a parent snapshot"));
-            }
-            if operation == "replace" && !changes.has_any_change() {
-                if changes.invalid_existing_files
-                    || changes.existing_files.len() != parent_live_files.data_files.len() + parent_live_files.delete_files.len()
-                {
-                    return Err(s3_error!(
-                        InvalidRequest,
-                        "manifest rewrite must preserve the parent snapshot's live files"
-                    ));
-                }
-            } else if operation == "overwrite" {
-                if !changes.has_any_change() {
-                    return Err(s3_error!(InvalidRequest, "overwrite snapshot operation requires changed files"));
-                }
-            } else if !changes.has_delete_or_row_level_change() {
-                return Err(s3_error!(
-                    InvalidRequest,
-                    "row-level snapshot operation requires deleted data files or added delete files"
-                ));
-            }
-            for location in changes.deleted_data_files.iter().chain(changes.deleted_delete_files.iter()) {
-                if !parent_live_files.contains(location) {
+            for location in &changes.deleted_delete_files {
+                if !parent_live_files.delete_files.contains_key(location) {
                     return Err(commit_requirement_failed(
                         "commit requirement failed: deleted file is not in the parent snapshot",
                     ));
+                }
+            }
+            if changes.invalid_existing_files
+                || changes.existing_files.len() + changes.deleted_delete_files.len() != parent_live_files.live_file_count()
+            {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "append snapshot must preserve the parent snapshot's live files"
+                ));
+            }
+            if let Some(min_data_seq) = changes.min_live_data_sequence_number {
+                for location in &changes.deleted_delete_files {
+                    let del_seq = parent_live_files
+                        .delete_files
+                        .get(location)
+                        .and_then(|identity| identity.sequence_number)
+                        .unwrap_or(0);
+                    if del_seq >= min_data_seq {
+                        return Err(s3_error!(InvalidRequest, "append snapshot cannot delete active delete files"));
+                    }
+                }
+            }
+        }
+        "overwrite" | "delete" | "replace" => {
+            if !changes.has_any_change() {
+                if !changes.preserves_live_files(&parent_live_files) {
+                    return Err(if operation == "replace" {
+                        s3_error!(InvalidRequest, "manifest rewrite must preserve the parent snapshot's live files")
+                    } else {
+                        s3_error!(InvalidRequest, "no-op snapshot must preserve the parent snapshot's live files")
+                    });
+                }
+            } else {
+                if changes.invalid_existing_files {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "existing manifest entry must match a live file in the parent snapshot"
+                    ));
+                }
+                if operation == "replace" && !changes.has_deleted_files() {
+                    return Err(s3_error!(InvalidRequest, "replace snapshot operation requires deleted files"));
+                }
+                if operation == "delete" && !changes.has_delete_or_row_level_change() {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "row-level snapshot operation requires deleted data files or added delete files"
+                    ));
+                }
+                for location in changes.deleted_data_files.iter().chain(changes.deleted_delete_files.iter()) {
+                    if !parent_live_files.contains(location) {
+                        return Err(commit_requirement_failed(
+                            "commit requirement failed: deleted file is not in the parent snapshot",
+                        ));
+                    }
                 }
             }
         }
@@ -5467,18 +5522,16 @@ where
             {
                 return Err(s3_error!(InvalidRequest, "inherited manifest must preserve its manifest-list identity"));
             }
-            if context.track_existing_files {
-                for reference in manifest
-                    .references
-                    .into_iter()
-                    .filter(|reference| matches!(reference.entry_status, Some(0 | 1)))
-                {
-                    changes.record_existing_file(
-                        reference,
-                        context.current_live_files,
-                        manifest.location.partition_spec_id.unwrap_or(0),
-                    );
-                }
+            for reference in manifest
+                .references
+                .into_iter()
+                .filter(|reference| matches!(reference.entry_status, Some(0 | 1)))
+            {
+                changes.record_existing_file(
+                    reference,
+                    context.current_live_files,
+                    manifest.location.partition_spec_id.unwrap_or(0),
+                );
             }
             continue;
         }
@@ -5517,41 +5570,57 @@ where
                 return Err(s3_error!(InvalidRequest, "added manifest entry file sequence must match its manifest"));
             }
             if status == 2
-                && context
-                    .current_live_files
-                    .identity(&reference.location, &reference.object_kind)
-                    .is_some_and(|current_identity| {
-                        current_identity.sequence_number != reference.sequence_number
-                            || current_identity.file_sequence_number != reference.file_sequence_number
-                    })
+                && let Some(current_identity) = context.current_live_files.live_identity(&reference.location)
             {
-                return Err(s3_error!(
-                    InvalidRequest,
-                    "deleted manifest entry must preserve the current file sequence"
-                ));
+                if current_identity.content != reference.content {
+                    return Err(s3_error!(InvalidRequest, "deleted manifest entry content must match the parent snapshot"));
+                }
+                if current_identity.sequence_number.unwrap_or(0) != reference.sequence_number.unwrap_or(0)
+                    || current_identity.file_sequence_number.unwrap_or(0) != reference.file_sequence_number.unwrap_or(0)
+                {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "deleted manifest entry must preserve the current file sequence"
+                    ));
+                }
             }
 
             match (status, &reference.object_kind) {
                 (0, _) => {
-                    if context.track_existing_files {
-                        changes.record_existing_file(
-                            reference,
-                            context.current_live_files,
-                            manifest.location.partition_spec_id.unwrap_or(0),
-                        );
-                    }
+                    changes.record_existing_file(
+                        reference,
+                        context.current_live_files,
+                        manifest.location.partition_spec_id.unwrap_or(0),
+                    );
                 }
                 (1, crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile) => {
-                    changes.added_data_files.insert(reference.location);
+                    changes.record_live_data_sequence(reference.sequence_number.unwrap_or(context.sequence_number));
+                    if changes.added_delete_files.contains(&reference.location)
+                        || !changes.added_data_files.insert(reference.location)
+                    {
+                        return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                    }
                 }
                 (1, crate::table_catalog::TableMetadataMaintenanceObjectKind::DeleteFile) => {
-                    changes.added_delete_files.insert(reference.location);
+                    if changes.added_data_files.contains(&reference.location)
+                        || !changes.added_delete_files.insert(reference.location)
+                    {
+                        return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                    }
                 }
                 (2, crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile) => {
-                    changes.deleted_data_files.insert(reference.location);
+                    if changes.deleted_delete_files.contains(&reference.location)
+                        || !changes.deleted_data_files.insert(reference.location)
+                    {
+                        return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                    }
                 }
                 (2, crate::table_catalog::TableMetadataMaintenanceObjectKind::DeleteFile) => {
-                    changes.deleted_delete_files.insert(reference.location);
+                    if changes.deleted_data_files.contains(&reference.location)
+                        || !changes.deleted_delete_files.insert(reference.location)
+                    {
+                        return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                    }
                 }
                 _ => return Err(s3_error!(InvalidRequest, "manifest entry status is unsupported")),
             }
