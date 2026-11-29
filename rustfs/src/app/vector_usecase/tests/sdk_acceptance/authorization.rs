@@ -261,8 +261,7 @@ fn vector_aws_sdk_encrypted_sts_sessions_enforce_current_permissions() {
 
             #[derive(Deserialize)]
             struct AuthenticationError {
-                #[serde(rename = "Code")]
-                code: String,
+                message: String,
             }
             for token in [String::new(), format!("{}x", session.session_token)] {
                 let mut invalid = session.clone();
@@ -274,11 +273,14 @@ fn vector_aws_sdk_encrypted_sts_sessions_enforce_current_permissions() {
                     .send()
                     .await
                     .expect_err("unusable STS token must be refused");
+                assert_eq!(error.code(), Some("InvalidAccessKeyId"));
                 let response = error.raw_response().expect("Gateway authentication response");
                 assert_eq!(response.status().as_u16(), 403);
+                assert_eq!(response.headers().get("content-type"), Some("application/json"));
+                assert_eq!(response.headers().get("x-amzn-errortype"), Some("InvalidAccessKeyId"));
                 let wire: AuthenticationError =
-                    quick_xml::de::from_reader(response.body().bytes().expect("buffered XML refusal")).unwrap();
-                assert_eq!(wire.code, "InvalidAccessKeyId");
+                    serde_json::from_slice(response.body().bytes().expect("buffered REST-JSON refusal")).unwrap();
+                assert_eq!(wire.message, "the request was not authenticated");
                 assert_eq!(snapshot(&fixture, index, true).await, before);
             }
 
