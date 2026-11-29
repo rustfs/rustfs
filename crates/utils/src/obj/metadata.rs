@@ -109,12 +109,12 @@ pub fn extract_user_defined_metadata(metadata: &HashMap<String, String>) -> Hash
         }
 
         // Skip other RustFS headers (x-rustfs-replication-*, etc.)
-        if is_rustfs_header(key) {
+        if lower_key.starts_with("x-rustfs-") || is_rustfs_header(key) {
             continue;
         }
 
         // Skip MinIO headers (compatibility)
-        if is_minio_header(key) {
+        if lower_key.starts_with("x-minio-") || is_minio_header(key) {
             continue;
         }
 
