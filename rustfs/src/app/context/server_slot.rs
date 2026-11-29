@@ -27,24 +27,68 @@
 
 use super::global::{AppContext, get_global_app_context};
 use crate::app::storage_api::context::{BootstrapLocalTarget, ECStore, InstanceContext};
-use std::sync::{Arc, OnceLock};
+use arc_swap::ArcSwapOption;
+use std::sync::Arc;
+
+/// Lock-free, hot-reloadable cache for a server's heal-control topology fingerprint.
+#[derive(Default)]
+pub struct HealTopologyFingerprintCache {
+    value: ArcSwapOption<String>,
+}
+
+impl std::fmt::Debug for HealTopologyFingerprintCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HealTopologyFingerprintCache")
+            .field("initialized", &self.value.load().is_some())
+            .finish()
+    }
+}
+
+impl HealTopologyFingerprintCache {
+    pub fn new() -> Self {
+        Self {
+            value: ArcSwapOption::const_empty(),
+        }
+    }
+
+    pub fn get(&self) -> Option<String> {
+        self.value.load_full().map(|value| (*value).clone())
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.value.load().is_some()
+    }
+
+    /// Initialize once if empty; returns `Err(value)` when already populated.
+    pub fn set(&self, value: String) -> Result<(), String> {
+        let prev = self
+            .value
+            .compare_and_swap(&None::<Arc<String>>, Some(Arc::new(value.clone())));
+        if prev.is_none() { Ok(()) } else { Err(value) }
+    }
+
+    /// Atomically replace the cached fingerprint on live topology hot-reload.
+    pub fn replace(&self, value: String) -> Option<String> {
+        self.value.swap(Some(Arc::new(value))).map(|previous| (*previous).clone())
+    }
+}
 
 /// Late-bound, per-server handle to the application context.
 #[derive(Default)]
 pub struct ServerContextSlot {
-    app_context: OnceLock<Arc<AppContext>>,
+    app_context: ArcSwapOption<AppContext>,
     bootstrap_target: Option<BootstrapLocalTarget>,
     #[cfg(feature = "internode-transport")]
     peer_control: std::sync::Weak<crate::app::storage_api::context::InstalledControlService>,
-    heal_topology_fingerprint: Arc<tokio::sync::OnceCell<String>>,
+    heal_topology_fingerprint: Arc<HealTopologyFingerprintCache>,
 }
 
 // Manual Debug: AppContext is not Debug, so summarize installation state.
 impl std::fmt::Debug for ServerContextSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerContextSlot")
-            .field("app_context_installed", &self.app_context.get().is_some())
-            .field("heal_topology_fingerprint_initialized", &self.heal_topology_fingerprint.get().is_some())
+            .field("app_context_installed", &self.app_context.load().is_some())
+            .field("heal_topology_fingerprint_initialized", &self.heal_topology_fingerprint.is_initialized())
             .finish()
     }
 }
@@ -52,11 +96,11 @@ impl std::fmt::Debug for ServerContextSlot {
 impl ServerContextSlot {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            app_context: OnceLock::new(),
+            app_context: ArcSwapOption::const_empty(),
             bootstrap_target: None,
             #[cfg(feature = "internode-transport")]
             peer_control: std::sync::Weak::new(),
-            heal_topology_fingerprint: Arc::new(tokio::sync::OnceCell::new()),
+            heal_topology_fingerprint: Arc::new(HealTopologyFingerprintCache::new()),
         })
     }
 
@@ -105,9 +149,34 @@ impl ServerContextSlot {
                 "application context does not belong to this server foundation",
             ));
         }
-        self.app_context.set(context).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::AlreadyExists, "server application context is already installed")
-        })
+        let previous = self.app_context.compare_and_swap(&None::<Arc<AppContext>>, Some(context));
+        if previous.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "server application context is already installed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Atomically swap the installed application context for the same server
+    /// foundation during a live zero-downtime topology hot-reload.
+    pub fn swap_app_context(&self, context: Arc<AppContext>) -> std::io::Result<Arc<AppContext>> {
+        if self
+            .bootstrap_target
+            .as_ref()
+            .is_some_and(|target| !target.is_for_store(&context.object_store()))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "hot-reloaded application context does not belong to this server foundation",
+            ));
+        }
+        let current = self.app_context.load_full().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "server application context is not installed yet")
+        })?;
+        self.app_context.store(Some(context));
+        Ok(current)
     }
 
     /// Immutable, restricted startup capability; never resolves an ambient store.
@@ -120,7 +189,7 @@ impl ServerContextSlot {
     /// Request-scoped resolution must use this accessor so an empty slot never
     /// resolves through another server's ambient context.
     pub fn installed_app_context(&self) -> Option<Arc<AppContext>> {
-        self.app_context.get().cloned()
+        self.app_context.load_full()
     }
 
     /// This server's installed object store, if startup has completed.
@@ -142,7 +211,7 @@ impl ServerContextSlot {
         self.app_context().map(|context| context.object_store())
     }
 
-    pub fn heal_topology_fingerprint(&self) -> Arc<tokio::sync::OnceCell<String>> {
+    pub fn heal_topology_fingerprint(&self) -> Arc<HealTopologyFingerprintCache> {
         Arc::clone(&self.heal_topology_fingerprint)
     }
 }

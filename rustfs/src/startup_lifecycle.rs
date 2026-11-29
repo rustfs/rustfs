@@ -236,6 +236,38 @@ pub(crate) async fn run_startup_runtime_lifecycle(
 
     let scanner_cleanup = init_scanner_with_recovery(shutdown_token.clone(), store.clone(), enable_scanner).await;
 
+    #[cfg(unix)]
+    let _sighup_reload_task = {
+        let cancel = shutdown_token.clone();
+        tokio::spawn(async move {
+            let mut stream = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+                Ok(stream) => stream,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "rustfs::main::run",
+                        event = "sighup_listener_init_failed",
+                        component = LOG_COMPONENT_MAIN,
+                        subsystem = LOG_SUBSYSTEM_STARTUP,
+                        error = %err,
+                        "Failed to register SIGHUP zero-downtime reload listener"
+                    );
+                    return;
+                }
+            };
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    maybe_sig = stream.recv() => {
+                        if maybe_sig.is_none() {
+                            break;
+                        }
+                        crate::pool_reload::handle_sighup_hot_reload().await;
+                    }
+                }
+            }
+        })
+    };
+
     let shutdown_signal = wait_for_shutdown().await;
     let (capacity_report, maintenance_result, front_result) = run_startup_shutdown_sequence(
         &state_manager,

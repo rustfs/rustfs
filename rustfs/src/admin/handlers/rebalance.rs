@@ -590,6 +590,15 @@ impl Operation for RebalanceStart {
             return Err(s3_error!(InternalError, "object layer is not initialized"));
         };
 
+        if let Some(mode) = crate::pool_reload::active_maintenance_mode_for_slot(req.envelope().server_context()) {
+            log_rebalance_request_rejected("start", "pool_maintenance_active", &request_id, &actor, &remote_addr);
+            return Err(s3_error!(
+                OperationAborted,
+                "cannot start rebalance while cluster pool maintenance mode ({}) is active",
+                mode.as_str()
+            ));
+        }
+
         if store.pools.len() == 1 {
             log_rebalance_request_rejected("start", "single_pool_not_supported", &request_id, &actor, &remote_addr);
             return Err(s3_error!(NotImplemented));

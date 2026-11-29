@@ -51,6 +51,7 @@ use crate::object_api::ObjectEncryptionResolver;
 use crate::services::event_notification::EventNotifier;
 use crate::services::tier::tier::TierConfigMgr;
 use crate::store::delete_recovery_runtime::DeleteRecoveryHints;
+use arc_swap::ArcSwapOption;
 use rustfs_lock::{GlobalLockManager, get_global_lock_manager};
 use rustfs_s3_types::Region;
 use std::collections::{HashMap, HashSet};
@@ -263,9 +264,17 @@ pub struct InstanceContext {
     deployment_id: OnceLock<Uuid>,
     /// This instance's endpoint topology (Phase 5 Slice 6, backlog#939).
     ///
-    /// Write-once: storage startup publishes the server pools exactly once.
-    /// Replaces the process-global endpoints static.
-    endpoints: OnceLock<EndpointServerPools>,
+    /// Published once during startup via [`Self::set_endpoints`] and atomically
+    /// swapped on live pool topology hot-reload via [`Self::replace_endpoints`].
+    endpoints: ArcSwapOption<EndpointServerPools>,
+    /// Monotonic topology generation counter incremented on each live hot-reload.
+    topology_generation: AtomicU64,
+    /// Set once startup disk format discovery/creation and local disk-ID map
+    /// prewarming have completed (before entering `pool_join_standby`).
+    startup_formats_ready: AtomicBool,
+    /// Instant wakeup notifier for a node waiting in `pool_join_standby` once
+    /// the elected pool writer commits `pool.bin`.
+    pool_join_wakeup: Notify,
     /// Only a complete validated topology may enable native local proof origin.
     multipart_proof_topology: OnceLock<([u8; 32], ProofVerificationContext)>,
     /// This instance's tier configuration manager (Phase 5 Slice 7, backlog#939).
@@ -293,9 +302,9 @@ pub struct InstanceContext {
     /// This instance's bucket bandwidth monitor (Phase 5 Slice 10, backlog#939).
     ///
     /// Set once at startup with the cluster node count (see
-    /// [`InstanceContext::init_bucket_monitor`]); read as `None` until then.
-    /// Replaces the process-global bucket-monitor static.
-    bucket_monitor: OnceLock<Arc<Monitor>>,
+    /// [`InstanceContext::init_bucket_monitor`]) and atomically refreshed when
+    /// cluster membership changes on live topology hot-reload.
+    bucket_monitor: ArcSwapOption<Monitor>,
     /// This instance's background replication stats (Phase 5 Slice 11, backlog#939).
     ///
     /// Async set-once (workers are spawned during init); read as `None` until
@@ -475,13 +484,16 @@ impl InstanceContext {
             region: OnceLock::new(),
             additional_regions: OnceLock::new(),
             deployment_id: OnceLock::new(),
-            endpoints: OnceLock::new(),
+            endpoints: ArcSwapOption::empty(),
+            topology_generation: AtomicU64::new(0),
+            startup_formats_ready: AtomicBool::new(false),
+            pool_join_wakeup: Notify::new(),
             multipart_proof_topology: OnceLock::new(),
             tier_config_mgr: OnceLock::new(),
             event_notifier: OnceLock::new(),
             expiry_state: OnceLock::new(),
             transition_state: OnceLock::new(),
-            bucket_monitor: OnceLock::new(),
+            bucket_monitor: ArcSwapOption::empty(),
             replication_stats: OnceCell::new(),
             replication_pool: OnceCell::new(),
             local_disk_map: Arc::new(RwLock::new(HashMap::new())),
@@ -940,17 +952,59 @@ impl InstanceContext {
 
     /// Set this instance's endpoint topology.
     ///
-    /// Write-once: panics on a second write, preserving the startup fail-fast
-    /// contract of the process global it replaces.
+    /// Write-once during startup: panics on a second write, preserving the
+    /// startup fail-fast contract. Live topology hot-reload uses
+    /// [`Self::replace_endpoints`].
     pub fn set_endpoints(&self, endpoints: EndpointServerPools) {
+        assert!(
+            self.endpoints.load().is_none(),
+            "instance endpoints should be initialized once during storage startup"
+        );
+        self.endpoints.store(Some(Arc::new(endpoints)));
+    }
+
+    /// Atomically replace this instance's endpoint topology during a live
+    /// hot-reload, returning the previous topology if one was set.
+    pub fn replace_endpoints(&self, endpoints: EndpointServerPools) -> Option<EndpointServerPools> {
         self.endpoints
-            .set(endpoints)
-            .expect("instance endpoints should be initialized once during storage startup");
+            .swap(Some(Arc::new(endpoints)))
+            .map(|prev| prev.as_ref().clone())
+    }
+
+    /// Current topology reload generation (0 at initial boot, incremented per hot-reload).
+    pub fn topology_generation(&self) -> u64 {
+        self.topology_generation.load(Ordering::Acquire)
+    }
+
+    /// Increment and return the new topology generation after a live hot-reload commit.
+    pub(crate) fn advance_topology_generation(&self) -> u64 {
+        self.topology_generation.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+    }
+
+    /// Record that local disk formats and disk-ID maps are initialized and ready
+    /// to serve remote I/O during standby pool join.
+    pub(crate) fn mark_startup_formats_ready(&self) {
+        self.startup_formats_ready.store(true, Ordering::Release);
+    }
+
+    /// Whether startup disk format discovery and disk-ID prewarming have completed.
+    pub fn is_startup_formats_ready(&self) -> bool {
+        self.startup_formats_ready.load(Ordering::Acquire)
+    }
+
+    /// Wake a standby joining node immediately after the elected writer commits `pool.bin`.
+    pub fn notify_pool_join_wakeup(&self) {
+        self.pool_join_wakeup.notify_one();
+    }
+
+    /// Wait until notified that `pool.bin` was committed during standby pool join.
+    pub(crate) async fn wait_pool_join_wakeup(&self) {
+        self.pool_join_wakeup.notified().await;
     }
 
     /// This instance's endpoint topology, if it has been set.
     pub fn endpoints(&self) -> Option<EndpointServerPools> {
-        self.endpoints.get().cloned()
+        self.endpoints.load_full().map(|eps| eps.as_ref().clone())
     }
 
     /// Keep one authority identity across complete local registry reinitializations.
@@ -1013,12 +1067,22 @@ impl InstanceContext {
     /// node count. Returns `false` if it was already initialized (the caller
     /// logs; matches the process global's ignore-and-warn behavior).
     pub fn init_bucket_monitor(&self, num_nodes: u64) -> bool {
-        self.bucket_monitor.set(Monitor::new(num_nodes)).is_ok()
+        if self.bucket_monitor.load().is_some() {
+            return false;
+        }
+        self.bucket_monitor.store(Some(Monitor::new(num_nodes)));
+        true
+    }
+
+    /// Atomically replace this instance's bucket bandwidth monitor for a live
+    /// topology reload with an updated node count.
+    pub fn replace_bucket_monitor(&self, num_nodes: u64) {
+        self.bucket_monitor.store(Some(Monitor::new(num_nodes)));
     }
 
     /// This instance's bucket bandwidth monitor, if it has been initialized.
     pub fn bucket_monitor(&self) -> Option<Arc<Monitor>> {
-        self.bucket_monitor.get().cloned()
+        self.bucket_monitor.load_full()
     }
 
     /// This instance's background replication stats, if initialized.
@@ -1089,6 +1153,15 @@ impl InstanceContext {
             .clone()
     }
 
+    /// Rebind this instance's bucket metadata system to a newly hot-reloaded
+    /// `ECStore` generation so metadata reads/writes immediately use the new
+    /// topology without resetting cached entries.
+    pub async fn rebind_bucket_metadata_store(&self, store: Arc<crate::store::ECStore>) {
+        if let Some(sys) = self.bucket_metadata_sys() {
+            sys.write().await.rebind_store(store);
+        }
+    }
+
     /// Remove the `BucketMetadataSys` when its backing `ECStore` is gone.
     ///
     /// Called from `ECStore::drop`. When test fixtures share the bootstrap
@@ -1096,18 +1169,15 @@ impl InstanceContext {
     /// reference cycle; once the store drops the weak is dangling and any
     /// `object_store()` call panics. Clearing the slot here lets the next
     /// fixture install a fresh `BucketMetadataSys` without hitting the stale one.
+    /// When a retired hot-reload `ECStore` drops after `rebind_bucket_metadata_store`
+    /// moved the weak handle onto the successor generation, `is_store_stale()` is
+    /// false and a contended read lock must never clear the live successor.
     pub fn clear_bucket_metadata_sys_if_stale(&self) {
         let mut guard = self.bucket_metadata_sys.lock().expect("bucket_metadata_sys lock poisoned");
         if let Some(sys) = guard.as_ref() {
-            // `read()` may block briefly; the async RwLock is acceptable here
-            // because Drop is sync and the lock is held only long enough to
-            // check the weak reference.
-            let is_stale = {
-                let s = sys.try_read();
-                match s {
-                    Ok(s) => s.is_store_stale(),
-                    Err(_) => true, // contended: treat as stale-safe to clear
-                }
+            let is_stale = match sys.try_read() {
+                Ok(s) => s.is_store_stale(),
+                Err(_) => false,
             };
             if is_stale {
                 *guard = None;
@@ -1209,7 +1279,7 @@ impl std::fmt::Debug for InstanceContext {
             .field("event_notifier_set", &self.event_notifier.get().is_some())
             .field("expiry_state_set", &self.expiry_state.get().is_some())
             .field("transition_state_set", &self.transition_state.get().is_some())
-            .field("bucket_monitor_set", &self.bucket_monitor.get().is_some())
+            .field("bucket_monitor_set", &self.bucket_monitor.load().is_some())
             .field(
                 "bucket_metadata_sys_set",
                 &self.bucket_metadata_sys.lock().map(|g| g.is_some()).unwrap_or(false),

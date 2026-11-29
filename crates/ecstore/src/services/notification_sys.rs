@@ -24,6 +24,7 @@ use crate::layout::endpoints::EndpointServerPools;
 use crate::runtime::sources as runtime_sources;
 use crate::services::metrics_realtime::{CollectMetricsOpts, MetricType};
 use crate::storage_api_contracts::admin::StorageAdminApi;
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use futures::future::join_all;
 use lazy_static::lazy_static;
@@ -202,7 +203,7 @@ const SERVER_INFO_CACHE_MAX_AGE: Duration = Duration::from_secs(60);
 const STORAGE_INFO_CACHE_MAX_AGE: Duration = Duration::from_secs(60);
 
 lazy_static! {
-    pub static ref GLOBAL_NOTIFICATION_SYS: OnceLock<Arc<NotificationSys>> = OnceLock::new();
+    pub static ref GLOBAL_NOTIFICATION_SYS: ArcSwapOption<NotificationSys> = ArcSwapOption::empty();
 }
 
 #[derive(Clone)]
@@ -361,7 +362,32 @@ static ILM_RECOVERY_EXPORT_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabili
 static TRANSITION_TRANSACTION_COMPACTION_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
 static MRF_LIFECYCLE_WRITER_FLEET_PROOF: OnceLock<std::sync::RwLock<FleetCapabilityProofState>> = OnceLock::new();
 static MRF_LIFECYCLE_READER_LOCAL_PROCESS_EPOCH: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4);
-static REMOTE_VERSION_STATE_PROBE_TOPOLOGY: OnceLock<String> = OnceLock::new();
+static REMOTE_VERSION_STATE_PROBE_TOPOLOGY: LazyLock<ArcSwapOption<String>> = LazyLock::new(ArcSwapOption::empty);
+
+fn current_probe_topology() -> Option<Arc<String>> {
+    REMOTE_VERSION_STATE_PROBE_TOPOLOGY.load_full()
+}
+
+fn set_probe_topology_once(topology_fingerprint: String) -> std::result::Result<(), String> {
+    if REMOTE_VERSION_STATE_PROBE_TOPOLOGY.load().is_some() {
+        return Err(topology_fingerprint);
+    }
+    REMOTE_VERSION_STATE_PROBE_TOPOLOGY.store(Some(Arc::new(topology_fingerprint)));
+    Ok(())
+}
+
+/// Atomically replace the active fleet probe topology during a live pool
+/// topology hot-reload, revoking stale generation proofs and waking the probe
+/// loop to re-establish fleet proofs for the new membership immediately.
+pub fn replace_remote_version_state_probe_topology(topology_fingerprint: String) {
+    REMOTE_VERSION_STATE_PROBE_TOPOLOGY.store(Some(Arc::new(topology_fingerprint)));
+    for slot in all_fleet_capability_proof_slots() {
+        let mut state = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.topology_conflict = false;
+        revoke_fleet_capability_proof_state(&mut state);
+    }
+    NOTIFICATION_SYS_PUBLISHED.notify_one();
+}
 /// Signalled once `GLOBAL_NOTIFICATION_SYS` is published so the fleet probe can
 /// run its first real pass without waiting for the bootstrap poll.
 static NOTIFICATION_SYS_PUBLISHED: Notify = Notify::const_new();
@@ -494,11 +520,11 @@ fn publish_fleet_capability_probe_result(
 }
 
 pub(crate) fn acquire_remote_version_state_fleet_proof() -> Option<RemoteVersionStateFleetProofToken> {
-    let expected_topology = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get()?;
+    let expected_topology = current_probe_topology()?;
     let state = remote_version_state_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    acquire_fleet_capability_proof_from(&state, expected_topology, Instant::now()).map(RemoteVersionStateFleetProofToken)
+    acquire_fleet_capability_proof_from(&state, expected_topology.as_str(), Instant::now()).map(RemoteVersionStateFleetProofToken)
 }
 
 pub(crate) fn acquire_remote_version_state_writer_fleet_proof() -> Option<RemoteVersionStateFleetProofToken> {
@@ -531,11 +557,11 @@ pub(crate) fn remote_version_state_fleet_proof_matches(proof: &RemoteVersionStat
 }
 
 pub(crate) fn acquire_transition_transaction_compaction_fleet_proof() -> Option<TransitionTransactionCompactionFleetProofToken> {
-    let expected_topology = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get()?;
+    let expected_topology = current_probe_topology()?;
     let state = transition_transaction_compaction_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let token = acquire_fleet_capability_proof_from(&state, expected_topology, Instant::now())?;
+    let token = acquire_fleet_capability_proof_from(&state, expected_topology.as_str(), Instant::now())?;
     let permit = state.proof.as_ref()?.generation.try_acquire()?;
     Some(TransitionTransactionCompactionFleetProofToken { token, _permit: permit })
 }
@@ -543,14 +569,14 @@ pub(crate) fn acquire_transition_transaction_compaction_fleet_proof() -> Option<
 pub(crate) fn transition_transaction_compaction_fleet_proof_matches(
     proof: &TransitionTransactionCompactionFleetProofToken,
 ) -> bool {
-    let Some(expected_topology) = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get() else {
+    let Some(expected_topology) = current_probe_topology() else {
         return false;
     };
     let state = transition_transaction_compaction_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     proof._permit.generation.is_accepting()
-        && fleet_capability_proof_matches_at(&state, &proof.token, expected_topology, Instant::now())
+        && fleet_capability_proof_matches_at(&state, &proof.token, expected_topology.as_str(), Instant::now())
         && state
             .proof
             .as_ref()
@@ -558,11 +584,11 @@ pub(crate) fn transition_transaction_compaction_fleet_proof_matches(
 }
 
 pub fn acquire_cross_pool_fence_fleet_proof() -> Option<CrossPoolFenceFleetProofToken> {
-    let expected_topology = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get()?;
+    let expected_topology = current_probe_topology()?;
     let state = cross_pool_fence_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    acquire_fleet_capability_proof_from(&state, expected_topology, Instant::now()).map(CrossPoolFenceFleetProofToken)
+    acquire_fleet_capability_proof_from(&state, expected_topology.as_str(), Instant::now()).map(CrossPoolFenceFleetProofToken)
 }
 
 async fn wait_for_fleet_capability_proof(
@@ -603,14 +629,14 @@ pub(crate) async fn wait_for_cross_pool_fence_fleet_proof(rx: CancellationToken)
 }
 
 /// Startup layout identity remains available when peers or the live fleet proof are unavailable.
-pub fn configured_fleet_topology_fingerprint() -> Option<&'static str> {
+pub fn configured_fleet_topology_fingerprint() -> Option<String> {
     let state = cross_pool_fence_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if state.topology_conflict {
         return None;
     }
-    REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get().map(String::as_str)
+    current_probe_topology().map(|topology| topology.as_ref().clone())
 }
 
 pub fn cross_pool_fence_fleet_proof_matches(proof: &CrossPoolFenceFleetProofToken) -> bool {
@@ -618,11 +644,12 @@ pub fn cross_pool_fence_fleet_proof_matches(proof: &CrossPoolFenceFleetProofToke
 }
 
 pub(crate) fn acquire_decommission_target_fence_fleet_proof() -> Option<DecommissionTargetFenceFleetProofToken> {
-    let expected_topology = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get()?;
+    let expected_topology = current_probe_topology()?;
     let state = decommission_target_fence_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    acquire_fleet_capability_proof_from(&state, expected_topology, Instant::now()).map(DecommissionTargetFenceFleetProofToken)
+    acquire_fleet_capability_proof_from(&state, expected_topology.as_str(), Instant::now())
+        .map(DecommissionTargetFenceFleetProofToken)
 }
 
 pub(crate) fn decommission_target_fence_fleet_proof_matches(proof: &DecommissionTargetFenceFleetProofToken) -> bool {
@@ -630,11 +657,11 @@ pub(crate) fn decommission_target_fence_fleet_proof_matches(proof: &Decommission
 }
 
 pub(crate) fn acquire_tier_delete_journal_fleet_proof() -> Option<TierDeleteJournalFleetProofToken> {
-    let expected_topology = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get()?;
+    let expected_topology = current_probe_topology()?;
     let state = tier_delete_journal_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    acquire_tier_delete_journal_fleet_proof_from(&state, expected_topology, Instant::now())
+    acquire_tier_delete_journal_fleet_proof_from(&state, expected_topology.as_str(), Instant::now())
 }
 
 fn acquire_tier_delete_journal_fleet_proof_from(
@@ -648,13 +675,13 @@ fn acquire_tier_delete_journal_fleet_proof_from(
 }
 
 pub(crate) fn tier_delete_journal_fleet_proof_matches(proof: &TierDeleteJournalFleetProofToken) -> bool {
-    let Some(expected_topology) = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get() else {
+    let Some(expected_topology) = current_probe_topology() else {
         return false;
     };
     let state = tier_delete_journal_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    tier_delete_journal_fleet_proof_matches_at(&state, proof, expected_topology, Instant::now())
+    tier_delete_journal_fleet_proof_matches_at(&state, proof, expected_topology.as_str(), Instant::now())
 }
 
 fn tier_delete_journal_fleet_proof_matches_at(
@@ -682,21 +709,21 @@ pub(crate) fn cross_pool_fence_topology_generation(proof: &CrossPoolFenceFleetPr
 /// Acquire one non-cloneable authority that must span the complete reconcile
 /// effect window, including its final strong readback.
 pub async fn acquire_legacy_transition_state_reconcile_fleet_proof() -> Option<LegacyTransitionStateReconcileFleetProofToken> {
-    let expected_topology = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get()?;
+    let expected_topology = current_probe_topology()?;
     let proof = {
         let state = legacy_transition_state_reconcile_fleet_proof_slot()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        acquire_legacy_transition_state_reconcile_fleet_proof_from(&state, expected_topology, Instant::now())?
+        acquire_legacy_transition_state_reconcile_fleet_proof_from(&state, expected_topology.as_str(), Instant::now())?
     };
-    let observed_peer_epochs = observe_legacy_transition_state_reconcile_fleet(expected_topology).await?;
+    let observed_peer_epochs = observe_legacy_transition_state_reconcile_fleet(expected_topology.as_str()).await?;
     let state = legacy_transition_state_reconcile_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     legacy_transition_state_reconcile_fleet_proof_matches_observation_at(
         &state,
         &proof,
-        expected_topology,
+        expected_topology.as_str(),
         &observed_peer_epochs,
         Instant::now(),
     )
@@ -704,7 +731,7 @@ pub async fn acquire_legacy_transition_state_reconcile_fleet_proof() -> Option<L
 }
 
 pub async fn require_restore_copyback_fleet_capability() -> Result<()> {
-    let Some(topology) = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get() else {
+    let Some(topology) = current_probe_topology() else {
         #[cfg(any(test, feature = "test-util"))]
         return Ok(());
         #[cfg(not(any(test, feature = "test-util")))]
@@ -718,7 +745,7 @@ pub async fn require_restore_copyback_fleet_capability() -> Result<()> {
     };
     timeout(
         REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-        notification_sys.probe_restore_copyback_fleet(topology),
+        notification_sys.probe_restore_copyback_fleet(topology.as_str()),
     )
     .await
     .map_err(|_| Error::other("restore copy-back capability fleet probe timed out"))??;
@@ -765,11 +792,11 @@ pub(crate) async fn with_legacy_transition_state_fleet_proof_for_test<F: std::fu
             revoke_fleet_capability_proof(legacy_transition_state_reconcile_fleet_proof_slot());
         }
     }
-    let topology = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get().expect("test store topology");
+    let topology = current_probe_topology().expect("test store topology");
     assert!(
         publish_fleet_capability_probe_result(
             legacy_transition_state_reconcile_fleet_proof_slot(),
-            topology,
+            topology.as_str(),
             Ok(BTreeMap::new()),
             Instant::now(),
         )
@@ -786,14 +813,14 @@ pub(crate) async fn with_legacy_transition_state_fleet_proof_for_test<F: std::fu
 pub async fn legacy_transition_state_reconcile_fleet_proof_matches(
     proof: &LegacyTransitionStateReconcileFleetProofToken,
 ) -> bool {
-    let Some(expected_topology) = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get() else {
+    let Some(expected_topology) = current_probe_topology() else {
         return false;
     };
     legacy_transition_state_reconcile_fleet_proof_matches_with_observer(
         legacy_transition_state_reconcile_fleet_proof_slot(),
         proof,
-        expected_topology,
-        || observe_legacy_transition_state_reconcile_fleet(expected_topology),
+        expected_topology.as_str(),
+        || observe_legacy_transition_state_reconcile_fleet(expected_topology.as_str()),
     )
     .await
 }
@@ -803,26 +830,26 @@ pub async fn legacy_transition_state_reconcile_fleet_proof_matches(
 pub(crate) fn legacy_transition_state_reconcile_fleet_proof_current(
     proof: &LegacyTransitionStateReconcileFleetProofToken,
 ) -> bool {
-    let Some(topology) = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get() else { return false };
+    let Some(topology) = current_probe_topology() else { return false };
     let state = legacy_transition_state_reconcile_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    legacy_transition_state_reconcile_fleet_proof_matches_at(&state, proof, topology, Instant::now())
+    legacy_transition_state_reconcile_fleet_proof_matches_at(&state, proof, topology.as_str(), Instant::now())
 }
 
 pub async fn acquire_ilm_recovery_export_fleet_proof() -> Option<IlmRecoveryExportFleetProofToken> {
-    let expected_topology = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get()?;
+    let expected_topology = current_probe_topology()?;
     let proof = {
         let state = ilm_recovery_export_fleet_proof_slot()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        acquire_ilm_recovery_export_fleet_proof_from(&state, expected_topology, Instant::now())?
+        acquire_ilm_recovery_export_fleet_proof_from(&state, expected_topology.as_str(), Instant::now())?
     };
-    let observed = observe_ilm_recovery_export_fleet(expected_topology).await?;
+    let observed = observe_ilm_recovery_export_fleet(expected_topology.as_str()).await?;
     let state = ilm_recovery_export_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ilm_recovery_export_fleet_proof_matches_observation_at(&state, &proof, expected_topology, &observed, Instant::now())
+    ilm_recovery_export_fleet_proof_matches_observation_at(&state, &proof, expected_topology.as_str(), &observed, Instant::now())
         .then_some(proof)
 }
 
@@ -837,24 +864,24 @@ fn acquire_ilm_recovery_export_fleet_proof_from(
 }
 
 pub async fn ilm_recovery_export_fleet_proof_matches(proof: &IlmRecoveryExportFleetProofToken) -> bool {
-    let Some(expected_topology) = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get() else {
+    let Some(expected_topology) = current_probe_topology() else {
         return false;
     };
     {
         let state = ilm_recovery_export_fleet_proof_slot()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !ilm_recovery_export_fleet_proof_matches_at(&state, proof, expected_topology, Instant::now()) {
+        if !ilm_recovery_export_fleet_proof_matches_at(&state, proof, expected_topology.as_str(), Instant::now()) {
             return false;
         }
     }
-    let Some(observed) = observe_ilm_recovery_export_fleet(expected_topology).await else {
+    let Some(observed) = observe_ilm_recovery_export_fleet(expected_topology.as_str()).await else {
         return false;
     };
     let state = ilm_recovery_export_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ilm_recovery_export_fleet_proof_matches_observation_at(&state, proof, expected_topology, &observed, Instant::now())
+    ilm_recovery_export_fleet_proof_matches_observation_at(&state, proof, expected_topology.as_str(), &observed, Instant::now())
 }
 
 pub fn ilm_recovery_export_topology_generation(proof: &IlmRecoveryExportFleetProofToken) -> String {
@@ -996,11 +1023,10 @@ fn stable_tier_delete_journal_topology_generation(topology_fingerprint: &str) ->
 
 #[cfg(any(test, feature = "test-util"))]
 pub(crate) fn install_cross_pool_fence_fleet_proof_for_test() {
-    let topology = REMOTE_VERSION_STATE_PROBE_TOPOLOGY
-        .get()
-        .cloned()
+    let topology = current_probe_topology()
+        .map(|value| value.as_ref().clone())
         .unwrap_or_else(|| "pool-activation-test-topology".to_string());
-    let _ = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.set(topology.clone());
+    let _ = set_probe_topology_once(topology.clone());
     let mut state = cross_pool_fence_fleet_proof_slot()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1250,11 +1276,11 @@ fn fleet_capability_proof_matches(
     slot: &std::sync::RwLock<FleetCapabilityProofState>,
     proof: &FleetCapabilityProofToken,
 ) -> bool {
-    let Some(expected_topology) = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get() else {
+    let Some(expected_topology) = current_probe_topology() else {
         return false;
     };
     let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    fleet_capability_proof_matches_at(&state, proof, expected_topology, Instant::now())
+    fleet_capability_proof_matches_at(&state, proof, expected_topology.as_str(), Instant::now())
 }
 
 fn fleet_capability_proof_matches_at(
@@ -1288,12 +1314,9 @@ impl Drop for RemoteVersionStateFleetProofGuard {
 
 #[cfg(test)]
 pub(crate) fn install_remote_version_state_fleet_proof_for_test(topology_fingerprint: &str) -> RemoteVersionStateFleetProofGuard {
-    match REMOTE_VERSION_STATE_PROBE_TOPOLOGY.set(topology_fingerprint.to_string()) {
+    match set_probe_topology_once(topology_fingerprint.to_string()) {
         Ok(()) => {}
-        Err(_)
-            if REMOTE_VERSION_STATE_PROBE_TOPOLOGY
-                .get()
-                .is_some_and(|current| current == topology_fingerprint) => {}
+        Err(_) if current_probe_topology().is_some_and(|current| current.as_str() == topology_fingerprint) => {}
         Err(_) => panic!("remote version state test topology is already bound to another fingerprint"),
     }
     let peer_epochs = BTreeMap::new();
@@ -1310,10 +1333,9 @@ pub(crate) fn install_remote_version_state_fleet_proof_for_test(topology_fingerp
 
 #[cfg(all(test, feature = "test-util"))]
 pub(crate) fn install_current_remote_version_state_fleet_proof_for_test() -> RemoteVersionStateFleetProofGuard {
-    let topology = REMOTE_VERSION_STATE_PROBE_TOPOLOGY
-        .get()
-        .expect("the test store must bind its fleet topology before installing a writer proof");
-    install_remote_version_state_fleet_proof_for_test(topology)
+    let topology =
+        current_probe_topology().expect("the test store must bind its fleet topology before installing a writer proof");
+    install_remote_version_state_fleet_proof_for_test(topology.as_str())
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -1330,13 +1352,12 @@ impl Drop for TransitionTransactionCompactionFleetProofGuard {
 pub(crate) fn install_transition_transaction_compaction_fleet_proof_for_test(
     topology_fingerprint: &str,
 ) -> TransitionTransactionCompactionFleetProofGuard {
-    let _ = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.set(topology_fingerprint.to_string());
-    let effective_topology = REMOTE_VERSION_STATE_PROBE_TOPOLOGY
-        .get()
-        .expect("transition transaction compaction test topology should be initialized");
+    let _ = set_probe_topology_once(topology_fingerprint.to_string());
+    let effective_topology =
+        current_probe_topology().expect("transition transaction compaction test topology should be initialized");
     if let Some(err) = publish_fleet_capability_probe_result(
         transition_transaction_compaction_fleet_proof_slot(),
-        effective_topology,
+        effective_topology.as_str(),
         Ok(BTreeMap::new()),
         Instant::now(),
     ) {
@@ -1385,7 +1406,7 @@ pub fn mrf_lifecycle_writer_fleet_proof_current(proof: &MrfLifecycleWriterFleetP
     let state = mrf_lifecycle_writer_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, topology, Instant::now())
+    mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, &topology, Instant::now())
 }
 
 fn mrf_lifecycle_writer_fleet_proof_slot() -> &'static std::sync::RwLock<FleetCapabilityProofState> {
@@ -1401,8 +1422,8 @@ pub fn mrf_lifecycle_reader_local_process_epoch() -> Uuid {
 pub async fn acquire_mrf_lifecycle_writer_fleet_proof(local_reader_max_format: u8) -> Option<MrfLifecycleWriterFleetProofToken> {
     let expected_topology = configured_fleet_topology_fingerprint()?;
     let observed_at = Instant::now();
-    let observed = observe_mrf_lifecycle_reader_fleet(expected_topology, local_reader_max_format).await;
-    if publish_fleet_capability_probe_result(mrf_lifecycle_writer_fleet_proof_slot(), expected_topology, observed, observed_at)
+    let observed = observe_mrf_lifecycle_reader_fleet(&expected_topology, local_reader_max_format).await;
+    if publish_fleet_capability_probe_result(mrf_lifecycle_writer_fleet_proof_slot(), &expected_topology, observed, observed_at)
         .is_some()
     {
         return None;
@@ -1410,7 +1431,7 @@ pub async fn acquire_mrf_lifecycle_writer_fleet_proof(local_reader_max_format: u
     let state = mrf_lifecycle_writer_fleet_proof_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    acquire_mrf_lifecycle_writer_fleet_proof_from(&state, expected_topology, local_reader_max_format, Instant::now())
+    acquire_mrf_lifecycle_writer_fleet_proof_from(&state, &expected_topology, local_reader_max_format, Instant::now())
 }
 
 fn acquire_mrf_lifecycle_writer_fleet_proof_from(
@@ -1457,11 +1478,11 @@ pub async fn mrf_lifecycle_writer_fleet_proof_matches(proof: &MrfLifecycleWriter
         let state = mrf_lifecycle_writer_fleet_proof_slot()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, expected_topology, Instant::now()) {
+        if !mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, &expected_topology, Instant::now()) {
             return false;
         }
     }
-    let observed = observe_mrf_lifecycle_reader_fleet(expected_topology, proof.local_reader_max_format).await;
+    let observed = observe_mrf_lifecycle_reader_fleet(&expected_topology, proof.local_reader_max_format).await;
     let mut state = mrf_lifecycle_writer_fleet_proof_slot()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1469,7 +1490,7 @@ pub async fn mrf_lifecycle_writer_fleet_proof_matches(proof: &MrfLifecycleWriter
         revoke_fleet_capability_proof_state(&mut state);
         return false;
     }
-    mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, expected_topology, Instant::now())
+    mrf_lifecycle_writer_fleet_proof_matches_at(&state, proof, &expected_topology, Instant::now())
 }
 
 async fn observe_mrf_lifecycle_reader_fleet(
@@ -1508,8 +1529,8 @@ fn mrf_lifecycle_reader_epoch_map(
 }
 
 pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
-    if REMOTE_VERSION_STATE_PROBE_TOPOLOGY.set(topology_fingerprint.clone()).is_err() {
-        if REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get() != Some(&topology_fingerprint) {
+    if set_probe_topology_once(topology_fingerprint.clone()).is_err() {
+        if current_probe_topology().as_deref().map(String::as_str) != Some(topology_fingerprint.as_str()) {
             for slot in all_fleet_capability_proof_slots() {
                 mark_fleet_capability_topology_conflict(slot);
             }
@@ -1520,6 +1541,12 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
     tokio::spawn(async move {
         let mut notification_sys_unavailable_logged = false;
         loop {
+            let Some(active_topology) = current_probe_topology() else {
+                revoke_all_fleet_capability_proofs();
+                let _ = timeout(REMOTE_VERSION_STATE_PROBE_BOOTSTRAP_INTERVAL, NOTIFICATION_SYS_PUBLISHED.notified()).await;
+                continue;
+            };
+            let topology_fingerprint = active_topology.as_ref();
             let Some(notification_sys) = get_global_notification_sys() else {
                 // Startup publishes the notification system after this probe
                 // is started. Stay failed closed, but retry on the bootstrap
@@ -1543,7 +1570,7 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
             let remote_version_state_probe = async {
                 timeout(
                     REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-                    notification_sys.probe_remote_version_state_fleet(&topology_fingerprint),
+                    notification_sys.probe_remote_version_state_fleet(topology_fingerprint),
                 )
                 .await
                 .unwrap_or_else(|_| Err(Error::other("remote version state fleet capability probe timed out")))
@@ -1551,7 +1578,7 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
             let cross_pool_fence_probe = async {
                 timeout(
                     REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-                    notification_sys.probe_cross_pool_fence_fleet(&topology_fingerprint),
+                    notification_sys.probe_cross_pool_fence_fleet(topology_fingerprint),
                 )
                 .await
                 .unwrap_or_else(|_| Err(Error::other("cross-pool fence fleet capability probe timed out")))
@@ -1559,7 +1586,7 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
             let recovery_export_probe = async {
                 timeout(
                     REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-                    notification_sys.probe_ilm_recovery_export_fleet(&topology_fingerprint),
+                    notification_sys.probe_ilm_recovery_export_fleet(topology_fingerprint),
                 )
                 .await
                 .unwrap_or_else(|_| Err(Error::other("ILM recovery export fleet capability probe timed out")))
@@ -1567,7 +1594,7 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
             let transition_transaction_compaction_probe = async {
                 timeout(
                     REMOTE_VERSION_STATE_PROBE_TIMEOUT,
-                    notification_sys.probe_transition_transaction_compaction_fleet(&topology_fingerprint),
+                    notification_sys.probe_transition_transaction_compaction_fleet(topology_fingerprint),
                 )
                 .await
                 .unwrap_or_else(|_| Err(Error::other("transition transaction compaction fleet capability probe timed out")))
@@ -1712,13 +1739,37 @@ pub fn start_remote_version_state_fleet_probe(topology_fingerprint: String) {
                     "notification capability probe"
                 );
             }
-            sleep(REMOTE_VERSION_STATE_PROBE_INTERVAL).await;
+            let probe_degraded = topology_conflict
+                || decommission_target_fence_fleet_proof_slot()
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .proof
+                    .is_none();
+            let sleep_interval = if probe_degraded {
+                Duration::from_millis(250)
+            } else {
+                REMOTE_VERSION_STATE_PROBE_INTERVAL
+            };
+            let _ = timeout(sleep_interval, NOTIFICATION_SYS_PUBLISHED.notified()).await;
         }
     });
 }
 
+/// Immediately wake the fleet capability probe loop (for example, once all peers
+/// have committed a live pool topology hot-reload).
+pub fn trigger_fleet_capability_probe_refresh() {
+    NOTIFICATION_SYS_PUBLISHED.notify_one();
+}
+
+/// Returns whether this node currently holds a valid fleet capability proof for
+/// cross-pool decommission target fencing on the active topology.
+pub fn has_decommission_target_fence_fleet_proof() -> bool {
+    acquire_decommission_target_fence_fleet_proof().is_some()
+}
+
 pub async fn new_global_notification_sys(eps: EndpointServerPools) -> Result<()> {
-    if GLOBAL_NOTIFICATION_SYS.set(Arc::new(NotificationSys::new(eps).await)).is_ok() {
+    if GLOBAL_NOTIFICATION_SYS.load().is_none() {
+        GLOBAL_NOTIFICATION_SYS.store(Some(Arc::new(NotificationSys::new(eps).await)));
         // `notify_one` stores a permit, so a probe that checks availability
         // just before this publication still wakes without losing the signal.
         NOTIFICATION_SYS_PUBLISHED.notify_one();
@@ -1726,11 +1777,28 @@ pub async fn new_global_notification_sys(eps: EndpointServerPools) -> Result<()>
     Ok(())
 }
 
+/// Atomically replace the global notification system during a live pool
+/// topology hot-reload, optionally updating the active fleet probe topology
+/// fingerprint and waking the fleet capability probe immediately.
+pub async fn replace_global_notification_sys(
+    eps: EndpointServerPools,
+    topology_fingerprint: Option<String>,
+) -> Arc<NotificationSys> {
+    let next = Arc::new(NotificationSys::new(eps).await);
+    GLOBAL_NOTIFICATION_SYS.store(Some(next.clone()));
+    if let Some(fingerprint) = topology_fingerprint {
+        replace_remote_version_state_probe_topology(fingerprint);
+    } else {
+        NOTIFICATION_SYS_PUBLISHED.notify_one();
+    }
+    next
+}
+
 // Owned handle rather than `&'static` (backlog#1052 S3): per-server contexts
 // need to hold their own notification system, which a process-lifetime
 // borrow cannot express.
 pub fn get_global_notification_sys() -> Option<Arc<NotificationSys>> {
-    GLOBAL_NOTIFICATION_SYS.get().cloned()
+    GLOBAL_NOTIFICATION_SYS.load_full()
 }
 
 pub struct NotificationSys {
@@ -4383,7 +4451,7 @@ mod tests {
     /// to publish the notification system.
     #[tokio::test]
     async fn fleet_probe_publishes_promptly_once_the_notification_system_appears() {
-        if REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get().is_some() || GLOBAL_NOTIFICATION_SYS.get().is_some() {
+        if current_probe_topology().is_some() || GLOBAL_NOTIFICATION_SYS.load().is_some() {
             // Process-wide state was bound by another test in this binary. The
             // startup ordering under test needs a fresh process; nextest
             // (the authoritative runner) always provides one.
@@ -4634,7 +4702,8 @@ mod tests {
         use crate::layout::endpoint::Endpoint;
 
         temp_env::async_with_vars([(rustfs_config::ENV_DRIVE_MAX_TIMEOUT_DURATION, Some("60"))], async {
-            let topology = REMOTE_VERSION_STATE_PROBE_TOPOLOGY.get_or_init(|| "mrf-cas-test".to_owned());
+            let _ = set_probe_topology_once("mrf-cas-test".to_owned());
+            let topology = current_probe_topology().expect("mrf-cas-test topology should be initialized");
             let slot = mrf_lifecycle_writer_fleet_proof_slot();
             for cancel_waiter in [true, false] {
                 let root = tempfile::tempdir().expect("isolated CAS fixture");
@@ -4651,11 +4720,11 @@ mod tests {
                     .expect("native CAS publication path");
                 std::fs::write(&path, b"old").expect("old committed file");
                 let peers = BTreeMap::from([("local".to_owned(), Uuid::new_v4())]);
-                assert!(publish_fleet_capability_probe_result(slot, topology, Ok(peers), Instant::now()).is_none());
+                assert!(publish_fleet_capability_probe_result(slot, topology.as_str(), Ok(peers), Instant::now()).is_none());
                 let proof = Arc::new(
                     acquire_mrf_lifecycle_writer_fleet_proof_from(
                         &slot.read().expect("proof state"),
-                        topology,
+                        &topology,
                         2,
                         Instant::now(),
                     )
@@ -4700,7 +4769,7 @@ mod tests {
                 }
                 assert!(weak.upgrade().is_some(), "the native worker still owns the permit");
                 let restarted = BTreeMap::from([("local".to_owned(), Uuid::new_v4())]);
-                assert!(publish_fleet_capability_probe_result(slot, topology, Ok(restarted.clone()), Instant::now()).is_some());
+                assert!(publish_fleet_capability_probe_result(slot, &topology, Ok(restarted.clone()), Instant::now()).is_some());
                 assert_eq!(std::fs::read(&path).expect("old file retained while blocked"), b"old");
                 drop(release_tx);
                 timeout(Duration::from_secs(5), async {
@@ -4711,7 +4780,7 @@ mod tests {
                 .await
                 .expect("native worker drains");
                 assert_eq!(std::fs::read(&path).expect("revoked writer cannot publish"), b"old");
-                assert!(publish_fleet_capability_probe_result(slot, topology, Ok(restarted), Instant::now()).is_none());
+                assert!(publish_fleet_capability_probe_result(slot, &topology, Ok(restarted), Instant::now()).is_none());
                 revoke_fleet_capability_proof(slot);
             }
         })

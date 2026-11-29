@@ -88,6 +88,12 @@ pub const SERVICE_SIGNAL_RELOAD_DYNAMIC: u64 = 2;
 /// config document, so it is not a `ServerConfig` subsystem; it only shares the
 /// reload signal transport.
 pub const KMS_SIGNAL_SUBSYSTEM: &str = "kms";
+/// Dynamic signal subsystem for zero-downtime pool topology maintenance & hot-reload coordination.
+pub const POOL_RELOAD_SIGNAL_SUBSYSTEM: &str = "pool_reload";
+/// Signal variable key identifying the pool reload RPC operation (`probe`, `sync_maintenance`, `prepare`, `commit`, `abort`).
+pub const PEER_REST_POOL_RELOAD_OP: &str = "pool-reload-op";
+/// Signal variable key carrying the JSON request payload for pool reload coordination.
+pub const PEER_REST_POOL_RELOAD_PAYLOAD: &str = "pool-reload-payload";
 const BACKGROUND_HEAL_STATUS_MAX_MESSAGE_SIZE: usize = 64 * 1024;
 const REPLACEMENT_RECOVERY_STATUS_MAX_MESSAGE_SIZE: usize = 64 * 1024;
 const PEER_DRIVE_ADMISSION_MAX_MESSAGE_SIZE: usize = 256 * 1024;
@@ -181,7 +187,10 @@ fn validate_signal_service_protocol(sig: u64, sub_sys: &str, protocol_version: u
     // Subsystems added after a peer was built are rejected by that peer's own
     // subsystem allow-list, which surfaces as an explicit failed signal.
     if sig == SERVICE_SIGNAL_RELOAD_DYNAMIC
-        && matches!(sub_sys, SCANNER_SUB_SYS | HEAL_SUB_SYS | KMS_SIGNAL_SUBSYSTEM)
+        && matches!(
+            sub_sys,
+            SCANNER_SUB_SYS | HEAL_SUB_SYS | KMS_SIGNAL_SUBSYSTEM | POOL_RELOAD_SIGNAL_SUBSYSTEM
+        )
         && protocol_version < rustfs_protos::DYNAMIC_CONFIG_PROTOCOL_VERSION
     {
         return Err(Error::other(format!("peer does not support dynamic {sub_sys} config convergence")));
@@ -2405,11 +2414,33 @@ impl PeerRestClient {
             .map(|response| response.config_fingerprint)
     }
 
+    /// Send an authenticated, body-bound pool topology maintenance / hot-reload
+    /// coordination signal (`probe`, `sync_maintenance`, `prepare`, `commit`, `abort`)
+    /// to this peer and return its optional JSON response payload.
+    pub async fn pool_reload_signal(&self, op: &str, payload_json: &str, dry_run: bool) -> Result<Option<String>> {
+        let mut extra_vars = HashMap::new();
+        extra_vars.insert(PEER_REST_POOL_RELOAD_OP.to_string(), op.to_string());
+        extra_vars.insert(PEER_REST_POOL_RELOAD_PAYLOAD.to_string(), payload_json.to_string());
+        self.signal_service_checked_with_vars(SERVICE_SIGNAL_RELOAD_DYNAMIC, POOL_RELOAD_SIGNAL_SUBSYSTEM, dry_run, extra_vars)
+            .await
+            .map(|response| response.config_fingerprint)
+    }
+
     async fn signal_service_checked(&self, sig: u64, sub_sys: &str, dry_run: bool) -> Result<SignalServiceResponse> {
+        self.signal_service_checked_with_vars(sig, sub_sys, dry_run, HashMap::new())
+            .await
+    }
+
+    async fn signal_service_checked_with_vars(
+        &self,
+        sig: u64,
+        sub_sys: &str,
+        dry_run: bool,
+        mut vars: HashMap<String, String>,
+    ) -> Result<SignalServiceResponse> {
         self.finalize_result(
             async {
                 let mut client = self.get_client().await?;
-                let mut vars = HashMap::new();
                 vars.insert(PEER_RESTSIGNAL.to_string(), sig.to_string());
                 vars.insert(PEER_RESTSUB_SYS.to_string(), sub_sys.to_string());
                 vars.insert(PEER_RESTDRY_RUN.to_string(), dry_run.to_string());

@@ -339,7 +339,7 @@ fn attach_quota_mutation_body_digest<T>(
     let topology = crate::services::notification_sys::configured_fleet_topology_fingerprint()
         .ok_or_else(|| Error::other("quota mutation topology is not initialized or conflicts with startup"))?;
     let body = canonical_body.map_err(|_| Error::other("quota request length cannot be represented"))?;
-    let body = rustfs_protos::canonical_quota_mutation_request_body(topology, &body)
+    let body = rustfs_protos::canonical_quota_mutation_request_body(&topology, &body)
         .map_err(|_| Error::other("quota topology envelope length cannot be represented"))?;
     request.metadata_mut().insert(
         rustfs_protos::QUOTA_MUTATION_TOPOLOGY_HEADER,

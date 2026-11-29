@@ -32,7 +32,7 @@ const EVENT_STORE_FORMAT_RETRY: &str = "store_format_retry";
 const EVENT_ECSTORE_INIT_STATUS: &str = "ecstore_init_status";
 const EVENT_STORE_RPC_SECRET_PREFLIGHT_FAILED: &str = "store_rpc_secret_preflight_failed";
 
-fn pool_first_endpoint_is_local(pool: &crate::layout::endpoints::PoolEndpoints) -> bool {
+pub(super) fn pool_first_endpoint_is_local(pool: &crate::layout::endpoints::PoolEndpoints) -> bool {
     pool.endpoints.as_ref().first().is_some_and(|endpoint| endpoint.is_local)
 }
 
@@ -40,7 +40,7 @@ fn startup_pool_drive_counts(endpoint_pools: &EndpointServerPools) -> Vec<usize>
     endpoint_pools.as_ref().iter().map(|pool| pool.drives_per_set).collect()
 }
 
-fn resolve_startup_pool_defaults(endpoint_pools: &EndpointServerPools) -> Result<Vec<usize>> {
+pub(super) fn resolve_startup_pool_defaults(endpoint_pools: &EndpointServerPools) -> Result<Vec<usize>> {
     resolve_startup_pool_defaults_with(endpoint_pools, ECStore::validate_startup_storage_class)
 }
 
@@ -57,7 +57,7 @@ fn resolve_startup_pool_defaults_with(
 /// resolves. Every remote format read would otherwise fail client-side with
 /// "No valid auth token" and startup would retry for minutes before dying with
 /// a misleading "erasure read quorum" error (issues #4939, #5153).
-fn preflight_startup_rpc_secret(endpoint_pools: &EndpointServerPools) -> Result<()> {
+pub(super) fn preflight_startup_rpc_secret(endpoint_pools: &EndpointServerPools) -> Result<()> {
     preflight_startup_rpc_secret_with(endpoint_pools, try_get_rpc_token)
 }
 
@@ -101,14 +101,14 @@ const LOCAL_DECOMMISSION_WATCHDOG_MAX_RETRY_DELAY: Duration = Duration::from_sec
 const REBALANCE_INITIAL_RESUME_DELAY: Duration = Duration::from_secs(10);
 const REBALANCE_RESUME_RETRY_DELAY: Duration = Duration::from_secs(10);
 
-fn should_retry_format_load(err: &Error) -> bool {
+pub(super) fn should_retry_format_load(err: &Error) -> bool {
     !matches!(
         err,
         Error::CorruptedFormat | Error::UnsupportedSnsdExpansion { .. } | Error::PoolTopologyMismatch { .. }
     )
 }
 
-fn format_load_retry_exhausted(err: &Error, retries: u32) -> bool {
+pub(super) fn format_load_retry_exhausted(err: &Error, retries: u32) -> bool {
     retries >= 10 && !matches!(err, Error::ErasureReadQuorum | Error::FirstDiskWait | Error::NotFirstDisk)
 }
 
@@ -690,6 +690,11 @@ impl ECStore {
         if !instance_ctx.is_dist_erasure().await {
             runtime_sources::record_local_disks(&instance_ctx, local_disks).await;
         }
+        // Populate the local disk-ID lookup map now that all pools have loaded or
+        // created their `format.json`, so standby joining nodes immediately accept
+        // disk-ID-addressed RPCs without missing-disk races during hot-reload.
+        crate::store::peer::prewarm_local_disk_id_map_with_instance_ctx(&instance_ctx).await;
+        instance_ctx.mark_startup_formats_ready();
 
         let deployment_id = deployment_id.ok_or_else(|| Error::other("store init failed: deployment id is not initialized"))?;
         let peer_sys = S3PeerSys::new_with_instance_ctx(&endpoint_pools, instance_ctx.clone());
@@ -728,12 +733,45 @@ impl ECStore {
         }
 
         let wait_sec = 5;
+        let join_wait_timeout = Duration::from_secs(rustfs_utils::get_env_u64("RUSTFS_POOL_JOIN_WAIT_TIMEOUT_SECS", 1800));
+        let join_wait_started = tokio::time::Instant::now();
         let mut exit_count = 0;
         loop {
             if let Err(err) = ec.init(ctx.clone()).await {
+                let bootstrap_pending = err.to_string().contains("pool metadata bootstrap pending");
+                if bootstrap_pending && join_wait_started.elapsed() < join_wait_timeout {
+                    let standby_poll = Duration::from_millis(200);
+                    info!(
+                        event = EVENT_ECSTORE_INIT_STATUS,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                        stage = "pool_join_standby",
+                        retry_delay_ms = standby_poll.as_millis() as u64,
+                        "Waiting in standby for elected pool writer to commit hot-reloaded topology"
+                    );
+                    select! {
+                        _ = ctx.cancelled() => {
+                            return Err(Error::other(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "storage initialization cancelled while awaiting pool topology commit",
+                            )));
+                        }
+                        _ = instance_ctx.wait_pool_join_wakeup() => {}
+                        _ = sleep(standby_poll) => {}
+                    }
+                    continue;
+                }
                 error!("init err: {}", err);
                 error!("retry after  {} second", wait_sec);
-                sleep(Duration::from_secs(wait_sec)).await;
+                select! {
+                    _ = ctx.cancelled() => {
+                        return Err(Error::other(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "storage initialization cancelled",
+                        )));
+                    }
+                    _ = sleep(Duration::from_secs(wait_sec)) => {}
+                }
 
                 if exit_count > 10 {
                     return Err(Error::other("store init failed: init retry budget exhausted"));
@@ -752,7 +790,7 @@ impl ECStore {
         Ok(ec)
     }
 
-    async fn init_pool_metadata_for_startup(self: &Arc<Self>) -> Result<(PoolMeta, PoolMetaReplicaState)> {
+    pub(super) async fn init_pool_metadata_for_startup(self: &Arc<Self>) -> Result<(PoolMeta, PoolMetaReplicaState)> {
         let should_persist_pool_meta = self
             .pools
             .first()

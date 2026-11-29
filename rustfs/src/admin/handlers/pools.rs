@@ -457,6 +457,12 @@ fn operation_to_event(operation: &str) -> &'static str {
         "start decommission" => "start_decommission",
         "cancel decommission" => "cancel_decommission",
         "clear decommission" => "clear_decommission",
+        "load pool maintenance status" => "query_pool_maintenance_status",
+        "enter pool maintenance" => "enter_pool_maintenance",
+        "exit pool maintenance" => "exit_pool_maintenance",
+        "check pool config" => "check_pool_config",
+        "preflight pool reload" => "preflight_pool_reload",
+        "reload pools" => "reload_pools",
         _ => "pool_admin",
     }
 }
@@ -520,6 +526,42 @@ pub fn register_pool_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
         Method::POST,
         format!("{}{}", ADMIN_PREFIX, "/v3/pools/clear").as_str(),
         AdminOperation(&ClearDecommission {}),
+    )?;
+
+    r.insert(
+        Method::GET,
+        format!("{}{}", ADMIN_PREFIX, "/v3/pools/maintenance/status").as_str(),
+        AdminOperation(&MaintenanceStatusPool {}),
+    )?;
+
+    r.insert(
+        Method::POST,
+        format!("{}{}", ADMIN_PREFIX, "/v3/pools/maintenance/enter").as_str(),
+        AdminOperation(&EnterPoolMaintenance {}),
+    )?;
+
+    r.insert(
+        Method::POST,
+        format!("{}{}", ADMIN_PREFIX, "/v3/pools/maintenance/exit").as_str(),
+        AdminOperation(&ExitPoolMaintenance {}),
+    )?;
+
+    r.insert(
+        Method::POST,
+        format!("{}{}", ADMIN_PREFIX, "/v3/pools/config/check").as_str(),
+        AdminOperation(&CheckPoolConfig {}),
+    )?;
+
+    r.insert(
+        Method::POST,
+        format!("{}{}", ADMIN_PREFIX, "/v3/pools/preflight").as_str(),
+        AdminOperation(&PreflightPoolReload {}),
+    )?;
+
+    r.insert(
+        Method::POST,
+        format!("{}{}", ADMIN_PREFIX, "/v3/pools/reload").as_str(),
+        AdminOperation(&ReloadPools {}),
     )?;
 
     Ok(())
@@ -764,6 +806,23 @@ impl Operation for StartDecommission {
         let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(decommission_admin_not_initialized_error_with_audit("start decommission", audit));
         };
+
+        if matches!(
+            crate::pool_reload::active_maintenance_mode_for_slot(req.envelope().server_context()),
+            Some(crate::storage_api::pool_reload::TopologyReloadMode::Expand)
+        ) {
+            log_pool_request_rejected_with_context(
+                "start_decommission",
+                "pool_expansion_maintenance_active",
+                &request_id,
+                &actor,
+                &remote_addr,
+            );
+            return Err(S3Error::with_message(
+                S3ErrorCode::OperationAborted,
+                "Decommission cannot be started while pool expansion maintenance mode is active".to_string(),
+            ));
+        }
 
         let query = parse_mutation_pool_query(req.uri())
             .map_err(|_| pool_admin_query_parse_error_with_audit("start decommission", audit))?;
@@ -1085,18 +1144,300 @@ impl Operation for ClearDecommission {
     }
 }
 
+fn map_pool_reload_error(operation: &str, err: crate::pool_reload::PoolReloadError) -> S3Error {
+    let code = match &err {
+        crate::pool_reload::PoolReloadError::NotInitialized(_) => S3ErrorCode::InternalError,
+        crate::pool_reload::PoolReloadError::InvalidArgument(_) => S3ErrorCode::InvalidArgument,
+        crate::pool_reload::PoolReloadError::Conflict(_) => S3ErrorCode::OperationAborted,
+        crate::pool_reload::PoolReloadError::PreconditionFailed(_) => S3ErrorCode::PreconditionFailed,
+        crate::pool_reload::PoolReloadError::Internal(_) => S3ErrorCode::InternalError,
+    };
+    S3Error::with_message(code, format!("Failed to {operation}: {err}"))
+}
+
+async fn parse_optional_json_body<T>(req: &mut AdminRequest, operation: &str) -> S3Result<T>
+where
+    T: serde::de::DeserializeOwned + Default,
+{
+    let body = req
+        .take_body()
+        .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
+        .await
+        .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("Failed to {operation}: {err}")))?;
+    if body.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(&body).map_err(|err| {
+        S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Failed to {operation}: invalid JSON body: {err}"))
+    })
+}
+
+async fn parse_required_json_body<T>(req: &mut AdminRequest, operation: &str) -> S3Result<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let body = req
+        .take_body()
+        .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
+        .await
+        .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("Failed to {operation}: {err}")))?;
+    if body.is_empty() {
+        return Err(S3Error::with_message(
+            S3ErrorCode::InvalidArgument,
+            format!("Failed to {operation}: request body is required"),
+        ));
+    }
+    serde_json::from_slice(&body).map_err(|err| {
+        S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Failed to {operation}: invalid JSON body: {err}"))
+    })
+}
+
+fn pool_reload_json_response<T: serde::Serialize>(payload: &T, event: &'static str, operation: &str) -> S3Result<AdminResponse> {
+    let data = serde_json::to_vec(payload).map_err(|err| {
+        log_pool_request_failed!(event, "serialize_response_failed", err);
+        S3Error::with_message(S3ErrorCode::InternalError, format!("Failed to {operation}: serialize response failed"))
+    })?;
+    let mut header = HeaderMap::new();
+    header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
+}
+
+pub struct MaintenanceStatusPool {}
+
+#[async_trait::async_trait]
+impl Operation for MaintenanceStatusPool {
+    // GET <endpoint>/<admin-API>/v3/pools/maintenance/status
+    #[tracing::instrument(skip_all)]
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
+            return Err(pool_admin_missing_credentials_error("load pool maintenance status"));
+        }
+
+        authorize_admin_envelope(
+            req.envelope(),
+            vec![
+                Action::AdminAction(AdminAction::ServerInfoAdminAction),
+                Action::AdminAction(AdminAction::DecommissionAdminAction),
+            ],
+        )
+        .await?;
+
+        let status = crate::pool_reload::get_maintenance_status(req.envelope().server_context())
+            .await
+            .map_err(|err| map_pool_reload_error("load pool maintenance status", err))?;
+
+        let resp = pool_reload_json_response(&status, "query_pool_maintenance_status", "load pool maintenance status")?;
+        log_pool_response_emitted!("query_pool_maintenance_status");
+        Ok(resp)
+    }
+}
+
+pub struct EnterPoolMaintenance {}
+
+#[async_trait::async_trait]
+impl Operation for EnterPoolMaintenance {
+    // POST <endpoint>/<admin-API>/v3/pools/maintenance/enter
+    #[tracing::instrument(skip_all)]
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let request_id = admin_request_id(req.headers()).unwrap_or_default().to_string();
+        let remote_addr = admin_remote_addr(&req).unwrap_or_default();
+        let Some(input_cred) = req.credentials() else {
+            return Err(pool_admin_missing_credentials_error_with_request(
+                "enter pool maintenance",
+                &request_id,
+                &remote_addr,
+            ));
+        };
+        let actor = MaskedAccessKey(input_cred.access_key()).to_string();
+
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::DecommissionAdminAction)]).await?;
+
+        let payload: crate::pool_reload::EnterMaintenanceRequest =
+            parse_required_json_body(&mut req, "enter pool maintenance").await?;
+        let status = crate::pool_reload::enter_maintenance(req.envelope().server_context(), payload, actor.clone())
+            .await
+            .map_err(|err| map_pool_reload_error("enter pool maintenance", err))?;
+
+        let resp = pool_reload_json_response(&status, "enter_pool_maintenance", "enter pool maintenance")?;
+        info!(
+            event = EVENT_ADMIN_RESPONSE_EMITTED,
+            component = LOG_COMPONENT_ADMIN_API,
+            subsystem = LOG_SUBSYSTEM_POOL_ADMIN,
+            operation = "enter_pool_maintenance",
+            action = "enter_pool_maintenance",
+            result = "success",
+            request_id = %request_id,
+            actor = %actor,
+            remote_addr = %remote_addr,
+            "admin response emitted"
+        );
+        Ok(resp)
+    }
+}
+
+pub struct ExitPoolMaintenance {}
+
+#[async_trait::async_trait]
+impl Operation for ExitPoolMaintenance {
+    // POST <endpoint>/<admin-API>/v3/pools/maintenance/exit
+    #[tracing::instrument(skip_all)]
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let request_id = admin_request_id(req.headers()).unwrap_or_default().to_string();
+        let remote_addr = admin_remote_addr(&req).unwrap_or_default();
+        let Some(input_cred) = req.credentials() else {
+            return Err(pool_admin_missing_credentials_error_with_request(
+                "exit pool maintenance",
+                &request_id,
+                &remote_addr,
+            ));
+        };
+        let actor = MaskedAccessKey(input_cred.access_key()).to_string();
+
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::DecommissionAdminAction)]).await?;
+
+        let payload: crate::pool_reload::ExitMaintenanceRequest =
+            parse_optional_json_body(&mut req, "exit pool maintenance").await?;
+        let outcome = crate::pool_reload::exit_maintenance(req.envelope().server_context(), payload, actor.clone())
+            .await
+            .map_err(|err| map_pool_reload_error("exit pool maintenance", err))?;
+
+        let resp = pool_reload_json_response(&outcome, "exit_pool_maintenance", "exit pool maintenance")?;
+        info!(
+            event = EVENT_ADMIN_RESPONSE_EMITTED,
+            component = LOG_COMPONENT_ADMIN_API,
+            subsystem = LOG_SUBSYSTEM_POOL_ADMIN,
+            operation = "exit_pool_maintenance",
+            action = "exit_pool_maintenance",
+            result = "success",
+            request_id = %request_id,
+            actor = %actor,
+            remote_addr = %remote_addr,
+            reloaded = outcome.reloaded,
+            aborted = outcome.aborted,
+            "admin response emitted"
+        );
+        Ok(resp)
+    }
+}
+
+pub struct CheckPoolConfig {}
+
+#[async_trait::async_trait]
+impl Operation for CheckPoolConfig {
+    // POST <endpoint>/<admin-API>/v3/pools/config/check
+    #[tracing::instrument(skip_all)]
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
+            return Err(pool_admin_missing_credentials_error("check pool config"));
+        }
+
+        authorize_admin_envelope(
+            req.envelope(),
+            vec![
+                Action::AdminAction(AdminAction::ServerInfoAdminAction),
+                Action::AdminAction(AdminAction::DecommissionAdminAction),
+            ],
+        )
+        .await?;
+
+        let payload: crate::pool_reload::PoolConfigCheckRequest = parse_optional_json_body(&mut req, "check pool config").await?;
+        let report = crate::pool_reload::check_pool_config(req.envelope().server_context(), payload)
+            .await
+            .map_err(|err| map_pool_reload_error("check pool config", err))?;
+
+        let resp = pool_reload_json_response(&report, "check_pool_config", "check pool config")?;
+        log_pool_response_emitted!("check_pool_config");
+        Ok(resp)
+    }
+}
+
+pub struct PreflightPoolReload {}
+
+#[async_trait::async_trait]
+impl Operation for PreflightPoolReload {
+    // POST <endpoint>/<admin-API>/v3/pools/preflight
+    #[tracing::instrument(skip_all)]
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.credentials().is_none() {
+            return Err(pool_admin_missing_credentials_error("preflight pool reload"));
+        }
+
+        authorize_admin_envelope(
+            req.envelope(),
+            vec![
+                Action::AdminAction(AdminAction::ServerInfoAdminAction),
+                Action::AdminAction(AdminAction::DecommissionAdminAction),
+            ],
+        )
+        .await?;
+
+        let payload: crate::pool_reload::PoolPreflightRequest =
+            parse_optional_json_body(&mut req, "preflight pool reload").await?;
+        let report = crate::pool_reload::preflight_pool_reload(req.envelope().server_context(), payload)
+            .await
+            .map_err(|err| map_pool_reload_error("preflight pool reload", err))?;
+
+        let resp = pool_reload_json_response(&report, "preflight_pool_reload", "preflight pool reload")?;
+        log_pool_response_emitted!("preflight_pool_reload");
+        Ok(resp)
+    }
+}
+
+pub struct ReloadPools {}
+
+#[async_trait::async_trait]
+impl Operation for ReloadPools {
+    // POST <endpoint>/<admin-API>/v3/pools/reload
+    #[tracing::instrument(skip_all)]
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let request_id = admin_request_id(req.headers()).unwrap_or_default().to_string();
+        let remote_addr = admin_remote_addr(&req).unwrap_or_default();
+        let Some(input_cred) = req.credentials() else {
+            return Err(pool_admin_missing_credentials_error_with_request(
+                "reload pools",
+                &request_id,
+                &remote_addr,
+            ));
+        };
+        let actor = MaskedAccessKey(input_cred.access_key()).to_string();
+
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::DecommissionAdminAction)]).await?;
+
+        let payload: crate::pool_reload::PoolReloadRequest = parse_optional_json_body(&mut req, "reload pools").await?;
+        let outcome = crate::pool_reload::hot_reload_pools(req.envelope().server_context(), payload, actor.clone())
+            .await
+            .map_err(|err| map_pool_reload_error("reload pools", err))?;
+
+        let resp = pool_reload_json_response(&outcome, "reload_pools", "reload pools")?;
+        info!(
+            event = EVENT_ADMIN_RESPONSE_EMITTED,
+            component = LOG_COMPONENT_ADMIN_API,
+            subsystem = LOG_SUBSYSTEM_POOL_ADMIN,
+            operation = "reload_pools",
+            action = "reload_pools",
+            result = "success",
+            request_id = %request_id,
+            actor = %actor,
+            remote_addr = %remote_addr,
+            reloaded = outcome.reloaded,
+            "admin response emitted"
+        );
+        Ok(resp)
+    }
+}
+
 #[cfg(test)]
 mod pools_handler_tests {
     use super::{
-        AdminPoolStatus, Body, CancelDecommission, ClearDecommission, HeaderMap, ListPools, Method, Operation,
-        POOL_ACTIVATION_FLEET_PROOF_REQUIRED, Params, PoolAuditContext, S3ErrorCode, StartDecommission, StatusDecommission,
-        StatusPool, Uri, contextualize_admin_pool_api_error, decommission_admin_not_initialized_error_with_audit,
-        decommission_peer_target, decommission_start_api_error, decommission_start_rebalance_refresh_error,
-        has_duplicate_indices, parse_mutation_pool_query, parse_pool_idx_by_id, parse_status_pool_query,
-        pool_admin_missing_credentials_error, pool_admin_missing_credentials_error_with_request,
-        pool_admin_pool_index_error_with_audit, pool_admin_pool_not_found_error_with_audit,
-        pool_admin_pool_parse_error_with_audit, pool_admin_query_parse_error, pool_admin_query_parse_error_with_audit,
-        validate_pool_mutation_leader, validate_start_decommission_guards,
+        AdminPoolStatus, Body, CancelDecommission, CheckPoolConfig, ClearDecommission, EnterPoolMaintenance, ExitPoolMaintenance,
+        HeaderMap, ListPools, MaintenanceStatusPool, Method, Operation, POOL_ACTIVATION_FLEET_PROOF_REQUIRED, Params,
+        PoolAuditContext, PreflightPoolReload, ReloadPools, S3ErrorCode, StartDecommission, StatusDecommission, StatusPool, Uri,
+        contextualize_admin_pool_api_error, decommission_admin_not_initialized_error_with_audit, decommission_peer_target,
+        decommission_start_api_error, decommission_start_rebalance_refresh_error, has_duplicate_indices,
+        parse_mutation_pool_query, parse_pool_idx_by_id, parse_status_pool_query, pool_admin_missing_credentials_error,
+        pool_admin_missing_credentials_error_with_request, pool_admin_pool_index_error_with_audit,
+        pool_admin_pool_not_found_error_with_audit, pool_admin_pool_parse_error_with_audit, pool_admin_query_parse_error,
+        pool_admin_query_parse_error_with_audit, validate_pool_mutation_leader, validate_start_decommission_guards,
     };
     use crate::admin::operation::AdminRequest;
     use crate::admin::storage_api::runtime::{Endpoint, EndpointServerPools, Endpoints, PoolEndpoints};
@@ -1564,6 +1905,48 @@ mod pools_handler_tests {
             "Failed to clear decommission: missing credentials",
         )
         .await;
+        assert_missing_credentials(
+            &MaintenanceStatusPool {},
+            Method::GET,
+            "/rustfs/admin/v3/pools/maintenance/status",
+            "Failed to load pool maintenance status: missing credentials",
+        )
+        .await;
+        assert_missing_credentials(
+            &EnterPoolMaintenance {},
+            Method::POST,
+            "/rustfs/admin/v3/pools/maintenance/enter",
+            "Failed to enter pool maintenance: missing credentials",
+        )
+        .await;
+        assert_missing_credentials(
+            &ExitPoolMaintenance {},
+            Method::POST,
+            "/rustfs/admin/v3/pools/maintenance/exit",
+            "Failed to exit pool maintenance: missing credentials",
+        )
+        .await;
+        assert_missing_credentials(
+            &CheckPoolConfig {},
+            Method::POST,
+            "/rustfs/admin/v3/pools/config/check",
+            "Failed to check pool config: missing credentials",
+        )
+        .await;
+        assert_missing_credentials(
+            &PreflightPoolReload {},
+            Method::POST,
+            "/rustfs/admin/v3/pools/preflight",
+            "Failed to preflight pool reload: missing credentials",
+        )
+        .await;
+        assert_missing_credentials(
+            &ReloadPools {},
+            Method::POST,
+            "/rustfs/admin/v3/pools/reload",
+            "Failed to reload pools: missing credentials",
+        )
+        .await;
     }
 
     fn source_block<'a>(production: &'a str, marker: &str) -> &'a str {
@@ -1620,12 +2003,25 @@ mod pools_handler_tests {
             ("StartDecommission", mutate_actions.as_slice()),
             ("CancelDecommission", mutate_actions.as_slice()),
             ("ClearDecommission", mutate_actions.as_slice()),
+            ("MaintenanceStatusPool", read_actions.as_slice()),
+            ("CheckPoolConfig", read_actions.as_slice()),
+            ("PreflightPoolReload", read_actions.as_slice()),
+            ("EnterPoolMaintenance", mutate_actions.as_slice()),
+            ("ExitPoolMaintenance", mutate_actions.as_slice()),
+            ("ReloadPools", mutate_actions.as_slice()),
         ] {
             let block = source_block(production, &format!("impl Operation for {handler}"));
             assert_shared_gate_wiring(block, handler, actions, false);
         }
 
-        for handler in ["StartDecommission", "CancelDecommission", "ClearDecommission"] {
+        for handler in [
+            "StartDecommission",
+            "CancelDecommission",
+            "ClearDecommission",
+            "EnterPoolMaintenance",
+            "ExitPoolMaintenance",
+            "ReloadPools",
+        ] {
             let block = source_block(production, &format!("impl Operation for {handler}"));
             assert!(
                 block.contains("let actor = MaskedAccessKey(input_cred.access_key()).to_string();"),

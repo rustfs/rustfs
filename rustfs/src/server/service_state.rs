@@ -23,6 +23,7 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 const SERVICE_STATUS_STARTING: &str = "Starting";
 const SERVICE_STATUS_RUNNING: &str = "Running";
+const SERVICE_STATUS_RELOADING: &str = "Reloading";
 const SERVICE_STATUS_STOPPING: &str = "Stopping";
 const SERVICE_STATUS_STOPPED: &str = "Stopped";
 
@@ -128,6 +129,26 @@ impl ServiceStateManager {
         self.state.load(Ordering::SeqCst)
     }
 
+    /// Notify systemd that a live zero-downtime topology/configuration reload
+    /// has started (`RELOADING=1`). Safe to call only while `Ready`.
+    pub fn notify_reloading(&self) {
+        if self.current_state() != ServiceState::Ready {
+            return;
+        }
+        info!(status = SERVICE_STATUS_RELOADING, "RustFS Service is hot-reloading configuration");
+        notify_systemd_reloading();
+    }
+
+    /// Notify systemd that a live reload completed or aborted and the service
+    /// remains ready (`READY=1`).
+    pub fn notify_reloaded(&self) {
+        if self.current_state() != ServiceState::Ready {
+            return;
+        }
+        info!(status = SERVICE_STATUS_RUNNING, "RustFS Service completed hot-reload and remains ready");
+        notify_systemd_daemon(ServiceState::Ready);
+    }
+
     fn notify_systemd(&self, state: ServiceState) {
         match state {
             ServiceState::Starting => {
@@ -186,6 +207,33 @@ fn notify_systemd_daemon(state: ServiceState) {
     } else {
         debug!(%status, ?state, "Successfully notified systemd");
     }
+}
+
+#[cfg(target_os = "linux")]
+fn notify_systemd_reloading() {
+    use libsystemd::daemon::{NotifyState, notify};
+    use tracing::{debug, error};
+
+    let result = notify(
+        false,
+        &[
+            NotifyState::Reloading,
+            NotifyState::Status(SERVICE_STATUS_RELOADING.to_string()),
+        ],
+    );
+    if let Err(e) = result {
+        error!(status = SERVICE_STATUS_RELOADING, "Failed to notify systemd reloading: {}", e);
+    } else {
+        debug!(status = SERVICE_STATUS_RELOADING, "Successfully notified systemd reloading");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn notify_systemd_reloading() {
+    info!(
+        status = SERVICE_STATUS_RELOADING,
+        "Systemd reload notifications are not available on this platform"
+    );
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -34,7 +34,8 @@ use crate::{
         get_background_services_cancel_token, get_global_bucket_monitor, get_global_deployment_id, get_global_endpoints,
         get_global_endpoints_opt, get_global_lock_client, get_global_lock_clients, get_global_region, get_global_tier_config_mgr,
         global_rustfs_port, init_global_bucket_monitor, is_dist_erasure, is_erasure, is_erasure_sd, is_first_cluster_node_local,
-        resolve_object_store_handle, set_global_lock_client, set_global_lock_clients, set_object_layer, update_erasure_type,
+        replace_global_lock_clients, replace_object_layer, resolve_object_store_handle, set_global_lock_client,
+        set_global_lock_clients, set_object_layer, update_erasure_type,
     },
     services::batch_processor::{GlobalBatchProcessors, get_global_processors},
     services::notification_sys::{NotificationSys, get_global_notification_sys},
@@ -307,7 +308,7 @@ pub fn global_lock_client() -> Option<Arc<dyn LockClient>> {
     get_global_lock_client()
 }
 
-pub fn global_lock_clients() -> Option<&'static HashMap<String, Arc<dyn LockClient>>> {
+pub fn global_lock_clients() -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
     get_global_lock_clients()
 }
 
@@ -326,8 +327,18 @@ pub(crate) fn set_lock_clients(
     set_global_lock_clients(clients)
 }
 
+pub(crate) fn replace_lock_clients(
+    clients: HashMap<String, Arc<dyn LockClient>>,
+) -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
+    replace_global_lock_clients(clients)
+}
+
 pub(crate) async fn publish_object_store(store: Arc<ECStore>) {
     set_object_layer(store).await;
+}
+
+pub(crate) fn replace_object_store(store: Arc<ECStore>) -> Option<Arc<ECStore>> {
+    replace_object_layer(store)
 }
 
 pub(crate) fn notification_sys() -> Option<Arc<NotificationSys>> {
@@ -628,6 +639,88 @@ pub(crate) async fn initialize_local_disk_maps(
         }
     }
 
+    Ok(())
+}
+
+/// Refresh local disk registries for a live topology hot-reload.
+///
+/// Retains existing live `DiskStore` handles for unchanged local paths without
+/// running destructive startup `cleanup`, opens only newly added local disks
+/// with `cleanup = false`, and re-indexes `(pool_idx, set_idx, disk_idx)` to
+/// match `endpoint_pools`.
+pub(crate) async fn refresh_local_disk_maps_for_reload(
+    instance_ctx: &Arc<InstanceContext>,
+    endpoint_pools: EndpointServerPools,
+) -> Result<()> {
+    let multipart_authority = instance_ctx.bind_multipart_proof_topology(&endpoint_pools)?;
+    let reload_opt = DiskOption {
+        cleanup: false,
+        health_check: true,
+    };
+
+    // Snapshot existing live local disks keyed by canonical endpoint string and
+    // physical path so retained pools preserve open handles without destructive cleanup.
+    let existing_by_endpoint = {
+        let guard = instance_ctx.local_disk_map();
+        let map = guard.read().await;
+        map.clone()
+    };
+
+    let mut next_set_drives = Vec::with_capacity(endpoint_pools.as_ref().len());
+    for pool_eps in endpoint_pools.as_ref().iter() {
+        let mut set_count_drives = Vec::with_capacity(pool_eps.set_count);
+        for _ in 0..pool_eps.set_count {
+            set_count_drives.push(vec![None; pool_eps.drives_per_set]);
+        }
+        next_set_drives.push(set_count_drives);
+    }
+
+    let mut next_local_disk_map = HashMap::new();
+    for pool_eps in endpoint_pools.as_ref().iter() {
+        for ep in pool_eps.endpoints.as_ref().iter() {
+            if !ep.is_local {
+                continue;
+            }
+            let ep_key = ep.to_string();
+            let existing = existing_by_endpoint.get(&ep_key).cloned().flatten();
+            let disk = if let Some(live_disk) = existing
+                && live_disk.endpoint() == *ep
+            {
+                live_disk
+            } else {
+                match new_disk(ep, &reload_opt).await {
+                    Ok(disk) => disk,
+                    Err(crate::disk::error::DiskError::FileAccessDenied | crate::disk::error::DiskError::VolumeNotFound) => {
+                        next_local_disk_map.insert(ep_key, None);
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            };
+            if let crate::disk::Disk::Local(wrapper) = disk.as_ref() {
+                wrapper.get_disk().usage_watch_binding.bind(&instance_ctx.usage_watches);
+                wrapper.get_disk().bind_multipart_proof_authority(&multipart_authority)?;
+            }
+            let pool_idx = usize::try_from(ep.pool_idx).map_err(|err| {
+                crate::error::Error::other(format!("topology reload failed to convert pool index `{}`: {err}", ep.pool_idx))
+            })?;
+            let set_idx = usize::try_from(ep.set_idx).map_err(|err| {
+                crate::error::Error::other(format!("topology reload failed to convert set index `{}`: {err}", ep.set_idx))
+            })?;
+            let disk_idx = usize::try_from(ep.disk_idx).map_err(|err| {
+                crate::error::Error::other(format!("topology reload failed to convert disk index `{}`: {err}", ep.disk_idx))
+            })?;
+            next_local_disk_map.insert(ep_key, Some(disk.clone()));
+            next_set_drives[pool_idx][set_idx][disk_idx] = Some(disk);
+        }
+    }
+
+    let set_drives = instance_ctx.local_disk_set_drives();
+    let mut global_set_drives = set_drives.write().await;
+    let map = instance_ctx.local_disk_map();
+    let mut global_local_disk_map = map.write().await;
+    *global_set_drives = next_set_drives;
+    *global_local_disk_map = next_local_disk_map;
     Ok(())
 }
 

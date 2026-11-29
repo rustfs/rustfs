@@ -603,6 +603,21 @@ pub(crate) mod table {
     }
 }
 
+pub(crate) mod pool_reload {
+    pub(crate) use crate::storage::storage_api::ecstore_config::com::{delete_config, read_config, save_config};
+    pub(crate) use crate::storage::storage_api::ecstore_layout::{EndpointServerPools, SetupType};
+    pub(crate) use crate::storage::storage_api::ecstore_notification::{
+        NotificationSys, has_decommission_target_fence_fleet_proof, trigger_fleet_capability_probe_refresh,
+    };
+    pub(crate) use crate::storage::storage_api::ecstore_rpc::PeerRestClient;
+    pub(crate) use crate::storage::storage_api::ecstore_storage::{
+        CandidateDiskFormatState, CandidateDiskProbeReport, ECStore, PoolGeometrySummary, TopologyDiff, TopologyReloadMode,
+        TopologyTransitionKind, analyze_topology_transition, summarize_endpoint_pools,
+    };
+    pub(crate) use crate::storage::storage_api::heal_control_startup_consumer::refresh_heal_topology_fingerprint;
+    pub(crate) use crate::storage::storage_api::{StorageError, get_global_notification_sys};
+}
+
 pub(crate) mod on_demand_migration {
     pub(crate) use crate::storage::storage_api::ECStore;
     pub(crate) use crate::storage::storage_api::StorageObjectOptions as ObjectOptions;

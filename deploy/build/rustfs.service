@@ -21,6 +21,7 @@ WorkingDirectory=/opt/rustfs
 # from RUSTFS_* variables. See `../config/rustfs.env` for an example template.
 EnvironmentFile=/etc/default/rustfs
 ExecStart=/usr/bin/rustfs server
+ExecReload=/bin/kill -HUP $MAINPID
 
 # service log configuration
 LogsDirectory=rustfs

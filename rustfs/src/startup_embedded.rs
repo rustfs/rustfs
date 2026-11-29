@@ -196,6 +196,15 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
     // server's process-global credentials.
     publish_embedded_server_credentials(&credentials_slot, &identity.access_key, &identity.secret_key);
 
+    crate::pool_reload::register_runtime(
+        credentials_slot,
+        bound_addr,
+        listen_context.server_address.clone(),
+        config.volumes.clone(),
+        cancel_token.clone(),
+        crate::pool_reload::PoolReloadHooks::default(),
+    );
+
     publish_embedded_startup_ready(service_runtime.iam_bootstrap, listen_context.readiness.as_ref())
         .await
         .map_err(|err| {

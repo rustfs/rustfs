@@ -23,13 +23,16 @@ use crate::storage::storage_api::rpc_consumer::node_service::STORAGE_CLASS_SUB_S
 #[cfg(test)]
 use crate::storage::storage_api::rpc_consumer::node_service::{CollectMetricsOpts, MetricType, find_local_disk_by_ref};
 use crate::storage::storage_api::rpc_consumer::node_service::{
-    DiskStore, ECStore, Error, KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS,
-    RemoteBackgroundIo, SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION, SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION,
-    SCANNER_ACTIVITY_V6_PROTOCOL_VERSION, SCANNER_ACTIVITY_V7_PROTOCOL_VERSION, SCANNER_PUBLICATION_LEASE_TTL_MS,
-    SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, StorageDiskRpcExt as _, StorageResult, all_local_disk_path,
-    find_local_disk_by_ref_for_rpc, reload_transition_tier_config, with_remote_background_io,
+    DiskStore, ECStore, Error, KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD,
+    PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM, RemoteBackgroundIo,
+    SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION, SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION, SCANNER_ACTIVITY_V6_PROTOCOL_VERSION,
+    SCANNER_ACTIVITY_V7_PROTOCOL_VERSION, SCANNER_PUBLICATION_LEASE_TTL_MS, SERVICE_SIGNAL_REFRESH_CONFIG,
+    SERVICE_SIGNAL_RELOAD_DYNAMIC, StorageDiskRpcExt as _, StorageResult, all_local_disk_path, find_local_disk_by_ref_for_rpc,
+    reload_transition_tier_config, with_remote_background_io,
 };
-use crate::storage::storage_api::runtime_sources_consumer::{EndpointServerPools, ServerContextSlot, runtime_sources};
+use crate::storage::storage_api::runtime_sources_consumer::{
+    EndpointServerPools, HealTopologyFingerprintCache, ServerContextSlot, runtime_sources,
+};
 use crate::storage::storage_api::{
     BootstrapLocalTarget, sign_tonic_rpc_response_proof, verify_tonic_canonical_body_digest, verify_tonic_mutation_body_digest,
     verify_tonic_mutation_body_digest_reject_unsigned,
@@ -768,17 +771,17 @@ pub(crate) fn make_server_for_slot(server_ctx: Arc<ServerContextSlot>) -> NodeSe
 pub struct HealControlRpcService {
     #[cfg(test)]
     endpoint_pools: Option<EndpointServerPools>,
-    topology_fingerprint: Arc<tokio::sync::OnceCell<String>>,
+    topology_fingerprint: Arc<HealTopologyFingerprintCache>,
     #[cfg(test)]
     endpoint_pools_source: Option<Arc<tokio::sync::RwLock<Option<EndpointServerPools>>>>,
 }
 
 pub fn make_heal_control_server() -> HealControlRpcService {
-    make_heal_control_server_with_cache(Arc::new(tokio::sync::OnceCell::new()))
+    make_heal_control_server_with_cache(Arc::new(HealTopologyFingerprintCache::new()))
 }
 
 pub(crate) fn make_heal_control_server_with_cache(
-    topology_fingerprint: Arc<tokio::sync::OnceCell<String>>,
+    topology_fingerprint: Arc<HealTopologyFingerprintCache>,
 ) -> HealControlRpcService {
     HealControlRpcService {
         topology_fingerprint,
@@ -796,7 +799,7 @@ pub(crate) fn make_heal_control_server_for_source()
     (
         HealControlRpcService {
             endpoint_pools: None,
-            topology_fingerprint: Arc::new(tokio::sync::OnceCell::new()),
+            topology_fingerprint: Arc::new(HealTopologyFingerprintCache::new()),
             endpoint_pools_source: Some(Arc::clone(&source)),
         },
         source,
@@ -804,27 +807,23 @@ pub(crate) fn make_heal_control_server_for_source()
 }
 
 impl HealControlRpcService {
-    async fn capability_fingerprint(&self) -> Result<&str, Status> {
+    async fn capability_fingerprint(&self) -> Result<String, Status> {
         if let Some(fingerprint) = self.topology_fingerprint.get() {
             return Ok(fingerprint);
         }
 
         #[cfg(test)]
         {
-            return self
-                .topology_fingerprint
-                .get_or_try_init(|| async {
-                    let endpoint_pools = self
-                        .endpoint_pools()
-                        .await
-                        .ok_or_else(|| Status::failed_precondition("heal control topology is not initialized"))?;
-                    tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
-                        .await
-                        .map_err(|_| Status::internal("heal control topology calculation failed"))?
-                        .map_err(|_| Status::failed_precondition("heal control topology is invalid"))
-                })
+            let endpoint_pools = self
+                .endpoint_pools()
                 .await
-                .map(String::as_str);
+                .ok_or_else(|| Status::failed_precondition("heal control topology is not initialized"))?;
+            let fingerprint = tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
+                .await
+                .map_err(|_| Status::internal("heal control topology calculation failed"))?
+                .map_err(|_| Status::failed_precondition("heal control topology is invalid"))?;
+            let _ = self.topology_fingerprint.set(fingerprint.clone());
+            return Ok(self.topology_fingerprint.get().unwrap_or(fingerprint));
         }
 
         #[cfg(not(test))]
@@ -846,7 +845,7 @@ impl HealControlRpcService {
 }
 
 pub(crate) async fn initialize_heal_topology_fingerprint(
-    cache: Arc<tokio::sync::OnceCell<String>>,
+    cache: Arc<HealTopologyFingerprintCache>,
     endpoint_pools: EndpointServerPools,
 ) -> Result<(), String> {
     initialize_heal_topology_fingerprint_with_probe(
@@ -857,12 +856,26 @@ pub(crate) async fn initialize_heal_topology_fingerprint(
     .await
 }
 
+/// Recompute and atomically replace the server's cached heal-control topology
+/// fingerprint and fleet probe target during a live zero-downtime topology reload.
+pub(crate) async fn refresh_heal_topology_fingerprint(
+    cache: Arc<HealTopologyFingerprintCache>,
+    endpoint_pools: EndpointServerPools,
+) -> Result<String, String> {
+    let fingerprint = tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
+        .await
+        .map_err(|_| "heal control topology calculation task failed".to_string())??;
+    cache.replace(fingerprint.clone());
+    crate::storage::storage_api::ecstore_notification::replace_remote_version_state_probe_topology(fingerprint.clone());
+    Ok(fingerprint)
+}
+
 async fn initialize_heal_topology_fingerprint_with_probe(
-    cache: Arc<tokio::sync::OnceCell<String>>,
+    cache: Arc<HealTopologyFingerprintCache>,
     endpoint_pools: EndpointServerPools,
     start_probe: impl FnOnce(String),
 ) -> Result<(), String> {
-    if cache.get().is_some() {
+    if cache.is_initialized() {
         return Ok(());
     }
     let fingerprint = tokio::task::spawn_blocking(move || heal::heal_topology_fingerprint(&endpoint_pools))
@@ -1241,13 +1254,13 @@ impl heal_control_service_server::HealControlService for HealControlRpcService {
             return Err(Status::failed_precondition("unsupported heal control protocol version"));
         }
         let fingerprint = self.capability_fingerprint().await?;
-        if request.get_ref().topology_fingerprint != *fingerprint {
+        if request.get_ref().topology_fingerprint != fingerprint {
             return Err(Status::failed_precondition("heal control topology does not match"));
         }
         if rustfs_protos::is_heal_control_capability_probe(&request.get_ref().command) {
             let canonical_ack = rustfs_protos::canonical_heal_control_capability_ack(
                 request.get_ref().version,
-                fingerprint,
+                &fingerprint,
                 &request.get_ref().command,
             )
             .map_err(|_| Status::internal("heal control acknowledgement length cannot be represented"))?;
@@ -1327,7 +1340,7 @@ impl heal_control_service_server::HealControlService for HealControlRpcService {
         let envelope =
             rustfs_protos::heal_control::decode_envelope(&request.get_ref().command).map_err(Status::invalid_argument)?;
         let coordinator_epoch =
-            rustfs_protos::heal_control_coordinator_epoch(fingerprint).map_err(Status::failed_precondition)?;
+            rustfs_protos::heal_control_coordinator_epoch(&fingerprint).map_err(Status::failed_precondition)?;
         let result = execute_heal_control_envelope(envelope, coordinator_epoch, &endpoints).await?;
         let canonical_response = rustfs_protos::canonical_heal_control_response_body(
             request.get_ref().version,
@@ -1367,6 +1380,11 @@ impl NodeService {
     }
 
     fn resolve_object_store(&self) -> Option<Arc<ECStore>> {
+        if let Some(slot) = self.server_ctx.as_ref()
+            && let Some(store) = slot.installed_object_store()
+        {
+            return Some(store);
+        }
         let context = self.context.clone().or_else(runtime_sources::current_app_context);
         runtime_sources::current_object_store_handle_for_context(context.as_deref())
     }
@@ -2701,6 +2719,20 @@ impl Node for NodeService {
                 if sub_system == KMS_SIGNAL_SUBSYSTEM {
                     return Ok(kms_dynamic_config_signal_response(dry_run).await);
                 }
+                if sub_system == POOL_RELOAD_SIGNAL_SUBSYSTEM {
+                    let op = vars.get(PEER_REST_POOL_RELOAD_OP).map(String::as_str).unwrap_or_default();
+                    let payload = vars
+                        .get(PEER_REST_POOL_RELOAD_PAYLOAD)
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    return Ok(crate::pool_reload::handle_peer_pool_reload_signal(
+                        self.server_ctx.as_ref(),
+                        op,
+                        payload,
+                        dry_run,
+                    )
+                    .await);
+                }
                 let supported = sub_system == MODULE_SWITCHES_SIGNAL_SUBSYSTEM || supports_dynamic_config_rpc(sub_system);
                 if !supported {
                     return Ok(signal_service_response(
@@ -3318,13 +3350,20 @@ impl Node for NodeService {
             );
         }
 
-        match store.decommission(CancellationToken::new(), indices).await {
+        match store.decommission(CancellationToken::new(), indices.clone()).await {
             Ok(()) => Ok(Response::new(StartDecommissionResponse {
                 error_code: None,
                 success: true,
                 error_info: None,
             })),
-            Err(err) => Ok(Response::new(start_decommission_failure_response(err))),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    pool_indices = ?indices,
+                    "peer start_decommission RPC failed"
+                );
+                Ok(Response::new(start_decommission_failure_response(err)))
+            }
         }
     }
 
@@ -7527,7 +7566,7 @@ mod tests {
     async fn server_owned_heal_topology_initialization_only_publishes_valid_layouts() {
         let topology = heal_control_test_endpoints("node-d");
         let expected = heal_topology_fingerprint(&topology).expect("test topology should hash");
-        let cache = Arc::new(tokio::sync::OnceCell::new());
+        let cache = Arc::new(super::HealTopologyFingerprintCache::new());
         let started_probe = Arc::new(std::sync::Mutex::new(None));
         let started_probe_capture = Arc::clone(&started_probe);
         initialize_heal_topology_fingerprint_with_probe(Arc::clone(&cache), topology, move |fingerprint| {
@@ -7535,12 +7574,12 @@ mod tests {
         })
         .await
         .expect("valid topology should initialize");
-        assert_eq!(cache.get(), Some(&expected));
+        assert_eq!(cache.get(), Some(expected.clone()));
         assert_eq!(started_probe.lock().expect("probe capture should not poison").as_ref(), Some(&expected));
 
         let mut invalid = heal_control_test_endpoints("node-d");
         invalid.as_mut()[0].endpoints.as_mut()[0].pool_idx = -1;
-        let invalid_cache = Arc::new(tokio::sync::OnceCell::new());
+        let invalid_cache = Arc::new(super::HealTopologyFingerprintCache::new());
         initialize_heal_topology_fingerprint(Arc::clone(&invalid_cache), invalid)
             .await
             .expect_err("invalid topology must fail closed");

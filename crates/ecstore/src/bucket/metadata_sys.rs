@@ -2701,6 +2701,11 @@ impl BucketMetadataSys {
         self.api.upgrade().is_none()
     }
 
+    /// Rebind this metadata system to a newly hot-reloaded `ECStore` generation.
+    pub(crate) fn rebind_store(&mut self, api: Arc<ECStore>) {
+        self.api = Arc::downgrade(&api);
+    }
+
     fn metadata_publish_lock(&self, bucket: &str) -> Arc<Mutex<MetadataPublishLockState>> {
         Self::bucket_lock_in(&self.metadata_publish_locks, bucket)
     }
