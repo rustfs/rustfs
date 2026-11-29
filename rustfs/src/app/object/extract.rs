@@ -2057,8 +2057,7 @@ fn validate_put_object_extract_entry_path(path: &str, limits: ArchiveLimits) -> 
     if path.len() > limits.max_path_length {
         return Err(s3_error!(
             InvalidArgument,
-            "Archive entry path exceeds limit for {}: length={}, limit={}",
-            path,
+            "Archive entry path exceeds limit: length={}, limit={}",
             path.len(),
             limits.max_path_length
         ));
@@ -5333,6 +5332,17 @@ mod tests {
 
         let err = validate_put_object_extract_entry_path("toolong-path", limits).unwrap_err();
         assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+
+        let long_path = format!("{}.txt", "a".repeat(1100));
+        let default_limits = ArchiveLimits::default();
+        let err = validate_put_object_extract_entry_path(&long_path, default_limits).unwrap_err();
+        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+        let message = err.message().expect("overlong path error message");
+        assert!(
+            message.len() <= 1024,
+            "overlong archive path error must stay within gateway message ceiling: len={}",
+            message.len()
+        );
     }
 
     #[test]
