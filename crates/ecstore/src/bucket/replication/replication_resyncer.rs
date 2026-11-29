@@ -9146,9 +9146,9 @@ mod tests {
     /// the resync. It must not be failed for outliving a drive walk budget.
     #[tokio::test]
     async fn resync_walk_outlives_the_drive_walk_budget_while_its_consumer_is_slow() {
-        use crate::bucket::metadata_sys::test_support::isolated_store_over_temp_disks;
+        use super::super::replication_metadata_boundary::test_support::isolated_store_over_temp_disks;
+        use super::super::replication_storage_boundary::FileInfo;
         use crate::disk::{Disk, DiskAPI};
-        use rustfs_filemeta::FileInfo;
 
         // More entries than the channels between the drives and the consumer
         // hold, each large enough to fill the per-drive pipe, so every drive
