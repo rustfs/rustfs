@@ -421,7 +421,7 @@ fn audit_target_descriptors() -> [TargetConfigDescriptor; 9] {
     ]
 }
 
-#[instrument(skip(api))]
+#[instrument(level = "trace", skip(api))]
 pub async fn read_config<S>(api: Arc<S>, file: &str) -> Result<Vec<u8>>
 where
     S: ObjectIO<

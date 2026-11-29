@@ -28,7 +28,7 @@ use crate::app::object::request_body::BodyReadControl;
 use crate::app::{RequestCredentials, RequestEnvelope, RequestHead};
 use crate::auth::get_session_token;
 use crate::runtime_sources::ServerContextSlot;
-use crate::server::gateway_stack::OwnedKeystoneIdentity;
+use crate::server::gateway_stack::{EarlyAuthHandoff, OwnedKeystoneIdentity};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
 use crate::storage_api::server::http::access::{AccessMarkers, VerifiedSignature};
 use crate::storage_api::server::http::request_context::RequestContext;
@@ -57,10 +57,20 @@ impl RequestEnvelope {
         signature: VerifiedSignature,
     ) -> S3Result<Self> {
         let uri = request_uri(context)?;
-        let mut headers = HeaderMap::new();
-        for (name, value) in context.headers().iter_raw() {
-            headers.append(name.clone(), value.clone());
-        }
+        let mut headers = if context.raw_query().is_empty()
+            && let Some(handed) = context
+                .transport_extensions()
+                .get::<EarlyAuthHandoff>()
+                .and_then(|handoff| handoff.take_headers(Arc::as_ptr(server_ctx) as usize))
+        {
+            handed
+        } else {
+            let mut map = HeaderMap::with_capacity(16);
+            for (name, value) in context.headers().iter_raw() {
+                map.append(name.clone(), value.clone());
+            }
+            map
+        };
         if !headers.contains_key(http::header::HOST)
             && let Some(authority) = context.target_authority()
         {

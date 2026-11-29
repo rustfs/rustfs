@@ -1545,7 +1545,7 @@ impl ECStore {
         Ok((after, error, None))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_check_abandoned_parts(&self, bucket: &str, object: &str, opts: &HealOpts) -> Result<()> {
         let object = encode_dir_object(object);
         let pools = self.get_pools_for_heal_object(opts)?;

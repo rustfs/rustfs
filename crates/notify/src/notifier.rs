@@ -241,7 +241,7 @@ impl EventNotifier {
     ///
     /// # Arguments
     /// * `event` - The event to send
-    #[instrument(skip_all)]
+    #[instrument(level = "trace", skip_all)]
     pub async fn send(&self, event: Arc<Event>) {
         let bucket_name = &event.s3.bucket.name;
         let object_key = &event.s3.object.key;
