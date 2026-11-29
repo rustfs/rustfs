@@ -1055,7 +1055,11 @@ impl FileMetaVersion {
     }
 
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr = Vec::with_capacity(256);
+        let cap = match self.object.as_ref() {
+            Some(obj) => 16 + obj.estimated_encoded_len(),
+            None => 256,
+        };
+        let mut wr = Vec::with_capacity(cap);
         self.encode_to(&mut wr)?;
         Ok(wr)
     }
@@ -2658,9 +2662,15 @@ impl MetaObject {
 
     // marshal_msg custom messagepack naming consistent with go
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr = Vec::with_capacity(256);
+        let mut wr = Vec::with_capacity(self.estimated_encoded_len());
         self.encode_to(&mut wr)?;
         Ok(wr)
+    }
+
+    fn estimated_encoded_len(&self) -> usize {
+        256 + self.part_etags.len().saturating_mul(48)
+            + self.meta_sys.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>()
+            + self.meta_user.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>()
     }
 
     /// Compute this object version's header signature, mirroring MinIO's
@@ -3610,8 +3620,24 @@ impl From<FileInfo> for MetaObject {
             part_indices.push(part.index.unwrap_or_default());
         }
 
-        let mut meta_sys = HashMap::new();
-        let mut meta_user = HashMap::new();
+        let mut internal_count = 0usize;
+        let mut user_count = 0usize;
+        for k in value.metadata.keys() {
+            if is_internal_key(k) {
+                if !is_skip_meta_key(k) {
+                    internal_count += 1;
+                }
+            } else {
+                user_count += 1;
+            }
+        }
+        let extra_sys = usize::from(has_transition_status) * 4
+            + usize::from(!value.transitioned_objname.is_empty()) * 2
+            + usize::from(transition_version.is_some()) * 2
+            + usize::from(!value.transition_tier.is_empty()) * 2
+            + usize::from(value.checksum.is_some()) * 2;
+        let mut meta_sys = HashMap::with_capacity(internal_count + extra_sys);
+        let mut meta_user = HashMap::with_capacity(user_count);
         for (k, v) in value.metadata {
             if is_internal_key(&k) {
                 if is_skip_meta_key(&k) {
@@ -3946,7 +3972,8 @@ impl MetaDeleteMarker {
     }
 
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr = Vec::new();
+        let cap = 64 + self.meta_sys.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>();
+        let mut wr = Vec::with_capacity(cap);
         self.encode_to(&mut wr)?;
         Ok(wr)
     }

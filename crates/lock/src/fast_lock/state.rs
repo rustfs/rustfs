@@ -82,17 +82,20 @@ impl AtomicLockState {
 
     /// Try to acquire shared lock (fast path)
     pub fn try_acquire_shared(&self) -> bool {
-        self.try_acquire_shared_with_mask(NO_WRITER_AND_NO_WAITING_WRITERS)
+        if self.try_acquire_shared_with_mask(NO_WRITER_AND_NO_WAITING_WRITERS) {
+            self.update_access_time();
+            true
+        } else {
+            false
+        }
     }
 
     // Publication admission already orders readers against waiting writers.
-    fn try_acquire_admitted_shared(&self) -> bool {
+    fn try_acquire_admitted_shared_raw(&self) -> bool {
         self.try_acquire_shared_with_mask(WRITER_FLAG_MASK)
     }
 
     fn try_acquire_shared_with_mask(&self, blocked_mask: u64) -> bool {
-        self.update_access_time();
-
         loop {
             let current = self.state.load(Ordering::Acquire);
 
@@ -118,8 +121,15 @@ impl AtomicLockState {
 
     /// Try to acquire exclusive lock (fast path)
     pub fn try_acquire_exclusive(&self) -> bool {
-        self.update_access_time();
+        if self.try_acquire_exclusive_raw() {
+            self.update_access_time();
+            true
+        } else {
+            false
+        }
+    }
 
+    fn try_acquire_exclusive_raw(&self) -> bool {
         loop {
             let current = self.state.load(Ordering::Acquire);
 
@@ -298,11 +308,13 @@ impl AtomicLockState {
     }
 
     pub fn update_access_time(&self) {
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_secs();
-        self.last_accessed.store(now, Ordering::Relaxed);
+        self.update_access_time_from(SystemTime::now());
+    }
+
+    #[inline(always)]
+    fn update_access_time_from(&self, now: SystemTime) {
+        let secs = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs();
+        self.last_accessed.store(secs, Ordering::Relaxed);
     }
 
     fn readers_count(&self, state: u64) -> u16 {
@@ -400,7 +412,10 @@ impl ObjectLockState {
 
     /// Try fast path shared lock acquisition
     pub fn try_acquire_shared_fast(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
-        if !self.atomic_state.try_acquire_shared() {
+        if !self
+            .atomic_state
+            .try_acquire_shared_with_mask(NO_WRITER_AND_NO_WAITING_WRITERS)
+        {
             return false;
         }
 
@@ -409,7 +424,7 @@ impl ObjectLockState {
     }
 
     pub(super) fn try_acquire_admitted_shared(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
-        if !self.atomic_state.try_acquire_admitted_shared() {
+        if !self.atomic_state.try_acquire_admitted_shared_raw() {
             return false;
         }
         self.record_shared_owner(owner, lock_timeout);
@@ -417,17 +432,18 @@ impl ObjectLockState {
     }
 
     fn record_shared_owner(&self, owner: &Arc<str>, lock_timeout: Duration) {
-        self.atomic_state.update_access_time();
+        let now = SystemTime::now();
+        self.atomic_state.update_access_time_from(now);
         let mut shared = self.shared_owners.write();
         if let Some(entry) = shared.iter_mut().find(|entry| entry.owner.as_ref() == owner.as_ref()) {
             entry.count = entry.count.saturating_add(1);
-            entry.acquired_at = SystemTime::now();
+            entry.acquired_at = now;
             entry.lock_timeout = lock_timeout;
         } else {
             shared.push(SharedOwnerEntry {
                 owner: owner.clone(),
                 count: 1,
-                acquired_at: SystemTime::now(),
+                acquired_at: now,
                 lock_timeout,
             });
         }
@@ -435,15 +451,16 @@ impl ObjectLockState {
 
     /// Try fast path exclusive lock acquisition
     pub fn try_acquire_exclusive_fast(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
-        if !self.atomic_state.try_acquire_exclusive() {
+        if !self.atomic_state.try_acquire_exclusive_raw() {
             return false;
         }
 
-        self.atomic_state.update_access_time();
+        let now = SystemTime::now();
+        self.atomic_state.update_access_time_from(now);
         let mut current = self.current_owner.write();
         *current = Some(ExclusiveOwnerInfo {
             owner: owner.clone(),
-            acquired_at: SystemTime::now(),
+            acquired_at: now,
             lock_timeout,
         });
         true
@@ -453,14 +470,12 @@ impl ObjectLockState {
     pub fn release_shared(&self, owner: &Arc<str>) -> bool {
         let mut shared = self.shared_owners.write();
         if let Some(pos) = shared.iter().position(|entry| entry.owner.as_ref() == owner.as_ref()) {
-            let original_entry = shared[pos].clone();
-            let removed_entry = if shared[pos].count > 1 {
-                shared[pos].count -= 1;
-                None
-            } else {
-                Some(shared.remove(pos))
-            };
             if self.atomic_state.release_shared() {
+                if shared[pos].count > 1 {
+                    shared[pos].count -= 1;
+                } else {
+                    shared.remove(pos);
+                }
                 if let Some(queue) = self.publication.get() {
                     queue.changed.notify_waiters();
                 }
@@ -475,19 +490,6 @@ impl ObjectLockState {
                     owner,
                     shared.len()
                 );
-                // Re-add owner entry to maintain consistency when release failed
-                match removed_entry {
-                    Some(entry) => {
-                        shared.push(entry);
-                    }
-                    None => {
-                        if let Some(existing) = shared.iter_mut().find(|existing| existing.owner.as_ref() == owner.as_ref()) {
-                            existing.count = existing.count.saturating_add(1);
-                        } else {
-                            shared.push(original_entry);
-                        }
-                    }
-                }
                 false
             }
         } else {
