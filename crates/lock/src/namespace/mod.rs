@@ -349,14 +349,14 @@ impl NamespaceLock {
         timeout: Duration,
     ) -> std::result::Result<NamespaceLockGuard, crate::error::LockError> {
         let ttl = crate::fast_lock::DEFAULT_LOCK_TIMEOUT;
-        let resource_str = format!("{}", resource);
+        let timeout_resource = resource.clone();
         match self.lock_guard(resource, owner, timeout, ttl).await {
             Ok(Some(guard)) => Ok(guard),
             Ok(None) => {
                 // None can mean timeout or other failure - check if it's a quorum error
                 // For distributed locks, quorum errors are already converted to LockError::QuorumNotReached
                 // So if we get None here, it's likely a timeout
-                Err(crate::error::LockError::timeout(resource_str, timeout))
+                Err(crate::error::LockError::timeout(timeout_resource.to_string(), timeout))
             }
             Err(e) => Err(e),
         }
@@ -370,16 +370,16 @@ impl NamespaceLock {
         timeout: Duration,
     ) -> std::result::Result<NamespaceLockGuard, crate::error::LockError> {
         let ttl = crate::fast_lock::DEFAULT_LOCK_TIMEOUT;
-        let resource_str = format!("{}", resource);
+        let timeout_resource = resource.clone();
         match self {
             Self::Distributed(lock) => match lock.lock_guard_quiet(resource, owner, timeout, ttl).await {
                 Ok(Some(guard)) => Ok(NamespaceLockGuard::Standard(guard)),
-                Ok(None) => Err(crate::error::LockError::timeout(resource_str, timeout)),
+                Ok(None) => Err(crate::error::LockError::timeout(timeout_resource.to_string(), timeout)),
                 Err(e) => Err(e),
             },
             Self::Local(lock) => match lock.lock_guard(resource, owner, timeout, ttl).await {
                 Ok(Some(guard)) => Ok(NamespaceLockGuard::Fast(guard)),
-                Ok(None) => Err(crate::error::LockError::timeout(resource_str, timeout)),
+                Ok(None) => Err(crate::error::LockError::timeout(timeout_resource.to_string(), timeout)),
                 Err(e) => Err(e),
             },
         }
@@ -394,10 +394,10 @@ impl NamespaceLock {
         timeout: Duration,
     ) -> std::result::Result<NamespaceLockGuard, crate::error::LockError> {
         let ttl = crate::fast_lock::DEFAULT_LOCK_TIMEOUT;
-        let resource_str = format!("{}", resource);
+        let timeout_resource = resource.clone();
         match self.rlock_guard(resource, owner, timeout, ttl).await {
             Ok(Some(guard)) => Ok(guard),
-            Ok(None) => Err(crate::error::LockError::timeout(resource_str, timeout)),
+            Ok(None) => Err(crate::error::LockError::timeout(timeout_resource.to_string(), timeout)),
             Err(e) => Err(e),
         }
     }
@@ -411,10 +411,10 @@ impl NamespaceLock {
         timeout: Duration,
     ) -> std::result::Result<NamespaceLockGuard, crate::error::LockError> {
         let ttl = crate::fast_lock::DEFAULT_LOCK_TIMEOUT;
-        let resource_str = format!("{}", resource);
+        let timeout_resource = resource.clone();
         match self.rlock_guard_with_cache_fence(resource, owner, timeout, ttl).await {
             Ok(Some(guard)) => Ok(guard),
-            Ok(None) => Err(crate::error::LockError::timeout(resource_str, timeout)),
+            Ok(None) => Err(crate::error::LockError::timeout(timeout_resource.to_string(), timeout)),
             Err(error) => Err(error),
         }
     }

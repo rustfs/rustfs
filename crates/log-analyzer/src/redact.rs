@@ -84,9 +84,15 @@ static FIELD_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
 /// `h:` + first 16 hex chars (64 bits) of sha256 — long enough that
 /// collisions across a report's identifiers stay negligible.
 pub(crate) fn hash_value(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(value.as_bytes());
-    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("h:{hex}")
+    let mut out = String::with_capacity(18);
+    out.push_str("h:");
+    for &b in &digest[..8] {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
 }
 
 pub(crate) fn redact_text(text: &str) -> String {

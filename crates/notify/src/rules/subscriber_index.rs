@@ -18,6 +18,7 @@ use rustfs_s3_types::EventName;
 use starshard::{DEFAULT_SHARDS, ShardedHashMap};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A global bucket -> snapshot index.
 ///
@@ -26,8 +27,10 @@ use std::sync::Arc;
 pub struct SubscriberIndex {
     // Use starshard for sharding to reduce lock competition when the number of buckets is large
     inner: ShardedHashMap<String, Arc<ArcSwap<BucketRulesSnapshot<DynRulesContainer>>>>,
-    // Cache an "empty rule container" for empty snapshots (avoids building every time)
+    // Cache an "empty rule container" and prebuilt empty snapshot to avoid allocating on misses
     empty_rules: Arc<DynRulesContainer>,
+    empty_snapshot: BucketSnapshotRef,
+    has_entries: AtomicBool,
 }
 
 /// Avoid deriving fields that do not support Debug
@@ -45,9 +48,12 @@ impl SubscriberIndex {
     ///
     /// Returns a new instance of SubscriberIndex.
     pub fn new(empty_rules: Arc<DynRulesContainer>) -> Self {
+        let empty_snapshot = Arc::new(BucketRulesSnapshot::empty(Arc::clone(&empty_rules)));
         Self {
             inner: ShardedHashMap::new(DEFAULT_SHARDS),
             empty_rules,
+            empty_snapshot,
+            has_entries: AtomicBool::new(false),
         }
     }
 
@@ -59,9 +65,12 @@ impl SubscriberIndex {
     ///
     /// Returns the snapshot reference for the specified bucket.
     pub fn load_snapshot(&self, bucket: &str) -> BucketSnapshotRef {
+        if !self.has_entries.load(Ordering::Acquire) {
+            return Arc::clone(&self.empty_snapshot);
+        }
         match self.inner.get(&bucket.to_string()) {
             Some(cell) => cell.load_full(),
-            None => Arc::new(BucketRulesSnapshot::empty(self.empty_rules.clone())),
+            None => Arc::clone(&self.empty_snapshot),
         }
     }
 
@@ -75,11 +84,13 @@ impl SubscriberIndex {
     /// Returns `true` if there are subscribers for the event, `false` otherwise.
     #[inline]
     pub fn has_subscriber(&self, bucket: &str, event: &EventName) -> bool {
-        let snap = self.load_snapshot(bucket);
-        if snap.event_mask == 0 {
+        if !self.has_entries.load(Ordering::Acquire) {
             return false;
         }
-        snap.has_event(event)
+        self.inner.get(&bucket.to_string()).is_some_and(|cell| {
+            let snap = cell.load();
+            snap.event_mask != 0 && snap.has_event(event)
+        })
     }
 
     /// Atomically update a bucket's snapshot (whole package replacement).
@@ -106,6 +117,7 @@ impl SubscriberIndex {
             .compute_if_absent(key, || Arc::new(ArcSwap::from_pointee(BucketRulesSnapshot::empty(empty_rules.clone()))));
 
         cell.store(Arc::new(new_snapshot));
+        self.has_entries.store(true, Ordering::Release);
     }
 
     /// Delete the bucket's subscription view (make it empty).
@@ -113,8 +125,11 @@ impl SubscriberIndex {
     /// # Arguments
     /// * `bucket` - The name of the bucket to clear.
     pub fn clear_bucket(&self, bucket: &str) {
+        if !self.has_entries.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(cell) = self.inner.get(&bucket.to_string()) {
-            cell.store(Arc::new(BucketRulesSnapshot::empty(self.empty_rules.clone())));
+            cell.store(Arc::clone(&self.empty_snapshot));
         }
     }
 }

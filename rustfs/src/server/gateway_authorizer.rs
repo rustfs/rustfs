@@ -25,7 +25,7 @@
 //! check" row, or a remainder the handler still decides. A backend failure is indeterminate.
 //! An operation the table serves with no row is denied.
 
-use super::stack::OriginalS3Path;
+use super::stack::{OriginalS3Authority, OriginalS3Path};
 use crate::app::{RequestCredentials, RequestEnvelope, RequestHead};
 use crate::auth::{get_session_token, keystone_is_owner};
 use crate::runtime_sources::ServerContextSlot;
@@ -191,6 +191,12 @@ fn prepare_request(
     for (name, value) in header_view.iter_raw() {
         headers.append(name.clone(), value.clone());
     }
+    if !headers.contains_key(http::header::HOST)
+        && let Some(authority) = context.server_extensions().get::<OriginalS3Authority>()
+    {
+        let host = http::HeaderValue::from_str(authority.0.as_str()).map_err(|_| Decision::Indeterminate)?;
+        headers.insert(http::header::HOST, host);
+    }
     let uri =
         request_uri(context.server_extensions().get::<OriginalS3Path>(), raw_query).map_err(|()| Decision::Indeterminate)?;
     let session_token = get_session_token(&uri, &headers).map(str::to_owned);
@@ -208,7 +214,8 @@ fn prepare_request(
     copy_extension::<NativeTlsTransport>(context, &mut extensions);
     copy_extension::<RequestContext>(context, &mut extensions);
     extensions.insert(Arc::clone(server_ctx));
-    AccessMarkers::new(request.operation, verified_signature(context.auth_scheme())).install(&mut extensions);
+    AccessMarkers::new(request.operation, verified_signature(context.auth_scheme(), &headers, raw_query))
+        .install(&mut extensions);
     let scope = context.verified_scope();
     let head = RequestHead {
         method: Method::GET,
@@ -284,7 +291,7 @@ async fn install_caller(prepared: &mut PreparedRequest, server_ctx: &Arc<ServerC
     Ok(())
 }
 
-fn verified_signature(scheme: AuthSchemeRef) -> VerifiedSignature {
+fn verified_signature(scheme: AuthSchemeRef, headers: &HeaderMap, raw_query: &str) -> VerifiedSignature {
     match scheme {
         AuthSchemeRef::SigV4Header => VerifiedSignature {
             sigv4: true,
@@ -294,6 +301,23 @@ fn verified_signature(scheme: AuthSchemeRef) -> VerifiedSignature {
             sigv4: true,
             presigned: true,
         },
+        AuthSchemeRef::OtherSigned => {
+            let query = (!raw_query.is_empty()).then_some(raw_query);
+            match crate::auth::get_request_auth_type_with_query(headers, query) {
+                crate::auth::AuthType::PresignedV4a => VerifiedSignature {
+                    sigv4: true,
+                    presigned: true,
+                },
+                crate::auth::AuthType::SignedV4a
+                | crate::auth::AuthType::StreamingSignedV4a
+                | crate::auth::AuthType::StreamingSignedTrailerV4a
+                | crate::auth::AuthType::StreamingUnsignedTrailerV4a => VerifiedSignature {
+                    sigv4: true,
+                    presigned: false,
+                },
+                _ => VerifiedSignature::default(),
+            }
+        }
         _ => VerifiedSignature::default(),
     }
 }

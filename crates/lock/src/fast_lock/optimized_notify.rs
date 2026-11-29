@@ -20,6 +20,7 @@ use tokio::sync::Notify;
 /// Optimized notification pool to reduce memory overhead and thundering herd effects
 /// Increased pool size for better performance under high concurrency
 static NOTIFY_POOL: LazyLock<Vec<Arc<Notify>>> = LazyLock::new(|| (0..128).map(|_| Arc::new(Notify::new())).collect());
+static NEXT_NOTIFY_POOL_INDEX: AtomicUsize = AtomicUsize::new(0);
 
 /// Optimized notification system for object locks
 #[derive(Debug)]
@@ -57,13 +58,8 @@ impl Drop for WaiterCountGuard<'_> {
 
 impl OptimizedNotify {
     pub fn new() -> Self {
-        // Use random pool index to distribute load
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let pool_index = (seed as usize) % NOTIFY_POOL.len();
+        // Round-robin pool index to distribute load without a clock syscall
+        let pool_index = NEXT_NOTIFY_POOL_INDEX.fetch_add(1, Ordering::Relaxed) % NOTIFY_POOL.len();
 
         Self {
             reader_waiters: AtomicU32::new(0),

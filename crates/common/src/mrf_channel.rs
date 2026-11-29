@@ -244,6 +244,9 @@ impl MrfDurableRepairAnchor {
 /// caller remains responsible for persisting the resulting anchor set before
 /// deleting older replay files.
 pub fn consume_verified_mrf_repair_events(anchors: &mut Vec<MrfDurableRepairAnchor>, events: &[MrfVerifiedRepairEvent]) -> usize {
+    if anchors.is_empty() || events.is_empty() {
+        return 0;
+    }
     let before = anchors.len();
     anchors.retain(|anchor| !events.iter().any(|event| anchor.is_proven_by(event)));
     before.saturating_sub(anchors.len())
@@ -590,27 +593,31 @@ fn coalescer_admit(key: MrfIdentityKey) -> Result<MrfIngressLease, MrfIngressRes
         .lock()
         .map_err(|_| MrfIngressResult::Dropped(MrfDropReason::CoalescerFull))?;
     let now = Instant::now();
-    let before = entries.len();
-    let mut expired_bytes = 0usize;
-    entries.retain(|_, entry| {
-        if entry.expires_at > now {
-            true
-        } else {
-            expired_bytes = expired_bytes.saturating_add(entry.bytes);
-            false
-        }
-    });
-    let evicted = before.saturating_sub(entries.len());
-    if evicted > 0 {
-        MRF_COALESCER_COUNT.fetch_sub(evicted, Ordering::Relaxed);
-        MRF_COALESCER_BYTES.fetch_sub(expired_bytes, Ordering::Relaxed);
-        let evicted = u64::try_from(evicted).unwrap_or(u64::MAX);
-        metrics::counter!("rustfs_heal_mrf_coalescer_expired_total").increment(evicted);
-        metrics::counter!("rustfs_heal_mrf_coalescer_evictions_total").increment(evicted);
-    }
-    if entries.contains_key(&key) {
+    if let Some(existing) = entries.get(&key)
+        && existing.expires_at > now
+    {
         metrics::counter!("rustfs_heal_mrf_coalesced_total").increment(1);
         return Err(MrfIngressResult::Coalesced);
+    }
+    if !entries.is_empty() {
+        let before = entries.len();
+        let mut expired_bytes = 0usize;
+        entries.retain(|_, entry| {
+            if entry.expires_at > now {
+                true
+            } else {
+                expired_bytes = expired_bytes.saturating_add(entry.bytes);
+                false
+            }
+        });
+        let evicted = before.saturating_sub(entries.len());
+        if evicted > 0 {
+            MRF_COALESCER_COUNT.fetch_sub(evicted, Ordering::Relaxed);
+            MRF_COALESCER_BYTES.fetch_sub(expired_bytes, Ordering::Relaxed);
+            let evicted = u64::try_from(evicted).unwrap_or(u64::MAX);
+            metrics::counter!("rustfs_heal_mrf_coalescer_expired_total").increment(evicted);
+            metrics::counter!("rustfs_heal_mrf_coalescer_evictions_total").increment(evicted);
+        }
     }
     let bytes = identity_estimated_bytes(&key);
     let count_reserved = reserve(&MRF_COALESCER_COUNT, MRF_COALESCER_MAX_KEYS, 1);
@@ -719,21 +726,23 @@ pub fn try_send_mrf_intent_typed(
         return MrfIngressResult::Dropped(MrfDropReason::OversizedIdentity);
     }
     let (version_id, scope) = canonical_identity(kind, canonical_version(version_id), scope);
+    let bucket: Arc<str> = Arc::from(bucket);
+    let object: Arc<str> = Arc::from(object);
     let key = MrfIdentityKey {
         kind,
-        bucket: Arc::from(bucket),
-        object: Arc::from(object),
+        bucket: Arc::clone(&bucket),
+        object: Arc::clone(&object),
         version_id,
         scope,
     };
-    let lease = match coalescer_admit(key.clone()) {
+    let lease = match coalescer_admit(key) {
         Ok(lease) => lease,
         Err(result) => return result,
     };
     let intent = MrfIntent {
-        bucket: key.bucket.clone(),
-        object: key.object.clone(),
-        version_id: key.version_id,
+        bucket,
+        object,
+        version_id,
         kind,
         delete_marker_purge: None,
         scope,
@@ -743,13 +752,13 @@ pub fn try_send_mrf_intent_typed(
     };
     match sender.try_send(intent) {
         Ok(()) => MrfIngressResult::Enqueued,
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            coalescer_release(&key, Some(lease));
+        Err(mpsc::error::TrySendError::Full(intent)) => {
+            release_mrf_intent(&intent);
             metrics::counter!("rustfs_heal_mrf_dropped_total", "reason" => "channel_full").increment(1);
             MrfIngressResult::Dropped(MrfDropReason::Full)
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            coalescer_release(&key, Some(lease));
+        Err(mpsc::error::TrySendError::Closed(intent)) => {
+            release_mrf_intent(&intent);
             MrfIngressResult::Dropped(MrfDropReason::Uninitialized)
         }
     }
@@ -781,7 +790,20 @@ pub fn try_rearm_mrf_replay_intent(intent: &mut MrfIntent) -> MrfIngressResult {
 
 /// Release the ingress key once the consumer owns the intent.
 pub fn release_mrf_intent(intent: &MrfIntent) {
-    release_mrf_identity(intent.kind, &intent.bucket, &intent.object, intent.version_id, intent.scope, intent.lease);
+    if intent.lease.is_none() {
+        return;
+    }
+    let (version_id, scope) = canonical_identity(intent.kind, intent.version_id, intent.scope);
+    coalescer_release(
+        &MrfIdentityKey {
+            kind: intent.kind,
+            bucket: Arc::clone(&intent.bucket),
+            object: Arc::clone(&intent.object),
+            version_id,
+            scope,
+        },
+        intent.lease,
+    );
 }
 
 pub fn release_mrf_identity(
@@ -792,6 +814,9 @@ pub fn release_mrf_identity(
     scope: Option<MrfScope>,
     lease: Option<MrfIngressLease>,
 ) {
+    if lease.is_none() {
+        return;
+    }
     let (version_id, scope) = canonical_identity(kind, version_id, scope);
     coalescer_release(
         &MrfIdentityKey {

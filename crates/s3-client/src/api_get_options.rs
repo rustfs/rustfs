@@ -143,7 +143,8 @@ impl GetObjectOptions {
     }
 
     pub fn to_query_values(&self) -> HashMap<String, String> {
-        let mut url_values = HashMap::new();
+        let extra = usize::from(!self.version_id.is_empty()) + usize::from(self.part_number > 0);
+        let mut url_values = HashMap::with_capacity(self.req_params.len() + extra);
         if self.version_id != "" {
             url_values.insert("versionId".to_string(), self.version_id.clone());
         }

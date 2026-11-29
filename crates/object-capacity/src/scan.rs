@@ -55,8 +55,8 @@ const RUSTFS_META_TMP_TRASH_DIR: &str = ".trash";
 
 #[derive(Debug)]
 struct DiskScanOutcome {
+    disk: CapacityScopeDisk,
     disk_label: String,
-    drive_path: String,
     duration: Duration,
     result: Result<CapacityScanResult, std::io::Error>,
 }
@@ -200,13 +200,16 @@ fn is_tmp_trash_metadata_not_found(scan_root: &Path, entry_path: &Path, error_ki
 
 async fn scan_disk_used_capacity(disk: CapacityDiskRef) -> DiskScanOutcome {
     let disk_label = disk_metric_label(&disk);
-    let drive_path = disk.drive_path.clone();
     let start = Instant::now();
-    let result = get_dir_size_async(Path::new(&drive_path)).await;
+    let result = get_dir_size_async(Path::new(&disk.drive_path)).await;
+    let disk = CapacityScopeDisk {
+        endpoint: disk.endpoint,
+        drive_path: disk.drive_path,
+    };
 
     DiskScanOutcome {
+        disk,
         disk_label,
-        drive_path,
         duration: start.elapsed(),
         result,
     }
@@ -248,7 +251,7 @@ async fn calculate_data_dir_used_capacity_report(
                     subsystem = LOG_SUBSYSTEM_SCAN,
                     result = "ok",
                     disk_label = %outcome.disk_label,
-                    drive_path = %outcome.drive_path,
+                    drive_path = %outcome.disk.drive_path,
                     used_bytes = scan.used_bytes,
                     file_count = scan.file_count,
                     sampled_count = scan.sampled_count,
@@ -269,15 +272,10 @@ async fn calculate_data_dir_used_capacity_report(
                 }
                 has_failure |= scan.had_partial_errors;
                 has_success = true;
-                if let Some(disk) = disks
-                    .iter()
-                    .find(|disk| disk.drive_path == outcome.drive_path && disk_metric_label(disk) == outcome.disk_label)
-                {
-                    per_disk.push(DiskCapacityScanResult {
-                        disk: disk_scope_key(disk),
-                        scan,
-                    });
-                }
+                per_disk.push(DiskCapacityScanResult {
+                    disk: outcome.disk,
+                    scan,
+                });
             }
             Err(e) => {
                 record_capacity_scan_disk(outcome.disk_label.as_str(), outcome.duration, 0, 0, false, true);
@@ -287,7 +285,7 @@ async fn calculate_data_dir_used_capacity_report(
                     subsystem = LOG_SUBSYSTEM_SCAN,
                     result = "error",
                     disk_label = %outcome.disk_label,
-                    drive_path = %outcome.drive_path,
+                    drive_path = %outcome.disk.drive_path,
                     duration_ms = outcome.duration.as_millis() as u64,
                     error = ?e,
                     "capacity scan disk failed"
@@ -493,7 +491,7 @@ impl ProgressMonitor {
         clamped_timeout
     }
 
-    fn update_and_check_timeout(&mut self, files_processed: usize, avg_file_size: u64) -> Result<(), std::io::Error> {
+    fn update_and_check_timeout(&mut self, files_processed: usize, avg_file_size: u64) -> Result<bool, std::io::Error> {
         let elapsed = self.start_time.elapsed();
         let dynamic_timeout = if self.enable_dynamic_timeout {
             self.calculate_dynamic_timeout(files_processed, avg_file_size)
@@ -524,13 +522,14 @@ impl ProgressMonitor {
             ));
         }
 
-        Ok(())
+        Ok(elapsed >= dynamic_timeout / 2)
     }
 
     /// True once at least half of the current (possibly dynamic) time budget
     /// has elapsed — the signal to stop growing the exact prefix and start
     /// sampling, so that when the timeout fires a usable sample exists even on
     /// disks too slow to enumerate the full exact prefix (backlog#1013 S03).
+    #[cfg(test)]
     fn half_budget_elapsed(&mut self, file_count: usize, avg_file_size: u64) -> bool {
         let budget = if self.enable_dynamic_timeout {
             self.calculate_dynamic_timeout(file_count, avg_file_size)
@@ -813,22 +812,25 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
                     0
                 };
 
-                if let Err(e) = progress_monitor.update_and_check_timeout(file_count, avg_size) {
-                    if let Some(result) = timeout_fallback_estimate(
-                        path,
-                        "timeout",
-                        exact_prefix_bytes,
-                        overflow_sampled_bytes,
-                        file_count,
-                        sampled_count,
-                        effective_threshold,
-                        had_partial_errors,
-                        start_time,
-                    ) {
-                        return Ok(result);
+                let half_budget_elapsed = match progress_monitor.update_and_check_timeout(file_count, avg_size) {
+                    Ok(half_elapsed) => half_elapsed,
+                    Err(e) => {
+                        if let Some(result) = timeout_fallback_estimate(
+                            path,
+                            "timeout",
+                            exact_prefix_bytes,
+                            overflow_sampled_bytes,
+                            file_count,
+                            sampled_count,
+                            effective_threshold,
+                            had_partial_errors,
+                            start_time,
+                        ) {
+                            return Ok(result);
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
-                }
+                };
 
                 // Half the time budget is gone and the exact prefix hasn't
                 // filled: freeze the threshold at the current position so the
@@ -836,10 +838,7 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
                 // disk too slow to enumerate the full prefix within the budget
                 // reaches the timeout with sampled_count == 0 and used to lose
                 // the whole scan (backlog#1013 S03).
-                if effective_threshold == max_files_threshold
-                    && file_count < effective_threshold
-                    && progress_monitor.half_budget_elapsed(file_count, avg_size)
-                {
+                if effective_threshold == max_files_threshold && file_count < effective_threshold && half_budget_elapsed {
                     effective_threshold = file_count.max(1);
                     info!(
                         event = EVENT_CAPACITY_SCAN_SAMPLING_APPLIED,

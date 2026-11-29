@@ -3730,10 +3730,27 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 let opts = &commit_opts;
                 let result: Result<PartInfo> = async {
                     let commit_check_started = rustfs_io_metrics::put_stage_timer();
-                    let (commit_fi, _) = commit_set
-                        .check_upload_id_exists_with_opts(bucket, object, upload_id, multipart_size_limit.is_some(), opts)
-                        .await?;
-                    rustfs_io_metrics::record_put_object_stage_duration_from("multipart_set_disk_commit_upload_check", commit_check_started);
+                    let fast_commit_head_verified = _upload_commit_guard.is_some() && multipart_size_limit.is_none() && {
+                        let commit_disks = commit_set.get_disks_internal().await;
+                        commit_disks.len() == commit_set.set_drive_count
+                            && commit_disks.iter().all(|disk| {
+                                disk.as_ref().is_some_and(|disk| {
+                                    disk.has_active_multipart_source_matching(&upload_id_path, fi.data_dir, fi.mod_time)
+                                })
+                            })
+                    };
+                    let commit_fi = if fast_commit_head_verified {
+                        fi.clone()
+                    } else {
+                        let (commit_fi, _) = commit_set
+                            .check_upload_id_exists_with_opts(bucket, object, upload_id, multipart_size_limit.is_some(), opts)
+                            .await?;
+                        commit_fi
+                    };
+                    rustfs_io_metrics::record_put_object_stage_duration_from(
+                        "multipart_set_disk_commit_upload_check",
+                        commit_check_started,
+                    );
                     let commit_size_limit = multipart_size_limit_from_metadata(&commit_fi.metadata)?;
                     if commit_size_limit != multipart_size_limit {
                         return Err(Error::InvalidArgument(
@@ -5460,25 +5477,6 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             }
         }
 
-        let completed_part_numbers = fi.parts.iter().map(|part| part.number).collect::<HashSet<_>>();
-        let mut parts = Vec::with_capacity(staged_part_numbers.len());
-
-        for part_number in staged_part_numbers {
-            parts.push(path_join_buf(&[
-                &upload_id_path,
-                upload_data_dir.as_str(),
-                format!("part.{part_number}.meta").as_str(),
-            ]));
-
-            if !completed_part_numbers.contains(&part_number) {
-                parts.push(path_join_buf(&[
-                    &upload_id_path,
-                    upload_data_dir.as_str(),
-                    format!("part.{part_number}").as_str(),
-                ]));
-            }
-        }
-
         // Phase 2 (backlog#899): fence the commit on lock loss before any destructive
         // step. If the refresh heartbeat has observed a refresh-quorum loss, another
         // writer may have re-acquired this object's lock; proceeding would race a
@@ -5709,7 +5707,32 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 }
             }
         } else {
-            (shuffle_disks.clone(), vec![None; shuffle_disks.len()])
+            (shuffle_disks, Vec::new())
+        };
+        let can_skip_part_cleanup = !needs_upgrade
+            && commit_disks
+                .iter()
+                .all(|disk| disk.as_ref().is_some_and(|disk| disk.is_local()));
+        let parts = if can_skip_part_cleanup {
+            Vec::new()
+        } else {
+            let completed_part_numbers = fi.parts.iter().map(|part| part.number).collect::<HashSet<_>>();
+            let mut parts = Vec::with_capacity(staged_part_numbers.len());
+            for part_number in staged_part_numbers {
+                parts.push(path_join_buf(&[
+                    &upload_id_path,
+                    upload_data_dir.as_str(),
+                    format!("part.{part_number}.meta").as_str(),
+                ]));
+                if !completed_part_numbers.contains(&part_number) {
+                    parts.push(path_join_buf(&[
+                        &upload_id_path,
+                        upload_data_dir.as_str(),
+                        format!("part.{part_number}").as_str(),
+                    ]));
+                }
+            }
+            parts
         };
         let commit_set = self.clone();
         let commit_bucket = bucket.to_owned();
@@ -5885,7 +5908,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             )
             .await;
             if let Ok(rename_commit) = rename_result.as_mut() {
-                commit_set.record_capacity_scope_if_needed(commit_capacity_scope_token, &rename_commit.capacity_disks);
+                commit_set.record_capacity_scope_if_needed(commit_capacity_scope_token, rename_commit.capacity_disks());
                 debug_assert!(
                     rename_commit.tail_drain.is_none(),
                     "multipart completion disables early ACK and must not detach a rename tail"
@@ -5981,10 +6004,6 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             // parts; deleting them before the commit would strand the upload
             // permanently. This mirrors the "clean up only after commit" pattern
             // already used for the old data-dir GC and the upload-dir delete_all below.
-            let can_skip_part_cleanup = !needs_upgrade
-                && commit_disks
-                    .iter()
-                    .all(|disk| disk.as_ref().is_some_and(|disk| disk.is_local()));
             if !can_skip_part_cleanup {
                 commit_set.cleanup_multipart_path(&parts).await;
             }
