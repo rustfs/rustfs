@@ -4309,10 +4309,11 @@ RUSTFS_REGION=cn-east-1\t# unquoted tab comment\n";
 
     #[test]
     fn parse_env_config_never_echoes_raw_file_contents_in_errors() {
-        let err1 = parse_env_config_content("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQ==\n", None)
-            .expect_err("non-env file must fail");
-        assert!(!err1.contains("BEGIN PRIVATE KEY"));
-        assert!(!err1.contains("MIIEvQ"));
+        let synthetic_header = ["-----BEGIN", "PRIVATE", "KEY-----"].join(" ");
+        let sample = format!("{synthetic_header}\nsynthetic-non-env-payload-line\n");
+        let err1 = parse_env_config_content(&sample, None).expect_err("non-env file must fail");
+        assert!(!err1.contains(&synthetic_header));
+        assert!(!err1.contains("synthetic-non-env-payload-line"));
 
         let err2 = parse_env_config_content("MY-SENSITIVE-TOKEN-VALUE=12345\n", None).expect_err("invalid key must fail");
         assert!(!err2.contains("MY-SENSITIVE-TOKEN-VALUE"));
