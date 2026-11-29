@@ -229,6 +229,7 @@ impl TraceBus {
         }
     }
 
+    #[inline]
     pub fn subscriber_count(&self) -> usize {
         self.subscriber_count.load(Ordering::Acquire)
     }
@@ -242,6 +243,7 @@ impl TraceBus {
         }
     }
 
+    #[inline]
     pub fn emit(&self, build: impl FnOnce() -> TraceEvent) -> bool {
         if self.subscriber_count() == 0 {
             return false;
@@ -250,6 +252,7 @@ impl TraceBus {
         self.sender.send(Arc::new(build())).is_ok()
     }
 
+    #[inline]
     pub fn telemetry_subscriber_count(&self) -> usize {
         self.telemetry_subscriber_count.load(Ordering::Acquire)
     }
@@ -263,6 +266,7 @@ impl TraceBus {
         }
     }
 
+    #[inline]
     pub fn emit_telemetry(&self, build: impl FnOnce() -> TelemetryTraceEvent) -> bool {
         if self.telemetry_subscriber_count() == 0 {
             return false;
@@ -322,6 +326,7 @@ impl Drop for TelemetryTraceSubscription {
     }
 }
 
+#[inline]
 pub fn global_trace_bus() -> &'static TraceBus {
     GLOBAL_TRACE_BUS.get_or_init(TraceBus::default)
 }
@@ -330,10 +335,12 @@ pub fn subscribe_trace_events() -> TraceSubscription {
     global_trace_bus().subscribe()
 }
 
+#[inline]
 pub fn trace_emit(build: impl FnOnce() -> TraceEvent) -> bool {
     global_trace_bus().emit(build)
 }
 
+#[inline]
 pub fn trace_subscriber_count() -> usize {
     global_trace_bus().subscriber_count()
 }
@@ -342,10 +349,12 @@ pub fn subscribe_telemetry_trace_events() -> TelemetryTraceSubscription {
     global_trace_bus().subscribe_telemetry()
 }
 
+#[inline]
 pub fn telemetry_trace_emit(build: impl FnOnce() -> TelemetryTraceEvent) -> bool {
     global_trace_bus().emit_telemetry(build)
 }
 
+#[inline]
 pub fn telemetry_trace_subscriber_count() -> usize {
     global_trace_bus().telemetry_subscriber_count()
 }
