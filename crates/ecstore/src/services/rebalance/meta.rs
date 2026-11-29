@@ -693,6 +693,20 @@ pub(super) fn should_preserve_rebalance_stopped_state(
     (meta_stopped || status == RebalStatus::Stopped) && matches!(terminal_event, RebalanceTerminalEvent::Completed { .. })
 }
 
+pub(super) fn should_propagate_rebalance_terminal_reload(
+    status_before: RebalStatus,
+    status_after: RebalStatus,
+    meta_stopped: bool,
+    stop_requested: bool,
+    stopped_terminal_event: bool,
+) -> bool {
+    status_before != status_after
+        && is_rebalance_terminal_status(status_after)
+        && !meta_stopped
+        && !stop_requested
+        && !stopped_terminal_event
+}
+
 pub(super) fn resolve_rebalance_participants(pool_stats: &[RebalanceStats], pool_count: usize) -> Vec<bool> {
     let mut participants = vec![false; pool_count];
 
