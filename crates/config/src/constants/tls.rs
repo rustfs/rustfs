@@ -118,6 +118,19 @@ pub const DEFAULT_H2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024; // 64 KB
 pub const ENV_H2_MAX_CONCURRENT_STREAMS: &str = "RUSTFS_H2_MAX_CONCURRENT_STREAMS";
 pub const DEFAULT_H2_MAX_CONCURRENT_STREAMS: u32 = 2048;
 
+/// Environment variable for HTTP/2 max pending-accept reset streams on external connections.
+/// Keeps CVE-2023-44487 (HTTP/2 Rapid Reset) protection bounded for untrusted clients.
+/// Default: 20 (matching h2's default).
+pub const ENV_H2_MAX_PENDING_ACCEPT_RESET_STREAMS: &str = "RUSTFS_H2_MAX_PENDING_ACCEPT_RESET_STREAMS";
+pub const DEFAULT_H2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
+
+/// Environment variable for HTTP/2 max pending-accept reset streams on cluster peer connections.
+/// Inter-node gRPC quorum reads, lock hedges, and probes legitimately cancel surplus RPC
+/// streams in bursts over shared HTTP/2 connections.
+/// Default: 2048 (matching `DEFAULT_H2_MAX_CONCURRENT_STREAMS`).
+pub const ENV_H2_INTERNODE_MAX_PENDING_ACCEPT_RESET_STREAMS: &str = "RUSTFS_H2_INTERNODE_MAX_PENDING_ACCEPT_RESET_STREAMS";
+pub const DEFAULT_H2_INTERNODE_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 2048;
+
 /// Environment variable for HTTP/2 keep-alive interval (seconds)
 /// Default: 20
 pub const ENV_H2_KEEP_ALIVE_INTERVAL: &str = "RUSTFS_H2_KEEP_ALIVE_INTERVAL";
