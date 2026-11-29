@@ -50,6 +50,10 @@ concurrency:
   group: oidc-keycloak-live-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 jobs:
   oidc-keycloak-live:
     name: OIDC Keycloak live gate
@@ -66,8 +70,10 @@ jobs:
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
-          cache-shared-key: oidc-keycloak-live
-          cache-save-if: "true"
+          # Reuse the hosted server cache instead of writing PR-scoped entries
+          # into the 10GB repository cache quota.
+          cache-shared-key: ci-e2e-distributed-hosted
+          cache-save-if: "false"
           install-build-packaging-tools: "false"
           install-test-tools: "false"
 

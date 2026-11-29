@@ -76,13 +76,31 @@ compiler_env() {
     ' "$1" | sort
 }
 
-ci_env="$(compiler_env .github/workflows/ci.yml)"
 warm_env="$(compiler_env .github/workflows/cache-warm.yml)"
 
-if [ "$ci_env" != "$warm_env" ]; then
-    echo "CI and cache-warm compiler environments differ; rust-cache keys will not match:" >&2
-    diff -u <(printf '%s\n' "$ci_env") <(printf '%s\n' "$warm_env") >&2 || true
-    exit 1
-fi
+shared_cache_workflows=(
+    .github/workflows/ci.yml
+    .github/workflows/dual-stack-nightly.yml
+    .github/workflows/e2e-replication-nightly.yml
+    .github/workflows/fuzz.yml
+    .github/workflows/gateway-acceptance.yml
+    .github/workflows/mint.yml
+    .github/workflows/reference-parity.yml
+    .github/workflows/e2e-distributed.yml
+    .github/workflows/e2e-upgrade.yml
+    .github/workflows/minio-interop.yml
+    .github/workflows/oidc-keycloak.yml
+    .github/workflows/on-demand-migration-interop.yml
+    .github/workflows/rdma-feature-check.yml
+)
 
-echo "OK: cache-warm and CI compiler environments match"
+for reader in "${shared_cache_workflows[@]}"; do
+    reader_env="$(compiler_env "$reader")"
+    if [ "$reader_env" != "$warm_env" ]; then
+        echo "$reader and cache-warm compiler environments differ; rust-cache keys will not match:" >&2
+        diff -u <(printf '%s\n' "$reader_env") <(printf '%s\n' "$warm_env") >&2 || true
+        exit 1
+    fi
+done
+
+echo "OK: cache-warm and shared-cache reader compiler environments match"

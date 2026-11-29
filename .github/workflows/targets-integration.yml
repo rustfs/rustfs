@@ -61,7 +61,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           cache-shared-key: targets-live-lane-hosted
-          cache-save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'schedule' }}
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           install-build-packaging-tools: 'false'
           install-test-tools: 'false'
 
