@@ -4254,12 +4254,12 @@ mod tests {
                         assert_eq!(input["input"]["identity"]["account"], credential.access_key);
                         assert_eq!(input["input"]["identity"]["is_owner"], false);
                     }
-                    *get_policy_plugin_state().write().await = PolicyPluginState::Failed;
+                    get_policy_plugin_state().store(Arc::new(PolicyPluginState::Failed));
                     assert!(matches!(
                         iam.is_allowed_with_resource_policy(&request, None).await,
                         Err(Error::IamSysNotInitialized)
                     ));
-                    *get_policy_plugin_state().write().await = PolicyPluginState::Disabled;
+                    get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
                 }
             })
             .await;
@@ -4285,7 +4285,7 @@ mod tests {
                 ));
                 attach(&iam, ACCOUNT, Some(policy("Allow", "s3vectors:GetVectors")));
                 assert!(matches!(iam.is_allowed_with_resource_policy(&request, Some(&resource)).await, Ok(true)));
-                *get_policy_plugin_state().write().await = PolicyPluginState::Failed;
+                get_policy_plugin_state().store(Arc::new(PolicyPluginState::Failed));
                 assert!(matches!(
                     iam.is_allowed_with_resource_policy(&request, Some(&resource)).await,
                     Err(Error::IAMActionNotAllowed)
@@ -4410,7 +4410,7 @@ mod tests {
                     assert_eq!(input["input"]["context"]["conditions"]["ResourceTag/project"], json!(["search"]));
                 }
                 for state in [PolicyPluginState::Initializing, PolicyPluginState::Failed] {
-                    *get_policy_plugin_state().write().await = state;
+                    get_policy_plugin_state().store(Arc::new(state));
                     assert!(matches!(
                         iam.is_allowed_with_resource_policy(&request, Some(&resource)).await,
                         Err(Error::IamSysNotInitialized)
