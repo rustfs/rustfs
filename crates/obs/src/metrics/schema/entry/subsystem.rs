@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::entry::path_utils::format_path_to_metric_name;
+use std::borrow::Cow;
 
 /// The metrics subsystem is a subgroup of metrics within a namespace
 /// The metrics subsystem, which represents a subgroup of metrics within a namespace
@@ -106,8 +107,35 @@ impl MetricSubsystem {
     }
 
     /// Get the formatted metric name format string
-    pub fn as_str(&self) -> String {
-        format_path_to_metric_name(self.path())
+    pub fn as_str(&self) -> Cow<'_, str> {
+        match self {
+            Self::ApiRequests => Cow::Borrowed("api_requests"),
+            Self::BucketApi => Cow::Borrowed("bucket_api"),
+            Self::BucketReplication => Cow::Borrowed("bucket_replication"),
+            Self::SystemNetworkInternode => Cow::Borrowed("system_network_internode"),
+            Self::SystemNetworkHost => Cow::Borrowed("system_network_host"),
+            Self::SystemDrive => Cow::Borrowed("system_drive"),
+            Self::SystemMemory => Cow::Borrowed("system_memory"),
+            Self::SystemCpu => Cow::Borrowed("system_cpu"),
+            Self::SystemProcess => Cow::Borrowed("system_process"),
+            Self::SystemGpu => Cow::Borrowed("system_gpu"),
+            Self::DebugGo => Cow::Borrowed("debug_go"),
+            Self::ClusterHealth => Cow::Borrowed("cluster_health"),
+            Self::ClusterUsageObjects => Cow::Borrowed("cluster_usage_objects"),
+            Self::ClusterUsageBuckets => Cow::Borrowed("cluster_usage_buckets"),
+            Self::ClusterErasureSet => Cow::Borrowed("cluster_erasure_set"),
+            Self::ClusterIam => Cow::Borrowed("cluster_iam"),
+            Self::ClusterConfig => Cow::Borrowed("cluster_config"),
+            Self::Ilm => Cow::Borrowed("ilm"),
+            Self::Tier => Cow::Borrowed("tier"),
+            Self::Audit => Cow::Borrowed("audit"),
+            Self::Replication => Cow::Borrowed("replication"),
+            Self::Notification => Cow::Borrowed("notification"),
+            Self::Scanner => Cow::Borrowed("scanner"),
+            Self::Compression => Cow::Borrowed("compression"),
+            Self::OnDemandMigration => Cow::Borrowed("on_demand_migration"),
+            Self::Custom(path) => Cow::Owned(format_path_to_metric_name(path)),
+        }
     }
 
     /// Create a subsystem enumeration from a path string
