@@ -14,7 +14,7 @@
 
 use super::init_format::{
     check_format_erasure_values, formats_match_reference_slots, legacy_format_max_bytes, read_legacy_format_bytes,
-    retain_format_quorum_members, write_format_file,
+    retain_format_quorum_members_with_mode, write_format_file,
 };
 use crate::disk::{DiskAPI, DiskStore, RUSTFS_META_BUCKET, error::DiskError, format::FormatV3};
 use crate::error::{Error, Result};
@@ -105,6 +105,7 @@ pub(super) async fn write_format_bootstrap_intents(disks: &[Option<DiskStore>], 
 /// Completes an anchored plan before its first format publication, or restores
 /// explicitly unformatted slots from a complete durable intent set. Partial
 /// intent sets grant no authority once any format has been published.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resume_format_bootstrap(
     instance_ctx: &Arc<InstanceContext>,
     disks: &mut [Option<DiskStore>],
@@ -113,6 +114,7 @@ pub(super) async fn resume_format_bootstrap(
     set_count: usize,
     set_drive_count: usize,
     deployment_id: Option<Uuid>,
+    staged_mode: bool,
 ) -> Result<Option<FormatV3>> {
     if disks.is_empty()
         || disks.len() != formats.len()
@@ -220,7 +222,7 @@ pub(super) async fn resume_format_bootstrap(
     format.erasure.this = Uuid::nil();
     format.disk_info = None;
     let members = vec![true; disks.len()];
-    retain_format_quorum_members(instance_ctx, disks, &format, &members, None, set_drive_count).await?;
+    retain_format_quorum_members_with_mode(instance_ctx, disks, &format, &members, None, set_drive_count, staged_mode).await?;
     Ok(Some(format))
 }
 

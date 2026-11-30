@@ -322,6 +322,7 @@ impl RustFSServerBuilder {
 impl RustFSServer {
     fn from_started(started: EmbeddedStartedServer, runtime_owner: EmbeddedRuntimeOwner) -> Self {
         Self {
+            server_ctx: started.server_ctx,
             address: started.bound_addr,
             access_key: started.access_key,
             secret_key: started.secret_key,
@@ -344,6 +345,7 @@ impl RustFSServer {
 /// Dropping the server performs best-effort synchronous cleanup and may leave
 /// async or process-global subsystems running until process exit.
 pub struct RustFSServer {
+    server_ctx: std::sync::Arc<crate::storage_api::server::http::ServerContextSlot>,
     address: SocketAddr,
     access_key: String,
     secret_key: String,
@@ -394,6 +396,7 @@ impl RustFSServer {
     }
 
     async fn do_shutdown(&mut self) {
+        crate::pool_reload::unregister_runtime(&self.server_ctx);
         let Some(runtime_owner) = self.runtime_owner.take() else {
             return;
         };
@@ -413,6 +416,7 @@ impl RustFSServer {
 
 impl Drop for RustFSServer {
     fn drop(&mut self) {
+        crate::pool_reload::unregister_runtime(&self.server_ctx);
         let Some(runtime_owner) = self.runtime_owner.take() else {
             return;
         };

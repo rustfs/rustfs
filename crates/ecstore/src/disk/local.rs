@@ -8394,6 +8394,7 @@ pub struct LocalDisk {
     // handles while separating replacement roots at the same configured path.
     format_control_key: PathBuf,
     pub endpoint: Endpoint,
+    endpoint_pool_idx: std::sync::atomic::AtomicI32,
     pub disk_info_cache: Arc<Cache<DiskInfo>>,
     pub scanning: Arc<AtomicU32>,
     pub rotational: bool,
@@ -8662,6 +8663,16 @@ impl LocalDisk {
             .unwrap_or(crate::disk::multipart_source::ProofVerificationContext::RpcOnly)
     }
 
+    pub(crate) fn current_endpoint(&self) -> Endpoint {
+        let mut ep = self.endpoint.clone();
+        ep.pool_idx = self.endpoint_pool_idx.load(Ordering::Acquire);
+        ep
+    }
+
+    pub(crate) fn set_pool_index(&self, pool_idx: i32) {
+        self.endpoint_pool_idx.store(pool_idx, Ordering::Release);
+    }
+
     pub(crate) fn bind_multipart_proof_authority(
         &self,
         authority: &crate::disk::multipart_source::ProofVerificationContext,
@@ -8673,7 +8684,7 @@ impl LocalDisk {
                 Err(DiskError::ConditionalDeleteConflict)
             };
         }
-        authority.validate_endpoint(&self.endpoint)?;
+        authority.validate_endpoint(&self.current_endpoint())?;
         let stored = self.multipart_proof_authority.get_or_init(|| authority.clone());
         if !stored.same_authority(authority) {
             return Err(DiskError::ConditionalDeleteConflict);
@@ -8986,6 +8997,7 @@ impl LocalDisk {
             #[cfg(target_os = "linux")]
             mount_lease_identity,
             endpoint: ep.clone(),
+            endpoint_pool_idx: std::sync::atomic::AtomicI32::new(ep.pool_idx),
             format_path,
             io_format_path,
             format_info: Arc::new(RwLock::new(format_info)),
@@ -15473,7 +15485,7 @@ impl DiskAPI for LocalDisk {
     }
 
     fn endpoint(&self) -> Endpoint {
-        self.endpoint.clone()
+        self.current_endpoint()
     }
 
     async fn close(&self) -> Result<()> {
@@ -15497,14 +15509,9 @@ impl DiskAPI for LocalDisk {
     }
 
     fn get_disk_location(&self) -> DiskLocation {
+        let pool_idx = self.endpoint_pool_idx.load(Ordering::Acquire);
         DiskLocation {
-            pool_idx: {
-                if self.endpoint.pool_idx < 0 {
-                    None
-                } else {
-                    Some(self.endpoint.pool_idx as usize)
-                }
-            },
+            pool_idx: { if pool_idx < 0 { None } else { Some(pool_idx as usize) } },
             set_idx: {
                 if self.endpoint.set_idx < 0 {
                     None

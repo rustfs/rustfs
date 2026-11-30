@@ -585,7 +585,20 @@ impl<T: Store> IamSys<T> {
     pub fn sync_metrics_snapshot(&self) -> IamSyncMetricsSnapshot {
         self.store.sync_metrics_snapshot()
     }
+}
 
+impl IamSys<crate::store::object::ObjectStore> {
+    /// Atomically rebind the IAM storage backend to a successor `ECStore`
+    /// generation after a live pool topology hot-reload.
+    pub fn rebind_store(&self, store: Arc<crate::IamStore>) {
+        self.store.api.rebind_store(store);
+    }
+}
+
+impl<T> IamSys<T>
+where
+    T: Store,
+{
     pub async fn set_policy_plugin_client(client: rustfs_policy::policy::opa::AuthZPlugin) {
         get_policy_plugin_state().store(Arc::new(PolicyPluginState::Ready(client)));
     }
@@ -3518,8 +3531,8 @@ mod tests {
                     ("no_proxy", Some("127.0.0.1,localhost")),
                 ],
                 async {
-                    let previous = IamSys::<StsTestMockStore>::policy_plugin_state().await;
-                    get_policy_plugin_state().store(Arc::new(PolicyPluginState::Disabled));
+                    let plugin_state = get_policy_plugin_state();
+                    let previous = plugin_state.swap(Arc::new(PolicyPluginState::Disabled));
                     let result = std::panic::AssertUnwindSafe(async {
                         let store = StsTestMockStore::new(true);
                         let iam = IamSys::new(IamCache::new(store).await.expect("initialize Vector IAM fixture"));
@@ -3527,7 +3540,7 @@ mod tests {
                     })
                     .catch_unwind()
                     .await;
-                    get_policy_plugin_state().store(Arc::new(previous));
+                    plugin_state.store(previous);
                     if let Err(payload) = result {
                         std::panic::resume_unwind(payload);
                     }

@@ -1080,7 +1080,10 @@ impl ECStore {
 
     #[tracing::instrument(skip(self, bucktes))]
     pub async fn init_rebalance_start(self: &Arc<Self>, bucktes: Vec<String>) -> Result<String> {
+        let movement_start_gate = self.ctx.movement_start_gate();
+        let _instance_start_guard = movement_start_gate.lock().await;
         let _start_guard = self.start_gate.lock().await;
+        self.ensure_not_retired()?;
         {
             let decommission_running = self.is_decommission_running().await;
             let rebalance_meta = self.rebalance_meta.read().await;
@@ -1099,7 +1102,10 @@ impl ECStore {
 
     #[tracing::instrument(skip(self))]
     pub async fn start_rebalance_for_id(self: &Arc<Self>, expected_id: &str) -> Result<()> {
+        let movement_start_gate = self.ctx.movement_start_gate();
+        let _instance_start_guard = movement_start_gate.lock().await;
         let _start_guard = self.start_gate.lock().await;
+        self.ensure_not_retired()?;
         let _activation_guard = self
             .rebalance_activation_write_guard(Some(expected_id), "start rebalance")
             .await?;

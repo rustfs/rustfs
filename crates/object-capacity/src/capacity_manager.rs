@@ -1471,6 +1471,20 @@ pub async fn start_background_task(disks: Vec<CapacityDiskRef>) {
 
 /// Start capacity refresh and metrics schedulers with lifecycle ownership.
 pub async fn start_background_tasks(disks: Vec<CapacityDiskRef>) -> CapacityBackgroundTasks {
+    start_background_tasks_dynamic(move || {
+        let disks = disks.clone();
+        async move { disks }
+    })
+    .await
+}
+
+/// Start capacity refresh and metrics schedulers using a dynamic local-disk
+/// discovery closure so topology hot-reload additions and removals are tracked.
+pub async fn start_background_tasks_dynamic<F, Fut>(disk_provider: F) -> CapacityBackgroundTasks
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Vec<CapacityDiskRef>> + Send + 'static,
+{
     let manager = get_capacity_manager();
     let manager_for_refresh = manager.clone();
     let manager_for_metrics = manager.clone();
@@ -1487,7 +1501,12 @@ pub async fn start_background_tasks(disks: Vec<CapacityDiskRef>) -> CapacityBack
 
     tasks.spawn(async move {
         run_scheduled_refresh_loop(refresh_interval, refresh_shutdown, move || {
-            run_scheduled_capacity_refresh(manager_for_refresh.clone(), disks.clone())
+            let manager = manager_for_refresh.clone();
+            let fut = disk_provider();
+            async move {
+                let disks = fut.await;
+                run_scheduled_capacity_refresh(manager, disks).await
+            }
         })
         .await;
     });

@@ -339,7 +339,7 @@ fn attach_quota_mutation_body_digest<T>(
     let topology = crate::services::notification_sys::configured_fleet_topology_fingerprint()
         .ok_or_else(|| Error::other("quota mutation topology is not initialized or conflicts with startup"))?;
     let body = canonical_body.map_err(|_| Error::other("quota request length cannot be represented"))?;
-    let body = rustfs_protos::canonical_quota_mutation_request_body(topology, &body)
+    let body = rustfs_protos::canonical_quota_mutation_request_body(&topology, &body)
         .map_err(|_| Error::other("quota topology envelope length cannot be represented"))?;
     request.metadata_mut().insert(
         rustfs_protos::QUOTA_MUTATION_TOPOLOGY_HEADER,
@@ -1026,6 +1026,8 @@ pub struct RemoteDisk {
     pub scanning: Arc<AtomicU32>,
     /// Whether health checking is enabled
     health_check: bool,
+    /// Ensures `enable_health_check` spawns at most one active monitor per handle
+    health_monitor_started: AtomicBool,
     /// Health tracker for connection monitoring
     health: Arc<DiskHealthTracker>,
     /// Cancellation token for monitoring tasks
@@ -1047,6 +1049,12 @@ pub struct RemoteDisk {
     bulk_body_admission: Option<Arc<Semaphore>>,
     bulk_body_wait_timeout: Duration,
     rename_admission: Option<Arc<Semaphore>>,
+}
+
+impl Drop for RemoteDisk {
+    fn drop(&mut self) {
+        self.cancel_token.cancel();
+    }
 }
 
 /// Shortest gap between two failure warnings of one kind from one remote disk.
@@ -1840,6 +1848,7 @@ impl RemoteDisk {
             endpoint: ep.clone(),
             scanning: Arc::new(AtomicU32::new(0)),
             health_check: opt.health_check && env_health_check,
+            health_monitor_started: AtomicBool::new(false),
             health: Arc::new(DiskHealthTracker::new()),
             cancel_token: CancellationToken::new(),
             recovery_monitor_active: Arc::new(AtomicBool::new(false)),
@@ -2185,7 +2194,7 @@ impl RemoteDisk {
     /// Used to defer health checks until after startup format loading completes,
     /// so that remote peers have time to come online.
     pub fn enable_health_check(&self) {
-        if !self.health_check {
+        if !self.health_check || self.health_monitor_started.swap(true, Ordering::AcqRel) {
             return;
         }
         let health = Arc::clone(&self.health);
@@ -14744,7 +14753,7 @@ mod tests {
     async fn remote_disk_builds_optional_complete_body_gate_from_configuration() {
         temp_env::async_with_vars([(rustfs_config::ENV_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT, Some("3"))], async {
             let disk = remote_disk_for_addr("http://127.0.0.1:59996").await;
-            let gate = disk.bulk_body_admission.expect("configured body gate");
+            let gate = disk.bulk_body_admission.clone().expect("configured body gate");
             assert_eq!(gate.available_permits(), 3);
         })
         .await;

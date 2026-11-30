@@ -273,10 +273,11 @@ pub async fn init_bucket_metadata_sys(api: Arc<ECStore>, buckets: Vec<String>) {
 
     let mut sys = BucketMetadataSys::new(api);
     sys.init(buckets).await;
+    let store_cell = sys.store_handle();
 
     let sys = Arc::new(RwLock::new(sys));
 
-    instance_ctx.init_bucket_metadata_sys(sys.clone());
+    instance_ctx.init_bucket_metadata_sys_with_store_cell(sys.clone(), store_cell);
 
     if is_dist_erasure {
         start_refresh_buckets_metadata_loop(sys);
@@ -2568,7 +2569,7 @@ pub struct BucketMetadataSys {
     /// Physically missing names are TTL-bounded to limit memory under bogus
     /// name floods while avoiding repeated namespace and erasure reads.
     missing_buckets: moka::future::Cache<String, ()>,
-    api: Weak<ECStore>,
+    api: Arc<std::sync::RwLock<Weak<ECStore>>>,
 }
 
 impl BucketMetadataSys {
@@ -2603,7 +2604,7 @@ impl BucketMetadataSys {
                 .max_capacity(MISSING_BUCKET_MAX_ENTRIES)
                 .time_to_live(MISSING_BUCKET_TTL)
                 .build(),
-            api: Arc::downgrade(&api),
+            api: Arc::new(std::sync::RwLock::new(Arc::downgrade(&api))),
         }
     }
 
@@ -2689,7 +2690,11 @@ impl BucketMetadataSys {
     }
 
     pub(crate) fn object_store_if_live(&self) -> Option<Arc<ECStore>> {
-        self.api.upgrade()
+        self.api.read().unwrap_or_else(|poisoned| poisoned.into_inner()).upgrade()
+    }
+
+    pub(crate) fn store_handle(&self) -> Arc<std::sync::RwLock<Weak<ECStore>>> {
+        Arc::clone(&self.api)
     }
 
     /// Whether the backing `ECStore` has been dropped.
@@ -2698,7 +2703,13 @@ impl BucketMetadataSys {
     /// `ECStore::drop` so a shared bootstrap context does not retain a
     /// `BucketMetadataSys` whose weak handle is dangling.
     pub(crate) fn is_store_stale(&self) -> bool {
-        self.api.upgrade().is_none()
+        self.object_store_if_live().is_none()
+    }
+
+    /// Rebind this metadata system to a newly hot-reloaded `ECStore` generation
+    /// without blocking on outer async `BucketMetadataSys` read/write locks.
+    pub(crate) fn rebind_store(&self, api: Arc<ECStore>) {
+        *self.api.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::downgrade(&api);
     }
 
     fn metadata_publish_lock(&self, bucket: &str) -> Arc<Mutex<MetadataPublishLockState>> {

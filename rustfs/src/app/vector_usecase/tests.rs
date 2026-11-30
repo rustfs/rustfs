@@ -673,7 +673,7 @@ fn vector_resource_bucket_pages_preserve_scope_identity_and_current_authorizatio
         let replay = fixture.execute(list(Some(&token), 2)).await.unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&replay.body_bytes().unwrap()).unwrap(),
-            serde_json::to_value(&rest).unwrap()
+            serde_json::from_slice::<Value>(&Response::ListVectorBuckets(rest).body_bytes().unwrap()).unwrap()
         );
         let other = Fixture::new().await;
         assert_eq!(other.execute(list(Some(&token), 1)).await.unwrap_err().code(), ErrorCode::Validation);
