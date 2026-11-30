@@ -100,6 +100,106 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex_simd::encode_to_string(Sha256::digest(bytes), hex_simd::AsciiCase::Lower)
 }
 
+fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex_simd::decode_to_vec(hex.trim().as_bytes()).ok()?;
+    <[u8; 32]>::try_from(bytes).ok()
+}
+
+#[derive(Debug)]
+struct MetadataRefusal {
+    status: StatusCode,
+    reason: &'static str,
+    detail: String,
+}
+
+impl MetadataRefusal {
+    fn into_response(self) -> Response<Body> {
+        refuse(self.status, self.reason, self.detail)
+    }
+}
+
+/// Validates that the request carries `x-rustfs-nixl-metadata` and that its raw
+/// bytes hash to the signed `nixl_md` query digest.
+fn extract_verified_metadata<'a>(
+    headers: &'a http::HeaderMap,
+    agent: &str,
+    expected_md_hex: &str,
+) -> Result<(&'a str, [u8; 32]), MetadataRefusal> {
+    let expected_digest = decode_sha256_hex(expected_md_hex).ok_or_else(|| MetadataRefusal {
+        status: StatusCode::BAD_REQUEST,
+        reason: "bad_metadata_digest",
+        detail: agent.to_owned(),
+    })?;
+    let encoded = match headers.get(NIXL_METADATA_HEADER).map(HeaderValue::to_str) {
+        Some(Ok(value)) if !value.trim().is_empty() => value,
+        Some(Ok(_)) | None => {
+            return Err(MetadataRefusal {
+                status: StatusCode::BAD_REQUEST,
+                reason: "missing_metadata_header",
+                detail: agent.to_owned(),
+            });
+        }
+        Some(Err(_)) => {
+            return Err(MetadataRefusal {
+                status: StatusCode::BAD_REQUEST,
+                reason: "bad_metadata_header",
+                detail: "not ascii".to_owned(),
+            });
+        }
+    };
+    let raw = base64_simd::STANDARD
+        .decode_to_vec(encoded.trim())
+        .map_err(|error| MetadataRefusal {
+            status: StatusCode::BAD_REQUEST,
+            reason: "bad_metadata_encoding",
+            detail: error.to_string(),
+        })?;
+    let actual_digest: [u8; 32] = Sha256::digest(&raw).into();
+    if actual_digest != expected_digest {
+        return Err(MetadataRefusal {
+            status: StatusCode::FORBIDDEN,
+            reason: "metadata_digest_mismatch",
+            detail: agent.to_owned(),
+        });
+    }
+    Ok((encoded, expected_digest))
+}
+
+fn validate_segment_offset(append: bool, nixl_offset: Option<u64>) -> Result<(), u64> {
+    if let Some(offset) = nixl_offset
+        && ((!append && offset != 0) || (append && offset == 0))
+    {
+        return Err(offset);
+    }
+    Ok(())
+}
+
+fn validate_final_write_size(
+    append: bool,
+    last: bool,
+    declared_size: i64,
+    nixl_offset: Option<u64>,
+    written: u64,
+) -> Result<(), String> {
+    let Ok(expected) = u64::try_from(declared_size) else {
+        return Ok(());
+    };
+    let total_written = match nixl_offset {
+        Some(offset) => offset
+            .checked_add(written)
+            .ok_or_else(|| format!("write offset {offset} + {written} overflowed"))?,
+        None if !append => written,
+        None => return Ok(()),
+    };
+    if last && total_written != expected {
+        return Err(format!("expected {expected} bytes, received {total_written}"));
+    }
+    if !last && total_written > expected {
+        return Err(format!("segment end {total_written} exceeds declared {expected} bytes"));
+    }
+    Ok(())
+}
+
 pub(crate) async fn handle_read_file_nixl(req: Request<Incoming>) -> Response<Body> {
     let query: NixlReadQuery = match serde_urlencoded::from_str(req.uri().query().unwrap_or_default()) {
         Ok(query) => query,
@@ -109,23 +209,14 @@ pub(crate) async fn handle_read_file_nixl(req: Request<Incoming>) -> Response<Bo
         return reply(StatusCode::SERVICE_UNAVAILABLE, "nixl transport is not running on this node");
     };
 
-    // The metadata travels unsigned in a header; it must match the signed digest,
-    // so a replayed request cannot point the transfer at another endpoint.
-    let metadata = match req.headers().get(NIXL_METADATA_HEADER).map(HeaderValue::to_str) {
-        Some(Ok(value)) => Some(value),
-        Some(Err(_)) => return refuse(StatusCode::BAD_REQUEST, "bad_metadata_header", "not ascii"),
-        None => None,
+    // The metadata travels unsigned in a header; require it and bind it to the
+    // signed digest so neither a replayed request nor a stripped header can
+    // redirect the transfer to another endpoint or an S3 client registration.
+    let (metadata, expected_digest) = match extract_verified_metadata(req.headers(), &query.nixl_agent, &query.nixl_md) {
+        Ok(verified) => verified,
+        Err(refusal) => return refusal.into_response(),
     };
-    if let Some(encoded) = metadata {
-        let raw = match base64_simd::STANDARD.decode_to_vec(encoded) {
-            Ok(raw) => raw,
-            Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_metadata_encoding", error),
-        };
-        if sha256_hex(&raw) != query.nixl_md.to_ascii_lowercase() {
-            return refuse(StatusCode::FORBIDDEN, "metadata_digest_mismatch", &query.nixl_agent);
-        }
-    }
-    let token = match RdmaToken::from_headers(&query.nixl_agent, metadata, &query.nixl_buffer) {
+    let token = match RdmaToken::for_internode(&query.nixl_agent, metadata, expected_digest, &query.nixl_buffer) {
         Ok(token) => token,
         Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_nixl_token", error),
     };
@@ -207,6 +298,8 @@ struct NixlWriteQuery {
     append: bool,
     size: i64,
     last: bool,
+    #[serde(default)]
+    nixl_offset: Option<u64>,
     nixl_nonce: uuid::Uuid,
     nixl_agent: String,
     nixl_buffers: String,
@@ -222,6 +315,9 @@ pub(crate) async fn handle_write_file_nixl(req: Request<Incoming>) -> Response<B
         Ok(query) => query,
         Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_query", error),
     };
+    if let Err(offset) = validate_segment_offset(query.append, query.nixl_offset) {
+        return refuse(StatusCode::BAD_REQUEST, "bad_offset", offset);
+    }
     if let Err(error) = check_and_record_signed_rpc_nonce(
         req.headers(),
         query.nixl_nonce,
@@ -234,23 +330,13 @@ pub(crate) async fn handle_write_file_nixl(req: Request<Incoming>) -> Response<B
     let Some(server) = nixl_server() else {
         return reply(StatusCode::SERVICE_UNAVAILABLE, "nixl transport is not running on this node");
     };
-    let metadata = match req.headers().get(NIXL_METADATA_HEADER).map(HeaderValue::to_str) {
-        Some(Ok(value)) => Some(value),
-        Some(Err(_)) => return refuse(StatusCode::BAD_REQUEST, "bad_metadata_header", "not ascii"),
-        None => None,
+    let (metadata, expected_digest) = match extract_verified_metadata(req.headers(), &query.nixl_agent, &query.nixl_md) {
+        Ok(verified) => verified,
+        Err(refusal) => return refusal.into_response(),
     };
-    if let Some(encoded) = metadata {
-        let raw = match base64_simd::STANDARD.decode_to_vec(encoded) {
-            Ok(raw) => raw,
-            Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_metadata_encoding", error),
-        };
-        if sha256_hex(&raw) != query.nixl_md.to_ascii_lowercase() {
-            return refuse(StatusCode::FORBIDDEN, "metadata_digest_mismatch", &query.nixl_agent);
-        }
-    }
     let mut tokens = Vec::new();
     for descriptor in query.nixl_buffers.split(',').filter(|descriptor| !descriptor.is_empty()) {
-        match RdmaToken::from_headers(&query.nixl_agent, metadata, descriptor) {
+        match RdmaToken::for_internode(&query.nixl_agent, metadata, expected_digest, descriptor) {
             Ok(token) if token.buffer_len as usize <= server.chunk_bytes() => tokens.push(token),
             Ok(token) => return refuse(StatusCode::BAD_REQUEST, "buffer_too_large", token.buffer_len),
             Err(error) => return refuse(StatusCode::BAD_REQUEST, "bad_nixl_token", error),
@@ -296,12 +382,8 @@ pub(crate) async fn handle_write_file_nixl(req: Request<Incoming>) -> Response<B
         rustfs_io_metrics::record_put_object_stage_duration_from("nixl_write_file_write", write_started);
         written += len as u64;
     }
-    if !query.append && query.last && query.size > 0 && written != query.size as u64 {
-        return refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "size_mismatch",
-            format!("expected {} bytes, received {written}", query.size),
-        );
+    if let Err(detail) = validate_final_write_size(query.append, query.last, query.size, query.nixl_offset, written) {
+        return refuse(StatusCode::INTERNAL_SERVER_ERROR, "size_mismatch", detail);
     }
     let finish_started = rustfs_io_metrics::put_stage_timer();
     if let Err(error) = finish_segment_file(&mut file).await {
@@ -315,7 +397,11 @@ pub(crate) async fn handle_write_file_nixl(req: Request<Incoming>) -> Response<B
 
 #[cfg(test)]
 mod tests {
-    use super::finish_segment_file;
+    use super::{
+        NIXL_METADATA_HEADER, extract_verified_metadata, finish_segment_file, sha256_hex, validate_final_write_size,
+        validate_segment_offset,
+    };
+    use http::{HeaderMap, HeaderValue, StatusCode};
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -358,5 +444,58 @@ mod tests {
 
         finish_segment_file(&mut file).await.expect("finish");
         assert_eq!(file.written, data, "finishing the segment must write every byte");
+    }
+
+    #[test]
+    fn metadata_verification_rejects_stripped_or_mismatched_headers() {
+        let raw = b"rustfs-peer-2:mlx5_0";
+        let encoded = base64_simd::STANDARD.encode_to_string(raw);
+        let valid_md = sha256_hex(raw);
+        let other_md = sha256_hex(b"rustfs-peer-2:attacker");
+
+        let empty_headers = HeaderMap::new();
+        let stripped = extract_verified_metadata(&empty_headers, "rustfs-peer-2", &valid_md)
+            .expect_err("stripped metadata header must be rejected");
+        assert_eq!(stripped.status, StatusCode::BAD_REQUEST);
+        assert_eq!(stripped.reason, "missing_metadata_header");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(NIXL_METADATA_HEADER, HeaderValue::from_str(&encoded).expect("header"));
+        let bad_hex =
+            extract_verified_metadata(&headers, "rustfs-peer-2", "not-sha256").expect_err("malformed digest must be rejected");
+        assert_eq!(bad_hex.status, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_hex.reason, "bad_metadata_digest");
+
+        let mismatch =
+            extract_verified_metadata(&headers, "rustfs-peer-2", &other_md).expect_err("digest mismatch must be forbidden");
+        assert_eq!(mismatch.status, StatusCode::FORBIDDEN);
+        assert_eq!(mismatch.reason, "metadata_digest_mismatch");
+
+        let (verified_header, digest) =
+            extract_verified_metadata(&headers, "rustfs-peer-2", &valid_md).expect("matching metadata");
+        assert_eq!(verified_header, encoded);
+        assert_eq!(hex_simd::encode_to_string(digest, hex_simd::AsciiCase::Lower), valid_md);
+    }
+
+    #[test]
+    fn write_segment_bounds_verify_multi_segment_and_zero_byte_sizes() {
+        assert!(validate_segment_offset(false, Some(0)).is_ok());
+        assert!(validate_segment_offset(false, Some(8)).is_err());
+        assert!(validate_segment_offset(true, Some(0)).is_err());
+        assert!(validate_segment_offset(true, Some(32)).is_ok());
+
+        // Multi-segment shard write: 32 bytes in segment 0, 8 bytes in final segment 1.
+        assert!(validate_final_write_size(false, false, 40, Some(0), 32).is_ok());
+        assert!(validate_final_write_size(true, true, 40, Some(32), 8).is_ok());
+        assert!(validate_final_write_size(true, true, 40, Some(32), 4).is_err());
+        assert!(validate_final_write_size(false, false, 40, Some(0), 48).is_err());
+
+        // Zero-byte create must reject unexpected payload bytes.
+        assert!(validate_final_write_size(false, true, 0, Some(0), 0).is_ok());
+        assert!(validate_final_write_size(false, true, 0, Some(0), 4).is_err());
+        assert!(validate_final_write_size(false, true, 0, None, 4).is_err());
+
+        // Legacy rolling-upgrade peer without nixl_offset still passes append segments.
+        assert!(validate_final_write_size(true, true, 40, None, 8).is_ok());
     }
 }
