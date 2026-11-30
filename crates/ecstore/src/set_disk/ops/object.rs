@@ -32024,26 +32024,35 @@ mod degraded_missing_delete_tests {
         assert!(!should_replace_older_null_delete_marker(true, true, false, true, &base_fi));
 
         let mut with_pending_repl = base_fi.clone();
-        with_pending_repl.replication_state_internal = Some(rustfs_filemeta::ReplicationState {
-            targets: HashMap::from([("arn:aws:s3:::target".to_owned(), rustfs_filemeta::ReplicationStatusType::Pending)]),
-            replication_status_internal: Some("arn:aws:s3:::target=PENDING".to_owned()),
-            ..Default::default()
-        });
+        with_pending_repl.replication_state_internal =
+            Some(replication_state_to_filemeta(&crate::bucket::replication::ReplicationState {
+                targets: HashMap::from([(
+                    "arn:aws:s3:::target".to_owned(),
+                    crate::bucket::replication::ReplicationStatusType::Pending,
+                )]),
+                replication_status_internal: Some("arn:aws:s3:::target=PENDING".to_owned()),
+                ..Default::default()
+            }));
         assert!(!should_replace_older_null_delete_marker(true, true, false, false, &with_pending_repl));
 
         let mut with_replica_repl = base_fi.clone();
-        with_replica_repl.replication_state_internal = Some(rustfs_filemeta::ReplicationState {
-            replica_status: rustfs_filemeta::ReplicationStatusType::Replica,
-            ..Default::default()
-        });
+        with_replica_repl.replication_state_internal =
+            Some(replication_state_to_filemeta(&crate::bucket::replication::ReplicationState {
+                replica_status: crate::bucket::replication::ReplicationStatusType::Replica,
+                ..Default::default()
+            }));
         assert!(!should_replace_older_null_delete_marker(true, true, false, false, &with_replica_repl));
 
         let mut with_purge = base_fi;
-        with_purge.replication_state_internal = Some(rustfs_filemeta::ReplicationState {
-            purge_targets: HashMap::from([("arn:aws:s3:::target".to_owned(), rustfs_filemeta::VersionPurgeStatusType::Pending)]),
-            version_purge_status_internal: Some("arn:aws:s3:::target=PENDING".to_owned()),
-            ..Default::default()
-        });
+        with_purge.replication_state_internal =
+            Some(replication_state_to_filemeta(&crate::bucket::replication::ReplicationState {
+                purge_targets: HashMap::from([(
+                    "arn:aws:s3:::target".to_owned(),
+                    crate::bucket::replication::VersionPurgeStatusType::Pending,
+                )]),
+                version_purge_status_internal: Some("arn:aws:s3:::target=PENDING".to_owned()),
+                ..Default::default()
+            }));
         assert!(!should_replace_older_null_delete_marker(true, true, false, false, &with_purge));
     }
 
