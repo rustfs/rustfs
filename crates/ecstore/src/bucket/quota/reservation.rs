@@ -51,6 +51,7 @@ const LOG_SUBSYSTEM_QUOTA: &str = "quota";
 
 const SHARDED_LEDGER_FORMAT_VERSION: u8 = 1;
 const SHARDED_LEDGER_COUNT: u16 = 16;
+const SHARD_CREDIT_LOOKAHEAD: usize = 4;
 const SHARDED_BOOTSTRAP_GENERATION: u64 = 1;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -2236,6 +2237,34 @@ fn check_allocator_lock(guard: &NamespaceLockGuard, object: &str) -> Result<()> 
     Ok(())
 }
 
+fn select_returned_grants(shard: &QuotaShardLedger, needed: u64) -> Result<(Vec<Uuid>, u64)> {
+    let mut spare = shard.available_credit()?;
+    let eligible = shard.grants.iter().filter(|&(_, amount)| *amount <= spare);
+    // A single fitting grant avoids sorting and minimizes the amount moved.
+    if let Some((&id, &amount)) = eligible
+        .clone()
+        .filter(|&(_, amount)| *amount >= needed)
+        .min_by_key(|(_, amount)| *amount)
+    {
+        return Ok((vec![id], amount));
+    }
+    let mut eligible = eligible.map(|(&id, &amount)| (id, amount)).collect::<Vec<_>>();
+    eligible.sort_unstable_by_key(|&(id, amount)| (std::cmp::Reverse(amount), id));
+    let mut returned = Vec::new();
+    let mut credit = 0;
+    for (id, amount) in eligible {
+        if amount <= spare {
+            returned.push(id);
+            spare -= amount;
+            credit += amount;
+            if credit >= needed {
+                break;
+            }
+        }
+    }
+    Ok((returned, credit))
+}
+
 async fn refill_sharded_credit(
     data: &ShardedReservationData,
     allocator: &mut QuotaAllocatorLedger,
@@ -2250,56 +2279,96 @@ async fn refill_sharded_credit(
     let mut available = quota_limit - allocator.issued_bytes()?;
     let mut donors = Vec::new();
     if available < shortfall {
-        let can_fit = shortfall <= quota_limit - requester.credit_limit()?;
+        let growth = shortfall + requester.available_credit()?;
+        let max_usage = quota_limit.checked_sub(growth);
         let mut accounted_usage = requester.accounted_usage;
-        // The exclusive allocator guard excludes shard writers. Take each donor's
-        // shard guard before fencing or changing its durable ledger.
-        for index in (0..SHARDED_LEDGER_COUNT).filter(|&index| index != data.shard_index) {
-            if !allocator.grants.values().any(|grant| grant.shard_index == index) {
-                continue;
-            }
-            let object = shard_object(&data.ledger_object, index, data.bucket_incarnation, data.quota_revision);
-            let lock = store.new_ns_lock(RUSTFS_META_BUCKET, &object).await?;
-            let guard = Arc::new(lock.get_write_lock(get_lock_acquire_timeout()).await?);
-            check_allocator_lock(allocator_guard, &data.allocator_object)?;
-            let load = |allow_create| {
-                load_current_shard_locked(
-                    Arc::clone(store),
-                    &object,
-                    data.bucket_incarnation,
-                    data.quota_revision,
-                    index,
-                    allow_create,
-                    allocator,
-                )
+        let mut funded = [false; SHARDED_LEDGER_COUNT as usize];
+        for grant in allocator.grants.values() {
+            let Some(funded) = funded.get_mut(usize::from(grant.shard_index)) else {
+                return Err(StorageError::PartMissingOrCorrupt);
             };
-            let (mut shard, created) = load(true).await?;
-            let mut returned = Vec::new();
-            let spare = shard.available_credit()?;
-            if can_fit && !created && shard.grants.values().any(|&amount| amount <= spare) {
-                fence_namespace_mutations(store, RUSTFS_META_BUCKET, &object, None).await?;
-                check_allocator_lock(allocator_guard, &data.allocator_object)?;
-                (shard, _) = load(false).await?;
-                let mut spare = shard.available_credit()?;
-                let mut grants = shard.grants.iter().map(|(&id, &amount)| (id, amount)).collect::<Vec<_>>();
-                grants.sort_unstable_by_key(|&(id, amount)| (std::cmp::Reverse(amount), id));
-                for (id, amount) in grants {
-                    if amount <= spare {
-                        shard.grants.remove(&id);
-                        returned.push(id);
-                        spare -= amount;
-                        available += amount;
-                        if available >= shortfall {
-                            break;
-                        }
+            *funded = true;
+        }
+        let indices = (0..SHARDED_LEDGER_COUNT).filter(|&index| index != data.shard_index && funded[usize::from(index)]);
+        let allocator = &*allocator;
+        let load = async |object: &str, index, allow_create| {
+            load_current_shard_locked(
+                Arc::clone(store),
+                object,
+                data.bucket_incarnation,
+                data.quota_revision,
+                index,
+                allow_create,
+                allocator,
+            )
+            .await
+        };
+        // The exclusive allocator guard excludes other shard writers. Probe with
+        // bounded read-only lookahead, then take shard write locks only for the
+        // candidate donors needed to fund a complete refill.
+        let snapshots = stream::iter(indices)
+            .map(|index| {
+                let load = &load;
+                async move {
+                    let object = shard_object(&data.ledger_object, index, data.bucket_incarnation, data.quota_revision);
+                    let lock = store.new_ns_lock(RUSTFS_META_BUCKET, &object).await?;
+                    let guard = lock.get_read_lock(get_lock_acquire_timeout()).await?;
+                    check_allocator_lock(allocator_guard, &data.allocator_object)?;
+                    let (shard, created) = load(&object, index, true).await?;
+                    if guard.is_lock_lost() {
+                        return Err(StorageError::NamespaceLockQuorumUnavailable {
+                            mode: "quota_shard",
+                            bucket: RUSTFS_META_BUCKET.to_string(),
+                            object,
+                            required: 1,
+                            achieved: 0,
+                        });
                     }
+                    Ok::<_, StorageError>((index, object, shard, created))
                 }
-            }
+            })
+            .buffered(SHARD_CREDIT_LOOKAHEAD);
+        tokio::pin!(snapshots);
+        let mut candidates = Vec::new();
+        let mut projected = 0;
+        while let Some(snapshot) = snapshots.next().await {
+            let (index, object, shard, created) = snapshot?;
             // Each shard's accounted usage fits inside its disjoint grants.
             accounted_usage += shard.accounted_usage;
-            if !returned.is_empty() {
-                donors.push((object, guard, shard, returned));
+            if created || max_usage.is_none_or(|limit| accounted_usage > limit) {
+                continue;
             }
+            let (_, credit) = select_returned_grants(&shard, shortfall - available - projected)?;
+            if credit != 0 {
+                projected += credit;
+                candidates.push((index, object, shard.accounted_usage));
+            }
+            if available + projected < shortfall {
+                continue;
+            }
+            for (index, object, snapshot_usage) in candidates.drain(..) {
+                let lock = store.new_ns_lock(RUSTFS_META_BUCKET, &object).await?;
+                let guard = Arc::new(lock.get_write_lock(get_lock_acquire_timeout()).await?);
+                check_allocator_lock(allocator_guard, &data.allocator_object)?;
+                fence_namespace_mutations(store, RUSTFS_META_BUCKET, &object, None).await?;
+                check_allocator_lock(allocator_guard, &data.allocator_object)?;
+                // Even a writer whose allocator lease expired can have a physical
+                // tail. Reread after the fence before treating any credit as free.
+                let (mut shard, _) = load(&object, index, false).await?;
+                accounted_usage = accounted_usage - snapshot_usage + shard.accounted_usage;
+                let (returned, credit) = select_returned_grants(&shard, shortfall - available)?;
+                if credit != 0 {
+                    for id in &returned {
+                        shard.grants.remove(id);
+                    }
+                    available += credit;
+                    donors.push((object, guard, shard, returned));
+                }
+                if available >= shortfall {
+                    break;
+                }
+            }
+            projected = 0;
             if available >= shortfall {
                 break;
             }
@@ -4590,6 +4659,70 @@ mod tests {
         put_test_object(&job, &other_key, 1013, &ObjectOptions::default())
             .await
             .expect("the initial one-byte grant must leave enough capacity to fill the bucket from another shard");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_reservation_skips_donor_fences_for_an_insufficient_plan() {
+        let (_directories, job) = reconciliation_fixture(160).await;
+        let quota = super::super::BucketQuota::new_sharded(160);
+        job.store
+            .update_bucket_metadata_config(&job.bucket, "quota.json", serde_json::to_vec(&quota).expect("serialize v2 quota"))
+            .await
+            .expect("enable v2 quota");
+        let mut shards = HashSet::from([shard_index("seed")]);
+        let mut keys = (0..100)
+            .map(|index| format!("quota-denial-{index}"))
+            .filter(|key| shards.insert(shard_index(key)));
+        let other_donor = keys.next().expect("find a second donor shard");
+        let full_key = keys.next().expect("find a third shard");
+        let rejected_key = keys.next().expect("find a fourth shard");
+        let opts = ObjectOptions::default();
+        put_test_object(&job, "seed", 30, &opts)
+            .await
+            .expect("create the first donor grant");
+        put_test_object(&job, &other_donor, 34, &opts)
+            .await
+            .expect("create the second donor grant");
+        put_test_object(&job, &full_key, 96, &opts)
+            .await
+            .expect("consume the remaining credit");
+        put_test_object(&job, "seed", 0, &opts)
+            .await
+            .expect("free the first donor's bytes");
+        put_test_object(&job, &other_donor, 0, &opts)
+            .await
+            .expect("free the second donor's bytes");
+
+        let (_, incarnation, revision) = job
+            .store
+            .bucket_quota_and_incarnation_from_disk(&job.bucket)
+            .await
+            .expect("quota identity");
+        let donor = shard_object(&ledger_object(&job.bucket), shard_index("seed"), incarnation, revision);
+        let fence = crate::disk::quota_mutation_fence_path(RUSTFS_META_BUCKET, &donor);
+        let disk = job.store.pools[0].disk_set[0].disks.read().await[0]
+            .clone()
+            .expect("fixture disk");
+        let token = disk
+            .acquire_snapshot_lease(RUSTFS_META_BUCKET, &fence)
+            .await
+            .expect("donor fence token");
+
+        assert!(matches!(
+            put_test_object(&job, &rejected_key, 65, &opts).await,
+            Err(StorageError::QuotaExceeded { current: 96, limit: 160 })
+        ));
+        let token = disk
+            .renew_snapshot_lease(RUSTFS_META_BUCKET, &fence, token)
+            .await
+            .expect("denial must leave the donor untouched");
+        disk.release_snapshot_lease(RUSTFS_META_BUCKET, &fence, token)
+            .await
+            .expect("release donor token");
+        put_test_object(&job, &rejected_key, 64, &opts)
+            .await
+            .expect("the exact fitting PUT combines both donor grants");
     }
 
     #[tokio::test]
