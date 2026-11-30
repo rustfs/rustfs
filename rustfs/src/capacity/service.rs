@@ -72,11 +72,12 @@ pub async fn init_capacity_management_for_local_disks_managed() -> Option<Capaci
         "Detected local disks for capacity management"
     );
 
-    let disk_refs = disks
+    let disk_refs: Vec<_> = disks
         .iter()
         .map(|ds| capacity_disk_ref(disk_endpoint(ds), disk_drive_path(ds)))
         .collect();
 
+    let _ = disk_refs;
     info!(
         component = LOG_COMPONENT_CAPACITY,
         subsystem = LOG_SUBSYSTEM_CAPACITY,
@@ -84,7 +85,14 @@ pub async fn init_capacity_management_for_local_disks_managed() -> Option<Capaci
         state = "starting_background_task",
         "Capacity manager state changed"
     );
-    let tasks = capacity_manager::start_background_tasks(disk_refs).await;
+    let tasks = capacity_manager::start_background_tasks_dynamic(|| async {
+        all_local_disk()
+            .await
+            .iter()
+            .map(|ds| capacity_disk_ref(disk_endpoint(ds), disk_drive_path(ds)))
+            .collect()
+    })
+    .await;
 
     info!(
         component = LOG_COMPONENT_CAPACITY,

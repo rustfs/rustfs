@@ -86,7 +86,9 @@ fn decode_report(task_id: &str, bytes: &[u8]) -> Result<RootHealReport> {
     if let Some(outcome) = &report.outcome
         && (matches!(outcome.execution, HealExecutionOutcome::Pending | HealExecutionOutcome::Running)
             || (report.terminal.status == HealTaskStatus::Cancelled
-                && outcome.execution != HealExecutionOutcome::Aborted(HealAbortReason::Cancelled)))
+                && outcome.execution != HealExecutionOutcome::Aborted(HealAbortReason::Cancelled))
+            || (report.terminal.status == HealTaskStatus::Timeout
+                && outcome.execution != HealExecutionOutcome::Aborted(HealAbortReason::Deadline)))
     {
         return Err(Error::Other(format!("Non-terminal or mismatched heal outcome for {task_id}")));
     }
@@ -200,5 +202,40 @@ mod tests {
                 .to_string()
                 .contains("size limit")
         );
+    }
+
+    #[test]
+    fn root_report_decoding_validates_timeout_outcome_alignment() {
+        let task_id = Uuid::new_v4().to_string();
+        let mut completed = RootHealTerminal::cancelled(&task_id, &HealType::Cluster, HealOptions::default())
+            .expect("cluster is an administrator recovery type")
+            .into_completed();
+        completed.status = HealTaskStatus::Timeout;
+        let terminal = RootHealTerminal::from_completed(&task_id, &completed).expect("timeout terminal receipt");
+
+        let mut deadline_outcome = crate::heal::outcome::HealTaskOutcome::default();
+        deadline_outcome.start();
+        deadline_outcome.finish(Some(HealAbortReason::Deadline));
+        completed.outcome = Some(Arc::new(deadline_outcome));
+        let valid_bytes = RootHealReport::from_completed(terminal.clone(), &completed)
+            .encode()
+            .expect("encode valid timeout report");
+        let decoded = decode_report(&task_id, &valid_bytes).expect("deadline outcome must decode");
+        assert_eq!(decoded.terminal().status, HealTaskStatus::Timeout);
+
+        for bad_abort in [None, Some(HealAbortReason::Cancelled)] {
+            let mut mismatched_outcome = crate::heal::outcome::HealTaskOutcome::default();
+            mismatched_outcome.start();
+            mismatched_outcome.finish(bad_abort);
+            completed.outcome = Some(Arc::new(mismatched_outcome));
+            let invalid_bytes = RootHealReport::from_completed(terminal.clone(), &completed)
+                .encode()
+                .expect("encode mismatched timeout report");
+            let err = match decode_report(&task_id, &invalid_bytes) {
+                Ok(_) => panic!("timeout report with non-deadline outcome must fail closed"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("Non-terminal or mismatched"), "{err}");
+        }
     }
 }

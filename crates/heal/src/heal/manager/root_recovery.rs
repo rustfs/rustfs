@@ -427,7 +427,7 @@ impl RootHealTerminal {
         self.heal_type.validate()?;
         if !matches!(
             self.status,
-            HealTaskStatus::Completed | HealTaskStatus::Cancelled | HealTaskStatus::Failed { .. }
+            HealTaskStatus::Completed | HealTaskStatus::Cancelled | HealTaskStatus::Timeout | HealTaskStatus::Failed { .. }
         ) {
             return Err(Error::Other(format!("Non-terminal root heal receipt {task_id}")));
         }
@@ -1326,8 +1326,7 @@ impl RootHealRecovery {
         };
         let mut intent = decode_intent(&task.id, &expected)?;
         intent.validate_task(task)?;
-        // A terminal timeout leaves no runtime owner for stop() to snapshot.
-        // Checkpoint its consumed budget before publishing terminal status;
+        // Checkpoint consumed execution budget before retrying or handing off;
         // never refund time if an earlier checkpoint is already stricter.
         intent.options.timeout = match (intent.options.timeout, remaining) {
             (Some(previous), Some(remaining)) => Some(previous.min(remaining)),

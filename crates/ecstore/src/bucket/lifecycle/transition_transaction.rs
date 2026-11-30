@@ -2118,6 +2118,9 @@ async fn recover_transition_transaction_records_with_now(
 }
 
 pub async fn run_transition_transaction_recovery_loop(api: Arc<ECStore>, cancel_token: CancellationToken) {
+    let instance_ctx = api.ctx.clone();
+    let fallback_api = std::sync::Arc::downgrade(&api);
+    drop(api);
     let mut interval = tokio::time::interval(TRANSITION_TRANSACTION_RECOVERY_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut marker: Option<String> = None;
@@ -2129,8 +2132,10 @@ pub async fn run_transition_transaction_recovery_loop(api: Arc<ECStore>, cancel_
             _ = interval.tick() => {},
         }
 
-        let recovery =
-            recover_transition_transaction_records(api.clone(), DEFAULT_TRANSITION_TRANSACTION_RECOVERY_LIMIT, marker.clone());
+        let Some(api) = instance_ctx.live_store().or_else(|| fallback_api.upgrade()) else {
+            return;
+        };
+        let recovery = recover_transition_transaction_records(api, DEFAULT_TRANSITION_TRANSACTION_RECOVERY_LIMIT, marker.clone());
         let Some(result) =
             await_transition_transaction_recovery(&cancel_token, TRANSITION_TRANSACTION_RECOVERY_TIMEOUT, recovery).await
         else {

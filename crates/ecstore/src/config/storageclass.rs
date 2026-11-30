@@ -368,6 +368,22 @@ pub fn lookup_config_for_pools(kvs: &KVS, set_drive_counts: &[usize]) -> Result<
     lookup_config_for_pools_with_env(kvs, set_drive_counts, StorageClassEnvOverrides::from_process()?)
 }
 
+pub fn lookup_config_for_pools_with_overrides(
+    kvs: &KVS,
+    set_drive_counts: &[usize],
+    standard_override: Option<String>,
+    rrs_override: Option<String>,
+) -> Result<Config> {
+    let mut overrides = StorageClassEnvOverrides::from_process()?;
+    if standard_override.is_some() {
+        overrides.standard = standard_override;
+    }
+    if rrs_override.is_some() {
+        overrides.rrs = rrs_override;
+    }
+    lookup_config_for_pools_with_env(kvs, set_drive_counts, overrides)
+}
+
 fn lookup_config_for_pools_with_env(
     kvs: &KVS,
     set_drive_counts: &[usize],
