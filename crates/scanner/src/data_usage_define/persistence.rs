@@ -95,6 +95,15 @@ impl DataUsageCacheLoadAttempt {
     }
 }
 
+impl DataUsageCacheRevisions {
+    pub(crate) async fn matches_current_for_resume<S: ScannerObjectIO>(&self, store: Arc<S>, name: &str) -> StorageResult<bool> {
+        let main = DataUsageCache::main_revision(store.clone(), name).await?;
+        // A baseline decoded from backup always has its revision. An unknown
+        // backup cannot invalidate the walk or supply a new CAS token here.
+        Ok(self.main == main && (self.backup.is_none() || self.backup == DataUsageCache::backup_revision(store, name).await))
+    }
+}
+
 // Data usage paths (computed at runtime)
 
 impl DataUsageCache {
@@ -165,12 +174,14 @@ impl DataUsageCache {
         }
     }
 
-    pub(crate) async fn read_revisions<S: ScannerObjectIO>(store: Arc<S>, name: &str) -> StorageResult<DataUsageCacheRevisions> {
+    async fn main_revision<S: ScannerObjectIO>(store: Arc<S>, name: &str) -> StorageResult<DataUsageCacheRevision> {
         let main_path = path_join_buf(&[BUCKET_META_PREFIX, name]);
-        let backup_name = format!("{name}.bkp");
-        let backup_path = path_join_buf(&[BUCKET_META_PREFIX, &backup_name]);
-        let main = read_config_revision(store.clone(), &main_path).await?;
-        let backup = Some(read_config_revision(store, &backup_path).await?);
+        read_config_revision(store, &main_path).await
+    }
+
+    pub(crate) async fn read_revisions<S: ScannerObjectIO>(store: Arc<S>, name: &str) -> StorageResult<DataUsageCacheRevisions> {
+        let main = Self::main_revision(store.clone(), name).await?;
+        let backup = Self::backup_revision(store, name).await;
         Ok(DataUsageCacheRevisions {
             main,
             backup,
