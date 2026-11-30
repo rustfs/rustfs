@@ -15,12 +15,12 @@
 use super::QUOTA_RESERVATION_PROTOCOL_V2;
 use crate::bucket::metadata_sys;
 use crate::config::com::{CONFIG_PREFIX, read_config_no_lock, save_config_with_opts};
-use crate::data_usage::compute_bucket_usage;
 use crate::disk::RUSTFS_META_BUCKET;
 use crate::disk::{DiskAPI, error::DiskError};
 use crate::error::{Result, StorageError, is_err_object_not_found, is_err_version_not_found};
 use crate::object_api::{ObjectInfo, ObjectLockConfigSnapshot, ObjectOptions, QuotaAdmission};
 use crate::set_disk::{SetDisks, get_lock_acquire_timeout};
+use crate::storage_api_contracts::list::{AuthoritativeListOperations as _, StorageWalkOptions};
 use crate::storage_api_contracts::namespace::NamespaceLocking;
 use crate::storage_api_contracts::{list::ListOperations as _, object::ObjectOperations};
 use crate::store::ECStore;
@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use time::OffsetDateTime;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tracing::{Instrument, Span, warn};
 use uuid::Uuid;
@@ -111,6 +111,10 @@ struct QuotaLedger {
     reconcile_required: bool,
     #[serde(default)]
     reap_cursor: Option<Uuid>,
+    /// Set while a recount that tolerates concurrent writes walks the bucket.
+    /// An older writer drops it on save, which refuses that recount's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scan_seed: Option<Uuid>,
 }
 
 impl QuotaLedger {
@@ -124,6 +128,7 @@ impl QuotaLedger {
             reservations: BTreeMap::new(),
             reconcile_required: false,
             reap_cursor: None,
+            scan_seed: None,
         }
     }
 
@@ -131,13 +136,16 @@ impl QuotaLedger {
         self.bucket_incarnation == bucket_incarnation && self.quota_revision_unix_nanos == quota_revision.unix_timestamp_nanos()
     }
 
-    fn admitted_usage(&self) -> Result<u64> {
-        let reserved_growth = self.reservations.values().try_fold(0_u64, |total, reservation| {
+    fn pending_growth(&self) -> Result<u64> {
+        self.reservations.values().try_fold(0_u64, |total, reservation| {
             total
                 .checked_add(reservation.growth())
                 .ok_or(StorageError::PartMissingOrCorrupt)
-        })?;
-        if reserved_growth > self.accounted_usage {
+        })
+    }
+
+    fn admitted_usage(&self) -> Result<u64> {
+        if self.pending_growth()? > self.accounted_usage {
             return Err(StorageError::PartMissingOrCorrupt);
         }
         Ok(self.accounted_usage)
@@ -191,10 +199,6 @@ impl QuotaLedger {
         }
         reservation.commit_started = true;
         Ok(())
-    }
-
-    fn should_reconcile_after_denial(&self) -> bool {
-        self.reservations.is_empty()
     }
 
     fn reap_candidates(&self, now: i64) -> (Vec<Uuid>, Option<Uuid>) {
@@ -1170,9 +1174,15 @@ impl V1LedgerRequest {
                 // Each accepted request then advances the guarded balance.
                 let current = ledger.accounted_usage;
                 let growth = data.reservation.growth();
-                let expected = current.checked_add(growth).ok_or(StorageError::PartMissingOrCorrupt)?;
-                let denied = growth > 0 && expected > *quota_limit;
-                if ledger.reconcile_required || (denied && growth <= *quota_limit && ledger.should_reconcile_after_denial()) {
+                // Compare wide: a stale balance near u64::MAX is a denial, not corruption.
+                let expected = u128::from(current) + u128::from(growth);
+                let limit = u128::from(*quota_limit);
+                let denied = growth > 0 && expected > limit;
+                // A strict recount cannot seed over pending reservations, so it
+                // would only consume the retry interval. See scan_and_publish.
+                let recount_can_seed = data.store.single_pool() || ledger.reservations.is_empty();
+                let crosses_high_water = !denied && u128::from(current) * 10 < limit * 9 && expected * 10 >= limit * 9;
+                if ledger.reconcile_required || (recount_can_seed && ((denied && growth <= *quota_limit) || crosses_high_water)) {
                     reconcile();
                 }
                 if denied {
@@ -1779,7 +1789,7 @@ impl ReconcileJob {
 
     async fn scan_and_publish(&self, owner: &NamespaceLockGuard) -> Result<()> {
         let ledger_object = ledger_object(&self.bucket);
-        let expected_revision = {
+        let seed = {
             // Lock order: reconcile owner, lifecycle, metadata, ledger.
             // Request paths never wait for the reconcile owner.
             let _configuration = self.configuration_snapshot().await?;
@@ -1787,55 +1797,158 @@ impl ReconcileJob {
             let guard = Arc::new(lock.get_write_lock(get_lock_acquire_timeout()).await?);
             match load_ledger_locked(Arc::clone(&self.store), &ledger_object).await {
                 Ok(mut ledger) => {
-                    if !ledger.reservations.is_empty() {
+                    // A pool move publishes metadata without a reservation, so
+                    // only a single-pool store may count across concurrent writes.
+                    let overlapping = self.store.single_pool() && ledger.matches(self.bucket_incarnation, self.quota_revision);
+                    if !overlapping && !ledger.reservations.is_empty() {
                         return Ok(());
                     }
+                    let overlap = if overlapping {
+                        let token = Uuid::new_v4();
+                        // admitted_usage() already proved pending growth <= accounted.
+                        let base = ledger
+                            .accounted_usage
+                            .checked_sub(ledger.pending_growth()?)
+                            .ok_or(StorageError::PartMissingOrCorrupt)?;
+                        ledger.scan_seed = Some(token);
+                        Some((token, base))
+                    } else {
+                        None
+                    };
                     // Seed a non-nil token even for a legacy ledger. An old
-                    // node drops this field on write and cannot pass the CAS.
+                    // node drops these fields on write and cannot pass either check.
                     fence_namespace_mutations(&self.store, RUSTFS_META_BUCKET, &ledger_object, None).await?;
                     save_ledger_locked(Arc::clone(&self.store), &ledger_object, &mut ledger, &guard).await?;
-                    Some(ledger.writer_revision)
+                    match overlap {
+                        Some((token, base)) => ScanSeed::Overlapping {
+                            token,
+                            base,
+                            writer_revision: ledger.writer_revision,
+                        },
+                        None => ScanSeed::Strict(ledger.writer_revision),
+                    }
                 }
-                Err(StorageError::ConfigNotFound) => None,
+                Err(StorageError::ConfigNotFound) => ScanSeed::Missing,
                 Err(error) => return Err(error),
             }
         };
         #[cfg(test)]
         tests::pause_reconciliation(&self.bucket, tests::ReconcilePauseStage::BeforeScan).await?;
         // Only the independent reconcile owner is held during this whole-bucket
-        // walk. Concurrent reserve/settle/reap writes invalidate its result.
+        // walk. A strict seed is invalidated by any concurrent ledger write. An
+        // overlapping seed instead keeps every growth admitted after it: each
+        // version live at publication was either read with its key or written
+        // by a reservation pending at the seed or admitted after it, so the
+        // published balance can only over-count.
         let usage = exact_bucket_usage(&self.store, &self.bucket).await?;
         #[cfg(test)]
         tests::pause_reconciliation(&self.bucket, tests::ReconcilePauseStage::BeforePublish).await?;
         let configuration = self.configuration_snapshot().await?;
         let lock = self.store.new_ns_lock(RUSTFS_META_BUCKET, &ledger_object).await?;
         let guard = Arc::new(lock.get_write_lock(get_lock_acquire_timeout()).await?);
-        let unchanged = match load_ledger_locked(Arc::clone(&self.store), &ledger_object).await {
-            Ok(ledger) => {
-                expected_revision == Some(ledger.writer_revision)
-                    && !ledger.writer_revision.is_nil()
-                    && ledger.reservations.is_empty()
+        let mut published = match (load_ledger_locked(Arc::clone(&self.store), &ledger_object).await, seed) {
+            (
+                Ok(mut ledger),
+                ScanSeed::Overlapping {
+                    token,
+                    base,
+                    writer_revision,
+                },
+            ) => {
+                if ledger.scan_seed != Some(token) || !ledger.matches(self.bucket_incarnation, self.quota_revision) {
+                    return Ok(());
+                }
+                // Only reserve and abort move the balance, so this is the growth
+                // pending at the seed plus every growth admitted since, net of aborts.
+                let growth = ledger
+                    .accounted_usage
+                    .checked_sub(base)
+                    .ok_or(StorageError::PartMissingOrCorrupt)?;
+                ledger.accounted_usage = usage.checked_add(growth).ok_or(StorageError::PartMissingOrCorrupt)?;
+                ledger.scan_seed = None;
+                // A write after the seed may have shrunk a key the walk already read.
+                if ledger.writer_revision == writer_revision {
+                    ledger.reconcile_required = false;
+                }
+                ledger
             }
-            Err(StorageError::ConfigNotFound) => expected_revision.is_none(),
-            Err(error) => return Err(error),
+            (Ok(ledger), ScanSeed::Strict(expected))
+                if expected == ledger.writer_revision && !ledger.writer_revision.is_nil() && ledger.reservations.is_empty() =>
+            {
+                QuotaLedger::new(self.bucket_incarnation, self.quota_revision, usage)
+            }
+            (Err(StorageError::ConfigNotFound), ScanSeed::Missing) => {
+                QuotaLedger::new(self.bucket_incarnation, self.quota_revision, usage)
+            }
+            (Ok(_) | Err(StorageError::ConfigNotFound), _) => return Ok(()),
+            (Err(error), _) => return Err(error),
         };
-        if !unchanged {
-            return Ok(());
-        }
         if owner.is_lock_lost()
             || !configuration.is_valid_for_destructive_put(self.store.id, &self.bucket, self.bucket_incarnation)
         {
             return Err(StorageError::SlowDown);
         }
         fence_namespace_mutations(&self.store, RUSTFS_META_BUCKET, &ledger_object, None).await?;
-        let mut ledger = QuotaLedger::new(self.bucket_incarnation, self.quota_revision, usage);
-        save_ledger_locked(Arc::clone(&self.store), &ledger_object, &mut ledger, &guard).await
+        save_ledger_locked(Arc::clone(&self.store), &ledger_object, &mut published, &guard).await
     }
 }
 
+/// What a recount recorded under the ledger lock before its walk.
+#[derive(Clone, Copy)]
+enum ScanSeed {
+    /// No ledger existed; publication requires that it is still absent.
+    Missing,
+    /// Publication requires this writer revision and no pending reservation.
+    Strict(Uuid),
+    /// Publication requires the seed token to survive and adds the growth
+    /// admitted since `base`, the seed's balance minus its pending growth.
+    Overlapping { token: Uuid, base: u64, writer_revision: Uuid },
+}
+
+/// Version kept by the quota metric; a version awaiting replication purge is
+/// already deleted for S3 listing and for usage.
+fn counts_toward_quota(version: &rustfs_filemeta::FileInfo) -> bool {
+    version.version_purge_status().is_empty()
+}
+
+/// Sum the quota size of every live version, reading all versions of a key
+/// from one merged metadata entry so a concurrent overwrite cannot move a
+/// version past a page cursor inside that key.
 async fn exact_bucket_usage(store: &Arc<ECStore>, bucket: &str) -> Result<u64> {
     crate::store::list_objects::observe_scanner_namespace_mutations(bucket, 1);
-    Ok(compute_bucket_usage(Arc::clone(store), bucket).await?.size)
+    let (sender, mut receiver) = mpsc::channel(100);
+    let options = StorageWalkOptions::<fn(&rustfs_filemeta::FileInfo) -> bool> {
+        filter: Some(counts_toward_quota),
+        ..Default::default()
+    };
+    let walk = Arc::clone(store).walk_authoritative(tokio_util::sync::CancellationToken::new(), bucket, "", sender, options);
+    let total = async {
+        let mut total = 0_u64;
+        #[cfg(test)]
+        let mut entries = 0_usize;
+        while let Some(entry) = receiver.recv().await {
+            if let Some(error) = entry.err {
+                return Err(error);
+            }
+            let version = entry.item.ok_or(StorageError::PartMissingOrCorrupt)?;
+            #[cfg(test)]
+            {
+                entries += 1;
+                tests::pause_reconciliation_during_scan(bucket, entries).await?;
+            }
+            if version.is_dir || version.delete_marker {
+                continue;
+            }
+            total = total
+                .checked_add(logical_object_size(&version)?)
+                .ok_or(StorageError::PartMissingOrCorrupt)?;
+        }
+        Ok(total)
+    };
+    let (walk, total) = tokio::join!(walk, total);
+    let total = total?;
+    walk?;
+    Ok(total)
 }
 
 async fn reconcile_shard_exact(store: &Arc<ECStore>, bucket: &str, shard: &mut QuotaShardLedger) -> Result<()> {
@@ -2630,12 +2743,15 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(super) enum ReconcilePauseStage {
         BeforeScan,
+        DuringScan,
         BeforePublish,
     }
 
     struct ReconcilePause {
         bucket: String,
         stage: ReconcilePauseStage,
+        /// DuringScan pauses after the walk has read this many versions.
+        after_entries: usize,
         armed: std::sync::atomic::AtomicBool,
         scans: std::sync::atomic::AtomicUsize,
         fail_scan: std::sync::atomic::AtomicBool,
@@ -2649,9 +2765,14 @@ mod tests {
 
     impl ReconcilePauseGuard {
         fn install(bucket: &str, stage: ReconcilePauseStage) -> Self {
+            Self::install_after(bucket, stage, 0)
+        }
+
+        fn install_after(bucket: &str, stage: ReconcilePauseStage, after_entries: usize) -> Self {
             let pause = Arc::new(ReconcilePause {
                 bucket: bucket.to_owned(),
                 stage,
+                after_entries,
                 armed: true.into(),
                 scans: 0.into(),
                 fail_scan: false.into(),
@@ -2698,6 +2819,18 @@ mod tests {
             if stage == ReconcilePauseStage::BeforeScan && hook.fail_scan.load(Ordering::SeqCst) {
                 return Err(StorageError::other("injected quota usage failure"));
             }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn pause_reconciliation_during_scan(bucket: &str, entries: usize) -> Result<()> {
+        let pauses = RECONCILE_PAUSE
+            .lock()
+            .expect("reconcile hooks")
+            .as_ref()
+            .is_some_and(|hook| hook.bucket == bucket && hook.after_entries == entries);
+        if pauses {
+            pause_reconciliation(bucket, ReconcilePauseStage::DuringScan).await?;
         }
         Ok(())
     }
@@ -3139,12 +3272,169 @@ mod tests {
         );
     }
 
+    async fn put_test_object(job: &ReconcileJob, key: &str, size: usize, opts: &ObjectOptions) -> Result<()> {
+        use crate::object_api::PutObjReader;
+        use crate::storage_api_contracts::object::ObjectIO;
+        let mut data = PutObjReader::from_vec(vec![1; size]);
+        job.store.put_object(&job.bucket, key, &mut data, opts).await.map(drop)
+    }
+
+    async fn delete_test_object(job: &ReconcileJob, key: &str) {
+        job.store
+            .delete_object(&job.bucket, key, ObjectOptions::default())
+            .await
+            .expect("delete stored usage");
+    }
+
+    /// Rewrite the ledger the way a node without overlapping recounts does:
+    /// it does not know `scan_seed` and saves a fresh writer revision.
+    async fn rewrite_ledger_as_older_node(job: &ReconcileJob) {
+        let object = ledger_object(&job.bucket);
+        let guard = lock_v1_ledger(&job.store, &object, "quota_ledger_test_older_node", get_lock_acquire_timeout())
+            .await
+            .expect("ledger lock");
+        let mut document = serde_json::to_value(read_test_ledger(job).await).expect("ledger JSON");
+        let fields = document.as_object_mut().expect("ledger map");
+        fields.remove("scan_seed");
+        fields.insert("writer_revision".to_owned(), serde_json::json!(Uuid::new_v4()));
+        let mut opts = ObjectOptions {
+            max_parity: true,
+            no_lock: true,
+            ..Default::default()
+        };
+        let _ = opts.set_quota_admission(0, u64::MAX);
+        opts.add_owned_write_lock(Arc::clone(&guard), RUSTFS_META_BUCKET, &object);
+        opts.write_completion = crate::object_api::WriteCompletion::TailDrained;
+        save_config_with_opts(
+            Arc::clone(&job.store),
+            &object,
+            serde_json::to_vec(&document).expect("older node JSON"),
+            &opts,
+        )
+        .await
+        .expect("older node rewrites the ledger");
+    }
+
     #[tokio::test]
     #[serial]
-    async fn quota_reconciliation_rejects_concurrent_zero_growth_settle_reap_and_legacy_writes() {
+    async fn quota_recount_counts_a_concurrent_put_twice_and_still_admits_after_deletes() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let (_directories, job) = reconciliation_fixture(100).await;
         job.run().await.expect("bootstrap");
-        for mutation in ["abort", "commit", "reap", "legacy"] {
+        let plain = ObjectOptions::default();
+        put_test_object(&job, "a", 40, &plain).await.expect("a");
+        put_test_object(&job, "b", 35, &plain).await.expect("b");
+        put_test_object(&job, "w", 1, &plain).await.expect("w");
+        // Deletes give no credit: 46 bytes stay live while the ledger keeps 86.
+        delete_test_object(&job, "a").await;
+        drain_reconciliation_scheduler(&job).await;
+        expire_reconciliation_backoff(&job).await;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let overwrites = Arc::new(AtomicU64::new(0));
+        let writer = tokio::spawn({
+            let job = job.clone();
+            let stop = Arc::clone(&stop);
+            let overwrites = Arc::clone(&overwrites);
+            async move {
+                while !stop.load(Ordering::SeqCst) {
+                    put_test_object(&job, "w", 1, &ObjectOptions::default()).await?;
+                    overwrites.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok::<(), StorageError>(())
+            }
+        });
+
+        let pause = ReconcilePauseGuard::install(&job.bucket, ReconcilePauseStage::BeforeScan);
+        assert!(matches!(
+            put_test_object(&job, "fit", 30, &plain).await,
+            Err(StorageError::QuotaExceeded { .. })
+        ));
+        // The refused PUT started a recount that seeded while other writes kept landing.
+        pause.reached().await;
+        let at_seed = overwrites.load(Ordering::SeqCst);
+        assert!(
+            read_test_ledger(&job).await.scan_seed.is_some(),
+            "the recount seeded over in-flight writes"
+        );
+        // Admitted after the seed and visible to the walk: counted twice.
+        put_test_object(&job, "hot", 5, &plain)
+            .await
+            .expect("hot fits the stale ledger");
+        pause.0.release.notify_one();
+        drain_reconciliation_scheduler(&job).await;
+
+        let published = read_test_ledger(&job).await;
+        let live = 10 + 35 + 1 + 5;
+        assert!(published.scan_seed.is_none(), "the overlapping recount published");
+        assert_eq!(
+            published.accounted_usage,
+            live + 5,
+            "the walk and the growth since the seed both count hot"
+        );
+        // No other recount can publish before this retry: the retry interval is persisted.
+        put_test_object(&job, "fit", 30, &plain)
+            .await
+            .expect("a fitting PUT is admitted from that recount");
+        // 81 bytes are live, so 20 more exceed the limit even with an exact count.
+        assert!(matches!(
+            put_test_object(&job, "over", 20, &plain).await,
+            Err(StorageError::QuotaExceeded { .. })
+        ));
+
+        stop.store(true, Ordering::SeqCst);
+        writer.await.expect("writer join").expect("overwrites are never refused");
+        assert!(overwrites.load(Ordering::SeqCst) > at_seed, "overwrites stayed active across the recount");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_recount_is_refused_when_an_older_writer_rewrites_the_ledger() {
+        let (_directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        put_test_object(&job, "a", 40, &ObjectOptions::default()).await.expect("a");
+        delete_test_object(&job, "a").await;
+        drain_reconciliation_scheduler(&job).await;
+        expire_reconciliation_backoff(&job).await;
+        let pause = ReconcilePauseGuard::install(&job.bucket, ReconcilePauseStage::BeforePublish);
+        let worker = tokio::spawn({
+            let job = job.clone();
+            async move { job.run().await }
+        });
+        pause.reached().await;
+        rewrite_ledger_as_older_node(&job).await;
+        let written = read_test_ledger(&job).await;
+        assert!(written.scan_seed.is_none());
+        pause.0.release.notify_one();
+        worker.await.expect("worker join").expect("stale recount discarded");
+        let current = read_test_ledger(&job).await;
+        assert_eq!(
+            current.writer_revision, written.writer_revision,
+            "a stale recount must not replace the older writer"
+        );
+        assert_eq!(current.accounted_usage, 50);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_recount_keeps_growth_and_follow_up_work_from_concurrent_settlement() {
+        let (_directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        for (settlement, published, follow_up) in [
+            ("pending", 15, false),
+            ("abort", 10, false),
+            ("shrink", 10, true),
+            ("reap", 15, true),
+            ("grow", 15, false),
+        ] {
+            // Deleted bytes stay charged, so a discarded recount keeps 7 bytes
+            // more than a published one.
+            put_test_object(&job, "stale", 7, &ObjectOptions::default())
+                .await
+                .expect("stale");
+            delete_test_object(&job, "stale").await;
+            drain_reconciliation_scheduler(&job).await;
+            assert_eq!(read_test_ledger(&job).await.accounted_usage, 17, "{settlement}: stale balance");
             expire_reconciliation_backoff(&job).await;
             let pause = ReconcilePauseGuard::install(&job.bucket, ReconcilePauseStage::BeforePublish);
             let worker = tokio::spawn({
@@ -3152,66 +3442,203 @@ mod tests {
                 async move { job.run().await }
             });
             pause.reached().await;
-            let initial = read_test_ledger(&job).await.writer_revision;
-            if mutation == "legacy" {
-                let object = ledger_object(&job.bucket);
-                let lock = job.store.new_ns_lock(RUSTFS_META_BUCKET, &object).await.expect("ledger lock");
-                let guard = Arc::new(lock.get_write_lock(get_lock_acquire_timeout()).await.expect("ledger writer"));
-                let mut document = serde_json::to_value(read_test_ledger(&job).await).expect("ledger JSON");
-                document.as_object_mut().expect("ledger map").remove("writer_revision");
-                fence_namespace_mutations(&job.store, RUSTFS_META_BUCKET, &object, None)
-                    .await
-                    .expect("ledger fence");
-                let mut opts = ObjectOptions {
-                    max_parity: true,
-                    no_lock: true,
-                    ..Default::default()
-                };
-                let _ = opts.set_quota_admission(0, u64::MAX);
-                opts.add_owned_write_lock(Arc::clone(&guard), RUSTFS_META_BUCKET, &object);
-                opts.write_completion = crate::object_api::WriteCompletion::TailDrained;
-                save_config_with_opts(
-                    Arc::clone(&job.store),
-                    &object,
-                    serde_json::to_vec(&document).expect("old node JSON"),
-                    &opts,
-                )
-                .await
-                .expect("old node drops new field");
-            } else {
-                let mut reservation = quota_reservation(&job, 10, 10)
-                    .await
-                    .expect("zero-growth admission while scanning");
-                let reserved = read_test_ledger(&job).await.writer_revision;
-                assert_ne!(reserved, initial, "even zero-growth reserve must invalidate a scan");
-                reservation.mark_commit_started().await.expect("commit marker");
-                assert_ne!(read_test_ledger(&job).await.writer_revision, reserved);
-                match mutation {
-                    "abort" => reservation.abort().await,
-                    "commit" => reservation.commit().await,
-                    "reap" => {
-                        reservation.defer_after_fence();
-                        drop(
-                            lock_and_reap_v1_ledger(&job.store, &job.bucket, &ledger_object(&job.bucket))
-                                .await
-                                .expect("reap orphan"),
-                        );
-                    }
-                    _ => unreachable!(),
+            let (old, new) = if settlement == "shrink" { (10, 4) } else { (0, 5) };
+            let mut reservation = quota_reservation(&job, old, new).await.expect("admission while scanning");
+            let pending = match settlement {
+                "pending" => Some(reservation),
+                "abort" => {
+                    reservation.abort().await;
+                    None
                 }
-            }
-            let written = read_test_ledger(&job).await;
-            assert!(written.reservations.is_empty());
-            assert_ne!(written.writer_revision, initial);
+                "shrink" | "grow" => {
+                    reservation.mark_commit_started().await.expect("commit marker");
+                    reservation.commit().await;
+                    None
+                }
+                "reap" => {
+                    reservation.mark_commit_started().await.expect("commit marker");
+                    reservation.defer_after_fence();
+                    drop(
+                        lock_and_reap_v1_ledger(&job.store, &job.bucket, &ledger_object(&job.bucket))
+                            .await
+                            .expect("reap orphan"),
+                    );
+                    None
+                }
+                _ => unreachable!(),
+            };
             pause.0.release.notify_one();
-            worker.await.expect("worker join").expect("stale scan discarded");
-            let current = read_test_ledger(&job).await;
-            assert_eq!(
-                current.writer_revision, written.writer_revision,
-                "{mutation}: stale usage must not replace a concurrent writer"
+            worker.await.expect("worker join").expect("recount publishes");
+            let ledger = read_test_ledger(&job).await;
+            assert_eq!(ledger.accounted_usage, published, "{settlement}: published balance");
+            assert_eq!(ledger.reservations.len(), usize::from(pending.is_some()), "{settlement}: reservations");
+            assert_eq!(ledger.reconcile_required, follow_up, "{settlement}: follow-up recount request");
+            let stored = read_config_no_lock(Arc::clone(&job.store), &ledger_object(&job.bucket))
+                .await
+                .expect("stored ledger");
+            assert!(
+                !String::from_utf8_lossy(&stored).contains("scan_seed"),
+                "{settlement}: an idle ledger keeps the format older nodes write"
             );
-            assert_eq!(current.accounted_usage, written.accounted_usage);
+            if let Some(reservation) = pending {
+                reservation.abort().await;
+                assert_eq!(read_test_ledger(&job).await.accounted_usage, 10);
+            }
+            // Clear the follow-up so each case starts from an exact balance.
+            if follow_up {
+                expire_reconciliation_backoff(&job).await;
+                job.run().await.expect("follow-up recount");
+                assert!(!read_test_ledger(&job).await.reconcile_required);
+            }
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_recount_counts_a_suspended_null_overwrite_at_a_listing_page_boundary() {
+        use crate::bucket::metadata::BUCKET_VERSIONING_CONFIG;
+        let versioning = |status: &str| {
+            format!("<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>{status}</Status></VersioningConfiguration>")
+                .into_bytes()
+        };
+        let (_directories, job) = reconciliation_fixture(1_000_000).await;
+        job.run().await.expect("bootstrap");
+        let plain = ObjectOptions::default();
+        // 999 keys list before "k", so a 1,000-entry version page ends after the
+        // newest version of "k" and before its null version.
+        for index in 0..999 {
+            put_test_object(&job, &format!("a{index:03}"), 1, &plain)
+                .await
+                .expect("filler");
+        }
+        put_test_object(&job, "k", 20, &plain).await.expect("null version");
+        // Deleted bytes stay charged, so only a published recount drops these 7.
+        put_test_object(&job, "z", 7, &plain).await.expect("stale");
+        delete_test_object(&job, "z").await;
+        metadata_sys::update_in(&job.store.ctx, &job.bucket, BUCKET_VERSIONING_CONFIG, versioning("Enabled"))
+            .await
+            .expect("enable versioning");
+        let versioned = ObjectOptions {
+            versioned: true,
+            ..Default::default()
+        };
+        put_test_object(&job, "k", 1, &versioned).await.expect("versioned M");
+        metadata_sys::update_in(&job.store.ctx, &job.bucket, BUCKET_VERSIONING_CONFIG, versioning("Suspended"))
+            .await
+            .expect("suspend versioning");
+        drain_reconciliation_scheduler(&job).await;
+        expire_reconciliation_backoff(&job).await;
+        assert_eq!(read_test_ledger(&job).await.accounted_usage, 1_037, "stale balance before the walk");
+
+        let pause = ReconcilePauseGuard::install_after(&job.bucket, ReconcilePauseStage::DuringScan, 1_000);
+        let worker = tokio::spawn({
+            let job = job.clone();
+            async move { job.run().await }
+        });
+        pause.reached().await;
+        // A same-size null overwrite charges nothing and becomes the newest version of "k".
+        let suspended = ObjectOptions {
+            version_suspended: true,
+            ..Default::default()
+        };
+        put_test_object(&job, "k", 20, &suspended).await.expect("null overwrite");
+        pause.0.release.notify_one();
+        worker.await.expect("worker join").expect("recount publishes");
+
+        let ledger = read_test_ledger(&job).await;
+        assert!(ledger.scan_seed.is_none(), "the overlapping recount published");
+        // seed 10 + 999 fillers + null 20 + M 1
+        assert_eq!(ledger.accounted_usage, 1_030, "every live version of k is counted");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_denial_with_a_write_in_flight_still_reclaims_deleted_usage() {
+        let (_directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        put_test_object(&job, "a", 60, &ObjectOptions::default()).await.expect("a");
+        delete_test_object(&job, "a").await;
+        drain_reconciliation_scheduler(&job).await;
+        expire_reconciliation_backoff(&job).await;
+        let in_flight = quota_reservation(&job, 0, 1).await.expect("a write in flight");
+        assert!(matches!(quota_reservation(&job, 0, 40).await, Err(StorageError::QuotaExceeded { .. })));
+        drain_reconciliation_scheduler(&job).await;
+        quota_reservation(&job, 0, 40)
+            .await
+            .expect("the denial reclaimed deleted usage despite the write in flight")
+            .abort()
+            .await;
+        in_flight.abort().await;
+        assert_eq!(read_test_ledger(&job).await.accounted_usage, 10);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_admission_crossing_ninety_percent_reclaims_deleted_usage() {
+        let (_directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        let plain = ObjectOptions::default();
+        put_test_object(&job, "a", 50, &plain).await.expect("a");
+        delete_test_object(&job, "a").await;
+        drain_reconciliation_scheduler(&job).await;
+        expire_reconciliation_backoff(&job).await;
+        // 60 -> 90 crosses the high-water mark without any refused write.
+        put_test_object(&job, "b", 30, &plain).await.expect("b");
+        drain_reconciliation_scheduler(&job).await;
+        let accounted = read_test_ledger(&job).await.accounted_usage;
+        // 40 bytes are live; the triggering PUT may also count as growth since the seed.
+        assert!((40..=70).contains(&accounted), "stale balance 90 was not reclaimed: {accounted}");
+        put_test_object(&job, "c", 25, &plain)
+            .await
+            .expect("deleted usage was reclaimed before any denial");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_admission_already_above_ninety_percent_does_not_recount() {
+        let (_directories, job) = reconciliation_fixture(100).await;
+        job.run().await.expect("bootstrap");
+        let object = ledger_object(&job.bucket);
+        let guard = lock_v1_ledger(&job.store, &object, "quota_ledger_test_seed", get_lock_acquire_timeout())
+            .await
+            .expect("ledger lock");
+        let mut ledger = read_test_ledger(&job).await;
+        // 10 bytes are live; a recount would publish about 11.
+        ledger.accounted_usage = 91;
+        ledger.reconcile_required = false;
+        save_ledger_locked(Arc::clone(&job.store), &object, &mut ledger, &guard)
+            .await
+            .expect("persist a stale balance above the high-water mark");
+        drop(guard);
+        drain_reconciliation_scheduler(&job).await;
+        expire_reconciliation_backoff(&job).await;
+        put_test_object(&job, "b", 1, &ObjectOptions::default())
+            .await
+            .expect("91 -> 92 fits");
+        drain_reconciliation_scheduler(&job).await;
+        assert_eq!(
+            read_test_ledger(&job).await.accounted_usage,
+            92,
+            "an admission that starts above 90% does not schedule a recount"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn quota_admission_past_the_u64_range_is_refused_not_corrupt() {
+        let (_directories, job) = reconciliation_fixture(u64::MAX - 1).await;
+        job.run().await.expect("bootstrap");
+        let object = ledger_object(&job.bucket);
+        let guard = lock_v1_ledger(&job.store, &object, "quota_ledger_test_seed", get_lock_acquire_timeout())
+            .await
+            .expect("ledger lock");
+        let mut ledger = read_test_ledger(&job).await;
+        ledger.accounted_usage = u64::MAX - 6;
+        save_ledger_locked(Arc::clone(&job.store), &object, &mut ledger, &guard)
+            .await
+            .expect("persist a stale balance near the limit");
+        drop(guard);
+        assert!(matches!(quota_reservation(&job, 0, 10).await, Err(StorageError::QuotaExceeded { .. })));
     }
 
     #[tokio::test]
@@ -3585,7 +4012,6 @@ mod tests {
             .expect("commit marker should persist");
 
         assert_eq!(ledger.accounted_usage, 17);
-        assert!(!ledger.should_reconcile_after_denial());
     }
 
     #[test]
