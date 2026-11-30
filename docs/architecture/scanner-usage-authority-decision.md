@@ -25,17 +25,7 @@ its degraded fallback until their quota is migrated.
 
 ## Rationale
 
-The ledger already carries the write-path accounting that the 2026-09-03
-decision assumed only the scanner could provide: an exact baseline, per-write
-reservations settled at commit, and a reconcile step after a denial. With the
-admission decision made there, keeping scanner usage authoritative buys no
-enforcement and costs every deployment the proof machinery that makes a
-distributed background scan safe to feed a quota: leases that reject pending
-PUT commits, observed-versus-authoritative routing, and a usage floor whose
-unreadability stops the scanner. Buckets without a configured quota never read
-usage at all (`check_quota_with_usage_reporting` returns on the zero-I/O path),
-so the authority protected a narrow case while blocking usage statistics,
-lifecycle discovery, and heal discovery for everyone.
+The ledger already carries the write-path accounting that the 2026-09-03 decision assumed only the scanner could provide: an exact baseline, per-write reservations settled at commit, and a recount request when a write that fits the limit is denied or an admission crosses 90% of it, subject to the persisted retry throttle and, on a multi-pool store, only while no reservation is pending. On a single-pool store whose ledger still matches the quota, a recount that overlaps other writes publishes its scan plus the net growth admitted since its seed, including reservations already pending at the seed, so it can over-count but not under-count; it clears a pending reconcile request only if no writer saved the ledger during the walk. It publishes nothing if an older node rewrote the ledger meanwhile, because that save drops the recount's seed. A multi-pool store keeps the strict rule that discards any recount another writer overlapped, and that rule is not a fence for pool moves, which publish versions without writing the ledger. With the admission decision made there, keeping scanner usage authoritative buys no enforcement and costs every deployment the proof machinery that makes a distributed background scan safe to feed a quota: leases that reject pending PUT commits, observed-versus-authoritative routing, and a usage floor whose unreadability stops the scanner. Buckets without a configured quota never read usage at all (`check_quota_with_usage_reporting` returns on the zero-I/O path), so the authority protected a narrow case while blocking usage statistics, lifecycle discovery, and heal discovery for everyone.
 
 ## Consequences
 

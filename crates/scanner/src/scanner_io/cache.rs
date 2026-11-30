@@ -221,12 +221,12 @@ impl ScannerCacheLockGuards {
             *self = acquire_scanner_cache_locks(store.as_ref(), cache_name, source)
                 .await
                 .map_err(Error::other)?;
-            let current = crate::storage_api::ecstore_with_background_disk_io(
+            let revisions_match = crate::storage_api::ecstore_with_background_disk_io(
                 cancel.clone(),
-                DataUsageCache::read_revisions(store, cache_name),
+                revisions.matches_current_for_resume(store, cache_name),
             )
             .await?;
-            if self.is_lock_lost() || &current != revisions {
+            if self.is_lock_lost() || !revisions_match {
                 return Err(Error::other("scanner cache changed while waiting for node admission"));
             }
             // If the walk was dropped, send returns ownership and drops the

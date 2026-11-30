@@ -929,6 +929,24 @@ fn absent_request_facts_leave_their_keys_absent() {
 fn listing_keys_ignore_other_actions_and_other_spellings() {
     let pairs = list_query_pairs(Some("Prefix=a&PREFIX=b&max_keys=1&delimiter%20=x&prefix=kept"));
     assert_eq!(pairs, vec![("prefix".to_owned(), "kept".to_owned())]);
+    assert!(list_query_pairs(Some("partNumber=1&uploadId=abc")).is_empty());
+    assert_eq!(
+        list_query_pairs(Some("%70refix=encoded-key")),
+        vec![("prefix".to_owned(), "encoded-key".to_owned())]
+    );
+    let now = OffsetDateTime::from_unix_timestamp(1_700_000_010).expect("valid timestamp");
+    assert_eq!(
+        super::presigned_signature_age_millis(&HeaderMap::new(), Some("partNumber=1&uploadId=abc"), now),
+        None
+    );
+    assert_eq!(
+        super::presigned_signature_age_millis(
+            &HeaderMap::new(),
+            Some("X%2DAmz%2DSignature=deadbeef&X-Amz-Date=20231114T221320Z"),
+            now
+        ),
+        Some(10_000)
+    );
     let mut conditions = HashMap::new();
     merge_list_query_conditions(Action::S3Action(S3Action::GetObjectAction), &pairs, &mut conditions);
     merge_list_query_conditions(Action::None, &pairs, &mut conditions);
