@@ -29,7 +29,7 @@ nixl-sys = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
 quick-xml = { workspace = true, features = ["serialize"], optional = true }
 # Match the native rc transport so it can retain its alias TLS and proxy policy.
-reqwest = { version = ">=0.12, <0.13", default-features = false, optional = true }
+reqwest = { version = ">=0.12, <0.14", default-features = false, optional = true }
 rustix = { workspace = true, features = ["fs"], optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 thiserror = { workspace = true, optional = true }
