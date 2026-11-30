@@ -948,9 +948,9 @@ impl DefaultObjectUsecase {
 
         // Phase 3 (serial): apply outcomes in the original request order so
         // per-key success/failure reporting is unchanged.
-        let mut object_to_delete = Vec::new();
-        let mut object_to_delete_idx = Vec::new();
-        let mut object_versioning = Vec::new();
+        let mut object_to_delete = Vec::with_capacity(pre_stat_deletes.len());
+        let mut object_to_delete_idx = Vec::with_capacity(pre_stat_deletes.len());
+        let mut object_versioning = Vec::with_capacity(pre_stat_deletes.len());
         for admitted in pre_stat_deletes {
             if let Some(error) = admitted.error {
                 delete_results[admitted.idx].error = Some(project_delete_objects_pre_stat_error(
@@ -965,11 +965,17 @@ impl DefaultObjectUsecase {
             object_to_delete.push(admitted.object);
         }
         let cache_adapter = self.object_data_cache();
-        let cache_keys_before_delete = object_to_delete
-            .iter()
-            .map(|object| object.object_name.clone())
-            .collect::<Vec<_>>();
-        invalidate_object_data_cache_objects_before_mutation(&cache_adapter, &bucket, cache_keys_before_delete.iter()).await;
+        fn object_to_delete_name(object: &ObjectToDelete) -> &String {
+            &object.object_name
+        }
+        invalidate_object_data_cache_objects_before_mutation(
+            &cache_adapter,
+            &bucket,
+            object_to_delete
+                .iter()
+                .map(object_to_delete_name as for<'a> fn(&'a ObjectToDelete) -> &'a String),
+        )
+        .await;
 
         let mut storage_delete_opts = ObjectOptions {
             versioned: version_cfg.enabled(),
@@ -1023,28 +1029,28 @@ impl DefaultObjectUsecase {
             return result;
         }
 
-        let mut committed_actions = HashSet::new();
-        for (i, err) in errs.iter().enumerate() {
+        debug_assert_eq!(dobjs.len(), errs.len());
+        let mut committed_actions = HashSet::with_capacity(errs.len());
+        for (i, (dobj, err)) in dobjs.into_iter().zip(errs.iter()).enumerate() {
             let didx = object_to_delete_idx[i];
 
             match reduce_delete_objects_result(
                 &object_to_delete[i],
-                &dobjs[i],
+                &dobj,
                 err.as_ref(),
                 delete_results[didx].synthetic_version_id,
             ) {
-                Ok(deleted_object) => {
+                Ok(_) => {
                     let (versioned, version_suspended) = object_versioning[i];
-                    delete_results[didx].delete_object = Some(deleted_object.clone());
+                    let committed_delete_marker = dobj.delete_marker;
+                    let action_identity = delete_objects_action_identity(&dobj, delete_results[didx].requested_version_id);
+                    delete_results[didx].delete_object = Some(dobj);
                     delete_results[didx].version_suspended = version_suspended;
-                    if !committed_actions
-                        .insert(delete_objects_action_identity(deleted_object, delete_results[didx].requested_version_id))
-                    {
+                    if !committed_actions.insert(action_identity) {
                         continue;
                     }
                     delete_results[didx].emit_side_effects = true;
                     let creates_delete_marker = object_to_delete[i].version_id.is_none() && versioned && !version_suspended;
-                    let committed_delete_marker = dobjs[i].delete_marker;
                     let delete_accounting = accounting.get(i).and_then(Option::as_ref);
                     // `requested_version_id` distinguishes marker creation
                     // (no version in the request) from marker removal by
@@ -1144,9 +1150,10 @@ impl DefaultObjectUsecase {
             let _ = replication_task.await;
         }
 
-        let req_headers = envelope.headers().clone();
         let notify = current_notify_interface_for_context(self.context.as_deref());
-        let req_params = rustfs_targets::extract_params_header(&req_headers);
+        let req_params = rustfs_targets::extract_params_header(envelope.headers());
+        let req_host = get_request_host(envelope.headers());
+        let req_user_agent = get_request_user_agent(envelope.headers());
         let resp_elements = build_owned_event_resp_elements(&HeaderMap::new(), &request_context.request_id);
         let deleted_any = delete_results.iter().any(|result| result.delete_object.is_some());
         let delete_producers = delete_results
@@ -1202,8 +1209,8 @@ impl DefaultObjectUsecase {
                     .version_id(version_id.unwrap_or_default())
                     .req_params(req_params.clone())
                     .resp_elements(resp_elements.clone())
-                    .host(get_request_host(&req_headers))
-                    .user_agent(get_request_user_agent(&req_headers))
+                    .host(req_host.clone())
+                    .user_agent(req_user_agent.clone())
                     .build();
 
                     #[cfg(test)]
