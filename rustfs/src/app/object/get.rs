@@ -4719,22 +4719,18 @@ impl DefaultObjectUsecase {
         })
     }
 
-    pub(crate) async fn execute_get_object(
+    pub(crate) async fn execute_gateway_get_object(
         &self,
         mut envelope: RequestEnvelope,
         input: gateway_dto::GetObjectInput,
     ) -> S3Result<Answered<GetObjectOutputFacts>> {
         envelope.check_list_bucket_on_missing_key = input.version_id.is_none();
-        self.execute_get_object_fields(envelope, input.into()).await
+        self.execute_get_object(envelope, input.into()).await
     }
 
     #[instrument(name = "execute_get_object", level = "trace", skip(self, envelope, input))]
-    #[hotpath::measure(
-        impl_type = "DefaultObjectUsecase",
-        future = true,
-        label = "rustfs::app::object::get::DefaultObjectUsecase::execute_get_object"
-    )]
-    pub(crate) async fn execute_get_object_fields(
+    #[hotpath::measure(impl_type = "DefaultObjectUsecase", future = true)]
+    pub(crate) async fn execute_get_object(
         &self,
         envelope: RequestEnvelope,
         input: GetObjectFields,

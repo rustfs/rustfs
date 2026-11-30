@@ -398,12 +398,8 @@ impl DefaultObjectUsecase {
     }
 
     #[instrument(name = "execute_select_object_content", level = "debug", skip(self, envelope, input))]
-    #[hotpath::measure(
-        impl_type = "DefaultObjectUsecase",
-        future = true,
-        label = "rustfs::app::object::DefaultObjectUsecase::execute_select_object_content"
-    )]
-    pub(crate) async fn execute_select_object_content_owned(
+    #[hotpath::measure(impl_type = "DefaultObjectUsecase", future = true)]
+    pub(crate) async fn execute_select_object_content(
         &self,
         envelope: crate::app::RequestEnvelope,
         input: SelectObjectContentInput,

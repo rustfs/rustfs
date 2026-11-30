@@ -33,7 +33,7 @@ async fn put_object_if_none_match_existing_object_returns_precondition_failed() 
     create_test_bucket(&ecstore, bucket.as_str()).await;
 
     let initial_input = put_input(&bucket, object, Bytes::from_static(initial_payload));
-    Box::pin(usecase.execute_put_object_owned(request_envelope(Method::PUT, HeaderMap::new()), initial_input))
+    Box::pin(usecase.execute_put_object(request_envelope(Method::PUT, HeaderMap::new()), initial_input))
         .await
         .expect("Failed to upload initial object through usecase");
 
@@ -59,7 +59,7 @@ async fn put_object_if_none_match_existing_object_returns_precondition_failed() 
             let mut headers = HeaderMap::new();
             headers.insert(IF_NONE_MATCH, header.clone());
 
-            let err = Box::pin(usecase.execute_put_object_owned(request_envelope(Method::PUT, headers), input))
+            let err = Box::pin(usecase.execute_put_object(request_envelope(Method::PUT, headers), input))
                 .await
                 .expect_err("conditional PUT must reject the replacement");
             assert_eq!(err.code(), &expected_code, "header={header:?}, has_dto={has_dto}");
@@ -108,7 +108,7 @@ async fn put_object_computes_replication_decision_exactly_once() {
     MUST_REPLICATE_OBJECT_CALLS.store(0, Ordering::SeqCst);
 
     let input = put_input(&bucket, object, Bytes::from_static(payload));
-    Box::pin(usecase.execute_put_object_owned(request_envelope(Method::PUT, HeaderMap::new()), input))
+    Box::pin(usecase.execute_put_object(request_envelope(Method::PUT, HeaderMap::new()), input))
         .await
         .expect("Failed to upload object through usecase");
 
