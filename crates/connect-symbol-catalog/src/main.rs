@@ -11,9 +11,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-const MAX_BINARY_BYTES: u64 = 1_073_741_824;
-const MAX_CATALOG_BYTES: usize = 32 * 1024 * 1024;
-const MAX_SYMBOLS: usize = 200_000;
+const MAX_BINARY_BYTES: u64 = 2 * 1_073_741_824;
+const MAX_CATALOG_BYTES: usize = 128 * 1024 * 1024;
+const MAX_SYMBOLS: usize = 500_000;
 const NORMALIZATION: &str = "pyroscope-2.1.1-symbolic-demangle-13.9.0";
 
 #[derive(Serialize)]
@@ -251,13 +251,14 @@ mod tests {
 
     #[test]
     fn release_sized_catalog_retains_all_function_names() {
-        let binary = bulk_executable(110_000, 160);
+        // Exercises above the observed release GNU binary footprint (~268,737 symbols / ~62.5 MiB JSON).
+        let binary = bulk_executable(280_000, 200);
         let encoded = catalog(&binary, &"a".repeat(40), "x86_64-unknown-linux-gnu", vec!["pyroscope".into()])
             .expect("retain complete bounded symbol catalog");
-        assert!(encoded.len() > 16 * 1024 * 1024);
+        assert!(encoded.len() > 60 * 1024 * 1024);
         assert!(encoded.len() <= MAX_CATALOG_BYTES);
         let value: serde_json::Value = serde_json::from_slice(&encoded).expect("catalog JSON");
-        assert_eq!(value["symbols"].as_array().expect("symbol array").len(), 110_000);
+        assert_eq!(value["symbols"].as_array().expect("symbol array").len(), 280_000);
     }
 
     #[test]
@@ -273,7 +274,7 @@ mod tests {
         assert!(too_many.to_string().contains("reviewed symbol limit"));
 
         let too_large = catalog(
-            &bulk_executable(10_000, 3_500),
+            &bulk_executable(38_000, 3_500),
             &source,
             "x86_64-unknown-linux-gnu",
             vec!["pyroscope".into()],

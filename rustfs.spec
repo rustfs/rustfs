@@ -1,7 +1,7 @@
 %global _enable_debug_packages 0
 %global _empty_manifest_terminate_build 0
 Name:           rustfs
-Version:        1.0.5
+Version:        1.0.8
 Release:        1
 Summary:       High-performance distributed object storage for MinIO alternative
 
@@ -57,6 +57,9 @@ install %_builddir/%{name}-%{version}/target/%_arch/%_arch-unknown-linux-gnu/rel
 %_bindir/rustfs
 
 %changelog
+* Mon Nov 30 2026 RustFS Team <dev@rustfs.com>
+- Update RPM package to RustFS 1.0.8
+
 * Wed Nov 11 2026 overtrue <anzhengchao@gmail.com>
 - Update RPM package to RustFS 1.0.5
 
