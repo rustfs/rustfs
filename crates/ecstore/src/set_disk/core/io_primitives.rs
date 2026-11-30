@@ -11184,12 +11184,8 @@ mod tests {
                 );
                 let ok_count = parts_metadata.iter().filter(|fi| fi.name == object).count();
                 assert_eq!(ok_count, 8, "all 8 surviving drives must be observed");
-                for hung_slot in 0..4 {
-                    assert_eq!(
-                        errs[hung_slot],
-                        Some(DiskError::Timeout),
-                        "hung slot {hung_slot} should be reported as Timeout"
-                    );
+                for (hung_slot, err) in errs.iter().enumerate().take(4) {
+                    assert_eq!(*err, Some(DiskError::Timeout), "hung slot {hung_slot} should be reported as Timeout");
                 }
             },
         )
