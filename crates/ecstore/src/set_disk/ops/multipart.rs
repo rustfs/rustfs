@@ -1054,6 +1054,23 @@ impl Drop for NewMultipartUploadCommitObservation {
     }
 }
 
+#[cfg(feature = "dst")]
+fn should_dst_crash_multipart(
+    disks: &[Option<DiskStore>],
+    point: rustfs_dst_faults::crash::CrashPoint,
+    bucket: &str,
+    object: &str,
+) -> bool {
+    let full_key = format!("{bucket}/{object}");
+    disks.iter().flatten().any(|disk| match disk.as_ref() {
+        crate::disk::Disk::Sim(sim) => {
+            let registry = sim.crash_registry();
+            registry.take_if_armed(point, object) || registry.take_if_armed(point, &full_key)
+        }
+        _ => false,
+    })
+}
+
 #[cfg(test)]
 fn observe_new_multipart_upload_commit(bucket: &str, object: &str) {
     let state = NEW_MULTIPART_UPLOAD_COMMIT_OBSERVATION
@@ -5776,6 +5793,15 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 if crash_inject::should_crash_at(CrashPoint::MultipartBeforeCommitRename, &commit_object) {
                     return Err(StorageError::Unexpected);
                 }
+                #[cfg(feature = "dst")]
+                if should_dst_crash_multipart(
+                    &commit_disks,
+                    rustfs_dst_faults::crash::CrashPoint::MultipartBeforeCommitRename,
+                    &commit_bucket,
+                    &commit_object,
+                ) {
+                    return Err(StorageError::Unexpected);
+                }
                 quota_reservation.mark_commit_started().await?;
                 #[cfg(any(test, feature = "test-util"))]
                 pause_multipart_commit(&commit_bucket, &commit_object, MultipartCommitPause::BeforeQuotaRename).await;
@@ -5976,6 +6002,15 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             // parts are swept by a retried completion or upload GC (rustfs/backlog#946).
             // Compiles to a no-op outside `#[cfg(test)]`.
             if crash_inject::should_crash_at(CrashPoint::MultipartAfterCommitBeforePartsCleanup, &commit_object) {
+                return Err(StorageError::Unexpected);
+            }
+            #[cfg(feature = "dst")]
+            if should_dst_crash_multipart(
+                &commit_disks,
+                rustfs_dst_faults::crash::CrashPoint::MultipartAfterCommitBeforeCleanup,
+                &commit_bucket,
+                &commit_object,
+            ) {
                 return Err(StorageError::Unexpected);
             }
 
