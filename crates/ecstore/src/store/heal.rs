@@ -326,7 +326,18 @@ impl ECStore {
             ));
         }
         // Lock order: bucket lifecycle, then bucket/object and capacity locks used by healing.
-        let fence = self.acquire_bucket_incarnation_fence(bucket, expected).await?;
+        // DeleteBucket publishes a durable retirement record before removing `.bucket-incarnation`,
+        // so a retired expected generation classifies as BucketNotFound rather than corrupt metadata.
+        let fence = match self.acquire_bucket_incarnation_fence(bucket, expected).await {
+            Ok(fence) => fence,
+            Err(err @ StorageError::BucketNotFound(_)) => return Err(err),
+            Err(err) => {
+                if matches!(self.is_bucket_incarnation_retired(bucket, expected).await, Ok(true)) {
+                    return Err(StorageError::BucketNotFound(bucket.to_owned()));
+                }
+                return Err(err);
+            }
+        };
         let scope = Arc::new(BucketHealScope {
             bucket: bucket.to_owned(),
             incarnation: expected,

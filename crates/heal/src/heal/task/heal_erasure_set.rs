@@ -461,12 +461,15 @@ impl HealTask {
         }
 
         // Step 3: Heal bucket structure
-        // Check control flags before each iteration to ensure timely cancellation.
+        // Non-replacement AutoHeal runs (crash recovery and directory-backed fallback)
+        // operate on a bucket-name snapshot taken earlier. Fence each bucket's repair
+        // by its live incarnation so a concurrently deleted bucket is never recreated.
+        let auto_bucket_fence = self.source == HealRequestSource::AutoHeal && replacement_resume.is_none();
         let bucket_heal_opts = HealOpts {
             recursive: false,
             dry_run: self.options.dry_run,
             remove: false,
-            recreate: self.options.recreate_missing,
+            recreate: self.options.recreate_missing && !auto_bucket_fence,
             scan_mode: self.options.scan_mode,
             update_parity: self.options.update_parity,
             no_lock: self.options.no_lock,
@@ -485,6 +488,11 @@ impl HealTask {
             }
             let expected = if let Some((_, manager, _)) = replacement_resume.as_ref() {
                 Some(manager.replacement_bucket_incarnation(bucket).await?)
+            } else if auto_bucket_fence {
+                let Some(incarnation) = self.await_with_control(self.storage.bucket_incarnation_id(bucket)).await? else {
+                    continue;
+                };
+                Some(incarnation)
             } else {
                 None
             };
@@ -500,6 +508,7 @@ impl HealTask {
                 Ok(result) => {
                     self.record_result_item(result).await;
                 }
+                Err(Error::StaleBucketIncarnation { .. }) if auto_bucket_fence => continue,
                 Err(err) => {
                     // Cancellation and timeout keep their classification; only
                     // a storage failure may be reclassified as a namespace change.
@@ -524,15 +533,20 @@ impl HealTask {
                 }
             }
             // Adopt delete proofs only after their publication bucket exists.
-            if let Some(result) = self
+            match self
                 .await_with_control(
                     self.storage
                         .recover_delete_transactions(bucket, None, expected, &bucket_heal_opts),
                 )
-                .await?
+                .await
             {
-                unresolved_delete_recovery |= result.delete_recovery.is_some_and(|status| status.has_unresolved());
-                self.record_result_item(result).await;
+                Ok(Some(result)) => {
+                    unresolved_delete_recovery |= result.delete_recovery.is_some_and(|status| status.has_unresolved());
+                    self.record_result_item(result).await;
+                }
+                Ok(None) => {}
+                Err(Error::StaleBucketIncarnation { .. }) if auto_bucket_fence => continue,
+                Err(err) => return Err(err),
             }
         }
 
