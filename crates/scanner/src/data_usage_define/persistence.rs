@@ -18,7 +18,25 @@ mod scan_load;
 use super::*;
 use bytes::Bytes;
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
+
+/// Compare the stored body exactly without allocating a second copy of the cache.
+pub(super) async fn cache_body_matches(reader: &mut (impl AsyncRead + Unpin), mut expected: &[u8]) -> std::io::Result<bool> {
+    let mut buffer = vec![0; expected.len().clamp(1, 16 * 1024)];
+    loop {
+        // When the expected body ends, read at most one extra byte to verify EOF.
+        let limit = buffer.len().min(expected.len().saturating_add(1));
+        let read = reader.read(&mut buffer[..limit]).await?;
+        if read == 0 {
+            return Ok(expected.is_empty());
+        }
+        let Some(remaining) = expected.strip_prefix(&buffer[..read]) else {
+            return Ok(false);
+        };
+        expected = remaining;
+    }
+}
 
 #[derive(Debug)]
 struct CachePublicationAdmissionUnavailable;
@@ -695,7 +713,7 @@ impl DataUsageCache {
                         },
                     )
                     .await?;
-                let matches = reader.read_all().await?.as_slice() == buf.as_ref();
+                let matches = cache_body_matches(&mut reader, buf).await?;
                 Ok::<_, StorageError>((matches, DataUsageCacheRevision::from_etag(reader.object_info.etag)))
             })
             .await;
