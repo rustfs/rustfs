@@ -106,7 +106,9 @@ pub(crate) mod local_drive_retirement {
 
 #[cfg(feature = "dst")]
 pub(crate) mod dst_production_ecstore {
-    pub(crate) use super::storage_contracts::{BucketOperations, HealOperations, MakeBucketOptions, ObjectIO, ObjectOperations};
+    pub(crate) use super::storage_contracts::{
+        BucketOperations, CompletePart, HealOperations, MakeBucketOptions, MultipartOperations, ObjectIO, ObjectOperations,
+    };
     pub(crate) use super::{DiskAPI, Error, ObjectOptions, PutObjReader, STORAGE_FORMAT_FILE};
     pub(crate) use rustfs_ecstore::api::{
         disk::ReadOptions,

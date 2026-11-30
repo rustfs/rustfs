@@ -33,6 +33,7 @@ pub use client::{
     AuthenticatedChannel, TonicInterceptor, gen_tonic_signature_interceptor, node_service_time_out_client,
     node_service_time_out_client_no_auth,
 };
+pub use context_propagation::{current_propagated_request_id, in_propagated_request_id, with_captured_request_id};
 // Re-exported through `api::rpc`; not every item is consumed inside this crate.
 #[allow(unused_imports)]
 pub use http_auth::{

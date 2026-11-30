@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::cluster::rpc::client::{peer_authenticated_boot_epoch_for_addr, probe_authenticated_peer_boot_epoch_for_addr};
 use crate::cluster::rpc::{
-    StreamResponseAuthDomain, build_auth_headers, build_put_file_auth_trailer,
-    verify_ns_scanner_capability_with_checkpoint_coverage, verify_ns_scanner_capability_with_durable_progress,
-    verify_ns_scanner_capability_with_tier_registry_generation, verify_ns_scanner_capability_with_usage_capabilities,
-    verify_put_file_capability, verify_stream_auth_data_frame, verify_stream_auth_eof_frame,
+    StreamResponseAuthDomain, build_auth_headers, build_put_file_auth_trailer, context_propagation::propagated_request_id,
+    normalize_tonic_rpc_audience, verify_ns_scanner_capability_with_checkpoint_coverage,
+    verify_ns_scanner_capability_with_durable_progress, verify_ns_scanner_capability_with_tier_registry_generation,
+    verify_ns_scanner_capability_with_usage_capabilities, verify_put_file_capability, verify_stream_auth_data_frame,
+    verify_stream_auth_eof_frame,
 };
 use crate::disk::error::{Error, Result};
 use crate::disk::{FileReader, FileWriter};
@@ -45,7 +47,7 @@ use rustfs_rio::{
     ChunkReader, ChunkReaderBox, HttpChunkReader, HttpReader, HttpWriter, HttpWriterMemoryReservation, HttpWriterMemoryReserver,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -54,6 +56,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::OnceCell;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 #[allow(
@@ -73,6 +76,7 @@ const PUT_FILE_MAX_CAPABILITY_RESPONSE_SIZE: usize = 1024;
 const PUT_FILE_LEGACY_CAPABILITY_TTL: Duration = Duration::from_secs(30);
 pub(super) const PUT_FILE_V1_CAPABILITY_TTL: Duration = Duration::from_secs(30);
 const PUT_FILE_CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_AUTH_ROLLBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const CONTENT_TYPE_JSON: &str = "application/json";
 const CONTENT_TYPE_MSGPACK: &str = "application/msgpack";
 
@@ -99,7 +103,11 @@ fn unsupported_transport_message(transport: &str) -> String {
 #[derive(Debug, Clone, Copy)]
 pub(super) enum PutFileCapabilityState {
     LegacyUntil(Instant),
-    V1 { server_epoch: Uuid, revalidate_after: Instant },
+    V1 {
+        server_epoch: Uuid,
+        peer_boot_epoch: Option<Uuid>,
+        revalidate_after: Instant,
+    },
 }
 
 #[derive(Debug)]
@@ -122,6 +130,7 @@ type PutFileCapabilityProbeOutcome = std::result::Result<Option<Uuid>, PutFileCa
 struct PutFileCapabilityFlight {
     generation: u64,
     v1_was_pinned: bool,
+    pinned_boot_epoch: Option<Uuid>,
     outcome: Arc<OnceCell<PutFileCapabilityProbeOutcome>>,
 }
 
@@ -145,19 +154,119 @@ static STREAM_RESPONSE_AUTH_STRICT: LazyLock<bool> =
     LazyLock::new(|| rustfs_utils::get_env_bool(ENV_INTERNODE_RPC_STREAM_AUTH_STRICT, DEFAULT_INTERNODE_RPC_STREAM_AUTH_STRICT));
 
 // Once a peer proves cryptographic support for authenticated framed response streams,
-// pin it so an on-path attacker cannot strip the header and downgrade subsequent responses.
-static STREAM_AUTH_PINNED_ENDPOINTS: LazyLock<parking_lot::RwLock<HashSet<String>>> =
-    LazyLock::new(|| parking_lot::RwLock::new(HashSet::new()));
+// pin it to its HMAC-authenticated gRPC boot_epoch so an on-path attacker cannot strip
+// the header and downgrade subsequent responses within the same peer incarnation, while
+// a legitimate rolling rollback (proving possession of the cluster secret with a fresh
+// boot_epoch) cleanly unpins when strict mode is disabled.
+static STREAM_AUTH_PINNED_ENDPOINTS: LazyLock<parking_lot::RwLock<HashMap<String, Option<Uuid>>>> =
+    LazyLock::new(|| parking_lot::RwLock::new(HashMap::new()));
 
 fn normalize_stream_auth_endpoint(endpoint: &str) -> String {
     endpoint.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
+fn endpoint_matches_audience(endpoint: &str, audience: &str) -> bool {
+    endpoint
+        .parse::<http::Uri>()
+        .ok()
+        .and_then(|uri| uri.authority().map(|a| normalize_tonic_rpc_audience(a.as_str())))
+        .and_then(std::result::Result::ok)
+        .is_some_and(|normalized| normalized == audience)
+}
+
+pub(crate) fn on_authenticated_peer_boot_epoch_changed(audience: &str, old_epoch: Uuid, new_epoch: Uuid) {
+    if old_epoch == new_epoch || *STREAM_RESPONSE_AUTH_STRICT {
+        return;
+    }
+    let mut removed_endpoints = Vec::new();
+    {
+        let mut pinned = STREAM_AUTH_PINNED_ENDPOINTS.write();
+        pinned.retain(|endpoint, pinned_epoch| {
+            let matches_peer =
+                endpoint_matches_audience(endpoint, audience) && pinned_epoch.is_none_or(|epoch| epoch == old_epoch);
+            if matches_peer {
+                removed_endpoints.push(endpoint.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if !removed_endpoints.is_empty() {
+        info!(
+            event = "internode_stream_auth_unpinned_on_peer_restart",
+            audience,
+            old_boot_epoch = %old_epoch,
+            new_boot_epoch = %new_epoch,
+            endpoints = ?removed_endpoints,
+            "Unpinned internode stream auth endpoints after authenticated peer boot_epoch transition"
+        );
+    }
+
+    let matching_entries: Vec<(String, PutFileCapabilityCacheEntry)> = PUT_FILE_CAPABILITY_CACHE
+        .read()
+        .iter()
+        .filter(|(endpoint, _)| endpoint_matches_audience(endpoint, audience))
+        .map(|(endpoint, entry)| (endpoint.clone(), Arc::clone(entry)))
+        .collect();
+    for (endpoint, entry) in matching_entries {
+        let mut state = entry.write();
+        if matches!(
+            state.cached,
+            Some(PutFileCapabilityState::V1 { peer_boot_epoch, .. })
+                if peer_boot_epoch.is_none_or(|epoch| epoch == old_epoch)
+        ) {
+            state.cached = None;
+            state.rejected_server_epoch = None;
+            info!(
+                event = "internode_put_file_capability_unpinned_on_peer_restart",
+                endpoint,
+                audience,
+                old_boot_epoch = %old_epoch,
+                new_boot_epoch = %new_epoch,
+                "Cleared put_file v1 capability pin after authenticated peer boot_epoch transition"
+            );
+        }
+    }
+}
+
 fn pin_stream_auth_endpoint(endpoint: &str) {
     let key = normalize_stream_auth_endpoint(endpoint);
-    if !key.is_empty() && !STREAM_AUTH_PINNED_ENDPOINTS.read().contains(&key) {
-        STREAM_AUTH_PINNED_ENDPOINTS.write().insert(key);
+    if key.is_empty() {
+        return;
     }
+    let current_boot_epoch = peer_authenticated_boot_epoch_for_addr(endpoint);
+    let needs_update = {
+        let pinned = STREAM_AUTH_PINNED_ENDPOINTS.read();
+        match pinned.get(&key) {
+            None => true,
+            Some(stored) => current_boot_epoch.is_some() && *stored != current_boot_epoch,
+        }
+    };
+    if needs_update {
+        STREAM_AUTH_PINNED_ENDPOINTS.write().insert(key, current_boot_epoch);
+    }
+}
+
+fn try_unpin_if_boot_epoch_advanced(endpoint: &str, key: &str, pinned_epoch: Uuid, live_epoch: Uuid) -> bool {
+    if live_epoch == pinned_epoch {
+        return false;
+    }
+    let mut pinned = STREAM_AUTH_PINNED_ENDPOINTS.write();
+    if pinned.get(key).copied() == Some(Some(pinned_epoch)) {
+        pinned.remove(key);
+        drop(pinned);
+        info!(
+            event = "internode_stream_auth_unpinned_on_peer_restart",
+            request_id = %propagated_request_id(),
+            endpoint,
+            pinned_boot_epoch = %pinned_epoch,
+            live_boot_epoch = %live_epoch,
+            "Unpinned internode stream auth endpoint after verifying peer restart boot_epoch"
+        );
+        return true;
+    }
+    false
 }
 
 fn should_authenticate_response_stream(endpoint: &str, response_headers: &HeaderMap, strict: bool) -> Result<bool> {
@@ -167,10 +276,54 @@ fn should_authenticate_response_stream(endpoint: &str, response_headers: &Header
         (Some(_), _) => Err(Error::other("unsupported or duplicate internode stream response auth header")),
         (None, _) => {
             let key = normalize_stream_auth_endpoint(endpoint);
-            if strict || STREAM_AUTH_PINNED_ENDPOINTS.read().contains(&key) {
+            if strict {
+                return Err(Error::other("internode stream response auth missing or downgraded"));
+            }
+            let pinned_entry = STREAM_AUTH_PINNED_ENDPOINTS.read().get(&key).copied();
+            if let Some(pinned_epoch_opt) = pinned_entry {
+                if let Some(pinned_epoch) = pinned_epoch_opt
+                    && let Some(live_epoch) = peer_authenticated_boot_epoch_for_addr(endpoint)
+                    && try_unpin_if_boot_epoch_advanced(endpoint, &key, pinned_epoch, live_epoch)
+                {
+                    return Ok(false);
+                }
                 return Err(Error::other("internode stream response auth missing or downgraded"));
             }
             Ok(false)
+        }
+    }
+}
+
+async fn should_authenticate_response_stream_async(endpoint: &str, response_headers: &HeaderMap, strict: bool) -> Result<bool> {
+    match should_authenticate_response_stream(endpoint, response_headers, strict) {
+        Ok(auth) => Ok(auth),
+        Err(err) => {
+            if !strict && response_headers.get(STREAM_RESPONSE_AUTH_HEADER).is_none() {
+                let key = normalize_stream_auth_endpoint(endpoint);
+                let pinned_epoch = STREAM_AUTH_PINNED_ENDPOINTS.read().get(&key).copied().flatten();
+                if let Some(pinned_epoch) = pinned_epoch {
+                    let live_epoch =
+                        probe_authenticated_peer_boot_epoch_for_addr(endpoint, STREAM_AUTH_ROLLBACK_PROBE_TIMEOUT).await;
+                    if let Some(live_epoch) = live_epoch
+                        && try_unpin_if_boot_epoch_advanced(endpoint, &key, pinned_epoch, live_epoch)
+                    {
+                        return Ok(false);
+                    }
+                    // Also handle the case where the probe's ReplayScopeChannel hook already unpinned the entry.
+                    if !STREAM_AUTH_PINNED_ENDPOINTS.read().contains_key(&key) {
+                        return Ok(false);
+                    }
+                    warn!(
+                        event = "internode_stream_auth_downgrade_rejected",
+                        request_id = %propagated_request_id(),
+                        endpoint,
+                        pinned_boot_epoch = %pinned_epoch,
+                        live_boot_epoch = ?live_epoch,
+                        "Rejected missing internode stream response auth header on same or unverified peer boot_epoch"
+                    );
+                }
+            }
+            Err(err)
         }
     }
 }
@@ -422,6 +575,7 @@ fn fresh_put_file_capability(state: Option<PutFileCapabilityState>, now: Instant
         Some(PutFileCapabilityState::V1 {
             server_epoch,
             revalidate_after,
+            ..
         }) if now < revalidate_after => Some(Some(server_epoch)),
         Some(PutFileCapabilityState::LegacyUntil(expires_at)) if now < expires_at => Some(None),
         Some(PutFileCapabilityState::V1 { .. }) | Some(PutFileCapabilityState::LegacyUntil(_)) | None => None,
@@ -625,7 +779,9 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
         let mut headers = json_headers();
         build_auth_headers(&url, &Method::GET, &mut headers)?;
         let reader = HttpReader::new_with_stall_timeout(url.clone(), Method::GET, headers, None, request.stall_timeout).await?;
-        if should_authenticate_response_stream(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)? {
+        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+            .await?
+        {
             Ok(Box::new(AuthenticatedStreamReader::new(
                 reader,
                 request.endpoint,
@@ -647,7 +803,9 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
         let reader =
             HttpReader::new_fresh_connection_with_stall_timeout(url.clone(), Method::GET, headers, None, request.stall_timeout)
                 .await?;
-        if should_authenticate_response_stream(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)? {
+        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+            .await?
+        {
             Ok(Box::new(AuthenticatedStreamReader::new(
                 reader,
                 request.endpoint,
@@ -668,7 +826,9 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
         build_auth_headers(&url, &Method::GET, &mut headers)?;
         let reader =
             HttpChunkReader::new_with_stall_timeout(url.clone(), Method::GET, headers, None, request.stall_timeout).await?;
-        if should_authenticate_response_stream(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)? {
+        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+            .await?
+        {
             Ok(Some(Box::new(AuthenticatedStreamReader::new(
                 reader,
                 request.endpoint,
@@ -695,7 +855,9 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
             request.stall_timeout,
         )
         .await?;
-        if should_authenticate_response_stream(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)? {
+        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+            .await?
+        {
             Ok(Some(Box::new(AuthenticatedStreamReader::new(
                 reader,
                 request.endpoint,
@@ -735,7 +897,9 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
         let reader =
             HttpReader::new_with_stall_timeout(url.clone(), Method::GET, headers, Some(request.body), request.stall_timeout)
                 .await?;
-        if should_authenticate_response_stream(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)? {
+        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+            .await?
+        {
             Ok(Box::new(AuthenticatedStreamReader::new(
                 reader,
                 request.endpoint,
@@ -1086,9 +1250,14 @@ where
                 .generation
                 .checked_add(1)
                 .ok_or_else(|| Error::other("put_file capability probe generation exhausted"))?;
+            let (v1_was_pinned, pinned_boot_epoch) = match state.cached {
+                Some(PutFileCapabilityState::V1 { peer_boot_epoch, .. }) => (true, peer_boot_epoch),
+                _ => (false, None),
+            };
             let flight = PutFileCapabilityFlight {
                 generation: state.generation,
-                v1_was_pinned: matches!(state.cached, Some(PutFileCapabilityState::V1 { .. })),
+                v1_was_pinned,
+                pinned_boot_epoch,
                 outcome: Arc::new(OnceCell::new()),
             };
             state.in_flight = Some(flight.clone());
@@ -1100,6 +1269,33 @@ where
         .outcome
         .get_or_init(|| async { probe().await.map_err(PutFileCapabilityProbeFailure) })
         .await;
+
+    let rollback_verified = if matches!(outcome, Ok(None)) && flight.v1_was_pinned && !*STREAM_RESPONSE_AUTH_STRICT {
+        if let Some(pinned_boot_epoch) = flight.pinned_boot_epoch {
+            let cached_boot_epoch = peer_authenticated_boot_epoch_for_addr(endpoint);
+            let live_boot_epoch = if cached_boot_epoch.is_some_and(|live| live != pinned_boot_epoch) {
+                cached_boot_epoch
+            } else {
+                probe_authenticated_peer_boot_epoch_for_addr(endpoint, STREAM_AUTH_ROLLBACK_PROBE_TIMEOUT).await
+            };
+            let verified = live_boot_epoch.is_some_and(|live| live != pinned_boot_epoch);
+            if verified {
+                info!(
+                    event = "internode_put_file_capability_unpinned_on_peer_restart",
+                    request_id = %propagated_request_id(),
+                    endpoint,
+                    pinned_boot_epoch = %pinned_boot_epoch,
+                    live_boot_epoch = ?live_boot_epoch,
+                    "Allowed put_file legacy fallback after authenticated peer boot_epoch change"
+                );
+            }
+            verified
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
     {
         let mut state = entry.write();
@@ -1115,11 +1311,13 @@ where
                     }
                     state.cached = Some(PutFileCapabilityState::V1 {
                         server_epoch: *server_epoch,
+                        peer_boot_epoch: peer_authenticated_boot_epoch_for_addr(endpoint),
                         revalidate_after: Instant::now() + PUT_FILE_V1_CAPABILITY_TTL,
                     });
                 }
-                Ok(None) if !flight.v1_was_pinned => {
+                Ok(None) if !flight.v1_was_pinned || rollback_verified => {
                     state.cached = Some(PutFileCapabilityState::LegacyUntil(Instant::now() + PUT_FILE_LEGACY_CAPABILITY_TTL));
+                    state.rejected_server_epoch = None;
                 }
                 Ok(None) | Err(_) => {}
             }
@@ -1129,7 +1327,9 @@ where
 
     match outcome {
         Ok(Some(server_epoch)) => Ok(Some(*server_epoch)),
-        Ok(None) if flight.v1_was_pinned => Err(Error::other("remote put_file capability downgrade rejected")),
+        Ok(None) if flight.v1_was_pinned && !rollback_verified => {
+            Err(Error::other("remote put_file capability downgrade rejected"))
+        }
         Ok(None) => Ok(None),
         Err(failure) => Err(failure.to_error()),
     }
@@ -1494,6 +1694,7 @@ mod tests {
         put_file_capability_cache_entry(&endpoint).write().cached = Some(if authenticated {
             PutFileCapabilityState::V1 {
                 server_epoch: Uuid::new_v4(),
+                peer_boot_epoch: None,
                 revalidate_after: Instant::now() + PUT_FILE_V1_CAPABILITY_TTL,
             }
         } else {
@@ -2475,6 +2676,7 @@ mod tests {
         let server_epoch = Uuid::new_v4();
         v1_entry.write().cached = Some(PutFileCapabilityState::V1 {
             server_epoch,
+            peer_boot_epoch: None,
             revalidate_after: Instant::now() + PUT_FILE_V1_CAPABILITY_TTL,
         });
         assert_eq!(
@@ -2494,6 +2696,7 @@ mod tests {
         assert!(!cache_probe_called.load(Ordering::SeqCst));
         v1_entry.write().cached = Some(PutFileCapabilityState::V1 {
             server_epoch,
+            peer_boot_epoch: None,
             revalidate_after: Instant::now(),
         });
         assert!(
@@ -2777,6 +2980,7 @@ mod tests {
             state.generation = state.generation.checked_add(1).expect("test generation should advance");
             state.cached = Some(PutFileCapabilityState::V1 {
                 server_epoch: newer_epoch,
+                peer_boot_epoch: None,
                 revalidate_after: Instant::now() + PUT_FILE_V1_CAPABILITY_TTL,
             });
             state.in_flight = None;
@@ -3449,6 +3653,7 @@ mod tests {
                 STREAM_AUTH_PINNED_ENDPOINTS
                     .write()
                     .remove(&normalize_stream_auth_endpoint(&endpoint))
+                    .is_some()
             );
             let mut reader = transport.open_walk_dir(walk()).await.unwrap();
             assert_eq!(reader.read_to_end(&mut Vec::new()).await.unwrap(), 0);
@@ -3521,5 +3726,113 @@ mod tests {
         STREAM_AUTH_PINNED_ENDPOINTS
             .write()
             .remove(&normalize_stream_auth_endpoint(&endpoint));
+    }
+
+    #[tokio::test]
+    async fn stream_response_auth_unpins_on_authenticated_boot_epoch_change_and_rejects_same_epoch() {
+        use crate::cluster::rpc::client::{
+            clear_peer_replay_state_for_addr, set_peer_authenticated_boot_epoch_for_addr_for_test,
+        };
+        use crate::cluster::rpc::encode_stream_auth_eof_frame;
+        use std::io::Cursor;
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let endpoint = format!("http://rollback-epoch-{}.invalid:9000", Uuid::new_v4());
+        let empty = HeaderMap::new();
+        let epoch_v2 = Uuid::new_v4();
+        let epoch_rolled_back = Uuid::new_v4();
+
+        // Peer authenticates under epoch_v2 and proves framed stream support -> pinned to epoch_v2.
+        set_peer_authenticated_boot_epoch_for_addr_for_test(&endpoint, Some(epoch_v2));
+        let nonce = Uuid::new_v4();
+        let url = format!("{endpoint}/rustfs/rpc/read_file_stream?disk=d1&stream_auth=framed-v1&stream_auth_nonce={nonce}");
+        let empty_digest: [u8; 32] = Sha256::digest([]).into();
+        let eof = encode_stream_auth_eof_frame(
+            StreamResponseAuthDomain::ReadFileStream,
+            &url,
+            &Method::GET,
+            nonce,
+            0,
+            0,
+            &empty_digest,
+        )
+        .expect("empty EOF");
+        let mut reader = AuthenticatedStreamReader::new(
+            Cursor::new(eof.to_vec()),
+            endpoint.clone(),
+            StreamResponseAuthDomain::ReadFileStream,
+            url,
+            Method::GET,
+            nonce,
+        );
+        reader.read_to_end(&mut Vec::new()).await.expect("verified stream");
+
+        // Same boot_epoch + stripped header MUST still fail closed (MITM downgrade protection).
+        assert!(
+            should_authenticate_response_stream(&endpoint, &empty, false).is_err(),
+            "header stripping within same boot_epoch must still be rejected"
+        );
+        // Strict mode MUST reject even after boot_epoch transition.
+        set_peer_authenticated_boot_epoch_for_addr_for_test(&endpoint, Some(epoch_rolled_back));
+        assert!(
+            should_authenticate_response_stream(&endpoint, &empty, true).is_err(),
+            "strict mode must still reject unframed stream after peer restart"
+        );
+        // Non-strict mode allows unframed legacy stream once peer proves a new authenticated boot_epoch.
+        assert!(
+            !should_authenticate_response_stream(&endpoint, &empty, false)
+                .expect("authenticated peer restart should unpin stream auth in non-strict mode")
+        );
+
+        let _ = clear_peer_replay_state_for_addr(&endpoint);
+        STREAM_AUTH_PINNED_ENDPOINTS
+            .write()
+            .remove(&normalize_stream_auth_endpoint(&endpoint));
+    }
+
+    #[tokio::test]
+    async fn put_file_capability_allows_rollback_on_authenticated_boot_epoch_change_and_rejects_same_epoch() {
+        use crate::cluster::rpc::client::{
+            clear_peer_replay_state_for_addr, set_peer_authenticated_boot_epoch_for_addr_for_test,
+        };
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let endpoint = format!("http://put-rollback-{}.invalid:9000", Uuid::new_v4());
+        let epoch_v2 = Uuid::new_v4();
+        let epoch_rolled_back = Uuid::new_v4();
+        let server_epoch = Uuid::new_v4();
+
+        set_peer_authenticated_boot_epoch_for_addr_for_test(&endpoint, Some(epoch_v2));
+        assert_eq!(
+            resolve_put_file_auth_capability(&endpoint, || async { Ok(Some(server_epoch)) })
+                .await
+                .expect("initial v1 capability"),
+            Some(server_epoch)
+        );
+
+        // Expire TTL under SAME boot_epoch -> probe returning Ok(None) (404) MUST fail closed.
+        put_file_capability_cache_entry(&endpoint).write().cached = Some(PutFileCapabilityState::V1 {
+            server_epoch,
+            peer_boot_epoch: Some(epoch_v2),
+            revalidate_after: Instant::now(),
+        });
+        assert!(
+            resolve_put_file_auth_capability(&endpoint, || async { Ok(None) })
+                .await
+                .is_err(),
+            "same-epoch downgrade to legacy put_file must be rejected"
+        );
+
+        // Peer restarts and authenticates a new boot_epoch -> rollback to legacy put_file MUST succeed.
+        set_peer_authenticated_boot_epoch_for_addr_for_test(&endpoint, Some(epoch_rolled_back));
+        assert_eq!(
+            resolve_put_file_auth_capability(&endpoint, || async { Ok(None) })
+                .await
+                .expect("authenticated peer restart should allow legacy put_file rollback"),
+            None
+        );
+
+        let _ = clear_peer_replay_state_for_addr(&endpoint);
+        PUT_FILE_CAPABILITY_CACHE.write().remove(&endpoint);
     }
 }

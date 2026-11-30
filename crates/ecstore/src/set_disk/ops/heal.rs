@@ -3769,15 +3769,12 @@ impl SetDisks {
         proof: AbsenceProofRequest<'_>,
     ) -> Result<(HealResultItem, Option<Error>)> {
         *absence = None;
-        if opts.read_repair
-            && !opts.no_lock
-            && !opts.dry_run
-            && !opts.remove
-            && !has_suffix(object, SLASH_SEPARATOR)
-            && !crate::bucket::utils::is_meta_bucketname(bucket)
-        {
-            // Read repair may stage under a shared lock, but must not perform
-            // destructive cleanup or produce an authoritative absence proof.
+        if opts.read_repair && !opts.no_lock && !opts.dry_run && !opts.remove && !has_suffix(object, SLASH_SEPARATOR) {
+            // Read repair may stage under a shared lock (including `.rustfs.sys`
+            // metadata like `.bucket-incarnation` and `config.json` so a hung
+            // peer cannot hold an exclusive write lock across read-repair timeouts
+            // and stall foreground bucket reads), without performing destructive
+            // cleanup or producing an authoritative absence proof.
             let can_commit = || proof.retirement.is_none_or(|context| !context.lifecycle_guard.is_lock_lost());
             let mut read_opts = *opts;
             loop {
@@ -5979,6 +5976,127 @@ mod heal_result_report_tests {
             original_len,
             "deep heal must restore the complete shard length"
         );
+    }
+
+    #[tokio::test]
+    async fn deep_heal_restores_part_flip_tail_truncation_and_xl_meta_byte_for_byte() {
+        let (temp_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "deep-heal-triple-bitrot";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+
+        // Write 3 non-inline objects so we can independently inject:
+        // (1) byte-0 flip on part.1, (2) 1-byte tail truncation on part.1,
+        // and (3) 4-byte mid-file corruption (\xde\xad\xbe\xef) on xl.meta,
+        // matching Jepsen `inject-bitrot-on-node!` on disk 0.
+        let mut payloads = Vec::new();
+        let mut target_paths = Vec::new();
+        let mut original_bytes = Vec::new();
+        for (idx, object) in ["obj-flip.bin", "obj-trunc.bin", "obj-meta.bin"].iter().enumerate() {
+            let mut payload = vec![0u8; 512 * 1024];
+            for (pos, byte) in payload.iter_mut().enumerate() {
+                *byte = ((pos.wrapping_mul(31) + idx * 17) & 0xff) as u8;
+            }
+            let mut user_defined = std::collections::HashMap::new();
+            user_defined.insert("x-amz-meta-z".to_string(), "zeta".to_string());
+            user_defined.insert("x-amz-meta-a".to_string(), "alpha".to_string());
+            user_defined.insert("x-amz-meta-m".to_string(), "mid".to_string());
+            set.put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(payload.clone()),
+                &ObjectOptions {
+                    no_lock: true,
+                    user_defined,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("source object should be written");
+            let source = disks[2]
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("source metadata should be readable");
+            let data_dir = source.data_dir.expect("non-inline object should have data_dir");
+            let path = if idx == 2 {
+                temp_dirs[0].path().join(bucket).join(object).join("xl.meta")
+            } else {
+                temp_dirs[0]
+                    .path()
+                    .join(bucket)
+                    .join(object)
+                    .join(data_dir.to_string())
+                    .join("part.1")
+            };
+            let bytes = tokio::fs::read(&path).await.expect("original on-disk file should exist");
+            payloads.push((*object, payload));
+            target_paths.push(path);
+            original_bytes.push(bytes);
+        }
+
+        // Fault 1: flip byte 0 of obj-flip/part.1 to 0xff (or xor if already 0xff)
+        {
+            let mut corrupted = original_bytes[0].clone();
+            corrupted[0] = if corrupted[0] == 0xff { 0x00 } else { 0xff };
+            tokio::fs::write(&target_paths[0], &corrupted)
+                .await
+                .expect("write byte-0 flip");
+        }
+        // Fault 2: 1-byte tail truncation on obj-trunc/part.1
+        {
+            let file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&target_paths[1])
+                .await
+                .expect("open part for truncation");
+            file.set_len((original_bytes[1].len() - 1) as u64)
+                .await
+                .expect("truncate 1 byte from tail");
+        }
+        // Fault 3: 4-byte mid-file corruption (\xde\xad\xbe\xef) on obj-meta/xl.meta
+        {
+            let mut corrupted = original_bytes[2].clone();
+            let mid = corrupted.len() / 2;
+            corrupted[mid..mid + 4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+            tokio::fs::write(&target_paths[2], &corrupted)
+                .await
+                .expect("corrupt xl.meta mid-file");
+        }
+
+        for (idx, (object, expected_payload)) in payloads.iter().enumerate() {
+            let (result, error) = set
+                .heal_object(
+                    bucket,
+                    object,
+                    "",
+                    &HealOpts {
+                        no_lock: true,
+                        scan_mode: HealScanMode::Deep,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("deep heal should complete");
+            assert!(error.is_none(), "deep heal failed for {object}: {error:?}");
+            assert_eq!(result.drives_healed(), Some(1), "expected 1 drive healed for {object}");
+
+            let restored = tokio::fs::read(&target_paths[idx])
+                .await
+                .expect("healed file should exist on disk");
+            assert_eq!(
+                restored, original_bytes[idx],
+                "on-disk file for {object} (including xl.meta) must be restored byte-for-byte"
+            );
+
+            let mut reader = set
+                .get_object_reader(bucket, object, None, Default::default(), &ObjectOptions::default())
+                .await
+                .expect("GET after deep heal must succeed");
+            let mut got = Vec::new();
+            tokio::io::copy(&mut reader, &mut got).await.expect("read healed payload");
+            assert_eq!(&got, expected_payload, "GET payload mismatch after deep heal for {object}");
+        }
     }
 
     #[derive(Debug)]

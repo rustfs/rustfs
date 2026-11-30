@@ -62,14 +62,15 @@ use crate::disk::{
     DeleteOptions, DeleteRecoveryAction, DeleteRecoveryCursor, DeleteRecoveryDigest, DeleteRecoveryInspection,
     DeleteRecoveryJournal, DeleteRecoveryPage, DeleteRecoverySettlementOutcome, DeleteRecoveryState,
     DeleteRecoveryVersionIdentity, DeleteTransactionId, Disk, DiskAPI, DiskInfo, DiskInfoOptions, DiskLocation, DiskStore,
-    FORMAT_CONFIG_FILE, FileInfoVersions, FileReader, FileWriter, GuardedFileInfoVersions, OldCurrentSize, RUSTFS_META_BUCKET,
+    FORMAT_CONFIG_FILE, FileInfoVersions, FileReader, FileWriter, GuardedFileInfoVersions, OldCurrentSize,
+    PART_TRANSACTION_NEW_META, PART_TRANSACTION_OLD_META, PART_TRANSACTION_ROLLBACK, PartTransactionAction, RUSTFS_META_BUCKET,
     RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET, ReadMultipleReq, ReadMultipleResp, ReadOptions, RenameDataResp,
     STORAGE_FORMAT_FILE, STORAGE_FORMAT_FILE_BACKUP, ScanGuard, UpdateMetadataOpts, VolumeInfo, WalkDirOptions,
     conv_part_err_to_int,
     endpoint::Endpoint,
     error::{DiskError, Error, Result},
     format::FormatV3,
-    validate_delete_recovery_options, validate_format_control_path,
+    part_transaction_path, validate_delete_recovery_options, validate_format_control_path,
 };
 use crate::erasure::coding::{self, bitrot_verify};
 use crate::runtime::instance::InstanceContext;
@@ -226,6 +227,7 @@ pub struct DstSimDisk {
     delete_tx_lock: Arc<tokio::sync::Mutex<()>>,
     cas_lock: Arc<tokio::sync::Mutex<()>>,
     configured_capacity: Arc<RwLock<Option<u64>>>,
+    multipart_proof_authority: Arc<RwLock<Option<crate::disk::multipart_source::ProofVerificationContext>>>,
 }
 
 impl Debug for DstSimDisk {
@@ -280,7 +282,17 @@ impl DstSimDisk {
             delete_tx_lock: Arc::new(tokio::sync::Mutex::new(())),
             cas_lock: Arc::new(tokio::sync::Mutex::new(())),
             configured_capacity: Arc::new(RwLock::new(None)),
+            multipart_proof_authority: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub(crate) fn bind_multipart_proof_authority(
+        &self,
+        authority: &crate::disk::multipart_source::ProofVerificationContext,
+    ) -> Result<()> {
+        let mut guard = self.multipart_proof_authority.write().unwrap_or_else(|p| p.into_inner());
+        *guard = Some(authority.clone());
+        Ok(())
     }
 
     pub fn sim(&self) -> &SimDiskIo {
@@ -1472,12 +1484,22 @@ impl DiskAPI for DstSimDisk {
         self.sim.create_dir_all(&src_dir).await.map_err(map_sim_err)?;
         self.sim.create_dir_all(&dst_dir).await.map_err(map_sim_err)?;
 
-        let has_external_parts = !file_info.inline_data() && file_info.data.is_none() && file_info.size > 0;
+        let multipart_pub_identity = if src_volume == RUSTFS_META_MULTIPART_BUCKET {
+            crate::disk::multipart_source::publication_identity(&file_info)?
+        } else {
+            None
+        };
+        let has_external_parts =
+            !file_info.inline_data() && file_info.data.as_ref().is_none_or(|d| d.is_empty()) && file_info.size > 0;
         if has_external_parts
             && let Some(data_dir) = file_info.data_dir
             && !data_dir.is_nil()
         {
-            let src_data = format!("{src_dir}/{data_dir}");
+            let src_data_dir = multipart_pub_identity
+                .as_ref()
+                .map(|p| p.lineage.original_data_dir)
+                .unwrap_or(data_dir);
+            let src_data = format!("{src_dir}/{src_data_dir}");
             let dst_data = format!("{dst_dir}/{data_dir}");
             if self.sim.stat(&src_data).await.is_ok() {
                 let staged_parts = self.sim.list_dir(&src_data).await.map_err(map_sim_err)?;
@@ -1519,13 +1541,62 @@ impl DiskAPI for DstSimDisk {
 
         self.fsync_parent_chain(&dst_dir).await?;
         let _ = self.sim.remove_file(&bkp_meta).await;
-        let _ = self.sim.remove_dir_all(&src_dir).await;
+        if src_volume == RUSTFS_META_TMP_BUCKET {
+            let _ = self.sim.remove_dir_all(&src_dir).await;
+        }
+
+        let multipart_source = if src_volume == RUSTFS_META_MULTIPART_BUCKET {
+            let publication = crate::disk::multipart_source::publication_identity(&file_info)?;
+            let authority = self
+                .multipart_proof_authority
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let (Some(publication), Some(authority)) = (publication, authority) {
+                let disk_id = self
+                    .disk_id
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .ok_or(DiskError::InconsistentDisk)?;
+                let undo_capability = crate::disk::multipart_source::MultipartUndoCapability::new();
+                let snapshot = crate::disk::multipart_source::MultipartSourceSnapshot {
+                    disk_id,
+                    physical_slot: self.disk_idx,
+                    lineage: publication.lineage.clone(),
+                    generation: publication.source_generation,
+                    revision: 1,
+                    phase: crate::disk::multipart_source::MultipartSourcePhase::ConsumedUnsealed,
+                    state_sha256: [0; 32],
+                    head_sha256: None,
+                    inventory_sha256: [0; 32],
+                    capability_sha256: Some(undo_capability.digest()),
+                    publication: Some(publication.clone()),
+                };
+                let proof = crate::disk::multipart_source::MultipartSourceProof::issue(
+                    &authority,
+                    crate::disk::multipart_source::MultipartProofKind::Published,
+                    Uuid::new_v4(),
+                    None,
+                    snapshot,
+                )?;
+                Some(Box::new(crate::disk::multipart_source::MultipartPublicationResult {
+                    publication,
+                    proof,
+                    undo_capability,
+                }))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         Ok(RenameDataResp {
             old_data_dir: has_old_data_dir,
             cleanup_data_dir: has_old_data_dir,
             old_current_size,
             old_current_source_checked: true,
+            multipart_source,
             ..Default::default()
         })
     }
@@ -1632,18 +1703,147 @@ impl DiskAPI for DstSimDisk {
         self.fsync_parent_chain(dst_parent).await
     }
 
+    async fn prepare_part_transaction(
+        &self,
+        src_volume: &str,
+        src_path: &str,
+        dst_volume: &str,
+        dst_path: &str,
+        meta: Bytes,
+    ) -> Result<()> {
+        self.ensure_online()?;
+        let part = ObjectPartInfo::unmarshal(&meta)?;
+        let src = join_vol_path(src_volume, src_path)?;
+        let dst = join_vol_path(dst_volume, dst_path)?;
+        let dst_meta = format!("{dst}.meta");
+        let txn_dir = join_vol_path(dst_volume, &part_transaction_path(dst_path))?;
+        self.sim.create_dir_all(&txn_dir).await.map_err(map_sim_err)?;
+
+        // Snapshot existing committed data/meta (or record explicit absence markers)
+        match self.sim.read_file(&dst).await {
+            Ok(old_data) => {
+                self.write_durable_file(&format!("{txn_dir}/old.data"), old_data).await?;
+            }
+            Err(SimErr::NotFound(_)) => {
+                self.write_durable_file(&format!("{txn_dir}/old.data.absent"), Bytes::new())
+                    .await?;
+            }
+            Err(e) => return Err(map_sim_err(e)),
+        }
+        match self.sim.read_file(&dst_meta).await {
+            Ok(old_meta) => {
+                self.write_durable_file(&format!("{txn_dir}/{PART_TRANSACTION_OLD_META}"), old_meta)
+                    .await?;
+            }
+            Err(SimErr::NotFound(_)) => {
+                self.write_durable_file(&format!("{txn_dir}/old.meta.absent"), Bytes::new())
+                    .await?;
+            }
+            Err(e) => return Err(map_sim_err(e)),
+        }
+
+        // Stage incoming part payload (and optional shard integrity proof) inside txn_dir
+        let new_data = self.sim.read_file(&src).await.map_err(map_sim_err)?;
+        self.write_durable_file(&format!("{txn_dir}/new.data"), new_data).await?;
+        if let Some(integrity) = part.integrity {
+            let proof_name = integrity.file_name();
+            let src_parent = src.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            let src_proof = if src_parent.is_empty() {
+                proof_name.clone()
+            } else {
+                format!("{src_parent}/{proof_name}")
+            };
+            if let Ok(proof_bytes) = self.sim.read_file(&src_proof).await {
+                self.write_durable_file(&format!("{txn_dir}/{proof_name}"), proof_bytes)
+                    .await?;
+            }
+        }
+        self.write_durable_file(&format!("{txn_dir}/{PART_TRANSACTION_NEW_META}"), meta)
+            .await?;
+        self.fsync_parent_chain(&txn_dir).await
+    }
+
     async fn rename_part(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str, meta: Bytes) -> Result<()> {
         self.ensure_online()?;
+        let part = ObjectPartInfo::unmarshal(&meta).ok();
         let src = join_vol_path(src_volume, src_path)?;
         let dst = join_vol_path(dst_volume, dst_path)?;
         let dst_parent = dst.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         if !dst_parent.is_empty() {
             self.sim.create_dir_all(dst_parent).await.map_err(map_sim_err)?;
         }
-        self.sim.fsync_file(&src).await.map_err(map_sim_err)?;
-        self.sim.rename(&src, &dst).await.map_err(map_sim_err)?;
+        let txn_dir = join_vol_path(dst_volume, &part_transaction_path(dst_path))?;
+        let prepared_data = format!("{txn_dir}/new.data");
+        if self.sim.stat(&prepared_data).await.is_ok() {
+            self.sim.fsync_file(&prepared_data).await.map_err(map_sim_err)?;
+            self.sim.rename(&prepared_data, &dst).await.map_err(map_sim_err)?;
+            let _ = self.sim.remove_file(&src).await;
+        } else {
+            self.sim.fsync_file(&src).await.map_err(map_sim_err)?;
+            self.sim.rename(&src, &dst).await.map_err(map_sim_err)?;
+        }
+        if let Some(integrity) = part.and_then(|p| p.integrity) {
+            let proof_name = integrity.file_name();
+            let dst_proof = if dst_parent.is_empty() {
+                proof_name.clone()
+            } else {
+                format!("{dst_parent}/{proof_name}")
+            };
+            let txn_proof = format!("{txn_dir}/{proof_name}");
+            if self.sim.stat(&txn_proof).await.is_ok() {
+                let _ = self.sim.rename(&txn_proof, &dst_proof).await;
+            } else {
+                let src_parent = src.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                let src_proof = if src_parent.is_empty() {
+                    proof_name
+                } else {
+                    format!("{src_parent}/{proof_name}")
+                };
+                if self.sim.stat(&src_proof).await.is_ok() {
+                    let _ = self.sim.rename(&src_proof, &dst_proof).await;
+                }
+            }
+        }
         let meta_path = format!("{dst}.meta");
         self.write_durable_file(&meta_path, meta).await
+    }
+
+    async fn settle_part_transaction(&self, volume: &str, path: &str, action: PartTransactionAction) -> Result<()> {
+        self.ensure_online()?;
+        let dst = join_vol_path(volume, path)?;
+        let dst_meta = format!("{dst}.meta");
+        let txn_dir = join_vol_path(volume, &part_transaction_path(path))?;
+        if self.sim.stat(&txn_dir).await.is_err() {
+            return Ok(());
+        }
+        match action {
+            PartTransactionAction::Commit => {}
+            PartTransactionAction::Rollback => {
+                let _ = self
+                    .write_durable_file(&format!("{txn_dir}/{PART_TRANSACTION_ROLLBACK}"), Bytes::new())
+                    .await;
+                let old_data = format!("{txn_dir}/old.data");
+                if self.sim.stat(&old_data).await.is_ok() {
+                    self.sim.rename(&old_data, &dst).await.map_err(map_sim_err)?;
+                } else if self.sim.stat(&format!("{txn_dir}/old.data.absent")).await.is_ok() {
+                    let _ = self.sim.remove_file(&dst).await;
+                }
+                let old_meta = format!("{txn_dir}/{PART_TRANSACTION_OLD_META}");
+                if self.sim.stat(&old_meta).await.is_ok() {
+                    self.sim.rename(&old_meta, &dst_meta).await.map_err(map_sim_err)?;
+                } else if self.sim.stat(&format!("{txn_dir}/old.meta.absent")).await.is_ok() {
+                    let _ = self.sim.remove_file(&dst_meta).await;
+                }
+            }
+        }
+        match self.sim.remove_dir_all(&txn_dir).await {
+            Ok(()) | Err(SimErr::NotFound(_)) => {}
+            Err(e) => return Err(map_sim_err(e)),
+        }
+        if let Some((parent, _)) = txn_dir.rsplit_once('/') {
+            let _ = self.fsync_parent_chain(parent).await;
+        }
+        Ok(())
     }
 
     async fn delete(&self, volume: &str, path: &str, opt: DeleteOptions) -> Result<()> {

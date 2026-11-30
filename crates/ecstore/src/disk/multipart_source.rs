@@ -186,6 +186,7 @@ pub(crate) fn bind_multipart_proof_snapshot(
                 if sim.disk_index() != slot {
                     return Err(DiskError::InconsistentDisk);
                 }
+                sim.bind_multipart_proof_authority(authority)?;
             }
         }
     }

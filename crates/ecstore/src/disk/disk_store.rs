@@ -1472,6 +1472,23 @@ impl DiskHealthTracker {
         became_online
     }
 
+    /// Promote an offline/returning/suspect drive directly to `Online` once an authenticated peer
+    /// restart (`boot_epoch` change) or quorum-critical recovery probe succeeds, avoiding a multi-second
+    /// `Returning` stall during rolling upgrades and rollbacks.
+    pub fn mark_peer_restarted_online(&self, endpoint: &Endpoint, reason: &'static str) -> bool {
+        #[cfg(test)]
+        if self.test_forced_offline.load(Ordering::Acquire) {
+            return false;
+        }
+        let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = self.runtime_state();
+        self.consecutive_failures.store(0, Ordering::Release);
+        self.consecutive_successes.store(0, Ordering::Release);
+        self.transition_state(endpoint, current, RuntimeDriveHealthState::Online, reason);
+        self.log_success();
+        true
+    }
+
     pub fn record_operation_success(&self, endpoint: &Endpoint, reason: &'static str) {
         if self.runtime_state() == RuntimeDriveHealthState::Online {
             self.log_success();

@@ -3713,6 +3713,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                 };
                 #[cfg(feature = "diagnostic-local-batch")]
                 let producer = crate::diagnostics::batch_read_diagnostics::with_captured_request_context(producer);
+                let producer = crate::cluster::rpc::with_captured_request_id(producer);
                 tokio::spawn(producer);
             }
             LegacyProducerDownstream::Segments(segments, ranges) => {
@@ -3729,6 +3730,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                     };
                     #[cfg(feature = "diagnostic-local-batch")]
                     let producer = crate::diagnostics::batch_read_diagnostics::with_captured_request_context(producer);
+                    let producer = crate::cluster::rpc::with_captured_request_id(producer);
                     handles.push(tokio::spawn(producer));
                 }
                 tokio::spawn(async move {
@@ -4891,48 +4893,76 @@ impl SetDisks {
                 }
                 (std::iter::repeat_with(|| None).take(shuffle_disks.len()).collect(), errors)
             } else {
+                const WRITER_SETUP_POST_QUORUM_GRACE: Duration = Duration::from_millis(300);
                 let tmp_object = tmp_object.as_str();
-                let writer_results = join_all(shuffle_disks.iter().map(|disk_op| async move {
-                    if let Some(disk) = disk_op
-                        && disk.is_online().await
-                    {
-                        match create_bitrot_writer_with_orig_volume(
-                            is_inline_buffer,
-                            Some(disk),
-                            bucket,
-                            RUSTFS_META_TMP_BUCKET,
-                            tmp_object,
-                            shard_file_size,
-                            frame_size,
-                            HashAlgorithm::HighwayHash256S,
-                        )
-                        .await
+                let disk_count = shuffle_disks.len();
+                let mut writers: Vec<Option<crate::erasure::coding::BitrotWriterWrapper>> =
+                    std::iter::repeat_with(|| None).take(disk_count).collect();
+                let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
+                let mut pending: futures::stream::FuturesUnordered<_> = shuffle_disks
+                    .iter()
+                    .enumerate()
+                    .map(|(slot_idx, disk_op)| async move {
+                        let outcome = if let Some(disk) = disk_op
+                            && disk.is_online().await
                         {
-                            Ok(writer) => (Some(writer), None),
-                            Err(err) => {
-                                warn!(
-                                    event = EVENT_SET_DISK_WRITE,
-                                    component = LOG_COMPONENT_ECSTORE,
-                                    subsystem = LOG_SUBSYSTEM_SET_DISK,
-                                    disk = ?disk,
-                                    state = "bitrot_writer_skipped",
-                                    error = ?err,
-                                    "Set disk bitrot writer skipped"
-                                );
-                                (None, Some(err))
+                            match create_bitrot_writer_with_orig_volume(
+                                is_inline_buffer,
+                                Some(disk),
+                                bucket,
+                                RUSTFS_META_TMP_BUCKET,
+                                tmp_object,
+                                shard_file_size,
+                                frame_size,
+                                HashAlgorithm::HighwayHash256S,
+                            )
+                            .await
+                            {
+                                Ok(writer) => (Some(writer), None),
+                                Err(err) => {
+                                    warn!(
+                                        event = EVENT_SET_DISK_WRITE,
+                                        component = LOG_COMPONENT_ECSTORE,
+                                        subsystem = LOG_SUBSYSTEM_SET_DISK,
+                                        disk = ?disk,
+                                        state = "bitrot_writer_skipped",
+                                        error = ?err,
+                                        "Set disk bitrot writer skipped"
+                                    );
+                                    (None, Some(err))
+                                }
                             }
+                        } else {
+                            (None, Some(DiskError::DiskNotFound))
+                        };
+                        (slot_idx, outcome)
+                    })
+                    .collect();
+                let mut ready_count = 0usize;
+                let mut grace_deadline: Option<tokio::time::Instant> = None;
+                loop {
+                    let next = if let Some(deadline) = grace_deadline {
+                        tokio::select! {
+                            biased;
+                            item = futures::StreamExt::next(&mut pending) => item,
+                            _ = tokio::time::sleep_until(deadline) => None,
                         }
                     } else {
-                        (None, Some(DiskError::DiskNotFound))
+                        futures::StreamExt::next(&mut pending).await
+                    };
+                    let Some((slot_idx, (writer, error))) = next else {
+                        break;
+                    };
+                    if error.is_none() {
+                        ready_count = ready_count.saturating_add(1);
                     }
-                }))
-                .await;
-                let mut writers = Vec::with_capacity(writer_results.len());
-                let mut errors = Vec::with_capacity(writer_results.len());
-                for (writer, error) in writer_results {
-                    writers.push(writer);
-                    errors.push(error);
+                    writers[slot_idx] = writer;
+                    errors[slot_idx] = error;
+                    if grace_deadline.is_none() && ready_count >= write_quorum && !pending.is_empty() {
+                        grace_deadline = Some(tokio::time::Instant::now() + WRITER_SETUP_POST_QUORUM_GRACE);
+                    }
                 }
+                drop(pending);
                 (writers, errors)
             };
             let writer_setup_elapsed = writer_setup_stage_start.map(|stage_start| stage_start.elapsed());
@@ -5124,7 +5154,7 @@ impl SetDisks {
                     integrity.part
                 } else {
                     let part = integrity
-                        .write(&mut shuffle_disks, bucket, RUSTFS_META_TMP_BUCKET, tmp_data_dir)
+                        .write_with_quorum(&mut shuffle_disks, bucket, RUSTFS_META_TMP_BUCKET, tmp_data_dir, Some(write_quorum))
                         .await?;
                     if shuffle_disks.iter().filter(|disk| disk.is_some()).count() < write_quorum {
                         return Err(Error::ErasureWriteQuorum);
@@ -9848,14 +9878,53 @@ impl SetDisks {
             });
         }
 
-        let results = join_all(futures).await;
-        for result in results {
-            match result {
-                Ok(_) => {
-                    errs.push(None);
+        const DELETE_VERSION_POST_QUORUM_GRACE: Duration = Duration::from_millis(500);
+        if !is_meta_bucketname(bucket) && disks.iter().flatten().any(|disk| !disk.is_local()) {
+            errs.resize(disks.len(), Some(DiskError::Timeout));
+            let mut pending: futures::stream::FuturesUnordered<_> = futures
+                .into_iter()
+                .enumerate()
+                .map(|(slot_idx, fut)| async move { (slot_idx, fut.await) })
+                .collect();
+            let mut ok_count = 0usize;
+            let mut grace_deadline: Option<tokio::time::Instant> = None;
+            loop {
+                let next = if let Some(deadline) = grace_deadline {
+                    tokio::select! {
+                        biased;
+                        item = futures::StreamExt::next(&mut pending) => item,
+                        _ = tokio::time::sleep_until(deadline) => None,
+                    }
+                } else {
+                    futures::StreamExt::next(&mut pending).await
+                };
+                let Some((slot_idx, result)) = next else {
+                    break;
+                };
+                match result {
+                    Ok(_) => {
+                        ok_count = ok_count.saturating_add(1);
+                        errs[slot_idx] = None;
+                    }
+                    Err(e) => {
+                        errs[slot_idx] = Some(e);
+                    }
                 }
-                Err(e) => {
-                    errs.push(Some(e));
+                if grace_deadline.is_none() && ok_count >= write_quorum && !pending.is_empty() {
+                    grace_deadline = Some(tokio::time::Instant::now() + DELETE_VERSION_POST_QUORUM_GRACE);
+                }
+            }
+            drop(pending);
+        } else {
+            let results = join_all(futures).await;
+            for result in results {
+                match result {
+                    Ok(_) => {
+                        errs.push(None);
+                    }
+                    Err(e) => {
+                        errs.push(Some(e));
+                    }
                 }
             }
         }
