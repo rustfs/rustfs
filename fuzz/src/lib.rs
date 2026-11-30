@@ -671,7 +671,7 @@ pub fn fuzz_iam_policy_eval(data: &[u8]) {
             assert!(!allow_owner, "structured IAM policy explicit Deny failed to block Owner");
         }
 
-        // Wildcard Allow policy merged with `policy` MUST NEVER override an explicit Deny in `policy`!
+        // The added Allow still has to match the request, and a Deny in the original policy wins.
         let wildcard_allow: Policy = serde_json::from_value(json!({
             "Version": "2012-10-17",
             "Statement": [{
@@ -681,11 +681,13 @@ pub fn fuzz_iam_policy_eval(data: &[u8]) {
             }]
         }))
         .expect("wildcard allow policy");
+        let wildcard_matches = wildcard_allow.is_allowed(&args).await;
         let merged = Policy::merge_policies(vec![policy.clone(), wildcard_allow]);
         let merged_allow = merged.is_allowed(&args).await;
         assert_eq!(
-            merged_allow, pass_deny_only,
-            "merging with wildcard Allow must allow iff no explicit Deny matched"
+            merged_allow,
+            pass_deny_only && (allow_normal || wildcard_matches),
+            "the merged policy must preserve matching Allows and explicit Deny precedence"
         );
 
         // JSON round-trip equivalence
@@ -1090,16 +1092,17 @@ pub fn fuzz_s3_sigv4_and_xml(data: &[u8]) {
         });
 
         let corrupt_keep = lifecycle_has_corrupt_retention_count(&lc);
+        assert_eq!(corrupt_keep, spec.noncurrent_keep.is_some_and(|keep| keep < 0));
         if let Some(keep) = spec.noncurrent_keep {
-            let retained = retained_noncurrent_versions(keep);
-            if keep <= 0 {
-                assert!(corrupt_keep || retained.is_none());
-            }
+            assert_eq!(
+                retained_noncurrent_versions(keep).map(i32::try_from),
+                (keep >= 0).then_some(Ok(keep)),
+                "zero is a valid retention count and negative counts cannot be converted"
+            );
         }
-        if lc.validate(&PersistedObjectLockConfiguration::default()).await.is_ok()
-            && !corrupt_keep
-            && let Ok(xml_bytes) = serialize_lifecycle_legacy_dates(&lc)
-        {
+        let validation = lc.validate(&PersistedObjectLockConfiguration::default()).await;
+        assert_eq!(validation.is_err(), corrupt_keep, "the generated rule must reject negative retention counts");
+        if validation.is_ok() && let Ok(xml_bytes) = serialize_lifecycle_legacy_dates(&lc) {
             assert!(validate_xml_envelope_bounds(&xml_bytes).is_ok());
             let reparsed = parse_lifecycle_legacy_dates(&xml_bytes).expect("serialized lifecycle XML must reparse");
             assert_eq!(reparsed.rules.len(), 1);
