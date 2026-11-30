@@ -2671,7 +2671,9 @@ async fn root_recovery_exhausted_timeout_is_not_reset_by_restart() {
     process_manager_queue_once(&restarted).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if matches!(restarted.get_task_status(&request.id).await, Ok(HealTaskStatus::Timeout)) {
+            if matches!(restarted.get_task_status(&request.id).await, Ok(HealTaskStatus::Timeout))
+                && !restarted.active_heals.lock().await.contains_key(&request.id)
+            {
                 break;
             }
             tokio::task::yield_now().await;
@@ -2679,11 +2681,20 @@ async fn root_recovery_exhausted_timeout_is_not_reset_by_restart() {
     })
     .await
     .expect("exhausted request stays timed out");
-    restarted
-        .cancel_task(&request.id)
-        .await
-        .expect("timeout responsibility remains cancellable");
-    assert!(restarted.root_recovery.pending().await.expect("retired timeout").is_empty());
+    assert!(
+        restarted.root_recovery.pending().await.expect("retired timeout").is_empty(),
+        "terminal timeout must retire durable pending intent"
+    );
+    assert_eq!(
+        restarted
+            .root_recovery
+            .completed(&request.id)
+            .await
+            .expect("read terminal timeout receipt")
+            .expect("terminal timeout receipt retained")
+            .status,
+        HealTaskStatus::Timeout
+    );
 }
 
 #[tokio::test]
@@ -2735,7 +2746,7 @@ async fn root_recovery_force_start_after_shutdown_does_not_retire_original_owner
 }
 
 #[tokio::test]
-async fn root_recovery_terminal_timeout_updates_only_existing_journal_before_second_restart() {
+async fn root_recovery_terminal_timeout_retires_pending_and_admits_followup_admin_heal() {
     for durable in [false, true] {
         let (_temp, disk) = recovery_disk().await;
         let manager = recovery_manager(vec![disk.clone()]);
@@ -2768,20 +2779,41 @@ async fn root_recovery_terminal_timeout_updates_only_existing_journal_before_sec
         .await
         .expect("real execution exhausts a nonzero budget");
         assert!(!manager.active_heals.lock().await.contains_key(&request.id));
+        assert!(
+            manager
+                .root_recovery
+                .pending()
+                .await
+                .expect("pending retired after timeout")
+                .is_empty(),
+            "durable={durable}"
+        );
+
+        // A subsequent non-forceStart admin heal must not be rejected with AlreadyRunning (409).
+        let followup = root_request();
+        let admission = manager
+            .submit_heal_request_with_receipt(followup.clone())
+            .await
+            .expect("follow-up admin heal after timeout");
+        assert_eq!(admission.result, HealAdmissionResult::Accepted, "durable={durable}");
+        manager
+            .cancel_task(&followup.id)
+            .await
+            .expect("cancel follow-up before restart");
+
+        // Restart preserves the timed-out terminal receipt without re-queuing a zero-budget zombie.
         let restarted = recovery_manager(vec![disk]);
         restarted
             .replay_root_heals()
             .await
             .expect("second restart after terminal timeout");
-        let queue = restarted.heal_queue.lock().await;
+        assert_eq!(restarted.get_queue_length().await, 0, "durable={durable}");
         assert_eq!(
-            queue
-                .requests()
-                .next()
-                .expect("remaining timeout responsibility")
-                .options
-                .timeout,
-            Some(Duration::ZERO),
+            restarted
+                .get_task_status(&request.id)
+                .await
+                .expect("terminal timeout survives restart"),
+            HealTaskStatus::Timeout,
             "durable={durable}"
         );
     }

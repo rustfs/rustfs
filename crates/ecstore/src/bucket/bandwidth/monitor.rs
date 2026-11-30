@@ -55,10 +55,16 @@ fn consume_tokens<C: Clock>(limiter: &Ratelimiter<C>, n: u64) -> (u64, f64, u64)
 pub struct BucketThrottle {
     limiter: Arc<Mutex<Ratelimiter>>,
     pub node_bandwidth_per_sec: i64,
+    pub cluster_limit_bytes_per_sec: i64,
 }
 
 impl BucketThrottle {
+    #[allow(dead_code)]
     fn new(node_bandwidth_per_sec: i64) -> Result<Self, RatelimitError> {
+        Self::new_with_cluster_limit(node_bandwidth_per_sec, node_bandwidth_per_sec)
+    }
+
+    fn new_with_cluster_limit(node_bandwidth_per_sec: i64, cluster_limit_bytes_per_sec: i64) -> Result<Self, RatelimitError> {
         let node_bandwidth_per_sec = node_bandwidth_per_sec.max(1);
         let amount = node_bandwidth_per_sec as u64;
         // ratelimit 2.0's builder takes a per-second rate; the refill period
@@ -67,6 +73,7 @@ impl BucketThrottle {
         Ok(Self {
             limiter: Arc::new(Mutex::new(limiter_inner)),
             node_bandwidth_per_sec,
+            cluster_limit_bytes_per_sec,
         })
     }
 
@@ -359,7 +366,7 @@ impl Monitor {
             name: bucket.to_string(),
             replication_arn: arn.to_string(),
         };
-        let throttle = match BucketThrottle::new(limit_bytes) {
+        let throttle = match BucketThrottle::new_with_cluster_limit(limit_bytes, limit) {
             Ok(t) => t,
             Err(e) => {
                 warn!(
@@ -379,6 +386,26 @@ impl Monitor {
                 e.into_inner()
             })
             .insert(opts, throttle);
+    }
+
+    /// Build a replacement monitor for an updated cluster node count while
+    /// preserving all configured per-bucket bandwidth limits.
+    pub fn with_inherited_limits(&self, num_nodes: u64) -> Arc<Self> {
+        let next = Self::new(num_nodes);
+        let configured: Vec<(BucketOptions, i64)> = self
+            .t_lock
+            .read()
+            .unwrap_or_else(|e| {
+                warn!("bucket monitor throttle rwlock read poisoned, recovering");
+                e.into_inner()
+            })
+            .iter()
+            .map(|(opts, throttle)| (opts.clone(), throttle.cluster_limit_bytes_per_sec))
+            .collect();
+        for (opts, cluster_limit) in configured {
+            next.set_bandwidth_limit(&opts.name, &opts.replication_arn, cluster_limit);
+        }
+        next
     }
 
     pub fn is_throttled(&self, bucket: &str, arn: &str) -> bool {

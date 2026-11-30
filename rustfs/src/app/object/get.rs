@@ -3083,9 +3083,20 @@ impl DefaultObjectUsecase {
             )
             .await
             .map_err(map_get_object_reader_error)?;
-            let read_setup =
-                Self::finish_get_object_read(envelope, input, manager, bucket, key, rs, part_number, read_start, reader, true)
-                    .await?;
+            let read_setup = Self::finish_get_object_read(
+                envelope,
+                input,
+                manager,
+                bucket,
+                key,
+                rs,
+                part_number,
+                read_start,
+                reader,
+                true,
+                read_principal.as_ref(),
+            )
+            .await?;
             return Ok(GetObjectPreparedRead { io_planning, read_setup });
         }
 
@@ -3176,6 +3187,7 @@ impl DefaultObjectUsecase {
                     read_start,
                     reader,
                     true,
+                    read_principal.as_ref(),
                 )
                 .await?;
                 return Ok(GetObjectPreparedRead {
@@ -3206,6 +3218,7 @@ impl DefaultObjectUsecase {
                     read_start,
                     reader,
                     true,
+                    read_principal.as_ref(),
                 )
                 .await?;
                 return Ok(GetObjectPreparedRead {
@@ -3409,6 +3422,7 @@ impl DefaultObjectUsecase {
                         read_start,
                         reader,
                         true,
+                        read_principal.as_ref(),
                     )
                     .await?;
                     return Ok(GetObjectPreparedRead {
@@ -3487,6 +3501,7 @@ impl DefaultObjectUsecase {
             read_start,
             reader,
             cache_fill_allowed,
+            read_principal.as_ref(),
         )
         .await?;
         // The buffered body has completed storage reads. Release admission
@@ -3515,6 +3530,7 @@ impl DefaultObjectUsecase {
         read_start: std::time::Instant,
         reader: GetObjectReader,
         cache_fill_allowed: bool,
+        read_principal: Option<&SseKmsPrincipal>,
     ) -> S3Result<GetObjectReadSetup> {
         // ODC-16: capture whether the ecstore cache hook already probed this
         // read, so the app layer does not repeat the lookup it ran after fresh
@@ -3600,14 +3616,13 @@ impl DefaultObjectUsecase {
             input.sse_customer_key.is_some()
         );
 
-        let read_principal = SseKmsPrincipal::from_request(envelope);
         let decryption_request = DecryptionRequest {
             bucket,
             key,
             metadata: &info.user_defined,
             sse_customer_key: input.sse_customer_key.as_ref(),
             sse_customer_key_md5: input.sse_customer_key_md5.as_ref(),
-            principal: read_principal.as_ref(),
+            principal: read_principal,
         };
 
         let response_content_length = content_length;
@@ -6536,6 +6551,7 @@ mod tests {
             let payload = vec![b'c'; length];
             let info = put_real_cold_fill_object(&store, &bucket, object, &payload).await;
             let etag = info.etag.as_deref().expect("committed ETag");
+            wait_for_object_on_every_disk(&disk_paths, &bucket, object).await;
             for disk in &disk_paths {
                 let object_path = disk.join(&bucket).join(object);
                 if length == 4096 {
@@ -10093,27 +10109,53 @@ mod tests {
         body
     }
 
-    // An erasure-coded write returns once write-quorum disks commit, so a
-    // lagging disk can legally still be missing its xl.meta when the write
-    // call returns. Fixtures that iterate every disk of the owning pool must
-    // wait for full materialization first, or they race the trailing disk
-    // writes under CI load (issue #6703). Bounded so a genuinely failed disk
-    // write still surfaces as a test failure instead of a hang.
+    // A successful erasure write proves quorum. These fixtures need every
+    // replica before they deliberately damage or relocate the object.
     async fn wait_for_object_on_every_disk(disk_paths: &[std::path::PathBuf], bucket: &str, object: &str) {
+        let metadata_paths: Vec<_> = disk_paths
+            .iter()
+            .map(|disk| disk.join(bucket).join(object).join("xl.meta"))
+            .collect();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            if disk_paths
-                .iter()
-                .all(|path| path.join(bucket).join(object).join("xl.meta").is_file())
-            {
+            let unready = unready_object_metadata(&metadata_paths);
+            if unready.is_empty() {
                 return;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "object {bucket}/{object} must materialize xl.meta on every pool disk within the readiness window"
+                "object {bucket}/{object} must materialize xl.meta on every pool disk within the readiness window: {}",
+                unready.join(", ")
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+    }
+
+    fn unready_object_metadata(paths: &[std::path::PathBuf]) -> Vec<String> {
+        paths
+            .iter()
+            .filter_map(|path| match std::fs::metadata(path) {
+                Ok(metadata) if metadata.is_file() => None,
+                Ok(_) => Some(format!("{} is not a regular file", path.display())),
+                Err(error) => Some(format!("{}: {error}", path.display())),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn object_metadata_readiness_identifies_each_unready_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let ready = root.path().join("ready");
+        let missing = root.path().join("missing");
+        let directory = root.path().join("directory");
+        std::fs::write(&ready, []).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        let missing_error = std::fs::metadata(&missing).unwrap_err();
+        let expected = [
+            format!("{}: {missing_error}", missing.display()),
+            format!("{} is not a regular file", directory.display()),
+        ];
+        assert_eq!(unready_object_metadata(&[ready, missing, directory]), expected);
     }
 
     // Deletes the given part files from every version data dir present on the

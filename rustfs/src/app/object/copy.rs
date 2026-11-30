@@ -970,12 +970,6 @@ impl DefaultObjectUsecase {
 
         let copy_commit = spawn_traced_join({
             let store = Arc::clone(&store);
-            let src_bucket = src_bucket.clone();
-            let src_key = src_key.clone();
-            let bucket = bucket.clone();
-            let key = key.clone();
-            let src_opts = src_opts.clone();
-            let dst_opts = dst_opts.clone();
             let table_data_plane_publication_guards = table_data_plane_publication_guards;
             Box::pin(async move {
                 let _source_bucket_lifecycle_guard = source_bucket_lifecycle_guard;
@@ -1071,7 +1065,7 @@ impl DefaultObjectUsecase {
             .unwrap_or_default();
 
         // warn!("copy_object oi {:?}", &oi);
-        let object_info = oi.clone();
+        let event_info = helper.wants_object_info().then(|| oi.clone());
         let mut checksum_md5 = None;
         let mut checksum_sha512 = None;
         let mut checksum_xxhash3 = None;
@@ -1111,7 +1105,9 @@ impl DefaultObjectUsecase {
             checksum_type: response_checksums.checksum_type,
         };
 
-        helper = helper.object(object_info).version_id(dest_version_id.unwrap_or_default());
+        if let Some(object_info) = event_info {
+            helper = helper.object(object_info).version_id(dest_version_id.unwrap_or_default());
+        }
         let result = Ok(output);
         let _ = helper.complete_owned(&result, StatusCode::OK, &HeaderMap::new());
         result

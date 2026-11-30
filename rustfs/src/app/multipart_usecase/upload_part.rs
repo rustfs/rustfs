@@ -536,9 +536,10 @@ impl DefaultMultipartUsecase {
 
         let mut headers = HeaderMap::new();
         crate::app::object_usecase::inject_additional_checksum_headers(&mut headers, &upload_part_extra_checksum_headers);
+        // Only Managed multipart callers inspect the returned CompletePart; Request callers discard it.
         let completed_part = CompletePart {
             part_num: info.part_num,
-            etag: info.etag.clone(),
+            etag: origin.is_managed().then(|| info.etag.clone()).flatten(),
             ..Default::default()
         };
         Ok((

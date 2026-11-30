@@ -50,8 +50,14 @@ pub(super) fn resolve_hoisted_object_lock_authorization<R: AuthorizationRequest 
     if post || req.is_post_object() {
         return Ok((retain_until, legal_hold, retention));
     }
-    let query = req.uri().query().map(str::to_owned);
-    crate::auth::hoist_signed_query_params(req.headers_mut(), query.as_deref())?;
+    if let Some(query) = req
+        .uri()
+        .query()
+        .filter(|q| crate::auth::query_may_carry_hoistable_amz_param(q))
+        .map(str::to_owned)
+    {
+        crate::auth::hoist_signed_query_params(req.headers_mut(), Some(query.as_str()))?;
+    }
     let retain_until = match retain_until {
         Some(date) => Some(date),
         None => match req.headers().get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER) {

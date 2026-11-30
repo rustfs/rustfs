@@ -301,6 +301,17 @@ fn rename_tail_heal_suppressed_for_e2e(bucket: &str, object: Option<&str>) -> bo
 }
 
 impl SetDisks {
+    #[cfg(feature = "dst")]
+    pub fn invalidate_metadata_cache_for_dst(&self) {
+        self.get_object_metadata_cache.invalidate_all();
+        for g in self.get_object_metadata_cache_generations.iter() {
+            g.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Ok(mut hc) = self.disk_health_cache.try_write() {
+            hc.clear();
+        }
+    }
+
     pub(super) async fn require_current_restore_operation_id(
         &self,
         bucket: &str,
@@ -4816,7 +4827,10 @@ pub struct SetDisks {
     /// Hermetic sets may retain shared services while owning isolated proof scopes.
     #[cfg(test)]
     multipart_proof_authority_override: Arc<std::sync::RwLock<Option<crate::disk::multipart_source::ProofVerificationContext>>>,
-    #[cfg(test)]
+    /// Optional per-set storage class override used during live topology
+    /// hot-reload staging (so the candidate generation validates/writes metadata
+    /// against its own pool layout while the previous generation serves traffic)
+    /// and in hermetic unit tests.
     storage_class_config_override: Arc<std::sync::RwLock<Option<Arc<storageclass::Config>>>>,
     #[cfg(test)]
     rename_tail_heal_capture: Arc<
@@ -5461,11 +5475,10 @@ impl SetDisks {
     }
 
     fn storage_class_config_snapshot(&self) -> Arc<storageclass::Config> {
-        #[cfg(test)]
         if let Some(config) = self
             .storage_class_config_override
             .read()
-            .expect("test storage class override lock should not be poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
         {
             return config.clone();
@@ -5474,12 +5487,20 @@ impl SetDisks {
         runtime_sources::storage_class_config_snapshot()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_test_storage_class_config(&self, config: storageclass::Config) {
+    /// Pin or clear an explicit storage class snapshot on this erasure set.
+    /// Used during zero-downtime topology hot-reload so candidate sets write
+    /// pool metadata against the target pool layout and retiring sets keep
+    /// serving in-flight requests against the previous layout.
+    pub(crate) fn set_storage_class_config_override(&self, config: Option<Arc<storageclass::Config>>) {
         *self
             .storage_class_config_override
             .write()
-            .expect("test storage class override lock should not be poisoned") = Some(Arc::new(config));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_storage_class_config(&self, config: storageclass::Config) {
+        self.set_storage_class_config_override(Some(Arc::new(config)));
     }
 
     fn get_object_metadata_cache_hash(&self, bucket: &str, object: &str) -> u64 {
@@ -5776,7 +5797,6 @@ impl SetDisks {
             orphan_purge_backoff: Arc::new(std::sync::Mutex::new(HashMap::new())),
             #[cfg(test)]
             multipart_proof_authority_override: Arc::new(std::sync::RwLock::new(None)),
-            #[cfg(test)]
             storage_class_config_override: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(test)]
             rename_tail_heal_capture: Arc::new(std::sync::Mutex::new(None)),

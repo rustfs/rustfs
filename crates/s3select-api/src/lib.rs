@@ -14,10 +14,11 @@
 
 #![recursion_limit = "256"]
 
+#[cfg(feature = "parquet")]
+use datafusion::parquet::errors::ParquetError;
 use datafusion::{
     arrow::error::ArrowError,
     common::{DataFusionError, SchemaError},
-    parquet::errors::ParquetError,
     sql::sqlparser::parser::ParserError,
 };
 use std::{error::Error as StdError, fmt::Display};
@@ -27,6 +28,7 @@ mod csv_input;
 mod input_stream;
 mod metrics;
 pub mod object_store;
+#[cfg(feature = "parquet")]
 pub mod parquet_budget;
 pub mod query;
 pub mod request;
@@ -220,6 +222,7 @@ fn classify_select_error_source(err: &(dyn StdError + 'static)) -> Option<Select
     if let Some(error) = err.downcast_ref::<SelectError>() {
         return Some(error.clone());
     }
+    #[cfg(feature = "parquet")]
     if let Some(error) = err.downcast_ref::<parquet_budget::ParquetBudgetError>() {
         return Some(match error {
             parquet_budget::ParquetBudgetError::Exceeded => SelectError::ResourceExhausted,
@@ -257,6 +260,7 @@ fn classify_select_error_source(err: &(dyn StdError + 'static)) -> Option<Select
             _ => Some(SelectError::InternalError),
         };
     }
+    #[cfg(feature = "parquet")]
     if let Some(error) = err.downcast_ref::<ParquetError>() {
         return match error {
             ParquetError::External(_) => None,
@@ -281,8 +285,9 @@ fn classify_select_error_source(err: &(dyn StdError + 'static)) -> Option<Select
             | DataFusionError::Configuration(_)
             | DataFusionError::Substrait(_)
             | DataFusionError::Ffi(_) => Some(SelectError::InternalError),
+            #[cfg(feature = "parquet")]
+            DataFusionError::ParquetError(_) => None,
             DataFusionError::ArrowError(_, _)
-            | DataFusionError::ParquetError(_)
             | DataFusionError::ObjectStore(_)
             | DataFusionError::IoError(_)
             | DataFusionError::SQL(_, _)
@@ -346,6 +351,7 @@ mod tests {
     use datafusion::common::DataFusionError;
     use datafusion::sql::sqlparser::parser::ParserError;
 
+    #[cfg(feature = "parquet")]
     #[test]
     fn parquet_admission_errors_preserve_select_error_codes() {
         for (source, expected) in [
@@ -459,6 +465,7 @@ mod tests {
                 DataFusionError::ArrowError(Box::new(ArrowError::JsonError("private json detail".to_string())), None),
                 SelectError::JsonParsingError,
             ),
+            #[cfg(feature = "parquet")]
             (
                 DataFusionError::ParquetError(Box::new(ParquetError::General("private parquet detail".to_string()))),
                 SelectError::ParquetParsingError,

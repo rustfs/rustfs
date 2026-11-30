@@ -3289,14 +3289,19 @@ fn process_connection(
         );
         let tier_mutation_control_max_message_size = rustfs_protos::TIER_MUTATION_RPC_MAX_MESSAGE_SIZE;
         let tier_mutation_control_service = InterceptedService::new(
-            TierMutationControlServiceServer::new(storage::tonic_service::make_tier_mutation_control_server())
-                .max_decoding_message_size(tier_mutation_control_max_message_size)
-                .max_encoding_message_size(tier_mutation_control_max_message_size),
+            TierMutationControlServiceServer::new(storage::tonic_service::make_tier_mutation_control_server_for_slot(
+                Arc::clone(&server_ctx),
+            ))
+            .max_decoding_message_size(tier_mutation_control_max_message_size)
+            .max_encoding_message_size(tier_mutation_control_max_message_size),
             check_auth,
         );
         let rpc_service = RpcRequestPathService::new(
             Routes::new(node_service)
-                .add_service(InterceptedService::new(storage::tonic_service::make_scanner_control_server(), check_auth))
+                .add_service(InterceptedService::new(
+                    storage::tonic_service::make_scanner_control_server_for_slot(Arc::clone(&server_ctx)),
+                    check_auth,
+                ))
                 .add_service(heal_control_service)
                 .add_service(tier_mutation_control_service)
                 .prepare(),

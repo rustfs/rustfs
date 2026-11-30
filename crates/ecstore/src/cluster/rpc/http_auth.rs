@@ -89,12 +89,24 @@ const RPC_RESPONSE_PROOF_DOMAIN: &[u8] = b"rustfs-rpc-response-proof-v1\0";
 
 tokio::task_local! {
     static RPC_BACKGROUND_REQUEST: bool;
+    static RPC_OMIT_LEGACY_SIGNATURE: bool;
 }
 
 pub(crate) fn current_rpc_background_request() -> bool {
     RPC_BACKGROUND_REQUEST
         .try_with(|background| *background)
         .unwrap_or_else(|_| crate::disk::has_resource_io_scope())
+}
+
+pub(crate) fn current_rpc_omit_legacy_signature() -> bool {
+    RPC_OMIT_LEGACY_SIGNATURE.try_with(|omit| *omit).unwrap_or(false)
+}
+
+/// Execute `operation` while omitting the legacy unscoped v1 `x-rustfs-signature`
+/// header from outbound gRPC metadata, ensuring candidate peer probes only send
+/// audience-, method-, nonce-, and body-bound v2 signatures.
+pub async fn with_v2_only_rpc_signing<F: std::future::Future>(operation: F) -> F::Output {
+    RPC_OMIT_LEGACY_SIGNATURE.scope(true, operation).await
 }
 
 /// Preserve the authenticated wire class while polling locally admitted work.
@@ -2111,7 +2123,6 @@ pub fn gen_tonic_signature_headers(
     let body_nonce = (content_sha256 != UNSIGNED_PAYLOAD).then(|| Uuid::new_v4().to_string());
     let nonce = body_nonce.as_deref().unwrap_or(UNSIGNED_PAYLOAD_NONCE);
     let background = current_rpc_background_request();
-    let legacy_signature = generate_signature(&secret, TONIC_RPC_PREFIX, &Method::GET, timestamp, background);
     let signature_v2 = generate_signature_v2(
         &secret,
         SignatureV2Scope {
@@ -2124,10 +2135,12 @@ pub fn gen_tonic_signature_headers(
             content_sha256,
         },
     )?;
-
     let mut headers = HeaderMap::new();
     insert_background_admission(&mut headers, background);
-    headers.insert(SIGNATURE_HEADER, header_value(&legacy_signature, SIGNATURE_HEADER)?);
+    if !current_rpc_omit_legacy_signature() {
+        let legacy_signature = generate_signature(&secret, TONIC_RPC_PREFIX, &Method::GET, timestamp, background);
+        headers.insert(SIGNATURE_HEADER, header_value(&legacy_signature, SIGNATURE_HEADER)?);
+    }
     headers.insert(TIMESTAMP_HEADER, header_value(&timestamp_header, TIMESTAMP_HEADER)?);
     headers.insert(RPC_AUTH_VERSION_HEADER, HeaderValue::from_static(RPC_AUTH_VERSION_V2));
     headers.insert(RPC_SIGNATURE_V2_HEADER, header_value(&signature_v2, RPC_SIGNATURE_V2_HEADER)?);

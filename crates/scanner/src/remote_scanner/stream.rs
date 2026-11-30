@@ -915,6 +915,8 @@ async fn remote_disk_belongs_to_set(disk: &Disk, set: &crate::SetDisks) -> bool 
                 if Arc::ptr_eq(&requested.get_disk(), &local.get_disk()))
         }),
         Disk::Remote(_) => false,
+        #[allow(unreachable_patterns)]
+        _ => false,
     }
 }
 

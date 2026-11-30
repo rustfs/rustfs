@@ -169,11 +169,12 @@ impl MultipartOrigin {
         }
     }
 
-    fn headers(&self, request: &crate::app::RequestEnvelope) -> HeaderMap {
+    fn headers<'a>(&self, request: &'a crate::app::RequestEnvelope) -> &'a HeaderMap {
+        static EMPTY_HEADERS: std::sync::LazyLock<HeaderMap> = std::sync::LazyLock::new(HeaderMap::new);
         if self.is_managed() {
-            HeaderMap::new()
+            &EMPTY_HEADERS
         } else {
-            request.headers().clone()
+            request.headers()
         }
     }
 

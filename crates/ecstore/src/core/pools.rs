@@ -1164,25 +1164,80 @@ fn capacity_target_physical_bytes(data_bytes: usize, layout: DecommissionErasure
     Ok(capacity_mul_div_ceil(data_bytes, layout.width(), layout.data))
 }
 
+fn directory_owned_bytes_excluding_meta_sync(root: &std::path::Path) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if dir == root && name.to_string_lossy() == crate::disk::RUSTFS_META_BUCKET {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(usize::try_from(meta.len()).unwrap_or(usize::MAX));
+            }
+        }
+    }
+    total
+}
+
 async fn decommission_owned_physical_usage(sets: &Sets, layout: DecommissionErasureLayout) -> HashMap<i32, usize> {
+    let bypass_shared_mount_check = rustfs_utils::get_env_bool_with_aliases(
+        rustfs_config::ENV_UNSAFE_BYPASS_DISK_CHECK,
+        &[rustfs_config::ENV_MINIO_CI],
+        rustfs_config::DEFAULT_UNSAFE_BYPASS_DISK_CHECK,
+    );
     let mut usage = HashMap::with_capacity(sets.disk_set.len());
     for (set_index, set) in sets.disk_set.iter().enumerate() {
-        let Ok(cache) = load_data_usage_cache(set.as_ref(), DATA_USAGE_CACHE_NAME).await else {
+        let Ok(set_index_i32) = i32::try_from(set_index) else {
             continue;
         };
-        let data_usage = cache.dui(DATA_USAGE_ROOT, &[]);
-        if !data_usage.is_complete_bucket_usage_snapshot() {
-            continue;
+        if let Ok(cache) = load_data_usage_cache(set.as_ref(), DATA_USAGE_CACHE_NAME).await {
+            let data_usage = cache.dui(DATA_USAGE_ROOT, &[]);
+            if data_usage.is_complete_bucket_usage_snapshot()
+                && let Ok(logical_bytes) = usize::try_from(data_usage.objects_total_size)
+            {
+                // The data-usage snapshot excludes unrelated files on a shared mount.
+                // Convert logical object bytes to the source set's physical EC footprint.
+                usage.insert(set_index_i32, capacity_mul_div_ceil(logical_bytes, layout.width(), layout.data));
+                continue;
+            }
         }
-        let Ok(logical_bytes) = usize::try_from(data_usage.objects_total_size) else {
-            continue;
-        };
-        let Ok(set_index) = i32::try_from(set_index) else {
-            continue;
-        };
-        // The data-usage snapshot excludes unrelated files on a shared mount.
-        // Convert logical object bytes to the source set's physical EC footprint.
-        usage.insert(set_index, capacity_mul_div_ceil(logical_bytes, layout.width(), layout.data));
+        if bypass_shared_mount_check {
+            let local_roots: Vec<std::path::PathBuf> = sets
+                .endpoints
+                .endpoints
+                .as_ref()
+                .iter()
+                .filter(|ep| ep.is_local && ep.set_idx == set_index_i32)
+                .map(|ep| std::path::PathBuf::from(ep.get_file_path()))
+                .collect();
+            if !local_roots.is_empty()
+                && let Ok(max_drive_bytes) = tokio::task::spawn_blocking(move || {
+                    local_roots
+                        .iter()
+                        .map(|root| directory_owned_bytes_excluding_meta_sync(root))
+                        .max()
+                        .unwrap_or(0)
+                })
+                .await
+            {
+                usage.insert(set_index_i32, max_drive_bytes.saturating_mul(layout.width()));
+            }
+        }
     }
     usage
 }
@@ -15171,6 +15226,31 @@ impl ECStore {
         Ok(())
     }
 
+    pub(crate) async fn rollback_pool_meta_after_failed_reload(&self, previous: &PoolMeta) -> Result<()> {
+        let mut save_guard = self.pool_meta_save_gate.write().await;
+        let (pool_meta_guard, _current_on_disk) = self
+            .acquire_pool_meta_write_guard(&mut save_guard, "pool metadata rollback failed")
+            .await?;
+        let mut restored = previous.clone();
+        restored.dont_save = false;
+        let indices: Vec<usize> = (0..restored.pools.len()).collect();
+        let outcome = restored
+            .save_no_lock_armed(
+                self.pools.clone(),
+                &mut save_guard,
+                PoolMetaPersistenceFence::Owned(Arc::clone(&pool_meta_guard)),
+                &indices,
+            )
+            .await?;
+        let mut pool_meta = self.pool_meta.write().await;
+        ensure_pool_meta_write_fence(&pool_meta_guard, "pool metadata rollback failed")?;
+        *pool_meta = outcome.committed.clone();
+        ensure_pool_meta_write_fence(&pool_meta_guard, "pool metadata rollback failed")?;
+        drop(pool_meta);
+        outcome.disarm();
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) async fn save_current_pool_meta_for_test(&self, indices: &[usize]) -> Result<()> {
         self.save_current_pool_meta(indices).await
@@ -20378,9 +20458,14 @@ impl ECStore {
 
         #[cfg(test)]
         pause_decommission_start_for_test(self.id, DecommissionStartPausePoint::StartGate).await;
+        let movement_start_gate = self.ctx.movement_start_gate();
+        let _instance_start_guard = budget
+            .acquire(DECOMMISSION_ACTIVATION_START_GATE, movement_start_gate.lock())
+            .await?;
         let _start_guard = budget
             .acquire(DECOMMISSION_ACTIVATION_START_GATE, self.start_gate.lock())
             .await?;
+        self.ensure_not_retired()?;
         self.ensure_decommission_rebalance_idle_after_refresh_under_start_gate(budget)
             .await?;
         // Another start may have activated these pools since the unlocked

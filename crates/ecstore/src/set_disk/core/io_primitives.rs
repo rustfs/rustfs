@@ -5015,6 +5015,8 @@ impl SetDisks {
                                 .await
                         }
                         Disk::Local(_) => Err(RenameBatchStartError::NotDispatched(DiskError::Unexpected)),
+                        #[cfg(feature = "dst")]
+                        Disk::Sim(_) => Err(RenameBatchStartError::NotDispatched(DiskError::Unexpected)),
                     }
                 };
                 match start {

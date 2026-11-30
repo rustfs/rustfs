@@ -6167,14 +6167,24 @@ async fn drive_tier_delete_journal_recovery(
 pub async fn run_tier_delete_journal_recovery_loop(api: Arc<ECStore>, cancel_token: CancellationToken) {
     let mut marker: Option<String> = None;
     let mut manifest_marker: Option<String> = None;
-    let wake_context = api.ctx.clone();
+    let instance_ctx = api.ctx.clone();
+    let fallback_api = std::sync::Arc::downgrade(&api);
+    drop(api);
+    let wake_context = instance_ctx.clone();
     let recovery_cancel_token = cancel_token.clone();
     drive_tier_delete_journal_recovery(
         &cancel_token,
         async move || wake_context.wait_for_tier_delete_journal_recovery().await,
         async move || {
+            let Some(api) = instance_ctx.live_store().or_else(|| fallback_api.upgrade()) else {
+                recovery_cancel_token.cancel();
+                return TierDeleteJournalRecoveryPassStats {
+                    canceled: true,
+                    ..Default::default()
+                };
+            };
             let stats = recover_tier_delete_journal_pass(
-                api.clone(),
+                api,
                 &recovery_cancel_token,
                 &mut manifest_marker,
                 &mut marker,

@@ -96,7 +96,7 @@ pub fn init() -> StartupReport {
 ///
 /// Frozen on first read, by [`init`] or by the first request, so one process
 /// never answers the same question two ways.
-pub(crate) fn key_policy_enforced() -> bool {
+pub fn key_policy_enforced() -> bool {
     static ENFORCED: LazyLock<bool> =
         LazyLock::new(|| get_env_bool(ENV_RUSTFS_KMS_ENFORCE_SSE_KEY_POLICY, DEFAULT_KMS_ENFORCE_SSE_KEY_POLICY));
     *ENFORCED

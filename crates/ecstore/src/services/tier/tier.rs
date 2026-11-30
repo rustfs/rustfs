@@ -6898,10 +6898,15 @@ impl TierConfigMgr {
     }
 
     pub(crate) async fn refresh_tier_config_handle(handle: Arc<RwLock<Self>>, api: Arc<ECStore>) {
-        Self::refresh_tier_config_handle_with_weak(handle, Arc::downgrade(&api)).await;
+        let instance_ctx = api.ctx.clone();
+        Self::refresh_tier_config_handle_with_weak(handle, instance_ctx, Arc::downgrade(&api)).await;
     }
 
-    async fn refresh_tier_config_handle_with_weak(handle: Arc<RwLock<Self>>, api: Weak<ECStore>) {
+    async fn refresh_tier_config_handle_with_weak(
+        handle: Arc<RwLock<Self>>,
+        instance_ctx: Arc<crate::runtime::instance::InstanceContext>,
+        api: Weak<ECStore>,
+    ) {
         // The periodic refresh remains the recovery fallback; committed mutations
         // notify this worker so a successful peer commit converges immediately.
         let mutation_refresh = Self::mutation_refresh_notifier(&handle).await;
@@ -6913,7 +6918,7 @@ impl TierConfigMgr {
         loop {
             select! {
                 _ = t.tick() => {
-                    let Some(api) = Weak::upgrade(&api) else {
+                    let Some(api) = instance_ctx.live_store().or_else(|| Weak::upgrade(&api)) else {
                         return;
                     };
                     if let Err(err) = Self::reload_handle_with(&handle, api).await {
@@ -6929,7 +6934,7 @@ impl TierConfigMgr {
                     }
                 }
                 _ = mutation_refresh.notified() => {
-                    let Some(api) = Weak::upgrade(&api) else {
+                    let Some(api) = instance_ctx.live_store().or_else(|| Weak::upgrade(&api)) else {
                         return;
                     };
                     Self::reload_after_committed_mutation(&handle, api).await;

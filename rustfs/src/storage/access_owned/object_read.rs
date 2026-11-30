@@ -55,8 +55,14 @@ pub(crate) fn finish_early_authorized_read<R: AuthorizationRequest + ?Sized>(
     version_id: Option<&str>,
     source_generation: OdmReadGenerationGuard,
 ) -> S3Result<()> {
-    let query = req.uri().query().map(str::to_owned);
-    crate::auth::hoist_signed_query_params(req.headers_mut(), query.as_deref())?;
+    if let Some(query) = req
+        .uri()
+        .query()
+        .filter(|q| crate::auth::query_may_carry_hoistable_amz_param(q))
+        .map(str::to_owned)
+    {
+        crate::auth::hoist_signed_query_params(req.headers_mut(), Some(query.as_str()))?;
+    }
     let info = req_info_mut(req)?;
     info.bucket = Some(bucket.to_owned());
     info.object = Some(key.to_owned());

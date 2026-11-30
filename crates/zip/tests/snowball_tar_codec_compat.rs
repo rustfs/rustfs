@@ -20,7 +20,9 @@ use futures::StreamExt;
 use rustfs_zip::CompressionFormat;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tar_codec::{Archive as _, DecodePolicy, Member, MemberPayload as _, PaxDecodePolicy, PaxVendorExtensionPolicy, TarArchive};
+use tar_codec::{
+    Archive as _, DecodeError, DecodePolicy, Member, MemberPayload as _, PaxDecodePolicy, PaxVendorExtensionPolicy, TarArchive,
+};
 use tar_framing::{
     FrameError, FrameErrorInner, PaxKeyword, PaxRecord, PaxValue, StreamPolicy, UstarKind,
     logical::{MemberExtensions, PaxState, TarReader},
@@ -226,7 +228,7 @@ async fn parse_with_tar_framing(bytes: &[u8]) -> (Vec<ParsedMember>, Option<Fram
             frame
                 .effective_path()
                 .expect("tar-framing should resolve the fixture path")
-                .into_owned(),
+                .to_vec(),
         )
         .expect("fixture paths should be UTF-8");
         let size = frame.header.effective_size;
@@ -399,13 +401,7 @@ async fn tar_codec_policy_accepts_only_the_explicit_minio_vendor_namespace() {
         bodies.push(body);
     }
     assert_eq!(bodies, [b"alpha-body".to_vec(), b"bravo-body".to_vec()]);
-    assert!(
-        members
-            .next()
-            .await
-            .expect("the member cursor should be fused after an error")
-            .is_none()
-    );
+    assert!(matches!(members.next().await, Err(DecodeError::Poisoned)));
 }
 
 fn pax_record(key: &str, value: &str) -> Vec<u8> {
