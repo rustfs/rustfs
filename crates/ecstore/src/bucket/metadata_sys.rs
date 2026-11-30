@@ -629,7 +629,7 @@ pub(crate) async fn get_bucket_incarnation_id_for_options_in(
     let guard =
         acquire_bucket_metadata_transaction_read_lock_for_options_in(ctx, bucket, opts, "bucket_incarnation_options_read")
             .await?;
-    sys.get_bucket_incarnation_id_under_transaction_lock(bucket, &guard).await
+    sys.get_bucket_incarnation_id_for_options_under_guard(bucket, &guard).await
 }
 
 pub(crate) async fn get_cached_bucket_incarnation_id_in(
@@ -2496,6 +2496,7 @@ pub(crate) fn current_local_meta_mutation_gen() -> u64 {
 }
 
 type LocalAuthorityCache = Arc<StdMutex<HashMap<String, (u64, Arc<BucketMetadata>)>>>;
+type LocalIncarnationCache = Arc<StdMutex<HashMap<String, (u64, Uuid)>>>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingBucketCreationProof {
@@ -2519,6 +2520,7 @@ pub struct BucketMetadataSys {
     metadata_map: Arc<RwLock<HashMap<String, Arc<BucketMetadata>>>>,
     pending_bucket_creations: Arc<RwLock<HashMap<String, PendingBucketCreationProof>>>,
     local_authority_cache: LocalAuthorityCache,
+    local_incarnation_cache: LocalIncarnationCache,
     /// Serializes metadata-map commits and their derived cache updates for one
     /// bucket. Namespace locks, when present, are acquired before this lock.
     metadata_publish_locks: Arc<MetadataPublishLockRegistry>,
@@ -2578,6 +2580,7 @@ impl BucketMetadataSys {
             metadata_map: Arc::new(RwLock::new(HashMap::new())),
             pending_bucket_creations: Arc::new(RwLock::new(HashMap::new())),
             local_authority_cache: Arc::new(StdMutex::new(HashMap::new())),
+            local_incarnation_cache: Arc::new(StdMutex::new(HashMap::new())),
             metadata_publish_locks: Arc::new(MetadataPublishLockRegistry {
                 locks: StdMutex::new(HashMap::new()),
             }),
@@ -3670,8 +3673,66 @@ impl BucketMetadataSys {
         Self::require_bucket_incarnation_id(bucket, incarnation_id)
     }
 
+    async fn get_bucket_incarnation_id_for_options_under_guard(
+        &self,
+        bucket: &str,
+        transaction_guard: &rustfs_lock::NamespaceLockGuard,
+    ) -> Result<Uuid> {
+        let store = self.object_store();
+        let can_use_local_cache = !store.ctx.lock_manager().is_disabled() && store.all_disks_local_and_online();
+        let gen_before = current_local_meta_mutation_gen();
+        if can_use_local_cache {
+            // Drop each cache mutex guard before acquiring the other so the two
+            // cache locks are never nested.
+            let from_incarnation_cache = self
+                .local_incarnation_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(bucket)
+                .filter(|(cached_gen, _)| *cached_gen == gen_before)
+                .map(|(_, id)| *id);
+            let cached_id = from_incarnation_cache.or_else(|| {
+                self.local_authority_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(bucket)
+                    .filter(|(cached_gen, bm)| {
+                        *cached_gen == gen_before && bm.bucket_incarnation_sidecar && !bm.bucket_incarnation_id.is_nil()
+                    })
+                    .map(|(_, bm)| bm.bucket_incarnation_id)
+            });
+            if let Some(incarnation_id) = cached_id {
+                Self::ensure_transaction_lock_held(bucket, transaction_guard)?;
+                if current_local_meta_mutation_gen() == gen_before && store.all_disks_local_and_online() {
+                    return Ok(incarnation_id);
+                }
+            }
+        }
+        let incarnation_id = self
+            .get_bucket_incarnation_id_under_transaction_lock(bucket, transaction_guard)
+            .await?;
+        if can_use_local_cache
+            && !incarnation_id.is_nil()
+            && current_local_meta_mutation_gen() == gen_before
+            && store.all_disks_local_and_online()
+        {
+            self.local_incarnation_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(bucket.to_string(), (gen_before, incarnation_id));
+        }
+        Ok(incarnation_id)
+    }
+
     fn require_bucket_incarnation_id(bucket: &str, incarnation_id: Option<Uuid>) -> Result<Uuid> {
         incarnation_id.ok_or_else(|| Error::other(format!("bucket incarnation metadata is not authoritative: {bucket}")))
+    }
+
+    fn ensure_transaction_lock_held(bucket: &str, transaction_guard: &rustfs_lock::NamespaceLockGuard) -> Result<()> {
+        if transaction_guard.is_lock_lost() {
+            return Err(Error::other(format!("bucket incarnation metadata transaction lock was lost: {bucket}")));
+        }
+        Ok(())
     }
 
     async fn find_bucket_incarnation_id_under_transaction_lock(
@@ -3680,9 +3741,7 @@ impl BucketMetadataSys {
         transaction_guard: &rustfs_lock::NamespaceLockGuard,
     ) -> Result<Option<Uuid>> {
         let incarnation_id = load_bucket_incarnation(self.object_store(), bucket).await?;
-        if transaction_guard.is_lock_lost() {
-            return Err(Error::other(format!("bucket incarnation metadata transaction lock was lost: {bucket}")));
-        }
+        Self::ensure_transaction_lock_held(bucket, transaction_guard)?;
         Ok(incarnation_id)
     }
 
@@ -7707,11 +7766,41 @@ mod tests {
         let guard = acquire_bucket_metadata_transaction_read_lock_in(&ecstore.ctx, bucket)
             .await
             .expect("transaction read lock");
-        let _ = sys
+        let warm_bm = match sys
             .read_authoritative_metadata_from_disk_under_guard(bucket, &guard)
             .await
-            .expect("warm cached read");
+            .expect("warm cached read")
+        {
+            BucketMetadataAuthority::Authoritative(bm) => bm,
+            _ => panic!("expected Authoritative metadata"),
+        };
         assert_eq!(sys.authority_disk_loads.load(Ordering::Relaxed), 1);
+
+        // Incarnation lookup under transaction guard reuses local_authority_cache,
+        // and populates local_incarnation_cache when local_authority_cache is cleared.
+        let cached_incarnation = sys
+            .get_bucket_incarnation_id_for_options_under_guard(bucket, &guard)
+            .await
+            .expect("incarnation from local_authority_cache");
+        assert_eq!(cached_incarnation, warm_bm.bucket_incarnation_id);
+        sys.local_authority_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let populated_incarnation = sys
+            .get_bucket_incarnation_id_for_options_under_guard(bucket, &guard)
+            .await
+            .expect("cold incarnation read populates local_incarnation_cache");
+        assert_eq!(populated_incarnation, warm_bm.bucket_incarnation_id);
+        assert_eq!(
+            sys.local_incarnation_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(bucket)
+                .copied(),
+            Some((current_local_meta_mutation_gen(), warm_bm.bucket_incarnation_id))
+        );
+        drop(guard);
 
         // Negative controls: authority paths and suffix-bearing bucket names MUST bump LOCAL_META_MUTATION_GEN.
         for authority_path in [
