@@ -1926,7 +1926,7 @@ impl SetDisks {
                     );
                 }
             }
-            let (reader_setup, reader_setup_elapsed) = match setup_result {
+            let (mut reader_setup, mut reader_setup_elapsed) = match setup_result {
                 Some(result) => result,
                 None => {
                     setup_multipart_part_readers(
@@ -1934,7 +1934,7 @@ impl SetDisks {
                         &disks,
                         bucket,
                         object,
-                        sync_spec,
+                        sync_spec.clone(),
                         erasure.shard_size(),
                         erasure.data_shards,
                         erasure.parity_shards,
@@ -1948,6 +1948,55 @@ impl SetDisks {
                     .await
                 }
             };
+
+            // If read quorum is about to fail because some remote disks are still in `Returning`
+            // or `Offline` (e.g. immediately after a peer restarted in a rolling upgrade/rollback),
+            // probe those faulty drives on demand once before failing with 503.
+            if reader_setup.available_shards() < erasure.data_shards {
+                let faulty_disks: Vec<DiskStore> = reader_setup
+                    .errors
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, err)| {
+                        if matches!(err, Some(DiskError::FaultyDisk | DiskError::FaultyRemoteDisk)) {
+                            disks.get(idx).and_then(|d| d.as_ref()).filter(|d| d.is_faulty()).cloned()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !faulty_disks.is_empty() {
+                    let mut probes: FuturesUnordered<_> = faulty_disks
+                        .into_iter()
+                        .map(|disk| async move { disk.probe_quorum_recovery_if_faulty().await })
+                        .collect();
+                    let mut recovered_any = false;
+                    while let Some(recovered) = probes.next().await {
+                        recovered_any |= recovered;
+                    }
+                    if recovered_any {
+                        let (retried_setup, retried_elapsed) = setup_multipart_part_readers(
+                            &files,
+                            &disks,
+                            bucket,
+                            object,
+                            sync_spec,
+                            erasure.shard_size(),
+                            erasure.data_shards,
+                            erasure.parity_shards,
+                            skip_verify_bitrot,
+                            use_mmap_read,
+                            prefer_data_blocks_first_reader_setup,
+                            metrics_path,
+                            metrics_object_class,
+                            metrics_size_bucket,
+                        )
+                        .await;
+                        reader_setup = retried_setup;
+                        reader_setup_elapsed = reader_setup_elapsed.saturating_add(retried_elapsed);
+                    }
+                }
+            }
 
             // Kick off the next part's reader setup before decoding this one
             // so the disk opens overlap with decode + client writeback
@@ -1973,7 +2022,7 @@ impl SetDisks {
                 let shard_size = erasure.shard_size();
                 let data_shards = erasure.data_shards;
                 let parity_shards = erasure.parity_shards;
-                let handle = tokio::task::spawn(async move {
+                let handle = tokio::task::spawn(crate::cluster::rpc::with_captured_request_id(async move {
                     setup_multipart_part_readers(
                         &files,
                         &disks,
@@ -1991,7 +2040,7 @@ impl SetDisks {
                         metrics_size_bucket,
                     )
                     .await
-                });
+                }));
                 prefetched = Some((next_part, PrefetchedReaderSetup::new(handle)));
             }
             rustfs_io_metrics::record_get_object_shard_reader_setup_duration(reader_setup_elapsed.as_secs_f64());
@@ -2003,13 +2052,17 @@ impl SetDisks {
                 reader_setup_elapsed.as_secs_f64(),
             );
             let setup_available_readers = reader_setup.available_shards();
+            let request_id = crate::cluster::rpc::context_propagation::propagated_request_id();
+            let version_id = fi.version_id.map(|v| v.to_string()).unwrap_or_default();
             if reader_setup_elapsed >= SLOW_OBJECT_READ_LOG_THRESHOLD {
                 warn!(
                     event = EVENT_SET_DISK_READ,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_SET_DISK,
+                    request_id = %request_id,
                     bucket,
                     object,
+                    version_id = %version_id,
                     part_index = current_part,
                     part_number,
                     read_offset,
@@ -2037,8 +2090,10 @@ impl SetDisks {
                         event = EVENT_SET_DISK_READ,
                         component = LOG_COMPONENT_ECSTORE,
                         subsystem = LOG_SUBSYSTEM_SET_DISK,
+                        request_id = %request_id,
                         bucket,
                         object,
+                        version_id = %version_id,
                         part_index = current_part,
                         part_number,
                         part_offset,
@@ -2065,8 +2120,10 @@ impl SetDisks {
                     event = EVENT_SET_DISK_READ,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_SET_DISK,
+                    request_id = %request_id,
                     bucket,
                     object,
+                    version_id = %version_id,
                     part_index = current_part,
                     part_number,
                     part_offset,
@@ -2864,7 +2921,7 @@ impl SetDisks {
         let builder: LazyPartBuilder = Box::new(move |remaining_index| {
             let ctx = Arc::clone(&ctx);
             let (part_number, part_size) = remaining_parts[remaining_index];
-            tokio::task::spawn(async move {
+            tokio::task::spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 SetDisks::build_codec_streaming_part_reader(
                     &ctx.bucket,
                     &ctx.object,
@@ -2892,7 +2949,7 @@ impl SetDisks {
                     ctx.metrics_path,
                 )
                 .await
-            })
+            }))
         });
 
         Ok(GetCodecStreamingReaderBuildOutcome::Reader(Box::new(
@@ -3210,6 +3267,7 @@ impl AsyncRead for RepairReportingReader {
 }
 
 /// Per-part parameters for a multipart bitrot reader setup.
+#[derive(Clone)]
 struct PartReaderSetupSpec {
     integrity: Option<rustfs_filemeta::shard_integrity::PartIntegrity>,
     part_number: usize,

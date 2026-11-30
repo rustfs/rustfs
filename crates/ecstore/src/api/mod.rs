@@ -672,6 +672,7 @@ pub mod rio {
 }
 
 pub mod rpc {
+    pub use crate::cluster::rpc::{current_propagated_request_id, in_propagated_request_id, with_captured_request_id};
     #[cfg(all(feature = "test-util", feature = "internode-transport"))]
     pub mod test_util {
         /// Build a remote disk using a controlled transport and no health monitor.

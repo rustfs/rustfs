@@ -1007,6 +1007,65 @@ fn prepare_msgpack_send_policy_with_gates(
     }
 }
 
+pub(crate) fn peer_authenticated_boot_epoch_for_addr(addr: &str) -> Option<Uuid> {
+    let uri = addr.parse::<Uri>().ok()?;
+    let audience = uri
+        .authority()
+        .and_then(|authority| normalize_tonic_rpc_audience(authority.as_str()).ok())?;
+    PEER_REPLAY_STATES
+        .lock()
+        .ok()
+        .and_then(|states| states.replay.get(&audience).and_then(|state| state.boot_epoch))
+}
+
+#[cfg(test)]
+pub(crate) fn set_peer_authenticated_boot_epoch_for_addr_for_test(addr: &str, boot_epoch: Option<Uuid>) {
+    let Ok(uri) = addr.parse::<Uri>() else {
+        return;
+    };
+    let Some(Ok(audience)) = uri
+        .authority()
+        .map(|authority| normalize_tonic_rpc_audience(authority.as_str()))
+    else {
+        return;
+    };
+    let previous = if let Ok(mut states) = PEER_REPLAY_STATES.lock() {
+        let entry = states.replay.entry(audience.clone()).or_default();
+        let prev = entry.boot_epoch;
+        entry.boot_epoch = boot_epoch;
+        prev
+    } else {
+        None
+    };
+    if let (Some(old_epoch), Some(new_epoch)) = (previous, boot_epoch)
+        && old_epoch != new_epoch
+    {
+        super::internode_data_transport::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ForceBootEpochProbe;
+
+/// Actively probe a peer's cryptographically authenticated boot epoch via a signed v2 gRPC `Ping`
+/// with a fresh challenge nonce (bypassing any stale v3 replay-scope epoch so a restarted peer can
+/// answer the challenge and prove its new boot epoch).
+pub(crate) async fn probe_authenticated_peer_boot_epoch_for_addr(addr: &str, timeout: Duration) -> Option<Uuid> {
+    let probe = async {
+        let mut client = node_service_time_out_client(addr, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
+            .await
+            .ok()?;
+        let mut request = tonic::Request::new(rustfs_protos::proto_gen::node_service::PingRequest {
+            version: 1,
+            body: bytes::Bytes::new(),
+        });
+        request.extensions_mut().insert(ForceBootEpochProbe);
+        let _ = client.ping(request).await;
+        peer_authenticated_boot_epoch_for_addr(addr)
+    };
+    tokio::time::timeout(timeout, probe).await.ok().flatten()
+}
+
 pub(crate) fn clear_peer_replay_state_for_addr(addr: &str) -> std::io::Result<()> {
     let uri = addr
         .parse::<Uri>()
@@ -1048,6 +1107,7 @@ fn apply_peer_capabilities_response(
     );
 }
 
+#[cfg(test)]
 fn apply_peer_capabilities_response_for_connection(
     audience: String,
     sent_state: PeerReplayStateSnapshot,
@@ -1055,17 +1115,36 @@ fn apply_peer_capabilities_response_for_connection(
     msgpack_response: Option<std::io::Result<AuthenticatedPeerMsgpackCapabilities>>,
     current_connection: Option<GrpcConnectionSnapshot>,
 ) {
+    apply_peer_capabilities_response_for_connection_inner(
+        audience,
+        sent_state,
+        replay_response,
+        msgpack_response,
+        current_connection,
+        false,
+    );
+}
+
+fn apply_peer_capabilities_response_for_connection_inner(
+    audience: String,
+    sent_state: PeerReplayStateSnapshot,
+    replay_response: std::io::Result<AuthenticatedPeerReplayCapabilities>,
+    msgpack_response: Option<std::io::Result<AuthenticatedPeerMsgpackCapabilities>>,
+    current_connection: Option<GrpcConnectionSnapshot>,
+    force_boot_epoch_update: bool,
+) {
+    let mut changed_boot_epoch: Option<(Uuid, Uuid)> = None;
     if let Ok(mut states) = PEER_REPLAY_STATES.lock() {
         let current_snapshot = states.snapshot(&audience, sent_state.connection);
         let current_state = current_snapshot.replay;
         let mut next_state = current_state;
         if let Ok(response) = &replay_response
-            && sent_state.replay.boot_epoch == current_state.boot_epoch
+            && (force_boot_epoch_update || sent_state.replay.boot_epoch == current_state.boot_epoch)
         {
             next_state.boot_epoch = Some(response.boot_epoch);
         }
 
-        if sent_state.replay.boot_epoch == current_state.boot_epoch {
+        if force_boot_epoch_update || sent_state.replay.boot_epoch == current_state.boot_epoch {
             let response_capability = replay_response
                 .as_ref()
                 .ok()
@@ -1106,6 +1185,9 @@ fn apply_peer_capabilities_response_for_connection(
             if current_state.boot_epoch != next_state.boot_epoch {
                 states.msgpack_by_channel.remove(&audience);
                 states.rename_batch_rejections.remove(&audience);
+                if let (Some(old_epoch), Some(new_epoch)) = (current_state.boot_epoch, next_state.boot_epoch) {
+                    changed_boot_epoch = Some((old_epoch, new_epoch));
+                }
             }
             if next_state.cache_capability == Some(PeerReplayCapability::Revoked) {
                 states.rename_batch_rejections.remove(&audience);
@@ -1133,7 +1215,10 @@ fn apply_peer_capabilities_response_for_connection(
                 }
             }
         }
-        states.replay.insert(audience, next_state);
+        states.replay.insert(audience.clone(), next_state);
+    }
+    if let Some((old_epoch, new_epoch)) = changed_boot_epoch {
+        super::internode_data_transport::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
     }
 }
 
@@ -1179,6 +1264,7 @@ where
                 == Some(RPC_AUTH_VERSION_V2)
         });
         let challenge = authenticated.then(Uuid::new_v4);
+        let force_boot_epoch_probe = request.extensions().get::<ForceBootEpochProbe>().is_some();
         let sent_state = request
             .extensions()
             .get::<PeerReplayStateSnapshot>()
@@ -1210,14 +1296,16 @@ where
                         .expect("static msgpack capability must be a valid header value"),
                 );
             }
-            if let (Some(boot_epoch), Some(timestamp), Some(content_sha256)) = (
-                sent_state.replay.boot_epoch,
-                request.headers().get(TIMESTAMP_HEADER).and_then(|value| value.to_str().ok()),
-                request
-                    .headers()
-                    .get(RPC_CONTENT_SHA256_HEADER)
-                    .and_then(|value| value.to_str().ok()),
-            ) {
+            if !force_boot_epoch_probe
+                && let (Some(boot_epoch), Some(timestamp), Some(content_sha256)) = (
+                    sent_state.replay.boot_epoch,
+                    request.headers().get(TIMESTAMP_HEADER).and_then(|value| value.to_str().ok()),
+                    request
+                        .headers()
+                        .get(RPC_CONTENT_SHA256_HEADER)
+                        .and_then(|value| value.to_str().ok()),
+                )
+            {
                 match rpc_background_admission(request.headers()).and_then(|background| {
                     gen_tonic_replay_scope_headers_with_admission(
                         audience,
@@ -1305,12 +1393,13 @@ where
                 } else {
                     None
                 };
-                apply_peer_capabilities_response_for_connection(
+                apply_peer_capabilities_response_for_connection_inner(
                     audience,
                     sent_state,
                     response_state,
                     msgpack_response,
                     current_connection,
+                    force_boot_epoch_probe,
                 );
                 if let Some((audience, connection, boot_epoch)) = rejection {
                     remember_rename_batch_rejection(audience, connection, boot_epoch);
