@@ -338,17 +338,19 @@ fn encode_list_versions_value_owned(value: String, encoding_type: Option<&Encodi
 }
 
 fn encode_list_objects_v2_value_owned(value: String, encoding_type: Option<&EncodingType>) -> String {
-    if encoding_type == Some(&EncodingType::URL) {
-        if value.split('/').all(|part| matches!(encode(part), Cow::Borrowed(_))) {
-            return value;
-        }
-        value
-            .split('/')
-            .map(|part| encode(part).into_owned())
-            .collect::<Vec<_>>()
-            .join("/")
-    } else {
-        value
+    if encoding_type != Some(&EncodingType::URL) {
+        return value;
+    }
+    // ListObjectsV2 preserves path separators and RFC 3986 unreserved characters.
+    const ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'/')
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    match Cow::from(percent_encoding::utf8_percent_encode(&value, ENCODE_SET)) {
+        Cow::Borrowed(_) => value,
+        Cow::Owned(encoded) => encoded,
     }
 }
 
