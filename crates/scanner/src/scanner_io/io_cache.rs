@@ -2157,7 +2157,7 @@ impl ScannerIOCache for SetDisks {
                                 )
                                 .await
                             {
-                                Ok(()) => true,
+                                Ok(_) => true,
                                 Err(e) => {
                                     if scanner_bucket_generation_is_retired(
                                         &store_clone_clone,

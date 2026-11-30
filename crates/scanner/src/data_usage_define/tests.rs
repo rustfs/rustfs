@@ -3104,7 +3104,7 @@ async fn test_retry_save_op_does_not_retry_namespace_lock_errors() {
         let attempts = attempts_clone.clone();
         async move {
             attempts.fetch_add(1, Ordering::SeqCst);
-            Err(StorageError::NamespaceLockQuorumUnavailable {
+            Err::<(), _>(StorageError::NamespaceLockQuorumUnavailable {
                 mode: "write",
                 bucket: RUSTFS_META_BUCKET.to_string(),
                 object: "buckets/.usage-cache.bin".to_string(),

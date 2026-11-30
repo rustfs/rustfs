@@ -86,6 +86,10 @@ pub(crate) enum DataUsageCacheRevision {
 }
 
 impl DataUsageCacheRevision {
+    fn from_etag(etag: Option<String>) -> Option<Self> {
+        etag.filter(|etag| !etag.is_empty()).map(Self::Etag)
+    }
+
     pub(crate) fn preconditions(&self) -> HTTPPreconditions {
         match self {
             Self::Missing => HTTPPreconditions {
@@ -183,11 +187,7 @@ pub(crate) async fn read_config_revision<S: ScannerObjectIO>(store: Arc<S>, path
         read,
     );
     match read.await {
-        Ok(reader) => reader
-            .object_info
-            .etag
-            .filter(|etag| !etag.is_empty())
-            .map(DataUsageCacheRevision::Etag)
+        Ok(reader) => DataUsageCacheRevision::from_etag(reader.object_info.etag)
             .ok_or_else(|| StorageError::other(format!("scanner config object {path} has no ETag"))),
         Err(
             Error::ConfigNotFound

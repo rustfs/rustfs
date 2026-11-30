@@ -106,14 +106,17 @@ where
             context.ctx.clone(),
         )
         .await;
-    if let Err(error) = checkpoint_save {
-        record_checkpoint_save_failure(cache_name, checkpoint, &error);
-        return if matches!(error, StorageError::PreconditionFailed) {
-            ScannerCheckpointPersistResult::RetryBucket(error)
-        } else {
-            ScannerCheckpointPersistResult::Skipped
-        };
-    }
+    let next_revisions = match checkpoint_save {
+        Ok(revisions) => revisions,
+        Err(error) => {
+            record_checkpoint_save_failure(cache_name, checkpoint, &error);
+            return if matches!(error, StorageError::PreconditionFailed) {
+                ScannerCheckpointPersistResult::RetryBucket(error)
+            } else {
+                ScannerCheckpointPersistResult::Skipped
+            };
+        }
+    };
 
     if crate::remote_scanner::validate_remote_scanner_request_fence_with_store(context.cycle, context.leader_epoch, fence_store)
         .await
@@ -125,39 +128,34 @@ where
         return ScannerCheckpointPersistResult::FenceChanged;
     }
 
-    match crate::storage_api::ecstore_with_background_disk_io(
+    let Some(mut next_revisions) = next_revisions else {
+        // The previous token was consumed. A fresh lookup could observe
+        // another writer's checkpoint and give its revision to this walk.
+        let error = StorageError::other("scanner checkpoint commit did not confirm a primary revision");
+        record_checkpoint_save_failure(cache_name, checkpoint, &error);
+        return ScannerCheckpointPersistResult::RetryBucket(error);
+    };
+    crate::storage_api::ecstore_with_background_disk_io(
         context.ctx.clone(),
-        DataUsageCache::read_revisions(store, cache_name),
+        next_revisions.refresh_unknown_backup(store, cache_name),
     )
-    .await
-    {
-        Ok(next_revisions) => {
-            *revisions = next_revisions;
-            if let Some(source) = checkpoint.info.source {
-                let saved = checkpoint.info.scan_checkpoint.as_ref().map(|cursor| {
-                    rustfs_scanner_metrics::metrics::ScannerCheckpointReport {
-                        version: cursor.version,
-                        resume_after: cursor.resume_after.clone(),
-                        reason: cursor.reason.as_str().to_string(),
-                        last_event: "saved".to_string(),
-                    }
+    .await;
+    *revisions = next_revisions;
+    if let Some(source) = checkpoint.info.source {
+        let saved =
+            checkpoint
+                .info
+                .scan_checkpoint
+                .as_ref()
+                .map(|cursor| rustfs_scanner_metrics::metrics::ScannerCheckpointReport {
+                    version: cursor.version,
+                    resume_after: cursor.resume_after.clone(),
+                    reason: cursor.reason.as_str().to_string(),
+                    last_event: "saved".to_string(),
                 });
-                global_metrics().record_scanner_checkpoint_saved(
-                    source.pool_index,
-                    source.set_index,
-                    &checkpoint.info.name,
-                    saved,
-                );
-            }
-            ScannerCheckpointPersistResult::Saved
-        }
-        Err(error) => {
-            // A successful PUT consumed the old CAS revision. Reload the bucket
-            // before another write instead of rebasing this scan over a newer writer.
-            record_checkpoint_save_failure(cache_name, checkpoint, &error);
-            ScannerCheckpointPersistResult::RetryBucket(error)
-        }
+        global_metrics().record_scanner_checkpoint_saved(source.pool_index, source.set_index, &checkpoint.info.name, saved);
     }
+    ScannerCheckpointPersistResult::Saved
 }
 
 fn record_checkpoint_save_failure(cache_name: &str, checkpoint: &DataUsageCache, error: &StorageError) {
@@ -1559,7 +1557,7 @@ pub(super) async fn persist_scanner_service_ledger(
         )
         .await
     {
-        Ok(()) => true,
+        Ok(_) => true,
         Err(error) => {
             log_skipped("service_order_save_failed", &error);
             false
