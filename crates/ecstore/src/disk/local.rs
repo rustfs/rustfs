@@ -10305,7 +10305,14 @@ impl LocalDisk {
 
                 if fi.deleted && force_del_marker {
                     return self
-                        .write_missing_delete_marker(volume, path, fi, file_path.as_path(), &opts, namespace_owner.clone())
+                        .write_missing_delete_markers(
+                            volume,
+                            path,
+                            std::slice::from_ref(&fi),
+                            file_path.as_path(),
+                            &opts,
+                            namespace_owner.clone(),
+                        )
                         .await;
                 }
 
@@ -11954,11 +11961,11 @@ impl LocalDisk {
         Ok((bytes, modtime))
     }
 
-    async fn write_missing_delete_marker(
+    async fn write_missing_delete_markers(
         &self,
         volume: &str,
         path: &str,
-        fi: FileInfo,
+        markers: &[FileInfo],
         object_dir: &Path,
         opts: &DeleteOptions,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
@@ -11974,6 +11981,9 @@ impl LocalDisk {
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(to_file_error(err).into()),
         }
+        for marker in markers {
+            marker.validate_for_metadata_read()?;
+        }
         let mut recovery_target = None;
         if let Some(rollback_dir) = rollback_dir {
             if opts.recoverable_delete {
@@ -11982,7 +11992,7 @@ impl LocalDisk {
                         volume,
                         path,
                         None,
-                        std::slice::from_ref(&fi),
+                        markers,
                         None,
                         delete_recovery::DeletePreparationContext {
                             transaction: rollback_dir,
@@ -12004,23 +12014,32 @@ impl LocalDisk {
                 .await?;
             }
         }
-        let committed = if let Some(target) = recovery_target {
-            async {
-                fi.validate_for_metadata_read()?;
-                self.write_all_meta_with_namespace_owner(
-                    volume,
-                    &format!("{path}/{STORAGE_FORMAT_FILE}"),
-                    target.into(),
-                    true,
-                    namespace_owner.clone(),
-                )
-                .await
-            }
+        let committed = async {
+            let target = match (recovery_target, markers) {
+                (Some(target), _) => target,
+                (None, [marker]) => {
+                    return self
+                        .write_metadata_with_namespace_owner(volume, path, marker.clone(), namespace_owner.clone())
+                        .await;
+                }
+                (None, _) => {
+                    let mut meta = FileMeta::new();
+                    for marker in markers {
+                        meta.add_version(marker.clone())?;
+                    }
+                    meta.marshal_msg()?
+                }
+            };
+            self.write_all_meta_with_namespace_owner(
+                volume,
+                &format!("{path}/{STORAGE_FORMAT_FILE}"),
+                target.into(),
+                true,
+                namespace_owner.clone(),
+            )
             .await
-        } else {
-            self.write_metadata_with_namespace_owner(volume, path, fi, namespace_owner.clone())
-                .await
-        };
+        }
+        .await;
         if let Err(err) = committed {
             if let Some(rollback_dir) = rollback_dir
                 && let Err(restore_err) = restore_delete_rollback_with_namespace_owner(
@@ -12139,11 +12158,12 @@ impl LocalDisk {
                     .await;
                 // `deleted` alone can be an explicit marker purge; only
                 // `mark_deleted` may create metadata that was not present.
-                let Some(delete_marker) = fis.iter().find(|fi| fi.deleted && fi.mark_deleted).cloned() else {
+                let markers: Vec<_> = fis.iter().filter(|fi| fi.deleted && fi.mark_deleted).cloned().collect();
+                if markers.is_empty() {
                     return Err(DiskError::FileNotFound);
-                };
+                }
                 return self
-                    .write_missing_delete_marker(volume, path, delete_marker, object_dir, opts, namespace_owner.clone())
+                    .write_missing_delete_markers(volume, path, &markers, object_dir, opts, namespace_owner.clone())
                     .await;
             }
             Err(err) => return Err(err),
