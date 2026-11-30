@@ -14604,7 +14604,7 @@ fn assert_object_mutation_reserved_prefix_sources(delete: &str, put: &str, extra
     let restore = include_str!("../app/object/restore.rs");
 
     for (source, signature, delegate) in [
-        (put, "fn execute_put_object_owned(", "self.execute_put_object_inner(envelope, input)"),
+        (put, "fn execute_put_object(", "self.execute_put_object_inner(envelope, input)"),
         (
             put,
             "fn execute_put_object_inner(",
@@ -16943,7 +16943,7 @@ fn put_object_reserved_prefix_guard_rejects_broken_native_delegation() {
             format!("missing or out-of-order object mutation guard: {from}")
         } else {
             let signature = match surface {
-                "put" => "fn execute_put_object_owned(",
+                "put" => "fn execute_put_object(",
                 _ => "fn execute_put_object_extract_owned(",
             };
             format!("{signature} must call its guarded implementation")

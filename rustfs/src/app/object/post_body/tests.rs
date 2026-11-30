@@ -1403,7 +1403,7 @@ fn post_staging_corruption_does_not_publish_or_replace_an_object() {
                         content_length: Some(length),
                         ..Default::default()
                     };
-                    let result = Box::pin(usecase.execute_put_object_owned(envelope, input)).await;
+                    let result = Box::pin(usecase.execute_put_object(envelope, input)).await;
                     if corrupt {
                         let Err(error) = result else { panic!("corrupted replay succeeded") };
                         assert_eq!(error.code(), &S3ErrorCode::InternalError);

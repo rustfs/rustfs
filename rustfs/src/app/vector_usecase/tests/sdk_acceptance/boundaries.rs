@@ -136,8 +136,7 @@ async fn boundary_case(case: BoundaryCase) {
                 MetadataConfiguration::builder()
                     .non_filterable_metadata_keys("private")
                     .non_filterable_metadata_keys("秘密")
-                    .build()
-                    .unwrap(),
+                    .build(),
             )
             .send()
             .await

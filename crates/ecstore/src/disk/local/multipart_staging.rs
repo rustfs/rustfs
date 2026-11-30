@@ -375,6 +375,7 @@ impl LocalDisk {
         super::multipart_source_state::has_clean_active_multipart_source(&source, part_number)
     }
 
+    #[cfg(test)]
     pub(crate) fn has_active_multipart_source_matching(
         &self,
         upload_path: &str,
@@ -386,6 +387,25 @@ impl LocalDisk {
             return false;
         };
         super::multipart_source_state::has_active_multipart_source_matching(&source, expected_data_dir, expected_mod_time)
+    }
+
+    pub(crate) fn check_active_multipart_source_matching_and_clean_part(
+        &self,
+        upload_path: &str,
+        expected_data_dir: Option<Uuid>,
+        expected_mod_time: Option<time::OffsetDateTime>,
+        part_number: usize,
+    ) -> (bool, bool) {
+        let root = upload_scope_root(upload_path, false);
+        let Ok(source) = self.io_get_object_open_path(RUSTFS_META_MULTIPART_BUCKET, root) else {
+            return (false, false);
+        };
+        super::multipart_source_state::check_active_multipart_source_matching_and_clean_part(
+            &source,
+            expected_data_dir,
+            expected_mod_time,
+            part_number,
+        )
     }
 
     pub(super) fn multipart_source_admission(
@@ -1502,6 +1522,18 @@ mod tests {
         assert!(!disk.has_active_multipart_source_matching(&upload, Some(Uuid::new_v4()), init_fi.mod_time));
         assert!(!disk.has_active_multipart_source_matching(&upload, Some(Uuid::nil()), init_fi.mod_time));
         assert!(!disk.has_active_multipart_source_matching(&upload, Some(data_dir), None));
+        assert_eq!(
+            disk.check_active_multipart_source_matching_and_clean_part(&upload, Some(data_dir), init_fi.mod_time, 1),
+            (true, true)
+        );
+        assert_eq!(
+            disk.check_active_multipart_source_matching_and_clean_part(&upload, Some(data_dir), init_fi.mod_time, 0),
+            (false, false)
+        );
+        assert_eq!(
+            disk.check_active_multipart_source_matching_and_clean_part(&upload, Some(Uuid::new_v4()), init_fi.mod_time, 1),
+            (false, false)
+        );
 
         let read_fi = disk
             .read_version("", RUSTFS_META_MULTIPART_BUCKET, &upload, "", &ReadOptions::default())
@@ -1584,6 +1616,16 @@ mod tests {
         assert!(
             !disk.has_clean_active_multipart_source(&destination2, true),
             "in-flight part 2 must report not clean for part 2"
+        );
+        assert_eq!(
+            disk.check_active_multipart_source_matching_and_clean_part(&upload, Some(data_dir), init_fi.mod_time, 1),
+            (true, true),
+            "settled part 1 must report (head_matched=true, part_clean=true) while part 2 is in-flight"
+        );
+        assert_eq!(
+            disk.check_active_multipart_source_matching_and_clean_part(&upload, Some(data_dir), init_fi.mod_time, 2),
+            (true, false),
+            "unsettled part 2 must report (head_matched=true, part_clean=false)"
         );
         for non_canonical in [
             format!("{upload}/{data_dir}/part.0"),

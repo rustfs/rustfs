@@ -343,7 +343,16 @@ impl FastObjectLockManager {
 
     /// Return aggregate live holder and waiter counts without collecting lock names.
     pub fn current_lock_counts(&self) -> (u64, u64) {
-        self.shards.iter().map(|shard| shard.current_lock_counts()).fold(
+        self.count_locks(None)
+    }
+
+    /// Return live holder and waiter counts for namespace keys in `bucket`.
+    pub fn current_lock_counts_for_bucket(&self, bucket: &str) -> (u64, u64) {
+        self.count_locks(Some(bucket))
+    }
+
+    fn count_locks(&self, bucket: Option<&str>) -> (u64, u64) {
+        self.shards.iter().map(|shard| shard.current_lock_counts(bucket)).fold(
             (0, 0),
             |(holders, waiters), (shard_holders, shard_waiters)| {
                 (holders.saturating_add(shard_holders), waiters.saturating_add(shard_waiters))

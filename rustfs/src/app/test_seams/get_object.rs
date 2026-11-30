@@ -65,11 +65,11 @@ pub(crate) async fn read_get_body(body: GetObjectBody) -> bytes::Bytes {
     collected.to_bytes()
 }
 
-/// Calls `DefaultObjectUsecase::execute_get_object_fields` with owned inputs.
+/// Calls `DefaultObjectUsecase::execute_get_object` with owned inputs.
 pub(crate) async fn get_object_fields(
     usecase: &DefaultObjectUsecase,
     envelope: crate::app::RequestEnvelope,
     input: crate::app::object_usecase::GetObjectFields,
 ) -> rustfs_s3_types::S3Result<crate::app::Answered<crate::app::object_usecase::GetObjectOutputFacts>> {
-    usecase.execute_get_object_fields(envelope, input).await
+    usecase.execute_get_object(envelope, input).await
 }
