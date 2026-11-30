@@ -78,6 +78,7 @@ use crate::metrics::collectors::{
     collect_resource_metrics,
     collect_scanner_runtime_metrics,
     collect_tier_request_metrics,
+    collect_tier_usage_metrics,
 };
 use crate::metrics::config::{
     DEFAULT_AUDIT_METRICS_INTERVAL, DEFAULT_BUCKET_METRICS_INTERVAL, DEFAULT_BUCKET_REPLICATION_BANDWIDTH_METRICS_INTERVAL,
@@ -140,10 +141,10 @@ use crate::metrics::schema::system_process::{PROCESS_EXECUTABLE_NAME_LABEL, PROC
 use crate::metrics::stats_collector::{
     ProcessMetricBundle, collect_api_request_stats, collect_bucket_replication_bandwidth_stats,
     collect_bucket_replication_stats_bundle, collect_bucket_stats, collect_cluster_config_stats,
-    collect_cluster_storage_snapshot, collect_cluster_usage_metric_stats, collect_compression_cluster_stats,
-    collect_disk_and_system_drive_runtime_stats, collect_host_network_stats, collect_iam_stats, collect_ilm_runtime_metric_stats,
-    collect_internode_network_stats, collect_on_demand_migration_backfill_stats, collect_on_demand_migration_stats,
-    collect_process_metric_bundle_with, collect_replication_stats, collect_scanner_runtime_metric_stats,
+    collect_cluster_storage_snapshot, collect_compression_cluster_stats, collect_disk_and_system_drive_runtime_stats,
+    collect_host_network_stats, collect_iam_stats, collect_ilm_runtime_metric_stats, collect_internode_network_stats,
+    collect_on_demand_migration_backfill_stats, collect_on_demand_migration_stats, collect_process_metric_bundle_with,
+    collect_replication_stats, collect_scanner_runtime_metric_stats, collect_supplementary_usage_metric_stats,
     collect_system_cpu_and_memory_stats_with, collect_tier_request_metric_stats,
 };
 use crate::metrics::storage_snapshot::StorageSnapshotMetrics;
@@ -1614,6 +1615,7 @@ pub fn init_metrics_runtime(token: CancellationToken) {
         let tombstone_cycles = config.replication_bandwidth_zero_tombstone_cycles;
         let mut has_seen_bucket_usage_snapshot = false;
         let mut bucket_usage_snapshot = bucket_metrics_snapshot(cluster_interval);
+        let mut tier_usage_snapshot = bucket_metrics_snapshot(cluster_interval);
         let mut prev_bucket_usage_keys: HashSet<BucketKey> = HashSet::new();
         let mut bucket_usage_zero_tombstones: HashMap<BucketKey, u8> = HashMap::new();
         let mut prev_bucket_usage_object_size_keys: HashSet<BucketRangeKey> = HashSet::new();
@@ -1640,7 +1642,8 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                             }
 
                             let usage_collection_started = std::time::Instant::now();
-                            if let Some((cluster_usage, bucket_usage)) = collect_cluster_usage_metric_stats().await {
+                            let (cluster_bucket_usage, tier_usage) = collect_supplementary_usage_metric_stats().await;
+                            if let Some((cluster_usage, bucket_usage)) = cluster_bucket_usage {
                                 let mut usage_metrics = collect_cluster_usage_metrics(&cluster_usage);
                                 usage_metrics.extend(collect_bucket_usage_metrics(&bucket_usage));
                                 update_series_zero_tombstones(
@@ -1679,6 +1682,11 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                                 && let Err(error) = bucket_usage_snapshot.replace_collected(usage_metrics, usage_collection_started)
                             {
                                 error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "supplementary_cluster_stats", result = "invalid_bucket_snapshot", error = %error, "bucket usage metrics snapshot rejected");
+                            }
+
+                            let tier_metrics = tier_usage.as_ref().map(collect_tier_usage_metrics).unwrap_or_default();
+                            if let Err(error) = tier_usage_snapshot.replace_collected(tier_metrics, usage_collection_started) {
+                                error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "supplementary_cluster_stats", result = "invalid_tier_snapshot", error = %error, "tier usage metrics snapshot rejected");
                             }
 
                             if !metrics.is_empty() {

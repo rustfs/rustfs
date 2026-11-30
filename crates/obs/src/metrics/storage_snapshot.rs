@@ -472,6 +472,187 @@ mod tests {
     }
 
     #[test]
+    fn actual_sdk_exports_tier_inventory_and_transitions_without_fabricating_zeros() {
+        use crate::metrics::collectors::{
+            TierInventoryEntry, TierTransitionLast24hEntry, TierUsageSnapshot, collect_tier_usage_metrics,
+        };
+
+        let (provider, exporter, mut snapshot) = setup_unscoped();
+
+        let extract_tier_points = |points: &[ExportedPoint], metric_name: &str| {
+            let mut entries = points
+                .iter()
+                .filter(|point| point.name == metric_name)
+                .map(|point| {
+                    let tier = point
+                        .attributes
+                        .iter()
+                        .find(|attr| attr.key.as_str() == "tier")
+                        .expect("tier metric must carry tier attribute")
+                        .value
+                        .to_string();
+                    let tier_type = point
+                        .attributes
+                        .iter()
+                        .find(|attr| attr.key.as_str() == "tier_type")
+                        .expect("tier metric must carry tier_type attribute")
+                        .value
+                        .to_string();
+                    (tier, tier_type, point.value)
+                })
+                .collect::<Vec<_>>();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+
+        // 1. Accounted snapshot with two configured remote tiers.
+        let initial = TierUsageSnapshot {
+            inventory_accounted: true,
+            inventory: vec![
+                TierInventoryEntry {
+                    tier: "ARCHIVE".into(),
+                    tier_type: "s3".into(),
+                    total_bytes: 8192,
+                    objects_count: 4,
+                    versions_count: 6,
+                },
+                TierInventoryEntry {
+                    tier: "COLD".into(),
+                    tier_type: "rustfs".into(),
+                    total_bytes: 4096,
+                    objects_count: 2,
+                    versions_count: 3,
+                },
+            ],
+            transitions_last24h: vec![
+                TierTransitionLast24hEntry {
+                    tier: "ARCHIVE".into(),
+                    tier_type: "s3".into(),
+                    total_bytes: 2048,
+                    objects_count: 1,
+                },
+                TierTransitionLast24hEntry {
+                    tier: "COLD".into(),
+                    tier_type: "rustfs".into(),
+                    total_bytes: 0,
+                    objects_count: 0,
+                },
+            ],
+        };
+        snapshot
+            .replace(collect_tier_usage_metrics(&initial))
+            .expect("publish initial tier snapshot");
+        let points = flush(&provider, &exporter);
+        assert_eq!(
+            points
+                .iter()
+                .find(|point| point.name == "rustfs_tier_inventory_accounted")
+                .expect("accounted gauge must be exported")
+                .value,
+            1.0
+        );
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_inventory_bytes"),
+            vec![
+                ("ARCHIVE".into(), "s3".into(), 8192.0),
+                ("COLD".into(), "rustfs".into(), 4096.0),
+            ]
+        );
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_inventory_objects_count"),
+            vec![("ARCHIVE".into(), "s3".into(), 4.0), ("COLD".into(), "rustfs".into(), 2.0),]
+        );
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_inventory_versions_count"),
+            vec![("ARCHIVE".into(), "s3".into(), 6.0), ("COLD".into(), "rustfs".into(), 3.0),]
+        );
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_transitions_last24h_bytes"),
+            vec![("ARCHIVE".into(), "s3".into(), 2048.0), ("COLD".into(), "rustfs".into(), 0.0),]
+        );
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_transitions_last24h_objects_count"),
+            vec![("ARCHIVE".into(), "s3".into(), 1.0), ("COLD".into(), "rustfs".into(), 0.0),]
+        );
+
+        // 2. Removing COLD and decreasing ARCHIVE inventory stops exporting COLD immediately.
+        let decreased = TierUsageSnapshot {
+            inventory_accounted: true,
+            inventory: vec![TierInventoryEntry {
+                tier: "ARCHIVE".into(),
+                tier_type: "s3".into(),
+                total_bytes: 1024,
+                objects_count: 1,
+                versions_count: 1,
+            }],
+            transitions_last24h: vec![TierTransitionLast24hEntry {
+                tier: "ARCHIVE".into(),
+                tier_type: "s3".into(),
+                total_bytes: 1024,
+                objects_count: 1,
+            }],
+        };
+        snapshot
+            .replace(collect_tier_usage_metrics(&decreased))
+            .expect("publish decreased tier snapshot");
+        let points = flush(&provider, &exporter);
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_inventory_bytes"),
+            vec![("ARCHIVE".into(), "s3".into(), 1024.0)]
+        );
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_transitions_last24h_bytes"),
+            vec![("ARCHIVE".into(), "s3".into(), 1024.0)]
+        );
+
+        // 3. Becoming unaccounted flips accounted to 0 and withdraws inventory gauges without emitting zeros.
+        let unaccounted = TierUsageSnapshot {
+            inventory_accounted: false,
+            inventory: Vec::new(),
+            transitions_last24h: vec![TierTransitionLast24hEntry {
+                tier: "ARCHIVE".into(),
+                tier_type: "s3".into(),
+                total_bytes: 512,
+                objects_count: 1,
+            }],
+        };
+        snapshot
+            .replace(collect_tier_usage_metrics(&unaccounted))
+            .expect("publish unaccounted tier snapshot");
+        let points = flush(&provider, &exporter);
+        assert_eq!(
+            points
+                .iter()
+                .find(|point| point.name == "rustfs_tier_inventory_accounted")
+                .expect("accounted gauge must stay exported with value 0")
+                .value,
+            0.0
+        );
+        for metric_name in [
+            "rustfs_tier_inventory_bytes",
+            "rustfs_tier_inventory_objects_count",
+            "rustfs_tier_inventory_versions_count",
+        ] {
+            assert!(
+                extract_tier_points(&points, metric_name).is_empty(),
+                "{metric_name} must be withdrawn when inventory is unaccounted"
+            );
+        }
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_transitions_last24h_bytes"),
+            vec![("ARCHIVE".into(), "s3".into(), 512.0)]
+        );
+
+        // 4. Removing the last configured tier withdraws all tier gauges cleanly.
+        snapshot
+            .replace(Vec::new())
+            .expect("clear tier snapshot when no remote tiers remain");
+        assert!(flush(&provider, &exporter).is_empty());
+
+        provider.shutdown().expect("shut down tier usage test provider");
+    }
+
+    #[test]
     fn failed_or_stalled_collection_cannot_refresh_last_success_or_export_old_points() {
         let (provider, exporter, mut snapshot) = setup();
         snapshot
