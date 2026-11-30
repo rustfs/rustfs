@@ -2218,6 +2218,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_single_pool_non_elected_follower_converges_without_latching_write_gate() {
+        let deployment_id = Uuid::new_v4();
+        let pool0 = Arc::new(StartupPoolMetaStorage::new(Vec::new()));
+        let pools = vec![pool0.clone()];
+        let mut elected = PoolMetaWriteState::for_startup_with_pool_bootstrap_authorities(
+            deployment_id,
+            vec![PoolMetaBootstrapAuthority::Fresh],
+            true,
+        );
+        let mut follower = PoolMetaWriteState::for_startup_with_pool_bootstrap_authorities(
+            deployment_id,
+            vec![PoolMetaBootstrapAuthority::None],
+            false,
+        );
+        assert!(!follower.bootstrap_identity_proven());
+
+        // Stage 1: before the elected writer mints a pending identity, the
+        // non-elected follower waits without writing or latching write_blocked.
+        establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut follower, false)
+            .await
+            .expect("single-pool follower writes no identity before bootstrap");
+        let err = load_pool_meta_for_startup(pools.clone(), &mut follower)
+            .await
+            .expect_err("follower waits for elected writer to establish cluster identity");
+        assert!(
+            err.to_string()
+                .contains("waiting for the elected writer to establish the cluster identity"),
+            "{err}"
+        );
+        follower
+            .ensure_write_safe("single-pool follower before identity")
+            .expect("waiting for initial identity must not latch the write gate");
+        assert_eq!(pool0.identity_write_attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(pool0.pool_meta_write_attempts.load(Ordering::SeqCst), 0);
+
+        // Stage 2: elected writer mints the nonce-bound pending identity, but
+        // has not yet published pool.bin; follower still waits unlatched.
+        establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut elected, true)
+            .await
+            .expect("elected writer mints single-pool pending identity");
+        let minted_writes = pool0.identity_write_attempts.load(Ordering::SeqCst);
+        assert_eq!(minted_writes, 1);
+        establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut follower, false)
+            .await
+            .expect("single-pool follower does not overwrite pending identity");
+        assert_eq!(pool0.identity_write_attempts.load(Ordering::SeqCst), minted_writes);
+        let err = load_pool_meta_for_startup(pools.clone(), &mut follower)
+            .await
+            .expect_err("follower waits for elected writer to publish pool.bin");
+        assert!(
+            err.to_string()
+                .contains("waiting for the elected writer to publish the initial pool.bin"),
+            "{err}"
+        );
+        follower
+            .ensure_write_safe("single-pool follower during pending identity")
+            .expect("waiting for initial pool.bin must not latch the write gate");
+        assert_eq!(pool0.pool_meta_write_attempts.load(Ordering::SeqCst), 0);
+
+        // Stage 3: elected writer commits V3 pool.bin and initialized identity;
+        // the same follower converges to write-ready with zero writes.
+        let (_, replica_state) = load_pool_meta_for_startup(pools.clone(), &mut elected)
+            .await
+            .expect("elected writer loads proven single-pool bootstrap");
+        persist_pool_meta_for_startup_if_safe(&init_test_pool_meta(None), pools.clone(), replica_state, &mut elected, true, true)
+            .await
+            .expect("elected writer commits V3 pool.bin and initialized identity");
+        let committed_identity_writes = pool0.identity_write_attempts.load(Ordering::SeqCst);
+        let committed_meta_writes = pool0.pool_meta_write_attempts.load(Ordering::SeqCst);
+
+        establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut follower, false)
+            .await
+            .expect("converged follower leaves initialized identity untouched");
+        load_pool_meta_for_startup(pools.clone(), &mut follower)
+            .await
+            .expect("published pool.bin admits single-pool follower");
+        complete_pool_meta_for_startup(pools, &mut follower, false, None, async {
+            panic!("converged follower must never execute intent retirement")
+        })
+        .await
+        .expect("converged single-pool follower completes startup read-only");
+        follower
+            .ensure_write_safe("converged single-pool follower")
+            .expect("converged follower remains write-ready");
+        assert_eq!(pool0.identity_write_attempts.load(Ordering::SeqCst), committed_identity_writes);
+        assert_eq!(pool0.pool_meta_write_attempts.load(Ordering::SeqCst), committed_meta_writes);
+    }
+
+    #[tokio::test]
+    async fn test_single_pool_non_elected_follower_escalates_hard_faults_to_latched_recovery() {
+        let deployment_id = Uuid::new_v4();
+        let initialized = initialized_pool_meta_identity_for_test(deployment_id, 1).expect("encode initialized identity");
+        let mut corrupt = pending_pool_meta_identity_for_test(deployment_id, 1, Uuid::new_v4()).expect("encode pending identity");
+        corrupt.truncate(4);
+        corrupt.extend_from_slice(b"corrupt single-pool identity");
+
+        for (label, bad_identity, expected_msg) in [
+            (
+                "initialized_missing_pool_meta",
+                initialized.clone(),
+                "initialized cluster identity exists",
+            ),
+            ("corrupt_identity_missing_pool_meta", corrupt, "corrupt"),
+        ] {
+            let pool0 = Arc::new(StartupPoolMetaStorage::new(Vec::new()));
+            inject_startup_object(&pool0, POOL_META_IDENTITY_NAME, bad_identity);
+            let pools = vec![pool0.clone()];
+            let mut follower = PoolMetaWriteState::for_startup_with_pool_bootstrap_authorities(
+                deployment_id,
+                vec![PoolMetaBootstrapAuthority::None],
+                false,
+            );
+
+            let err = load_pool_meta_for_startup(pools.clone(), &mut follower)
+                .await
+                .expect_err("hard fault on single-pool follower must fail closed");
+            assert!(error_chain_text(&err).contains(expected_msg), "case={label} err={err}");
+            let latch = follower
+                .ensure_write_safe("single-pool follower hard fault")
+                .expect_err("hard fault must latch the write gate");
+            assert_eq!(
+                latch.pool_metadata_failure().expect("typed recovery latch").kind,
+                crate::error::PoolMetadataFailure::RecoveryRequired,
+                "case={label} latch={latch}"
+            );
+
+            // A later healthy snapshot must not silently clear the recovery latch.
+            inject_startup_object(&pool0, POOL_META_IDENTITY_NAME, initialized.clone());
+            inject_startup_object(&pool0, POOL_META_NAME, startup_pool_meta_payload(&init_test_pool_meta(None)));
+            load_pool_meta_for_startup(pools, &mut follower)
+                .await
+                .expect("repaired snapshot remains readable for diagnostics");
+            follower
+                .ensure_write_safe("single-pool follower after later healthy replica")
+                .expect_err("recovery latch must remain active after hard fault");
+            assert_eq!(pool0.identity_write_attempts.load(Ordering::SeqCst), 0);
+            assert_eq!(pool0.pool_meta_write_attempts.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn test_two_pool_bootstrap_rejects_pending_replicas_from_different_bootstraps() {
         let deployment_id = Uuid::new_v4();
         let pool0 = Arc::new(StartupPoolMetaStorage::new(Vec::new()));
