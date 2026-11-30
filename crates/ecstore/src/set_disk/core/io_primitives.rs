@@ -6741,6 +6741,7 @@ impl SetDisks {
         Ok(())
     }
 
+    #[cfg(test)]
     #[tracing::instrument(level = "trace", skip(self, disks, meta), fields(pool_index = self.pool_index, set_index = self.set_index))]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::set_disk) async fn rename_part(
@@ -6754,12 +6755,42 @@ impl SetDisks {
         write_quorum: usize,
         quorum_context: Option<MultipartWriteQuorumContext<'_>>,
     ) -> disk::error::Result<Vec<Option<DiskStore>>> {
+        self.rename_part_with_clean_hint(
+            disks,
+            src_bucket,
+            src_object,
+            dst_bucket,
+            dst_object,
+            meta,
+            write_quorum,
+            quorum_context,
+            false,
+        )
+        .await
+    }
+
+    #[tracing::instrument(level = "trace", skip(self, disks, meta), fields(pool_index = self.pool_index, set_index = self.set_index))]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::set_disk) async fn rename_part_with_clean_hint(
+        &self,
+        disks: &[Option<DiskStore>],
+        src_bucket: &str,
+        src_object: &str,
+        dst_bucket: &str,
+        dst_object: &str,
+        meta: Bytes,
+        write_quorum: usize,
+        quorum_context: Option<MultipartWriteQuorumContext<'_>>,
+        skip_recover_before_rename: bool,
+    ) -> disk::error::Result<Vec<Option<DiskStore>>> {
         let part = ObjectPartInfo::unmarshal(&meta)?;
         let integrity = part.integrity.map(Arc::new);
 
-        let recover_started = rustfs_io_metrics::put_stage_timer();
-        self.recover_part_transaction(dst_object, write_quorum).await?;
-        rustfs_io_metrics::record_put_object_stage_duration_from("rename_part_recover_before", recover_started);
+        if !skip_recover_before_rename {
+            let recover_started = rustfs_io_metrics::put_stage_timer();
+            self.recover_part_transaction(dst_object, write_quorum).await?;
+            rustfs_io_metrics::record_put_object_stage_duration_from("rename_part_recover_before", recover_started);
+        }
 
         let src_bucket: Arc<str> = Arc::from(src_bucket);
         let src_object: Arc<str> = Arc::from(src_object);

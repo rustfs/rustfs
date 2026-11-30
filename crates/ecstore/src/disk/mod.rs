@@ -493,17 +493,23 @@ impl Disk {
         }
     }
 
-    pub(crate) fn has_active_multipart_source_matching(
+    pub(crate) fn check_active_multipart_source_matching_and_clean_part(
         &self,
         upload_path: &str,
         expected_data_dir: Option<Uuid>,
         expected_mod_time: Option<time::OffsetDateTime>,
-    ) -> bool {
+        part_number: usize,
+    ) -> (bool, bool) {
         match self {
-            Self::Local(disk) => disk.has_active_multipart_source_matching(upload_path, expected_data_dir, expected_mod_time),
-            Self::Remote(_) => false,
+            Self::Local(disk) => disk.check_active_multipart_source_matching_and_clean_part(
+                upload_path,
+                expected_data_dir,
+                expected_mod_time,
+                part_number,
+            ),
+            Self::Remote(_) => (false, false),
             #[cfg(feature = "dst")]
-            Self::Sim(_) => false,
+            Self::Sim(_) => (false, false),
         }
     }
 
