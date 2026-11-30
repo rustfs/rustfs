@@ -995,9 +995,9 @@ pub(super) mod tests {
         use sha2::{Digest as _, Sha256};
 
         let (usecase, context, store, _reset) = managed_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
-        let locks_before = managed_lock_counts();
         let context = multipart_context(&context);
         let bucket = context.access.bucket().storage_bucket_id().as_str().to_owned();
+        let locks_before = managed_lock_counts(&bucket);
         let sentinel = format!("{}sentinel.bin", context.access.allowed_prefix());
         usecase
             .managed_create_object(&context, &sentinel, 1, futures::stream::iter([Ok(Bytes::from_static(b"s"))]))
@@ -1091,7 +1091,7 @@ pub(super) mod tests {
                 .await
                 .expect("paused part destination is readable")
         );
-        let mut delete = queued_bucket_delete(Arc::clone(&store), bucket.clone()).await;
+        let mut delete = queued_bucket_delete(Arc::clone(&store), &bucket).await;
         part.abort();
         assert!(part.await.expect_err("part caller cancelled").is_cancelled());
         assert!(
@@ -1123,7 +1123,7 @@ pub(super) mod tests {
         assert_eq!(parts.parts[0].part_num, 1);
         assert_eq!(parts.parts[0].actual_size, 7);
         assert!(parts.parts[0].etag.as_ref().is_some_and(|etag| !etag.is_empty()));
-        wait_for_managed_lock_counts(locks_before).await;
+        wait_for_managed_lock_counts(&bucket, locks_before).await;
     }
 
     use super::*;
@@ -1342,7 +1342,7 @@ pub(super) mod tests {
                 .await
                 .expect("operation lifecycle guard"),
         );
-        let writer = queued_bucket_delete(store.clone(), bucket.clone()).await;
+        let writer = queued_bucket_delete(store.clone(), &bucket).await;
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             match operation {
                 "head" => {
@@ -2144,38 +2144,39 @@ pub(super) mod tests {
         assert_eq!(ApiError::from(error).code.as_str(), "NoSuchKey");
     }
 
-    fn managed_lock_counts() -> (u64, u64) {
+    fn managed_lock_counts(bucket: &str) -> (u64, u64) {
         crate::app::storage_api::test::bootstrap_instance_ctx()
             .lock_manager()
             .as_fast_lock_manager()
             .expect("managed fixture uses the enabled FastLockManager")
-            .current_lock_counts()
+            .current_lock_counts_for_bucket(bucket)
     }
 
-    async fn wait_for_managed_lock_counts(expected: (u64, u64)) {
+    async fn wait_for_managed_lock_counts(bucket: &str, expected: (u64, u64)) {
         tokio::time::timeout(Duration::from_secs(10), async {
-            while managed_lock_counts() != expected {
+            while managed_lock_counts(bucket) != expected {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("managed operations must release their holders and waiters");
+        .unwrap_or_else(|_| panic!("managed bucket {bucket} lock counts must return to {expected:?}"));
     }
 
-    async fn queued_bucket_delete(store: Arc<ECStore>, bucket: String) -> tokio::task::JoinHandle<Result<(), StorageError>> {
+    async fn queued_bucket_delete(store: Arc<ECStore>, bucket: &str) -> tokio::task::JoinHandle<Result<(), StorageError>> {
         use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions};
-        let waiting_before = managed_lock_counts().1;
+        let waiting_before = managed_lock_counts(bucket).1;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let delete_bucket = bucket.to_owned();
         let delete = tokio::spawn(async move {
             started_tx.send(()).expect("delete request start signal");
-            store.delete_bucket(&bucket, &DeleteBucketOptions::default()).await
+            store.delete_bucket(&delete_bucket, &DeleteBucketOptions::default()).await
         });
         tokio::time::timeout(Duration::from_secs(10), started_rx)
             .await
             .expect("delete request starts")
             .expect("delete start signal");
         tokio::time::timeout(Duration::from_secs(10), async {
-            while managed_lock_counts().1 <= waiting_before {
+            while managed_lock_counts(bucket).1 <= waiting_before {
                 assert!(!delete.is_finished(), "delete must wait for the held lifecycle guard");
                 tokio::task::yield_now().await;
             }
@@ -2191,8 +2192,8 @@ pub(super) mod tests {
     async fn managed_write_keeps_lifecycle_guard_after_caller_cancel() {
         use crate::app::storage_api::test::set_disk::{PutObjectCommitBarrier, PutObjectCommitPause};
         let (usecase, context, store, _reset) = managed_fixture().await;
-        let locks_before = managed_lock_counts();
         let bucket = context.access.bucket().storage_bucket_id().as_str().to_owned();
+        let locks_before = managed_lock_counts(&bucket);
         let key = format!("{}cancelled.bin", context.access.allowed_prefix());
         let barrier = PutObjectCommitBarrier::install(&bucket, &key, PutObjectCommitPause::AfterRenameQuorum);
         let probe = crate::app::storage_api::object_usecase::helper::MutationCompletionProbe::install(&bucket);
@@ -2205,7 +2206,7 @@ pub(super) mod tests {
         barrier.wait_until_paused().await;
         write.abort();
         assert!(write.await.expect_err("caller cancelled").is_cancelled());
-        let delete = queued_bucket_delete(Arc::clone(&store), bucket.clone()).await;
+        let delete = queued_bucket_delete(Arc::clone(&store), &bucket).await;
         barrier.release();
         probe.wait_for(1, 0).await;
         let result = tokio::time::timeout(Duration::from_secs(10), delete)
@@ -2222,7 +2223,7 @@ pub(super) mod tests {
                 .expect("plaintext size"),
             7
         );
-        wait_for_managed_lock_counts(locks_before).await;
+        wait_for_managed_lock_counts(&bucket, locks_before).await;
         let audits = probe.audits.lock().expect("audit entries");
         assert_eq!(audits[0].api.status.as_deref(), Some("success"));
     }
@@ -2238,11 +2239,11 @@ pub(super) mod tests {
             .managed_create_object(&context, &key, 7, futures::stream::iter([Ok(Bytes::from_static(b"current"))]))
             .await
             .expect("candidate");
-        let locks_before = managed_lock_counts();
+        let locks_before = managed_lock_counts(&bucket);
         let guard = managed::acquire_bucket_incarnation_fence(&store, &bucket, context.access.bucket().incarnation().as_uuid())
             .await
             .expect("publication lifecycle guard");
-        let delete = queued_bucket_delete(Arc::clone(&store), bucket.clone()).await;
+        let delete = queued_bucket_delete(Arc::clone(&store), &bucket).await;
         let (_, bytes) = tokio::time::timeout(
             Duration::from_secs(5),
             usecase.managed_get_object_with_guard(&context, &key, created.data_dir, None, 7, &guard),
@@ -2259,7 +2260,7 @@ pub(super) mod tests {
                 .expect("delete task"),
             Err(StorageError::BucketNotEmpty(_))
         ));
-        wait_for_managed_lock_counts(locks_before).await;
+        wait_for_managed_lock_counts(&bucket, locks_before).await;
         let other_bucket = format!("other-fence-{}", Uuid::new_v4().simple());
         store
             .make_bucket(&other_bucket, &MakeBucketOptions::default())
@@ -2269,6 +2270,7 @@ pub(super) mod tests {
             .bucket_incarnation_id_from_disk(&other_bucket)
             .await
             .expect("different incarnation");
+        let other_locks_before = managed_lock_counts(&other_bucket);
         let other_guard = managed::acquire_bucket_incarnation_fence(&store, &other_bucket, other_incarnation)
             .await
             .expect("different bucket guard");
@@ -2277,15 +2279,22 @@ pub(super) mod tests {
             Err(ManagedObjectError::Api(ref error)) if error.code == S3ErrorCode::PreconditionFailed
         ));
         drop(other_guard);
-        wait_for_managed_lock_counts(locks_before).await;
+        wait_for_managed_lock_counts(&other_bucket, other_locks_before).await;
     }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn managed_write_reuses_lifecycle_guard_after_body_staging() {
         let (usecase, context, store, _reset) = managed_fixture().await;
-        let locks_before = managed_lock_counts();
         let bucket = context.access.bucket().storage_bucket_id().as_str().to_owned();
+        let locks_before = managed_lock_counts(&bucket);
+        let manager = crate::app::storage_api::test::bootstrap_instance_ctx().lock_manager();
+        let _other_bucket_guard = manager
+            .as_fast_lock_manager()
+            .expect("managed fixture uses the enabled FastLockManager")
+            .acquire_read_lock(rustfs_lock::fast_lock::ObjectKey::new("unrelated-bucket", "background"), "test")
+            .await
+            .expect("an unrelated bucket can hold a lock throughout the write");
         let key = format!("{}staged.bin", context.access.allowed_prefix());
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -2300,7 +2309,7 @@ pub(super) mod tests {
             .await
             .expect("body staging starts")
             .expect("body signal");
-        let delete = queued_bucket_delete(Arc::clone(&store), bucket.clone()).await;
+        let delete = queued_bucket_delete(Arc::clone(&store), &bucket).await;
         release_tx.send(()).expect("release body");
         let created = tokio::time::timeout(Duration::from_secs(10), write)
             .await
@@ -2315,7 +2324,7 @@ pub(super) mod tests {
                 .expect("delete task"),
             Err(StorageError::BucketNotEmpty(_))
         ));
-        wait_for_managed_lock_counts(locks_before).await;
+        wait_for_managed_lock_counts(&bucket, locks_before).await;
     }
 
     #[tokio::test]
@@ -2346,7 +2355,7 @@ pub(super) mod tests {
         initialize_quota_ledger_for_test(Arc::clone(&store), &bucket)
             .await
             .expect("initial quota ledger");
-        let locks_before = managed_lock_counts();
+        let locks_before = managed_lock_counts(&bucket);
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let body = futures::stream::once(async move {
@@ -2394,7 +2403,7 @@ pub(super) mod tests {
             .await
             .expect_err("quota rejection must not publish the candidate");
         assert_eq!(ApiError::from(missing).code, S3ErrorCode::NoSuchKey);
-        wait_for_managed_lock_counts(locks_before).await;
+        wait_for_managed_lock_counts(&bucket, locks_before).await;
 
         // A separate unencrypted Index measures the same bucket's remaining capacity without SSE framing.
         let fitting_key = format!("{}fits-quota.bin", context.access.allowed_prefix());
@@ -2424,7 +2433,7 @@ pub(super) mod tests {
             .await
             .expect_err("over-quota object must remain absent");
         assert_eq!(ApiError::from(missing).code, S3ErrorCode::NoSuchKey);
-        wait_for_managed_lock_counts(locks_before).await;
+        wait_for_managed_lock_counts(&bucket, locks_before).await;
     }
 
     struct MaintenanceTestAuthorizer {
