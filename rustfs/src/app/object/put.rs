@@ -1359,12 +1359,8 @@ impl DefaultObjectUsecase {
         }
     }
 
-    #[hotpath::measure(
-        impl_type = "DefaultObjectUsecase",
-        future = true,
-        label = "rustfs::app::object::put::DefaultObjectUsecase::execute_put_object"
-    )]
-    pub(crate) async fn execute_put_object_owned(
+    #[hotpath::measure(impl_type = "DefaultObjectUsecase", future = true)]
+    pub(crate) async fn execute_put_object(
         &self,
         envelope: RequestEnvelope,
         input: PutObjectWriteInput,
@@ -2866,7 +2862,7 @@ mod tests {
     }
 
     async fn put_method_only(usecase: &DefaultObjectUsecase, input: PutObjectWriteInput) -> S3Result<PutObjectWriteOutput> {
-        Box::pin(usecase.execute_put_object_owned(method_only_put_envelope(), input)).await
+        Box::pin(usecase.execute_put_object(method_only_put_envelope(), input)).await
     }
 
     async fn put_extract_method_only(
@@ -3105,7 +3101,7 @@ mod tests {
                 let err = PUT_STORAGE_TEST_FAILURE
                     .scope(
                         (stage, StorageError::InsufficientReadQuorum("bucket".into(), "object".into())),
-                        Box::pin(usecase.execute_put_object_owned(envelope, input)),
+                        Box::pin(usecase.execute_put_object(envelope, input)),
                     )
                     .await
                     .expect_err("read quorum failure must refuse the upload");
@@ -3494,9 +3490,7 @@ mod tests {
         let put_input = put_bytes(bucket, object, payload.clone());
         let put_usecase = DefaultObjectUsecase::with_context(Some(context));
         let put =
-            tokio::spawn(
-                async move { Box::pin(put_usecase.execute_put_object_owned(method_only_put_envelope(), put_input)).await },
-            );
+            tokio::spawn(async move { Box::pin(put_usecase.execute_put_object(method_only_put_envelope(), put_input)).await });
         tokio::time::timeout(Duration::from_secs(2), async {
             while !object_traffic_health.snapshot().write_stalled {
                 tokio::task::yield_now().await;
@@ -3554,7 +3548,7 @@ mod tests {
             HeaderMap::new(),
             http::Extensions::new(),
         );
-        let put = tokio::spawn(async move { Box::pin(put_usecase.execute_put_object_owned(envelope, put_input)).await });
+        let put = tokio::spawn(async move { Box::pin(put_usecase.execute_put_object(envelope, put_input)).await });
 
         tokio::time::timeout(Duration::from_secs(10), post_store_entered.wait())
             .await
@@ -3595,7 +3589,7 @@ mod tests {
             HeaderMap::new(),
             http::Extensions::new(),
         );
-        Box::pin(DefaultObjectUsecase::with_context(Some(context)).execute_put_object_owned(envelope, normal_input))
+        Box::pin(DefaultObjectUsecase::with_context(Some(context)).execute_put_object(envelope, normal_input))
             .await
             .expect("normal response completion");
         let audits = probe.audits.lock().expect("audits");
@@ -3633,7 +3627,7 @@ mod tests {
             streaming_headers(Some("0")),
             http::Extensions::new(),
         );
-        let extra_body_err = Box::pin(extra_body_usecase.execute_put_object_owned(extra_body_envelope, extra_body_input))
+        let extra_body_err = Box::pin(extra_body_usecase.execute_put_object(extra_body_envelope, extra_body_input))
             .await
             .expect_err("decoded zero-byte PUT with body data must fail");
         assert_eq!(extra_body_err.code(), &OwnedS3ErrorCode::UnexpectedContent);
@@ -3673,8 +3667,7 @@ mod tests {
             streaming_headers(Some("0")),
             http::Extensions::new(),
         );
-        let zero_put =
-            tokio::spawn(async move { Box::pin(zero_usecase.execute_put_object_owned(zero_envelope, zero_input)).await });
+        let zero_put = tokio::spawn(async move { Box::pin(zero_usecase.execute_put_object(zero_envelope, zero_input)).await });
 
         tokio::time::timeout(Duration::from_secs(30), body_polled_rx)
             .await
@@ -3721,7 +3714,7 @@ mod tests {
         let zero_copy_input = put_bytes(bucket, zero_copy_object, zero_copy_payload);
         let zero_copy_usecase = DefaultObjectUsecase::with_context(Some(context));
         let zero_copy_put = tokio::spawn(async move {
-            Box::pin(zero_copy_usecase.execute_put_object_owned(method_only_put_envelope(), zero_copy_input)).await
+            Box::pin(zero_copy_usecase.execute_put_object(method_only_put_envelope(), zero_copy_input)).await
         });
 
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -4241,7 +4234,7 @@ mod tests {
             extensions.insert(control.clone());
             let envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), HeaderMap::new(), extensions);
             let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
-            let owner = tokio::spawn(async move { Box::pin(usecase.execute_put_object_owned(envelope, input)).await });
+            let owner = tokio::spawn(async move { Box::pin(usecase.execute_put_object(envelope, input)).await });
             control.wait_until_pending_for_test().await;
             control.advance_wait_for_test(Duration::from_secs(60));
             sender.send(Ok(Frame::data(Bytes::new()))).unwrap();
@@ -4648,7 +4641,7 @@ mod tests {
 
         let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), headers, http::Extensions::new());
         let usecase = DefaultObjectUsecase::without_context();
-        let err = Box::pin(usecase.execute_put_object_owned(envelope, input))
+        let err = Box::pin(usecase.execute_put_object(envelope, input))
             .await
             .expect_err("POST header-only ETag precondition must fail before storage access");
         assert_eq!(err.code(), &OwnedS3ErrorCode::NotImplemented);
@@ -4675,7 +4668,7 @@ mod tests {
             let result = if direct_extract {
                 Box::pin(usecase.execute_put_object_extract_owned(envelope, input)).await
             } else {
-                Box::pin(usecase.execute_put_object_owned(envelope, input)).await
+                Box::pin(usecase.execute_put_object(envelope, input)).await
             };
             let error = result.expect_err("unbound gateway archive must be refused");
             assert_eq!(error.code().as_str(), "NotImplemented", "direct={direct_extract}");
@@ -4699,7 +4692,7 @@ mod tests {
         let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), HeaderMap::new(), http::Extensions::new());
         let usecase = DefaultObjectUsecase::without_context();
 
-        let err = Box::pin(usecase.execute_put_object_owned(envelope, input)).await.unwrap_err();
+        let err = Box::pin(usecase.execute_put_object(envelope, input)).await.unwrap_err();
         assert_eq!(err.code(), &OwnedS3ErrorCode::NotImplemented);
     }
 
@@ -4717,7 +4710,7 @@ mod tests {
         let envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), headers, http::Extensions::new());
         let usecase = DefaultObjectUsecase::without_context();
 
-        let err = Box::pin(usecase.execute_put_object_owned(envelope, input)).await.unwrap_err();
+        let err = Box::pin(usecase.execute_put_object(envelope, input)).await.unwrap_err();
         assert_eq!(err.code(), &OwnedS3ErrorCode::NotImplemented);
     }
 
@@ -4735,7 +4728,7 @@ mod tests {
         let envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), headers, http::Extensions::new());
         let usecase = DefaultObjectUsecase::without_context();
 
-        let err = Box::pin(usecase.execute_put_object_owned(envelope, input)).await.unwrap_err();
+        let err = Box::pin(usecase.execute_put_object(envelope, input)).await.unwrap_err();
         assert_eq!(err.code(), &OwnedS3ErrorCode::InvalidStorageClass);
     }
 
@@ -4761,7 +4754,7 @@ mod tests {
         };
         let usecase = DefaultObjectUsecase::without_context();
 
-        let err = Box::pin(usecase.execute_put_object_owned(method_only_put_envelope(), input))
+        let err = Box::pin(usecase.execute_put_object(method_only_put_envelope(), input))
             .await
             .unwrap_err();
         assert_eq!(err.code(), &OwnedS3ErrorCode::EntityTooLarge);
@@ -4804,7 +4797,7 @@ mod tests {
             let envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), headers, http::Extensions::new());
             let usecase = DefaultObjectUsecase::without_context();
 
-            let err = Box::pin(usecase.execute_put_object_owned(envelope, input)).await.unwrap_err();
+            let err = Box::pin(usecase.execute_put_object(envelope, input)).await.unwrap_err();
             if expect_too_large {
                 assert_eq!(err.code(), &OwnedS3ErrorCode::EntityTooLarge, "decoded {decoded}");
                 assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0, "body must not be polled");
@@ -4831,7 +4824,7 @@ mod tests {
         let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), headers, http::Extensions::new());
         let usecase = DefaultObjectUsecase::without_context();
 
-        let err = Box::pin(usecase.execute_put_object_owned(envelope, input)).await.unwrap_err();
+        let err = Box::pin(usecase.execute_put_object(envelope, input)).await.unwrap_err();
         assert_eq!(err.code(), &OwnedS3ErrorCode::NotImplemented);
     }
 
@@ -4848,7 +4841,7 @@ mod tests {
         let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), headers, http::Extensions::new());
         let usecase = DefaultObjectUsecase::without_context();
 
-        let err = Box::pin(usecase.execute_put_object_owned(envelope, input)).await.unwrap_err();
+        let err = Box::pin(usecase.execute_put_object(envelope, input)).await.unwrap_err();
         assert_eq!(err.code(), &OwnedS3ErrorCode::NotImplemented);
     }
 
@@ -4885,7 +4878,7 @@ mod tests {
                 ..Default::default()
             };
             let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), headers.clone(), http::Extensions::new());
-            let err = Box::pin(usecase.execute_put_object_owned(envelope, input))
+            let err = Box::pin(usecase.execute_put_object(envelope, input))
                 .await
                 .expect_err("unsigned wire SSE on POST must be rejected, not downgraded");
             assert_eq!(err.code(), &OwnedS3ErrorCode::AccessDenied, "{label}");
@@ -4909,7 +4902,7 @@ mod tests {
                 http::Extensions::new(),
             );
             gateway_envelope.mark_gateway_post();
-            let err = Box::pin(usecase.execute_put_object_owned(gateway_envelope, combined_input))
+            let err = Box::pin(usecase.execute_put_object(gateway_envelope, combined_input))
                 .await
                 .expect_err("wire SSE alongside form SSE must be rejected");
             assert_eq!(err.code(), &OwnedS3ErrorCode::AccessDenied, "{label} (gateway)");
@@ -4923,7 +4916,7 @@ mod tests {
             ..Default::default()
         };
         let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), HeaderMap::new(), http::Extensions::new());
-        let err = Box::pin(usecase.execute_put_object_owned(envelope, form_sse_input))
+        let err = Box::pin(usecase.execute_put_object(envelope, form_sse_input))
             .await
             .expect_err("without_context stops at missing body");
         assert_eq!(err.code(), &OwnedS3ErrorCode::IncompleteBody);
@@ -4937,7 +4930,7 @@ mod tests {
             ..Default::default()
         };
         let put_envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), put_headers, http::Extensions::new());
-        let err = Box::pin(usecase.execute_put_object_owned(put_envelope, put_input))
+        let err = Box::pin(usecase.execute_put_object(put_envelope, put_input))
             .await
             .expect_err("without_context stops at missing body");
         assert_eq!(err.code(), &OwnedS3ErrorCode::IncompleteBody);
@@ -4981,7 +4974,7 @@ mod tests {
         let envelope = write_envelope(Method::POST, http::Uri::from_static("/"), headers, http::Extensions::new());
         let input = put_bytes(bucket.clone(), "post-object.txt", Bytes::from_static(b"hello"));
         let usecase = DefaultObjectUsecase::with_context(Some(context));
-        Box::pin(usecase.execute_put_object_owned(envelope, input))
+        Box::pin(usecase.execute_put_object(envelope, input))
             .await
             .expect("POST upload should commit with bucket defaults");
 
@@ -5022,7 +5015,7 @@ mod tests {
 
         let usecase = DefaultObjectUsecase::without_context();
 
-        let err = Box::pin(usecase.execute_put_object_owned(method_only_put_envelope(), input))
+        let err = Box::pin(usecase.execute_put_object(method_only_put_envelope(), input))
             .await
             .unwrap_err();
         assert_eq!(err.code(), &OwnedS3ErrorCode::InvalidStorageClass);
@@ -5244,7 +5237,7 @@ mod tests {
             };
 
             let usecase = DefaultObjectUsecase::from_global();
-            let response = Box::pin(usecase.execute_put_object_owned(method_only_put_envelope(), input))
+            let response = Box::pin(usecase.execute_put_object(method_only_put_envelope(), input))
                 .await
                 .unwrap_or_else(|err| panic!("a {algorithm} default bucket must accept an SSE-C PUT: {err:?}"));
             assert_eq!(response.server_side_encryption, None);
@@ -5364,7 +5357,7 @@ mod tests {
             base64_simd::STANDARD.encode_to_string(hasher.finalize())
         };
         let payload = Bytes::from_static(b"customer-key protected payload");
-        Box::pin(DefaultObjectUsecase::from_global().execute_put_object_owned(
+        Box::pin(DefaultObjectUsecase::from_global().execute_put_object(
             method_only_put_envelope(),
             PutObjectWriteInput {
                 sse_customer_algorithm: Some("AES256".to_string()),
@@ -5675,7 +5668,7 @@ mod tests {
         });
 
         let envelope = write_envelope(Method::PUT, http::Uri::from_static("/"), headers, extensions);
-        let err = Box::pin(DefaultObjectUsecase::from_global().execute_put_object_owned(envelope, input))
+        let err = Box::pin(DefaultObjectUsecase::from_global().execute_put_object(envelope, input))
             .await
             .expect_err("quota-enabled ciphertext replication should fail at ingress");
         assert_eq!(err.code(), &OwnedS3ErrorCode::InvalidRequest);
@@ -5765,13 +5758,13 @@ mod tests {
 
         let payload = Bytes::from(vec![0x42; 1024]);
         let input = put_bytes(bucket.clone(), "fits", payload.clone());
-        Box::pin(DefaultObjectUsecase::from_global().execute_put_object_owned(method_only_put_envelope(), input))
+        Box::pin(DefaultObjectUsecase::from_global().execute_put_object(method_only_put_envelope(), input))
             .await
             .expect("a ledger-admitted bucket must accept a write without scanner usage");
 
         let too_large = Bytes::from(vec![0x42; (LIMIT + 1) as usize]);
         let input = put_bytes(bucket, "too-large", too_large.clone());
-        let err = Box::pin(DefaultObjectUsecase::from_global().execute_put_object_owned(method_only_put_envelope(), input))
+        let err = Box::pin(DefaultObjectUsecase::from_global().execute_put_object(method_only_put_envelope(), input))
             .await
             .expect_err("the ledger must still reject a write above the quota limit");
         assert_eq!(err.code(), &OwnedS3ErrorCode::InvalidRequest);
@@ -6168,7 +6161,7 @@ mod tests {
         let input = put_bytes(bucket.clone(), object, payload.clone());
         let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
 
-        let err = Box::pin(usecase.execute_put_object_owned(method_only_put_envelope(), input))
+        let err = Box::pin(usecase.execute_put_object(method_only_put_envelope(), input))
             .await
             .expect_err("an unreadable bucket encryption configuration must refuse the write");
 
@@ -6292,7 +6285,7 @@ mod tests {
         let input = put_bytes(bucket.clone(), object, payload.clone());
         let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
 
-        Box::pin(usecase.execute_put_object_owned(method_only_put_envelope(), input))
+        Box::pin(usecase.execute_put_object(method_only_put_envelope(), input))
             .await
             .expect("a bucket without default encryption must still accept a plaintext write");
 
@@ -6332,7 +6325,7 @@ mod tests {
         headers.insert(AMZ_SNOWBALL_EXTRACT, HeaderValue::from_static("true"));
         let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
 
-        let err = Box::pin(usecase.execute_put_object_owned(
+        let err = Box::pin(usecase.execute_put_object(
             write_envelope(Method::PUT, http::Uri::from_static("/"), headers, http::Extensions::new()),
             input,
         ))
@@ -6485,10 +6478,10 @@ mod tests {
                 headers.insert(HeaderName::from_static(header_name), HeaderValue::from_static(header_val));
                 let mut input = put_bytes(bucket.clone(), compliance_key, Bytes::from_static(b"forged"));
                 input.version_id = Some(compliance_vid.clone());
-                let err = Box::pin(usecase.execute_put_object_owned(
-                    replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers),
-                    input,
-                ))
+                let err = Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers), input),
+                )
                 .await
                 .expect_err("source lock timestamp headers must require PutObjectRetention/PutObjectLegalHold");
                 assert_eq!(err.code(), &OwnedS3ErrorCode::AccessDenied, "{header_name}");
@@ -6504,10 +6497,10 @@ mod tests {
                 insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_LEGALHOLD_TIMESTAMP, T_NEW);
                 let mut input = put_bytes(bucket.clone(), compliance_key, Bytes::from_static(b"forged"));
                 input.version_id = Some(compliance_vid.clone());
-                let err = Box::pin(usecase.execute_put_object_owned(
-                    replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers),
-                    input,
-                ))
+                let err = Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers), input),
+                )
                 .await
                 .expect_err("forged future timestamps must not clear COMPLIANCE or LegalHold");
                 assert_eq!(err.code(), &OwnedS3ErrorCode::AccessDenied);
@@ -6525,10 +6518,10 @@ mod tests {
                         .expect("valid RFC3339 date"),
                 );
                 input.object_lock_legal_hold_status = Some("ON".to_owned());
-                let err = Box::pin(usecase.execute_put_object_owned(
-                    replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers),
-                    input,
-                ))
+                let err = Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers), input),
+                )
                 .await
                 .expect_err("replication PUT must not downgrade COMPLIANCE to GOVERNANCE");
                 assert_eq!(err.code(), &OwnedS3ErrorCode::AccessDenied);
@@ -6545,10 +6538,10 @@ mod tests {
                 insert_header(&mut headers, SUFFIX_SOURCE_ETAG, "deadbeefdeadbeefdeadbeefdeadbeef");
                 let mut input = put_bytes(bucket.clone(), compliance_key, Bytes::from_static(b"forged stale body 28 bytes!!"));
                 input.version_id = Some(compliance_vid.clone());
-                let out = Box::pin(usecase.execute_put_object_owned(
-                    replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers),
-                    input,
-                ))
+                let out = Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers), input),
+                )
                 .await
                 .expect("stale replication PUT stays idempotent without mutating locked bytes");
                 assert_eq!(out.e_tag.as_deref().map(|s| s.trim_matches('"')), seeded_compliance.etag.as_deref());
@@ -6572,10 +6565,10 @@ mod tests {
                         .expect("valid RFC3339 date"),
                 );
                 input.object_lock_legal_hold_status = Some("OFF".to_owned());
-                let out = Box::pin(usecase.execute_put_object_owned(
-                    replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers),
-                    input,
-                ))
+                let out = Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, compliance_key, &compliance_vid, headers), input),
+                )
                 .await
                 .expect("authorized COMPLIANCE extension + LegalHold release updates metadata only");
                 assert_eq!(out.e_tag.as_deref().map(|s| s.trim_matches('"')), seeded_compliance.etag.as_deref());
@@ -6618,10 +6611,10 @@ mod tests {
                 insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP, T_NEW);
                 let mut input = put_bytes(bucket.clone(), governance_key, Bytes::from_static(b"forged"));
                 input.version_id = Some(governance_vid.clone());
-                let err = Box::pin(usecase.execute_put_object_owned(
-                    replication_put_envelope(&bucket, governance_key, &governance_vid, headers),
-                    input,
-                ))
+                let err = Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, governance_key, &governance_vid, headers), input),
+                )
                 .await
                 .expect_err("clearing GOVERNANCE via replication PUT without BypassGovernanceRetention must be denied");
                 assert_eq!(err.code(), &OwnedS3ErrorCode::AccessDenied);
@@ -6633,10 +6626,10 @@ mod tests {
                 insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_RETENTION_TIMESTAMP, T_NEW);
                 let mut input = put_bytes(bucket.clone(), governance_key, Bytes::from_static(b"forged"));
                 input.version_id = Some(governance_vid.clone());
-                Box::pin(usecase.execute_put_object_owned(
-                    replication_put_envelope(&bucket, governance_key, &governance_vid, headers),
-                    input,
-                ))
+                Box::pin(
+                    usecase
+                        .execute_put_object(replication_put_envelope(&bucket, governance_key, &governance_vid, headers), input),
+                )
                 .await
                 .expect("clearing GOVERNANCE via replication PUT with BypassGovernanceRetention updates metadata only");
                 let info = store
@@ -6755,7 +6748,7 @@ mod oversize_single_upload_tests {
             content_length: Some(payload.len() as i64),
             ..Default::default()
         };
-        let output = Box::pin(usecase.execute_put_object_owned(envelope, input))
+        let output = Box::pin(usecase.execute_put_object(envelope, input))
             .await
             .expect("PUT with hoisted checksum should succeed");
         assert_eq!(output.checksum_sha256.as_deref(), Some(expected_sha256.as_str()));
@@ -6785,7 +6778,7 @@ mod oversize_single_upload_tests {
             content_length: Some(payload.len() as i64),
             ..Default::default()
         };
-        let err = Box::pin(usecase.execute_put_object_owned(bad_envelope, bad_input))
+        let err = Box::pin(usecase.execute_put_object(bad_envelope, bad_input))
             .await
             .expect_err("PUT with mismatched hoisted checksum must fail");
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::BadDigest);

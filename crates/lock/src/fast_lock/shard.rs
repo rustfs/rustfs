@@ -814,11 +814,12 @@ impl LockShard {
         objects.values().filter(|state| state.is_locked()).count()
     }
 
-    pub(crate) fn current_lock_counts(&self) -> (u64, u64) {
+    pub(crate) fn current_lock_counts(&self, bucket: Option<&str>) -> (u64, u64) {
         self.objects
             .read()
-            .values()
-            .map(|state| state.atomic_state.holder_and_waiter_counts())
+            .iter()
+            .filter(|(key, _)| bucket.is_none_or(|bucket| key.bucket.as_ref() == bucket))
+            .map(|(_, state)| state.atomic_state.holder_and_waiter_counts())
             .fold((0, 0), |(holders, waiters), (state_holders, state_waiters)| {
                 (holders.saturating_add(state_holders), waiters.saturating_add(state_waiters))
             })

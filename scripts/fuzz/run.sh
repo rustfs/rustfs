@@ -124,14 +124,20 @@ PY
 
 # Phase 1: build (unless skipped)
 if [ "$SKIP_BUILD" != "1" ]; then
-    for target in $targets; do
-        echo "==> cargo +nightly fuzz build $target"
-        if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-            cargo +nightly fuzz build --target-dir "$CARGO_TARGET_DIR" "$target"
-        else
-            cargo +nightly fuzz build "$target"
-        fi
-    done
+    set --
+    if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+        set -- --target-dir "$CARGO_TARGET_DIR"
+    fi
+    if [ "$targets" = "$registered_targets" ]; then
+        # A single Cargo invocation shares the instrumented dependency build across all harnesses.
+        echo "==> cargo +nightly fuzz build (all registered targets)"
+        cargo +nightly fuzz build "$@"
+    else
+        for target in $targets; do
+            echo "==> cargo +nightly fuzz build $target"
+            cargo +nightly fuzz build "$@" "$target"
+        done
+    fi
 fi
 
 if [ "$BUILD_ONLY" = "1" ]; then

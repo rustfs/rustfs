@@ -505,7 +505,7 @@ impl rustfs_protocols::common::client::s3::StorageBackend for ProtocolStorageCli
         );
         rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::PutObject);
         self.owned_usecase()
-            .execute_put_object_owned(envelope, input)
+            .execute_put_object(envelope, input)
             .await
             .map_err(owned::put_error)
             .and_then(owned::put_output)
