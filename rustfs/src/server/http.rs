@@ -244,6 +244,7 @@ const EVENT_TLS_HANDSHAKE_FAILED: &str = "tls_handshake_failed";
 const EVENT_HTTP_TRANSPORT_CLOSED: &str = "http_transport_closed";
 const EVENT_HTTP_TRANSPORT_FAILED: &str = "http_transport_failed";
 const EVENT_SOCKET_FALLBACK: &str = "socket_fallback";
+const EVENT_SOCKET_OPTION_UNAVAILABLE: &str = "socket_option_unavailable";
 const EVENT_HTTP_BIND_FAILED: &str = "http_bind_failed";
 const EVENT_HTTP_STARTUP_ENDPOINTS: &str = "http_startup_endpoints";
 const EVENT_HTTP_COMPRESSION_STATE: &str = "http_compression_state";
@@ -2025,102 +2026,12 @@ async fn start_http_server_inner(
 
         // Common setup for both IPv4 and successful dual-stack IPv6
         let backlog = get_listen_backlog();
-        let keepalive = get_default_tcp_keepalive();
         let recv_buffer_bytes = rustfs_utils::get_env_usize(
             rustfs_config::ENV_HTTP_SOCKET_RECV_BUFFER_BYTES,
             rustfs_config::DEFAULT_HTTP_SOCKET_RECV_BUFFER_BYTES,
         );
 
-        // Helper to configure socket with optimized parameters
-        let configure_socket = |socket: &socket2::Socket| -> Result<()> {
-            if let Err(e) = socket.set_reuse_address(true) {
-                debug!(
-                    event = "socket_option_unavailable",
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    option = "SO_REUSEADDR",
-                    error = %e,
-                    "Socket option is unavailable"
-                );
-            }
-
-            // Set the socket to non-blocking before passing it to Tokio.
-            socket.set_nonblocking(true)?;
-
-            // 1. Disable Nagle algorithm: Critical for 4KB Payload, achieving ultra-low latency
-            if let Err(e) = socket.set_tcp_nodelay(true) {
-                debug!(
-                    event = "socket_option_unavailable",
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    option = "TCP_NODELAY",
-                    error = %e,
-                    "Socket option is unavailable"
-                );
-            }
-
-            // 2. Enable SO_REUSEPORT for better multi-core scalability on supported platforms
-            #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
-            if let Err(e) = socket.set_reuse_port(true) {
-                debug!(
-                    event = "socket_option_unavailable",
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    option = "SO_REUSEPORT",
-                    error = %e,
-                    "Socket option is unavailable"
-                );
-            }
-
-            // 3. Set system-level TCP KeepAlive to protect long connections
-            if let Err(e) = socket.set_tcp_keepalive(&keepalive) {
-                debug!(
-                    event = "socket_option_unavailable",
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    option = "TCP_KEEPALIVE",
-                    error = %e,
-                    "Socket option is unavailable"
-                );
-            }
-
-            // 4. Socket buffers. The receive buffer is left to kernel autotuning
-            // unless RUSTFS_HTTP_SOCKET_RECV_BUFFER_BYTES is set: a fixed SO_RCVBUF
-            // is inherited by every accepted socket and disables autotuning.
-            // A reused autotuned connection can retain a buffer enlarged by a
-            // previous request, so queued multipart bodies still consume kernel
-            // memory. Neither policy makes socket capacity an allocation or
-            // guarantees a fixed per-waiter memory footprint. Keep the existing
-            // send-buffer tuning independent of receive autotuning.
-            // Some constrained local environments reject these socket options with
-            // EPERM/ENOPROTOOPT-style failures; log and continue in that case.
-            if recv_buffer_bytes > 0
-                && let Err(e) = socket.set_recv_buffer_size(recv_buffer_bytes)
-            {
-                debug!(
-                    event = "socket_option_unavailable",
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    option = "SO_RCVBUF",
-                    error = %e,
-                    "Socket option is unavailable"
-                );
-            }
-            if let Err(e) = socket.set_send_buffer_size(4 * rustfs_config::MI_B) {
-                debug!(
-                    event = "socket_option_unavailable",
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    option = "SO_SNDBUF",
-                    error = %e,
-                    "Socket option is unavailable"
-                );
-            }
-
-            Ok(())
-        };
-
-        configure_socket(&socket)?;
+        configure_listener_socket(&socket, recv_buffer_bytes)?;
 
         // Attempt bind; if bind fails for IPv6, try IPv4 fallback once more.
         if let Err(bind_err) = socket.bind(&server_addr.into()) {
@@ -2137,7 +2048,7 @@ async fn start_http_server_inner(
                 let ipv4_addr = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), server_addr.port());
                 server_addr = ipv4_addr;
                 socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-                configure_socket(&socket)?;
+                configure_listener_socket(&socket, recv_buffer_bytes)?;
                 socket.bind(&server_addr.into())?;
                 socket.listen(backlog)?;
             } else {
@@ -2712,35 +2623,7 @@ async fn start_http_server_inner(
             if !matches!(shutdown_rx.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)) {
                 break;
             }
-            #[allow(unused)]
-            let socket_ref = SockRef::from(&socket);
-
-            // ── POST-ACCEPT SOCKET SYSCALLS ──
-            // The listening socket already sets TCP_NODELAY, TCP_KEEPALIVE, and
-            // SO_SNDBUF (SO_RCVBUF stays kernel-autotuned unless
-            // RUSTFS_HTTP_SOCKET_RECV_BUFFER_BYTES is set, see the listener
-            // setup). On Linux/BSD, these are inherited by accepted sockets, so
-            // we skip redundant re-application here.
-            //
-            // Only TCP_QUICKACK (Linux) is kept — it is inherently per-connection
-            // and NOT inherited from the listening socket.
-            //
-            // T03 optimized: syscall count reduced from 5 → 1 (Linux) / 0 (other)
-
-            // Enable TCP QuickAck to reduce latency for small requests (Linux only)
-            #[cfg(target_os = "linux")]
-            if let Err(err) = socket_ref.set_tcp_quickack(true) {
-                debug!(?err, "Failed to set TCP_QUICKACK");
-            }
-
-            // Debug-only: verify listening socket options were inherited
-            #[cfg(debug_assertions)]
-            {
-                debug!(
-                    nodelay = socket_ref.tcp_nodelay().unwrap_or(false),
-                    "TCP_NODELAY inherited from listening socket"
-                );
-            }
+            configure_accepted_socket(&socket);
 
             let connection_ctx = ConnectionContext {
                 http_server: http_server.clone(),
@@ -3877,6 +3760,149 @@ fn get_listen_backlog() -> i32 {
 fn get_listen_backlog() -> i32 {
     const DEFAULT_BACKLOG: i32 = 1024;
     DEFAULT_BACKLOG
+}
+
+fn configure_listener_socket(socket: &socket2::Socket, recv_buffer_bytes: usize) -> Result<()> {
+    if let Err(e) = socket.set_reuse_address(true) {
+        debug!(
+            event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+            component = LOG_COMPONENT_SERVER,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            option = "SO_REUSEADDR",
+            error = %e,
+            "Socket option is unavailable"
+        );
+    }
+
+    // Set the socket to non-blocking before passing it to Tokio.
+    socket.set_nonblocking(true)?;
+
+    // 1. Disable Nagle algorithm: Critical for 4KB Payload, achieving ultra-low latency
+    if let Err(e) = socket.set_tcp_nodelay(true) {
+        debug!(
+            event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+            component = LOG_COMPONENT_SERVER,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            option = "TCP_NODELAY",
+            error = %e,
+            "Socket option is unavailable"
+        );
+    }
+
+    // 2. Enable SO_REUSEPORT for better multi-core scalability on supported platforms
+    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+    if let Err(e) = socket.set_reuse_port(true) {
+        debug!(
+            event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+            component = LOG_COMPONENT_SERVER,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            option = "SO_REUSEPORT",
+            error = %e,
+            "Socket option is unavailable"
+        );
+    }
+
+    // 3. Set system-level TCP KeepAlive to protect long connections.
+    // On Apple/XNU platforms, setting TCP_KEEPALIVE on a listening socket triggers a kernel
+    // bug in macOS < 14 (XNU < xnu-10002) where TCPT_KEEP is armed unconditionally without
+    // checking TCPS_HAVEESTABLISHED and drops the listening socket to CLOSED after 60s.
+    // XNU also does not inherit t_keepidle (TCP_KEEPALIVE) onto accepted sockets, so Apple
+    // targets apply keepalive in configure_accepted_socket after accept().
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let keepalive = get_default_tcp_keepalive();
+        if let Err(e) = socket.set_tcp_keepalive(&keepalive) {
+            debug!(
+                event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+                component = LOG_COMPONENT_SERVER,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                option = "TCP_KEEPALIVE",
+                error = %e,
+                "Socket option is unavailable"
+            );
+        }
+    }
+
+    // 4. Socket buffers. The receive buffer is left to kernel autotuning
+    // unless RUSTFS_HTTP_SOCKET_RECV_BUFFER_BYTES is set: a fixed SO_RCVBUF
+    // is inherited by every accepted socket and disables autotuning.
+    // A reused autotuned connection can retain a buffer enlarged by a
+    // previous request, so queued multipart bodies still consume kernel
+    // memory. Neither policy makes socket capacity an allocation or
+    // guarantees a fixed per-waiter memory footprint. Keep the existing
+    // send-buffer tuning independent of receive autotuning.
+    // Some constrained local environments reject these socket options with
+    // EPERM/ENOPROTOOPT-style failures; log and continue in that case.
+    if recv_buffer_bytes > 0
+        && let Err(e) = socket.set_recv_buffer_size(recv_buffer_bytes)
+    {
+        debug!(
+            event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+            component = LOG_COMPONENT_SERVER,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            option = "SO_RCVBUF",
+            error = %e,
+            "Socket option is unavailable"
+        );
+    }
+    if let Err(e) = socket.set_send_buffer_size(4 * rustfs_config::MI_B) {
+        debug!(
+            event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+            component = LOG_COMPONENT_SERVER,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            option = "SO_SNDBUF",
+            error = %e,
+            "Socket option is unavailable"
+        );
+    }
+
+    Ok(())
+}
+
+fn configure_accepted_socket(socket: &TcpStream) {
+    #[allow(unused)]
+    let socket_ref = SockRef::from(socket);
+
+    // ── POST-ACCEPT SOCKET SYSCALLS ──
+    // The listening socket already sets TCP_NODELAY and SO_SNDBUF (SO_RCVBUF
+    // stays kernel-autotuned unless RUSTFS_HTTP_SOCKET_RECV_BUFFER_BYTES is
+    // set, see configure_listener_socket), and sets TCP_KEEPALIVE on non-Apple
+    // platforms where accepted sockets inherit it.
+    //
+    // Apple/XNU targets apply TCP_KEEPALIVE here instead: pre-macOS-14 XNU
+    // drops listening sockets to CLOSED when TCP_KEEPALIVE is set before
+    // ESTABLISHED, and XNU never inherits t_keepidle onto accepted sockets.
+    //
+    // Linux also sets TCP_QUICKACK per connection because it is not inherited.
+    #[cfg(target_vendor = "apple")]
+    {
+        let keepalive = get_default_tcp_keepalive();
+        if let Err(err) = socket_ref.set_tcp_keepalive(&keepalive) {
+            debug!(
+                event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+                component = LOG_COMPONENT_SERVER,
+                subsystem = LOG_SUBSYSTEM_TRANSPORT,
+                option = "TCP_KEEPALIVE",
+                error = %err,
+                "Socket option is unavailable"
+            );
+        }
+    }
+
+    // Enable TCP QuickAck to reduce latency for small requests (Linux only)
+    #[cfg(target_os = "linux")]
+    if let Err(err) = socket_ref.set_tcp_quickack(true) {
+        debug!(?err, "Failed to set TCP_QUICKACK");
+    }
+
+    // Debug-only: verify listening socket options were inherited
+    #[cfg(debug_assertions)]
+    {
+        debug!(
+            nodelay = socket_ref.tcp_nodelay().unwrap_or(false),
+            "TCP_NODELAY inherited from listening socket"
+        );
+    }
 }
 
 fn get_default_tcp_keepalive() -> TcpKeepalive {
@@ -10861,5 +10887,79 @@ mod tests {
             external_result.is_err(),
             "external connection must still reject >20 pending-accept RST_STREAM bursts with GOAWAY(ENHANCE_YOUR_CALM)"
         );
+    }
+
+    #[test]
+    fn http_listener_socket_keepalive_policy() {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP)).expect("TCP socket");
+        configure_listener_socket(&socket, 0).expect("configure listener socket");
+
+        #[cfg(target_vendor = "apple")]
+        {
+            assert!(
+                !socket.keepalive().expect("read listener SO_KEEPALIVE"),
+                "Apple listening sockets must not enable TCP keepalive before accept"
+            );
+            assert_ne!(
+                socket.tcp_keepalive_time().expect("read listener TCP_KEEPALIVE"),
+                Duration::from_secs(60),
+                "Apple listening sockets must not set TCP_KEEPALIVE before accept (triggers XNU <14 60s listener drop)"
+            );
+        }
+
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            assert!(
+                socket.keepalive().expect("read listener SO_KEEPALIVE"),
+                "non-Apple listening sockets should keep SO_KEEPALIVE enabled for inheritance"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_accepted_socket_receives_tcp_keepalive() {
+        let raw_listener =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP)).expect("TCP socket");
+        configure_listener_socket(&raw_listener, 0).expect("configure listener socket");
+        let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback address");
+        raw_listener.bind(&bind_addr.into()).expect("bind loopback listener");
+        raw_listener.listen(16).expect("listen loopback listener");
+        let listener = TcpListener::from_std(raw_listener.into()).expect("tokio listener");
+        let addr = listener.local_addr().expect("listener address");
+
+        let connect_task = tokio::spawn(async move { TcpStream::connect(addr).await });
+        let (accepted, _) = listener.accept().await.expect("accept loopback connection");
+        let _client = connect_task
+            .await
+            .expect("connect task join")
+            .expect("connect loopback client");
+
+        configure_accepted_socket(&accepted);
+        let accepted_ref = SockRef::from(&accepted);
+
+        assert!(
+            accepted_ref.keepalive().expect("read accepted SO_KEEPALIVE"),
+            "accepted connection must have SO_KEEPALIVE enabled"
+        );
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            assert_eq!(
+                accepted_ref.tcp_keepalive_time().expect("read accepted TCP_KEEPALIVE"),
+                Duration::from_secs(60),
+                "accepted connection must receive 60s TCP keepalive idle time"
+            );
+            assert_eq!(
+                accepted_ref.tcp_keepalive_interval().expect("read accepted TCP_KEEPINTVL"),
+                Duration::from_secs(5),
+                "accepted connection must receive 5s TCP keepalive interval"
+            );
+            assert_eq!(
+                accepted_ref.tcp_keepalive_retries().expect("read accepted TCP_KEEPCNT"),
+                3,
+                "accepted connection must receive 3 TCP keepalive retries"
+            );
+        }
     }
 }

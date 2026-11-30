@@ -971,6 +971,12 @@ async fn handle_read_file(req: Request<Incoming>) -> Response<Body> {
 
     let request_url = req.uri().to_string();
     let request_method = req.method().clone();
+    let request_id = req
+        .headers()
+        .get(rustfs_utils::http::headers::REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("-")
+        .to_owned();
     let query = match parse_query::<ReadFileQuery>(&req) {
         Ok(query) => query,
         Err(response) => return *response,
@@ -1003,6 +1009,7 @@ async fn handle_read_file(req: Request<Incoming>) -> Response<Body> {
             component = LOG_COMPONENT_INTERNODE_RPC,
             subsystem = LOG_SUBSYSTEM_FILE_TRANSFER,
             operation = INTERNODE_OPERATION_READ_FILE_STREAM,
+            request_id = %request_id,
             result = "rejected",
             status_code = StatusCode::BAD_REQUEST.as_u16(),
             rpc_path = req.uri().path(),
@@ -1028,6 +1035,7 @@ async fn handle_read_file(req: Request<Incoming>) -> Response<Body> {
                     component = LOG_COMPONENT_INTERNODE_RPC,
                     subsystem = LOG_SUBSYSTEM_FILE_TRANSFER,
                     operation = INTERNODE_OPERATION_READ_FILE_STREAM,
+                    request_id = %request_id,
                     result = "failed",
                     status_code = StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
                     rpc_path = req.uri().path(),

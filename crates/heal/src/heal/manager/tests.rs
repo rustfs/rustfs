@@ -2581,6 +2581,48 @@ fn test_priority_queue_fairness_skips_blocked_best_effort_source() {
 }
 
 #[test]
+fn test_priority_queue_fairness_prevents_high_priority_mrf_from_starving_scanner() {
+    let mut queue = PriorityHealQueue::new();
+    for index in 0..8 {
+        assert_eq!(
+            queue.push(bucket_request(&format!("mrf-high-{index}"), HealPriority::High, HealRequestSource::Mrf)),
+            QueuePushOutcome::Accepted
+        );
+    }
+    assert_eq!(
+        queue.push(bucket_request("scanner", HealPriority::Low, HealRequestSource::Scanner)),
+        QueuePushOutcome::Accepted
+    );
+    assert_eq!(
+        queue.push(bucket_request("read-repair", HealPriority::Low, HealRequestSource::ReadRepair)),
+        QueuePushOutcome::Accepted
+    );
+
+    for _ in 0..4 {
+        let (request, _) = queue.pop_runnable_with_fairness(|_| true, |_| None);
+        assert_eq!(request.expect("High MRF quantum should run").source, HealRequestSource::Mrf);
+    }
+    let (request, _) = queue.pop_runnable_with_fairness(|_| true, |_| None);
+    assert_eq!(
+        request
+            .expect("Scanner must not be starved by High-priority MRF burst")
+            .source,
+        HealRequestSource::Scanner
+    );
+    for _ in 0..4 {
+        let (request, _) = queue.pop_runnable_with_fairness(|_| true, |_| None);
+        assert_eq!(request.expect("Next High MRF quantum should run").source, HealRequestSource::Mrf);
+    }
+    let (request, _) = queue.pop_runnable_with_fairness(|_| true, |_| None);
+    assert_eq!(
+        request
+            .expect("ReadRepair must not be starved by High-priority MRF burst")
+            .source,
+        HealRequestSource::ReadRepair
+    );
+}
+
+#[test]
 fn test_priority_queue_fifo_same_priority() {
     let mut queue = PriorityHealQueue::new();
 

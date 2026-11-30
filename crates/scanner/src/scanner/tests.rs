@@ -9352,6 +9352,25 @@ fn superseded_retry_caps_at_the_default_cycle_and_resets_after_convergence() {
 }
 
 #[test]
+fn pending_maintenance_retry_converges_promptly_and_caps_at_cycle_interval() {
+    let config = ScannerRuntimeConfig {
+        cycle_interval: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let mut backoff = ScannerRetryBackoff::default();
+    assert_eq!(scanner_pending_maintenance_retry_interval(backoff, &config), None);
+    for expected in [1, 2, 4, 8, 16, 32, 60, 60] {
+        backoff.record_retryable_cycle(true);
+        assert_eq!(
+            scanner_pending_maintenance_retry_interval(backoff, &config),
+            Some(Duration::from_secs(expected))
+        );
+    }
+    backoff.record_retryable_cycle(false);
+    assert_eq!(scanner_pending_maintenance_retry_interval(backoff, &config), None);
+}
+
+#[test]
 fn superseded_retry_caps_fast_cycles_without_changing_the_generic_retry_cap() {
     let mut backoff = ScannerRetryBackoff::default();
     for _ in 0..40 {

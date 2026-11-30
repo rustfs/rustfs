@@ -96,4 +96,7 @@ pub use system_process::{
     ProcessAttributeError, ProcessAttributes, ProcessStats, ProcessStatusType, collect_process_attributes,
     collect_process_metrics,
 };
-pub use tier::{TierRequestStats, collect_tier_request_metrics};
+pub use tier::{
+    TierInventoryEntry, TierRequestStats, TierTransitionLast24hEntry, TierUsageSnapshot, collect_tier_request_metrics,
+    collect_tier_usage_metrics,
+};

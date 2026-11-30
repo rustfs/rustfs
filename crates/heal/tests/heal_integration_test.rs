@@ -1088,3 +1088,240 @@ async fn bucket_removal_recovers_delete_proofs_before_removing_empty_volumes() {
         "all empty replicas should be removed after proof settlement"
     );
 }
+
+#[test]
+#[serial]
+fn crash_recovery_erasure_set_does_not_recreate_deleted_bucket_and_repairs_live_bucket() {
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("crash-recovery-deleted-bucket".to_owned())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(STACK_SIZE)
+                .enable_all()
+                .build()
+                .expect("crash recovery runtime");
+            runtime.block_on(crash_recovery_erasure_set_does_not_recreate_deleted_bucket_and_repairs_live_bucket_case());
+        })
+        .expect("crash recovery test thread")
+        .join()
+        .expect("crash recovery test result");
+}
+
+async fn crash_recovery_erasure_set_does_not_recreate_deleted_bucket_and_repairs_live_bucket_case() {
+    use storage_api::integration::EcstoreStorageError;
+
+    let (disk_paths, ecstore, storage) = heal_env(TestECStoreEnvBuilder::default()).await;
+    let deleted_bucket = "crash-recovery-deleted";
+    let live_bucket = "crash-recovery-live";
+    let payload = non_inline_test_data();
+
+    create_test_bucket(&ecstore, deleted_bucket).await;
+    create_test_bucket(&ecstore, live_bucket).await;
+    upload_test_object(&ecstore, deleted_bucket, "temp.bin", &payload).await;
+    upload_test_object(&ecstore, live_bucket, "keep.bin", &payload).await;
+    wait_for_object_copies(&disk_paths, deleted_bucket, "temp.bin").await;
+    wait_for_object_copies(&disk_paths, live_bucket, "keep.bin").await;
+
+    // Mirror `HealManager::process_unclean_shutdown`: snapshot existing buckets at startup
+    // with default `recreate_missing: true` and empty `heal_endpoints`.
+    let mut request = HealRequest::new(
+        HealType::ErasureSet {
+            buckets: vec![deleted_bucket.to_owned(), live_bucket.to_owned()],
+            set_disk_id: "pool_0_set_0".to_owned(),
+        },
+        HealOptions {
+            timeout: None,
+            ..HealOptions::default()
+        },
+        HealPriority::Low,
+    );
+    request.source = HealRequestSource::AutoHeal;
+
+    // Client deletes all objects and deletes the bucket before the queued heal runs.
+    ecstore
+        .delete_object(deleted_bucket, "temp.bin", ObjectOptions::default())
+        .await
+        .expect("delete object before DeleteBucket");
+    ecstore
+        .delete_bucket(deleted_bucket, &Default::default())
+        .await
+        .expect("DeleteBucket should succeed");
+    assert!(
+        disk_paths.iter().all(|path| !path.join(deleted_bucket).exists()),
+        "DeleteBucket must remove the deleted bucket directory from every drive"
+    );
+
+    // Simulate a live bucket missing its directory on one drive so the same crash-recovery
+    // run also proves partial directory loss is still repaired.
+    fs::remove_dir_all(disk_paths[0].join(live_bucket))
+        .await
+        .expect("remove live bucket directory on disk 0");
+    assert!(!disk_paths[0].join(live_bucket).exists());
+
+    HealTask::from_request(request, storage.clone())
+        .execute()
+        .await
+        .expect("crash-recovery erasure set heal must complete without recreating deleted bucket");
+
+    assert!(
+        disk_paths.iter().all(|path| !path.join(deleted_bucket).exists()),
+        "deleted bucket directory must stay absent on every drive after crash-recovery heal"
+    );
+    let listed = ecstore
+        .list_bucket(&Default::default())
+        .await
+        .expect("list buckets after crash-recovery heal");
+    assert!(
+        !listed.iter().any(|bucket| bucket.name == deleted_bucket),
+        "deleted bucket must not reappear in ListBuckets"
+    );
+    assert!(listed.iter().any(|bucket| bucket.name == live_bucket), "live bucket must remain listed");
+
+    let mut reader = PutObjReader::from_vec(b"should-fail".to_vec());
+    let put_err = ecstore
+        .put_object(deleted_bucket, "after-delete.bin", &mut reader, &ObjectOptions::default())
+        .await
+        .expect_err("PUT to a deleted bucket must fail after crash-recovery heal");
+    assert!(
+        matches!(put_err, EcstoreStorageError::BucketNotFound(_) | EcstoreStorageError::VolumeNotFound),
+        "expected missing-bucket error for deleted bucket PUT, got: {put_err:?}"
+    );
+
+    assert!(
+        disk_paths[0].join(live_bucket).is_dir(),
+        "crash-recovery heal must still reconstruct a missing directory for a live bucket"
+    );
+    assert!(
+        disk_paths[0].join(live_bucket).join("keep.bin").join("xl.meta").exists(),
+        "crash-recovery heal must repair missing object shards on the live bucket"
+    );
+}
+
+#[test]
+#[serial]
+fn fenced_bucket_heal_and_delete_recovery_classify_retired_bucket_as_stale() {
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("fenced-retired-bucket-heal".to_owned())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(STACK_SIZE)
+                .enable_all()
+                .build()
+                .expect("fenced retired bucket runtime");
+            runtime.block_on(fenced_bucket_heal_and_delete_recovery_classify_retired_bucket_as_stale_case());
+        })
+        .expect("fenced retired bucket test thread")
+        .join()
+        .expect("fenced retired bucket test result");
+}
+
+async fn fenced_bucket_heal_and_delete_recovery_classify_retired_bucket_as_stale_case() {
+    use rustfs_heal::Error;
+
+    let (disk_paths, ecstore, storage) = heal_env(TestECStoreEnvBuilder::default()).await;
+
+    // 1. Concurrent DeleteBucket after incarnation lookup (TOCTOU window): retired generation
+    //    must classify as StaleBucketIncarnation and must never recreate directories.
+    let retired_bucket = "retired-toctou-bucket";
+    create_test_bucket(&ecstore, retired_bucket).await;
+    let retired_incarnation = storage
+        .bucket_incarnation_id(retired_bucket)
+        .await
+        .expect("lookup live incarnation")
+        .expect("new bucket has an authoritative incarnation");
+    ecstore
+        .delete_bucket(retired_bucket, &Default::default())
+        .await
+        .expect("delete bucket after incarnation snapshot");
+
+    assert_eq!(
+        storage
+            .bucket_incarnation_id(retired_bucket)
+            .await
+            .expect("missing bucket incarnation should return Ok(None)"),
+        None
+    );
+
+    let heal_err = storage
+        .heal_bucket_at_incarnation(
+            retired_bucket,
+            retired_incarnation,
+            &HealOpts {
+                recreate: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("fenced bucket heal must reject a retired generation");
+    assert!(
+        matches!(
+            &heal_err,
+            Error::StaleBucketIncarnation { bucket, expected }
+                if bucket == retired_bucket && *expected == Some(retired_incarnation)
+        ),
+        "expected StaleBucketIncarnation for retired bucket heal, got: {heal_err:?}"
+    );
+    assert!(
+        disk_paths.iter().all(|path| !path.join(retired_bucket).exists()),
+        "fenced bucket heal must not recreate a retired bucket directory"
+    );
+
+    let recovery_err = storage
+        .recover_delete_transactions(retired_bucket, None, Some(retired_incarnation), &HealOpts::default())
+        .await
+        .expect_err("fenced delete recovery must reject a retired generation");
+    assert!(
+        matches!(
+            &recovery_err,
+            Error::StaleBucketIncarnation { bucket, expected }
+                if bucket == retired_bucket && *expected == Some(retired_incarnation)
+        ),
+        "expected StaleBucketIncarnation for retired delete recovery, got: {recovery_err:?}"
+    );
+
+    // 2. Fail-closed negative case: removing `.bucket-incarnation` on a live non-retired bucket
+    //    must NOT be misclassified as StaleBucketIncarnation.
+    let corrupt_bucket = "live-missing-incarnation-bucket";
+    create_test_bucket(&ecstore, corrupt_bucket).await;
+    let live_incarnation = storage
+        .bucket_incarnation_id(corrupt_bucket)
+        .await
+        .expect("lookup live incarnation")
+        .expect("live bucket has an authoritative incarnation");
+    ecstore
+        .delete_object(
+            ".rustfs.sys",
+            &format!("buckets/{corrupt_bucket}/.bucket-incarnation"),
+            ObjectOptions::default(),
+        )
+        .await
+        .expect("simulate missing incarnation sidecar on a live non-retired bucket");
+
+    let corrupt_err = storage
+        .heal_bucket_at_incarnation(
+            corrupt_bucket,
+            live_incarnation,
+            &HealOpts {
+                recreate: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("missing incarnation sidecar on a live non-retired bucket must fail closed");
+    assert!(
+        !matches!(corrupt_err, Error::StaleBucketIncarnation { .. }),
+        "live non-retired bucket with missing incarnation metadata must not be treated as deleted: {corrupt_err:?}"
+    );
+    assert!(
+        corrupt_err
+            .to_string()
+            .contains("bucket incarnation metadata is not authoritative"),
+        "expected authoritative-metadata failure for live corrupted bucket, got: {corrupt_err:?}"
+    );
+}

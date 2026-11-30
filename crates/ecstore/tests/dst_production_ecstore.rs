@@ -29,10 +29,10 @@ use http::HeaderMap;
 use rustfs_filemeta::FileMeta;
 use sha2::{Digest, Sha256};
 use storage_api::dst_production_ecstore::{
-    BLOCK_SIZE_V2, BucketOperations, CHECK_PART_FILE_CORRUPT, CHECK_PART_SUCCESS, CrashPoint, CrashSemantics, DiskAPI,
-    DstSimSetFixture, EcstoreResult, Error as EcstoreError, HealOperations, HealOpts, HealScanMode, MakeBucketOptions, ObjectIO,
-    ObjectOperations, ObjectOptions, PutObjReader, ReadOptions, RngSource, STORAGE_FORMAT_FILE, SimDiskIoTrait, SimRng,
-    dst_object_options, is_err_object_not_found, load_format_erasure, make_dst_sim_set_disks,
+    BLOCK_SIZE_V2, BucketOperations, CHECK_PART_FILE_CORRUPT, CHECK_PART_SUCCESS, CompletePart, CrashPoint, CrashSemantics,
+    DiskAPI, DstSimSetFixture, EcstoreResult, Error as EcstoreError, HealOperations, HealOpts, HealScanMode, MakeBucketOptions,
+    MultipartOperations, ObjectIO, ObjectOperations, ObjectOptions, PutObjReader, ReadOptions, RngSource, STORAGE_FORMAT_FILE,
+    SimDiskIoTrait, SimRng, dst_object_options, is_err_object_not_found, load_format_erasure, make_dst_sim_set_disks,
 };
 use tokio::io::AsyncReadExt;
 
@@ -741,4 +741,285 @@ async fn dst_prod_test4_deterministic_multiseed_concurrent_chaos_and_replay_equi
         let digest_run2 = execute_chaos_seed(seed).await;
         assert_eq!(digest_run1, digest_run2, "deterministic replay invariant violated for seed {seed:#x}");
     }
+}
+
+// ============================================================================
+// Test 5: Real ECStore multipart commit crash cutpoints (backlog#3390 P0-5):
+//         - `fault.multipart_crashed_before_commit_rename`
+//           (`CrashPoint::MultipartBeforeCommitRename`)
+//         - `fault.multipart_crashed_before_cleanup`
+//           (`CrashPoint::MultipartAfterCommitBeforeCleanup`)
+// ============================================================================
+#[tokio::test]
+async fn dst_prod_test5_multipart_commit_crash_cutpoints_before_rename_and_before_cleanup() {
+    let opts = ObjectOptions::default();
+
+    // ------------------------------------------------------------------------
+    // Cutpoint A: `fault.multipart_crashed_before_commit_rename` (4 seeds)
+    // Pre-commit crash after parts are staged/locked, before rename_data commit:
+    //   1. Real cutpoint fires and consumes its one-shot arm.
+    //   2. After ALICE power-loss reboot, prior object v1 stays 100% intact
+    //      (and a brand-new key remains absent — zero partial visibility).
+    //   3. Retrying `complete_multipart_upload` commits cleanly and reads back
+    //      100% bit-exact concatenated multipart bytes.
+    // ------------------------------------------------------------------------
+    let mut before_rename_hits = 0usize;
+    for &seed in &[0x4D50_0001_u64, 0x4D50_0002_u64, 0x4D50_0003_u64, 0x4D50_0004_u64] {
+        let fixture = make_dst_sim_set_disks(seed, 4, 2, None)
+            .await
+            .expect("dst sim SetDisks for multipart pre-rename cutpoint");
+        for sim in &fixture.sim_disks {
+            sim.set_crash_semantics(CrashSemantics::DirtySubsetAndSectorTear);
+        }
+        let bucket = "dst-mp-before-rename";
+        fixture
+            .set_disks
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("make_bucket");
+
+        let overwrite_key = format!("mp/overwrite-before-rename-{seed:x}.bin");
+        let fresh_key = format!("mp/fresh-before-rename-{seed:x}.bin");
+        let v1_payload = deterministic_payload(seed, "mp-v1", BLOCK_SIZE_V2 + 12_288);
+        put_bytes(&fixture, bucket, &overwrite_key, &v1_payload)
+            .await
+            .expect("commit baseline v1");
+
+        for (key, prior) in [(&overwrite_key, Some(&v1_payload)), (&fresh_key, None)] {
+            let part1 = deterministic_payload(seed ^ 0x11, key, 5 * 1024 * 1024);
+            let part2 = deterministic_payload(seed ^ 0x22, key, 65_536);
+            let mut expected = Vec::with_capacity(part1.len() + part2.len());
+            expected.extend_from_slice(&part1);
+            expected.extend_from_slice(&part2);
+
+            let upload = fixture
+                .set_disks
+                .new_multipart_upload(bucket, key, &opts)
+                .await
+                .expect("new_multipart_upload");
+            let mut r1 = PutObjReader::from_vec(part1);
+            let p1 = fixture
+                .set_disks
+                .put_object_part(bucket, key, &upload.upload_id, 1, &mut r1, &opts)
+                .await
+                .expect("put part 1");
+            let mut r2 = PutObjReader::from_vec(part2);
+            let p2 = fixture
+                .set_disks
+                .put_object_part(bucket, key, &upload.upload_id, 2, &mut r2, &opts)
+                .await
+                .expect("put part 2");
+            let parts = vec![
+                CompletePart {
+                    part_num: 1,
+                    etag: p1.etag,
+                    ..Default::default()
+                },
+                CompletePart {
+                    part_num: 2,
+                    etag: p2.etag,
+                    ..Default::default()
+                },
+            ];
+
+            // Arm REAL ECStore cutpoint `MultipartBeforeCommitRename`.
+            fixture.crash_registry.arm(CrashPoint::MultipartBeforeCommitRename, key);
+            let crashed = fixture
+                .set_disks
+                .clone()
+                .complete_multipart_upload(bucket, key, &upload.upload_id, parts.clone(), &opts)
+                .await;
+            assert!(
+                crashed.is_err(),
+                "seed={seed:#x} key={key}: MultipartBeforeCommitRename must abort complete_multipart_upload"
+            );
+            assert!(
+                !fixture
+                    .crash_registry
+                    .take_if_armed(CrashPoint::MultipartBeforeCommitRename, key),
+                "seed={seed:#x} key={key}: real ECStore MultipartBeforeCommitRename cutpoint must have fired"
+            );
+            before_rename_hits += 1;
+
+            // Simulate abrupt ALICE power loss right at the cutpoint.
+            fixture.crash_and_reboot_all();
+
+            // Verify zero corrupt xl.meta and zero partial visibility.
+            for (slot, sim_disk) in fixture.sim_disks.iter().enumerate() {
+                let xl_rel = format!("{bucket}/{key}/{STORAGE_FORMAT_FILE}");
+                if let Ok(raw) = SimDiskIoTrait::read_file(sim_disk.sim(), &xl_rel).await {
+                    assert!(
+                        FileMeta::load(&raw).is_ok(),
+                        "corrupt xl.meta on drive {slot} after MultipartBeforeCommitRename"
+                    );
+                }
+            }
+            match prior {
+                Some(v1) => {
+                    assert_eq!(
+                        get_bytes(&fixture, bucket, key).await.expect("prior v1 must remain intact"),
+                        *v1,
+                        "pre-rename crash must leave prior object v1 bit-exact"
+                    );
+                }
+                None => {
+                    let res = get_bytes(&fixture, bucket, key).await;
+                    assert!(
+                        res.is_err() && is_err_object_not_found(res.as_ref().unwrap_err()),
+                        "pre-rename crash on fresh key must not expose partial object: {res:?}"
+                    );
+                }
+            }
+
+            // Retrying completion after reboot must succeed cleanly and commit full multipart payload!
+            fixture
+                .set_disks
+                .clone()
+                .complete_multipart_upload(bucket, key, &upload.upload_id, parts, &opts)
+                .await
+                .expect("retry complete_multipart_upload after pre-rename crash must succeed");
+            assert_eq!(
+                get_bytes(&fixture, bucket, key).await.expect("read retried multipart object"),
+                expected,
+                "retried multipart object bytes must match part1 || part2"
+            );
+        }
+    }
+    assert_eq!(
+        before_rename_hits, 8,
+        "fault.multipart_crashed_before_commit_rename must hit across all 4 seeds (overwrite + fresh)"
+    );
+
+    // ------------------------------------------------------------------------
+    // Cutpoint B: `fault.multipart_crashed_before_cleanup` (4 seeds)
+    // Post-commit crash after authoritative `rename_data` commit succeeds,
+    // before stale part staging cleanup:
+    //   1. Real cutpoint fires and consumes its one-shot arm.
+    //   2. After ALICE power-loss reboot, newly committed multipart payload is
+    //      100% durably readable (zero data loss!).
+    //   3. All 4 drives have valid xl.meta and pass HighwayHash256S `verify_file`
+    //      after post-crash heal.
+    // ------------------------------------------------------------------------
+    let mut before_cleanup_hits = 0usize;
+    for &seed in &[0x4D50_0101_u64, 0x4D50_0102_u64, 0x4D50_0103_u64, 0x4D50_0104_u64] {
+        let fixture = make_dst_sim_set_disks(seed, 4, 2, None)
+            .await
+            .expect("dst sim SetDisks for multipart pre-cleanup cutpoint");
+        for sim in &fixture.sim_disks {
+            sim.set_crash_semantics(CrashSemantics::DirtySubsetAndSectorTear);
+        }
+        let bucket = "dst-mp-before-cleanup";
+        fixture
+            .set_disks
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("make_bucket");
+
+        let key = format!("mp/committed-before-cleanup-{seed:x}.bin");
+        let part1 = deterministic_payload(seed ^ 0x33, &key, 5 * 1024 * 1024);
+        let part2 = deterministic_payload(seed ^ 0x44, &key, 98_304);
+        let mut expected = Vec::with_capacity(part1.len() + part2.len());
+        expected.extend_from_slice(&part1);
+        expected.extend_from_slice(&part2);
+
+        let upload = fixture
+            .set_disks
+            .new_multipart_upload(bucket, &key, &opts)
+            .await
+            .expect("new_multipart_upload");
+        let mut r1 = PutObjReader::from_vec(part1);
+        let p1 = fixture
+            .set_disks
+            .put_object_part(bucket, &key, &upload.upload_id, 1, &mut r1, &opts)
+            .await
+            .expect("put part 1");
+        let mut r2 = PutObjReader::from_vec(part2);
+        let p2 = fixture
+            .set_disks
+            .put_object_part(bucket, &key, &upload.upload_id, 2, &mut r2, &opts)
+            .await
+            .expect("put part 2");
+        let parts = vec![
+            CompletePart {
+                part_num: 1,
+                etag: p1.etag,
+                ..Default::default()
+            },
+            CompletePart {
+                part_num: 2,
+                etag: p2.etag,
+                ..Default::default()
+            },
+        ];
+
+        // Arm REAL ECStore cutpoint `MultipartAfterCommitBeforeCleanup`.
+        fixture
+            .crash_registry
+            .arm(CrashPoint::MultipartAfterCommitBeforeCleanup, &key);
+        let crashed = fixture
+            .set_disks
+            .clone()
+            .complete_multipart_upload(bucket, &key, &upload.upload_id, parts, &opts)
+            .await;
+        assert!(
+            crashed.is_err(),
+            "seed={seed:#x}: MultipartAfterCommitBeforeCleanup must interrupt complete_multipart_upload"
+        );
+        assert!(
+            !fixture
+                .crash_registry
+                .take_if_armed(CrashPoint::MultipartAfterCommitBeforeCleanup, &key),
+            "seed={seed:#x}: real ECStore MultipartAfterCommitBeforeCleanup cutpoint must have fired"
+        );
+        before_cleanup_hits += 1;
+
+        // Simulate abrupt ALICE power loss right after commit before cleanup.
+        fixture.crash_and_reboot_all();
+
+        // Newly committed multipart object MUST survive power loss 100% bit-exact!
+        assert_eq!(
+            get_bytes(&fixture, bucket, &key)
+                .await
+                .expect("committed multipart object must survive pre-cleanup power loss"),
+            expected,
+            "seed={seed:#x}: committed multipart payload must be bit-exact after pre-cleanup crash"
+        );
+
+        // Post-crash heal converges cleanly and every drive verifies both parts!
+        let (_heal_item, heal_err) = fixture
+            .set_disks
+            .heal_object(
+                bucket,
+                &key,
+                "",
+                &HealOpts {
+                    scan_mode: HealScanMode::Deep,
+                    remove: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("post-crash heal_object");
+        assert!(heal_err.is_none(), "post-crash heal error: {heal_err:?}");
+
+        for (slot, disk) in fixture.disks.iter().enumerate() {
+            let fi = disk
+                .read_version("", bucket, &key, "", &ReadOptions::default())
+                .await
+                .expect("xl.meta readable on all drives after pre-cleanup crash");
+            let check = disk
+                .verify_file(bucket, &key, &fi)
+                .await
+                .expect("verify_file on committed multipart object");
+            assert_eq!(
+                check.results,
+                vec![CHECK_PART_SUCCESS, CHECK_PART_SUCCESS],
+                "drive {slot} must pass HighwayHash256S verification for both parts"
+            );
+        }
+    }
+    assert_eq!(
+        before_cleanup_hits, 4,
+        "fault.multipart_crashed_before_cleanup must hit across all 4 seeds"
+    );
 }

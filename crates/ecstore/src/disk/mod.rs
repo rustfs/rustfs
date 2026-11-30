@@ -1752,10 +1752,19 @@ impl Disk {
         }
     }
 
-    pub(crate) fn is_faulty(&self) -> bool {
+    pub fn is_faulty(&self) -> bool {
         match self {
             Disk::Local(local_disk) => local_disk.is_faulty(),
             Disk::Remote(remote_disk) => remote_disk.is_faulty(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => false,
+        }
+    }
+
+    pub(crate) async fn probe_quorum_recovery_if_faulty(&self) -> bool {
+        match self {
+            Disk::Remote(remote_disk) => remote_disk.probe_quorum_recovery_if_faulty().await,
+            Disk::Local(_) => false,
             #[cfg(feature = "dst")]
             Disk::Sim(_) => false,
         }
