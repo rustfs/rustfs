@@ -142,7 +142,7 @@ const DECOMMISSION_ENTRY_CONCURRENCY_DEFAULT_CAP: usize = 8;
 const DECOMMISSION_ENTRY_CONCURRENCY_HARD_CAP: usize = 64;
 const DECOMMISSION_ENTRY_WORKERS_PER_SET: usize = 2;
 const DECOMMISSION_CAPACITY_SNAPSHOT_CONCURRENCY: usize = 4;
-const DECOMMISSION_META_PREFIXES: [&str; 3] = [CONFIG_PREFIX, BUCKET_META_PREFIX, ILM_META_PREFIX];
+const DECOMMISSION_META_PREFIXES: [&str; 5] = [CONFIG_PREFIX, BUCKET_META_PREFIX, ILM_META_PREFIX, "s3tables", "s3vectors"];
 const DECOMMISSION_CAPACITY_LEGACY_MODEL_VERSION: u16 = 1;
 const DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION: u16 = 2;
 #[cfg(test)]
@@ -43365,6 +43365,12 @@ mod pools_tests {
             err.to_string()
                 .contains("failed to start decommission routines: scheduled 1 of 2 expected workers")
         );
+    }
+
+    #[test]
+    fn test_decommission_meta_prefixes_include_s3tables_and_s3vectors() {
+        assert!(super::DECOMMISSION_META_PREFIXES.contains(&"s3tables"));
+        assert!(super::DECOMMISSION_META_PREFIXES.contains(&"s3vectors"));
     }
 
     #[test]

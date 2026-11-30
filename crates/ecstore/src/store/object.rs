@@ -5175,23 +5175,144 @@ impl ECStore {
         data: &mut PutObjReader,
         opts: &ObjectOptions,
     ) -> Result<(ObjectInfo, Option<OldCurrentSize>)> {
-        let (object, opts) = Box::pin(self.prepare_put_object(bucket, object, opts)).await?;
-        let idx = self
-            .select_put_object_pool_idx(bucket, object.as_str(), data.size(), &opts)
-            .await?;
-        let mut opts = opts;
+        let request_no_lock = opts.no_lock;
+        let (object, mut opts) = Box::pin(self.prepare_put_object(bucket, object, opts)).await?;
+        let mut _conditional_lifecycle_guard = None;
+        let mut _conditional_object_guards = None;
+        let idx = if !self.single_pool()
+            && opts.http_preconditions.is_some()
+            && !request_no_lock
+            && !opts.data_movement
+            && !opts.replication_request
+            && !opts.versioned
+            && !opts.version_suspended
+        {
+            if !is_meta_bucketname(bucket) {
+                if opts.defer_put_object_lock_snapshot {
+                    let expected = opts
+                        .expected_bucket_incarnation_id
+                        .ok_or_else(|| Error::other("destructive PUT is missing its bucket incarnation"))?;
+                    let snapshot = match opts.bucket_lifecycle_lock_fence.as_ref() {
+                        Some(fence) => self.object_lock_config_snapshot_under_lifecycle_fence(bucket, fence).await?,
+                        None => self.object_lock_config_snapshot_for_single_put(bucket).await?,
+                    };
+                    if !snapshot.is_valid_for_destructive_put(self.id, bucket, expected) {
+                        return Err(Error::other("PUT bucket generation or configuration changed while staging"));
+                    }
+                    snapshot.add_lock_fences(&mut opts);
+                    opts.object_lock_config_snapshot = Some(snapshot);
+                    opts.defer_put_object_lock_snapshot = false;
+                }
+                if let Some(expected_incarnation_id) = opts.expected_bucket_incarnation_id
+                    && opts.bucket_lifecycle_lock_fence.is_none()
+                {
+                    let guard = self.acquire_bucket_incarnation_fence(bucket, expected_incarnation_id).await?;
+                    guard.attach_to_object_options(&mut opts);
+                    _conditional_lifecycle_guard = Some(guard);
+                }
+                if crate::bucket::metadata_sys::needs_commit_metadata_snapshot(&self.ctx, bucket, &opts) {
+                    opts = crate::bucket::metadata_sys::capture_commit_metadata_snapshot_for_options_in(
+                        &self.ctx,
+                        bucket,
+                        opts.expected_bucket_incarnation_id,
+                        &opts,
+                    )
+                    .await?;
+                }
+            }
+            if !self.ctx.lock_manager().is_disabled() {
+                let guards = self
+                    .acquire_all_physical_object_write_locks("put_object_conditional", bucket, object.as_str())
+                    .await?;
+                for guard in &guards {
+                    guard.add_namespace_lock_fence(&mut opts);
+                }
+                opts.no_lock = true;
+                _conditional_object_guards = Some(guards);
+            }
+            let preconditions = opts.http_preconditions.clone().expect("checked http_preconditions above");
+            let mut lookup_opts = opts.clone();
+            lookup_opts.http_preconditions = None;
+            lookup_opts.no_lock = true;
+            lookup_opts.metadata_cache_safe = false;
+            lookup_opts.metadata_cache_fence_proof = None;
+            lookup_opts.suppress_read_repair = true;
+            let source_lookup = self
+                .get_latest_object_info_for_conditional_write(bucket, object.as_str(), &lookup_opts)
+                .await;
+            let (source_res, source_pool_and_time) = match source_lookup {
+                Ok((info, src_idx)) => {
+                    let check = lookup_opts.precondition_check(&info).map(|()| info);
+                    let src_meta = check.as_ref().ok().map(|oi| (src_idx, oi.mod_time));
+                    (check, src_meta)
+                }
+                Err(err) => (Err(err), None),
+            };
+            if let Some(err) =
+                crate::set_disk::SetDisks::evaluate_write_precondition(source_res, &preconditions, bucket, object.as_str(), &opts)
+            {
+                return Err(err);
+            }
+            let target = self
+                .select_put_object_pool_idx(bucket, object.as_str(), data.size(), &opts)
+                .await?;
+            let target_info = match self.pools[target]
+                .get_object_info(bucket, object.as_str(), &lookup_opts)
+                .await
+            {
+                Ok(info) => Some(info),
+                Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => None,
+                Err(err) => return Err(err),
+            };
+            opts.http_preconditions = Some(match target_info.as_ref() {
+                Some(info) if !info.delete_marker => crate::storage_api_contracts::object::HTTPPreconditions {
+                    if_match: Some(
+                        info.etag
+                            .as_ref()
+                            .filter(|etag| !etag.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| "*".to_string()),
+                    ),
+                    ..Default::default()
+                },
+                _ => crate::storage_api_contracts::object::HTTPPreconditions {
+                    if_none_match: Some("*".to_string()),
+                    ..Default::default()
+                },
+            });
+            if opts.mod_time.is_none()
+                && let Some((src_idx, Some(src_time))) = source_pool_and_time
+                && src_idx != target
+            {
+                let floor = src_time
+                    .checked_add(time::Duration::nanoseconds(1))
+                    .ok_or_else(|| StorageError::other("conditional PUT timestamp is exhausted"))?;
+                opts.mod_time = Some(std::cmp::max(OffsetDateTime::now_utc(), floor));
+            }
+            target
+        } else {
+            self.select_put_object_pool_idx(bucket, object.as_str(), data.size(), &opts)
+                .await?
+        };
         if !self.single_pool() {
             opts.decommission_capacity_admission = crate::bucket::metadata_sys::object_store_if_initialized_in(&self.ctx).await;
         }
+        let mut transition_opts = opts.clone();
+        transition_opts.no_lock = request_no_lock;
         let receipt_sink = install_tier_free_version_receipt_sink(&mut opts);
         let result = Box::pin(self.pools[idx].put_object_with_old_current_size(bucket, object.as_str(), data, &opts)).await;
+        drop(_conditional_object_guards);
+        drop(_conditional_lifecycle_guard);
         enqueue_recorded_tier_free_versions(self, receipt_sink).await;
         match result {
-            Ok((object_info, old_current_size)) => {
-                Box::pin(enqueue_transition_after_write(self, Ok(object_info), LcEventSrc::S3PutObject, &opts))
-                    .await
-                    .map(|object_info| (object_info, old_current_size))
-            }
+            Ok((object_info, old_current_size)) => Box::pin(enqueue_transition_after_write(
+                self,
+                Ok(object_info),
+                LcEventSrc::S3PutObject,
+                &transition_opts,
+            ))
+            .await
+            .map(|object_info| (object_info, old_current_size)),
             Err(err) => Err(err),
         }
     }
@@ -11040,6 +11161,97 @@ mod tests {
             .expect("read the cleaned baseline");
         assert!(!usage.buckets_usage.contains_key(bucket));
         assert!(store.scanner_data_usage_publication_blocked().await);
+    }
+
+    #[tokio::test]
+    async fn multipool_unversioned_conditional_put_enforces_if_none_match_and_if_match_across_pools() {
+        let bucket = "multipool-cond-put-bucket";
+        let (_dirs, store) = multipool_version_test_store(bucket).await;
+        let key = "catalog/entry.json";
+
+        // Seed directly onto pool 0 while pool 1 remains writable.
+        let mut forged_meta = HashMap::new();
+        rustfs_utils::http::insert_str(
+            &mut forged_meta,
+            crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+            Uuid::from_u128(0xdead_beef).to_string(),
+        );
+        let seeded = store.pools[0]
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(b"v1".to_vec()),
+                &ObjectOptions {
+                    user_defined: forged_meta,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed object on pool 0");
+        assert_eq!(
+            seeded.logical_body_revision(),
+            seeded.data_dir,
+            "non-data-movement PUT must strip forged logical body revision header"
+        );
+
+        // If-None-Match: * across multi-pool store must fail with PreconditionFailed even when pool 1 is empty.
+        let create_err = store
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(b"duplicate".to_vec()),
+                &ObjectOptions {
+                    http_preconditions: Some(crate::storage_api_contracts::object::HTTPPreconditions {
+                        if_none_match: Some("*".to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("If-None-Match: * must reject existing key on another pool");
+        assert!(matches!(create_err, StorageError::PreconditionFailed), "got {create_err:?}");
+
+        // If-Match on a missing key across all pools must return ObjectNotFound (404), NOT PreconditionFailed (412).
+        let missing_err = store
+            .put_object(
+                bucket,
+                "catalog/missing.json",
+                &mut PutObjReader::from_vec(b"v1".to_vec()),
+                &ObjectOptions {
+                    http_preconditions: Some(crate::storage_api_contracts::object::HTTPPreconditions {
+                        if_match: Some("\"00000000000000000000000000000000\"".to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("If-Match on missing object must fail");
+        assert!(
+            crate::error::is_err_object_not_found(&missing_err),
+            "expected ObjectNotFound for missing If-Match target, got {missing_err:?}"
+        );
+
+        // Quoted If-Match matching the seeded ETag must update cleanly without deadlock.
+        let quoted_etag = format!("\"{}\"", seeded.etag.as_deref().expect("seeded etag"));
+        let updated = store
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(b"v2-updated".to_vec()),
+                &ObjectOptions {
+                    http_preconditions: Some(crate::storage_api_contracts::object::HTTPPreconditions {
+                        if_match: Some(quoted_etag),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("quoted If-Match must succeed");
+        assert_ne!(updated.etag, seeded.etag);
+        assert_ne!(updated.logical_body_revision(), seeded.logical_body_revision());
     }
 
     #[tokio::test]

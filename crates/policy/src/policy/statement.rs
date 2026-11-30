@@ -170,19 +170,23 @@ fn vector_condition_is_supported(action: S3VectorsAction, key: &KeyName) -> bool
 
 fn validate_vector_statement(
     actions: &ActionSet,
+    not_actions: &ActionSet,
     resources: &ResourceSet,
     not_resources: &ResourceSet,
     conditions: &Functions,
 ) -> Result<()> {
     let has_vector_action = actions.iter().any(|action| matches!(action, Action::S3VectorsAction(_)));
+    let has_vector_not_action = not_actions.iter().any(|action| matches!(action, Action::S3VectorsAction(_)));
     let has_vector_resource = resources
         .iter()
         .chain(not_resources.iter())
         .any(|resource| matches!(resource, Resource::S3Vectors(_)));
-    if has_vector_action && actions.iter().any(|action| !matches!(action, Action::S3VectorsAction(_))) {
+    if (has_vector_action && actions.iter().any(|action| !matches!(action, Action::S3VectorsAction(_))))
+        || (has_vector_not_action && not_actions.iter().any(|action| !matches!(action, Action::S3VectorsAction(_))))
+    {
         return Err(IamError::MixedActionFamilies.into());
     }
-    if (has_vector_action
+    if ((has_vector_action || has_vector_not_action)
         && resources
             .iter()
             .chain(not_resources.iter())
@@ -190,11 +194,12 @@ fn validate_vector_statement(
         || (has_vector_resource
             && actions
                 .iter()
+                .chain(not_actions.iter())
                 .any(|action| !matches!(action, Action::S3VectorsAction(_) | Action::All)))
     {
         return Err(IamError::InvalidResource("s3vectors".into(), "resource and action families differ".into()).into());
     }
-    if has_vector_action || has_vector_resource {
+    if has_vector_action || has_vector_not_action || has_vector_resource {
         for key in conditions.keys() {
             key.is_valid()?;
             let supported = if has_vector_action {
@@ -513,7 +518,9 @@ impl Statement {
             let Some(resource) = requested_vector_resource(action, args.bucket, args.object, args.conditions) else {
                 return false;
             };
-            if validate_vector_statement(&self.actions, &self.resources, &self.not_resources, &self.conditions).is_err() {
+            if validate_vector_statement(&self.actions, &self.not_actions, &self.resources, &self.not_resources, &self.conditions)
+                .is_err()
+            {
                 return false;
             }
             let dyn_resolver = resolver.map(|r| r as &dyn super::variables::PolicyVariableResolver);
@@ -641,7 +648,7 @@ impl Validator for Statement {
         self.not_actions.is_valid()?;
         self.resources.is_valid()?;
         self.not_resources.is_valid()?;
-        validate_vector_statement(&self.actions, &self.resources, &self.not_resources, &self.conditions)?;
+        validate_vector_statement(&self.actions, &self.not_actions, &self.resources, &self.not_resources, &self.conditions)?;
 
         Ok(())
     }
@@ -713,7 +720,9 @@ impl BPStatement {
             let Some(resource) = requested_vector_resource(action, args.bucket, args.object, args.conditions) else {
                 return false;
             };
-            if validate_vector_statement(&self.actions, &self.resources, &self.not_resources, &self.conditions).is_err() {
+            if validate_vector_statement(&self.actions, &self.not_actions, &self.resources, &self.not_resources, &self.conditions)
+                .is_err()
+            {
                 return false;
             }
             return vector_scope_matches(&self.resources, &self.not_resources, &resource, args.conditions, None).await;
@@ -809,7 +818,7 @@ impl Validator for BPStatement {
         self.not_actions.is_valid()?;
         self.resources.is_valid()?;
         self.not_resources.is_valid()?;
-        validate_vector_statement(&self.actions, &self.resources, &self.not_resources, &self.conditions)?;
+        validate_vector_statement(&self.actions, &self.not_actions, &self.resources, &self.not_resources, &self.conditions)?;
 
         Ok(())
     }
@@ -1278,5 +1287,47 @@ mod s3vectors_tests {
         }))
         .expect("named principal policy must deserialize");
         assert!(!policy.statements[0].principal.is_match("*"));
+    }
+
+    #[test]
+    fn s3vectors_not_action_enforces_family_resource_and_condition_isolation() {
+        for invalid in [
+            json!({
+                "Version":"2012-10-17",
+                "Statement":[{"Effect":"Deny","NotAction":["s3vectors:GetVectors","s3:GetObject"],"Resource":"*"}]
+            }),
+            json!({
+                "Version":"2012-10-17",
+                "Statement":[{"Effect":"Deny","NotAction":"s3vectors:GetVectors","Resource":"arn:aws:s3:::my-bucket"}]
+            }),
+            json!({
+                "Version":"2012-10-17",
+                "Statement":[{"Effect":"Deny","NotAction":"s3:GetObject","Resource":INDEX}]
+            }),
+            json!({
+                "Version":"2012-10-17",
+                "Statement":[{
+                    "Effect":"Deny",
+                    "NotAction":"s3vectors:GetVectors",
+                    "Resource":"*",
+                    "Condition":{"StringEquals":{"s3:prefix":"secret"}}
+                }]
+            }),
+        ] {
+            let policy: Policy = parse_json(invalid.clone()).expect("statement shape parses");
+            assert!(policy.is_valid().is_err(), "expected invalid NotAction statement: {invalid}");
+        }
+
+        let valid: Policy = parse_json(json!({
+            "Version":"2012-10-17",
+            "Statement":[{
+                "Effect":"Deny",
+                "NotAction":"s3vectors:GetVectors",
+                "Resource":"*",
+                "Condition":{"StringEquals":{"aws:RequestedRegion":"us-east-1"}}
+            }]
+        }))
+        .expect("valid NotAction policy must parse");
+        valid.is_valid().expect("valid NotAction policy must validate");
     }
 }

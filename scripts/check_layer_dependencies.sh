@@ -26,7 +26,8 @@ classify_source_layer() {
     printf 'interface'
   elif [[ "$file" == rustfs/src/admin/* ]] || [[ "$file" == rustfs/src/storage/ecfs.rs ]] ||
     [[ "$file" == rustfs/src/storage/legacy_edge/* ]] || [[ "$file" == rustfs/src/storage/s3_api/* ]] ||
-    [[ "$file" == rustfs/src/storage/s3_compat/* ]]; then
+    [[ "$file" == rustfs/src/storage/s3_compat/* ]] ||
+    [[ "$file" == rustfs/src/vector/protocol/gateway_error_bridge.rs ]]; then
     printf 'interface'
   elif [[ "$file" == rustfs/src/* ]]; then
     printf 'infra'
@@ -60,6 +61,16 @@ classify_target_layer() {
       ;;
     admin)
       printf 'interface'
+      ;;
+    vector)
+      case "${path#vector::}" in
+        protocol::gateway_error_bridge | protocol::gateway_error_bridge::*)
+          printf 'interface'
+          ;;
+        *)
+          printf 'infra'
+          ;;
+      esac
       ;;
     storage)
       storage_path="${path#storage::}"
@@ -157,6 +168,12 @@ run_layer_model_self_tests() {
   assert_source_layer 'infra' rustfs/src/storage/legacy_edge_helper.rs
   assert_source_layer 'interface' rustfs/src/protocols/client.rs
   assert_source_layer 'interface' rustfs/src/protocols/client/owned.rs
+  assert_source_layer 'interface' rustfs/src/vector/protocol/gateway_error_bridge.rs
+  assert_source_layer 'infra' rustfs/src/vector/protocol/gateway.rs
+  assert_source_layer 'infra' rustfs/src/vector/protocol/dto.rs
+  assert_target_layer 'interface' vector::protocol::gateway_error_bridge
+  assert_target_layer 'infra' vector::protocol::gateway
+  assert_target_layer 'infra' vector::protocol::dto
   assert_source_layer 'infra' rustfs/src/protocols/client_helper.rs
   assert_target_layer 'interface' protocols::client
   assert_target_layer 'interface' protocols::client::ProtocolStorageClient

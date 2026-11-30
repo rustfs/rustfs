@@ -551,7 +551,7 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         return Err(denial.deny(req, "reserved_bucket", action));
     }
 
-    if bucket.starts_with(crate::storage::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX) {
+    if crate::storage::storage_api::managed::BucketMetadata::is_canonical_vector_storage_bucket_id(bucket.as_str()) {
         return Err(denial.deny(req, "managed_bucket_requires_managed_access", action));
     }
 

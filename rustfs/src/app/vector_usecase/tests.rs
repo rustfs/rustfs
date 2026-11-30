@@ -279,7 +279,7 @@ fn vector_service_quota_preserves_other_refusals_and_operations() {
                 ))),
             })
         };
-        assert_eq!(service_error_for_operation(operation, quota()), service_error(quota()));
+        assert_eq!(service_error_for_operation(operation, quota()).code(), ErrorCode::ServiceUnavailable);
     }
 }
 

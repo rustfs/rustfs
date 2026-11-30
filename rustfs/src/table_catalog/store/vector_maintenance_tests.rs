@@ -1951,3 +1951,84 @@ fn object_maintenance_retirement_admission_rejects_deleted_enrollment() {
         assert_eq!(after.data, before.data);
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn heartbeat_tolerates_minor_backward_ntp_step_and_rejects_large_skew() {
+    use crate::table_catalog::tests::prepared_commit::{native_vector_index_fixture, run_native_vector_delete_test};
+    run_native_vector_delete_test("maintenance-heartbeat-ntp-skew", || async {
+        let (store, original, _fixture) = native_vector_index_fixture().await;
+        let entry = VectorCatalogEntry::from_entry(original).unwrap();
+        let resource = entry.head().resource_identity().clone();
+        let update_id =
+            vector_maintenance_enroll_commit_id(&resource, &VectorMaintenanceHeadV1::from_entry(&entry).unwrap()).unwrap();
+        let entry = store.enroll_vector_maintenance(&entry, update_id).await.unwrap();
+        let identity = VectorMaintenanceExecutionIdentityV1::try_new("maint-user".to_string(), [1; 16]).unwrap();
+        let spec = VectorMaintenanceJobSpec::from_semantic(
+            VectorMaintenanceSemanticSpec::try_new(
+                VectorMaintenanceResourceV1::try_new(&resource, entry.head().namespace(), entry.head().name()).unwrap(),
+                VectorMaintenanceKind::AnnBuild,
+                VectorMaintenanceOrigin::Periodic,
+                VectorMaintenanceInputV1::try_new(Some(VectorMaintenanceHeadV1::from_entry(&entry).unwrap()), None, None)
+                    .unwrap(),
+                identity,
+                None,
+                VectorMaintenancePolicyV1::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let work = claim_native_job(&store, spec).await;
+        let guard = store.begin_vector_maintenance_dispatch(work.lease()).await.unwrap();
+
+        // Simulate a 5s backward NTP clock step (previous heartbeat is 5s ahead of current wall clock).
+        let path = work.snapshot().observed_object.object_key().as_str().to_owned();
+        let mut ahead = work.snapshot().job.clone();
+        let future_hb = OffsetDateTime::now_utc() + Duration::seconds(5);
+        let future_exp = future_hb + Duration::seconds(ahead.policy.lease_timeout_seconds as i64);
+        let lease_mut = ahead.lease.as_mut().unwrap();
+        lease_mut.heartbeat_at = maintenance_format_time(future_hb);
+        lease_mut.expires_at = maintenance_format_time(future_exp);
+        ahead.updated_at = maintenance_format_time(future_hb);
+        store
+            .backend
+            .put_object(
+                RUSTFS_META_BUCKET,
+                &path,
+                encode_vector_maintenance_record(&ahead).unwrap(),
+                TableCatalogPutPrecondition::IfMatch(work.snapshot().etag.clone()),
+            )
+            .await
+            .unwrap();
+
+        let refreshed = store
+            .heartbeat_vector_maintenance_job(&guard, *ahead.revision())
+            .await
+            .expect("sub-60s NTP clock skew must be tolerated and clamped monotonically");
+        let refreshed_hb = vector_maintenance_timestamp(&refreshed.job.lease.as_ref().unwrap().heartbeat_at).unwrap();
+        assert!(refreshed_hb >= future_hb);
+
+        // Skew > 60s must still be rejected.
+        let mut excessive = refreshed.job.clone();
+        let far_future = OffsetDateTime::now_utc() + Duration::seconds(90);
+        let far_exp = far_future + Duration::seconds(excessive.policy.lease_timeout_seconds as i64);
+        let lease_mut = excessive.lease.as_mut().unwrap();
+        lease_mut.heartbeat_at = maintenance_format_time(far_future);
+        lease_mut.expires_at = maintenance_format_time(far_exp);
+        excessive.updated_at = maintenance_format_time(far_future);
+        store
+            .backend
+            .put_object(
+                RUSTFS_META_BUCKET,
+                &path,
+                encode_vector_maintenance_record(&excessive).unwrap(),
+                TableCatalogPutPrecondition::IfMatch(refreshed.etag),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.heartbeat_vector_maintenance_job(&guard, *excessive.revision()).await,
+            Err(TableCatalogStoreError::Unavailable(_))
+        ));
+    });
+}

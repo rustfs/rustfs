@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance::{
     Dataset,
     dataset::{
@@ -36,7 +36,10 @@ use serde_json::{Map, Value};
 
 use crate::vector::{
     filter::ValidatedFilter,
-    model::{VectorDistanceMetric, VectorInputError, validate_metadata_key_count, validate_vector},
+    model::{
+        MAX_FILTERABLE_METADATA_BYTES, MAX_TOTAL_METADATA_BYTES, VectorDistanceMetric, VectorInputError,
+        validate_metadata_entries, validate_vector,
+    },
 };
 
 use super::{LanceManifestError, VectorIndexManifestSpec, filter::filter_expr};
@@ -157,9 +160,10 @@ fn serialize_metadata(
     let Some(metadata) = metadata else {
         return Ok(None);
     };
+    validate_metadata_entries(metadata, non_filterable_keys)?;
     // Reuse the persisted JSON representation when measuring the total metadata bytes.
     let json = serde_json::to_string(metadata)?;
-    if json.len() > 40_960 {
+    if json.len() > MAX_TOTAL_METADATA_BYTES {
         return Err(VectorInputError::MetadataTooLarge { size_bytes: json.len() }.into());
     }
     let filterable_bytes = if metadata.keys().any(|key| non_filterable_keys.contains(key)) {
@@ -171,7 +175,7 @@ fn serialize_metadata(
     } else {
         json.len()
     };
-    if filterable_bytes > 2_048 {
+    if filterable_bytes > MAX_FILTERABLE_METADATA_BYTES {
         return Err(VectorInputError::FilterableMetadataTooLarge {
             size_bytes: filterable_bytes,
         }
@@ -184,7 +188,7 @@ pub(super) fn record_batch(records: &[VectorRecord], index: &VectorIndexManifest
     validate_record_keys(records)?;
     for record in records {
         if let Some(metadata) = &record.metadata {
-            validate_metadata_key_count(metadata)?;
+            validate_metadata_entries(metadata, &index.non_filterable_metadata_keys)?;
         }
         validate_vector(&record.data, index.dimension, index.distance_metric)?;
     }
@@ -239,16 +243,19 @@ pub(super) async fn delete(
     dataset: Arc<Dataset>,
     keys: &[String],
     handler: Arc<dyn CommitHandler>,
-) -> Result<Dataset, DatasetError> {
+) -> Result<Option<Dataset>, DatasetError> {
     let uncommitted = DeleteBuilder::from_expr(dataset.clone(), key_filter(keys))
         .conflict_retries(0)
         .execute_uncommitted()
         .await?;
+    if uncommitted.num_deleted_rows == 0 {
+        return Ok(None);
+    }
     let mut commit = commit_builder(dataset, handler);
     if let Some(affected_rows) = uncommitted.affected_rows {
         commit = commit.with_affected_rows(affected_rows);
     }
-    Ok(commit.execute(uncommitted.transaction).await?)
+    Ok(Some(commit.execute(uncommitted.transaction).await?))
 }
 
 fn commit_builder(dataset: Arc<Dataset>, handler: Arc<dyn CommitHandler>) -> CommitBuilder<'static> {
@@ -274,6 +281,31 @@ pub(super) async fn get(
     decode_records(&batch, projection)
 }
 
+pub(super) async fn list_stream(
+    dataset: &Dataset,
+    offset: u64,
+    projection: VectorProjection,
+) -> Result<BoxStream<'static, Result<Vec<ProjectedVector>, DatasetError>>, DatasetError> {
+    let offset = i64::try_from(offset).map_err(|_| DatasetError::InvalidOffset)?;
+    let mut scanner = dataset.scan();
+    scanner
+        .project(&projection.columns())?
+        .scan_in_order(true)
+        .use_scalar_index(false)
+        .batch_size(256)
+        .batch_size_bytes(4 * 1024 * 1024)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+        .io_buffer_size(8 * 1024 * 1024)
+        .limit(None, Some(offset))?;
+    let stream = scanner.try_into_stream().await?;
+    Ok(stream
+        .map_err(DatasetError::from)
+        .and_then(move |batch| std::future::ready(decode_records(&batch, projection)))
+        .boxed())
+}
+
+#[cfg(test)]
 pub(super) async fn list_batch(
     dataset: &Dataset,
     offset: u64,
@@ -510,6 +542,51 @@ pub(super) async fn numeric_eligibility(
     Ok(Some(count))
 }
 
+pub(super) async fn numeric_eligibility_unindexed(
+    dataset: &Dataset,
+    index: &VectorIndexManifestSpec,
+    index_metadata: &lance_table::format::IndexMetadata,
+) -> Result<bool, DatasetError> {
+    let Some(covered) = index_metadata.fragment_bitmap.as_ref() else {
+        return Ok(false);
+    };
+    let unindexed: Vec<_> = dataset
+        .get_fragments()
+        .into_iter()
+        .filter(|fragment| !covered.contains(fragment.id() as u32))
+        .map(|fragment| fragment.metadata().clone())
+        .collect();
+    if unindexed.is_empty() {
+        return Ok(true);
+    }
+    let mut scanner = dataset.scan();
+    scanner
+        .with_fragments(unindexed)
+        .project(&["vector"])?
+        .use_scalar_index(false)
+        .batch_size(128)
+        .batch_size_bytes(4 * 1024 * 1024)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+        .io_buffer_size(8 * 1024 * 1024);
+    let mut stream = scanner.try_into_stream().await?;
+    while let Some(batch) = stream.try_next().await? {
+        let vectors = required_array::<FixedSizeListArray>(&batch, "vector")?;
+        for row in 0..batch.num_rows() {
+            let values = vectors.value(row);
+            let values = values
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or(DatasetError::InvalidColumn { column: "vector" })?;
+            if values.null_count() != 0 || !numeric_vector_eligible(values.values(), index.distance_metric) {
+                return Ok(false);
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(true)
+}
+
 struct MaintenanceIndexProgress(crate::table_catalog::VectorMaintenanceControl);
 
 impl std::fmt::Debug for MaintenanceIndexProgress {
@@ -631,7 +708,12 @@ async fn ann_query_matches(
     if candidate_k == 0 {
         return Ok(Some(Vec::new()));
     }
-    for probes in [partitions.min(8), partitions] {
+    let probe_schedule: &[usize] = if partitions <= 8 {
+        std::slice::from_ref(&partitions)
+    } else {
+        &[8, partitions]
+    };
+    for &probes in probe_schedule {
         let mut scanner = dataset.scan();
         scanner
             .project(&["key"])?
@@ -680,7 +762,12 @@ async fn ann_query_matches(
         }
         let query_norm = query.iter().map(|value| f64::from(*value).powi(2)).sum::<f64>().sqrt();
         let mut matches = BinaryHeap::<RankedQueryMatch>::with_capacity(top_k.get());
-        for chunk in candidates.chunks(128) {
+        let bytes_per_vector = usize::try_from(index.dimension.get())
+            .unwrap_or(4096)
+            .saturating_mul(4)
+            .max(1);
+        let rows_per_chunk = ((4 * 1024 * 1024) / bytes_per_vector).clamp(128, 2048);
+        for chunk in candidates.chunks(rows_per_chunk) {
             let row_ids = chunk.iter().map(|candidate| candidate.0).collect::<Vec<_>>();
             let originals = take_rows(
                 dataset,

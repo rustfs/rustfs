@@ -4,7 +4,7 @@
 //! Independent S3 Vectors Gateway assembly and live application readiness.
 
 use super::gateway_stack::{ServerIam, attach_host_facts, live_root, service_config};
-use crate::app::vector_usecase::{AuthorizedVectorRequest, DefaultVectorUsecase};
+use crate::app::vector_usecase::{AuthorizedVectorRequest, DefaultVectorUsecase, s3vectors_enabled_from_env};
 use crate::runtime_sources::ServerContextSlot;
 use crate::vector::{
     lance::ManifestIoLimits,
@@ -74,9 +74,7 @@ impl VectorGateway {
                 .map(|body| rustfs_gateway::Body::from(bytes::Bytes::from(body)));
             }
             if unsupported_identity {
-                let mut response = http::Response::new(rustfs_gateway::Body::empty());
-                *response.status_mut() = http::StatusCode::FORBIDDEN;
-                return response;
+                return unsupported_identity_response();
             }
             match tower::Service::call(&mut service, request).await {
                 Ok(response) => response,
@@ -84,6 +82,18 @@ impl VectorGateway {
             }
         }
     }
+}
+
+fn unsupported_identity_response() -> http::Response<rustfs_gateway::Body> {
+    ProtocolError::new(crate::vector::protocol::ErrorCode::AccessDenied, "Access denied")
+        .into_response()
+        .map(|body| rustfs_gateway::Body::from(bytes::Bytes::from(body)))
+}
+
+fn vector_service_unavailable_response() -> http::Response<super::http::EdgeBody> {
+    ProtocolError::new(crate::vector::protocol::ErrorCode::ServiceUnavailable, "Vector service is unavailable")
+        .into_response()
+        .map(|body| super::http::EdgeBody::from(bytes::Bytes::from(body)))
 }
 
 pub(crate) fn assemble(
@@ -164,6 +174,40 @@ impl VectorGatewayService for LiveVectorUsecase {
     }
 }
 
+pin_project_lite::pin_project! {
+    #[project = VectorDispatchFutureProj]
+    pub(crate) enum VectorDispatchFuture<F, R, E> {
+        S3 {
+            #[pin]
+            future: F,
+        },
+        Ready {
+            response: Option<Result<R, E>>,
+        },
+        Vector {
+            #[pin]
+            future: std::pin::Pin<Box<dyn Future<Output = Result<R, E>> + Send>>,
+        },
+    }
+}
+
+impl<F, R, E> Future for VectorDispatchFuture<F, R, E>
+where
+    F: Future<Output = Result<R, E>>,
+{
+    type Output = Result<R, E>;
+
+    fn poll(self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        match self.project() {
+            VectorDispatchFutureProj::S3 { future } => future.poll(context),
+            VectorDispatchFutureProj::Ready { response } => {
+                std::task::Poll::Ready(response.take().expect("ready response polled after completion"))
+            }
+            VectorDispatchFutureProj::Vector { future } => future.poll(context),
+        }
+    }
+}
+
 /// Dispatches `s3vectors`-scoped requests to [`VectorGateway`] while preserving the
 /// ordinary S3 service and its readiness/backpressure behavior. Assembly failures fail
 /// closed for Vector requests without preventing ordinary S3 startup.
@@ -171,13 +215,22 @@ impl VectorGatewayService for LiveVectorUsecase {
 pub(crate) struct VectorDispatch<S> {
     s3: S,
     vector: Result<VectorGateway, Arc<VectorAssemblyError>>,
+    enabled: bool,
 }
 
 impl<S> VectorDispatch<S> {
     pub(crate) fn new(s3: S, vector: Result<VectorGateway, VectorAssemblyError>) -> Self {
+        let enabled = s3vectors_enabled_from_env();
+        if let Err(err) = &vector {
+            tracing::error!(
+                error = %err,
+                "S3 Vectors gateway assembly failed; Vector requests will return 503"
+            );
+        }
         Self {
             s3,
             vector: vector.map_err(Arc::new),
+            enabled,
         }
     }
 }
@@ -191,29 +244,44 @@ where
 {
     type Response = http::Response<super::http::EdgeBody>;
     type Error = super::http::EdgeError;
-    type Future = std::pin::Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = VectorDispatchFuture<S::Future, Self::Response, Self::Error>;
 
     fn poll_ready(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
-        self.s3.poll_ready(context)
+        std::task::ready!(self.s3.poll_ready(context))?;
+        if self.enabled
+            && let Ok(vector) = &mut self.vector
+        {
+            match std::task::ready!(tower::Service::<http::Request<B>>::poll_ready(&mut vector.service, context)) {
+                Ok(()) => {}
+                Err(never) => match never {},
+            }
+        }
+        std::task::Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         if !claims_vector_service(&request) {
-            let response = self.s3.call(request);
-            return Box::pin(response);
+            return VectorDispatchFuture::S3 {
+                future: self.s3.call(request),
+            };
+        }
+        if !self.enabled {
+            return VectorDispatchFuture::Ready {
+                response: Some(Ok(vector_service_unavailable_response())),
+            };
         }
         let vector = match &self.vector {
             Ok(vector) => vector,
             Err(_) => {
-                let response =
-                    ProtocolError::new(crate::vector::protocol::ErrorCode::ServiceUnavailable, "Vector service is unavailable")
-                        .into_response()
-                        .map(|body| super::http::EdgeBody::from(bytes::Bytes::from(body)));
-                return Box::pin(async move { Ok(response) });
+                return VectorDispatchFuture::Ready {
+                    response: Some(Ok(vector_service_unavailable_response())),
+                };
             }
         };
         let response = vector.call(request);
-        Box::pin(async move { Ok(response.await.map(super::http::EdgeBody::new)) })
+        VectorDispatchFuture::Vector {
+            future: Box::pin(async move { Ok(response.await.map(super::http::EdgeBody::new)) }),
+        }
     }
 }
 
@@ -234,8 +302,10 @@ fn claims_vector_service<B>(request: &http::Request<B>) -> bool {
             (Some(_), Some(_), Some(_), Some("s3vectors"), Some("aws4_request"), None)
         )
     }
-    request.headers().get_all(http::header::AUTHORIZATION).iter().any(|value| {
-        value
+    let mut saw_authorization = false;
+    for value in request.headers().get_all(http::header::AUTHORIZATION) {
+        saw_authorization = true;
+        if value
             .to_str()
             .ok()
             .and_then(|value| value.strip_prefix("AWS4-HMAC-SHA256 "))
@@ -244,8 +314,17 @@ fn claims_vector_service<B>(request: &http::Request<B>) -> bool {
                     .split(',')
                     .any(|field| field.trim().strip_prefix("Credential=").is_some_and(vector_scope))
             })
-    }) || request.uri().query().is_some_and(|query| {
-        url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| key == "X-Amz-Credential" && vector_scope(&value))
+        {
+            return true;
+        }
+    }
+    if saw_authorization {
+        return false;
+    }
+    request.uri().query().is_some_and(|query| {
+        query.contains("X-Amz-Credential")
+            && query.contains("s3vectors")
+            && url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| key == "X-Amz-Credential" && vector_scope(&value))
     })
 }
 

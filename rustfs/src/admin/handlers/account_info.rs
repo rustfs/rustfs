@@ -323,6 +323,9 @@ impl Operation for AccountInfoHandler {
         account_info.usage_snapshot_converged = data_usage_info.usage_snapshot_converged;
 
         for bucket in buckets.iter() {
+            if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                continue;
+            }
             let (rd, wr) = is_allow(bucket.name.clone()).await;
             if rd || wr {
                 let bucket_info = rustfs_madmin::BucketAccessInfo {

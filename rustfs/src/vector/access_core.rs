@@ -15,7 +15,7 @@ use rustfs_policy::policy::{
 
 use crate::{
     storage_api::vector::{BucketHandle, BucketKind},
-    table_catalog::{CatalogName, CatalogResourceIdentity, VectorIndexDefinitionV1},
+    table_catalog::{CatalogName, CatalogResourceIdentity, VectorEffectiveEncryptionV1, VectorIndexDefinitionV1},
     vector::protocol::{Operation, Request, dto},
 };
 
@@ -39,6 +39,7 @@ pub(crate) struct BucketAuthorizationFacts {
     pub handle: BucketHandle,
     pub tags: BTreeMap<String, String>,
     pub policy: Option<BucketPolicy>,
+    pub encryption: VectorEffectiveEncryptionV1,
 }
 
 /// No successful resource mutation is implied by a prospective create target.
@@ -319,6 +320,19 @@ pub(crate) fn vector_conditions(
         if let Some(arn) = &encryption.kms_key_arn {
             base.insert("kmsKeyArn".into(), vec![arn.clone()]);
         }
+    } else if matches!(request, Request::CreateIndex(_))
+        && let Some(bucket) = target.bucket()
+    {
+        match &bucket.encryption {
+            VectorEffectiveEncryptionV1::Unencrypted => {}
+            VectorEffectiveEncryptionV1::Aes256 => {
+                base.insert("sseType".into(), vec!["AES256".into()]);
+            }
+            VectorEffectiveEncryptionV1::AwsKms { kms_key_arn, .. } => {
+                base.insert("sseType".into(), vec!["aws:kms".into()]);
+                base.insert("kmsKeyArn".into(), vec![kms_key_arn.clone()]);
+            }
+        }
     }
     Ok(base)
 }
@@ -329,7 +343,7 @@ pub(crate) fn validate_private_bucket_policy(policy: &BucketPolicy) -> Result<()
     if policy
         .statements
         .iter()
-        .any(|statement| statement.effect == Effect::Allow && statement.principal.is_match("*"))
+        .any(|statement| statement.effect == Effect::Allow && statement.principal.has_wildcard())
     {
         return Err(VectorAccessError::Denied);
     }

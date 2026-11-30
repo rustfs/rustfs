@@ -290,6 +290,7 @@ jobs:
           ./scripts/ci/resource_sampler.sh start clippy
           trap './scripts/ci/resource_sampler.sh stop' EXIT
           python3 scripts/ci_test_artifact.py cargo lint --configuration workspace
+          cargo clippy --locked -p e2e_test --tests --features catalog-fault-worker -- -D warnings
 
       - name: Upload lint diagnostics
         if: always()

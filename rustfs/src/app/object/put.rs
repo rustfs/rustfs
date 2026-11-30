@@ -1250,7 +1250,8 @@ pub(super) struct PutObjectCommitted {
     pub(super) put_extra_checksum_headers: Vec<(&'static str, String)>,
     pub(super) ec_block_size_hint_outcome: EcBlockSizeHintOutcome,
     completion: Option<PutObjectCompletion>,
-    put_request_guard: PutObjectGuard,
+    put_request_guard: Option<PutObjectGuard>,
+    record_s3_metrics: bool,
     bucket: String,
     key: String,
     concurrent_put_requests: usize,
@@ -1278,11 +1279,13 @@ impl Drop for PutObjectCommitted {
             let result = Ok(());
             let _ = completion.complete(&result, http::StatusCode::OK, &HeaderMap::new());
         }
-        rustfs_io_metrics::record_put_object(
-            self.start_time.elapsed().as_millis() as f64,
-            self.size,
-            self.use_zero_copy_eager_put_path,
-        );
+        if self.record_s3_metrics {
+            rustfs_io_metrics::record_put_object(
+                self.start_time.elapsed().as_millis() as f64,
+                self.size,
+                self.use_zero_copy_eager_put_path,
+            );
+        }
         debug!(
             target: "rustfs::app::object_usecase",
             event = EVENT_PUT_OBJECT_REQUEST_COMPLETED,
@@ -1295,7 +1298,9 @@ impl Drop for PutObjectCommitted {
             buffer_size = self.buffer_size,
             "PutObject request completed"
         );
-        self.put_request_guard.finish_ok();
+        if let Some(guard) = self.put_request_guard.as_mut() {
+            guard.finish_ok();
+        }
     }
 }
 
@@ -1732,7 +1737,8 @@ impl DefaultObjectUsecase {
         frame_trailers: Option<Arc<super::native_body::FrameTrailers>>,
         start_time: Instant,
     ) -> rustfs_s3_types::S3Result<PutObjectCommitted> {
-        let put_stage_metrics_enabled = rustfs_io_metrics::put_stage_metrics_enabled();
+        let record_s3_metrics = !matches!(write.origin, PutObjectOrigin::Managed { .. });
+        let put_stage_metrics_enabled = record_s3_metrics && rustfs_io_metrics::put_stage_metrics_enabled();
         let PutObjectWriteRequest {
             bucket,
             key,
@@ -1812,14 +1818,21 @@ impl DefaultObjectUsecase {
 
         // The app check preserves the existing S3 error contract; the storage
         // commit path reserves the exact net logical growth under its locks.
+        // Ephemeral query-results pagination sessions are server-internal read
+        // cursors and must not fail with QuotaExceeded on a full Vector bucket.
+        let skip_quota_enforcement =
+            matches!(&origin, PutObjectOrigin::Managed { context, .. } if context.is_ephemeral_query_results());
         let quota_stage_start = put_stage_metrics_enabled.then(Instant::now);
-        let quota_check = self
-            .check_bucket_quota(
+        let quota_check = if skip_quota_enforcement {
+            None
+        } else {
+            self.check_bucket_quota(
                 &bucket,
                 quota_operation,
                 u64::try_from(size).map_err(|_| S3Error::new(S3ErrorCode::UnexpectedContent))?,
             )
-            .await?;
+            .await?
+        };
         rustfs_io_metrics::record_put_object_stage_duration_from("app_quota_check", quota_stage_start);
         let quota_enabled = quota_check.as_ref().is_some_and(|result| result.quota_limit.is_some());
         if quota_enabled && ciphertext_passthrough {
@@ -1852,11 +1865,15 @@ impl DefaultObjectUsecase {
         {
             ForegroundWriteAdmission::Disabled => None,
             ForegroundWriteAdmission::Admitted(permit) => {
-                counter!("rustfs.put_object.foreground_admission.total", "result" => "admitted").increment(1);
+                if record_s3_metrics {
+                    counter!("rustfs.put_object.foreground_admission.total", "result" => "admitted").increment(1);
+                }
                 Some(permit)
             }
             ForegroundWriteAdmission::Rejected => {
-                counter!("rustfs.put_object.foreground_admission.total", "result" => "rejected").increment(1);
+                if record_s3_metrics {
+                    counter!("rustfs.put_object.foreground_admission.total", "result" => "rejected").increment(1);
+                }
                 return Err(rustfs_s3_types::s3_error!(
                     SlowDown,
                     "foreground write concurrency limit reached, please reduce your request rate"
@@ -1864,7 +1881,7 @@ impl DefaultObjectUsecase {
             }
         };
 
-        let mut put_request_guard = PutObjectGuard::new();
+        let mut put_request_guard = record_s3_metrics.then(PutObjectGuard::new);
         let concurrent_put_requests = PutObjectGuard::concurrent_requests();
 
         // Apply adaptive buffer sizing based on file size for optimal streaming performance.
@@ -1941,19 +1958,23 @@ impl DefaultObjectUsecase {
                 concurrent_put_requests,
             );
         if use_zero_copy_eager_put_path {
-            counter!("rustfs_zero_copy_write_attempts_total").increment(1);
-            histogram!("rustfs_zero_copy_write_size_bytes").record(size as f64);
             debug!("Zero-copy write enabled for {} byte object (bucket={}, key={})", size, bucket, key);
-            counter!(buffered_write::ATTEMPTS_TOTAL).increment(1);
-            histogram!(buffered_write::ATTEMPT_SIZE_BYTES).record(size as f64);
+            if record_s3_metrics {
+                counter!("rustfs_zero_copy_write_attempts_total").increment(1);
+                histogram!("rustfs_zero_copy_write_size_bytes").record(size as f64);
+                counter!(buffered_write::ATTEMPTS_TOTAL).increment(1);
+                histogram!(buffered_write::ATTEMPT_SIZE_BYTES).record(size as f64);
+            }
         }
-        rustfs_io_metrics::record_put_object_diagnostics(
-            put_path,
-            zero_copy_eager_put_path_status,
-            size,
-            buffer_size,
-            use_large_put_concurrency_tuning,
-        );
+        if record_s3_metrics {
+            rustfs_io_metrics::record_put_object_diagnostics(
+                put_path,
+                zero_copy_eager_put_path_status,
+                size,
+                buffer_size,
+                use_large_put_concurrency_tuning,
+            );
+        }
 
         // Validate SSE-C headers early: reject partial/invalid combinations per S3 spec
         validate_sse_headers_for_write(
@@ -2022,6 +2043,7 @@ impl DefaultObjectUsecase {
         }
         if matches!(origin, PutObjectOrigin::Managed { .. }) {
             opts.preserve_delete_marker = true;
+            opts.skip_quota_enforcement = skip_quota_enforcement;
         }
         if let Some(quota_check) = quota_check.as_ref() {
             apply_quota_admission(&mut opts, quota_check)?;
@@ -2207,7 +2229,12 @@ impl DefaultObjectUsecase {
                 let eager_read_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 let eager_body = read_zero_copy_put_body_exact(body, body_size as usize, registered_body).await?;
                 rustfs_io_metrics::record_put_object_stage_duration_from("app_body_eager_read_zero_copy", eager_read_stage_start);
-                rustfs_io_metrics::record_zero_copy_write(body_size as usize, zero_copy_start.elapsed().as_secs_f64() * 1000.0);
+                if record_s3_metrics {
+                    rustfs_io_metrics::record_zero_copy_write(
+                        body_size as usize,
+                        zero_copy_start.elapsed().as_secs_f64() * 1000.0,
+                    );
+                }
                 let hash_reader_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 let reader =
                     HashReader::from_stream_with_etag(eager_body, size, actual_size, md5hex, sha256hex, false, etag_algorithm)
@@ -2313,7 +2340,9 @@ impl DefaultObjectUsecase {
             put_extra_checksum_headers = additional_checksum_echo_pairs(&opts.want_checksum);
             rustfs_io_metrics::record_put_object_stage_duration_from("app_reader_checksum_setup", checksum_setup_stage_start);
         }
-        rustfs_io_metrics::record_put_object_path(put_path);
+        if record_s3_metrics {
+            rustfs_io_metrics::record_put_object_path(put_path);
+        }
         rustfs_io_metrics::record_put_object_stage_duration_from("ingress_prepare", ingress_stage_start);
 
         let (mut completion, request_context) = match &mut origin {
@@ -2724,7 +2753,7 @@ impl DefaultObjectUsecase {
             rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
             put_commit_future,
         );
-        let commit_owner_submit_started = rustfs_io_metrics::put_stage_timer();
+        let commit_owner_submit_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
         let put_commit = spawn_traced_join(async move {
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_APP_PUT_COMMIT_OWNER_SUBMIT_TO_START,
@@ -2736,11 +2765,15 @@ impl DefaultObjectUsecase {
             let PutObjectCommitResult { obj_info, put_versioned } = match result {
                 Ok(Ok(result)) => result,
                 Ok(Err(err)) => {
-                    put_request_guard.finish_err();
+                    if let Some(guard) = put_request_guard.as_mut() {
+                        guard.finish_err();
+                    }
                     return Err(fail_put_object(completion, err));
                 }
                 Err(_) => {
-                    put_request_guard.finish_err();
+                    if let Some(guard) = put_request_guard.as_mut() {
+                        guard.finish_err();
+                    }
                     return Err(fail_put_object(
                         completion,
                         rustfs_s3_types::s3_error!(InternalError, "put object commit owner task panicked"),
@@ -2764,6 +2797,7 @@ impl DefaultObjectUsecase {
                 ec_block_size_hint_outcome: ec_block_size_hint_resolution.outcome,
                 completion: Some(completion),
                 put_request_guard,
+                record_s3_metrics,
                 bucket,
                 key,
                 concurrent_put_requests,

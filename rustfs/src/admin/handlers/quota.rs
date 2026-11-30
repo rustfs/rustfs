@@ -179,6 +179,18 @@ fn bucket_from_params_or_query(params: &Params<'_, '_>, uri: &hyper::Uri) -> Str
     String::new()
 }
 
+fn is_vector_storage_bucket(bucket: &str) -> bool {
+    crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(bucket)
+}
+
+fn quota_read_actions_for_bucket(bucket: &str) -> Vec<Action> {
+    if is_vector_storage_bucket(bucket) {
+        vec![Action::AdminAction(AdminAction::SetBucketQuotaAdminAction)]
+    } else {
+        vec![Action::S3Action(S3Action::GetBucketQuotaAction)]
+    }
+}
+
 fn validate_quota_bucket_name(bucket: &str) -> S3Result<()> {
     if bucket.is_empty() {
         return Err(s3_error!(InvalidRequest, "bucket name is required"));
@@ -535,6 +547,13 @@ impl Operation for SetBucketQuotaHandler {
             None
         };
 
+        if is_vector_storage_bucket(&bucket)
+            && request.quota.is_some()
+            && request.reservation_protocol != Some(crate::admin::storage_api::bucket::quota::QUOTA_RESERVATION_PROTOCOL_V2)
+        {
+            return Err(s3_error!(InvalidArgument, "vector storage buckets require quota reservation protocol 2"));
+        }
+
         let quota = match request.reservation_protocol {
             None | Some(crate::admin::storage_api::bucket::quota::QUOTA_RESERVATION_PROTOCOL_V1) => {
                 BucketQuota::new(request.quota)
@@ -569,17 +588,19 @@ impl Operation for SetBucketQuotaHandler {
         let metadata_reload =
             notify_quota_metadata_reload(app_context_from_envelope(req.envelope()), bucket.clone(), "set_bucket_quota").await;
 
-        if let Err(err) = site_replication_bucket_meta_hook(SRBucketMeta {
-            bucket: bucket.clone(),
-            r#type: "quota-config".to_string(),
-            quota: Some(
-                serde_json::to_value(&quota).map_err(|e| s3_error!(InternalError, "failed to encode quota payload: {}", e))?,
-            ),
-            updated_at: Some(updated_at),
-            api_version: Some(SITE_REPL_API_VERSION.to_string()),
-            ..Default::default()
-        })
-        .await
+        if !is_vector_storage_bucket(&bucket)
+            && let Err(err) = site_replication_bucket_meta_hook(SRBucketMeta {
+                bucket: bucket.clone(),
+                r#type: "quota-config".to_string(),
+                quota: Some(
+                    serde_json::to_value(&quota)
+                        .map_err(|e| s3_error!(InternalError, "failed to encode quota payload: {}", e))?,
+                ),
+                updated_at: Some(updated_at),
+                api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                ..Default::default()
+            })
+            .await
         {
             warn!(
                 event = EVENT_ADMIN_QUOTA_STATE,
@@ -643,7 +664,7 @@ impl Operation for GetBucketQuotaHandler {
             &cred,
             owner,
             false,
-            vec![Action::S3Action(S3Action::GetBucketQuotaAction)],
+            quota_read_actions_for_bucket(&bucket),
             req.envelope(),
             &bucket,
         )
@@ -749,17 +770,19 @@ impl Operation for ClearBucketQuotaHandler {
         let metadata_reload =
             notify_quota_metadata_reload(app_context_from_envelope(req.envelope()), bucket.clone(), "clear_bucket_quota").await;
 
-        if let Err(err) = site_replication_bucket_meta_hook(SRBucketMeta {
-            bucket: bucket.clone(),
-            r#type: "quota-config".to_string(),
-            quota: Some(
-                serde_json::to_value(&quota).map_err(|e| s3_error!(InternalError, "failed to encode quota payload: {}", e))?,
-            ),
-            updated_at: Some(updated_at),
-            api_version: Some(SITE_REPL_API_VERSION.to_string()),
-            ..Default::default()
-        })
-        .await
+        if !is_vector_storage_bucket(&bucket)
+            && let Err(err) = site_replication_bucket_meta_hook(SRBucketMeta {
+                bucket: bucket.clone(),
+                r#type: "quota-config".to_string(),
+                quota: Some(
+                    serde_json::to_value(&quota)
+                        .map_err(|e| s3_error!(InternalError, "failed to encode quota payload: {}", e))?,
+                ),
+                updated_at: Some(updated_at),
+                api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                ..Default::default()
+            })
+            .await
         {
             warn!(
                 event = EVENT_ADMIN_QUOTA_STATE,
@@ -831,7 +854,7 @@ impl Operation for GetBucketQuotaStatsHandler {
             &cred,
             owner,
             false,
-            vec![Action::S3Action(S3Action::GetBucketQuotaAction)],
+            quota_read_actions_for_bucket(&bucket),
             req.envelope(),
             &bucket,
         )
@@ -897,7 +920,7 @@ impl Operation for CheckBucketQuotaHandler {
             &cred,
             owner,
             false,
-            vec![Action::S3Action(S3Action::GetBucketQuotaAction)],
+            quota_read_actions_for_bucket(&bucket),
             req.envelope(),
             &bucket,
         )
@@ -1009,6 +1032,9 @@ impl Operation for MigrateBucketQuotaProtocolHandler {
             ..Default::default()
         };
         for bucket in buckets {
+            if is_vector_storage_bucket(&bucket.name) {
+                continue;
+            }
             let outcome = quota_checker.migrate_reservation_protocol(&bucket.name).await;
             record_reservation_protocol_migration(&bucket.name, "admin", &outcome);
             report.record(bucket.name, &outcome);
@@ -1592,5 +1618,23 @@ mod tests {
                 publish_test_app_context(previous);
             }
         });
+    }
+
+    #[test]
+    fn vector_storage_bucket_quota_read_actions_require_admin_authority() {
+        let canonical = "rustfs-v-0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(is_vector_storage_bucket(canonical));
+        assert_eq!(
+            quota_read_actions_for_bucket(canonical),
+            vec![Action::AdminAction(AdminAction::SetBucketQuotaAdminAction)]
+        );
+
+        for general in ["ordinary-bucket", "rustfs-v-legacy-general"] {
+            assert!(!is_vector_storage_bucket(general));
+            assert_eq!(
+                quota_read_actions_for_bucket(general),
+                vec![Action::S3Action(S3Action::GetBucketQuotaAction)]
+            );
+        }
     }
 }

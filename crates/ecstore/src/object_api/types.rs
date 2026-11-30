@@ -26,6 +26,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard};
 use tokio_util::sync::CancellationToken;
 
+/// Internal metadata suffix preserving an object's initial logical body revision
+/// across pool data movement (`rebalance` / `decommission`).
+pub const LOGICAL_BODY_REVISION_SUFFIX: &str = "logical-body-revision-v1";
+
 #[derive(Clone)]
 pub struct NamespaceLockFence {
     signals: Arc<Vec<Arc<rustfs_lock::distributed_lock::LockLostSignal>>>,
@@ -1433,6 +1437,10 @@ pub struct ObjectOptions {
     pub capacity_scope_token: Option<Uuid>,
     /// Server-derived bucket-quota snapshot for commit-boundary admission.
     pub quota_admission: Option<QuotaAdmission>,
+    /// Internal exemption for ephemeral pagination session objects that do not
+    /// represent user dataset bytes.
+    #[doc(hidden)]
+    pub skip_quota_enforcement: bool,
     /// Storage-owned journal writer used by the atomic delete path. This is
     /// populated only by the `ECStore` wrapper that holds the namespace locks.
     pub tier_delete_journal_api: Option<Arc<crate::store::ECStore>>,
@@ -2281,6 +2289,16 @@ impl ObjectInfo {
         self.get_actual_size()
             .map(|size| if size >= 0 { size } else { self.size.max(0) })
             .unwrap_or_else(|_| self.size.max(0))
+    }
+
+    /// Logical body revision preserved across pool data movement (`rebalance` /
+    /// `decommission`), falling back to physical `data_dir` when no internal
+    /// logical revision marker is present.
+    pub fn logical_body_revision(&self) -> Option<Uuid> {
+        rustfs_utils::http::get_consistent_str(&self.user_defined, LOGICAL_BODY_REVISION_SUFFIX)
+            .and_then(|value| Uuid::parse_str(value.trim()).ok())
+            .filter(|id| !id.is_nil())
+            .or_else(|| self.data_dir.filter(|id| !id.is_nil()))
     }
 
     pub fn from_file_info(fi: &FileInfo, bucket: &str, object: &str, versioned: bool) -> ObjectInfo {

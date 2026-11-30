@@ -259,7 +259,8 @@ impl DefaultMultipartUsecase {
         let Some(store) = self.object_store() else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
-        let multipart_info_started = rustfs_io_metrics::put_stage_timer();
+        let record_s3_metrics = !origin.is_managed();
+        let multipart_info_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
         let (upload_id, fi) = match &input.target {
             UploadPartTarget::Legacy { upload_id, .. } => {
                 let info = lookup_part_upload(&store, bucket, key, upload_id, &opts).await?;
@@ -292,7 +293,7 @@ impl DefaultMultipartUsecase {
         {
             return Err(S3Error::new(S3ErrorCode::EntityTooLarge));
         }
-        let admission_wait_started = rustfs_io_metrics::put_stage_timer();
+        let admission_wait_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
         let admission = self.concurrency_manager().admit_multipart_part(size).await;
         rustfs_io_metrics::record_put_object_stage_duration_from("multipart_admission_wait", admission_wait_started);
         let upload_part_admission = match admission
@@ -300,11 +301,15 @@ impl DefaultMultipartUsecase {
         {
             ForegroundWriteAdmission::Disabled => None,
             ForegroundWriteAdmission::Admitted(permit) => {
-                counter!("rustfs.upload_part.foreground_admission.total", "result" => "admitted").increment(1);
+                if record_s3_metrics {
+                    counter!("rustfs.upload_part.foreground_admission.total", "result" => "admitted").increment(1);
+                }
                 Some(permit)
             }
             ForegroundWriteAdmission::Rejected => {
-                counter!("rustfs.upload_part.foreground_admission.total", "result" => "rejected").increment(1);
+                if record_s3_metrics {
+                    counter!("rustfs.upload_part.foreground_admission.total", "result" => "rejected").increment(1);
+                }
                 return Err(S3Error::with_message(
                     S3ErrorCode::SlowDown,
                     "foreground write concurrency limit reached, please reduce your request rate",
@@ -322,7 +327,8 @@ impl DefaultMultipartUsecase {
             guard_native_upload_progress(body_stream, timeout, bucket, key, request_id, size.max(0) as u64)
         };
 
-        let ingress_stage_start = rustfs_io_metrics::put_stage_metrics_enabled().then(std::time::Instant::now);
+        let ingress_stage_start =
+            (record_s3_metrics && rustfs_io_metrics::put_stage_metrics_enabled()).then(std::time::Instant::now);
 
         // Stream directly from the chunked HTTP body stream; adaptive buffering is
         // applied below only when disk compression is enabled.
@@ -485,7 +491,7 @@ impl DefaultMultipartUsecase {
         }
 
         let _upload_part_admission = upload_part_admission;
-        let store_write_started = rustfs_io_metrics::put_stage_timer();
+        let store_write_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
         let result = store
             .put_object_part(bucket, key, &upload_id, part_id, &mut reader, &opts)
             .await;

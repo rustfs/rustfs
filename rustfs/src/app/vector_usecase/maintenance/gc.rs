@@ -750,7 +750,7 @@ impl MaintenanceExecutor {
         guard.check_held()?;
         match result {
             Ok(info) if !info.delete_marker && info.version_id.is_none() => Ok(Some(TableCatalogObjectMetadata {
-                body_revision: info.data_dir.filter(|id| !id.is_nil()),
+                body_revision: info.logical_body_revision(),
                 etag: info.etag,
                 mod_time: info.mod_time,
                 size: u64::try_from(info.size).map_err(maintenance_execution_error)?,
@@ -924,7 +924,7 @@ async fn observe_recovered_target(
     }
     match observed {
         Ok(info) if !info.delete_marker && info.version_id.is_none() => Ok(Some(TableCatalogObjectMetadata {
-            body_revision: info.data_dir.filter(|id| !id.is_nil()),
+            body_revision: info.logical_body_revision(),
             etag: info.etag,
             mod_time: info.mod_time,
             size: u64::try_from(info.size).map_err(maintenance_execution_error)?,

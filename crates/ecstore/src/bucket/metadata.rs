@@ -557,6 +557,16 @@ pub fn table_bucket_catalog_metadata_prefix(bucket: &str) -> String {
 /// Internal physical names are reserved even if their identity record is missing.
 pub const BUCKET_VECTOR_STORAGE_PREFIX: &str = "rustfs-v-";
 
+/// Returns `true` when `name` matches an allocated physical Vector storage bucket ID
+/// (`rustfs-v-` followed by 32 or 48 lowercase ASCII hex digits), avoiding false-positive
+/// hijacking of pre-existing general S3 buckets such as `rustfs-v-prod`.
+pub fn is_canonical_vector_storage_bucket_id(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(BUCKET_VECTOR_STORAGE_PREFIX) else {
+        return false;
+    };
+    matches!(suffix.len(), 32 | 48) && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 #[derive(Debug)]
 struct BucketIdentityConfigError(&'static str);
 
@@ -775,8 +785,13 @@ impl BucketMetadata {
     /// Metadata without an authoritative incarnation sidecar is owned by the
     /// legacy migration path, which mints the sidecar first; it must not be
     /// rewritten by this migration.
+    /// Returns `true` when `name` matches an allocated physical Vector storage bucket ID.
+    pub fn is_canonical_vector_storage_bucket_id(name: &str) -> bool {
+        is_canonical_vector_storage_bucket_id(name)
+    }
+
     pub(crate) fn needs_bucket_creation_commit(&self) -> bool {
-        (self.lock_enabled || self.name.starts_with(BUCKET_VECTOR_STORAGE_PREFIX))
+        (self.lock_enabled || is_canonical_vector_storage_bucket_id(&self.name) || !self.bucket_identity_config_json.is_empty())
             && !self.bucket_creation_committed
             && self.bucket_incarnation_sidecar
             && !self.bucket_incarnation_id.is_nil()
@@ -818,9 +833,9 @@ impl BucketMetadata {
     /// # Errors
     /// Rejects unsupported records, conflicting family markers and incomplete bindings.
     pub fn bucket_kind(&self) -> Result<BucketKind> {
-        let reserved = self.name.starts_with(BUCKET_VECTOR_STORAGE_PREFIX);
+        let canonical_vector_id = is_canonical_vector_storage_bucket_id(&self.name);
         let Some(record) = self.identity_record()? else {
-            if reserved {
+            if canonical_vector_id {
                 return Err(identity_config_error("managed bucket identity is missing"));
             }
             return Ok(if self.table_bucket_enabled() {
@@ -834,7 +849,7 @@ impl BucketMetadata {
                 let binding = record
                     .binding
                     .ok_or_else(|| identity_config_error("vector bucket binding is missing"))?;
-                if !reserved
+                if !self.name.starts_with(BUCKET_VECTOR_STORAGE_PREFIX)
                     || self.table_bucket_enabled()
                     || binding.storage_bucket_id != self.name
                     || binding.bucket_incarnation_id != self.bucket_incarnation_id
@@ -853,7 +868,10 @@ impl BucketMetadata {
                 .map_err(Error::other)?;
             }
             BucketKind::General | BucketKind::Table => {
-                if reserved || record.binding.is_some() || (record.kind == BucketKind::Table) != self.table_bucket_enabled() {
+                if canonical_vector_id
+                    || record.binding.is_some()
+                    || (record.kind == BucketKind::Table) != self.table_bucket_enabled()
+                {
                     return Err(identity_config_error("bucket kind conflicts with existing configuration"));
                 }
             }
@@ -1494,6 +1512,15 @@ impl BucketMetadata {
                     | BUCKET_LIFECYCLE_CONFIG
                     | BUCKET_VERSIONING_CONFIG
                     | OBJECT_LOCK_CONFIG
+                    | BUCKET_NOTIFICATION_CONFIG
+                    | BUCKET_CORS_CONFIG
+                    | BUCKET_LOGGING_CONFIG
+                    | BUCKET_WEBSITE_CONFIG
+                    | BUCKET_ACCELERATE_CONFIG
+                    | BUCKET_REQUEST_PAYMENT_CONFIG
+                    | BUCKET_ACL_CONFIG
+                    | BUCKET_DURABILITY_CONFIG
+                    | BUCKET_ETAG_CONFIG
             )
         {
             return Err(identity_config_error("managed bucket configuration is immutable or unsupported"));
@@ -2104,7 +2131,7 @@ pub(crate) async fn load_bucket_metadata_parse_with_presence(
 
     // An absent reserved name carries only a presence result. A fabricated
     // default cannot establish a managed identity or be interpreted as General.
-    if parse && (persisted || !bucket.starts_with(BUCKET_VECTOR_STORAGE_PREFIX)) {
+    if parse && (persisted || !is_canonical_vector_storage_bucket_id(bucket)) {
         bm.parse_all_configs()?;
     }
 
@@ -3384,5 +3411,48 @@ mod bucket_identity_tests {
         let mut invalid = metadata;
         assert!(invalid.update_config(BUCKET_SSECONFIG, Vec::new()).is_err());
         assert!(invalid.update_config(BUCKET_TABLE_CONFIG, b"marker".to_vec()).is_err());
+        for s3_only in [
+            BUCKET_NOTIFICATION_CONFIG,
+            BUCKET_CORS_CONFIG,
+            BUCKET_LOGGING_CONFIG,
+            BUCKET_WEBSITE_CONFIG,
+            BUCKET_ACCELERATE_CONFIG,
+            BUCKET_REQUEST_PAYMENT_CONFIG,
+            BUCKET_ACL_CONFIG,
+            BUCKET_DURABILITY_CONFIG,
+            BUCKET_ETAG_CONFIG,
+        ] {
+            assert!(
+                invalid.update_config(s3_only, Vec::new()).is_err(),
+                "vector bucket must reject S3-only config {s3_only}"
+            );
+        }
+        assert!(
+            invalid
+                .update_config(BUCKET_QUOTA_CONFIG_FILE, br#"{"quota":1048576,"type":"hard"}"#.to_vec())
+                .is_ok(),
+            "vector bucket must retain internal quota config mutability"
+        );
+    }
+
+    #[test]
+    fn legacy_general_rustfs_v_bucket_stays_general_while_canonical_ids_fail_closed() {
+        for legacy in [
+            "rustfs-v-prod",
+            "rustfs-v-archive",
+            "rustfs-v-UPPER0123456789012345678901234567",
+        ] {
+            assert!(!is_canonical_vector_storage_bucket_id(legacy));
+            let metadata = BucketMetadata::new(legacy);
+            assert_eq!(metadata.bucket_kind().expect("legacy general bucket"), BucketKind::General);
+        }
+        for canonical in [
+            "rustfs-v-0123456789abcdef0123456789abcdef",
+            "rustfs-v-0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(is_canonical_vector_storage_bucket_id(canonical));
+            let metadata = BucketMetadata::new(canonical);
+            assert!(metadata.bucket_kind().is_err(), "unconfigured canonical ID must fail closed");
+        }
     }
 }

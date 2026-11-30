@@ -4783,6 +4783,9 @@ impl SetDisks {
             &mut user_defined,
             crate::object_api::ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX,
         );
+        if !opts.data_movement {
+            rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX);
+        }
         if crate::io_support::rio::encryption_frame_v2_enabled()
             && !opts.preserve_ciphertext
             && !opts.data_movement
@@ -5839,7 +5842,13 @@ impl SetDisks {
             );
 
             let quota_begin_started = rustfs_io_metrics::put_stage_timer();
-            let quota_context = reservation::begin(&self.ctx, bucket, object, opts, self.pool_index, self.set_index).await?;
+            let quota_begin_bucket = if opts.skip_quota_enforcement {
+                RUSTFS_META_BUCKET
+            } else {
+                bucket
+            };
+            let quota_context =
+                reservation::begin(&self.ctx, quota_begin_bucket, object, opts, self.pool_index, self.set_index).await?;
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_READY_QUOTA_BEGIN,
                 quota_begin_started,
@@ -11226,7 +11235,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // Only a concrete generation with a different identity is stale.
             if let Some(expected) = dobj.expected_identity
                 && (gerr.is_none() || matches!(gerr.as_ref(), Some(StorageError::MethodNotAllowed)))
-                && (goi.data_dir != expected.data_dir
+                && ((goi.data_dir != expected.data_dir && goi.logical_body_revision() != expected.data_dir)
                     || goi.mod_time != expected.mod_time
                     || goi.delete_marker != expected.delete_marker)
             {

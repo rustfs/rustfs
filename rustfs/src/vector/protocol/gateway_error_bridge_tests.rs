@@ -239,6 +239,11 @@ async fn established_error_mapping_uses_typed_codes_and_service_statuses() {
     for (code, status, name) in [
         (GatewayErrorCode::ACCESS_DENIED, 403, "AccessDeniedException"),
         (GatewayErrorCode::ENTITY_TOO_LARGE, 400, "ValidationException"),
+        (GatewayErrorCode::known("BadDigest").unwrap(), 400, "ValidationException"),
+        (GatewayErrorCode::known("IncompleteBody").unwrap(), 400, "ValidationException"),
+        (GatewayErrorCode::known("MissingSecurityHeader").unwrap(), 400, "ValidationException"),
+        (GatewayErrorCode::known("InvalidRequest").unwrap(), 400, "ValidationException"),
+        (GatewayErrorCode::known("PreconditionFailed").unwrap(), 409, "ConflictException"),
         (GatewayErrorCode::REQUEST_TIMEOUT, 408, "RequestTimeoutException"),
         (GatewayErrorCode::INTERNAL_ERROR, 500, "InternalServerException"),
         (GatewayErrorCode::SERVICE_UNAVAILABLE, 503, "ServiceUnavailableException"),
@@ -294,5 +299,69 @@ async fn unclassified_typed_error_preserves_original_response() {
     let body: serde_json::Value = serde_json::from_slice(&body).expect("gateway REST-JSON");
     assert!(body.get("__type").is_none(), "unmapped refusal must keep native Gateway JSON: {body}");
     assert!(body["message"].is_string());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn sdk_retry_and_auth_codes_preserve_native_gateway_rest_json() {
+    for code_name in [
+        "RequestTimeTooSkewed",
+        "ExpiredToken",
+        "InvalidToken",
+        "SignatureDoesNotMatch",
+        "InvalidAccessKeyId",
+    ] {
+        let code = GatewayErrorCode::known(code_name).expect(code_name);
+        let context =
+            rustfs_gateway::ErrorContext::ordinary(rustfs_gateway::HandlerError::new(code.clone(), "Gateway auth detail"))
+                .expect("context-free test refusal");
+        let resolved = S3Error::from(rustfs_gateway::resolve(context, rustfs_gateway::ResponseKind::Other));
+        let expected_status = resolved.status();
+        let header_value = http::HeaderValue::from_static(code_name);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let builder = ServiceBuilder::for_service(SigService::S3Vectors)
+            .stage_filter(response_filter(move |_, response| {
+                *response.status_mut() = expected_status;
+                response.headers_mut().insert("x-amzn-errortype", header_value.clone());
+                response.extensions_mut().insert(resolved.clone());
+                Ok(())
+            }))
+            .stage_filter(typed_error_filter(map_gateway_error));
+        let response = service(builder, Arc::clone(&calls))
+            .call(request(Method::POST, "/GetVectorBucket"))
+            .await;
+        assert_eq!(response.status(), expected_status, "{code_name}");
+        assert_eq!(response.headers()["content-type"], "application/json", "{code_name}");
+        assert_eq!(response.headers()["x-amzn-errortype"], code_name, "{code_name}");
+        let original = response.extensions().get::<S3Error>().expect("preserved S3Error");
+        assert_eq!(original.code(), Some(&code), "{code_name}");
+        let body = response.into_body().collect().await.expect("JSON error").to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("gateway REST-JSON");
+        assert!(
+            body.get("__type").is_none(),
+            "{code_name} must preserve native Gateway REST-JSON rather than collapsing into AccessDeniedException: {body}"
+        );
+        assert!(body["message"].is_string());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    // Also exercise a real SigV4 clock-skew refusal end-to-end through SigService::S3Vectors.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let builder = ServiceBuilder::for_service(SigService::S3Vectors).stage_filter(typed_error_filter(map_gateway_error));
+    let skewed = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/GetVectorBucket")
+        .header("host", "127.0.0.1")
+        .header("x-amz-date", "20200101T000000Z")
+        .header(
+            "authorization",
+            "AWS4-HMAC-SHA256 Credential=unknown/20200101/us-east-1/s3vectors/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .body(http_body_util::Full::new(Bytes::new()))
+        .unwrap();
+    let response = service(builder, Arc::clone(&calls)).call(skewed).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(response.headers()["x-amzn-errortype"], "RequestTimeTooSkewed");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
