@@ -302,6 +302,18 @@ impl PreparedIntegrity {
         volume: &str,
         directory: &str,
     ) -> io::Result<PartIntegrity> {
+        self.write_with_quorum(disks, original_volume, volume, directory, None).await
+    }
+
+    pub(crate) async fn write_with_quorum(
+        self,
+        disks: &mut [Option<DiskStore>],
+        original_volume: &str,
+        volume: &str,
+        directory: &str,
+        post_quorum_quorum: Option<usize>,
+    ) -> io::Result<PartIntegrity> {
+        const INTEGRITY_POST_QUORUM_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
         let length = self.part.index_size().map_err(|_| corrupt())?;
         let length_i64 = i64::try_from(length).map_err(|_| corrupt())?;
         let path = format!("{directory}/{}", self.part.file_name());
@@ -316,6 +328,71 @@ impl PreparedIntegrity {
                 }
                 let payload = Bytes::from(bytes);
                 let prewritten_disks = &self.prewritten_disks;
+                if let Some(quorum) = post_quorum_quorum {
+                    use futures::stream::{FuturesUnordered, StreamExt};
+
+                    let mut succeeded = vec![false; disks.len()];
+                    let mut ok_count = 0usize;
+                    let mut pending = FuturesUnordered::new();
+                    for (idx, disk_opt) in disks.iter().enumerate() {
+                        if prewritten_disks.get(idx).copied().unwrap_or(false) && disk_opt.is_some() {
+                            succeeded[idx] = true;
+                            ok_count = ok_count.saturating_add(1);
+                            continue;
+                        }
+                        let Some(disk) = disk_opt.clone() else {
+                            continue;
+                        };
+                        let path = path.clone();
+                        let payload = payload.clone();
+                        pending.push(async move {
+                            let res = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                                let mut writer = disk
+                                    .create_file(original_volume, volume, &path, length_i64)
+                                    .await
+                                    .map_err(io::Error::other)?;
+                                if let Some(local) = crate::disk::as_lazy_local_file_writer_mut(&mut *writer) {
+                                    local.write_all_bytes(payload).await?;
+                                } else {
+                                    writer.write_all(&payload).await?;
+                                }
+                                writer.shutdown().await
+                            })
+                            .await;
+                            (idx, matches!(res, Ok(Ok(()))))
+                        });
+                    }
+                    let mut grace_deadline = (ok_count >= quorum && !pending.is_empty())
+                        .then(|| tokio::time::Instant::now() + INTEGRITY_POST_QUORUM_GRACE);
+                    loop {
+                        let next = if let Some(deadline) = grace_deadline {
+                            tokio::select! {
+                                biased;
+                                item = pending.next() => item,
+                                _ = tokio::time::sleep_until(deadline) => None,
+                            }
+                        } else {
+                            pending.next().await
+                        };
+                        let Some((idx, ok)) = next else {
+                            break;
+                        };
+                        if ok {
+                            succeeded[idx] = true;
+                            ok_count = ok_count.saturating_add(1);
+                            if grace_deadline.is_none() && ok_count >= quorum && !pending.is_empty() {
+                                grace_deadline = Some(tokio::time::Instant::now() + INTEGRITY_POST_QUORUM_GRACE);
+                            }
+                        }
+                    }
+                    drop(pending);
+                    for (idx, disk_opt) in disks.iter_mut().enumerate() {
+                        if !succeeded[idx] {
+                            *disk_opt = None;
+                        }
+                    }
+                    return Ok(self.part);
+                }
                 futures::future::join_all(disks.iter_mut().enumerate().map(|(idx, disk_opt)| {
                     let path = &path;
                     let payload = payload.clone();
@@ -350,21 +427,64 @@ impl PreparedIntegrity {
             }
             Spool::File(file) => file,
         };
-        let mut writers = futures::future::join_all(disks.iter().map(|disk| async {
-            match disk {
-                Some(disk) => disk
-                    .create_file(original_volume, volume, &path, length_i64)
-                    .await
-                    .map(Some)
-                    .map_err(io::Error::other),
-                None => Ok(None),
+        let mut writers = if let Some(quorum) = post_quorum_quorum {
+            use futures::stream::{FuturesUnordered, StreamExt};
+
+            let mut out: Vec<Option<_>> = std::iter::repeat_with(|| None).take(disks.len()).collect();
+            let mut pending: FuturesUnordered<_> = disks
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, disk)| {
+                    let disk = disk.clone()?;
+                    let path = path.clone();
+                    Some(async move {
+                        let w = disk.create_file(original_volume, volume, &path, length_i64).await.ok();
+                        (idx, w)
+                    })
+                })
+                .collect();
+            let mut ok_count = 0usize;
+            let mut grace_deadline: Option<tokio::time::Instant> = None;
+            loop {
+                let next = if let Some(deadline) = grace_deadline {
+                    tokio::select! {
+                        biased;
+                        item = pending.next() => item,
+                        _ = tokio::time::sleep_until(deadline) => None,
+                    }
+                } else {
+                    pending.next().await
+                };
+                let Some((idx, writer)) = next else {
+                    break;
+                };
+                if writer.is_some() {
+                    ok_count = ok_count.saturating_add(1);
+                }
+                out[idx] = writer;
+                if grace_deadline.is_none() && ok_count >= quorum && !pending.is_empty() {
+                    grace_deadline = Some(tokio::time::Instant::now() + INTEGRITY_POST_QUORUM_GRACE);
+                }
             }
-        }))
-        .await
-        .into_iter()
-        .map(Result::ok)
-        .map(Option::flatten)
-        .collect::<Vec<_>>();
+            drop(pending);
+            out
+        } else {
+            futures::future::join_all(disks.iter().map(|disk| async {
+                match disk {
+                    Some(disk) => disk
+                        .create_file(original_volume, volume, &path, length_i64)
+                        .await
+                        .map(Some)
+                        .map_err(io::Error::other),
+                    None => Ok(None),
+                }
+            }))
+            .await
+            .into_iter()
+            .map(Result::ok)
+            .map(Option::flatten)
+            .collect::<Vec<_>>()
+        };
         // The file has a single owner; duplicated descriptors share offsets.
         file = tokio::task::spawn_blocking(move || {
             file.seek(SeekFrom::Start(0))?;

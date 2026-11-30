@@ -4421,19 +4421,60 @@ impl SetDisks {
         object: &str,
         write_quorum: usize,
     ) -> Result<(Vec<Option<DiskStore>>, Vec<Option<SnapshotLeaseToken>>)> {
+        const QUOTA_FENCE_POST_QUORUM_GRACE: Duration = Duration::from_millis(300);
         let fence_path = disk::quota_mutation_fence_path(bucket, object);
-        let results = join_all(disks.iter().map(|disk| {
-            let disk = disk.clone();
-            let fence_path = fence_path.clone();
-            async move {
-                let disk = disk?;
-                match disk.acquire_snapshot_lease(RUSTFS_META_BUCKET, &fence_path).await {
-                    Ok(token) => Some((disk, token)),
-                    Err(_) => None,
+        let mut results: Vec<Option<(DiskStore, SnapshotLeaseToken)>> = vec![None; disks.len()];
+        let mut pending: futures::stream::FuturesUnordered<_> = disks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, disk)| {
+                let disk = disk.clone()?;
+                let fence_path = fence_path.clone();
+                Some(async move {
+                    let lease = disk
+                        .acquire_snapshot_lease(RUSTFS_META_BUCKET, &fence_path)
+                        .await
+                        .ok()
+                        .map(|token| (disk, token));
+                    (idx, lease)
+                })
+            })
+            .collect();
+        let mut acquired = 0usize;
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let next = if let Some(deadline) = grace_deadline {
+                tokio::select! {
+                    biased;
+                    item = futures::StreamExt::next(&mut pending) => item,
+                    _ = tokio::time::sleep_until(deadline) => None,
                 }
+            } else {
+                futures::StreamExt::next(&mut pending).await
+            };
+            let Some((idx, lease)) = next else {
+                break;
+            };
+            if lease.is_some() {
+                acquired = acquired.saturating_add(1);
             }
-        }))
-        .await;
+            results[idx] = lease;
+            if grace_deadline.is_none() && acquired >= write_quorum && !pending.is_empty() {
+                grace_deadline = Some(tokio::time::Instant::now() + QUOTA_FENCE_POST_QUORUM_GRACE);
+            }
+        }
+        if !pending.is_empty() {
+            let cleanup_fence_path = fence_path.clone();
+            tokio::spawn(async move {
+                while let Some((_, lease)) = futures::StreamExt::next(&mut pending).await {
+                    if let Some((disk, token)) = lease {
+                        let _ = disk
+                            .release_snapshot_lease(RUSTFS_META_BUCKET, &cleanup_fence_path, token)
+                            .await;
+                    }
+                }
+            });
+        }
         if results.iter().flatten().count() < write_quorum {
             for (disk, token) in results.iter().flatten() {
                 let _ = disk.release_snapshot_lease(RUSTFS_META_BUCKET, &fence_path, *token).await;
@@ -5581,16 +5622,22 @@ impl SetDisks {
             let plan = producers.plan();
             let mut results = Vec::with_capacity(disk_count);
             let mut successful = 0;
-            let mut accept = |outcome: SlotRenameOutcome| {
-                if let Some(tx) = dispatch_deadline_tx.as_ref()
-                    && matches!(&outcome.completion, Ok(Ok(_)))
-                {
+            let mut post_quorum_completion_deadline: Option<tokio::time::Instant> = None;
+            let mut post_quorum_detached = false;
+            const PUT_RENAME_POST_QUORUM_COMPLETION_GRACE: Duration = Duration::from_millis(500);
+            let mut accept = |outcome: SlotRenameOutcome| -> Option<tokio::time::Instant> {
+                let mut armed_deadline = None;
+                if matches!(&outcome.completion, Ok(Ok(_))) {
                     successful += 1;
-                    if successful == write_quorum {
+                    if let Some(tx) = dispatch_deadline_tx.as_ref()
+                        && successful == write_quorum
+                    {
                         tx.send_replace(Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_DISPATCH_GRACE));
+                        armed_deadline = Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_COMPLETION_GRACE);
                     }
                 }
                 results.push(outcome);
+                armed_deadline
             };
             // Publication-scoped and protected multipart renames retain the
             // streamed path. A pure unary plan returns one outcome per task.
@@ -5613,25 +5660,77 @@ impl SetDisks {
                     tasks.spawn(crate::disk::with_detached_disk_io_context(producer));
                 }
                 drop((producers, resource_unit, successful_completion_rank));
-                while let Some(joined) = tasks.join_next().await {
+                loop {
+                    let joined = if let Some(deadline) = post_quorum_completion_deadline {
+                        tokio::select! {
+                            biased;
+                            item = tasks.join_next() => item,
+                            _ = tokio::time::sleep_until(deadline) => {
+                                if !tasks.is_empty() {
+                                    post_quorum_detached = true;
+                                }
+                                break;
+                            }
+                        }
+                    } else {
+                        tasks.join_next().await
+                    };
+                    let Some(joined) = joined else { break };
                     // A missing outcome still has the original conservative rollback state.
-                    if let Ok(outcome) = joined {
-                        accept(outcome);
+                    if let Ok(outcome) = joined
+                        && let Some(deadline) = accept(outcome)
+                    {
+                        post_quorum_completion_deadline = Some(deadline);
                     }
+                }
+                if post_quorum_detached {
+                    let detached_scope = _fanout_publication_scope.clone();
+                    let detached_guard = _namespace_commit_guard.clone();
+                    tokio::spawn(async move {
+                        let _scope = detached_scope;
+                        let _guard = detached_guard;
+                        while tasks.join_next().await.is_some() {}
+                    });
                 }
             } else {
                 let RenameOutcomeProducers {
                     outcomes: mut outcome_rx,
                     mut tasks,
                 } = Self::spawn_rename_outcome_producers(producers, plan);
-                while let Some(outcome) = outcome_rx.recv().await {
-                    accept(outcome);
+                loop {
+                    let received = if let Some(deadline) = post_quorum_completion_deadline {
+                        tokio::select! {
+                            biased;
+                            item = outcome_rx.recv() => item,
+                            _ = tokio::time::sleep_until(deadline) => {
+                                post_quorum_detached = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        outcome_rx.recv().await
+                    };
+                    let Some(outcome) = received else { break };
+                    if let Some(deadline) = accept(outcome) {
+                        post_quorum_completion_deadline = Some(deadline);
+                    }
                 }
-                while tasks.join_next().await.is_some() {}
+                if post_quorum_detached {
+                    let detached_scope = _fanout_publication_scope.clone();
+                    let detached_guard = _namespace_commit_guard.clone();
+                    tokio::spawn(async move {
+                        let _scope = detached_scope;
+                        let _guard = detached_guard;
+                        while outcome_rx.recv().await.is_some() {}
+                        while tasks.join_next().await.is_some() {}
+                    });
+                } else {
+                    while tasks.join_next().await.is_some() {}
+                }
             }
             #[cfg(test)]
             rollback_fault_injection::after_fanout(&fanout_paths.dst_object);
-            (results, fanout_file_infos)
+            (results, fanout_file_infos, post_quorum_detached)
         };
         let fanout_future = crate::disk::with_detached_disk_io_context(fanout_future);
         let fanout = if protected_multipart {
@@ -5661,7 +5760,7 @@ impl SetDisks {
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_QUORUM_WAIT,
             quorum_wait_started,
         );
-        let (results, file_infos) = match fanout_result {
+        let (results, file_infos, post_quorum_detached) = match fanout_result {
             Ok(result) => result,
             Err(_) => {
                 drop(disk_snapshot);
@@ -5746,6 +5845,13 @@ impl SetDisks {
                 }
                 Err(_) => {
                     errs[idx] = Some(DiskError::Unexpected);
+                }
+            }
+        }
+        if post_quorum_detached {
+            for (idx, seen) in seen_slots.iter().enumerate() {
+                if !*seen {
+                    errs[idx] = Some(DiskError::Timeout);
                 }
             }
         }
@@ -11005,6 +11111,86 @@ mod tests {
                 assert_eq!(calls.for_disk(disk_call_counters::KIND_METADATA_SLOWTAIL_FAULT, slow_disk), 1);
                 assert_eq!(calls.for_disk(disk_call_counters::KIND_READ_VERSION, spare_disk), 1);
                 assert_eq!(tracker.running(), 0, "early-stop must cancel and drain the paused slow shard");
+            },
+        )
+        .await;
+
+        drop(dirs);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metadata_read_hedges_and_completes_sub_second_when_four_of_twelve_drives_hang() {
+        const DISKS: usize = 12;
+        const PARITY: usize = 4;
+        let bucket = "metadata-sigstop-3x4-bucket";
+        let object = "objects/sigstop-3x4-object";
+        let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
+
+        // Install a 12-disk (8 data + 4 parity) non-inline object matching a 3x4 set.
+        let version_id = Uuid::new_v4();
+        let data_dir = Uuid::from_u128(0x3390_0000_0000_0001);
+        let mod_time = OffsetDateTime::now_utc();
+        let distribution = FileInfo::new(&metadata_distribution_key(bucket, object), 8, 4)
+            .erasure
+            .distribution;
+        for (slot, disk) in disks.iter().enumerate() {
+            let disk = disk.as_ref().expect("local disk");
+            disk.write_all(bucket, &format!("{object}/{data_dir}/part.1"), Bytes::from_static(b"x"))
+                .await
+                .expect("seed 12-disk part.1");
+            let mut fi = FileInfo::new(object, 8, 4);
+            fi.volume = bucket.to_string();
+            fi.name = object.to_string();
+            fi.size = 256 * 1024;
+            fi.version_id = Some(version_id);
+            fi.is_latest = true;
+            fi.mod_time = Some(mod_time);
+            fi.erasure.index = distribution[slot];
+            fi.erasure.distribution = distribution.clone();
+            fi.erasure.block_size = 1024 * 1024;
+            fi.data_dir = Some(data_dir);
+            fi.metadata.insert("etag".to_string(), "deadbeef".to_string());
+            fi.add_object_part(1, "deadbeef".to_string(), 256 * 1024, fi.mod_time, 256 * 1024, None, None);
+            disk.write_metadata(bucket, bucket, object, fi)
+                .await
+                .expect("seed 12-disk metadata");
+        }
+
+        // Simulate 1 SIGSTOP'd node in 3x4 owning 4 drives (indices 0, 1, 2, 3) hanging for 5000ms.
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE, Some("true")),
+                (ENV_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE, Some("true")),
+                (ENV_RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE, Some("true")),
+                (ENV_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT, Some("true")),
+                (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_DELAY_MS, Some("5000")),
+                (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_DISKS, Some("0,1,2,3")),
+                (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_BUCKET, Some(bucket)),
+                (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_OBJECT_PREFIX, Some("objects/")),
+            ],
+            async {
+                let started = Instant::now();
+                let (parts_metadata, errs, _diagnostics) = tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    SetDisks::read_all_fileinfo_observed(&disks, bucket, bucket, object, "", true, false, false, true, PARITY),
+                )
+                .await
+                .expect("3x4 metadata read with 4 hung drives must NOT stall for 5s")
+                .expect("metadata fanout should succeed on 8 surviving drives");
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed < Duration::from_millis(1000),
+                    "3x4 SIGSTOP metadata read must finish sub-second, took {elapsed:?}"
+                );
+                let ok_count = parts_metadata.iter().filter(|fi| fi.name == object).count();
+                assert_eq!(ok_count, 8, "all 8 surviving drives must be observed");
+                for hung_slot in 0..4 {
+                    assert_eq!(
+                        errs[hung_slot],
+                        Some(DiskError::Timeout),
+                        "hung slot {hung_slot} should be reported as Timeout"
+                    );
+                }
             },
         )
         .await;

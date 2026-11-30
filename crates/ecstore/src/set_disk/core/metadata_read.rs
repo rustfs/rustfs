@@ -724,6 +724,17 @@ pub(in crate::set_disk) fn non_inline_data_read_early_stop_allowed(read_data: bo
 }
 
 const NON_INLINE_SINGLE_PENDING_HEDGE_DELAY: Duration = Duration::from_millis(100);
+/// Delay before fanning out remaining spare disks when multiple initial disks
+/// in bounded-fanout mode are simultaneously unresponsive (e.g., a SIGSTOP'd
+/// node owning 4 drives in a 3x4 set).
+const BOUNDED_FANOUT_MULTI_PENDING_HEDGE_DELAY: Duration = Duration::from_millis(100);
+/// Post-quorum straggler grace once all disks have been queried and a valid,
+/// conflict-free read quorum has already been observed. Prevents hung drives
+/// from pinning GET latency to the full 5s drive metadata timeout.
+const METADATA_POST_QUORUM_STRAGGLER_GRACE: Duration = Duration::from_millis(250);
+/// Post-quorum straggler grace for non-healing remote full-wait metadata reads
+/// once a verified, conflict-free write/read quorum has already replied.
+const FULL_WAIT_REMOTE_POST_QUORUM_STRAGGLER_GRACE: Duration = Duration::from_millis(350);
 
 fn data_read_inline_missing_shards_are_pending(
     candidate: &FileInfo,
@@ -1025,7 +1036,7 @@ impl SetDisks {
             #[cfg(feature = "diagnostic-read-version-caller")]
             #[allow(clippy::redundant_locals)]
             let diagnostic_context = diagnostic_context;
-            AbortOnDropJoinHandle(tokio::spawn(async move {
+            AbortOnDropJoinHandle(tokio::spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 let read = async move {
                     let response_start = observe.then(Instant::now);
                     let result = if let Some(disk) = disk {
@@ -1053,34 +1064,137 @@ impl SetDisks {
                 .await;
                 #[cfg(not(feature = "diagnostic-read-version-caller"))]
                 read.await
-            }))
+            })))
         });
 
-        // Wait for all futures to complete
-        let results = join_all(futures).await;
+        // Non-healing distributed metadata reads (e.g. bucket metadata /
+        // incarnation checks during PUT) should not stall for the full 5s
+        // drive timeout on a SIGSTOP'd peer once a clean, conflict-free quorum
+        // has already replied.
+        let bound_remote_stragglers = !healing && !incl_free_versions && disks.iter().flatten().any(|disk| !disk.is_local());
+        if bound_remote_stragglers {
+            use futures::stream::{FuturesUnordered, StreamExt};
 
-        for (index, join_result) in results.into_iter().enumerate() {
-            match join_result {
-                Ok((res, elapsed)) => match res {
-                    Ok(file_info) => {
-                        if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
-                            observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
-                        }
-                        slots[index].result = Some(Ok(file_info));
+            let mut pending: FuturesUnordered<_> = futures
+                .into_iter()
+                .enumerate()
+                .map(|(index, handle)| async move { (index, handle.await) })
+                .collect();
+            let mut valid_candidate: Option<FileInfo> = None;
+            let mut matching_votes = 0usize;
+            let mut conflicting = false;
+            let mut required_quorum: Option<usize> = None;
+            let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+            loop {
+                let next = if let Some(deadline) = grace_deadline {
+                    tokio::select! {
+                        biased;
+                        item = pending.next() => item,
+                        _ = tokio::time::sleep_until(deadline) => None,
                     }
-                    Err(e) => {
-                        if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
-                            observations.push(MetadataFanoutObservation::from_error(&e, elapsed));
+                } else {
+                    pending.next().await
+                };
+                let Some((index, join_result)) = next else {
+                    break;
+                };
+                match join_result {
+                    Ok((res, elapsed)) => match res {
+                        Ok(file_info) => {
+                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                                observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
+                            }
+                            if file_info_is_valid_for_metadata(&file_info) {
+                                if let Some(candidate) = valid_candidate.as_ref() {
+                                    if metadata_early_stop_candidate_matches(candidate, &file_info) {
+                                        matching_votes = matching_votes.saturating_add(1);
+                                    } else {
+                                        conflicting = true;
+                                    }
+                                } else {
+                                    let data_blocks = file_info.erasure.data_blocks;
+                                    let parity_blocks = file_info.erasure.parity_blocks;
+                                    if data_blocks > 0 && data_blocks + parity_blocks == disks.len() {
+                                        required_quorum = Some(if data_blocks == parity_blocks {
+                                            data_blocks.saturating_add(1)
+                                        } else {
+                                            data_blocks
+                                        });
+                                    }
+                                    valid_candidate = Some(file_info.clone());
+                                    matching_votes = 1;
+                                }
+                            }
+                            slots[index].result = Some(Ok(file_info));
                         }
-                        slots[index].result = Some(Err(e));
+                        Err(e) => {
+                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                                observations.push(MetadataFanoutObservation::from_error(&e, elapsed));
+                            }
+                            slots[index].result = Some(Err(e));
+                        }
+                    },
+                    Err(_join_err) => {
+                        if let Some(observations) = &mut observations {
+                            observations.push(MetadataFanoutObservation::from_error(&DiskError::Unexpected, Duration::ZERO));
+                        }
+                        slots[index].result = Some(Err(DiskError::Unexpected));
                     }
-                },
-                Err(_join_err) => {
-                    // A spawned task panicked — treat as unexpected disk error
+                }
+                if grace_deadline.is_none()
+                    && !conflicting
+                    && !pending.is_empty()
+                    && required_quorum.is_some_and(|quorum| matching_votes >= quorum)
+                {
+                    grace_deadline = Some(tokio::time::Instant::now() + FULL_WAIT_REMOTE_POST_QUORUM_STRAGGLER_GRACE);
+                }
+            }
+            // Dropping remaining `AbortOnDropJoinHandle`s aborts hung remote tasks.
+            drop(pending);
+            for slot in &mut slots {
+                if slot.result.is_none() {
+                    if let Some(Some(disk)) = disks.get(slot.disk_index)
+                        && let crate::disk::Disk::Remote(remote) = disk.as_ref()
+                    {
+                        remote.record_straggler_timeout();
+                    }
                     if let Some(observations) = &mut observations {
-                        observations.push(MetadataFanoutObservation::from_error(&DiskError::Unexpected, Duration::ZERO));
+                        observations.push(MetadataFanoutObservation::from_error(
+                            &DiskError::Timeout,
+                            fanout_start.map_or(Duration::ZERO, |s| s.elapsed()),
+                        ));
                     }
-                    slots[index].result = Some(Err(DiskError::Unexpected));
+                    slot.result = Some(Err(DiskError::Timeout));
+                }
+            }
+        } else {
+            // Wait for all futures to complete
+            let results = join_all(futures).await;
+
+            for (index, join_result) in results.into_iter().enumerate() {
+                match join_result {
+                    Ok((res, elapsed)) => match res {
+                        Ok(file_info) => {
+                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                                observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
+                            }
+                            slots[index].result = Some(Ok(file_info));
+                        }
+                        Err(e) => {
+                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                                observations.push(MetadataFanoutObservation::from_error(&e, elapsed));
+                            }
+                            slots[index].result = Some(Err(e));
+                        }
+                    },
+                    Err(_join_err) => {
+                        // A spawned task panicked — treat as unexpected disk error
+                        if let Some(observations) = &mut observations {
+                            observations.push(MetadataFanoutObservation::from_error(&DiskError::Unexpected, Duration::ZERO));
+                        }
+                        slots[index].result = Some(Err(DiskError::Unexpected));
+                    }
                 }
             }
         }
@@ -1149,6 +1263,8 @@ impl SetDisks {
         let mut final_miss_reason_override = None;
         let mut non_inline_candidate_eligible = None;
         let mut single_pending_hedge_deadline = None;
+        let mut multi_pending_hedge_deadline: Option<tokio::time::Instant> = None;
+        let mut post_quorum_straggler_deadline: Option<tokio::time::Instant> = None;
         let slowtail_fault = get_metadata_slowtail_fault_request(bucket.as_ref(), object.as_ref(), read_data);
         #[cfg(feature = "diagnostic-read-version-caller")]
         let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
@@ -1167,7 +1283,7 @@ impl SetDisks {
             #[cfg(feature = "diagnostic-read-version-caller")]
             #[allow(clippy::redundant_locals)]
             let diagnostic_context = diagnostic_context;
-            let task = join_set.spawn(async move {
+            let task = join_set.spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 let read = async move {
                     let response_start = stage_metrics_enabled.then(Instant::now);
                     let result = if let Some(disk) = disk {
@@ -1203,7 +1319,7 @@ impl SetDisks {
                 .await;
                 #[cfg(not(feature = "diagnostic-read-version-caller"))]
                 read.await
-            });
+            }));
             task_ids[index] = Some(task.id());
         };
 
@@ -1224,36 +1340,129 @@ impl SetDisks {
             }
         }
 
+        if bounded_fanout && next_fanout_index < disks.len() && join_set.len() > 1 {
+            multi_pending_hedge_deadline = Some(tokio::time::Instant::now() + BOUNDED_FANOUT_MULTI_PENDING_HEDGE_DELAY);
+        }
+
+        #[derive(Clone, Copy)]
+        enum MetadataWaitTimer {
+            SinglePendingHedge,
+            MultiPendingHedge,
+            PostQuorumStragglerGrace,
+        }
+
         loop {
             let mut defer_pending_inline_data_shard = false;
-            let result = if let Some(deadline) = single_pending_hedge_deadline.take() {
+            let active_timer = [
+                single_pending_hedge_deadline.map(|d| (d, MetadataWaitTimer::SinglePendingHedge)),
+                multi_pending_hedge_deadline.map(|d| (d, MetadataWaitTimer::MultiPendingHedge)),
+                post_quorum_straggler_deadline.map(|d| (d, MetadataWaitTimer::PostQuorumStragglerGrace)),
+            ]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(deadline, _)| *deadline);
+
+            let result = if let Some((deadline, timer_kind)) = active_timer {
                 tokio::select! {
                     result = join_set.join_next_with_id() => result,
                     _ = async {
                         tokio::time::sleep_until(deadline).await;
                         #[cfg(test)]
-                        rename_fanout_barrier::checkpoint(
-                            object.as_ref(),
-                            0,
-                            rename_fanout_barrier::PHASE_NON_INLINE_HEDGE_TIMER,
-                        )
-                        .await;
+                        if matches!(
+                            timer_kind,
+                            MetadataWaitTimer::SinglePendingHedge | MetadataWaitTimer::MultiPendingHedge
+                        ) {
+                            rename_fanout_barrier::checkpoint(
+                                object.as_ref(),
+                                0,
+                                rename_fanout_barrier::PHASE_NON_INLINE_HEDGE_TIMER,
+                            )
+                            .await;
+                        }
                     } => {
-                        if bounded_fanout
-                            && !force_full_wait
-                            && join_set.len() == 1
-                            && non_inline_candidate_eligible == Some(true)
-                            && !accumulator.candidate_has_read_reserve()
-                            && next_fanout_index < disks.len()
-                        {
-                            while next_fanout_index < disks.len() {
-                                let disk_index = fanout_order[next_fanout_index];
-                                next_fanout_index = next_fanout_index.saturating_add(1);
-                                if let Some(disk) = disks.get(disk_index).cloned() {
-                                    spawn_read_version(&mut join_set, &mut task_ids, disk_index, disk);
-                                    scheduled_count = scheduled_count.saturating_add(1);
-                                    break;
+                        match timer_kind {
+                            MetadataWaitTimer::SinglePendingHedge => {
+                                single_pending_hedge_deadline = None;
+                                if bounded_fanout
+                                    && !force_full_wait
+                                    && join_set.len() == 1
+                                    && non_inline_candidate_eligible == Some(true)
+                                    && !accumulator.candidate_has_read_reserve()
+                                    && next_fanout_index < disks.len()
+                                {
+                                    while next_fanout_index < disks.len() {
+                                        let disk_index = fanout_order[next_fanout_index];
+                                        next_fanout_index = next_fanout_index.saturating_add(1);
+                                        if let Some(disk) = disks.get(disk_index).cloned() {
+                                            spawn_read_version(&mut join_set, &mut task_ids, disk_index, disk);
+                                            scheduled_count = scheduled_count.saturating_add(1);
+                                            break;
+                                        }
+                                    }
                                 }
+                            }
+                            MetadataWaitTimer::MultiPendingHedge => {
+                                multi_pending_hedge_deadline = None;
+                                // Multiple initial disks are still unanswered after 100ms
+                                // (e.g., a SIGSTOP'd node holding 4 drives in a 3x4 set).
+                                // Fan out all remaining spare drives immediately so healthy
+                                // parity/data nodes can establish read quorum without paying
+                                // the full 5s drive metadata timeout.
+                                if bounded_fanout && next_fanout_index < disks.len() && join_set.len() > 1 {
+                                    while next_fanout_index < disks.len() {
+                                        let disk_index = fanout_order[next_fanout_index];
+                                        next_fanout_index = next_fanout_index.saturating_add(1);
+                                        if let Some(disk) = disks.get(disk_index).cloned() {
+                                            spawn_read_version(&mut join_set, &mut task_ids, disk_index, disk);
+                                            scheduled_count = scheduled_count.saturating_add(1);
+                                        }
+                                    }
+                                }
+                            }
+                            MetadataWaitTimer::PostQuorumStragglerGrace => {
+                                // All disks have been dispatched and a verified, conflict-free
+                                // read quorum is already in hand. Abort the hung tail tasks and
+                                // return immediately so EC reconstruction can proceed in <500ms.
+                                join_set.abort_all();
+                                let mut cancelled_count = 0usize;
+                                while let Some(join_result) = join_set.join_next_with_id().await {
+                                    if matches!(join_result, Err(join_error) if join_error.is_cancelled()) {
+                                        cancelled_count = cancelled_count.saturating_add(1);
+                                    }
+                                }
+                                let elapsed = fanout_start.map_or(Duration::ZERO, |s| s.elapsed());
+                                for slot in &mut slots {
+                                    if slot.result.is_none() {
+                                        if let Some(Some(disk)) = disks.get(slot.disk_index)
+                                            && let crate::disk::Disk::Remote(remote) = disk.as_ref()
+                                        {
+                                            remote.record_straggler_timeout();
+                                        }
+                                        observations.push(MetadataFanoutObservation::from_error(&DiskError::Timeout, elapsed));
+                                        slot.result = Some(Err(DiskError::Timeout));
+                                    }
+                                }
+                                rustfs_io_metrics::record_get_object_metadata_early_stop_hit(
+                                    metrics_path,
+                                    crate::diagnostics::get::GET_METADATA_EARLY_STOP_REASON_VALID_QUORUM,
+                                );
+                                rustfs_io_metrics::record_get_object_metadata_early_stop_saved_responses(
+                                    metrics_path,
+                                    cancelled_count,
+                                );
+                                rustfs_io_metrics::record_get_object_metadata_fanout_lifecycle(
+                                    metrics_path,
+                                    scheduled_count,
+                                    scheduled_count.saturating_sub(cancelled_count),
+                                    cancelled_count,
+                                );
+                                let diagnostics = MetadataFanoutDiagnostics::new(elapsed, observations);
+                                return Ok(MetadataReadResult {
+                                    slots,
+                                    diagnostics,
+                                    condition_stopped: false,
+                                    verified_inline_body: None,
+                                });
                             }
                         }
                         continue;
@@ -1470,7 +1679,49 @@ impl SetDisks {
                 && accumulator.can_still_reach_early_stop_with_pending(join_set.len())
                 && next_fanout_index < disks.len()
             {
-                single_pending_hedge_deadline = Some(tokio::time::Instant::now() + NON_INLINE_SINGLE_PENDING_HEDGE_DELAY);
+                single_pending_hedge_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + NON_INLINE_SINGLE_PENDING_HEDGE_DELAY);
+            } else {
+                single_pending_hedge_deadline = None;
+            }
+            if bounded_fanout && next_fanout_index < disks.len() && join_set.len() > 1 {
+                multi_pending_hedge_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + BOUNDED_FANOUT_MULTI_PENDING_HEDGE_DELAY);
+            } else {
+                multi_pending_hedge_deadline = None;
+            }
+            let all_disks_dispatched = !bounded_fanout || next_fanout_index >= disks.len();
+            let valid_quorum_reached = accumulator
+                .early_stop_decision()
+                .or_else(|| accumulator.version_early_stop_decision())
+                .is_some()
+                || accumulator.candidate.as_ref().is_some_and(|candidate| {
+                    candidate.size == 0
+                        && accumulator.not_found_responses == 0
+                        && accumulator.version_not_found_responses == 0
+                        && accumulator.candidate_votes >= accumulator.default_write_quorum()
+                });
+            let not_found_quorum_reached = accumulator.valid_responses == 0
+                && !accumulator.delete_marker_seen
+                && accumulator.not_found_responses >= accumulator.missing_response_quorum();
+            let quorum_ready_for_straggler_grace = all_disks_dispatched
+                && !join_set.is_empty()
+                && !accumulator.conflicting_metadata
+                && !accumulator.delete_marker_seen
+                && accumulator.hard_errors == 0
+                && ((valid_quorum_reached
+                    && (!read_data
+                        || non_inline_candidate_eligible == Some(true)
+                        || accumulator
+                            .candidate
+                            .as_ref()
+                            .is_some_and(|candidate| accumulator.candidate_votes >= candidate.erasure.data_blocks)))
+                    || not_found_quorum_reached);
+            if quorum_ready_for_straggler_grace {
+                post_quorum_straggler_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + METADATA_POST_QUORUM_STRAGGLER_GRACE);
+            } else {
+                post_quorum_straggler_deadline = None;
             }
         }
 

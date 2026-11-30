@@ -3769,15 +3769,12 @@ impl SetDisks {
         proof: AbsenceProofRequest<'_>,
     ) -> Result<(HealResultItem, Option<Error>)> {
         *absence = None;
-        if opts.read_repair
-            && !opts.no_lock
-            && !opts.dry_run
-            && !opts.remove
-            && !has_suffix(object, SLASH_SEPARATOR)
-            && !crate::bucket::utils::is_meta_bucketname(bucket)
-        {
-            // Read repair may stage under a shared lock, but must not perform
-            // destructive cleanup or produce an authoritative absence proof.
+        if opts.read_repair && !opts.no_lock && !opts.dry_run && !opts.remove && !has_suffix(object, SLASH_SEPARATOR) {
+            // Read repair may stage under a shared lock (including `.rustfs.sys`
+            // metadata like `.bucket-incarnation` and `config.json` so a hung
+            // peer cannot hold an exclusive write lock across read-repair timeouts
+            // and stall foreground bucket reads), without performing destructive
+            // cleanup or producing an authoritative absence proof.
             let can_commit = || proof.retirement.is_none_or(|context| !context.lifecycle_guard.is_lock_lost());
             let mut read_opts = *opts;
             loop {

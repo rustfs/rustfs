@@ -1496,7 +1496,18 @@ fn record_host_disk_timeout(addr: &str, endpoint: &str) {
     state.timed_out_endpoints.insert(endpoint.to_owned(), now);
     if state.timed_out_endpoints.len() >= HOST_TIMEOUT_MIN_DISTINCT_DISKS {
         state.degraded_until = Some(now + HOST_TIMEOUT_DEGRADATION_TTL);
+        state.last_probe_allowed.get_or_insert(now);
     }
+}
+
+fn is_host_timeout_degraded(addr: &str) -> bool {
+    let now = tokio::time::Instant::now();
+    let Ok(map) = HOST_TIMEOUT_DEGRADATION.lock() else {
+        return false;
+    };
+    map.get(addr)
+        .and_then(|state| state.degraded_until)
+        .is_some_and(|until| now < until)
 }
 
 fn clear_host_timeout_degradation(addr: &str) {
@@ -2451,6 +2462,7 @@ impl RemoteDisk {
                 }
                 _ = interval.tick() => {
                     if Self::perform_recovery_probe(&addr, &endpoint).await.is_ok() {
+                        clear_host_timeout_degradation(&addr);
                         rustfs_io_metrics::internode_metrics::record_peer_reachable(&addr);
                         let current_boot_epoch = crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&addr);
                         let peer_restarted = current_boot_epoch.is_some() && current_boot_epoch != initial_boot_epoch;
@@ -2489,6 +2501,15 @@ impl RemoteDisk {
         }
     }
 
+    /// Record a post-quorum straggler timeout observed during metadata fanout.
+    /// Requires `HOST_TIMEOUT_MIN_DISTINCT_DISKS` (>= 2) distinct drives on the
+    /// same host to time out within the correlation window, so a single slow HDD
+    /// never engages host-level fast-fail while a `SIGSTOP`'d peer holding 4
+    /// drives fast-fails immediately on subsequent requests.
+    pub(crate) fn record_straggler_timeout(&self) {
+        record_host_disk_timeout(&self.addr, &self.endpoint.to_string());
+    }
+
     /// On-demand bounded recovery probe used only when a read is about to fail read quorum due to
     /// `FaultyDisk` remote drives (e.g., drives waiting in `Returning` right after a rolling restart).
     pub(crate) async fn probe_quorum_recovery_if_faulty(&self) -> bool {
@@ -2499,6 +2520,7 @@ impl RemoteDisk {
         else {
             return false;
         };
+        clear_host_timeout_degradation(&self.addr);
         rustfs_io_metrics::internode_metrics::record_peer_reachable(&self.addr);
         self.health
             .mark_peer_restarted_online(&self.endpoint, "on_demand_quorum_recovery_probe_success")
@@ -2621,6 +2643,9 @@ impl RemoteDisk {
                 .await
             {
                 Err(err) if attempt < max_retries && is_network_like_disk_error(&err) => {
+                    if matches!(err, DiskError::Timeout) && is_host_timeout_degraded(&self.addr) {
+                        return Err(err);
+                    }
                     if matches!(err, DiskError::Timeout) && deadline.is_some_and(|deadline| time::Instant::now() >= deadline) {
                         self.mark_faulty("read_operation_deadline");
                         return Err(err);
@@ -2698,9 +2723,10 @@ impl RemoteDisk {
         }
 
         // Host-level grey-failure fast-fail: when multiple distinct drives on the
-        // same peer host recently timed out, short-circuit sibling drives so quorum
-        // operations stay sub-second while allowing periodic self-healing probes.
-        if failure_health_action == FailureHealthAction::MarkFailure && host_timeout_fast_fail_should_bypass(&self.addr) {
+        // same peer host recently timed out, short-circuit sibling drives (including
+        // idempotent read attempts whose attempt-0 health action is IgnoreFailure)
+        // so quorum operations stay sub-second while allowing periodic self-healing probes.
+        if host_timeout_fast_fail_should_bypass(&self.addr) {
             return Err(DiskError::Timeout);
         }
 
@@ -4213,7 +4239,8 @@ impl DiskAPI for RemoteDisk {
             "Remote disk RPC started"
         );
 
-        self.execute_with_timeout(
+        self.execute_with_timeout_for_op(
+            "stat_volume",
             || async {
                 let mut client = self.get_client().await?;
                 let request = Request::new(StatVolumeRequest {
@@ -14990,19 +15017,18 @@ mod tests {
             "single timed-out disk must not trip host-level fast-fail"
         );
 
-        // Second distinct disk on the same host timing out engages host-level fast-fail.
+        // Second distinct disk on the same host timing out engages host-level fast-fail
+        // immediately until the periodic re-probe interval elapses.
         record_host_disk_timeout(addr, "http://127.0.0.1:19390/data2");
-        assert!(
-            !host_timeout_fast_fail_should_bypass(addr),
-            "first call after degradation is admitted as a self-healing probe"
-        );
+        assert!(is_host_timeout_degraded(addr));
         assert!(
             host_timeout_fast_fail_should_bypass(addr),
-            "sibling requests during degradation window must fast-fail"
+            "sibling requests during degradation window must fast-fail immediately"
         );
 
         // Any single successful RPC on the host clears degradation immediately.
         clear_host_timeout_degradation(addr);
+        assert!(!is_host_timeout_degraded(addr));
         assert!(
             !host_timeout_fast_fail_should_bypass(addr),
             "host degradation must clear immediately after a successful RPC"
