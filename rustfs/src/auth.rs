@@ -668,7 +668,7 @@ fn is_request_signature_v2(header: &HeaderMap) -> bool {
 /// True when `query` can name any `x-amz-*` query parameter at all. A single
 /// ASCII scan, so a request whose query only carries things like `versionId`
 /// or `uploads` never pays for a parse.
-fn query_may_carry_hoistable_amz_param(query: &str) -> bool {
+pub(crate) fn query_may_carry_hoistable_amz_param(query: &str) -> bool {
     const NEEDLE: &[u8] = b"x-amz-";
     query
         .as_bytes()
@@ -730,6 +730,9 @@ const HOISTABLE_SIGNED_QUERY_PARAMS: &[&str] = &[
 ];
 
 pub(crate) fn is_hoistable_signed_query_param(name: &str) -> bool {
+    if !starts_with_ignore_ascii_case(name, "x-amz-") {
+        return false;
+    }
     starts_with_ignore_ascii_case(name, "x-amz-meta-")
         || HOISTABLE_SIGNED_QUERY_PARAMS
             .iter()

@@ -18,16 +18,21 @@ use crate::{
     QueryError, QueryResult, SelectInputMetrics, SelectObjectSnapshot,
     object_store::{EcObjectStore, is_json_document_input, legacy_json_source_from_input},
 };
+#[cfg(any(test, feature = "parquet"))]
+use datafusion::arrow::array::StringArray;
+#[cfg(feature = "parquet")]
 use datafusion::{
     arrow::{
-        array::{Int32Array, StringArray},
+        array::Int32Array,
         datatypes::{DataType, Field, Schema},
         record_batch::RecordBatch,
     },
+    parquet::arrow::ArrowWriter,
+};
+use datafusion::{
     common::DataFusionError,
     execution::{SessionStateBuilder, config::SessionConfig, context::SessionState, runtime_env::RuntimeEnvBuilder},
     object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path},
-    parquet::arrow::ArrowWriter,
     prelude::SessionContext,
 };
 use parking_lot::Mutex;
@@ -519,7 +524,14 @@ impl SessionCtxFactory {
 
             // Choose test data format based on what the request serialization specifies.
             let data_bytes: Vec<u8> = if context.input.request.input_serialization.parquet.is_some() {
-                test_parquet_bytes()?
+                #[cfg(feature = "parquet")]
+                {
+                    test_parquet_bytes()?
+                }
+                #[cfg(not(feature = "parquet"))]
+                {
+                    return Err(crate::SelectError::InvalidDataSource.into());
+                }
             } else if context.input.request.input_serialization.json.is_some() {
                 // NDJSON: one JSON object per line — usable for both LINES and DOCUMENT
                 // requests (DOCUMENT inputs are converted to NDJSON by EcObjectStore, but
@@ -588,6 +600,7 @@ impl SessionCtxFactory {
     }
 }
 
+#[cfg(feature = "parquet")]
 fn test_parquet_bytes() -> QueryResult<Vec<u8>> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
@@ -618,6 +631,7 @@ fn test_parquet_bytes() -> QueryResult<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(feature = "parquet")]
 fn test_parquet_batch(
     schema: Arc<Schema>,
     ids: &[i32],

@@ -3948,11 +3948,21 @@ fn run_format_probe_hook(path: &Path, read: bool) {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct CachedSlotCohort {
+    pub disk_id: Uuid,
+    pub data: Bytes,
+    pub set: usize,
+    pub physical_slot: usize,
+    pub disk_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone)]
 pub struct FormatInfo {
     pub id: Option<Uuid>,
     pub data: Bytes,
     pub file_info: Option<Metadata>,
     pub last_check: Option<OffsetDateTime>,
+    pub(crate) slot_cohort: Option<CachedSlotCohort>,
 }
 
 fn read_format_control_record(
@@ -8384,6 +8394,7 @@ pub struct LocalDisk {
     // handles while separating replacement roots at the same configured path.
     format_control_key: PathBuf,
     pub endpoint: Endpoint,
+    endpoint_pool_idx: std::sync::atomic::AtomicI32,
     pub disk_info_cache: Arc<Cache<DiskInfo>>,
     pub scanning: Arc<AtomicU32>,
     pub rotational: bool,
@@ -8652,6 +8663,16 @@ impl LocalDisk {
             .unwrap_or(crate::disk::multipart_source::ProofVerificationContext::RpcOnly)
     }
 
+    pub(crate) fn current_endpoint(&self) -> Endpoint {
+        let mut ep = self.endpoint.clone();
+        ep.pool_idx = self.endpoint_pool_idx.load(Ordering::Acquire);
+        ep
+    }
+
+    pub(crate) fn set_pool_index(&self, pool_idx: i32) {
+        self.endpoint_pool_idx.store(pool_idx, Ordering::Release);
+    }
+
     pub(crate) fn bind_multipart_proof_authority(
         &self,
         authority: &crate::disk::multipart_source::ProofVerificationContext,
@@ -8663,7 +8684,7 @@ impl LocalDisk {
                 Err(DiskError::ConditionalDeleteConflict)
             };
         }
-        authority.validate_endpoint(&self.endpoint)?;
+        authority.validate_endpoint(&self.current_endpoint())?;
         let stored = self.multipart_proof_authority.get_or_init(|| authority.clone());
         if !stored.same_authority(authority) {
             return Err(DiskError::ConditionalDeleteConflict);
@@ -8867,6 +8888,7 @@ impl LocalDisk {
         let mut id = None;
         // let mut format_legacy = false;
         let mut format_last_check = None;
+        let mut slot_cohort = None;
 
         if !format_data.is_empty() {
             let s = format_data.as_ref();
@@ -8880,6 +8902,15 @@ impl LocalDisk {
             id = Some(fm.erasure.this);
             // format_legacy = fm.erasure.distribution_algo == DistributionAlgoVersion::V1;
             format_last_check = Some(OffsetDateTime::now_utc());
+            if let Some(cohort) = fm.erasure.sets.get(set_idx) {
+                slot_cohort = Some(CachedSlotCohort {
+                    disk_id: fm.erasure.this,
+                    data: format_data.clone(),
+                    set: set_idx,
+                    physical_slot: disk_idx,
+                    disk_ids: cohort.clone(),
+                });
+            }
         }
 
         let format_info = FormatInfo {
@@ -8887,6 +8918,7 @@ impl LocalDisk {
             data: format_data,
             file_info: format_meta,
             last_check: format_last_check,
+            slot_cohort,
         };
         let root_clone = root.clone();
         let update_fn: UpdateFn<DiskInfo> = Box::new(move || {
@@ -8965,6 +8997,7 @@ impl LocalDisk {
             #[cfg(target_os = "linux")]
             mount_lease_identity,
             endpoint: ep.clone(),
+            endpoint_pool_idx: std::sync::atomic::AtomicI32::new(ep.pool_idx),
             format_path,
             io_format_path,
             format_info: Arc::new(RwLock::new(format_info)),
@@ -12804,6 +12837,7 @@ impl LocalDisk {
         if volume == RUSTFS_META_BUCKET && path == super::FORMAT_CONFIG_FILE {
             let mut format_info = self.format_info.write().await;
             format_info.data.clone_from(&data);
+            format_info.slot_cohort = None;
         }
 
         let volume_dir = self.io_get_bucket_path(volume)?;
@@ -15451,7 +15485,7 @@ impl DiskAPI for LocalDisk {
     }
 
     fn endpoint(&self) -> Endpoint {
-        self.endpoint.clone()
+        self.current_endpoint()
     }
 
     async fn close(&self) -> Result<()> {
@@ -15475,14 +15509,9 @@ impl DiskAPI for LocalDisk {
     }
 
     fn get_disk_location(&self) -> DiskLocation {
+        let pool_idx = self.endpoint_pool_idx.load(Ordering::Acquire);
         DiskLocation {
-            pool_idx: {
-                if self.endpoint.pool_idx < 0 {
-                    None
-                } else {
-                    Some(self.endpoint.pool_idx as usize)
-                }
-            },
+            pool_idx: { if pool_idx < 0 { None } else { Some(pool_idx as usize) } },
             set_idx: {
                 if self.endpoint.set_idx < 0 {
                     None
@@ -15502,21 +15531,18 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn get_disk_id(&self) -> Result<Option<Uuid>> {
-        let format_info = {
+        let (id, cached_file_info) = {
             let format_info = self.format_info.read().await;
-            format_info.clone()
-        };
-
-        let id = format_info.id;
-
-        if format_info.file_info.is_some() && id.is_some() {
-            // Reuse the cached disk id only when the cached format check is fresh.
-            if let Some(last_check) = format_info.last_check
+            let id = format_info.id;
+            if format_info.file_info.is_some()
+                && id.is_some()
+                && let Some(last_check) = format_info.last_check
                 && last_check.unix_timestamp() + 1 >= OffsetDateTime::now_utc().unix_timestamp()
             {
                 return Ok(id);
             }
-        }
+            (id, format_info.file_info.clone())
+        };
 
         let file_meta = match self.check_format_json().await {
             Ok(meta) => meta,
@@ -15527,12 +15553,13 @@ impl DiskAPI for LocalDisk {
                     format_info.data = Bytes::new();
                     format_info.file_info = None;
                     format_info.last_check = None;
+                    format_info.slot_cohort = None;
                 }
                 return Err(err);
             }
         };
 
-        if let Some(file_info) = &format_info.file_info
+        if let Some(file_info) = &cached_file_info
             && super::fs::same_file(&file_meta, file_info)
         {
             let mut format_info = self.format_info.write().await;
@@ -15565,11 +15592,21 @@ impl DiskAPI for LocalDisk {
             return Err(DiskError::InconsistentDisk);
         }
 
+        let data_bytes: Bytes = b.into();
+        let slot_cohort = fm.erasure.sets.get(m).map(|cohort| CachedSlotCohort {
+            disk_id,
+            data: data_bytes.clone(),
+            set: m,
+            physical_slot: n,
+            disk_ids: cohort.clone(),
+        });
+
         let mut format_info = self.format_info.write().await;
         format_info.id = Some(disk_id);
         format_info.file_info = Some(file_meta);
-        format_info.data = b.into();
+        format_info.data = data_bytes;
         format_info.last_check = Some(OffsetDateTime::now_utc());
+        format_info.slot_cohort = slot_cohort;
         drop(format_info);
 
         Ok(Some(disk_id))
@@ -15626,6 +15663,7 @@ impl DiskAPI for LocalDisk {
                         format_info.id = None;
                         format_info.file_info = None;
                         format_info.last_check = None;
+                        format_info.slot_cohort = None;
                     }
                 };
                 // The native owner outlives a cancelled RPC. Both invalidations

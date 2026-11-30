@@ -397,7 +397,10 @@ impl HealManager {
                     }
                     let terminal_completion = matches!(
                         completed_status,
-                        HealTaskStatus::Completed | HealTaskStatus::Cancelled | HealTaskStatus::Failed { .. }
+                        HealTaskStatus::Completed
+                            | HealTaskStatus::Cancelled
+                            | HealTaskStatus::Timeout
+                            | HealTaskStatus::Failed { .. }
                     );
                     if (owns_completion || cancelled_completion)
                         && terminal_completion

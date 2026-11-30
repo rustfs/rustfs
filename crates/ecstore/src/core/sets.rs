@@ -240,15 +240,42 @@ impl Sets {
         parity_count: usize,
         instance_ctx: Arc<InstanceContext>,
     ) -> Result<Arc<Self>> {
+        Self::new_with_staged_resources(disks, endpoints, fm, pool_idx, parity_count, instance_ctx, None, None, None, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn new_with_staged_resources(
+        disks: Vec<Option<DiskStore>>,
+        endpoints: &PoolEndpoints,
+        fm: &FormatV3,
+        pool_idx: usize,
+        parity_count: usize,
+        instance_ctx: Arc<InstanceContext>,
+        staged_is_dist_erasure: Option<bool>,
+        staged_local_set_drives: Option<&[Vec<Option<DiskStore>>]>,
+        staged_lock_registry: Option<&runtime_sources::LockRegistry>,
+        staged_local_node_name: Option<String>,
+    ) -> Result<Arc<Self>> {
         let set_count = fm.erasure.sets.len();
         let set_drive_count = fm.erasure.sets[0].len();
 
         let mut disk_set = Vec::with_capacity(set_count);
 
-        let pool_lockers = runtime_sources::lock_registry()
-            .as_ref()
-            .map(|registry| registry.clients_for_endpoints(endpoints.endpoints.as_ref()))
-            .unwrap_or_default();
+        let pool_lockers = match staged_lock_registry {
+            Some(registry) => registry.clients_for_endpoints(endpoints.endpoints.as_ref()),
+            None => runtime_sources::lock_registry()
+                .as_ref()
+                .map(|registry| registry.clients_for_endpoints(endpoints.endpoints.as_ref()))
+                .unwrap_or_default(),
+        };
+        let is_dist = match staged_is_dist_erasure {
+            Some(flag) => flag,
+            None => instance_ctx.is_dist_erasure().await,
+        };
+        let resolved_node_name = match staged_local_node_name {
+            Some(name) => name,
+            None => runtime_sources::local_node_name().await,
+        };
 
         for i in 0..set_count {
             let mut set_drive = Vec::with_capacity(set_drive_count);
@@ -265,8 +292,12 @@ impl Sets {
                     continue;
                 };
 
-                if disk.is_local() && instance_ctx.is_dist_erasure().await {
-                    let Some(local_disk) = runtime_sources::local_disk_set_drive(&instance_ctx, pool_idx, i, j).await else {
+                if disk.is_local() && is_dist {
+                    let local_disk_opt = match staged_local_set_drives {
+                        Some(pool_sets) => pool_sets.get(i).and_then(|s| s.get(j)).cloned().flatten(),
+                        None => runtime_sources::local_disk_set_drive(&instance_ctx, pool_idx, i, j).await,
+                    };
+                    let Some(local_disk) = local_disk_opt else {
                         warn!("sets new set_drive {}-{} local_disk is none", i, j);
                         set_drive.push(None);
                         continue;
@@ -306,7 +337,7 @@ impl Sets {
                 .unwrap_or_else(|| pool_lockers.clone());
 
             let set_disks = SetDisks::new_with_instance_ctx(
-                runtime_sources::local_node_name().await,
+                resolved_node_name.clone(),
                 Arc::new(RwLock::new(set_drive)),
                 set_drive_count,
                 parity_count,
@@ -354,6 +385,14 @@ impl Sets {
     #[allow(dead_code)] // Consumed starting Slice 3 (lock-namespace isolation).
     pub(crate) fn instance_ctx(&self) -> &Arc<InstanceContext> {
         &self.ctx
+    }
+
+    /// Signal the background endpoint reconnect monitor to stop immediately
+    /// when a store generation is retired during hot-reload or aborted staging.
+    pub fn stop_endpoint_monitor(&self) {
+        if let Some(exit_signal) = &self.exit_signal {
+            let _ = exit_signal.send(());
+        }
     }
 
     /// Stop endpoint reconnection and wait for any in-flight pass before a test owns disk probes.

@@ -1086,6 +1086,12 @@ pub struct RemotePeerS3Client {
     cancel_token: CancellationToken,
 }
 
+impl Drop for RemotePeerS3Client {
+    fn drop(&mut self) {
+        self.cancel_token.cancel();
+    }
+}
+
 impl RemotePeerS3Client {
     fn encode_delete_bucket_options(opts: &DeleteBucketOptions) -> Result<String> {
         let mut remote_opts = opts.clone();

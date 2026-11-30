@@ -128,7 +128,7 @@ pub fn lock_client() -> Option<Arc<dyn LockClient>> {
 }
 
 pub fn lock_clients() -> Option<HashMap<String, Arc<dyn LockClient>>> {
-    get_global_lock_clients().cloned()
+    get_global_lock_clients().map(|clients| clients.as_ref().clone())
 }
 
 pub fn performance_metrics() -> Arc<PerformanceMetrics> {

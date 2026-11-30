@@ -2098,10 +2098,41 @@ async fn run_server(
         console_shutdown_tx,
     } = init_startup_http_servers(&config, readiness.clone(), server_ctx.clone()).await?;
 
+    // Register PoolReloadRuntime immediately after the HTTP/gRPC server binds so
+    // newly added pool nodes waiting in `pool_join_standby` can answer preflight
+    // probes (`PEER_OP_PROBE`) and join commits (`PEER_OP_COMMIT`) from the active cluster.
+    let storage_shutdown_token = CancellationToken::new();
+    let reload_slot = server_ctx.clone();
+    let reload_state_begin = state_manager.clone();
+    let reload_state_end = state_manager.clone();
+    crate::pool_reload::register_runtime(
+        reload_slot,
+        server_addr,
+        server_address.clone(),
+        config.volumes.clone(),
+        storage_shutdown_token.clone(),
+        crate::pool_reload::PoolReloadHooks {
+            on_reload_begin: Some(std::sync::Arc::new(move || {
+                reload_state_begin.notify_reloading();
+            })),
+            on_reload_end: Some(std::sync::Arc::new(move || {
+                reload_state_end.notify_reloaded();
+            })),
+        },
+    );
+
     let StartupStorageRuntime {
         store,
         shutdown_token: ctx,
-    } = init_startup_storage_runtime(server_addr, &endpoint_pools, readiness.clone(), instance_ctx).await?;
+    } = match init_startup_storage_runtime(server_addr, &endpoint_pools, readiness.clone(), instance_ctx, storage_shutdown_token)
+        .await
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            crate::pool_reload::unregister_runtime(&server_ctx);
+            return Err(err);
+        }
+    };
 
     #[cfg(feature = "e2e-test-hooks")]
     if let Ok(nonce) = std::env::var("RUSTFS_E2E_STARTUP_CAS_NONCE") {
@@ -2134,16 +2165,23 @@ async fn run_server(
 
     #[cfg(all(test, unix))]
     let catalog_worker_context = server_ctx.clone();
-    let service_runtime = init_startup_runtime_services(
+    let service_runtime = match init_startup_runtime_services(
         &config,
         endpoint_pools,
         store.clone(),
         ctx.clone(),
         readiness.clone(),
         state_manager.clone(),
-        server_ctx,
+        server_ctx.clone(),
     )
-    .await?;
+    .await
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            crate::pool_reload::unregister_runtime(&server_ctx);
+            return Err(err);
+        }
+    };
 
     #[cfg(all(test, unix))]
     let _catalog_worker = catalog_worker::start_if_configured(store.clone(), catalog_worker_context, ctx.clone()).await?;
@@ -2151,6 +2189,7 @@ async fn run_server(
     run_startup_runtime_lifecycle(
         StartupRuntimeLifecycle {
             server_address,
+            server_ctx,
             state_manager,
             s3_shutdown_tx,
             console_shutdown_tx,

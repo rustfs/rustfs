@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::runtime_sources::{AppContext, ServerContextSlot};
+use crate::runtime_sources::{AppContext, HealTopologyFingerprintCache, ServerContextSlot};
 use crate::server::{ServiceStateManager, publish_ready_when_runtime_ready};
 use crate::storage_api::startup::iam::ECStore;
 use rustfs_common::{GlobalReadiness, SystemStage};
@@ -108,7 +108,7 @@ async fn prepare_iam_startup(
 
 async fn publish_iam_ready_after_heal_topology<InstallFn>(
     readiness: &GlobalReadiness,
-    cache: Arc<tokio::sync::OnceCell<String>>,
+    cache: Arc<HealTopologyFingerprintCache>,
     endpoint_pools: crate::storage_api::cluster::EndpointServerPools,
     install_context: InstallFn,
 ) -> Result<HealTopologyReady>
@@ -631,7 +631,7 @@ mod tests {
     #[tokio::test]
     async fn iam_readiness_is_published_only_after_heal_topology_initialization() {
         let readiness = GlobalReadiness::new();
-        let cache = Arc::new(tokio::sync::OnceCell::new());
+        let cache = Arc::new(HealTopologyFingerprintCache::new());
         let mut endpoint = Endpoint::try_from("http://node-a:9000/disk").expect("valid test endpoint");
         endpoint.set_pool_index(0);
         endpoint.set_set_index(0);
@@ -651,11 +651,11 @@ mod tests {
             .await
             .expect("topology initialization should publish IAM readiness");
 
-        assert_eq!(cache.get(), Some(&expected));
+        assert_eq!(cache.get(), Some(expected));
         assert!(matches!(readiness.current_stage(), SystemStage::IamReady));
 
         let failed_readiness = GlobalReadiness::new();
-        let invalid_cache = Arc::new(tokio::sync::OnceCell::new());
+        let invalid_cache = Arc::new(HealTopologyFingerprintCache::new());
         publish_iam_ready_after_heal_topology(
             &failed_readiness,
             Arc::clone(&invalid_cache),

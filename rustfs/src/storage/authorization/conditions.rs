@@ -96,48 +96,98 @@ pub(crate) fn classify_bucket_policy_raw_load_error(err: &StorageError) -> Bucke
     }
 }
 
+/// Cached outcome of a single `store.get_bucket_policy(bucket)` lookup within one authorization decision.
+pub(crate) enum LoadedBucketPolicy {
+    Present(BucketPolicy),
+    Missing,
+    Error(Option<StorageError>),
+}
+
+impl LoadedBucketPolicy {
+    pub(crate) async fn load(store: &ECStore, bucket: &str) -> Self {
+        match store.get_bucket_policy(bucket).await {
+            Ok((policy, _)) => Self::Present(policy),
+            Err(StorageError::ConfigNotFound) => Self::Missing,
+            Err(err) => Self::Error(Some(err)),
+        }
+    }
+
+    pub(crate) async fn is_allowed(&mut self, store: &ECStore, args: &BucketPolicyArgs<'_>) -> Result<bool, StorageError> {
+        match self {
+            Self::Present(policy) => Ok(policy.is_allowed(args).await),
+            Self::Missing => Ok(args.is_owner),
+            Self::Error(err_slot) => {
+                if let Some(err) = err_slot.take() {
+                    Err(err)
+                } else {
+                    match store.get_bucket_policy(args.bucket).await {
+                        Ok((policy, _)) => Ok(policy.is_allowed(args).await),
+                        Err(StorageError::ConfigNotFound) => Ok(args.is_owner),
+                        Err(err) => Err(err),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Reuse the parsed bucket metadata policy for ExistingObjectTag hint checks.
+#[cfg(test)]
 pub(crate) async fn load_bucket_policy_existing_object_tag_hint(
     store: &ECStore,
     bucket: &str,
     action: Action,
 ) -> BucketPolicyExistingObjectTagHint {
+    load_bucket_policy_and_tag_hint(store, bucket, action).await.0
+}
+
+pub(crate) async fn load_bucket_policy_and_tag_hint(
+    store: &ECStore,
+    bucket: &str,
+    action: Action,
+) -> (BucketPolicyExistingObjectTagHint, LoadedBucketPolicy) {
     let (policy, _) = match store.get_bucket_policy(bucket).await {
         Ok(v) => v,
-        Err(err) => match classify_bucket_policy_raw_load_error(&err) {
-            BucketPolicyRawLoadErrorKind::PolicyMissing => {
-                tracing::debug!(
-                    bucket = %bucket,
-                    ?action,
-                    "bucket policy not configured while checking ExistingObjectTag hint; treating as no tag requirement"
-                );
-                return BucketPolicyExistingObjectTagHint::NoTagRequirement;
-            }
-            BucketPolicyRawLoadErrorKind::BucketMissing => {
-                tracing::debug!(
-                    bucket = %bucket,
-                    ?action,
-                    error = %err,
-                    "bucket missing while checking ExistingObjectTag hint; treating as no tag requirement"
-                );
-                return BucketPolicyExistingObjectTagHint::NoTagRequirement;
-            }
-            BucketPolicyRawLoadErrorKind::Other => {
-                tracing::warn!(
-                    bucket = %bucket,
-                    ?action,
-                    error = %err,
-                    "failed to load bucket policy while checking ExistingObjectTag hint; conservatively enabling tag fetch"
-                );
-                return BucketPolicyExistingObjectTagHint::ConservativeTagRequired;
-            }
-        },
+        Err(err) => {
+            return match classify_bucket_policy_raw_load_error(&err) {
+                BucketPolicyRawLoadErrorKind::PolicyMissing => {
+                    tracing::debug!(
+                        bucket = %bucket,
+                        ?action,
+                        "bucket policy not configured while checking ExistingObjectTag hint; treating as no tag requirement"
+                    );
+                    (BucketPolicyExistingObjectTagHint::NoTagRequirement, LoadedBucketPolicy::Missing)
+                }
+                BucketPolicyRawLoadErrorKind::BucketMissing => {
+                    tracing::debug!(
+                        bucket = %bucket,
+                        ?action,
+                        error = %err,
+                        "bucket missing while checking ExistingObjectTag hint; treating as no tag requirement"
+                    );
+                    (BucketPolicyExistingObjectTagHint::NoTagRequirement, LoadedBucketPolicy::Error(Some(err)))
+                }
+                BucketPolicyRawLoadErrorKind::Other => {
+                    tracing::warn!(
+                        bucket = %bucket,
+                        ?action,
+                        error = %err,
+                        "failed to load bucket policy while checking ExistingObjectTag hint; conservatively enabling tag fetch"
+                    );
+                    (
+                        BucketPolicyExistingObjectTagHint::ConservativeTagRequired,
+                        LoadedBucketPolicy::Error(Some(err)),
+                    )
+                }
+            };
+        }
     };
-    if bucket_policy_uses_existing_object_tag_conditions(&policy) {
-        BucketPolicyExistingObjectTagHint::Parsed(policy)
+    let hint = if bucket_policy_uses_existing_object_tag_conditions(&policy) {
+        BucketPolicyExistingObjectTagHint::Parsed(policy.clone())
     } else {
         BucketPolicyExistingObjectTagHint::NoTagRequirement
-    }
+    };
+    (hint, LoadedBucketPolicy::Present(policy))
 }
 
 pub(crate) async fn bucket_policy_needs_existing_object_tag_from_hint(

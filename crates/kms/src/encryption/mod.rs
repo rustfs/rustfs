@@ -17,7 +17,9 @@
 pub mod ciphers;
 pub mod dek;
 
+#[cfg(feature = "vault")]
+pub use dek::desired_context_binding;
 pub use dek::{
-    AesDekCrypto, CONTEXT_BINDING_AAD_V1, DataKeyEnvelope, DekCrypto, context_aad, desired_context_binding,
-    envelope_aad_write_enabled, envelope_wrap_aad, generate_key_material, is_data_key_envelope,
+    AesDekCrypto, CONTEXT_BINDING_AAD_V1, DataKeyEnvelope, DekCrypto, context_aad, envelope_aad_write_enabled, envelope_wrap_aad,
+    generate_key_material, is_data_key_envelope,
 };
