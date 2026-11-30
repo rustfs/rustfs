@@ -51,6 +51,7 @@ const LOG_SUBSYSTEM_QUOTA: &str = "quota";
 
 const SHARDED_LEDGER_FORMAT_VERSION: u8 = 1;
 const SHARDED_LEDGER_COUNT: u16 = 16;
+const SHARDED_BOOTSTRAP_GENERATION: u64 = 1;
 
 #[cfg(any(test, feature = "test-util"))]
 static FAIL_NEXT_LEDGER_SAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -85,6 +86,10 @@ struct PersistedReservation {
 impl PersistedReservation {
     fn growth(&self) -> u64 {
         self.new_size.saturating_sub(self.old_size)
+    }
+
+    fn is_aged(&self, now: i64) -> bool {
+        self.created_at > now || now.saturating_sub(self.created_at) >= ORPHAN_MIN_AGE_SECONDS
     }
 
     fn target(&self) -> Option<(usize, usize)> {
@@ -205,9 +210,7 @@ impl QuotaLedger {
         let aged = self
             .reservations
             .iter()
-            .filter(|(_, reservation)| {
-                reservation.created_at > now || now.saturating_sub(reservation.created_at) >= ORPHAN_MIN_AGE_SECONDS
-            })
+            .filter(|(_, reservation)| reservation.is_aged(now))
             .map(|(operation_id, _)| *operation_id)
             .collect::<Vec<_>>();
         let start = self
@@ -404,9 +407,7 @@ impl QuotaShardLedger {
         let aged = self
             .reservations
             .iter()
-            .filter(|(_, reservation)| {
-                reservation.created_at > now || now.saturating_sub(reservation.created_at) >= ORPHAN_MIN_AGE_SECONDS
-            })
+            .filter(|(_, reservation)| reservation.is_aged(now))
             .map(|(operation_id, _)| *operation_id)
             .collect::<Vec<_>>();
         let start = self
@@ -420,7 +421,8 @@ impl QuotaShardLedger {
             .take(aged.len().min(MAX_ORPHAN_PROBES_PER_WRITE))
             .copied()
             .collect::<Vec<_>>();
-        (candidates.clone(), candidates.last().copied())
+        let next_cursor = candidates.last().copied();
+        (candidates, next_cursor)
     }
 }
 
@@ -549,18 +551,15 @@ async fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) ->
         operation_id,
         reservation,
     };
-    let bootstrap = ensure_sharded_allocator(Arc::clone(&store), &data, growth, quota_limit).await?;
-    #[cfg(test)]
-    tests::pause_after_allocator_ready(&data.bucket, &data.reservation.object).await;
     let operation_lock_object = operation_lock_object(&data.shard_object, operation_id);
     let operation_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &operation_lock_object).await?;
     let operation_guard = operation_lock.get_write_lock(get_lock_acquire_timeout()).await?;
 
     // The operation lock stays held across the shared-to-exclusive allocator retry.
-    let mut refill = false;
+    let mut exclusive = false;
     loop {
         let allocator_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &data.allocator_object).await?;
-        let allocator_guard = Arc::new(if refill {
+        let allocator_guard = Arc::new(if exclusive {
             allocator_lock.get_write_lock(get_lock_acquire_timeout()).await?
         } else {
             allocator_lock.get_read_lock(get_lock_acquire_timeout()).await?
@@ -582,21 +581,25 @@ async fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) ->
             }
             Ok(())
         };
-        if refill {
+        if exclusive {
             fence_namespace_mutations(&store, RUSTFS_META_BUCKET, &data.allocator_object, None).await?;
         }
-        let mut allocator = load_current_allocator_locked(
-            Arc::clone(&store),
-            &data.allocator_object,
-            bucket_incarnation,
-            quota_revision,
-            quota_limit,
-        )
-        .await?;
+        let mut allocator = match load_allocator_locked(Arc::clone(&store), &data.allocator_object).await {
+            Ok(allocator) if allocator.matches(bucket_incarnation, quota_revision, quota_limit) => allocator,
+            Ok(allocator) if !allocator.grants.is_empty() => return Err(StorageError::PartMissingOrCorrupt),
+            Ok(_) | Err(StorageError::ConfigNotFound) if exclusive => {
+                bootstrap_sharded_allocator(&data, growth, quota_limit, &allocator_guard).await?
+            }
+            Ok(_) | Err(StorageError::ConfigNotFound) => {
+                exclusive = true;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let shard_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &data.shard_object).await?;
         let shard_guard = Arc::new(shard_lock.get_write_lock(get_lock_acquire_timeout()).await?);
         check_guards(&shard_guard)?;
-        if refill {
+        if exclusive {
             fence_namespace_mutations(&store, RUSTFS_META_BUCKET, &data.shard_object, None).await?;
         }
         let (mut shard, shard_created) = load_current_shard_locked(
@@ -605,31 +608,31 @@ async fn reserve_sharded(context: QuotaContext, old_size: u64, new_size: u64) ->
             bucket_incarnation,
             quota_revision,
             data.shard_index,
-            shard_may_be_created(&allocator, data.shard_index, bootstrap),
+            true,
             &allocator,
         )
         .await?;
         let shortfall = growth.saturating_sub(shard.available_credit()?);
-        if shortfall != 0 && !refill {
-            let has_aged_reservations = !shard.reap_candidates(now_unix()).0.is_empty();
+        if shortfall != 0 && !exclusive {
+            let now = now_unix();
+            let has_aged_reservations = shard.reservations.values().any(|reservation| reservation.is_aged(now));
             drop(shard_guard);
             drop(allocator_guard);
+            #[cfg(test)]
+            tests::pause_before_allocator_refill(&data.bucket, &data.reservation.object).await;
             if has_aged_reservations {
                 reap_sharded_reservations(Arc::clone(&store), &data, bucket_incarnation, quota_revision, quota_limit).await?;
             }
-            refill = true;
+            exclusive = true;
             continue;
         }
 
         if shortfall != 0 {
-            if shard_created {
-                // Readers cannot recreate a missing shard after a regular grant is issued.
-                save_shard_locked(Arc::clone(&store), &data.shard_object, &shard, &shard_guard, &allocator_guard).await?;
-            }
-            refill_sharded_credit(&data, &mut allocator, &shard, shortfall, &allocator_guard).await?;
+            refill_sharded_credit(&data, &mut allocator, &shard, shortfall, shard_created, &shard_guard, &allocator_guard)
+                .await?;
             shard.adopt_grants(&allocator)?;
         }
-        if !refill {
+        if !exclusive {
             fence_namespace_mutations(&store, RUSTFS_META_BUCKET, &data.shard_object, None).await?;
         }
         check_guards(&shard_guard)?;
@@ -2004,61 +2007,31 @@ fn shard_index(object: &str) -> u16 {
     u16::from_be_bytes([digest[0], digest[1]]) % SHARDED_LEDGER_COUNT
 }
 
-fn shard_may_be_created(allocator: &QuotaAllocatorLedger, shard_index: u16, bootstrap: bool) -> bool {
-    bootstrap
-        || allocator
-            .grants
-            .values()
-            .filter(|grant| grant.shard_index == shard_index)
-            .all(|grant| grant.initial_usage > 0)
+fn shard_may_be_created(allocator: &QuotaAllocatorLedger, shard_index: u16) -> bool {
+    allocator
+        .grants
+        .values()
+        .filter(|grant| grant.shard_index == shard_index)
+        .all(|grant| grant.initial_usage > 0)
 }
 
-async fn ensure_sharded_allocator(
-    store: Arc<ECStore>,
+async fn bootstrap_sharded_allocator(
     data: &ShardedReservationData,
     growth: u64,
     quota_limit: u64,
-) -> Result<bool> {
-    let allocator_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &data.allocator_object).await?;
-    let allocator_guard = allocator_lock.get_read_lock(get_lock_acquire_timeout()).await?;
-    match load_allocator_locked(Arc::clone(&store), &data.allocator_object).await {
-        Ok(allocator) if allocator.matches(data.bucket_incarnation, data.quota_revision, quota_limit) => {
-            return Ok(false);
-        }
-        Ok(_) | Err(StorageError::ConfigNotFound) => {}
-        Err(err) => return Err(err),
-    }
-    drop(allocator_guard);
-
-    let allocator_lock = store.new_ns_lock(RUSTFS_META_BUCKET, &data.allocator_object).await?;
-    let allocator_guard = Arc::new(allocator_lock.get_write_lock(get_lock_acquire_timeout()).await?);
-    match load_allocator_locked(Arc::clone(&store), &data.allocator_object).await {
-        Ok(allocator) if allocator.matches(data.bucket_incarnation, data.quota_revision, quota_limit) => {
-            return Ok(false);
-        }
-        Ok(allocator) if !allocator.grants.is_empty() => return Err(StorageError::PartMissingOrCorrupt),
-        Ok(_) | Err(StorageError::ConfigNotFound) => {}
-        Err(err) => return Err(err),
-    }
+    allocator_guard: &Arc<NamespaceLockGuard>,
+) -> Result<QuotaAllocatorLedger> {
+    let store = &data.store;
     for candidate in 0..SHARDED_LEDGER_COUNT {
         let object = shard_object(&data.ledger_object, candidate, data.bucket_incarnation, data.quota_revision);
-        match read_config_no_lock(Arc::clone(&store), &object).await {
+        match read_config_no_lock(Arc::clone(store), &object).await {
             Ok(_) => return Err(StorageError::PartMissingOrCorrupt),
             Err(StorageError::ConfigNotFound) => {}
             Err(err) => return Err(err),
         }
     }
-    if allocator_guard.is_lock_lost() {
-        return Err(StorageError::NamespaceLockQuorumUnavailable {
-            mode: "quota_allocator_bootstrap",
-            bucket: RUSTFS_META_BUCKET.to_string(),
-            object: data.allocator_object.clone(),
-            required: 1,
-            achieved: 0,
-        });
-    }
-    fence_namespace_mutations(&store, RUSTFS_META_BUCKET, &data.allocator_object, None).await?;
-    let shard_usages = exact_shard_usages(&store, &data.bucket).await?;
+    check_allocator_lock(allocator_guard, &data.allocator_object)?;
+    let shard_usages = exact_shard_usages(store, &data.bucket).await?;
     let usage = shard_usages
         .iter()
         .try_fold(0_u64, |total, usage| total.checked_add(*usage).ok_or(StorageError::PartMissingOrCorrupt))?;
@@ -2071,7 +2044,13 @@ async fn ensure_sharded_allocator(
     let mut allocator = QuotaAllocatorLedger::new(data.bucket_incarnation, data.quota_revision, quota_limit);
     for (shard_index, initial_usage) in shard_usages.into_iter().enumerate() {
         let shard_index = u16::try_from(shard_index).map_err(|_| StorageError::PartMissingOrCorrupt)?;
-        let growth_for_shard = if shard_index == data.shard_index { growth } else { 0 };
+        // Only positive bootstrap usage lets an older reader recreate a missing shard.
+        // An empty requester must be materialized before receiving regular credit.
+        let growth_for_shard = if shard_index == data.shard_index && initial_usage > 0 {
+            growth
+        } else {
+            0
+        };
         let amount = initial_usage
             .checked_add(growth_for_shard)
             .ok_or(StorageError::PartMissingOrCorrupt)?;
@@ -2087,9 +2066,9 @@ async fn ensure_sharded_allocator(
             },
         );
     }
-    allocator.generation = 1;
-    save_allocator_locked(Arc::clone(&store), &data.allocator_object, &allocator, &allocator_guard).await?;
-    Ok(true)
+    allocator.generation = SHARDED_BOOTSTRAP_GENERATION;
+    save_allocator_locked(Arc::clone(store), &data.allocator_object, &allocator, allocator_guard).await?;
+    Ok(allocator)
 }
 
 async fn load_allocator_locked(store: Arc<ECStore>, object: &str) -> Result<QuotaAllocatorLedger> {
@@ -2141,13 +2120,13 @@ async fn load_current_shard_locked(
     bucket_incarnation: Uuid,
     quota_revision: OffsetDateTime,
     shard_index: u16,
-    allow_create: bool,
+    allow_lazy_create: bool,
     allocator: &QuotaAllocatorLedger,
 ) -> Result<(QuotaShardLedger, bool)> {
     let (mut shard, created) = match load_shard_locked(Arc::clone(&store), object).await {
         Ok(shard) if shard.matches(bucket_incarnation, quota_revision, shard_index) => (shard, false),
         Ok(_) => return Err(StorageError::PartMissingOrCorrupt),
-        Err(StorageError::ConfigNotFound) if allow_create => {
+        Err(StorageError::ConfigNotFound) if allow_lazy_create && shard_may_be_created(allocator, shard_index) => {
             (QuotaShardLedger::new(bucket_incarnation, quota_revision, shard_index), true)
         }
         Err(StorageError::ConfigNotFound) => return Err(StorageError::PartMissingOrCorrupt),
@@ -2229,6 +2208,8 @@ async fn refill_sharded_credit(
     allocator: &mut QuotaAllocatorLedger,
     requester: &QuotaShardLedger,
     shortfall: u64,
+    requester_created: bool,
+    requester_guard: &Arc<NamespaceLockGuard>,
     allocator_guard: &Arc<NamespaceLockGuard>,
 ) -> Result<()> {
     let store = &data.store;
@@ -2236,6 +2217,7 @@ async fn refill_sharded_credit(
     let mut available = quota_limit - allocator.issued_bytes()?;
     let mut donors = Vec::new();
     if available < shortfall {
+        let can_fit = shortfall <= quota_limit - requester.credit_limit()?;
         let mut accounted_usage = requester.accounted_usage;
         // The exclusive allocator guard excludes shard writers. Take each donor's
         // shard guard before fencing or changing its durable ledger.
@@ -2258,10 +2240,10 @@ async fn refill_sharded_credit(
                     allocator,
                 )
             };
-            let (mut shard, created) = load(shard_may_be_created(allocator, index, false)).await?;
+            let (mut shard, created) = load(true).await?;
             let mut returned = Vec::new();
             let spare = shard.available_credit()?;
-            if !created && shard.grants.values().any(|&amount| amount <= spare) {
+            if can_fit && !created && shard.grants.values().any(|&amount| amount <= spare) {
                 fence_namespace_mutations(store, RUSTFS_META_BUCKET, &object, None).await?;
                 check_allocator_lock(allocator_guard, &data.allocator_object)?;
                 (shard, _) = load(false).await?;
@@ -2298,11 +2280,38 @@ async fn refill_sharded_credit(
         }
     }
 
+    // Size the first empty requester's grant before any donor preparation advances
+    // the generation. Speculative credit here can strand room needed by another shard.
+    let amount = if allocator.generation == SHARDED_BOOTSTRAP_GENERATION && requester.grants.is_empty() {
+        shortfall
+    } else {
+        shortfall
+            .max(quota_limit.div_ceil(u64::from(SHARDED_LEDGER_COUNT)))
+            .min(available)
+    };
+
+    if requester_created {
+        // Persist the requester before publishing any regular grant.
+        save_shard_locked(Arc::clone(store), &data.shard_object, requester, requester_guard, allocator_guard).await?;
+    }
+
     // Once a donor is materialized, its shard is the usage authority. Clear its
     // bootstrap metadata before removing grants so old readers can recover every
     // intermediate state and still reject an unexpectedly missing nonempty shard.
     let mut clear_initial_usage = false;
-    for (_, _, shard, _) in &donors {
+    for (_, _, shard, returned) in &donors {
+        let removes_bootstrap = returned
+            .iter()
+            .any(|id| allocator.grants.get(id).is_some_and(|grant| grant.initial_usage != 0));
+        let retains_regular = shard
+            .grants
+            .keys()
+            .any(|id| allocator.grants.get(id).is_some_and(|grant| grant.initial_usage == 0));
+        // If regular credit survives and no bootstrap grant is removed, the
+        // existing allocator already marks this donor as materialized.
+        if !removes_bootstrap && retains_regular {
+            continue;
+        }
         for grant in allocator
             .grants
             .values_mut()
@@ -2327,12 +2336,11 @@ async fn refill_sharded_credit(
         }
     }
     // Grant IDs are removed only after every donor's smaller ledger is durable.
-    let fair_chunk = quota_limit.div_ceil(u64::from(SHARDED_LEDGER_COUNT));
     allocator.grants.insert(
         Uuid::new_v4(),
         AllocatorGrant {
             shard_index: data.shard_index,
-            amount: shortfall.max(fair_chunk).min(available),
+            amount,
             initial_usage: 0,
         },
     );
@@ -4327,7 +4335,7 @@ mod tests {
                 initial_usage: 100,
             },
         );
-        assert!(shard_may_be_created(&allocator, 7, false));
+        assert!(shard_may_be_created(&allocator, 7));
 
         allocator.grants.insert(
             Uuid::new_v4(),
@@ -4337,8 +4345,8 @@ mod tests {
                 initial_usage: 0,
             },
         );
-        assert!(!shard_may_be_created(&allocator, 7, false));
-        assert!(shard_may_be_created(&allocator, 1, false));
+        assert!(!shard_may_be_created(&allocator, 7));
+        assert!(shard_may_be_created(&allocator, 1));
     }
 
     #[test]
@@ -4404,7 +4412,7 @@ mod tests {
         }
     }
 
-    pub(super) async fn pause_after_allocator_ready(bucket: &str, object: &str) {
+    pub(super) async fn pause_before_allocator_refill(bucket: &str, object: &str) {
         let pause = ALLOCATOR_PAUSE
             .lock()
             .expect("allocator pause registry")
@@ -4452,7 +4460,16 @@ mod tests {
         store
             .put_object(&bucket, &names[0], &mut seed, &ObjectOptions::default())
             .await
-            .expect("seed a one-byte initial grant");
+            .expect("consume the initial one-byte grant");
+        let (_, incarnation, revision) = store
+            .bucket_quota_and_incarnation_from_disk(&bucket)
+            .await
+            .expect("quota identity");
+        let allocator_object = allocator_object(&ledger_object(&bucket), incarnation, revision);
+        let initial_generation = load_allocator_locked(Arc::clone(&store), &allocator_object)
+            .await
+            .expect("read initial allocator")
+            .generation;
 
         let pause = Arc::new(AllocatorPause {
             bucket: bucket.clone(),
@@ -4473,7 +4490,7 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(30), pause.reached.notified())
             .await
-            .expect("first PUT reached the gap after allocator initialization");
+            .expect("first PUT released the shared allocator before refill");
 
         // This PUT refills the allocator and persists the new grant in the same shard.
         let mut body = PutObjReader::from_vec(vec![3, 4]);
@@ -4492,6 +4509,117 @@ mod tests {
                 .size,
             1
         );
+        let allocator = load_allocator_locked(Arc::clone(&store), &allocator_object)
+            .await
+            .expect("read refilled allocator");
+        assert_eq!(allocator.generation, initial_generation + 1, "both PUTs must share the same refill");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_reservation_recovers_an_empty_requester_after_bootstrap() {
+        let (_directories, job) = reconciliation_fixture(1024).await;
+        let store = &job.store;
+        let quota = super::super::BucketQuota::new_sharded(1024);
+        store
+            .update_bucket_metadata_config(&job.bucket, "quota.json", serde_json::to_vec(&quota).expect("serialize v2 quota"))
+            .await
+            .expect("enable v2 quota");
+        let (_, incarnation, revision) = store
+            .bucket_quota_and_incarnation_from_disk(&job.bucket)
+            .await
+            .expect("quota identity");
+        let key = (0..100)
+            .map(|index| format!("new-{index}"))
+            .find(|key| shard_index(key) != shard_index("seed"))
+            .expect("find an empty shard");
+        let ledger_object = ledger_object(&job.bucket);
+        let shard_index = shard_index(&key);
+        let data = ShardedReservationData {
+            store: Arc::clone(store),
+            bucket: job.bucket.clone(),
+            allocator_object: allocator_object(&ledger_object, incarnation, revision),
+            shard_object: shard_object(&ledger_object, shard_index, incarnation, revision),
+            ledger_object,
+            shard_index,
+            bucket_incarnation: incarnation,
+            quota_revision: revision,
+            operation_id: Uuid::new_v4(),
+            reservation: PersistedReservation {
+                object: key.clone(),
+                old_size: 0,
+                new_size: 1,
+                created_at: now_unix(),
+                pool_index: None,
+                set_index: None,
+                commit_started: false,
+            },
+        };
+        let lock = store
+            .new_ns_lock(RUSTFS_META_BUCKET, &data.allocator_object)
+            .await
+            .expect("allocator lock");
+        let guard = Arc::new(
+            lock.get_write_lock(get_lock_acquire_timeout())
+                .await
+                .expect("exclusive allocator"),
+        );
+        bootstrap_sharded_allocator(&data, 1, 1024, &guard)
+            .await
+            .expect("persist only the allocator");
+        drop(guard);
+
+        // A denial after the interruption must not materialize the requester either.
+        assert!(matches!(
+            put_test_object(&job, &key, 1015, &ObjectOptions::default()).await,
+            Err(StorageError::QuotaExceeded {
+                current: 10,
+                limit: 1024
+            })
+        ));
+        assert!(matches!(
+            read_config_no_lock(Arc::clone(store), &data.shard_object).await,
+            Err(StorageError::ConfigNotFound)
+        ));
+        put_test_object(&job, &key, 1, &ObjectOptions::default())
+            .await
+            .expect("retry must materialize the empty requester and reserve credit");
+        let other_key = (0..100)
+            .map(|index| format!("other-{index}"))
+            .find(|key| ![shard_index, super::shard_index("seed")].contains(&super::shard_index(key)))
+            .expect("find a third shard");
+        put_test_object(&job, &other_key, 1013, &ObjectOptions::default())
+            .await
+            .expect("the initial one-byte grant must leave enough capacity to fill the bucket from another shard");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn sharded_reservation_issues_exact_first_grant_when_a_bootstrap_donor_is_needed() {
+        let (_directories, job) = reconciliation_fixture(160).await;
+        let quota = super::super::BucketQuota::new_sharded(160);
+        job.store
+            .update_bucket_metadata_config(&job.bucket, "quota.json", serde_json::to_vec(&quota).expect("serialize v2 quota"))
+            .await
+            .expect("enable v2 quota");
+        put_test_object(&job, "seed", 160, &ObjectOptions::default())
+            .await
+            .expect("bootstrap takes exactly the full quota");
+        put_test_object(&job, "seed", 0, &ObjectOptions::default())
+            .await
+            .expect("shrink the bootstrap donor while retaining its grant");
+        let mut shards = HashSet::from([shard_index("seed")]);
+        let keys = (0..100)
+            .map(|index| format!("cold-donor-{index}"))
+            .filter(|key| shards.insert(shard_index(key)))
+            .take(2)
+            .collect::<Vec<_>>();
+        put_test_object(&job, &keys[0], 1, &ObjectOptions::default())
+            .await
+            .expect("reclaim the original bootstrap grant");
+        put_test_object(&job, &keys[1], 151, &ObjectOptions::default())
+            .await
+            .expect("preparing the donor must not turn the first one-byte grant into a chunk");
     }
 
     #[tokio::test]

@@ -50,7 +50,7 @@ releasing credit for an object that may already be durable.
 Repeated commit/abort operations are keyed by the operation ID and expected
 reservation fields; mismatches fail closed.
 
-When reclaiming a whole grant, the allocator first clears any bootstrap usage metadata for the affected durable donor shards. The donor records are then saved with less credit and enough remaining credit to cover their full accounted usage. The allocator publishes the returned and newly assigned credit together. Before that publication, restarting readers can re-adopt the donor's old grants. After publication, they adopt only the retained grants. A newly materialized requester is saved before the allocator issues it a regular grant.
+When reclaiming a whole grant, the allocator first clears any bootstrap usage metadata for the affected durable donor shards. The donor records are then saved with less credit and enough remaining credit to cover their full accounted usage. The allocator publishes the returned and newly assigned credit together. Before that publication, restarting readers can re-adopt the donor's old grants. After publication, they adopt only the retained grants. The initial allocator record can describe a populated shard before that shard is materialized. An empty requester receives regular credit only after its shard record is durable. A denied refill leaves the requester unmaterialized if it did not already exist.
 
 ## Mixed-version rollout
 
@@ -103,7 +103,7 @@ encoding that makes pre-reservation coordinators reject positive growth.
 
 ## Performance boundary
 
-Normal v2 requests take a shared allocator read lock and one shard write lock. When a write exhausts its shard credit, the exclusive allocator lock protects the recheck, refill and reservation. If the remaining unissued credit is insufficient, the allocator can reuse whole grants from other shards, scanning at most the quota's 16 shard ledgers and performing no object listing. A refill aims for roughly one sixteenth of the quota, or the shortfall when larger, within the available budget.
+Normal v2 admission acquires the shared allocator lock and reads the allocator once, then acquires the shard write lock. The same allocator snapshot remains protected until the reservation is saved. When a write exhausts its shard credit, the exclusive allocator lock protects the recheck, refill and reservation. If the remaining unissued credit is insufficient, the allocator can reuse whole grants from other shards, scanning at most the quota's 16 shard ledgers and performing no object listing. An empty requester at the bootstrap generation receives only its requested growth. Subsequent refills aim for roughly one sixteenth of the quota, or the shortfall when larger, within the available budget.
 
 A shard can still hold idle credit inside a partly used grant. The allocator selects whole grants greedily, so it may also miss a combination of smaller grants. When the allocator cannot refill the write, the quota error reports total accounted usage across the shard ledgers, including pending growth. Deletes can leave accounted usage above the live object bytes.
 
