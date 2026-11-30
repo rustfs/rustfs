@@ -28,15 +28,16 @@ use crate::metrics::collectors::{
     DriveDetailedStats, DriveRuntimeDetailedStats, ErasureSetStats, HostNetworkStats, IamStats, IlmActionTaskStats,
     IlmBackpressureStats, IlmQueueTaskStats, IlmRuntimeStats, IlmStats, IlmTaskEventStats, MemoryStats, NetworkStats,
     OdmBackfillRuntimeStats, OnDemandMigrationBucketStats, ProcessStats, ProcessStatusType, ReplicationMetricsSnapshot,
-    ResourceStats, ScannerRuntimeStats, ScannerStats, TierRequestStats,
+    ResourceStats, ScannerRuntimeStats, ScannerStats, TierInventoryEntry, TierRequestStats, TierTransitionLast24hEntry,
+    TierUsageSnapshot,
 };
 use crate::metrics::runtime_sources::{ObsIlmRuntimeSnapshot, bucket_monitor_handle, iam_metrics_snapshot, ilm_runtime_snapshot};
 use crate::metrics::{
-    BucketOperations, BucketOptions, ObsBucketReplicationStatsSnapshot, ObsEcstoreResult, ObsStore, StorageAdminApi,
-    obs_bucket_replication_stats_snapshot, obs_get_quota_config, obs_get_total_usable_capacity,
-    obs_get_total_usable_capacity_free, obs_load_compression_total_from_memory, obs_load_data_usage_from_backend,
-    obs_on_demand_migration_backfill_snapshot, obs_on_demand_migration_snapshot, obs_replication_site_stats_snapshot,
-    obs_resolve_object_store_handle,
+    BucketOperations, BucketOptions, ObsBucketReplicationStatsSnapshot, ObsEcstoreResult, ObsStore, ObsTierCounter,
+    StorageAdminApi, obs_bucket_replication_stats_snapshot, obs_configured_remote_tier_types, obs_get_quota_config,
+    obs_get_total_usable_capacity, obs_get_total_usable_capacity_free, obs_load_compression_total_from_memory,
+    obs_load_data_usage_from_backend, obs_local_tier_daily_stats, obs_on_demand_migration_backfill_snapshot,
+    obs_on_demand_migration_snapshot, obs_replication_site_stats_snapshot, obs_resolve_object_store_handle,
 };
 use crate::node_identity::current_local_node_identity;
 use jiff::Timestamp;
@@ -76,6 +77,7 @@ struct ObsDataUsageInfo {
     delete_markers_total_count: u64,
     objects_total_size: u64,
     buckets_usage: HashMap<String, ObsBucketUsageInfo>,
+    tier_stats: Option<HashMap<String, ObsTierCounter>>,
 }
 
 #[derive(Default)]
@@ -130,6 +132,22 @@ async fn load_obs_data_usage_from_backend(store: Arc<ObsStore>) -> ObsEcstoreRes
                 )
             })
             .collect(),
+        tier_stats: data_usage.tier_stats.map(|all_tiers| {
+            all_tiers
+                .tiers
+                .into_iter()
+                .map(|(tier, stats)| {
+                    (
+                        tier,
+                        ObsTierCounter {
+                            total_size: stats.total_size,
+                            num_objects: stats.num_objects,
+                            num_versions: stats.num_versions,
+                        },
+                    )
+                })
+                .collect()
+        }),
     })
 }
 
@@ -1251,6 +1269,109 @@ pub async fn collect_cluster_usage_metric_stats() -> Option<(ClusterUsageStats, 
     collect_cluster_usage_metric_stats_from_data_usage(data_usage, &bucket_namespace).await
 }
 
+/// Collect cluster/bucket usage and configured remote-tier usage from one
+/// shared backend data-usage snapshot read.
+///
+/// Remote-tier inventory is extracted before the bucket-namespace completeness
+/// check so OTLP tier metrics match `GET /rustfs/admin/v3/tier-stats`, and a
+/// backend usage read failure still yields `inventory_accounted = false` plus
+/// node-local 24-hour transition counters when remote tiers are configured.
+pub(crate) async fn collect_supplementary_usage_metric_stats()
+-> (Option<(ClusterUsageStats, Vec<BucketUsageStats>)>, Option<TierUsageSnapshot>) {
+    let configured_tiers = obs_configured_remote_tier_types().await;
+    let store = resolve_obs_object_store_handle();
+    let data_usage = match store.as_ref() {
+        Some(store) => load_obs_data_usage_from_backend(store.clone()).await.ok(),
+        None => None,
+    };
+
+    let tier_usage = if configured_tiers.is_empty() {
+        None
+    } else {
+        let local_daily_stats = obs_local_tier_daily_stats();
+        tier_usage_snapshot_from_parts(
+            &configured_tiers,
+            data_usage.as_ref().and_then(|usage| usage.tier_stats.as_ref()),
+            &local_daily_stats,
+        )
+    };
+
+    let cluster_bucket_usage = match (store, data_usage) {
+        (Some(store), Some(data_usage)) => {
+            let bucket_namespace = store
+                .list_bucket(&BucketOptions {
+                    cached: true,
+                    no_metadata: true,
+                    ..Default::default()
+                })
+                .await
+                .ok()
+                .map(|buckets| {
+                    buckets
+                        .into_iter()
+                        .filter(|bucket| !bucket.name.starts_with('.'))
+                        .map(|bucket| bucket.name)
+                        .collect::<HashSet<_>>()
+                });
+            match bucket_namespace {
+                Some(bucket_namespace) => collect_cluster_usage_metric_stats_from_data_usage(data_usage, &bucket_namespace).await,
+                None => None,
+            }
+        }
+        _ => None,
+    };
+
+    (cluster_bucket_usage, tier_usage)
+}
+
+fn tier_usage_snapshot_from_parts(
+    configured_tiers: &HashMap<String, String>,
+    data_usage_tier_stats: Option<&HashMap<String, ObsTierCounter>>,
+    local_daily_stats: &HashMap<String, ObsTierCounter>,
+) -> Option<TierUsageSnapshot> {
+    if configured_tiers.is_empty() {
+        return None;
+    }
+
+    let mut tiers: Vec<(&str, &str)> = configured_tiers
+        .iter()
+        .map(|(name, tier_type)| (name.as_str(), tier_type.as_str()))
+        .collect();
+    tiers.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    let inventory_accounted = data_usage_tier_stats.is_some();
+    let mut inventory = Vec::new();
+    let mut transitions_last24h = Vec::with_capacity(tiers.len());
+
+    for (tier, tier_type) in tiers {
+        if let Some(inv_map) = data_usage_tier_stats
+            && let Some(stats) = inv_map.get(tier)
+        {
+            inventory.push(TierInventoryEntry {
+                tier: tier.to_string(),
+                tier_type: tier_type.to_string(),
+                total_bytes: stats.total_size,
+                objects_count: stats.num_objects,
+                versions_count: stats.num_versions,
+            });
+        }
+
+        let daily = local_daily_stats.get(tier).copied().unwrap_or_default();
+        transitions_last24h.push(TierTransitionLast24hEntry {
+            tier: tier.to_string(),
+            tier_type: tier_type.to_string(),
+            total_bytes: daily.total_size,
+            objects_count: daily.num_objects,
+        });
+    }
+
+    Some(TierUsageSnapshot {
+        inventory_accounted,
+        inventory,
+        transitions_last24h,
+    })
+}
+
 async fn collect_cluster_usage_metric_stats_from_data_usage(
     data_usage: ObsDataUsageInfo,
     bucket_namespace: &HashSet<String>,
@@ -1943,6 +2064,136 @@ mod tests {
             collect_cluster_usage_metric_stats_from_data_usage(data_usage, &HashSet::from(["live-bucket".to_string()]))
                 .await
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn tier_usage_snapshot_returns_none_when_no_remote_tiers_configured() {
+        let configured = HashMap::new();
+        let data_usage_tiers = HashMap::from([(
+            "STANDARD".to_string(),
+            ObsTierCounter {
+                total_size: 4096,
+                num_objects: 2,
+                num_versions: 2,
+            },
+        )]);
+        let daily = HashMap::new();
+
+        assert!(tier_usage_snapshot_from_parts(&configured, Some(&data_usage_tiers), &daily).is_none());
+    }
+
+    #[test]
+    fn tier_usage_snapshot_excludes_local_classes_unconfigured_tiers_and_unscanned_zeros() {
+        let configured = HashMap::from([
+            ("COLD".to_string(), "rustfs".to_string()),
+            ("ARCHIVE".to_string(), "s3".to_string()),
+        ]);
+        let data_usage_tiers = HashMap::from([
+            (
+                "STANDARD".to_string(),
+                ObsTierCounter {
+                    total_size: 99_999,
+                    num_objects: 99,
+                    num_versions: 120,
+                },
+            ),
+            (
+                "REMOVED_TIER".to_string(),
+                ObsTierCounter {
+                    total_size: 8_192,
+                    num_objects: 4,
+                    num_versions: 4,
+                },
+            ),
+            (
+                "ARCHIVE".to_string(),
+                ObsTierCounter {
+                    total_size: 2048,
+                    num_objects: 5,
+                    num_versions: 7,
+                },
+            ),
+        ]);
+        let daily = HashMap::from([
+            (
+                "ARCHIVE".to_string(),
+                ObsTierCounter {
+                    total_size: 512,
+                    num_objects: 1,
+                    num_versions: 1,
+                },
+            ),
+            (
+                "REMOVED_TIER".to_string(),
+                ObsTierCounter {
+                    total_size: 128,
+                    num_objects: 1,
+                    num_versions: 1,
+                },
+            ),
+        ]);
+
+        let snapshot = tier_usage_snapshot_from_parts(&configured, Some(&data_usage_tiers), &daily)
+            .expect("configured remote tiers should yield a tier usage snapshot");
+
+        assert!(snapshot.inventory_accounted);
+        assert_eq!(
+            snapshot.inventory,
+            vec![TierInventoryEntry {
+                tier: "ARCHIVE".to_string(),
+                tier_type: "s3".to_string(),
+                total_bytes: 2048,
+                objects_count: 5,
+                versions_count: 7,
+            }],
+            "only accounted configured remote tiers must appear in inventory; local classes, removed tiers, and unscanned tiers must not"
+        );
+        assert_eq!(
+            snapshot.transitions_last24h,
+            vec![
+                TierTransitionLast24hEntry {
+                    tier: "ARCHIVE".to_string(),
+                    tier_type: "s3".to_string(),
+                    total_bytes: 512,
+                    objects_count: 1,
+                },
+                TierTransitionLast24hEntry {
+                    tier: "COLD".to_string(),
+                    tier_type: "rustfs".to_string(),
+                    total_bytes: 0,
+                    objects_count: 0,
+                },
+            ],
+            "all configured remote tiers should report deterministic sorted node-local 24h transitions"
+        );
+    }
+
+    #[test]
+    fn tier_usage_snapshot_preserves_local_transitions_when_inventory_is_not_accounted() {
+        let configured = HashMap::from([("COLD".to_string(), "s3".to_string())]);
+        let daily = HashMap::from([(
+            "COLD".to_string(),
+            ObsTierCounter {
+                total_size: 1024,
+                num_objects: 2,
+                num_versions: 3,
+            },
+        )]);
+
+        let snapshot = tier_usage_snapshot_from_parts(&configured, None, &daily)
+            .expect("configured remote tier should still emit snapshot when usage is unaccounted");
+
+        assert!(!snapshot.inventory_accounted);
+        assert!(snapshot.inventory.is_empty());
+        assert_eq!(
+            snapshot.transitions_last24h,
+            vec![TierTransitionLast24hEntry {
+                tier: "COLD".to_string(),
+                tier_type: "s3".to_string(),
+                total_bytes: 1024,
+                objects_count: 2,
+            }]
         );
     }
 
