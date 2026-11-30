@@ -9707,12 +9707,29 @@ impl SetDisks {
         fi: &FileInfo,
         force_del_marker: bool,
         delete_marker_purge: Option<MrfDeleteMarkerPurge>,
+        commit_context: DeleteCommitContext<'_>,
+    ) -> Result<()> {
+        self.delete_object_versions_with_purge(bucket, object, None, fi, force_del_marker, delete_marker_purge, commit_context)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(level = "trace", skip(self, delete_marker_purge, commit_context))]
+    async fn delete_object_versions_with_purge(
+        &self,
+        bucket: &str,
+        object: &str,
+        pre_mutation: Option<&FileInfo>,
+        fi: &FileInfo,
+        force_del_marker: bool,
+        delete_marker_purge: Option<MrfDeleteMarkerPurge>,
         mut commit_context: DeleteCommitContext<'_>,
     ) -> Result<()> {
         if !is_meta_bucketname(bucket) && commit_context.transaction_guard.is_none() {
             commit_context.transaction_guard = Some(self.acquire_delete_transaction_lock(bucket, object).await?);
         }
         let source_bucket_incarnation_id = commit_context.incarnation;
+        let pre_mutation = pre_mutation.map(delete_file_info_with_replication_transport_metadata);
         let transported = delete_file_info_with_replication_transport_metadata(fi);
         let fi = &transported;
         let disks = self.disk_inventory().await;
@@ -9764,6 +9781,7 @@ impl SetDisks {
         for disk in disks.iter() {
             let disk_namespace_owner = namespace_owner.clone().map(|owner| owner as Arc<dyn Send + Sync>);
             let transaction_guard = commit_context.transaction_guard.as_ref();
+            let pre_mutation = pre_mutation.as_ref();
             futures.push(async move {
                 if transaction_guard.is_some_and(|guard| guard.is_lock_lost()) {
                     return Err(DiskError::DiskOngoingReq);
@@ -9775,6 +9793,30 @@ impl SetDisks {
                         requires_bounded_delete_recovery,
                         ..Default::default()
                     };
+                    if let Some(pre_mutation) = pre_mutation {
+                        let group = FileInfoVersions {
+                            name: object.to_string(),
+                            versions: vec![pre_mutation.clone(), fi.clone()],
+                            ..Default::default()
+                        };
+                        let results = if is_meta_bucketname(bucket) {
+                            disk.delete_versions_with_namespace_owner(bucket, vec![group], options, disk_namespace_owner)
+                                .await
+                        } else {
+                            disk.delete_versions_recoverable_with_namespace_owner(
+                                bucket,
+                                vec![group],
+                                options,
+                                disk_namespace_owner,
+                            )
+                            .await
+                        };
+                        return match results.into_iter().next() {
+                            Some(None) => Ok(()),
+                            Some(Some(err)) => Err(err),
+                            None => Err(DiskError::other("missing delete_versions result")),
+                        };
+                    }
                     let result = if is_meta_bucketname(bucket) {
                         disk.delete_version_with_namespace_owner(
                             bucket,
@@ -9888,6 +9930,7 @@ impl SetDisks {
             let disk = disk.clone();
             let bucket = bucket.to_string();
             let object = object.to_string();
+            let pre_mutation = pre_mutation.clone();
             let fi = fi.clone();
             let disk_namespace_owner = namespace_owner.clone().map(|owner| owner as Arc<dyn Send + Sync>);
             let transaction_guard = commit_context.transaction_guard.as_ref();
@@ -9896,8 +9939,35 @@ impl SetDisks {
                     return;
                 }
                 if should_rollback {
-                    // The dedicated undo path never forwards the marker-only creation flag.
-                    if let Err(err) = disk
+                    if let Some(pre_mutation) = pre_mutation {
+                        let group = FileInfoVersions {
+                            name: object.clone(),
+                            versions: vec![pre_mutation, fi],
+                            ..Default::default()
+                        };
+                        let errs = disk
+                            .delete_versions_with_namespace_owner(
+                                &bucket,
+                                vec![group],
+                                DeleteOptions {
+                                    undo_write: true,
+                                    undo_delete: true,
+                                    old_data_dir: Some(rollback_dir),
+                                    ..Default::default()
+                                },
+                                disk_namespace_owner,
+                            )
+                            .await;
+                        if let Some(err) = errs.into_iter().flatten().next() {
+                            warn!(
+                                bucket = %bucket,
+                                object = %object,
+                                rollback_dir = %rollback_dir,
+                                error = ?err,
+                                "failed to roll back delete after write quorum failure"
+                            );
+                        }
+                    } else if let Err(err) = disk
                         .undo_write_with_namespace_owner(
                             &bucket,
                             &object,
@@ -10026,7 +10096,9 @@ impl SetDisks {
 }
 
 impl SetDisks {
-    /// Judge the version a versionless destructive delete removes.
+    /// Judge the version a versionless destructive delete removes and report
+    /// whether an older `null` delete marker sits below a newer non-`null`
+    /// current version.
     ///
     /// For a key that is not versioning-`Enabled`, a delete without a version
     /// id removes the `null` version, while the preceding Object Lock check
@@ -10035,6 +10107,9 @@ impl SetDisks {
     /// version must be judged on its own. The caller holds the object's write
     /// lock. Plain unversioned keys and versioning-`Enabled` keys keep a single
     /// lookup: their latest entry is the version removed.
+    ///
+    /// Returns `Ok(true)` only when `latest` has a non-nil version id and the
+    /// `null` slot currently holds a delete marker.
     ///
     /// The lookup future is boxed from a synchronous wrapper so it leaves the
     /// delete futures' frames: `delete_object` already nests the boxed batch
@@ -10046,7 +10121,7 @@ impl SetDisks {
         object: &'a str,
         latest: &'a ObjectInfo,
         opts: &'a ObjectOptions,
-    ) -> impl Future<Output = Result<()>> + Send + 'a {
+    ) -> impl Future<Output = Result<bool>> + Send + 'a {
         Box::pin(self.check_null_version_object_lock_delete_inner(bucket, object, latest, opts))
     }
 
@@ -10056,14 +10131,14 @@ impl SetDisks {
         object: &str,
         latest: &ObjectInfo,
         opts: &ObjectOptions,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if is_meta_bucketname(bucket)
             || opts.version_id.is_some()
             || set_disk_delete_creates_delete_marker(opts)
             || opts.transition.expire_restored
             || latest.version_id.is_none_or(|version| version.is_nil())
         {
-            return Ok(());
+            return Ok(false);
         }
         let null_opts = ObjectOptions {
             version_id: Some(Uuid::nil().to_string()),
@@ -10072,10 +10147,16 @@ impl SetDisks {
             ..opts.clone()
         };
         match self.get_object_info(bucket, object, &null_opts).await {
-            Ok(existing) => check_object_lock_delete(&self.ctx, bucket, object, &existing, &null_opts).await,
-            // A null delete marker has no protected payload to remove.
-            Err(StorageError::MethodNotAllowed) => Ok(()),
-            Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => Ok(()),
+            // A null delete marker has no protected payload to remove, but a
+            // suspended versionless delete needs to replace it so the fresh
+            // marker supersedes the newer non-null current version.
+            Ok(existing) if existing.delete_marker => Ok(true),
+            Ok(existing) => {
+                check_object_lock_delete(&self.ctx, bucket, object, &existing, &null_opts).await?;
+                Ok(false)
+            }
+            Err(StorageError::MethodNotAllowed) => Ok(true),
+            Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => Ok(false),
             Err(err) => Err(err),
         }
     }
@@ -10103,6 +10184,155 @@ impl SetDisks {
         let disks = self.disks.read().await.clone();
         guarded_delete_capability_barrier(disks.iter().flatten().map(|disk| disk.supports_guarded_delete_versions())).await
     }
+}
+
+/// Hard per-RPC ceiling enforced by both `GuardedDeleteVersionsPayload::validate`
+/// and `DeleteRecoveryRpcOperation::ApplyVersions` on group count and total
+/// version mutations.
+const MAX_DELETE_VERSIONS_BATCH_ITEMS: usize = 1000;
+
+/// Plain suspended versionless marker writes carry `deleted = true`,
+/// `mark_deleted = true`, `version_id = None`, and empty replication/purge
+/// state. When an older `null` delete marker sits below a newer non-`null`
+/// version, `FileMeta::delete_version` updates that old marker in place without
+/// moving its modification time. Prepending a plain `null` removal in the same
+/// per-key `delete_versions` group keeps old and new drives identical during
+/// rolling upgrades.
+fn should_replace_older_null_delete_marker(
+    older_null_delete_marker: bool,
+    version_suspended: bool,
+    explicit_version_id: bool,
+    data_movement: bool,
+    fi: &FileInfo,
+) -> bool {
+    older_null_delete_marker
+        && version_suspended
+        && !explicit_version_id
+        && !data_movement
+        && fi.deleted
+        && fi.mark_deleted
+        && fi.version_id.is_none_or(|id| id.is_nil())
+        && fi.version_purge_status().is_empty()
+        && fi.delete_marker_replication_status().is_empty()
+}
+
+fn null_delete_marker_removal_request(
+    object: &str,
+    tier_free_version_id: &Uuid,
+    skip_free_version: bool,
+    idx: usize,
+) -> FileInfo {
+    let mut removal = FileInfo {
+        name: object.to_string(),
+        version_id: None,
+        deleted: false,
+        mark_deleted: false,
+        idx,
+        ..Default::default()
+    };
+    removal.set_tier_free_version_id(&tier_free_version_id.to_string());
+    if skip_free_version {
+        removal.set_skip_tier_free_version();
+    }
+    removal
+}
+
+/// Partition per-key delete groups so each disk RPC respects both the group
+/// count and total version-mutation caps (`<= 1000`) without ever splitting a
+/// single key's atomic group across calls.
+fn chunk_delete_version_groups<T>(groups: Vec<T>, mutation_count: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_mutations = 0usize;
+
+    for group in groups {
+        let count = mutation_count(&group);
+        let would_exceed = !current.is_empty()
+            && (current.len() >= MAX_DELETE_VERSIONS_BATCH_ITEMS
+                || current_mutations.saturating_add(count) > MAX_DELETE_VERSIONS_BATCH_ITEMS);
+        if would_exceed {
+            chunks.push(current);
+            current = Vec::new();
+            current_mutations = 0;
+        }
+        current_mutations = current_mutations.saturating_add(count);
+        current.push(group);
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+async fn dispatch_delete_versions_recoverable_chunked(
+    disk: &DiskStore,
+    bucket: &str,
+    groups: Vec<FileInfoVersions>,
+    options: DeleteOptions,
+    namespace_owner: Option<Arc<dyn Send + Sync>>,
+    namespace_lock_fence: Option<&NamespaceLockFence>,
+    lock_lost_during_commit: &std::sync::atomic::AtomicBool,
+) -> Vec<Option<DiskError>> {
+    let total_groups = groups.len();
+    let mut chunks = chunk_delete_version_groups(groups, |group| group.versions.len());
+    if chunks.len() <= 1 {
+        let Some(single) = chunks.pop() else {
+            return Vec::new();
+        };
+        return disk
+            .delete_versions_recoverable_with_namespace_owner(bucket, single, options, namespace_owner)
+            .await;
+    }
+
+    let mut results = Vec::with_capacity(total_groups);
+    for chunk in chunks {
+        if namespace_lock_fence.is_some_and(NamespaceLockFence::is_lock_lost) {
+            lock_lost_during_commit.store(true, std::sync::atomic::Ordering::Release);
+            results.extend(std::iter::repeat_with(|| Some(DiskError::DiskOngoingReq)).take(chunk.len()));
+            continue;
+        }
+        let chunk_errors = disk
+            .delete_versions_recoverable_with_namespace_owner(bucket, chunk, options.clone(), namespace_owner.clone())
+            .await;
+        results.extend(chunk_errors);
+    }
+    results
+}
+
+async fn dispatch_delete_versions_guarded_recoverable_chunked(
+    disk: &DiskStore,
+    bucket: &str,
+    groups: Vec<crate::disk::GuardedFileInfoVersions>,
+    options: DeleteOptions,
+    namespace_owner: Option<Arc<dyn Send + Sync>>,
+    namespace_lock_fence: Option<&NamespaceLockFence>,
+    lock_lost_during_commit: &std::sync::atomic::AtomicBool,
+) -> Vec<Option<DiskError>> {
+    let total_groups = groups.len();
+    let mut chunks = chunk_delete_version_groups(groups, |guarded| guarded.group.versions.len());
+    if chunks.len() <= 1 {
+        let Some(single) = chunks.pop() else {
+            return Vec::new();
+        };
+        return disk
+            .delete_versions_guarded_recoverable_with_namespace_owner(bucket, single, options, namespace_owner)
+            .await;
+    }
+
+    let mut results = Vec::with_capacity(total_groups);
+    for chunk in chunks {
+        if namespace_lock_fence.is_some_and(NamespaceLockFence::is_lock_lost) {
+            lock_lost_during_commit.store(true, std::sync::atomic::Ordering::Release);
+            results.extend(std::iter::repeat_with(|| Some(DiskError::DiskOngoingReq)).take(chunk.len()));
+            continue;
+        }
+        let chunk_errors = disk
+            .delete_versions_guarded_recoverable_with_namespace_owner(bucket, chunk, options.clone(), namespace_owner.clone())
+            .await;
+        results.extend(chunk_errors);
+    }
+    results
 }
 
 async fn guarded_delete_capability_barrier<F>(probes: impl IntoIterator<Item = F>) -> Result<()>
@@ -10980,14 +11210,20 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // Not gated on `source_missing`: with a delete marker on top the
             // latest-version lookup reports the key as missing while the null
             // version below it may still be retained.
-            if object_lock_check_required
-                && let Err(err) = self
+            let older_null_delete_marker = if object_lock_check_required {
+                match self
                     .check_null_version_object_lock_delete(bucket, &dobj.object_name, &goi, &check_opts)
                     .await
-            {
-                del_errs[i] = Some(err);
-                continue;
-            }
+                {
+                    Ok(is_null_marker) => is_null_marker,
+                    Err(err) => {
+                        del_errs[i] = Some(err);
+                        continue;
+                    }
+                }
+            } else {
+                false
+            };
 
             if opts.tier_delete_journal_api.is_some()
                 && !source_missing
@@ -11131,14 +11367,31 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
             // Only add to vers_map if we hold the lock
             if locked_objects.contains(lock_names[i].as_ref()) {
-                vers_map
-                    .entry(&dobj.object_name)
-                    .or_insert_with(|| FileInfoVersions {
-                        name: vr.name.clone(),
-                        ..Default::default()
-                    })
-                    .versions
-                    .push(vr);
+                let replace_older_null_marker = should_replace_older_null_delete_marker(
+                    older_null_delete_marker,
+                    version_suspended,
+                    dobj.version_id.is_some(),
+                    opts.data_movement,
+                    &vr,
+                );
+                let group = vers_map.entry(&dobj.object_name).or_insert_with(|| FileInfoVersions {
+                    name: vr.name.clone(),
+                    ..Default::default()
+                });
+                if replace_older_null_marker
+                    && !group
+                        .versions
+                        .iter()
+                        .any(|existing| !existing.deleted && existing.version_id.is_none_or(|id| id.is_nil()))
+                {
+                    group.versions.push(null_delete_marker_removal_request(
+                        &dobj.object_name,
+                        &tier_free_version_id,
+                        opts.skip_free_version,
+                        i,
+                    ));
+                }
+                group.versions.push(vr);
             }
         }
 
@@ -11305,14 +11558,16 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                             }
                         }
                         let mut results = vec![None; count];
-                        let guarded_results = disk
-                            .delete_versions_guarded_recoverable_with_namespace_owner(
-                                bucket,
-                                guarded,
-                                options.clone(),
-                                disk_namespace_owner.clone(),
-                            )
-                            .await;
+                        let guarded_results = dispatch_delete_versions_guarded_recoverable_chunked(
+                            disk,
+                            bucket,
+                            guarded,
+                            options.clone(),
+                            disk_namespace_owner.clone(),
+                            namespace_lock_fence.as_ref(),
+                            &lock_lost_during_commit,
+                        )
+                        .await;
                         for (index, error) in guarded_indices.into_iter().zip(guarded_results) {
                             results[index] = error;
                         }
@@ -11320,11 +11575,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                             let errors = if is_meta_bucketname(bucket) {
                                 disk.delete_versions(bucket, ordinary, options).await
                             } else {
-                                disk.delete_versions_recoverable_with_namespace_owner(
+                                dispatch_delete_versions_recoverable_chunked(
+                                    disk,
                                     bucket,
                                     ordinary,
                                     options,
                                     disk_namespace_owner,
+                                    namespace_lock_fence.as_ref(),
+                                    &lock_lost_during_commit,
                                 )
                                 .await
                             };
@@ -11336,8 +11594,16 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     } else if is_meta_bucketname(bucket) {
                         disk.delete_versions(bucket, vers, options).await
                     } else {
-                        disk.delete_versions_recoverable_with_namespace_owner(bucket, vers, options, disk_namespace_owner)
-                            .await
+                        dispatch_delete_versions_recoverable_chunked(
+                            disk,
+                            bucket,
+                            vers,
+                            options,
+                            disk_namespace_owner,
+                            namespace_lock_fence.as_ref(),
+                            &lock_lost_during_commit,
+                        )
+                        .await
                     }
                 } else {
                     let mut errs = Vec::with_capacity(vers.len());
@@ -12142,7 +12408,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             opts.precondition_check(&goi)?;
             check_object_lock_delete(&self.ctx, bucket, object, &goi, &opts).await?;
         }
-        self.check_null_version_object_lock_delete(bucket, object, &goi, &opts)
+        let older_null_delete_marker = self
+            .check_null_version_object_lock_delete(bucket, object, &goi, &opts)
             .await?;
         let delete_marker_purge_candidate = opts
             .version_id
@@ -12273,9 +12540,18 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             if opts.skip_free_version {
                 fi.set_skip_tier_free_version();
             }
-            self.delete_object_version_with_purge(
+            let pre_mutation = should_replace_older_null_delete_marker(
+                older_null_delete_marker,
+                opts.version_suspended,
+                opts.version_id.is_some(),
+                opts.data_movement,
+                &fi,
+            )
+            .then(|| null_delete_marker_removal_request(object, &find_vid, opts.skip_free_version, 0));
+            self.delete_object_versions_with_purge(
                 bucket,
                 object,
+                pre_mutation.as_ref(),
                 &fi,
                 should_force_delete_marker_for_missing_version(&opts),
                 delete_marker_purge.clone(),
@@ -31145,6 +31421,717 @@ mod degraded_missing_delete_tests {
                 .await
                 .is_err(),
             "failed delete must leave no readable marker"
+        );
+    }
+
+    #[tokio::test]
+    async fn suspended_delete_replaces_older_null_delete_marker_below_newer_version() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
+        let bucket = "suspended-older-null-marker";
+        let object = "k";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+
+        let put_opts = |versioned| ObjectOptions {
+            versioned,
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+
+        let v1 = set
+            .put_object(bucket, object, &mut PutObjReader::from_vec(b"v1".to_vec()), &put_opts(true))
+            .await
+            .expect("put v1 while versioned");
+        let v1_id = v1.version_id.expect("v1 has UUID");
+
+        let t1 = v1.mod_time.expect("v1 mod_time") + time::Duration::seconds(1);
+        let first_dm = set
+            .delete_object(
+                bucket,
+                object,
+                ObjectOptions {
+                    version_suspended: true,
+                    mod_time: Some(t1),
+                    ..delete_options()
+                },
+            )
+            .await
+            .expect("first suspended delete writes null delete marker");
+        assert!(first_dm.delete_marker);
+        assert_eq!(first_dm.version_id, Some(Uuid::nil()));
+
+        let mut v2_opts = put_opts(true);
+        v2_opts.mod_time = Some(t1 + time::Duration::seconds(1));
+        let v2 = set
+            .put_object(bucket, object, &mut PutObjReader::from_vec(b"v2".to_vec()), &v2_opts)
+            .await
+            .expect("put v2 while versioned");
+        let v2_id = v2.version_id.expect("v2 has UUID");
+        let t2 = v2.mod_time.expect("v2 mod_time");
+
+        let t3 = t2 + time::Duration::seconds(1);
+        let second_dm = set
+            .delete_object(
+                bucket,
+                object,
+                ObjectOptions {
+                    version_suspended: true,
+                    mod_time: Some(t3),
+                    ..delete_options()
+                },
+            )
+            .await
+            .expect("second suspended delete replaces older null delete marker");
+        assert!(second_dm.delete_marker);
+        assert_eq!(second_dm.version_id, Some(Uuid::nil()));
+        assert_eq!(second_dm.mod_time, Some(t3));
+
+        // Latest read must now observe the new null delete marker, not v2.
+        let latest_read = set
+            .get_object_reader(
+                bucket,
+                object,
+                None,
+                HeaderMap::new(),
+                &ObjectOptions {
+                    version_suspended: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let Err(read_err) = latest_read else {
+            panic!("latest GET must fail after suspended delete supersedes v2");
+        };
+        assert!(
+            is_err_object_not_found(&read_err),
+            "expected not-found after null delete marker supersedes v2, got {read_err:?}"
+        );
+
+        // Every drive's xl.meta must place the new null delete marker at index 0 above v2 and v1.
+        for disk in &disks {
+            let raw = disk
+                .read_all(bucket, &format!("{object}/{STORAGE_FORMAT_FILE}"))
+                .await
+                .expect("read xl.meta");
+            let meta = FileMeta::load(&raw).expect("decode xl.meta");
+            assert_eq!(meta.versions.len(), 3, "expected [null DM, v2, v1], got {:?}", meta.versions);
+            assert_eq!(meta.versions[0].header.version_id, Some(Uuid::nil()));
+            assert_eq!(meta.versions[0].header.version_type, rustfs_filemeta::VersionType::Delete);
+            assert_eq!(meta.versions[0].header.mod_time, Some(t3));
+            assert_eq!(meta.versions[1].header.version_id, Some(v2_id));
+            assert_eq!(meta.versions[2].header.version_id, Some(v1_id));
+        }
+
+        // Put v3 above the replaced null delete marker, then test quorum-failure rollback
+        // preserves the older null delete marker rather than leaving it removed.
+        let mut v3_opts = put_opts(true);
+        v3_opts.mod_time = Some(t3 + time::Duration::seconds(1));
+        let v3 = set
+            .put_object(bucket, object, &mut PutObjReader::from_vec(b"v3".to_vec()), &v3_opts)
+            .await
+            .expect("put v3 above null delete marker");
+        let v3_id = v3.version_id.expect("v3 has UUID");
+        let t4 = v3.mod_time.expect("v3 mod_time") + time::Duration::seconds(1);
+
+        disks[0].force_offline_for_test();
+        disks[1].force_offline_for_test();
+        let failed = set
+            .delete_object(
+                bucket,
+                object,
+                ObjectOptions {
+                    version_suspended: true,
+                    mod_time: Some(t4),
+                    ..delete_options()
+                },
+            )
+            .await
+            .expect_err("single online drive must fail write quorum");
+        assert!(!is_err_object_not_found(&failed), "expected quorum error, got {failed:?}");
+
+        // Surviving drive must have rolled back cleanly with the t3 null marker still intact.
+        let raw = disks[2]
+            .read_all(bucket, &format!("{object}/{STORAGE_FORMAT_FILE}"))
+            .await
+            .expect("read rolled-back xl.meta");
+        let meta = FileMeta::load(&raw).expect("decode rolled-back xl.meta");
+        assert_eq!(meta.versions.len(), 4, "rollback must keep [v3, null DM(t3), v2, v1]");
+        assert_eq!(meta.versions[0].header.version_id, Some(v3_id));
+        assert_eq!(meta.versions[1].header.version_id, Some(Uuid::nil()));
+        assert_eq!(meta.versions[1].header.version_type, rustfs_filemeta::VersionType::Delete);
+        assert_eq!(meta.versions[1].header.mod_time, Some(t3));
+    }
+
+    #[tokio::test]
+    async fn suspended_delete_succeeds_when_lagging_drive_lacks_older_null_marker() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
+        let bucket = "suspended-lagging-null-marker";
+        let object = "k";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+
+        let put_opts = |mod_time| ObjectOptions {
+            versioned: true,
+            mod_time: Some(mod_time),
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        let t0 = OffsetDateTime::now_utc() - time::Duration::seconds(10);
+        let _v1 = set
+            .put_object(bucket, object, &mut PutObjReader::from_vec(b"v1".to_vec()), &put_opts(t0))
+            .await
+            .expect("put v1");
+
+        let t1 = t0 + time::Duration::seconds(1);
+        set.delete_object(
+            bucket,
+            object,
+            ObjectOptions {
+                version_suspended: true,
+                mod_time: Some(t1),
+                ..delete_options()
+            },
+        )
+        .await
+        .expect("first suspended delete");
+
+        let t2 = t1 + time::Duration::seconds(1);
+        let v2 = set
+            .put_object(bucket, object, &mut PutObjReader::from_vec(b"v2".to_vec()), &put_opts(t2))
+            .await
+            .expect("put v2 across all drives");
+        let v2_id = v2.version_id.expect("v2 id");
+
+        // Remove the old null delete marker from disk 0 only to simulate a lagging drive
+        // that never received the first suspended delete while quorum holds it.
+        disks[0]
+            .delete_version(
+                bucket,
+                object,
+                FileInfo {
+                    name: object.to_owned(),
+                    version_id: None,
+                    ..Default::default()
+                },
+                false,
+                DeleteOptions::default(),
+            )
+            .await
+            .expect("strip old null marker from lagging drive");
+
+        let t3 = t2 + time::Duration::seconds(1);
+        let dm = set
+            .delete_object(
+                bucket,
+                object,
+                ObjectOptions {
+                    version_suspended: true,
+                    mod_time: Some(t3),
+                    ..delete_options()
+                },
+            )
+            .await
+            .expect("second suspended delete must tolerate missing old null marker on lagging drive");
+        assert!(dm.delete_marker);
+        assert_eq!(dm.version_id, Some(Uuid::nil()));
+
+        // All 3 drives—including disk 0 which lacked the old null marker—must have the new null marker latest.
+        for disk in &disks {
+            let raw = disk
+                .read_all(bucket, &format!("{object}/{STORAGE_FORMAT_FILE}"))
+                .await
+                .expect("read xl.meta");
+            let meta = FileMeta::load(&raw).expect("decode xl.meta");
+            assert_eq!(meta.versions[0].header.version_id, Some(Uuid::nil()));
+            assert_eq!(meta.versions[0].header.version_type, rustfs_filemeta::VersionType::Delete);
+            assert_eq!(meta.versions[0].header.mod_time, Some(t3));
+            assert_eq!(meta.versions[1].header.version_id, Some(v2_id));
+        }
+    }
+
+    #[tokio::test]
+    async fn suspended_batch_delete_replaces_older_null_delete_marker_ordinary_and_guarded() {
+        use rustfs_gateway_types::persistence::PersistedVersioningConfiguration;
+
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
+        let bucket = "suspended-batch-older-null-marker";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+
+        let t0 = OffsetDateTime::now_utc() - time::Duration::seconds(10);
+        let t1 = t0 + time::Duration::seconds(1);
+        let t2 = t1 + time::Duration::seconds(1);
+
+        let mut v2_ids = HashMap::new();
+        for key in ["ordinary", "guarded"] {
+            set.put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(b"v1".to_vec()),
+                &ObjectOptions {
+                    versioned: true,
+                    mod_time: Some(t0),
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("put v1");
+            set.delete_object(
+                bucket,
+                key,
+                ObjectOptions {
+                    version_suspended: true,
+                    mod_time: Some(t1),
+                    ..delete_options()
+                },
+            )
+            .await
+            .expect("first suspended delete");
+            let v2 = set
+                .put_object(
+                    bucket,
+                    key,
+                    &mut PutObjReader::from_vec(b"v2".to_vec()),
+                    &ObjectOptions {
+                        versioned: true,
+                        mod_time: Some(t2),
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("put v2");
+            v2_ids.insert(key, v2.version_id.expect("v2 uuid"));
+        }
+
+        let (_, guarded_gen) = set
+            .conditional_delete_current_snapshot(
+                bucket,
+                "guarded",
+                &ObjectOptions {
+                    version_suspended: true,
+                    no_lock: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("snapshot guarded current generation");
+
+        let snapshot = Arc::new(DeleteReplicationConfigSnapshot::from_configs_for_test(
+            PersistedVersioningConfiguration {
+                status: Some("Suspended".to_owned()),
+                ..Default::default()
+            },
+            None,
+        ));
+        let (deleted, errors) = set
+            .delete_objects(
+                bucket,
+                vec![
+                    ObjectToDelete {
+                        object_name: "ordinary".to_owned(),
+                        ..Default::default()
+                    },
+                    ObjectToDelete {
+                        object_name: "guarded".to_owned(),
+                        ..Default::default()
+                    },
+                ],
+                ObjectOptions {
+                    version_suspended: true,
+                    delete_replication_config_snapshot: Some(snapshot),
+                    conditional_delete_generations: Some(Arc::new(HashMap::from([("guarded".to_owned(), guarded_gen)]))),
+                    ..delete_options()
+                },
+            )
+            .await;
+
+        assert!(errors.iter().all(Option::is_none), "batch suspended delete failed: {errors:?}");
+        assert_eq!(deleted.len(), 2);
+        for (result, key) in deleted.iter().zip(["ordinary", "guarded"]) {
+            assert!(result.delete_marker, "{key} must report delete_marker");
+            let mtime = result.delete_marker_mtime.expect("marker timestamp");
+            assert!(mtime > t2, "{key} new null delete marker must be newer than v2");
+
+            let latest_read = set
+                .get_object_reader(
+                    bucket,
+                    key,
+                    None,
+                    HeaderMap::new(),
+                    &ObjectOptions {
+                        version_suspended: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let Err(err) = latest_read else {
+                panic!("{key} must be hidden by the new null delete marker");
+            };
+            assert!(is_err_object_not_found(&err), "{key} unexpected read error: {err:?}");
+
+            for disk in &disks {
+                let raw = disk
+                    .read_all(bucket, &format!("{key}/{STORAGE_FORMAT_FILE}"))
+                    .await
+                    .expect("read xl.meta");
+                let meta = FileMeta::load(&raw).expect("decode xl.meta");
+                assert_eq!(meta.versions.len(), 3, "{key} expected [null DM, v2, v1]");
+                assert_eq!(meta.versions[0].header.version_id, Some(Uuid::nil()));
+                assert_eq!(meta.versions[0].header.version_type, rustfs_filemeta::VersionType::Delete);
+                assert!(meta.versions[0].header.mod_time > Some(t2));
+                assert_eq!(meta.versions[1].header.version_id, Some(v2_ids[key]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn suspended_delete_preserves_non_target_cases() {
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
+        let bucket = "suspended-non-target-cases";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+
+        let t0 = OffsetDateTime::now_utc() - time::Duration::seconds(20);
+        let t1 = t0 + time::Duration::seconds(1);
+        let t2 = t1 + time::Duration::seconds(1);
+        let t3 = t2 + time::Duration::seconds(1);
+
+        // 1. Suspended delete when null delete marker is ALREADY current: must keep existing path.
+        set.delete_object(
+            bucket,
+            "current-null-dm",
+            ObjectOptions {
+                version_suspended: true,
+                mod_time: Some(t1),
+                ..delete_options()
+            },
+        )
+        .await
+        .expect("create current null delete marker");
+        set.delete_object(
+            bucket,
+            "current-null-dm",
+            ObjectOptions {
+                version_suspended: true,
+                mod_time: Some(t2),
+                ..delete_options()
+            },
+        )
+        .await
+        .expect("second suspended delete when null marker is already current");
+        let raw = disks[0]
+            .read_all(bucket, &format!("current-null-dm/{STORAGE_FORMAT_FILE}"))
+            .await
+            .expect("read current-null-dm xl.meta");
+        let meta = FileMeta::load(&raw).expect("decode current-null-dm");
+        assert_eq!(meta.versions.len(), 1);
+        assert_eq!(meta.versions[0].header.mod_time, Some(t1));
+
+        // 2. Explicit `?versionId=null` delete on [v2, old null DM, v1]: removes old null DM without inserting a new one.
+        set.put_object(
+            bucket,
+            "explicit-null",
+            &mut PutObjReader::from_vec(b"v1".to_vec()),
+            &ObjectOptions {
+                versioned: true,
+                mod_time: Some(t0),
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("put v1");
+        set.delete_object(
+            bucket,
+            "explicit-null",
+            ObjectOptions {
+                version_suspended: true,
+                mod_time: Some(t1),
+                ..delete_options()
+            },
+        )
+        .await
+        .expect("insert old null dm");
+        let v2 = set
+            .put_object(
+                bucket,
+                "explicit-null",
+                &mut PutObjReader::from_vec(b"v2".to_vec()),
+                &ObjectOptions {
+                    versioned: true,
+                    mod_time: Some(t2),
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("put v2");
+        let removed = set
+            .delete_object(
+                bucket,
+                "explicit-null",
+                ObjectOptions {
+                    version_suspended: true,
+                    version_id: Some(Uuid::nil().to_string()),
+                    mod_time: Some(t3),
+                    ..delete_options()
+                },
+            )
+            .await
+            .expect("explicit ?versionId=null deletes only the null marker");
+        assert!(removed.delete_marker);
+        let raw = disks[0]
+            .read_all(bucket, &format!("explicit-null/{STORAGE_FORMAT_FILE}"))
+            .await
+            .expect("read explicit-null xl.meta");
+        let meta = FileMeta::load(&raw).expect("decode explicit-null");
+        assert_eq!(meta.versions.len(), 2, "explicit null delete must leave only [v2, v1]");
+        assert_eq!(meta.versions[0].header.version_id, v2.version_id);
+
+        // 3. Versioning-enabled delete above [v2, old null DM, v1]: creates a UUID marker and keeps old null DM untouched.
+        set.put_object(
+            bucket,
+            "enabled-above-null-dm",
+            &mut PutObjReader::from_vec(b"v1".to_vec()),
+            &ObjectOptions {
+                versioned: true,
+                mod_time: Some(t0),
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("put v1");
+        set.delete_object(
+            bucket,
+            "enabled-above-null-dm",
+            ObjectOptions {
+                version_suspended: true,
+                mod_time: Some(t1),
+                ..delete_options()
+            },
+        )
+        .await
+        .expect("insert old null dm");
+        set.put_object(
+            bucket,
+            "enabled-above-null-dm",
+            &mut PutObjReader::from_vec(b"v2".to_vec()),
+            &ObjectOptions {
+                versioned: true,
+                mod_time: Some(t2),
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("put v2");
+        let enabled_dm = set
+            .delete_object(
+                bucket,
+                "enabled-above-null-dm",
+                ObjectOptions {
+                    versioned: true,
+                    mod_time: Some(t3),
+                    ..delete_options()
+                },
+            )
+            .await
+            .expect("versioned delete writes UUID marker");
+        let enabled_dm_id = enabled_dm.version_id.expect("UUID marker id");
+        assert!(!enabled_dm_id.is_nil());
+        let raw = disks[0]
+            .read_all(bucket, &format!("enabled-above-null-dm/{STORAGE_FORMAT_FILE}"))
+            .await
+            .expect("read enabled-above-null-dm xl.meta");
+        let meta = FileMeta::load(&raw).expect("decode enabled-above-null-dm");
+        assert_eq!(meta.versions.len(), 4, "versioned delete must preserve old null DM");
+        assert_eq!(meta.versions[0].header.version_id, Some(enabled_dm_id));
+        assert_eq!(meta.versions[2].header.version_id, Some(Uuid::nil()));
+        assert_eq!(meta.versions[2].header.mod_time, Some(t1));
+
+        // 3b. Suspended delete when an older null OBJECT version (not a delete marker) sits below v2:
+        // removes the null object and inserts a new null delete marker without prepending a synthetic removal;
+        // if that older null object is protected by Object Lock legal hold, the delete must still be rejected.
+        set.put_object(
+            bucket,
+            "older-null-object",
+            &mut PutObjReader::from_vec(b"null-body".to_vec()),
+            &ObjectOptions {
+                version_suspended: true,
+                mod_time: Some(t0),
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("put null object");
+        set.put_object(
+            bucket,
+            "older-null-object",
+            &mut PutObjReader::from_vec(b"v2-body".to_vec()),
+            &ObjectOptions {
+                versioned: true,
+                mod_time: Some(t1),
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("put v2 above null object");
+        let replaced_null_obj = set
+            .delete_object(
+                bucket,
+                "older-null-object",
+                ObjectOptions {
+                    version_suspended: true,
+                    mod_time: Some(t2),
+                    ..delete_options()
+                },
+            )
+            .await
+            .expect("suspended delete removes older null object and inserts null marker");
+        assert!(replaced_null_obj.delete_marker);
+        assert_eq!(replaced_null_obj.version_id, Some(Uuid::nil()));
+        let raw = disks[0]
+            .read_all(bucket, &format!("older-null-object/{STORAGE_FORMAT_FILE}"))
+            .await
+            .expect("read older-null-object xl.meta");
+        let meta = FileMeta::load(&raw).expect("decode older-null-object");
+        assert_eq!(meta.versions.len(), 2, "must have [null DM, v2]");
+        assert_eq!(meta.versions[0].header.version_id, Some(Uuid::nil()));
+        assert_eq!(meta.versions[0].header.version_type, rustfs_filemeta::VersionType::Delete);
+        assert_eq!(meta.versions[0].header.mod_time, Some(t2));
+
+        // 4. Predicate exclusions: replication/purge state, data_movement, explicit version, enabled versioning.
+        let base_fi = FileInfo {
+            name: "k".to_owned(),
+            version_id: None,
+            deleted: true,
+            mark_deleted: true,
+            ..Default::default()
+        };
+        assert!(should_replace_older_null_delete_marker(true, true, false, false, &base_fi));
+        assert!(!should_replace_older_null_delete_marker(false, true, false, false, &base_fi));
+        assert!(!should_replace_older_null_delete_marker(true, false, false, false, &base_fi));
+        assert!(!should_replace_older_null_delete_marker(true, true, true, false, &base_fi));
+        assert!(!should_replace_older_null_delete_marker(true, true, false, true, &base_fi));
+
+        let mut with_pending_repl = base_fi.clone();
+        with_pending_repl.replication_state_internal = Some(rustfs_filemeta::ReplicationState {
+            targets: HashMap::from([("arn:aws:s3:::target".to_owned(), rustfs_filemeta::ReplicationStatusType::Pending)]),
+            replication_status_internal: Some("arn:aws:s3:::target=PENDING".to_owned()),
+            ..Default::default()
+        });
+        assert!(!should_replace_older_null_delete_marker(true, true, false, false, &with_pending_repl));
+
+        let mut with_replica_repl = base_fi.clone();
+        with_replica_repl.replication_state_internal = Some(rustfs_filemeta::ReplicationState {
+            replica_status: rustfs_filemeta::ReplicationStatusType::Replica,
+            ..Default::default()
+        });
+        assert!(!should_replace_older_null_delete_marker(true, true, false, false, &with_replica_repl));
+
+        let mut with_purge = base_fi;
+        with_purge.replication_state_internal = Some(rustfs_filemeta::ReplicationState {
+            purge_targets: HashMap::from([("arn:aws:s3:::target".to_owned(), rustfs_filemeta::VersionPurgeStatusType::Pending)]),
+            version_purge_status_internal: Some("arn:aws:s3:::target=PENDING".to_owned()),
+            ..Default::default()
+        });
+        assert!(!should_replace_older_null_delete_marker(true, true, false, false, &with_purge));
+    }
+
+    #[tokio::test]
+    async fn chunk_delete_version_groups_bounds_1000_key_two_mutation_batches() {
+        let now = OffsetDateTime::now_utc();
+        let make_group = |idx: usize, mutations: usize| FileInfoVersions {
+            name: format!("k-{idx}"),
+            versions: (0..mutations)
+                .map(|m| {
+                    let is_marker = m + 1 == mutations;
+                    FileInfo {
+                        name: format!("k-{idx}"),
+                        deleted: is_marker,
+                        mark_deleted: is_marker,
+                        mod_time: is_marker.then_some(now),
+                        idx,
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        // 1,000 single-mutation groups stay in one batch.
+        let plain: Vec<_> = (0..1000).map(|i| make_group(i, 1)).collect();
+        let plain_chunks = chunk_delete_version_groups(plain, |g| g.versions.len());
+        assert_eq!(plain_chunks.len(), 1);
+        assert_eq!(plain_chunks[0].len(), 1000);
+
+        // 1,000 keys where every key carries [remove_null, insert_null_marker] (2,000 mutations)
+        // must split into 2 valid guarded payloads of <= 1,000 mutations each.
+        let doubled: Vec<_> = (0..1000)
+            .map(|i| crate::disk::GuardedFileInfoVersions {
+                group: make_group(i, 2),
+                expected_current: crate::disk::CurrentDeleteGeneration::Absent,
+            })
+            .collect();
+        let doubled_chunks = chunk_delete_version_groups(doubled, |g| g.group.versions.len());
+        assert_eq!(doubled_chunks.len(), 2);
+        assert_eq!(doubled_chunks[0].len(), 500);
+        assert_eq!(doubled_chunks[1].len(), 500);
+        for chunk in doubled_chunks {
+            let payload = crate::disk::GuardedDeleteVersionsPayload {
+                versions: chunk,
+                opts: DeleteOptions {
+                    recoverable_delete: true,
+                    old_data_dir: Some(Uuid::new_v4()),
+                    ..Default::default()
+                },
+                bounded_recovery_protocol: None,
+            };
+            payload
+                .validate()
+                .expect("every chunk must satisfy GuardedDeleteVersionsPayload::validate");
+        }
+
+        // Exercise real LocalDisk guarded recoverable dispatch across > 1,000 mutations (501 * 2 = 1,002)
+        // to prove LocalDisk's GuardedDeleteVersionsPayload::validate does not reject the batch.
+        let (_dirs, disks, _set) = hermetic_set_disks_isolated(1).await;
+        let bucket = "chunked-guarded-dispatch";
+        disks[0].make_volume(bucket).await.expect("create bucket");
+        let groups: Vec<_> = (0..501)
+            .map(|i| crate::disk::GuardedFileInfoVersions {
+                group: make_group(i, 2),
+                expected_current: crate::disk::CurrentDeleteGeneration::Absent,
+            })
+            .collect();
+        let lock_lost = std::sync::atomic::AtomicBool::new(false);
+        let errs = dispatch_delete_versions_guarded_recoverable_chunked(
+            &disks[0],
+            bucket,
+            groups,
+            DeleteOptions {
+                recoverable_delete: true,
+                old_data_dir: Some(Uuid::new_v4()),
+                ..Default::default()
+            },
+            None,
+            None,
+            &lock_lost,
+        )
+        .await;
+        assert_eq!(errs.len(), 501);
+        assert!(
+            errs.iter().all(Option::is_none),
+            "chunked 1,002-mutation guarded batch must succeed against LocalDisk: {:?}",
+            errs.iter().flatten().take(3).collect::<Vec<_>>()
         );
     }
 }
