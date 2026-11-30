@@ -3257,6 +3257,7 @@ where
     let mut superseded_backoff = ScannerRetryBackoff::default();
     let mut deferred_backoff = ScannerRetryBackoff::default();
     let mut scope_fallback_backoff = ScannerRetryBackoff::default();
+    let mut pending_maintenance_backoff = ScannerRetryBackoff::default();
     let scope_fallback_slot = Arc::new(ScannerScopeFallbackSlot::default());
     let initial_runtime_config = resolve_scanner_runtime_config();
     if clean_idle_topology_supported && maintenance_generation_seen.is_none() {
@@ -3689,8 +3690,11 @@ where
         let superseded_retry_interval = scanner_superseded_retry_interval(superseded_backoff, &runtime_config);
         let deferred_retry_interval = deferred_backoff.retry_interval(runtime_config.cycle_interval);
         let scope_fallback_retry_interval = scanner_scope_fallback_retry_interval(scope_fallback_backoff, &runtime_config);
+        let pending_maintenance_retry_interval =
+            scanner_pending_maintenance_retry_interval(pending_maintenance_backoff, &runtime_config);
         let mut convergence_retry_interval = superseded_retry_interval
             .or(scope_fallback_retry_interval)
+            .or(pending_maintenance_retry_interval)
             .or(deferred_retry_interval);
         if let Some(retry_interval) = convergence_retry_interval {
             wait_plan.effective_interval = retry_interval;
@@ -3953,6 +3957,7 @@ where
             ) && dirty_usage_buckets_pending()
         });
         scope_fallback_backoff.record_retryable_cycle(scope_fallback.is_some());
+        pending_maintenance_backoff.record_retryable_cycle(outcome == ScannerCycleOutcome::CompletedWithPendingMaintenance);
         dirty_usage_generation_seen = dirty_generation_before_cycle;
         if guard.is_lock_lost() {
             record_scanner_leader_lock_lost("Scanner leader lock lost during a scanner cycle").await;
