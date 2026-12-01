@@ -1537,8 +1537,10 @@ fn validate_extract_expanded_pax_metadata_total(total: u64) -> S3Result<()> {
 }
 
 impl ExtractPaxOverrides {
-    fn overlay_record(&mut self, key: &str, value: &str) -> S3Result<()> {
+    fn overlay_record(&mut self, key: &str, value: impl AsRef<[u8]>) -> S3Result<()> {
+        let value = value.as_ref();
         if key == "minio.versionId" {
+            let value = std::str::from_utf8(value).map_err(map_extract_pax_text_error)?;
             if value.is_empty() {
                 self.version_id = None;
             } else {
@@ -1569,6 +1571,7 @@ impl ExtractPaxOverrides {
             }
             return Ok(());
         }
+        let value = std::str::from_utf8(value).map_err(map_extract_pax_text_error)?;
         let header_value = HeaderValue::from_str(value)
             .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid Snowball PAX metadata value"))?;
 
@@ -1634,8 +1637,7 @@ where
     for ext in extensions {
         let ext = ext.map_err(map_extract_archive_error)?;
         let key = ext.key().map_err(map_extract_pax_text_error)?;
-        let value = ext.value().map_err(map_extract_pax_text_error)?;
-        overrides.overlay_record(key, value)?;
+        overrides.overlay_record(key, ext.value_bytes())?;
     }
     Ok(())
 }
@@ -5502,6 +5504,37 @@ mod tests {
             .expect_err("dependency must reject the extension before buffering its payload");
 
         assert_eq!(err.to_string(), "archive extension entry size limit exceeded");
+    }
+
+    #[tokio::test]
+    async fn pax_binary_xattr_leaves_object_metadata_intact() {
+        let mut record = pax_record("SCHILY.xattr.com.apple.provenance", &[0, 0xff, 0x80]);
+        record.extend(pax_record("minio.metadata.x-amz-meta-owner", b"archive-owner"));
+        let mut entry = entry_with_local_pax(&record, EntryType::Regular).await;
+        let mut overrides = ExtractPaxOverrides::default();
+
+        super::overlay_extract_pax_extensions(&mut entry, &mut overrides)
+            .await
+            .expect("unrelated binary file attributes should be ignored");
+
+        assert_eq!(overrides.headers.len(), 1);
+        assert_eq!(overrides.headers["x-amz-meta-owner"], "archive-owner");
+    }
+
+    #[tokio::test]
+    async fn pax_binary_object_metadata_still_requires_utf8() {
+        for key in ["minio.metadata.x-amz-meta-owner", "minio.versionId"] {
+            let mut entry = entry_with_local_pax(&pax_record(key, &[0xff]), EntryType::Regular).await;
+            let mut overrides = ExtractPaxOverrides::default();
+
+            let err = super::overlay_extract_pax_extensions(&mut entry, &mut overrides)
+                .await
+                .expect_err("object metadata and version IDs must be text");
+
+            assert_eq!(err.code().as_str(), "InvalidArgument");
+            assert!(overrides.headers.is_empty());
+            assert!(overrides.version_id.is_none());
+        }
     }
 
     #[tokio::test]
