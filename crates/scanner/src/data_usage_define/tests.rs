@@ -226,6 +226,50 @@ impl AsyncRead for PrefixThenErrorReader {
     }
 }
 
+#[tokio::test]
+async fn cache_body_comparison_requires_exact_bytes_and_verified_eof() {
+    use super::persistence::cache_body_matches;
+
+    let payload = vec![b'x'; 128 * 1024];
+    for (actual, expected, matches) in [
+        (payload.as_slice(), payload.as_slice(), true),
+        (&payload[..payload.len() - 1], payload.as_slice(), false),
+        (payload.as_slice(), &payload[..payload.len() - 1], false),
+        (b"".as_slice(), b"".as_slice(), true),
+        (b"x".as_slice(), b"".as_slice(), false),
+    ] {
+        assert_eq!(
+            cache_body_matches(&mut Cursor::new(actual), expected)
+                .await
+                .expect("compare cache body"),
+            matches,
+            "stored length {}, expected length {}",
+            actual.len(),
+            expected.len()
+        );
+    }
+
+    let mut reader = PrefixThenErrorReader {
+        prefix: Cursor::new(vec![b'y']),
+        failed: false,
+    };
+    assert!(
+        !cache_body_matches(&mut reader, &payload)
+            .await
+            .expect("an already divergent prefix needs no further reads")
+    );
+    assert!(!reader.failed, "the comparison must stop before polling the unread suffix");
+
+    let mut reader = PrefixThenErrorReader {
+        prefix: Cursor::new(payload.clone()),
+        failed: false,
+    };
+    assert!(
+        cache_body_matches(&mut reader, &payload).await.is_err(),
+        "matching bytes cannot establish equality until EOF succeeds"
+    );
+}
+
 #[derive(Debug)]
 struct CacheReadStore {
     main: CacheReadBody,
@@ -3104,7 +3148,7 @@ async fn test_retry_save_op_does_not_retry_namespace_lock_errors() {
         let attempts = attempts_clone.clone();
         async move {
             attempts.fetch_add(1, Ordering::SeqCst);
-            Err(StorageError::NamespaceLockQuorumUnavailable {
+            Err::<(), _>(StorageError::NamespaceLockQuorumUnavailable {
                 mode: "write",
                 bucket: RUSTFS_META_BUCKET.to_string(),
                 object: "buckets/.usage-cache.bin".to_string(),

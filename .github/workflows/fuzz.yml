@@ -211,6 +211,8 @@ jobs:
 
       - name: Build selected fuzz targets
         env:
+          # Keep memory-intensive instrumented rustc processes from crowding out the runner.
+          CARGO_BUILD_JOBS: "2"
           FUZZ_TARGET: ${{ needs.select-targets.outputs.targets_csv }}
         run: BUILD_ONLY=1 ./scripts/fuzz/run.sh
 
