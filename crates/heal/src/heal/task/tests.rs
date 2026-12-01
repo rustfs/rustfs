@@ -3480,6 +3480,17 @@ async fn mrf_legacy_pause_requires_storage_owned_healthy_deep_result() {
             assert_eq!(opts[0].scan_mode, HealScanMode::Deep);
         } else {
             assert!(matches!(task.get_status().await, HealTaskStatus::Failed { .. }), "case={case}");
+            let reason = match case {
+                "text_only" => "storage returned no verified receipt or legacy identity observation",
+                "empty" | "unaligned" | "wrong_disk_count" => "drive report is incomplete",
+                "unhealthy" => "a reported drive is not healthy",
+                "wrong_endpoint" => "drive report endpoints changed",
+                "wrong_version" | "unknown_version" | "versioned_mismatch" => "selected version does not match",
+                "receipt" => "storage receipt did not verify the requested identity and disposition",
+                "storage_error" | "dry_run" => continue,
+                _ => panic!("unexpected case {case}"),
+            };
+            assert!(error.to_string().ends_with(reason), "case={case}: {error}");
         }
     }
 }

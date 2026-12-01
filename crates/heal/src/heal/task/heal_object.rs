@@ -513,37 +513,35 @@ impl HealTask {
         );
         let receipt_missing = storage_result.receipt.is_none();
         if !self.record_verified_storage_receipt(&expected, storage_result.receipt).await {
-            let ok_drive_state = DriveState::Ok.to_string();
-            let selected_version_matches = storage_result.item.resolved_version_id.is_some_and(|resolved| {
-                let requested = version_id.filter(|version| !version.is_empty());
-                match requested {
+            let item = &storage_result.item;
+            // A legacy heal can restore redundancy without verifying the original
+            // content. Only the complete report for the selected version can park it.
+            let proof_rejection = if !receipt_missing {
+                Some("storage receipt did not verify the requested identity and disposition")
+            } else if !item.legacy_identity_unverified {
+                Some("storage returned no verified receipt or legacy identity observation")
+            } else if !item
+                .resolved_version_id
+                .is_some_and(|resolved| match version_id.filter(|version| !version.is_empty()) {
                     Some(requested) => Uuid::parse_str(requested).is_ok_and(|version| version.as_bytes() == &resolved),
                     None => resolved == [0; 16],
-                }
-            });
-            // A completed legacy repair can restore redundancy without proving
-            // original content. Keep the same durable responsibility as an
-            // already-healthy Deep result, including when this attempt repaired
-            // a shard. Storage errors and invalid receipts never qualify.
-            let healthy_legacy = receipt_missing
-                && storage_result.item.legacy_identity_unverified
-                && selected_version_matches
-                && storage_result.item.drives_healed().is_some()
-                && storage_result.item.after.drives.len() == storage_result.item.disk_count
-                && storage_result
-                    .item
-                    .before
-                    .drives
-                    .iter()
-                    .zip(&storage_result.item.after.drives)
-                    .all(|(before, after)| before.endpoint == after.endpoint)
-                && storage_result
-                    .item
-                    .after
-                    .drives
-                    .iter()
-                    .all(|drive| drive.state == ok_drive_state);
-            if healthy_legacy {
+                })
+            {
+                Some("selected version does not match")
+            } else if item.drives_reported() != Some(item.disk_count) || item.before.drives.len() != item.disk_count {
+                Some("drive report is incomplete")
+            } else {
+                item.before.drives.iter().zip(&item.after.drives).find_map(|(before, after)| {
+                    if before.endpoint != after.endpoint {
+                        Some("drive report endpoints changed")
+                    } else if after.state != DriveState::Ok.to_str() {
+                        Some("a reported drive is not healthy")
+                    } else {
+                        None
+                    }
+                })
+            };
+            if proof_rejection.is_none() {
                 self.outcome.write().await.record(HealObjectOutcome {
                     deep_check_observed: false,
                     quorum_selected_data_dir: None,
@@ -553,14 +551,10 @@ impl HealTask {
                 });
             }
             self.record_result_item(storage_result.item).await;
-            return Err(if healthy_legacy {
-                Error::LegacyMrfUnverified {
-                    target: format!("{bucket}/{object}"),
-                }
-            } else {
-                Error::TaskExecutionFailed {
-                    message: format!("{}{bucket}/{object}", crate::error::MRF_MISSING_PROOF_PREFIX),
-                }
+            let target = format!("{bucket}/{object}");
+            return Err(match proof_rejection {
+                Some(reason) => Error::MrfStorageProofUnavailable { target, reason },
+                None => Error::LegacyMrfUnverified { target },
             });
         }
 

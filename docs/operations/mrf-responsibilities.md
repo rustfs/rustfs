@@ -23,6 +23,10 @@ An action body has a topology-derived `nodeId` and a `request` object. Refresh n
 
 Read the returned per-node outcome before treating an action as acknowledged. Successful action replies retain the durable responsibility and explicitly report `dataVerified: false`. A timeout is ambiguous: observe the same ID on the same node before retrying, and retain the original risk-acceptance request ID. Disappearance from a parked list can mean the entry became `active`; disappearance from a single-ID lookup is not a verification receipt.
 
+## Held legacy object deleted after the repair
+
+A `held_unverified_legacy` responsibility leaves automatic object-heal dispatch. Deleting the object later can leave the same responsibility visible. For a known matching bucket incarnation, target that responsibility with `recheck` so its owner runs the storage proof again. The responsibility is released only after the storage layer verifies the exact object or proves its absence in the original scope. S3 HEAD and the action acknowledgement are observations along the way.
+
 ## Blocked delete generation
 
 The status `blocked_delete_generation_conflict` means repeated inspection found a live object generation that the committed delete cannot remove. The responsibility lists the bucket, object, and `deleteTransactionId`. RustFS retains the receipts, the live generation, and the partial-write responsibility. Automatic dispatch pauses on the owning node. After resolving the generation conflict, use `recheck` with the responsibility ID and bucket incarnation. On restart, the owner reads the retained receipts again before deciding whether to resume or block.
