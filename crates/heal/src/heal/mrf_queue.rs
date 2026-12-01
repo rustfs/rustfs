@@ -1038,6 +1038,29 @@ async fn submit_mrf_heal_request(
     Ok(receipt.result)
 }
 
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct MrfCheckpointRecords {
+    authoritative: Vec<u8>,
+    legacy: Vec<u8>,
+    lifecycle: Vec<ResponsibilityCheckpoint>,
+}
+
+impl MrfCheckpointRecords {
+    fn append(&mut self, intent: &MrfIntent) -> Option<&[u8]> {
+        let start = self.authoritative.len();
+        if !encode_intent(intent, &mut self.authoritative) {
+            counter!("rustfs_heal_mrf_dropped_total", "reason" => "journal_identity_oversized").increment(1);
+            return None;
+        }
+        let encoded = &self.authoritative[start..];
+        if intent.kind == MrfKind::MetadataCorruption || intent.scope.is_none() {
+            self.legacy.extend_from_slice(encoded);
+        }
+        Some(encoded)
+    }
+}
+
 struct MrfRuntime {
     queue: MrfQueue,
     partial_writes: PartialWrites,
@@ -1413,20 +1436,17 @@ impl MrfRuntime {
         self.publish_metrics();
     }
 
-    fn snapshot(&self) -> (Vec<u8>, Vec<u8>) {
-        let mut authoritative = Vec::new();
-        let mut legacy = Vec::new();
-        for intent in self.queue.intents().chain(self.partial_writes.intents()) {
-            let scoped_identity =
-                !matches!(intent.kind, rustfs_common::mrf_channel::MrfKind::MetadataCorruption) && intent.scope.is_some();
-            if !encode_intent(intent, &mut authoritative) {
-                counter!("rustfs_heal_mrf_dropped_total", "reason" => "journal_identity_oversized").increment(1);
-            }
-            if !scoped_identity && !encode_intent(intent, &mut legacy) {
-                counter!("rustfs_heal_mrf_dropped_total", "reason" => "journal_identity_oversized").increment(1);
-            }
+    fn snapshot(&self) -> MrfCheckpointRecords {
+        let mut snapshot = MrfCheckpointRecords::default();
+        for intent in self.queue.intents() {
+            let _ = snapshot.append(intent);
         }
-        (authoritative, legacy)
+        // Bind the lifecycle record to the exact published bytes, including
+        // the record CRC, without running the codec a second time.
+        snapshot.lifecycle = self
+            .partial_writes
+            .checkpoint_records(|intent| snapshot.append(intent).map(|bytes| sha2::Sha256::digest(bytes).into()));
+        snapshot
     }
 
     async fn flush(&mut self) -> bool {
@@ -1438,29 +1458,31 @@ impl MrfRuntime {
         if self.partial_writes.pending_lifecycle_transition.is_some() {
             return self.flush_pending_lifecycle(None).await;
         }
-        let (authoritative, legacy) = self.snapshot();
+        let MrfCheckpointRecords {
+            authoritative,
+            legacy,
+            lifecycle,
+        } = self.snapshot();
+        if lifecycle.len() != self.partial_writes.depth() {
+            return false;
+        }
         let lifecycle_byte_limit = self.config.journal_max_bytes.saturating_mul(4);
-        let lifecycle_checkpoint = if self.partial_writes.depth() == 0 {
+        let lifecycle_checkpoint = if lifecycle.is_empty() {
             None
         } else {
-            let records = self.partial_writes.checkpoint_records(intent_digest);
-            (records.len() == self.partial_writes.depth())
-                .then(|| {
-                    encode_mrf_lifecycle_checkpoint(
-                        self.lifecycle_format_version,
-                        self.checkpoint_owner,
-                        self.next_checkpoint_sequence,
-                        records,
-                        lifecycle_byte_limit,
-                    )
-                })
-                .flatten()
+            let Some(checkpoint) = encode_mrf_lifecycle_checkpoint(
+                self.lifecycle_format_version,
+                self.checkpoint_owner,
+                self.next_checkpoint_sequence,
+                lifecycle,
+                lifecycle_byte_limit,
+            ) else {
+                return false;
+            };
+            Some(checkpoint)
         };
-        let lifecycle_ready = self.partial_writes.depth() == 0 || lifecycle_checkpoint.is_some();
         let (committed_persisted, committed_on_disk) = if authoritative.is_empty() {
             (true, false)
-        } else if !lifecycle_ready {
-            (false, false)
         } else {
             match snapshot::publish_committed_snapshot_with_companion(
                 &journal_disks().await,
@@ -1490,14 +1512,8 @@ impl MrfRuntime {
                 }
             }
         };
-        self.finish_flush(
-            &authoritative,
-            &legacy,
-            committed_persisted,
-            committed_on_disk,
-            lifecycle_checkpoint.is_some(),
-        )
-        .await
+        self.finish_flush(&authoritative, &legacy, committed_persisted, committed_on_disk)
+            .await
     }
 
     async fn pending_lifecycle_commit_matches(
@@ -1544,7 +1560,14 @@ impl MrfRuntime {
                 .clamp(Duration::from_secs(5), Duration::from_secs(60));
         let intent = pending.intent.clone();
         let record = pending.record.clone();
-        let mut records = self.partial_writes.checkpoint_records(intent_digest);
+        let MrfCheckpointRecords {
+            authoritative,
+            legacy,
+            lifecycle: mut records,
+        } = self.snapshot();
+        if records.len() != self.partial_writes.depth() {
+            return false;
+        }
         let Some(current) = records.iter_mut().find(|current| {
             current.responsibility_id == record.responsibility_id && current.intent_digest == record.intent_digest
         }) else {
@@ -1566,15 +1589,14 @@ impl MrfRuntime {
         ) else {
             return false;
         };
-        let (authoritative, legacy) = self.snapshot();
         // A lost publication result must not regenerate the body or downgrade
         // the owner. An exact committed readback resolves it without new writes.
         let already_committed = match self.pending_lifecycle_commit_matches(&authoritative, &lifecycle).await {
             Ok(committed) => committed,
             Err(_) => return false,
         };
-        let (authoritative, lifecycle) = if already_committed {
-            (authoritative, lifecycle)
+        let authoritative = if already_committed {
+            authoritative
         } else {
             let proof = match proof {
                 Some(proof) => proof,
@@ -1639,7 +1661,7 @@ impl MrfRuntime {
             {
                 return false;
             }
-            (authoritative, lifecycle)
+            authoritative
         };
         if !self.partial_writes.restore_state(&intent, &record) {
             return false;
@@ -1650,8 +1672,7 @@ impl MrfRuntime {
         self.next_checkpoint_sequence = self.next_checkpoint_sequence.saturating_add(1);
         self.journal_on_disk = true;
         self.dirty = true;
-        self.finish_flush(&authoritative, &legacy, true, true, !lifecycle.is_empty())
-            .await
+        self.finish_flush(&authoritative, &legacy, true, true).await
     }
 
     async fn finish_flush(
@@ -1660,7 +1681,6 @@ impl MrfRuntime {
         legacy: &[u8],
         committed_persisted: bool,
         committed_on_disk: bool,
-        lifecycle_ready: bool,
     ) -> bool {
         let authoritative_persisted = write_journal(MRF_SCOPED_JOURNAL_PATH, authoritative).await;
         if !authoritative.is_empty() {
@@ -1679,7 +1699,7 @@ impl MrfRuntime {
             }
             all_deleted
         } else {
-            lifecycle_ready && committed_persisted
+            committed_persisted
         };
         // Keep dirty until the committed checkpoint, authoritative snapshot,
         // and compatibility mirror have all been accepted; otherwise a
@@ -3220,7 +3240,11 @@ mod tests {
             backoff_until: None,
         };
         assert_eq!(runtime.queue.try_push_typed(scoped.clone()), MrfQueuePushResult::Enqueued);
-        let (authoritative, legacy_mirror) = runtime.snapshot();
+        let MrfCheckpointRecords {
+            authoritative,
+            legacy: legacy_mirror,
+            ..
+        } = runtime.snapshot();
         let (authoritative_decoded, authoritative_truncated) = decode_journal(&authoritative);
         let (legacy_mirror_decoded, legacy_mirror_truncated) = decode_journal(&legacy_mirror);
         assert_eq!(authoritative_truncated, 0, "W13 authoritative scoped mirror must decode cleanly");
@@ -4342,10 +4366,24 @@ mod tests {
             runtime_checkpoint: None,
             backoff_until: None,
         };
-        assert_eq!(runtime.queue.try_push_typed(scoped.clone()), MrfQueuePushResult::Enqueued);
+        runtime
+            .admit_partial_write(scoped.clone(), Some(Uuid::new_v4()))
+            .expect("admit scoped responsibility");
         assert_eq!(runtime.queue.try_push_typed(compat.clone()), MrfQueuePushResult::Enqueued);
 
-        let (authoritative, legacy) = runtime.snapshot();
+        let MrfCheckpointRecords {
+            authoritative,
+            legacy,
+            lifecycle,
+        } = runtime.snapshot();
+        let plain_bytes = encoded_payload(&compat);
+        let scoped_bytes = encoded_payload(&scoped);
+        assert_eq!(legacy, plain_bytes, "mirror reuses the exact unscoped bytes");
+        assert_eq!(authoritative, [plain_bytes, scoped_bytes].concat());
+        let (_, consumed) = decode_one(&authoritative).expect("decode first record");
+        let durable_digest: [u8; 32] = sha2::Sha256::digest(&authoritative[consumed..]).into();
+        assert_eq!(lifecycle.len(), 1);
+        assert_eq!(lifecycle[0].intent_digest, durable_digest);
         let (authoritative_decoded, authoritative_truncated) = decode_journal(&authoritative);
         assert_eq!(authoritative_truncated, 0);
         assert_eq!(authoritative_decoded.len(), 2);

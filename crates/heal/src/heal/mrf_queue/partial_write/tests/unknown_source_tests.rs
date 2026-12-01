@@ -879,7 +879,7 @@ fn unknown_source_deleted_bucket_writer_lost_result_is_resolved_by_exact_commit_
         let record = pending.record.clone();
         runtime.partial_writes.pending_lifecycle_transition = Some(pending);
         let sequence = runtime.next_checkpoint_sequence;
-        let (payload, _) = runtime.snapshot();
+        let payload = runtime.snapshot().authoritative;
         let lifecycle = encode_mrf_lifecycle_checkpoint(
             2,
             runtime.checkpoint_owner,

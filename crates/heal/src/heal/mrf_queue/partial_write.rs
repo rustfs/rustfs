@@ -590,7 +590,7 @@ impl PartialWrites {
 
     pub(super) fn checkpoint_records(
         &self,
-        digest_for: impl Fn(&MrfIntent) -> Option<[u8; 32]>,
+        mut digest_for: impl FnMut(&MrfIntent) -> Option<[u8; 32]>,
     ) -> Vec<ResponsibilityCheckpoint> {
         self.entries
             .values()
