@@ -61,8 +61,9 @@ pub struct MountUsageSnapshot(OnceLock<Option<HashMap<u64, (u32, u32)>>>);
 impl MountUsageSnapshot {
     /// Return filesystem-reported used bytes for a directory at an eligible mount root.
     ///
-    /// Returns `None` for shared or partial mounts, mounts with children, or
-    /// when the kernel cannot identify or read the mounted filesystem.
+    /// Direct accounting is supported for XFS, the ext family, and tmpfs.
+    /// Returns `None` when the mount or its filesystem type is ineligible
+    /// or the kernel cannot identify or read the mounted filesystem.
     pub fn used_bytes(&self, path: &Path) -> Option<u64> {
         let directory = open(path, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).ok()?;
         let stat = statx(&directory, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
@@ -82,9 +83,19 @@ impl MountUsageSnapshot {
             return None;
         }
         // Read the same mount that was classified, even if the path was replaced.
-        let (_, _, used) = statfs_space_usage(&fstatfs(directory).ok()?, path).ok()?;
+        let stat = fstatfs(directory).ok()?;
+        if !supports_direct_mount_usage(stat.f_type as u64) {
+            return None;
+        }
+        let (_, _, used) = statfs_space_usage(&stat, path).ok()?;
         Some(used)
     }
+}
+
+fn supports_direct_mount_usage(fs_type: u64) -> bool {
+    // Distinct mount and device IDs do not establish independent block
+    // accounting on filesystems that share a pool across subvolumes.
+    matches!(get_fs_type(fs_type), "XFS" | "EXT4" | "TMPFS")
 }
 
 fn eligible_usage_mounts(mountinfo: &str) -> Option<HashMap<u64, (u32, u32)>> {
@@ -512,6 +523,17 @@ mod tests {
 7 1 0:6 / /data/alias2 rw - tmpfs tmpfs rw";
         assert_eq!(eligible_usage_mounts(mountinfo), Some(HashMap::from([(2, (0, 2)), (5, (0, 5))])));
         assert!(eligible_usage_mounts("1 0 no-device /").is_none());
+    }
+
+    #[test]
+    fn mount_usage_uses_only_filesystems_with_independent_block_accounting() {
+        assert!(supports_direct_mount_usage(0x58465342)); // XFS
+        assert!(supports_direct_mount_usage(0xEF53)); // ext family
+        assert!(supports_direct_mount_usage(0x01021994)); // tmpfs
+        assert!(!supports_direct_mount_usage(0x9123683E)); // Btrfs
+        assert!(!supports_direct_mount_usage(0x2FC12FC1)); // ZFS
+        assert!(!supports_direct_mount_usage(0x794C7630)); // OverlayFS
+        assert!(!supports_direct_mount_usage(0x6969)); // NFS
     }
 
     #[test]

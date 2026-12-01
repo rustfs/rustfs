@@ -1504,12 +1504,17 @@ mod tests {
             mount_usage: Some(mount_usage),
             ..tight_limits(Duration::ZERO)
         };
-        let scan = scan_dir_blocking(path, &limits, &AtomicBool::new(false)).expect("read usage at a mount root");
-        assert!(scan.is_estimated);
-        assert!(!scan.timed_out);
-        assert!(!scan.metadata_incomplete);
-        assert_eq!(scan.file_count, 0);
-        assert_eq!(scan.metadata_reads, 0);
+        let temp_dir = tempfile::TempDir::new().expect("create symlink fixture directory");
+        let drive_link = temp_dir.path().join("drive");
+        std::os::unix::fs::symlink(path, &drive_link).expect("link to mount root");
+        for root in [path, drive_link.as_path()] {
+            let scan = scan_dir_blocking(root, &limits, &AtomicBool::new(false)).expect("read usage at a mount root");
+            assert!(scan.is_estimated);
+            assert!(!scan.timed_out);
+            assert!(!scan.metadata_incomplete);
+            assert_eq!(scan.file_count, 0);
+            assert_eq!(scan.metadata_reads, 0);
+        }
     }
 
     #[test]

@@ -287,7 +287,7 @@ get_capacity_manager()
 | `RUSTFS_CAPACITY_MAX_TIMEOUT` | `15s` | 动态超时上界 |
 | `RUSTFS_CAPACITY_STALL_TIMEOUT` | `20s` | 无进展 stall 判定阈值 |
 
-在 Linux 上可为 RustFS 独占的整卷文件系统启用 `RUSTFS_CAPACITY_USE_MOUNT_USAGE=true`。快速路径依赖内核挂载 ID 和进程挂载表，会跳过子目录 bind mount、挂载命名空间内同一设备的多个视图，以及带子挂载的文件系统。此模式按已分配块估算容量，可能包含元数据，也可能与文件长度之和不同，无文件计数。挂载不符合条件或查询失败时，回退到目录扫描，超时时使用文件采样估算。其他平台及启用符号链接跟随时使用默认扫描行为。更改设置后需重启 RustFS。
+在 Linux 上设置 `RUSTFS_CAPACITY_USE_MOUNT_USAGE=true`，可直接读取 RustFS 独占的 XFS、ext 系列和 tmpfs 整卷挂载。快速路径依赖内核挂载 ID 和进程挂载表，磁盘根路径是符号链接时会解析到目标。子目录 bind mount、同一设备的多个挂载视图、带子挂载的卷，以及 Btrfs、ZFS 等共享池文件系统走目录扫描。直接读取按已分配块估算容量，可能包含元数据，也可能与文件长度之和不同，无文件计数。此模式下目录扫描超时时，使用已有的文件样本估算。其他平台或启用盘内符号链接跟随时走默认扫描。更改设置后需重启 RustFS。
 
 ### 配置缓存注意事项
 
