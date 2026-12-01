@@ -1493,15 +1493,17 @@ impl DataUsageCache {
         // authorizing a new leader to skip namespace coverage.
         // Cycle deadlines advance both counters, so a validated frontier from
         // an earlier cycle must remain eligible for adoption.
-        let cross_epoch_checkpoint = self.info.leader_epoch < leader_epoch
-            && self.info.scan_identity == Some(identity)
-            && (self.validated_scan_frontier().is_some()
+        let checking_handoff = self.info.leader_epoch < leader_epoch && self.info.scan_identity == Some(identity);
+        let handoff_digest = if checking_handoff {
+            self.validated_scan_frontier_receipt().map(|(_, digest)| digest)
+        } else {
+            None
+        };
+        let cross_epoch_checkpoint = checking_handoff
+            && (handoff_digest.is_some()
                 || self.validated_raw_enumeration_cursor().is_some()
                 || self.validated_raw_enumeration_page_index().is_some()
                 || self.info.scan_directory_work.iter().any(|d| d.is_bound_to(&self.info)));
-        let handoff_frontier = cross_epoch_checkpoint
-            .then(|| self.validated_scan_frontier().map(clone_cache_value))
-            .flatten();
         let reusable = identity.is_valid()
             && name != DATA_USAGE_ROOT
             && self.info.name == name
@@ -1587,9 +1589,13 @@ impl DataUsageCache {
         self.info.scan_directory_work = directory_work.into_iter().filter(|d| d.is_bound_to(&self.info)).collect();
         let cursor_is_valid = !self.has_scan_position()
             || !self.info.scan_directory_work.is_empty()
-            || self.validated_scan_frontier().is_some()
             || self.info.scan_raw_enumeration_cursor.is_some()
-            || self.info.scan_raw_enumeration_page_index.is_some();
+            || self.info.scan_raw_enumeration_page_index.is_some()
+            || if checking_handoff {
+                handoff_digest.is_some()
+            } else {
+                self.validated_scan_frontier().is_some()
+            };
         if !cursor_is_valid {
             self.info.scan_progress = None;
         }
@@ -1601,13 +1607,12 @@ impl DataUsageCache {
         self.info.tier_registry_generation = Some(identity.tier_registry_generation);
         self.info.scan_identity = Some(identity);
         self.info.snapshot_complete = false;
-        if let Some(frontier) = handoff_frontier
-            && let Ok(digest) = self.coverage_prefix_digest(&frontier)
+        if reusable
+            && let Some(digest) = handoff_digest
             && let Some(receipt) = self.info.scan_coverage_receipt.as_mut()
         {
-            // Migrate a legacy epoch-bound receipt while the old epoch is
-            // still available for validation.  New receipts deliberately do
-            // not bind to the process-local leader epoch.
+            // Reuse the digest computed during handoff validation. Only the
+            // leader epoch and fields outside the digest have changed here.
             receipt.digest = digest;
         }
         // A sweep without a durable position restarts from the first entry,
@@ -1746,24 +1751,34 @@ impl DataUsageCache {
     }
 
     pub(crate) fn validated_scan_frontier(&self) -> Option<&str> {
+        self.validated_scan_frontier_receipt().map(|(frontier, _)| frontier)
+    }
+
+    /// Verify the saved frontier and return the digest to retain at handoff.
+    fn validated_scan_frontier_receipt(&self) -> Option<(&str, [u8; 32])> {
         let receipt = self.info.scan_coverage_receipt.as_ref()?;
         let checkpoint = self.info.scan_checkpoint.as_ref()?;
-        (self.info.scan_progress.is_some()
-            && self.info.scan_identity.is_some_and(|identity| identity.is_valid())
-            && self.info.source.is_some()
-            && receipt.through.len() <= 16 * 1024
-            && checkpoint.version == DATA_USAGE_SCAN_CHECKPOINT_VERSION
-            && checkpoint.resume_after == receipt.through
-            && self.info.scan_resume_after.as_deref() == Some(receipt.through.as_str())
-            && receipt
-                .through
+        let through = receipt.through.as_str();
+        if self.info.scan_progress.is_none()
+            || self.info.scan_identity.is_none_or(|identity| !identity.is_valid())
+            || self.info.source.is_none()
+            || through.len() > 16 * 1024
+            || checkpoint.version != DATA_USAGE_SCAN_CHECKPOINT_VERSION
+            || checkpoint.resume_after != through
+            || self.info.scan_resume_after.as_deref() != Some(through)
+            || through
                 .strip_prefix(&self.info.name)
-                .is_some_and(|suffix| suffix.starts_with('/'))
-            && self.find(&receipt.through).is_some()
-            && (self.coverage_prefix_digest(&receipt.through).ok() == Some(receipt.digest)
-                || self.v2_coverage_prefix_digest(&receipt.through).ok() == Some(receipt.digest)
-                || self.legacy_coverage_prefix_digest(&receipt.through).ok() == Some(receipt.digest)))
-        .then_some(receipt.through.as_str())
+                .is_none_or(|suffix| !suffix.starts_with('/'))
+            || self.find(through).is_none()
+        {
+            return None;
+        }
+        let current = self.coverage_prefix_digest(through).ok();
+        // If a legacy proof validates but cannot be migrated, retain its bytes.
+        (current == Some(receipt.digest)
+            || self.v2_coverage_prefix_digest(through).ok() == Some(receipt.digest)
+            || self.legacy_coverage_prefix_digest(through).ok() == Some(receipt.digest))
+        .then_some((through, current.unwrap_or(receipt.digest)))
     }
 
     pub(crate) fn validated_raw_enumeration_cursor(&self) -> Option<&DataUsageRawEnumerationCursor> {
