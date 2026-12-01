@@ -73,10 +73,10 @@ FULL_TRIGGER_PATTERNS = (
 # of `fuzz/Cargo.toml` must remain represented here.
 TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "archive_extract": ("crates/utils/**",),
-    "bucket_validation": ("crates/ecstore/**", "crates/utils/**"),
+    "bucket_validation": ("crates/ecstore/**", "crates/utils/**", "rustfs/src/vector/**"),
     "fuzz_bitrot_framing": ("crates/ecstore/**", "crates/utils/**"),
     "fuzz_filemeta_decode": ("crates/filemeta/**", "crates/utils/**"),
-    "fuzz_iam_policy_eval": ("crates/policy/**", "crates/security-governance/**"),
+    "fuzz_iam_policy_eval": ("crates/policy/**", "crates/security-governance/**", "rustfs/src/vector/**"),
     "fuzz_kms_envelope": ("crates/kms/**", "crates/rio/**", "crates/sse/**", "crates/utils/**"),
     "fuzz_s3_select_sql": ("crates/s3select-api/**", "crates/s3select-query/**"),
     "fuzz_s3_sigv4_and_xml": (
@@ -90,7 +90,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "local_metadata": ("crates/filemeta/**", "crates/utils/**"),
     "notify_xml": ("crates/notify/**",),
     "path_containment": ("crates/ecstore/**", "crates/utils/**"),
-    "policy_ingress": ("crates/policy/**", "crates/security-governance/**"),
+    "policy_ingress": ("crates/policy/**", "crates/security-governance/**", "rustfs/src/vector/**"),
     "sigv4_request": ("crates/signer/**", "crates/utils/**", "rustfs/src/auth.rs"),
 }
 
@@ -456,6 +456,21 @@ class SelectTargetsTests(unittest.TestCase):
             if isinstance(dep, dict) and isinstance(dep.get("path"), str) and dep["path"].startswith("../crates/"):
                 expected = f"{dep['path'].removeprefix('../')}/**"
                 self.assertIn(expected, all_rule_paths)
+
+    def test_vector_paths_select_bucket_and_policy_targets(self) -> None:
+        registered = list(ALL_TARGETS)
+        selection = select_from_changed_files(
+            event_name="pull_request",
+            mode="smoke",
+            max_total_time=60,
+            registered=registered,
+            changed_files=["rustfs/src/vector/access_core.rs"],
+        )
+        self.assertTrue(selection["applicable"])
+        self.assertEqual(
+            selection["targets"],
+            ["bucket_validation", "fuzz_iam_policy_eval", "policy_ingress"],
+        )
 
 
 def main(argv: list[str]) -> int:

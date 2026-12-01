@@ -72,6 +72,7 @@ members = [
     "crates/io-metrics", # I/O metrics collection for performance analysis
     "crates/io-core", # Buffered Bytes, mmap-then-copy, and aligned pread I/O helpers
     "crates/zip", # ZIP file handling and compression
+    "crates/paste-compat", # Maintained pastey shim for dependencies requiring paste 1.x
     "crates/zstd-compat", # Fixed codec for dependencies requiring zstd 0.13
 ]
 exclude = [
@@ -487,10 +488,9 @@ strip = "none"
 metrics = { path = "crates/metrics-compat" }
 # Remove after Hyper releases HTTP/2 Expect support (hyperium/hyper#4217).
 hyper = { path = "vendor/hyper" }
-lance-bitpacking = { git = "https://github.com/GatewayJ/lance", rev = "35a95d99a1f413d9cad0427837ee6939974a1570" }
 # Remove once async-nats can use a published nkeys release with ed25519-dalek 3 (RUSTSEC-2026-0620).
 nkeys = { path = "vendor/nkeys" }
 # Remove after openidconnect releases an rsa >= 0.10 build (ramosbugs/openidconnect-rs#140).
 openidconnect = { path = "vendor/openidconnect" }
-simba = { git = "https://github.com/GatewayJ/simba", rev = "e2dbec306b6f30593d105c4410582a77196fda37" }
+paste = { path = "crates/paste-compat" }
 zstd = { path = "crates/zstd-compat" }

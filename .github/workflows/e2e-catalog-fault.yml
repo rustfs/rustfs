@@ -13,10 +13,13 @@ concurrency:
 jobs:
   catalog-fault:
     name: Native Catalog fault tests
-    # The library test worker includes Lance and the RustFS test dependencies;
-    # its workspace test artifacts exceed the hosted runner disk budget.
-    runs-on: sm-standard-4
-    timeout-minutes: 180
+    # GitHub-hosted VM: D07 owned_linux_block_devices.rs requires loop devices
+    # and mount namespaces (`unshare --mount`, `losetup`, `mount`), which ARC
+    # container pods (`sm-standard-4`) reject. Reclaiming preinstalled SDK space
+    # keeps the Lance/RustFS worker build within the VM disk budget, and 240m
+    # covers the 212m serial nextest slow-timeout envelope across 900s scenarios.
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       NO_PROXY: 127.0.0.1,localhost,::1
@@ -24,6 +27,11 @@ jobs:
       HTTPS_PROXY: ""
       ALL_PROXY: ""
     steps:
+      - name: Reclaim hosted runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
@@ -33,7 +41,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-catalog-worker-selfhosted
+          cache-shared-key: ci-catalog-worker-hosted
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           install-build-packaging-tools: 'false'
 
