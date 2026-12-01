@@ -420,9 +420,13 @@ pub async fn select_capacity_refresh_disks(
 }
 
 #[hotpath::measure]
-pub async fn refresh_capacity_with_scope(disks: Vec<CapacityDiskRef>, dirty_subset: bool) -> Result<CapacityUpdate, String> {
+pub async fn refresh_capacity_with_scope(
+    disks: impl AsRef<[CapacityDiskRef]>,
+    dirty_subset: bool,
+) -> Result<CapacityUpdate, String> {
+    let disks = disks.as_ref();
     let scan_started_at = Instant::now();
-    let report = calculate_data_dir_used_capacity_report(&disks)
+    let report = calculate_data_dir_used_capacity_report(disks)
         .await
         .map_err(|e| e.to_string())?;
 
