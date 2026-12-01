@@ -839,8 +839,10 @@ async fn test_bucket_tags_opa_contract() -> TestResult {
         .version_id(version)
         .send()
         .await?;
+    assert_eq!(read.tag_count(), Some(1));
     assert_eq!(read.body.collect().await?.into_bytes().as_ref(), b"report");
     opa.expect_bucket_tags("s3:GetObjectVersion", source, Some("finance")).await?;
+    opa.expect_versioned_tag_permission(source, "report", version).await?;
     let head = client
         .head_object()
         .bucket(source)
