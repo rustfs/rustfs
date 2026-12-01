@@ -413,7 +413,11 @@ async fn scoped_ack_publication_stale_root_cas_keeps_dirty_after_bucket_save() {
 #[tokio::test]
 #[serial]
 async fn scoped_ack_publication_cannot_transfer_proof_between_real_scan_results() {
-    let (_directory, store) = candidate_store().await;
+    assert!(dirty_buckets_after_mismatched_root_proof().await > 0);
+}
+
+async fn dirty_buckets_after_mismatched_root_proof() -> usize {
+    let (directory, store) = candidate_store().await;
     let (first_scan, first_candidate) = complete_candidate(&store, PROOF_CYCLE).await;
     let (second_scan, second_candidate) = complete_candidate(&store, PROOF_CYCLE).await;
     assert_eq!(first_candidate.scanner_epoch, second_candidate.scanner_epoch);
@@ -437,6 +441,11 @@ async fn scoped_ack_publication_cannot_transfer_proof_between_real_scan_results(
     );
 
     crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+    drop(store);
+    let fixture_path = directory.path().to_path_buf();
+    directory.close().expect("remove mismatched root fixture");
+    assert!(!fixture_path.exists());
+    dirty.len()
 }
 
 #[tokio::test]
@@ -883,9 +892,7 @@ async fn usage_companion_write_failure_retains_dirty_responsibility() {
     println!("usage_cleanup: {}", serde_json::json!({"case_id": "USAGE-13", "status": "PASS"}));
 }
 
-#[tokio::test]
-#[serial]
-async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source() {
+async fn all_source_ack_publication_evidence() -> serde_json::Value {
     crate::scanner_io::clear_dirty_usage_buckets_for_tests();
     let (directory, store) = setup_scanner_cycle_store_with_pool_count(false, 2).await;
     store
@@ -915,6 +922,8 @@ async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source()
         .usage_certification
         .expect("fresh bucket certificate");
     let fresh_bytes = serde_json::to_vec(&fresh).expect("exact all-source root");
+    assert!(read_root(&store).await.0.is_none());
+    assert!(crate::scanner_io::dirty_usage_buckets_pending());
     let publication = publish_candidate(&store, &fresh_scan, fresh, None).await;
     assert_eq!(publication.outcome(), DataUsagePersistOutcome::Saved);
     assert_eq!(read_root(&store).await.0.as_deref(), Some(fresh_bytes.as_slice()));
@@ -972,8 +981,10 @@ async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source()
         Some(fresh_certificate),
         "mixed sources must retain the old certificate"
     );
+    let pending_bytes = serde_json::to_vec(&candidate).expect("exact non-fresh root");
     let publication = publish_candidate(&store, &scan, candidate, None).await;
     assert_eq!(publication.outcome(), DataUsagePersistOutcome::Saved);
+    assert_eq!(read_root(&store).await.0.as_deref(), Some(pending_bytes.as_slice()));
     let (_, pending, remote) = finalize_scanner_cycle_result(scan, publication);
     assert!(pending);
     assert!(remote.is_empty());
@@ -992,6 +1003,13 @@ async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source()
     let fixture_path = directory.path().to_path_buf();
     directory.close().expect("remove all-source acknowledgement fixture");
     assert!(!fixture_path.exists());
+    evidence
+}
+
+#[tokio::test]
+#[serial]
+async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source() {
+    let evidence = all_source_ack_publication_evidence().await;
     println!(
         "usage_assertion: {}",
         serde_json::json!({

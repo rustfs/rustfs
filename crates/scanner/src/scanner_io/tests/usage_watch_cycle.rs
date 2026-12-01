@@ -229,3 +229,66 @@ async fn changed_watch_during_resume_preserves_an_observation_then_requires_a_fr
         serde_json::json!({"case_id": "USAGE-03", "status": "PASS", "fixture_removed": true})
     );
 }
+
+#[tokio::test]
+#[serial]
+async fn missing_producer_watch_keeps_the_strict_mutation_fallback() {
+    let (dir, store) = setup_local_scanner_store(1, 1).await;
+    clear_dirty_usage_buckets_for_tests();
+    for bucket in [BUCKET, "z-unrelated"] {
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+    }
+    for index in 0..6 {
+        put(&store, BUCKET, &format!("prefix-{index:02}/object"), 16).await;
+    }
+    let cohort = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
+    let (_, _, partial) = run(&store, cohort.clone(), 1, Some(2)).await;
+    assert!(partial.has_scan_position());
+    let proof = partial
+        .info
+        .scan_usage_watch
+        .expect("the first checkpoint has a producer watch");
+    assert!(proof.verify_with_store(&store).await);
+    // Retire only the producer token. The coordinator still has its original checkpoint and cohort.
+    assert!(
+        ScannerUsageWatchReleaseGuard::new(Some(store.clone()), vec![proof.clone()])
+            .finish()
+            .await
+    );
+    assert!(!proof.verify_with_store(&store).await);
+    let before = store.scanner_namespace_mutation_generation();
+    put(&store, "z-unrelated", "changed", 32).await;
+    let after = store.scanner_namespace_mutation_generation();
+    assert!(after > before);
+    record_dirty_usage_bucket(BUCKET);
+    let generation = dirty_usage_buckets_for_tests()[BUCKET];
+    let (result, _, mixed) = run(&store, cohort.clone(), 2, None).await;
+    assert!(mixed.completed_bucket_observation().is_some());
+    assert!(!mixed.info.snapshot_complete);
+    assert!(!mixed.has_scan_position());
+    assert!(result.usage_watch_proofs().iter().all(|proof| proof.bucket != BUCKET));
+    assert!(!result.has_dirty_usage_to_acknowledge());
+    assert_eq!(dirty_usage_buckets_for_tests()[BUCKET], generation);
+    let (_, _, fresh) = run(&store, cohort, 3, None).await;
+    let counts = fresh
+        .checked_flatten_complete_scope(BUCKET)
+        .expect("subsequent complete fresh scan");
+    assert_eq!((counts.objects, counts.size), (6, 96));
+    let evidence = serde_json::json!({
+        "starting_owners": proof.peers.len(), "unrelated_mutation_generation": [before, after],
+        "retained_dirty_generation": generation, "fresh_objects": counts.objects, "fresh_bytes": counts.size,
+    });
+    clear_dirty_usage_buckets_for_tests();
+    drop(store);
+    let path = dir.path().to_path_buf();
+    dir.close().expect("remove missing-watch fixture");
+    assert!(!path.exists());
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-12","assertion_id":"USAGE-12-A01","status":"PASS","evidence":evidence})
+    );
+    println!(
+        "usage_cleanup: {}",
+        serde_json::json!({"case_id":"USAGE-12","status":"PASS","fixture_removed":true})
+    );
+}
