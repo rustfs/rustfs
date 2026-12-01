@@ -158,6 +158,24 @@ setup = 'ecstore-base-stack'
 filter = 'package(rustfs) & (test(/^admin::handlers::table_catalog::tests::/) | test(/^table_catalog::store::tests::/) | test(=app::object::get::tests::execute_get_object_resumes_from_relocated_pool_without_splicing_body) | test(=startup_services::tests::managed_lance_ecstore_catalog_commits_exact_files))'
 setup = 'ecstore-base-stack'
 
+# These real-store regressions compose deep storage futures on Linux test threads.
+[[profile.default.scripts]]
+filter = """
+(package(rustfs) & (
+    test(=table_catalog::tests::prepared_commit::catalog_vector_empty_delete_rejects_namespace_without_parent)
+    | test(=table_catalog::store::directory_index::tests::directory_index_real_backend_requires_authoritative_eof_before_ready)
+    | test(=app::object::get::tests::get_object_resume_reopen_rejects_a_replaced_object_version)
+    | test(=app::delete_objects_stat_gating_test::delete_all_exact_object_preserves_a_retained_child_key)
+    | test(=app::object::delete::tests::durable_quota_reclaims_overwrites_and_deleted_bytes)
+))
+| (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test) & test(=serial_tests::test_exact_null_heal_with_current_and_historical_markers))
+| (package(rustfs-iam) & (
+    test(=store::object::tests::service_account_conditional_delete_preserves_replacement_account_and_policy)
+    | test(=store::object::tests::service_account_owner_delete_mismatch_emits_no_notification_and_admin_cleans_corrupt_record)
+))
+"""
+setup = 'ecstore-base-stack'
+
 [[profile.default.scripts]]
 filter = 'binary(lifecycle_integration_test) | (package(rustfs) & test(/^app::lifecycle_transition_api_test::/))'
 setup = 'lifecycle-large-stack'
@@ -501,6 +519,24 @@ setup = 'ecstore-base-stack'
 
 [[profile.ci.scripts]]
 filter = 'package(rustfs) & (test(/^admin::handlers::table_catalog::tests::/) | test(/^table_catalog::store::tests::/) | test(=app::object::get::tests::execute_get_object_resumes_from_relocated_pool_without_splicing_body) | test(=startup_services::tests::managed_lance_ecstore_catalog_commits_exact_files))'
+setup = 'ecstore-base-stack'
+
+# These real-store regressions compose deep storage futures on Linux test threads.
+[[profile.ci.scripts]]
+filter = """
+(package(rustfs) & (
+    test(=table_catalog::tests::prepared_commit::catalog_vector_empty_delete_rejects_namespace_without_parent)
+    | test(=table_catalog::store::directory_index::tests::directory_index_real_backend_requires_authoritative_eof_before_ready)
+    | test(=app::object::get::tests::get_object_resume_reopen_rejects_a_replaced_object_version)
+    | test(=app::delete_objects_stat_gating_test::delete_all_exact_object_preserves_a_retained_child_key)
+    | test(=app::object::delete::tests::durable_quota_reclaims_overwrites_and_deleted_bytes)
+))
+| (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test) & test(=serial_tests::test_exact_null_heal_with_current_and_historical_markers))
+| (package(rustfs-iam) & (
+    test(=store::object::tests::service_account_conditional_delete_preserves_replacement_account_and_policy)
+    | test(=store::object::tests::service_account_owner_delete_mismatch_emits_no_notification_and_admin_cleans_corrupt_record)
+))
+"""
 setup = 'ecstore-base-stack'
 
 [[profile.ci.scripts]]
