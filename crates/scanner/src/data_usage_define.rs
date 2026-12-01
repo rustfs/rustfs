@@ -628,6 +628,19 @@ pub(crate) struct DataUsageDurableProgress {
     active_source: Option<String>,
 }
 
+fn directory_progress_for<'a, T>(
+    progress: &'a [T],
+    parent: &'a str,
+    path: impl Fn(&T) -> &str + 'a,
+) -> impl Iterator<Item = &'a T> {
+    let start = if progress.len() > 1 {
+        progress.partition_point(|entry| path(entry) < parent)
+    } else {
+        0
+    };
+    progress[start..].iter().take_while(move |entry| path(entry) == parent)
+}
+
 impl DataUsageDurableProgress {
     fn source_frontier(&self, source: Option<&str>) -> Option<&str> {
         if source == self.active_source.as_deref() {
@@ -638,12 +651,20 @@ impl DataUsageDurableProgress {
     }
 
     fn covers_on(&self, source: Option<&str>, path: &str) -> bool {
-        self.source_frontier(source)
+        if self
+            .source_frontier(source)
             .is_some_and(|frontier| scan_frontier_covers_path(path, frontier))
-            || self
-                .compacted
-                .iter()
-                .any(|done| Some(done.physical.endpoint.as_str()) == source && done.covers(path))
+        {
+            return true;
+        }
+        let covers = |done: &crate::scanner_folder::DirectoryProgress| {
+            Some(done.physical.endpoint.as_str()) == source && done.covers(path)
+        };
+        if self.compacted.len() <= 1 {
+            return self.compacted.iter().any(covers);
+        }
+        path.match_indices('/')
+            .any(|(separator, _)| directory_progress_for(&self.compacted, &path[..separator], |entry| &entry.parent).any(covers))
     }
 
     pub(crate) fn advanced_from(&self, previous: &Self) -> bool {
@@ -679,10 +700,10 @@ impl DataUsageDurableProgress {
             // Legacy raw-name pages are local to their writer. The physical
             // root position must still exist for that writer across rotation.
             if !previous.raw.is_empty()
-                && !previous.listings.iter().any(|before| {
-                    before.parent == self.bucket
-                        && Some(before.physical.endpoint.as_str()) == old
-                        && self.listings.iter().any(|after| after.extends(before))
+                && !directory_progress_for(&previous.listings, &self.bucket, |entry| &entry.parent).any(|before| {
+                    Some(before.physical.endpoint.as_str()) == old
+                        && directory_progress_for(&self.listings, &before.parent, |entry| &entry.parent)
+                            .any(|after| after.extends(before))
                 })
             {
                 return false;
@@ -701,14 +722,14 @@ impl DataUsageDurableProgress {
                 });
         }
         for before in &previous.listings {
-            if !self.listings.iter().any(|after| after.extends(before))
+            if !directory_progress_for(&self.listings, &before.parent, |entry| &entry.parent).any(|after| after.extends(before))
                 && !self.covers_on(Some(&before.physical.endpoint), &before.parent)
             {
                 return false;
             }
         }
         for before in &previous.compacted {
-            if !self.compacted.iter().any(|after| after.extends(before))
+            if !directory_progress_for(&self.compacted, &before.parent, |entry| &entry.parent).any(|after| after.extends(before))
                 && !self.covers_on(Some(&before.physical.endpoint), &before.parent)
             {
                 return false;
@@ -716,10 +737,14 @@ impl DataUsageDurableProgress {
         }
         advanced
             || self.listings.iter().any(|after| {
-                Some(after.physical.endpoint.as_str()) == active && !previous.listings.iter().any(|before| before.extends(after))
+                Some(after.physical.endpoint.as_str()) == active
+                    && !directory_progress_for(&previous.listings, &after.parent, |entry| &entry.parent)
+                        .any(|before| before.extends(after))
             })
             || self.compacted.iter().any(|after| {
-                Some(after.physical.endpoint.as_str()) == active && !previous.compacted.iter().any(|before| before.extends(after))
+                Some(after.physical.endpoint.as_str()) == active
+                    && !directory_progress_for(&previous.compacted, &after.parent, |entry| &entry.parent)
+                        .any(|before| before.extends(after))
             })
     }
 }
@@ -1367,6 +1392,11 @@ impl DataUsageCache {
             let (listing, aggregate) = directory.scheduling_progress(&self.info);
             listings.extend(listing);
             compacted.extend(aggregate);
+        }
+        // Cache readers can restore receipts in a different order from the producer.
+        if self.info.scan_directory_work.len() > 1 {
+            listings.sort_unstable_by(|left, right| left.parent.cmp(&right.parent));
+            compacted.sort_unstable_by(|left, right| left.parent.cmp(&right.parent));
         }
         DataUsageDurableProgress {
             bucket: self.info.name.clone(),
