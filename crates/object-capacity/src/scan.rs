@@ -14,7 +14,7 @@
 
 use super::capacity_manager::{
     CapacityUpdate, DiskCapacityUpdate, HybridCapacityManager, get_enable_dynamic_timeout, get_follow_symlinks,
-    get_max_files_threshold, get_max_timeout, get_min_timeout, get_sample_rate, get_stat_timeout,
+    get_max_files_threshold, get_max_timeout, get_min_timeout, get_sample_rate, get_stat_timeout, get_use_mount_usage,
 };
 use super::types::{CapacityDiskRef, CapacityScanResult, CapacityScanSummary};
 use crate::capacity_scope::CapacityScopeDisk;
@@ -421,8 +421,8 @@ pub async fn refresh_capacity_with_scope(disks: Vec<CapacityDiskRef>, dirty_subs
 
 /// Scan the provided local disk roots and return a summarized used-capacity result.
 ///
-/// This is primarily intended for benchmarks and operational tooling that need to exercise
-/// the same scan path as admin capacity queries without going through the full admin stack.
+/// This is intended for benchmarks and operational tooling that need the same scan path
+/// as background capacity refreshes. Direct filesystem readings do not count files.
 pub async fn scan_used_capacity_disks(
     disks: &[CapacityDiskRef],
 ) -> Result<CapacityScanSummary, Box<dyn std::error::Error + Send + Sync>> {
@@ -551,6 +551,7 @@ struct ScanLimits {
     sample_rate: usize,
     enable_dynamic_timeout: bool,
     follow_symlinks: bool,
+    use_mount_usage: bool,
 }
 
 impl ScanLimits {
@@ -580,14 +581,13 @@ impl ScanLimits {
             sample_rate: effective_sample_rate,
             enable_dynamic_timeout: get_enable_dynamic_timeout(),
             follow_symlinks: get_follow_symlinks(),
+            use_mount_usage: get_use_mount_usage(),
         }
     }
 }
 
-/// Filesystem-level used bytes for `path`, only when `path` is a dedicated
-/// mount point. On a shared filesystem (several logical disks per filesystem,
-/// common in dev deployments) statvfs counts unrelated data and would badly
-/// overcount, so `None` is returned and callers keep scan-based estimates.
+/// Filesystem usage at a device boundary. This check cannot establish sole
+/// ownership or distinguish a whole filesystem from a cross-device bind mount.
 fn mount_point_used_bytes(path: &Path) -> Option<u64> {
     let parent = path.parent()?;
     let dedicated = !rustfs_utils::os::same_disk(path.to_str()?, parent.to_str()?).ok()?;
@@ -734,6 +734,13 @@ async fn get_dir_size_async(path: &Path) -> Result<CapacityScanResult, std::io::
 }
 
 fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -> Result<CapacityScanResult, std::io::Error> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "capacity scan cancelled before starting",
+        ));
+    }
+
     let ScanLimits {
         max_files_threshold,
         base_timeout,
@@ -742,6 +749,7 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
         sample_rate: effective_sample_rate,
         enable_dynamic_timeout,
         follow_symlinks,
+        use_mount_usage,
     } = *limits;
     {
         if !path.exists() {
@@ -762,6 +770,25 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
         let path = resolved_root.as_path();
 
         let start_time = Instant::now();
+        if use_mount_usage
+            && !follow_symlinks
+            && let Some(used_bytes) = mount_point_used_bytes(path)
+        {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "capacity scan cancelled while reading mount usage",
+                ));
+            }
+            record_capacity_scan_mode("mount_usage");
+            return Ok(CapacityScanResult {
+                used_bytes,
+                is_estimated: true,
+                scan_duration: start_time.elapsed(),
+                ..Default::default()
+            });
+        }
+
         let mut exact_prefix_bytes = 0u64;
         let mut overflow_sampled_bytes = 0u64;
         let mut file_count = 0usize;
@@ -1220,6 +1247,7 @@ mod tests {
             sample_rate: 3,
             enable_dynamic_timeout: false,
             follow_symlinks: false,
+            use_mount_usage: false,
         };
 
         let result =
@@ -1425,11 +1453,37 @@ mod tests {
     }
 
     #[test]
-    fn test_mount_point_used_bytes_rejects_shared_filesystem_path() {
-        // A tempdir lives on the same filesystem as its parent, so statvfs
-        // must not be trusted as a per-disk proxy there.
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        assert_eq!(mount_point_used_bytes(temp_dir.path()), None);
+    fn test_mount_usage_keeps_directory_scan_on_shared_filesystem() {
+        let temp_dir = tempfile::TempDir::new().expect("create shared-filesystem scan root");
+        std::fs::write(temp_dir.path().join("object"), b"object bytes").expect("write object fixture");
+        let limits = ScanLimits {
+            use_mount_usage: true,
+            ..tight_limits(Duration::from_secs(60))
+        };
+        let scan = scan_dir_blocking(temp_dir.path(), &limits, &AtomicBool::new(false)).expect("scan shared directory");
+        assert_eq!(scan.used_bytes, 12);
+        assert_eq!(scan.file_count, 1);
+        assert!(!scan.is_estimated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_mount_usage_completes_without_walk_budget() {
+        // A separate procfs mount provides a device boundary without a writable
+        // fixture or mount privileges. Some minimal chroots have no procfs.
+        if !matches!(rustfs_utils::os::same_disk("/proc", "/"), Ok(false)) {
+            return;
+        }
+        let limits = ScanLimits {
+            use_mount_usage: true,
+            ..tight_limits(Duration::ZERO)
+        };
+        let scan = scan_dir_blocking(Path::new("/proc"), &limits, &AtomicBool::new(false)).expect("read usage at a mount root");
+        assert!(scan.is_estimated);
+        assert!(!scan.timed_out);
+        assert!(!scan.metadata_incomplete);
+        assert_eq!(scan.file_count, 0);
+        assert_eq!(scan.metadata_reads, 0);
     }
 
     #[test]
@@ -1452,6 +1506,7 @@ mod tests {
             sample_rate: 1,
             enable_dynamic_timeout: false,
             follow_symlinks: false,
+            use_mount_usage: false,
         }
     }
 

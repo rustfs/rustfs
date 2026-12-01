@@ -288,6 +288,7 @@ get_capacity_manager()
 | `RUSTFS_CAPACITY_FAST_UPDATE_THRESHOLD` | `120s` | 缓存超过该年龄后才考虑快速刷新 |
 | `RUSTFS_CAPACITY_MAX_FILES_THRESHOLD` | `200000` | 精确统计文件数阈值 |
 | `RUSTFS_CAPACITY_STAT_TIMEOUT` | `3s` | 基础扫描超时 |
+| `RUSTFS_CAPACITY_USE_MOUNT_USAGE` | `false` | 在独占磁盘挂载点读取文件系统已用空间 |
 | `RUSTFS_CAPACITY_SAMPLE_RATE` | `200` | overflow 文件采样间隔 |
 | `RUSTFS_CAPACITY_METRICS_INTERVAL` | `600s` | runtime summary 打点间隔 |
 | `RUSTFS_CAPACITY_FOLLOW_SYMLINKS` | `false` | 是否跟随符号链接 |
@@ -295,6 +296,8 @@ get_capacity_manager()
 | `RUSTFS_CAPACITY_MIN_TIMEOUT` | `2s` | 动态超时下界 |
 | `RUSTFS_CAPACITY_MAX_TIMEOUT` | `15s` | 动态超时上界 |
 | `RUSTFS_CAPACITY_STALL_TIMEOUT` | `20s` | 无进展 stall 判定阈值 |
+
+仅当每个符合条件的磁盘路径都是 RustFS 独占且互不相同的文件系统根目录，并且没有数据位于嵌套挂载中时，才启用 `RUSTFS_CAPACITY_USE_MOUNT_USAGE=true`。设备边界无法验证这些条件，子目录 bind mount 尤其需要注意。此模式按文件系统已分配块估算容量，可能包含元数据，也可能与文件长度之和不同，无文件计数。同设备目录、文件系统查询失败或开启符号链接跟随时，仍执行目录扫描。更改设置后需重启 RustFS。
 
 ### 配置缓存注意事项
 

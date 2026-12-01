@@ -288,6 +288,7 @@ The configuration constants are defined in `crates/config/src/constants/capacity
 | `RUSTFS_CAPACITY_FAST_UPDATE_THRESHOLD` | `120s` | Cache age required before fast refresh is considered |
 | `RUSTFS_CAPACITY_MAX_FILES_THRESHOLD` | `200000` | Exact-count file threshold |
 | `RUSTFS_CAPACITY_STAT_TIMEOUT` | `3s` (`60s` with `RUSTFS_DRIVE_TIMEOUT_PROFILE=high_latency`) | Base scan timeout |
+| `RUSTFS_CAPACITY_USE_MOUNT_USAGE` | `false` | Use filesystem-reported used space on dedicated drive mounts |
 | `RUSTFS_CAPACITY_SAMPLE_RATE` | `200` | Overflow-file sampling interval |
 | `RUSTFS_CAPACITY_METRICS_INTERVAL` | `600s` | Runtime summary emission interval |
 | `RUSTFS_CAPACITY_FOLLOW_SYMLINKS` | `false` | Whether to follow symlinks |
@@ -295,6 +296,8 @@ The configuration constants are defined in `crates/config/src/constants/capacity
 | `RUSTFS_CAPACITY_MIN_TIMEOUT` | `2s` | Dynamic-timeout lower bound |
 | `RUSTFS_CAPACITY_MAX_TIMEOUT` | `15s` (`60s` with `RUSTFS_DRIVE_TIMEOUT_PROFILE=high_latency`) | Dynamic-timeout upper bound |
 | `RUSTFS_CAPACITY_STALL_TIMEOUT` | `20s` | Stall-detection threshold |
+
+Enable `RUSTFS_CAPACITY_USE_MOUNT_USAGE=true` when each eligible drive path is the root of a distinct filesystem used exclusively by RustFS, with no data on nested mounts. A device boundary alone cannot verify these conditions, especially for bind mounts of subdirectories. The reading is an estimate from allocated filesystem blocks, which can include metadata and can differ from the sum of file lengths. This mode does not count files. Same-device directories, failed filesystem probes, and configurations that follow symlinks use the directory scan. Restart RustFS after changing this setting.
 
 Explicit `RUSTFS_CAPACITY_STAT_TIMEOUT` and `RUSTFS_CAPACITY_MAX_TIMEOUT` values
 take precedence over the drive-timeout profile.
