@@ -4528,8 +4528,15 @@ dependencies = [
 [[package]]
 name = "metrics"
 version = "0.24.6"
+dependencies = [
+ "metrics 0.25.0",
+]
+
+[[package]]
+name = "metrics"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
+checksum = "ddbb68b0f5966fd46a635378ab73f7b65b2023f4e8b2d9cb85bc4c2cc186b395"
 dependencies = [
  "portable-atomic",
  "rapidhash",
@@ -6262,7 +6269,7 @@ name = "rustfs-common"
 version = "1.0.8"
 dependencies = [
  "arc-swap",
- "metrics",
+ "metrics 0.25.0",
  "smallvec",
  "thiserror",
  "tokio",
@@ -6367,7 +6374,7 @@ dependencies = [
  "libc",
  "md-5",
  "memmap2",
- "metrics",
+ "metrics 0.25.0",
  "moka",
  "num_cpus",
  "opentelemetry",
@@ -6581,7 +6588,7 @@ dependencies = [
 name = "rustfs-io-metrics"
 version = "1.0.8"
 dependencies = [
- "metrics",
+ "metrics 0.25.0",
  "num_cpus",
  "rustfs-s3-ops",
  "sysinfo",
@@ -6602,7 +6609,7 @@ dependencies = [
  "hmac 0.13.0",
  "indexmap",
  "kafka-protocol",
- "metrics",
+ "metrics 0.24.6",
  "pbkdf2 0.13.0",
  "rand 0.10.4",
  "rustls",
@@ -6625,7 +6632,7 @@ dependencies = [
  "bytes",
  "hmac 0.13.0",
  "kafka-protocol",
- "metrics",
+ "metrics 0.24.6",
  "pbkdf2 0.13.0",
  "rand 0.10.4",
  "rustfs-kafka",
@@ -6656,7 +6663,7 @@ dependencies = [
  "hotpath",
  "jiff 1.0.3",
  "md-5",
- "metrics",
+ "metrics 0.25.0",
  "moka",
  "rand 0.10.4",
  "rustfs-s3-types",
@@ -6682,7 +6689,7 @@ version = "1.0.8"
 dependencies = [
  "async-trait",
  "hotpath",
- "metrics",
+ "metrics 0.25.0",
  "rustfs-config",
  "rustfs-gateway-types",
  "rustfs-replication",
@@ -6743,7 +6750,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "hotpath",
  "jiff 1.0.3",
- "metrics",
+ "metrics 0.25.0",
  "percent-encoding",
  "quick-xml 0.42.0",
  "rayon",
@@ -6975,7 +6982,7 @@ dependencies = [
  "lz4",
  "lz4_flex",
  "memchr",
- "metrics",
+ "metrics 0.25.0",
  "parking_lot 0.13.0",
  "rustfs-common",
  "rustfs-ecstore",
@@ -7017,7 +7024,7 @@ name = "rustfs-scanner-metrics"
 version = "1.0.8"
 dependencies = [
  "jiff 1.0.3",
- "metrics",
+ "metrics 0.25.0",
  "rmp-serde",
  "rustfs-heal-contracts",
  "serde",
@@ -7095,7 +7102,7 @@ dependencies = [
  "jiff 1.0.3",
  "lapin",
  "libc",
- "metrics",
+ "metrics 0.25.0",
  "mysql_async",
  "parking_lot 0.13.0",
  "pulsar",
@@ -7133,7 +7140,7 @@ name = "rustfs-tls-runtime"
 version = "1.0.8"
 dependencies = [
  "arc-swap",
- "metrics",
+ "metrics 0.25.0",
  "rustfs-common",
  "rustfs-config",
  "rustls",

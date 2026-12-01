@@ -42,6 +42,7 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 [patch.crates-io]
 hyper = { path = "../vendor/hyper" }
+metrics = { path = "../crates/metrics-compat" }
 nkeys = { path = "../vendor/nkeys" }
 
 [profile.dev]

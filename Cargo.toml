@@ -40,6 +40,7 @@ members = [
     "crates/lock", # Distributed locking implementation
     "crates/log-analyzer", # Offline log fault-analysis core (rustfs diagnose)
     "crates/madmin", # Management dashboard and admin API interface
+    "crates/metrics-compat", # Shared recorder for dependencies requiring metrics 0.24
     "crates/notify", # Notification system for events
     "crates/obs", # Observability utilities
     "crates/object-capacity", # Capacity scan and refresh core
@@ -407,9 +408,8 @@ zip = "9.9.0"
 zstd = "0.14.5"
 
 # Observability and Metrics
-# Share the recorder with the metrics 0.24 producers in Kafka and Gateway RDMA.
-metrics = ">=0.24.6, <0.25"
-metrics-util = ">=0.20.4, <0.21"
+metrics = "0.25.0"
+metrics-util = "0.21"
 dial9 = { version = "0.5.9", default-features = false }
 opentelemetry = { version = "0.33.1" }
 opentelemetry-appender-tracing = { version = "0.33.1" }
@@ -484,6 +484,7 @@ strip = "none"
 
 # Pin upstream fixes until compatible crates.io releases are available.
 [patch.crates-io]
+metrics = { path = "crates/metrics-compat" }
 # Remove after Hyper releases HTTP/2 Expect support (hyperium/hyper#4217).
 hyper = { path = "vendor/hyper" }
 lance-bitpacking = { git = "https://github.com/GatewayJ/lance", rev = "35a95d99a1f413d9cad0427837ee6939974a1570" }

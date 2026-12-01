@@ -5261,6 +5261,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c34f04666d835ff5d62e058c3995147c06f42fe86ff053337632bca83e42702d"
 
 [[package]]
+name = "endian-type"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "869b0adbda23651a9c5c0c3d270aac9fcb52e8622a8f2b17e57802d7791962f2"
+
+[[package]]
 name = "enum_dispatch"
 version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8226,8 +8232,17 @@ dependencies = [
 [[package]]
 name = "metrics"
 version = "0.24.6"
+dependencies = [
+ "metrics 0.25.0",
+ "metrics-util 0.21.0",
+ "toml",
+]
+
+[[package]]
+name = "metrics"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
+checksum = "ddbb68b0f5966fd46a635378ab73f7b65b2023f4e8b2d9cb85bc4c2cc186b395"
 dependencies = [
  "portable-atomic",
  "rapidhash",
@@ -8244,14 +8259,35 @@ dependencies = [
  "crossbeam-utils",
  "hashbrown 0.16.1",
  "indexmap 2.14.2",
- "metrics",
+ "metrics 0.24.6",
  "ordered-float 5.5.1",
  "quanta",
- "radix_trie",
+ "radix_trie 0.2.1",
  "rand 0.9.5",
- "rand_xoshiro",
+ "rand_xoshiro 0.7.0",
  "rapidhash",
- "sketches-ddsketch",
+ "sketches-ddsketch 0.3.2",
+]
+
+[[package]]
+name = "metrics-util"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d79fb220b4d9d7f17069360c58dfcefa37cc9d1eb455b340de00551d14139d89"
+dependencies = [
+ "aho-corasick",
+ "crossbeam-utils",
+ "hashbrown 0.17.2",
+ "indexmap 2.14.2",
+ "loom",
+ "metrics 0.25.0",
+ "ordered-float 5.5.1",
+ "quanta",
+ "radix_trie 0.3.1",
+ "rand 0.10.4",
+ "rand_xoshiro 0.8.2",
+ "rapidhash",
+ "sketches-ddsketch 0.4.2",
 ]
 
 [[package]]
@@ -8320,8 +8356,8 @@ dependencies = [
  "ahash",
  "crossbeam-queue",
  "crossbeam-utils",
- "metrics",
- "metrics-util",
+ "metrics 0.24.6",
+ "metrics-util 0.20.4",
  "metrique-core",
  "metrique-writer-core",
  "metrique-writer-macro",
@@ -10734,7 +10770,17 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c069c179fcdc6a2fe24d8d18305cf085fdbd4f922c041943e203685d6a1c58fd"
 dependencies = [
- "endian-type",
+ "endian-type 0.1.2",
+ "nibble_vec",
+]
+
+[[package]]
+name = "radix_trie"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "939e849e30184f1d64b4a650b907c04fe25af8ca0f7aaf6b37952d8f7c21aa70"
+dependencies = [
+ "endian-type 0.2.0",
  "nibble_vec",
 ]
 
@@ -10850,6 +10896,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f703f4665700daf5512dcca5f43afa6af89f09db47fb56be587f80636bda2d41"
 dependencies = [
  "rand_core 0.9.5",
+]
+
+[[package]]
+name = "rand_xoshiro"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "905ba3ffb2d41441ed3382287a8c9d7cde1bdf49c33db808956e9f01ebb13436"
+dependencies = [
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -11575,8 +11630,8 @@ dependencies = [
  "libsystemd",
  "matchit 0.9.2",
  "md-5",
- "metrics",
- "metrics-util",
+ "metrics 0.25.0",
+ "metrics-util 0.21.0",
  "mime_guess",
  "moka",
  "object 0.41.0",
@@ -11708,7 +11763,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "hotpath",
  "jiff 1.0.3",
- "metrics",
+ "metrics 0.25.0",
  "rustfs-config",
  "rustfs-s3-types",
  "rustfs-targets",
@@ -11741,7 +11796,7 @@ name = "rustfs-common"
 version = "1.0.8"
 dependencies = [
  "arc-swap",
- "metrics",
+ "metrics 0.25.0",
  "smallvec",
  "thiserror 2.0.21",
  "tokio",
@@ -11914,8 +11969,8 @@ dependencies = [
  "libc",
  "md-5",
  "memmap2",
- "metrics",
- "metrics-util",
+ "metrics 0.25.0",
+ "metrics-util 0.21.0",
  "moka",
  "num_cpus",
  "opentelemetry",
@@ -12255,7 +12310,7 @@ dependencies = [
  "hotpath",
  "http 1.5.0",
  "jiff 1.0.3",
- "metrics",
+ "metrics 0.25.0",
  "rustfs-common",
  "rustfs-concurrency",
  "rustfs-config",
@@ -12349,7 +12404,7 @@ name = "rustfs-io-core"
 version = "1.0.8"
 dependencies = [
  "bytes",
- "metrics",
+ "metrics 0.25.0",
  "rustfs-io-metrics",
  "thiserror 2.0.21",
  "tokio",
@@ -12361,8 +12416,8 @@ name = "rustfs-io-metrics"
 version = "1.0.8"
 dependencies = [
  "criterion",
- "metrics",
- "metrics-util",
+ "metrics 0.25.0",
+ "metrics-util 0.21.0",
  "num_cpus",
  "rustfs-s3-ops",
  "sysinfo",
@@ -12383,7 +12438,7 @@ dependencies = [
  "hmac 0.13.0",
  "indexmap 2.14.2",
  "kafka-protocol",
- "metrics",
+ "metrics 0.24.6",
  "pbkdf2 0.13.0",
  "rand 0.10.4",
  "rustls",
@@ -12406,7 +12461,7 @@ dependencies = [
  "bytes",
  "hmac 0.13.0",
  "kafka-protocol",
- "metrics",
+ "metrics 0.24.6",
  "pbkdf2 0.13.0",
  "rand 0.10.4",
  "rustfs-kafka",
@@ -12467,8 +12522,8 @@ dependencies = [
  "insta",
  "jiff 1.0.3",
  "md-5",
- "metrics",
- "metrics-util",
+ "metrics 0.25.0",
+ "metrics-util 0.21.0",
  "moka",
  "rand 0.10.4",
  "rcgen",
@@ -12508,8 +12563,8 @@ version = "1.0.8"
 dependencies = [
  "async-trait",
  "hotpath",
- "metrics",
- "metrics-util",
+ "metrics 0.25.0",
+ "metrics-util 0.21.0",
  "proptest",
  "rustfs-config",
  "rustfs-gateway-types",
@@ -12636,7 +12691,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "hotpath",
  "jiff 1.0.3",
- "metrics",
+ "metrics 0.25.0",
  "percent-encoding",
  "quick-xml 0.42.0",
  "rayon",
@@ -12685,8 +12740,8 @@ version = "1.0.8"
 dependencies = [
  "bytes",
  "criterion",
- "metrics",
- "metrics-util",
+ "metrics 0.25.0",
+ "metrics-util 0.21.0",
  "moka",
  "starshard",
  "sysinfo",
@@ -12710,8 +12765,8 @@ dependencies = [
  "jiff 1.0.3",
  "libc",
  "log",
- "metrics",
- "metrics-util",
+ "metrics 0.25.0",
+ "metrics-util 0.21.0",
  "num_cpus",
  "nvml-wrapper",
  "opentelemetry",
@@ -13066,7 +13121,7 @@ dependencies = [
  "lz4",
  "lz4_flex 0.14.2",
  "memchr",
- "metrics",
+ "metrics 0.25.0",
  "parking_lot 0.13.0",
  "rustfs-common",
  "rustfs-ecstore",
@@ -13119,7 +13174,7 @@ dependencies = [
  "hotpath",
  "http 1.5.0",
  "jiff 1.0.3",
- "metrics",
+ "metrics 0.25.0",
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "prost 0.14.6",
@@ -13166,7 +13221,7 @@ name = "rustfs-scanner-metrics"
 version = "1.0.8"
 dependencies = [
  "jiff 1.0.3",
- "metrics",
+ "metrics 0.25.0",
  "rmp-serde",
  "rustfs-heal-contracts",
  "serde",
@@ -13261,7 +13316,7 @@ dependencies = [
  "jiff 1.0.3",
  "lapin",
  "libc",
- "metrics",
+ "metrics 0.25.0",
  "mysql_async",
  "parking_lot 0.13.0",
  "pulsar",
@@ -13318,7 +13373,7 @@ name = "rustfs-tls-runtime"
 version = "1.0.8"
 dependencies = [
  "arc-swap",
- "metrics",
+ "metrics 0.25.0",
  "rcgen",
  "rustfs-common",
  "rustfs-config",
@@ -13361,7 +13416,7 @@ dependencies = [
  "hotpath",
  "http 1.5.0",
  "ipnetwork",
- "metrics",
+ "metrics 0.25.0",
  "moka",
  "regex",
  "reqwest 0.13.5",
@@ -14352,6 +14407,12 @@ name = "sketches-ddsketch"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "45f82fa313d625dd72aaa65ec0c9f8c95407add0510c1bef3c18ea7257ec34ce"
+
+[[package]]
+name = "sketches-ddsketch"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e53e2f8d4e9c692f23a90208fad6a64862f413e286d533f1f649f160e2d5caee"
 
 [[package]]
 name = "slab"
