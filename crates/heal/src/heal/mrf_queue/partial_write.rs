@@ -36,6 +36,7 @@ const MAX_UNVERIFIED_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 const MRF_RETIREMENT_PROOF_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 const MRF_HELD_ABSENCE_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const MRF_IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+const MRF_DISPATCH_IDENTITY_START_BUDGET: Duration = Duration::from_secs(1);
 
 pub(super) type BucketGeneration = (Arc<str>, Uuid);
 
@@ -1056,15 +1057,17 @@ impl PartialWrites {
             return lifecycle_changed;
         }
         let in_flight = manager.try_in_flight_durable_mrf_anchors();
-        for key in ready {
-            let Some(entry) = self.entries.get_mut(&key) else {
+        let identity_cutoff = Instant::now() + MRF_DISPATCH_IDENTITY_START_BUDGET;
+        let mut observed_buckets = HashMap::new();
+        for key in &ready {
+            let Some(entry) = self.entries.get_mut(key) else {
                 continue;
             };
-            entry.next_attempt = Instant::now() + config.admission_backoff;
             if entry.attempt_in_flight
                 && let Some(in_flight) = in_flight.as_ref()
             {
                 if entry.anchor.as_ref().is_some_and(|anchor| in_flight.contains(anchor)) {
+                    entry.next_attempt = Instant::now() + config.admission_backoff;
                     continue;
                 }
                 // A terminal attempt without proof remains owned by the journal.
@@ -1072,10 +1075,26 @@ impl PartialWrites {
                 entry.defer_unverified_attempt(Instant::now(), config.admission_backoff);
                 continue;
             }
-            // The bucket can be deleted and recreated while an obligation is
-            // parked, so every dispatch must compare against a fresh identity.
-            if let Ok(Some(anchor)) = manager.durable_mrf_repair_anchor(&entry.intent).await {
-                entry.anchor = Some(anchor.clone());
+            // The observation belongs to this batch. The storage repair
+            // still acquires its own fence for the expected incarnation.
+            let observed = if let Some(purge) = entry.intent.delete_marker_purge.as_ref() {
+                Some(purge.bucket_incarnation_id)
+            } else {
+                let bucket = key.identity.bucket.as_ref();
+                match observed_buckets.entry(bucket) {
+                    Entry::Occupied(observation) => *observation.get(),
+                    Entry::Vacant(observation) => {
+                        if Instant::now() >= identity_cutoff {
+                            // Leave unexamined work due in the rotated retry queue.
+                            continue;
+                        }
+                        let incarnation = manager.mrf_bucket_incarnation_id(bucket).await.ok().flatten();
+                        *observation.insert(incarnation)
+                    }
+                }
+            };
+            if let Some(anchor) = observed.and_then(|incarnation| MrfDurableRepairAnchor::from_intent(&entry.intent, incarnation))
+            {
                 if let Some(source_bucket_incarnation_id) = entry.source_bucket_incarnation_id
                     && source_bucket_incarnation_id != anchor.bucket_incarnation_id
                 {
@@ -1093,6 +1112,7 @@ impl PartialWrites {
                     lifecycle_changed = true;
                     continue;
                 }
+                entry.anchor = Some(anchor.clone());
                 // Proofless legacy results stay owned by the durable journal;
                 // the lifecycle checkpoint determines whether this process
                 // retries or waits for an explicit operator action.

@@ -31,6 +31,8 @@ The owner starts at most one probe per second with one in flight. An individual 
 
 The owner also checks exact bucket retirement records in a separate background slot. One lookup may run at a time with a five-second deadline, and a generation becomes eligible again five seconds after a lookup starts. While the lookup waits, the consumer can accept and commit new durable responsibilities. Monitor `rustfs_heal_mrf_bucket_retirement_probe_total` for the lookup outcomes.
 
+Active durable replay shares one live incarnation lookup per bucket within a dispatch pass. After one second the pass stops starting lookups for new buckets. A lookup in progress uses the storage timeout, and unexamined work stays due for a later pass. Storage checks the expected incarnation again when executing the repair.
+
 ## Blocked delete generation
 
 The status `blocked_delete_generation_conflict` means repeated inspection found a live object generation that the committed delete cannot remove. The responsibility lists the bucket, object, and `deleteTransactionId`. RustFS retains the receipts, the live generation, and the partial-write responsibility. Automatic dispatch pauses on the owning node. After resolving the generation conflict, use `recheck` with the responsibility ID and bucket incarnation. On restart, the owner reads the retained receipts again before deciding whether to resume or block.
