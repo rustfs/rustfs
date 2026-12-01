@@ -392,6 +392,8 @@ struct GetObjectReadSetup {
 struct GetObjectPreparedRead {
     io_planning: GetObjectIoPlanning,
     read_setup: GetObjectReadSetup,
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    rdma_sink: Option<super::cuobject::StagingSinkHandle>,
 }
 
 struct GetObjectStrategyContext {
@@ -3024,6 +3026,52 @@ impl DefaultObjectUsecase {
         })
     }
 
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    fn ensure_rdma_token_fits_object(
+        rdma_token: Option<&super::cuobject::RdmaToken>,
+        rs: &Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+        info: &ObjectInfo,
+    ) -> S3Result<()> {
+        if let Some(token) = rdma_token
+            && let Some(expected) = get_object_body_cache_plaintext_len(rs, opts, info)
+            && u64::try_from(expected).is_ok_and(|needed| needed > token.buffer_len)
+        {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidRange,
+                format!(
+                    "rdma token buffer ({} bytes) is smaller than the response ({expected} bytes)",
+                    token.buffer_len
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    async fn prepare_rdma_sink_for_object(
+        bucket: &str,
+        key: &str,
+        rdma_token: Option<&super::cuobject::RdmaToken>,
+        rs: &Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+        info: &ObjectInfo,
+    ) -> S3Result<(
+        Option<crate::app::storage_api::object_usecase::StorageGetObjectSink>,
+        Option<super::cuobject::StagingSinkHandle>,
+    )> {
+        let Some(token) = rdma_token else {
+            return Ok((None, None));
+        };
+        Self::ensure_rdma_token_fits_object(Some(token), rs, opts, info)?;
+        if info.is_compressed() || info.is_encrypted() {
+            return Ok((None, None));
+        }
+        let handle = super::cuobject::StagingSinkHandle::new(bucket, key, token).await?;
+        let sink = handle.sink().with_max_bytes(token.buffer_len);
+        Ok((Some(sink), Some(handle)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn prepare_get_object_read_execution(
         &self,
@@ -3046,6 +3094,8 @@ impl DefaultObjectUsecase {
         let read_principal = SseKmsPrincipal::from_request(envelope);
         let cache_adapter = self.object_data_cache();
         let conditional = has_read_preconditions(envelope.headers());
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        let rdma_token = super::cuobject::rdma_token_for_request(envelope.headers());
         if cache_adapter.is_disabled() {
             let io_planning = Self::acquire_get_object_io_planning(
                 manager,
@@ -3072,6 +3122,14 @@ impl DefaultObjectUsecase {
             // entering `into_reader()`, which unwraps the stored DEK inside
             // ecstore without a request principal (rustfs/backlog#2702).
             authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            if conditional {
+                Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
+            }
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let (sink, rdma_sink) =
+                Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info()).await?;
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let prepared = prepared.with_sink(sink);
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
@@ -3097,7 +3155,12 @@ impl DefaultObjectUsecase {
                 read_principal.as_ref(),
             )
             .await?;
-            return Ok(GetObjectPreparedRead { io_planning, read_setup });
+            return Ok(GetObjectPreparedRead {
+                io_planning,
+                read_setup,
+                #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                rdma_sink,
+            });
         }
 
         // Preserve the legacy metadata-fanout bound without making followers
@@ -3129,6 +3192,8 @@ impl DefaultObjectUsecase {
             Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, initial_metadata.object_info())
                 .await?;
         }
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        Self::ensure_rdma_token_fits_object(rdma_token.as_ref(), &rs, opts, initial_metadata.object_info())?;
         let mut prepared = Some(initial_metadata);
         'snapshot: {
             let info = prepared
@@ -3193,6 +3258,8 @@ impl DefaultObjectUsecase {
                 return Ok(GetObjectPreparedRead {
                     io_planning: Self::get_object_io_planning_without_disk(manager),
                     read_setup,
+                    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                    rdma_sink: None,
                 });
             }
             if matches!(legacy_probe, GetObjectBodyCacheHookLookup::Miss) {
@@ -3224,6 +3291,8 @@ impl DefaultObjectUsecase {
                 return Ok(GetObjectPreparedRead {
                     io_planning: Self::get_object_io_planning_without_disk(manager),
                     read_setup,
+                    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                    rdma_sink: None,
                 });
             }
 
@@ -3428,6 +3497,8 @@ impl DefaultObjectUsecase {
                     return Ok(GetObjectPreparedRead {
                         io_planning: Self::get_object_io_planning_without_disk(manager),
                         read_setup,
+                        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                        rdma_sink: None,
                     });
                 }
                 ColdFillCoordinateOutcome::Bypass => {
@@ -3438,10 +3509,20 @@ impl DefaultObjectUsecase {
             }
         }
 
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        let rdma_sink;
         let (mut io_planning, reader) = if let Some(prepared) = prepared.take() {
             let io_planning = metadata_admission
                 .take()
                 .ok_or_else(|| s3_error!(InternalError, "prepared metadata admission is unavailable"))?;
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let prepared = {
+                let (sink, handle) =
+                    Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info())
+                        .await?;
+                rdma_sink = handle;
+                prepared.with_sink(sink)
+            };
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
@@ -3477,6 +3558,17 @@ impl DefaultObjectUsecase {
             .await
             .map_err(map_get_object_reader_error)?;
             authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            if conditional {
+                Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
+            }
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let prepared = {
+                let (sink, handle) =
+                    Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info())
+                        .await?;
+                rdma_sink = handle;
+                prepared.with_sink(sink)
+            };
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
@@ -3515,7 +3607,12 @@ impl DefaultObjectUsecase {
                 read_stage_start.elapsed().as_secs_f64(),
             );
         }
-        Ok(GetObjectPreparedRead { io_planning, read_setup })
+        Ok(GetObjectPreparedRead {
+            io_planning,
+            read_setup,
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            rdma_sink,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4904,19 +5001,6 @@ impl DefaultObjectUsecase {
             opts,
         } = request_context;
         drop(object_metadata_progress);
-        // cuObject S3-over-RDMA: hand the storage layer a sink that writes decoded
-        // bytes straight into registered staging (no pipe, no consumer copy). The
-        // owned handle moves to the body builder after the read is prepared.
-        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
-        let (opts, rdma_sink) = match super::cuobject::rdma_token_for_request(envelope.headers()) {
-            Some(token) => {
-                let handle = super::cuobject::StagingSinkHandle::new(&bucket, &key, &token).await?;
-                let mut opts = opts;
-                opts.get_object_sink = Some(handle.sink());
-                (opts, Some(handle))
-            }
-            None => (opts, None),
-        };
 
         let manager = get_concurrency_manager();
 
@@ -5014,7 +5098,12 @@ impl DefaultObjectUsecase {
                 return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), err).await;
             }
         };
-        let GetObjectPreparedRead { io_planning, read_setup } = prepared_read;
+        let GetObjectPreparedRead {
+            io_planning,
+            read_setup,
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            rdma_sink,
+        } = prepared_read;
         let GetObjectIoPlanning {
             disk_permit,
             permit_wait_duration,

@@ -1160,7 +1160,8 @@ async fn scan_and_persist_local_bucket_with_store(
         usage_watch.as_deref(),
         checkpoint_plan_digest.unwrap_or(scan_plan_digest),
     );
-    let scan_position_before = cache.durable_scan_progress();
+    let scan_position_before =
+        (supports_durable_progress && checkpoint_plan_digest.is_some()).then(|| cache.durable_scan_progress());
     let resumed_sweep = cache.has_scan_position();
 
     let set_disks = scanner_set_disk_inventory(set.as_ref()).await;
@@ -1427,7 +1428,9 @@ async fn scan_and_persist_local_bucket_with_store(
                     checkpoint_plan_digest,
                     leader_epoch,
                     next_cycle,
-                    advanced: supports_durable_progress && cache.durable_scan_progress().advanced_from(&scan_position_before),
+                    advanced: scan_position_before
+                        .as_ref()
+                        .is_some_and(|before| cache.durable_scan_progress().advanced_from(before)),
                     resource_deferred: cache.info.scan_resource_deferred,
                     observation: supports_complete_observation
                         .then(|| cache.completed_bucket_observation().cloned().map(Box::new))

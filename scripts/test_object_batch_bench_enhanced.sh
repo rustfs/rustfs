@@ -271,4 +271,102 @@ done
   --compare-csv "${TMP_DIR}/fake-warp-zero-candidate/baseline_compare.csv" \
   --require-tail-error >/dev/null
 
+GUARD_BIN="$TMP_DIR/guard-bin"
+mkdir "$GUARD_BIN"
+cat > "$GUARD_BIN/ssh" <<'SSH'
+#!/usr/bin/env bash
+set -euo pipefail
+command="${*: -1}"
+if [[ "$command" != devices=* ]]; then
+  printf 'telemetry fixture\n'
+  exit 0
+fi
+host="${@: -2:1}"
+marker="$GUARD_DIR/$host"
+case "${QUEUE_FIXTURE:-quiet}" in
+  missing) exit 2 ;;
+  hung) exec sleep 60 ;;
+  reset)
+    n=0
+    [[ ! -f "$marker" ]] || read -r n < "$marker"
+    n=$((n+1))
+    printf '%s\n' "$n" > "$marker"
+    if [[ "$host" == host-b && "$n" == 2 ]]; then
+      echo '0.050000 0.800000'
+      exit 0
+    fi
+    ;;
+esac
+echo '0.050000 0.070000'
+SSH
+cat > "$GUARD_BIN/curl" <<'CURL'
+#!/usr/bin/env bash
+set -euo pipefail
+first=10
+tail=3
+if [[ -e "$GUARD_DIR/warp-called" ]]; then
+  first=12; tail=4
+  case "${RANK_FIXTURE:-valid}" in
+    reset) tail=2 ;;
+    stale) tail=3 ;;
+  esac
+fi
+metric=rustfs_s3_put_object_rename_disk_wait_completion_ms_count
+printf '%s{position="quorum_first"} %s\n' "$metric" "$first"
+if [[ "${RANK_FIXTURE:-valid}" != missing ]]; then
+  printf '%s{position="quorum_tail"} %s\n' "$metric" "$tail"
+fi
+CURL
+cat > "$GUARD_BIN/warp" <<'WARP'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ " $* " == *" --tls "* ]]
+touch "$GUARD_DIR/warp-called"
+exec "$GUARD_FAKE_WARP" "$@"
+WARP
+chmod +x "$GUARD_BIN/"*
+export GUARD_DIR="$TMP_DIR" GUARD_FAKE_WARP="$FAKE_WARP"
+guard_args=(--tool warp --warp-mode put --warp-bin "$GUARD_BIN/warp"
+  --endpoint https://localhost:9000 --access-key test --secret-key fixture --sizes 32KiB
+  --rounds 1 --retry-per-round 1 --retry-sleep-secs 1 --cooldown-secs 0 --duration 1s
+  --node-ssh-target a=host-a --node-ssh-target b=host-b
+  --node-queue-devices a=nvme0n1+nvme1n1 --node-queue-devices b=nvme0n1+nvme1n1
+  --service-metrics-url http://localhost:9001/metrics --service-metrics-dir "$TMP_DIR/guard-metrics"
+  --require-rename-rank-metrics)
+if ! PATH="$GUARD_BIN:$PATH" QUEUE_FIXTURE=reset "$RUNNER" "${guard_args[@]}" --out-dir "$TMP_DIR/guard-pass" >"$TMP_DIR/guard-pass.log" 2>&1; then
+  cat "$TMP_DIR/guard-pass.log" >&2
+  exit 1
+fi
+test -f "$GUARD_DIR/warp-called"
+awk -F '\t' 'NR>1{last=$1; n++} END{exit !(last==4 && n==8)}' "$TMP_DIR/guard-pass/node_telemetry/queue_32KiB_r1_a1.tsv"
+rg -q ',ok,0,' "$TMP_DIR/guard-pass/round_results.csv"
+
+for fixture in missing-rank reset-rank stale-rank missing-node; do
+  rm -f "$GUARD_DIR/warp-called"
+  if [[ "$fixture" == missing-node ]]; then
+    rank=valid
+    queue=missing
+  else
+    rank="${fixture%-rank}"
+    queue=quiet
+  fi
+  if PATH="$GUARD_BIN:$PATH" RANK_FIXTURE="$rank" QUEUE_FIXTURE="$queue" "$RUNNER" \
+      "${guard_args[@]}" --out-dir "$TMP_DIR/$fixture" >"$TMP_DIR/$fixture.log" 2>&1; then
+    echo "expected $fixture to fail the round" >&2
+    exit 1
+  fi
+  rg -q ',failed,1,' "$TMP_DIR/$fixture/round_results.csv"
+  case "$fixture" in
+    missing-rank|missing-node) test ! -e "$GUARD_DIR/warp-called" ;;
+    *) test -f "$GUARD_DIR/warp-called" ;;
+  esac
+done
+
+if PATH="$GUARD_BIN:$PATH" QUEUE_FIXTURE=hung "$SCRIPT_DIR/wait_cluster_disk_queue.sh" \
+    --target a=host-a --devices a=nvme0n1 --timeout-secs 11 >"$TMP_DIR/queue-timeout.log" 2>&1; then
+  echo "expected an unresponsive SSH sample to time out" >&2
+  exit 1
+fi
+rg -q 'failed or timed out' "$TMP_DIR/queue-timeout.log"
+
 echo "object batch benchmark enhanced tests passed"

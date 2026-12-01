@@ -12909,6 +12909,36 @@ mod tests {
         drop(dirs);
     }
 
+    async fn assert_metadata_fanout_bounds_a_paused_disk(
+        disks: &[Option<DiskStore>],
+        bucket: &str,
+        object: &str,
+        paused_disk: usize,
+    ) {
+        let barrier = rename_fanout_barrier::arm(object, paused_disk, rename_fanout_barrier::PHASE_READ_VERSION);
+        let calls = disk_call_counters::observe(object);
+        let read = SetDisks::read_all_fileinfo_observed(disks, bucket, bucket, object, "", true, false, false, true, 2);
+
+        // Hold the disk before its I/O begins. Only the post-quorum grace can
+        // produce a timeout for this slot while preserving the healthy replies.
+        let ((), result) = tokio::time::timeout(BARRIER_PAUSE_GUARD, async { tokio::join!(barrier.wait_until_paused(), read) })
+            .await
+            .expect("full fanout must dispatch the paused disk and finish within its grace");
+        let (parts, errs, diagnostics) = result.expect("healthy metadata quorum should survive the straggler");
+
+        for disk_index in 0..disks.len() {
+            assert_eq!(
+                calls.for_disk(disk_call_counters::KIND_READ_VERSION, disk_index),
+                1,
+                "full fanout must dispatch slot {disk_index} exactly once"
+            );
+        }
+        assert_eq!(diagnostics.total_responses(), disks.len());
+        assert!(matches!(errs[paused_disk], Some(DiskError::Timeout)));
+        assert_eq!(errs.iter().filter(|error| error.is_some()).count(), 1);
+        assert_eq!(parts.iter().filter(|part| part.name == object).count(), disks.len() - 1);
+    }
+
     #[tokio::test]
     async fn bounded_metadata_early_stop_full_waits_when_inline_shard_identity_is_copied() {
         const DISKS: usize = 4;
@@ -12931,51 +12961,7 @@ mod tests {
                 ("RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE", Some("true")),
                 ("RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT", Some("true")),
             ],
-            async {
-                let spare_disk = bounded_spare_disk_index(bucket, &object, 2, 2);
-                let barrier = rename_fanout_barrier::arm(&object, spare_disk, rename_fanout_barrier::PHASE_READ_VERSION);
-                let calls = disk_call_counters::observe(&object);
-                let disks_for_read = disks.clone();
-                let object_for_read = object.clone();
-                let mut read = tokio::spawn(async move {
-                    SetDisks::read_all_fileinfo_observed(
-                        &disks_for_read,
-                        bucket,
-                        bucket,
-                        &object_for_read,
-                        "",
-                        true,
-                        false,
-                        false,
-                        true,
-                        2,
-                    )
-                    .await
-                });
-
-                tokio::time::timeout(BARRIER_PAUSE_GUARD, barrier.wait_until_paused())
-                    .await
-                    .expect("full-wait fallback should schedule the spare disk");
-                assert!(
-                    tokio::time::timeout(BARRIER_PAUSE_GUARD, &mut read).await.is_err(),
-                    "copied inline shard identity must not satisfy the early-stop data gate"
-                );
-                barrier.release();
-
-                let (parts_metadata, errs, diagnostics) = read
-                    .await
-                    .expect("metadata read task should not panic")
-                    .expect("copied inline shard identity should fall back to full fanout");
-
-                assert_eq!(
-                    calls.total(disk_call_counters::KIND_READ_VERSION),
-                    DISKS as u64,
-                    "copied shard identity must keep metadata fanout open instead of aborting spares"
-                );
-                assert_eq!(diagnostics.total_responses(), DISKS);
-                assert_eq!(parts_metadata.iter().filter(|fi| fi.name == object).count(), DISKS);
-                assert!(errs.iter().all(Option::is_none));
-            },
+            assert_metadata_fanout_bounds_a_paused_disk(&disks, bucket, &object, bounded_spare_disk_index(bucket, &object, 2, 2)),
         )
         .await;
 
@@ -13156,51 +13142,7 @@ mod tests {
                 ("RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE", Some("true")),
                 ("RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT", Some("true")),
             ],
-            async {
-                let spare_disk = bounded_spare_disk_index(bucket, &object, 2, 2);
-                let barrier = rename_fanout_barrier::arm(&object, spare_disk, rename_fanout_barrier::PHASE_READ_VERSION);
-                let calls = disk_call_counters::observe(&object);
-                let disks_for_read = disks.clone();
-                let object_for_read = object.clone();
-                let mut read = tokio::spawn(async move {
-                    SetDisks::read_all_fileinfo_observed(
-                        &disks_for_read,
-                        bucket,
-                        bucket,
-                        &object_for_read,
-                        "",
-                        true,
-                        false,
-                        false,
-                        true,
-                        2,
-                    )
-                    .await
-                });
-
-                tokio::time::timeout(BARRIER_PAUSE_GUARD, barrier.wait_until_paused())
-                    .await
-                    .expect("purge-pending fallback should schedule the spare disk");
-                assert!(
-                    tokio::time::timeout(BARRIER_PAUSE_GUARD, &mut read).await.is_err(),
-                    "purge-pending payload metadata must not satisfy the inline data-read gate"
-                );
-                barrier.release();
-
-                let (parts_metadata, errs, diagnostics) = read
-                    .await
-                    .expect("metadata read task should not panic")
-                    .expect("purge-pending inline payload should fall back to full fanout");
-
-                assert_eq!(
-                    calls.total(disk_call_counters::KIND_READ_VERSION),
-                    DISKS as u64,
-                    "purge-pending payload must keep metadata fanout open instead of aborting spares"
-                );
-                assert_eq!(diagnostics.total_responses(), DISKS);
-                assert_eq!(parts_metadata.iter().filter(|fi| fi.name == object).count(), DISKS);
-                assert!(errs.iter().all(Option::is_none));
-            },
+            assert_metadata_fanout_bounds_a_paused_disk(&disks, bucket, &object, bounded_spare_disk_index(bucket, &object, 2, 2)),
         )
         .await;
 
@@ -13221,46 +13163,7 @@ mod tests {
                 ("RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE", Some("true")),
                 ("RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT", Some("true")),
             ],
-            async {
-                let barrier = rename_fanout_barrier::arm(object, 2, rename_fanout_barrier::PHASE_READ_VERSION);
-                let calls = disk_call_counters::observe(object);
-                let disks_for_read = disks.clone();
-                let mut read = tokio::spawn(async move {
-                    SetDisks::read_all_fileinfo_observed(&disks_for_read, bucket, bucket, object, "", true, false, false, true, 2)
-                        .await
-                });
-
-                tokio::time::timeout(BARRIER_PAUSE_GUARD, barrier.wait_until_paused())
-                    .await
-                    .expect("third scheduled read_version should pause at the deterministic barrier");
-                tokio::time::timeout(BARRIER_PAUSE_GUARD, async {
-                    while calls.for_disk(disk_call_counters::KIND_READ_VERSION, 3) == 0 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("bounded non-inline data-read fanout should immediately schedule the spare disk");
-
-                let pending = tokio::time::timeout(BARRIER_PAUSE_GUARD, &mut read).await;
-                assert!(
-                    pending.is_err(),
-                    "non-inline data reads must not return before the paused metadata response"
-                );
-                barrier.release();
-                let (parts_metadata, errs, diagnostics) = read
-                    .await
-                    .expect("metadata read task should not panic")
-                    .expect("healthy spare metadata should resolve");
-
-                assert_eq!(
-                    calls.total(disk_call_counters::KIND_READ_VERSION),
-                    DISKS as u64,
-                    "bounded non-inline data-read fanout should issue the paused disk plus the remaining spare"
-                );
-                assert_eq!(diagnostics.total_responses(), DISKS);
-                assert_eq!(parts_metadata.iter().filter(|fi| fi.name == object).count(), DISKS);
-                assert!(errs.iter().all(Option::is_none));
-            },
+            assert_metadata_fanout_bounds_a_paused_disk(&disks, bucket, object, 2),
         )
         .await;
 
@@ -13281,48 +13184,7 @@ mod tests {
                 ("RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE", None::<&str>),
                 ("RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT", None::<&str>),
             ],
-            async {
-                let barrier = rename_fanout_barrier::arm(object, 2, rename_fanout_barrier::PHASE_READ_VERSION);
-                let calls = disk_call_counters::observe(object);
-                let disks_for_read = disks.clone();
-                let mut read = tokio::spawn(async move {
-                    SetDisks::read_all_fileinfo_observed(&disks_for_read, bucket, bucket, object, "", true, false, false, true, 2)
-                        .await
-                });
-
-                tokio::time::timeout(BARRIER_PAUSE_GUARD, barrier.wait_until_paused())
-                    .await
-                    .expect("default bounded non-inline read should schedule the paused metadata task");
-                tokio::time::timeout(BARRIER_PAUSE_GUARD, async {
-                    while calls.for_disk(disk_call_counters::KIND_READ_VERSION, 3) == 0 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect(
-                    "default bounded non-inline read should immediately force full fanout after the first non-inline response",
-                );
-
-                let pending = tokio::time::timeout(BARRIER_PAUSE_GUARD, &mut read).await;
-                assert!(
-                    pending.is_err(),
-                    "default non-inline data reads must not return before the paused metadata response"
-                );
-                barrier.release();
-                let (parts_metadata, errs, diagnostics) = read
-                    .await
-                    .expect("metadata read task should not panic")
-                    .expect("default data-read metadata should resolve");
-
-                assert_eq!(
-                    calls.total(disk_call_counters::KIND_READ_VERSION),
-                    DISKS as u64,
-                    "default non-inline GET data-read metadata must keep full fanout without waiting for a quorum miss first"
-                );
-                assert_eq!(diagnostics.total_responses(), DISKS);
-                assert_eq!(parts_metadata.iter().filter(|fi| fi.name == object).count(), DISKS);
-                assert!(errs.iter().all(Option::is_none));
-            },
+            assert_metadata_fanout_bounds_a_paused_disk(&disks, bucket, object, 2),
         )
         .await;
 
