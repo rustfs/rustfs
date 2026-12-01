@@ -662,6 +662,8 @@ impl PartProofReader {
             return Ok(bytes.clone());
         }
         let size = self.part.record_size();
+        // Inline records were verified at construction. Disk records must be
+        // verified before a replica can win the read race.
         let record = if let Some(inline) = &self.inline {
             inline.slice(offset..offset + size)
         } else {
@@ -711,7 +713,6 @@ impl PartProofReader {
             cached.preferred = index;
             bytes
         };
-        self.part.verify_record(stripe, &record).map_err(|_| corrupt())?;
         if self.part.stripes <= 4 {
             put_verified_stripe_record(&self.part, stripe, record.clone());
         }
