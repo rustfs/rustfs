@@ -4980,10 +4980,9 @@ fn snapshot_has_manifest_references(snapshot: &serde_json::Value) -> bool {
         .get("manifests")
         .and_then(serde_json::Value::as_array)
         .is_some_and(|manifests| {
-            !manifests.is_empty()
-                && manifests
-                    .iter()
-                    .all(|manifest| manifest.as_str().is_some_and(|manifest| !manifest.is_empty()))
+            manifests
+                .iter()
+                .all(|manifest| manifest.as_str().is_some_and(|manifest| !manifest.is_empty()))
         })
 }
 
@@ -5050,7 +5049,6 @@ impl SnapshotFileChanges {
 
 struct SnapshotChangeContext<'a> {
     current_live_files: &'a SnapshotLiveFiles,
-    track_existing_files: bool,
     snapshot_id: i64,
     sequence_number: i64,
 }
@@ -5086,104 +5084,68 @@ impl SnapshotFileIdentity {
     }
 }
 
-fn metadata_has_active_current_snapshot(metadata: &serde_json::Value) -> bool {
-    metadata
-        .get("current-snapshot-id")
-        .and_then(serde_json::Value::as_i64)
-        .is_some_and(|snapshot_id| snapshot_id != -1)
+// An overwrite or delete without a parent starts a new snapshot history. Resolve the destination
+// when its ref is set: a transaction may publish a descendant or explicitly replace the table.
+struct RowLevelSnapshotRoots<'a> {
+    root_by_snapshot: BTreeMap<i64, i64>,
+    // Existing refs have no root from this commit until explicitly moved.
+    root_by_ref: BTreeMap<&'a str, Option<i64>>,
+    roots_requiring_ref: BTreeSet<i64>,
+    has_history: bool,
 }
 
-fn metadata_has_ref(metadata: &serde_json::Value, ref_name: &str) -> bool {
-    metadata
-        .get("refs")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|refs| refs.contains_key(ref_name))
-}
-
-fn metadata_has_any_refs(metadata: &serde_json::Value) -> bool {
-    metadata
-        .get("refs")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|refs| !refs.is_empty())
-}
-
-fn metadata_has_any_snapshots(metadata: &serde_json::Value) -> bool {
-    metadata
-        .get("snapshots")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|snapshots| !snapshots.is_empty())
-}
-
-// `overwrite` and `delete` may initialize an empty table or a brand-new branch without a parent,
-// but must never detach an already-populated `main` or existing ref from its snapshot lineage.
-fn snapshot_requires_parent(
-    operation: &str,
-    snapshot_id: i64,
-    current_metadata: &serde_json::Value,
-    snapshot_state: &serde_json::Value,
-    remaining_updates: &[serde_json::Value],
-) -> bool {
-    match operation {
-        "append" => false,
-        "replace" => true,
-        "overwrite" | "delete" => {
-            let mut lineage_snapshot_ids = BTreeSet::from([snapshot_id]);
-            let mut targets_ref = false;
-            for update in remaining_updates {
-                match update.get("action").and_then(serde_json::Value::as_str) {
-                    Some("add-snapshot") => {
-                        if let Some(child) = update.get("snapshot")
-                            && child
-                                .get("parent-snapshot-id")
-                                .and_then(serde_json::Value::as_i64)
-                                .is_some_and(|parent_id| lineage_snapshot_ids.contains(&parent_id))
-                            && let Some(child_id) = child.get("snapshot-id").and_then(serde_json::Value::as_i64)
-                        {
-                            lineage_snapshot_ids.insert(child_id);
-                        }
-                    }
-                    Some("set-snapshot-ref") => {
-                        let Some(target_id) = update.get("snapshot-id").and_then(serde_json::Value::as_i64) else {
-                            continue;
-                        };
-                        if !lineage_snapshot_ids.contains(&target_id) {
-                            continue;
-                        }
-                        if target_id == snapshot_id {
-                            targets_ref = true;
-                        }
-                        let Some(ref_name) = update.get("ref-name").and_then(serde_json::Value::as_str) else {
-                            return true;
-                        };
-                        if update.get("type").and_then(serde_json::Value::as_str) != Some("branch") {
-                            return true;
-                        }
-                        if ref_name == "main" {
-                            if metadata_has_active_current_snapshot(snapshot_state)
-                                || metadata_has_active_current_snapshot(current_metadata)
-                                || metadata_has_ref(snapshot_state, "main")
-                                || metadata_has_ref(current_metadata, "main")
-                            {
-                                return true;
-                            }
-                        } else if metadata_has_ref(snapshot_state, ref_name) || metadata_has_ref(current_metadata, ref_name) {
-                            return true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if !targets_ref {
-                return metadata_has_active_current_snapshot(snapshot_state)
-                    || metadata_has_active_current_snapshot(current_metadata)
-                    || metadata_has_any_refs(snapshot_state)
-                    || metadata_has_any_refs(current_metadata)
-                    || metadata_has_any_snapshots(snapshot_state)
-                    || metadata_has_any_snapshots(current_metadata);
-            }
-            false
+impl<'a> RowLevelSnapshotRoots<'a> {
+    fn new(metadata: &'a serde_json::Value) -> Self {
+        let mut root_by_ref: BTreeMap<_, _> = metadata["refs"]
+            .as_object()
+            .into_iter()
+            .flat_map(|refs| refs.keys().map(|name| (name.as_str(), None)))
+            .collect();
+        if metadata["current-snapshot-id"].as_i64().is_some_and(|id| id != -1) {
+            root_by_ref.insert("main", None);
         }
-        _ => true,
+        Self {
+            has_history: !root_by_ref.is_empty()
+                || metadata["snapshots"]
+                    .as_array()
+                    .is_some_and(|snapshots| !snapshots.is_empty()),
+            root_by_ref,
+            root_by_snapshot: BTreeMap::new(),
+            roots_requiring_ref: BTreeSet::new(),
+        }
+    }
+
+    fn add_snapshot(&mut self, id: i64, snapshot: &serde_json::Value) {
+        self.root_by_snapshot.remove(&id);
+        if let Some(parent) = snapshot["parent-snapshot-id"].as_i64() {
+            if let Some(&root) = self.root_by_snapshot.get(&parent) {
+                self.root_by_snapshot.insert(id, root);
+            }
+        } else if matches!(snapshot["summary"]["operation"].as_str(), Some("overwrite" | "delete")) {
+            self.root_by_snapshot.insert(id, id);
+            if self.has_history {
+                self.roots_requiring_ref.insert(id);
+            }
+        }
+        self.has_history = true;
+    }
+
+    fn set_ref(&mut self, update: &'a serde_json::Value) -> S3Result<()> {
+        let name = update["ref-name"]
+            .as_str()
+            .ok_or_else(|| s3_error!(InvalidRequest, "set-snapshot-ref requires ref-name"))?;
+        let id = update["snapshot-id"]
+            .as_i64()
+            .ok_or_else(|| s3_error!(InvalidRequest, "set-snapshot-ref requires snapshot-id"))?;
+        let root = self.root_by_snapshot.get(&id).copied();
+        if let Some(root_id) = root {
+            if update["type"] != "branch" || self.root_by_ref.get(name).is_some_and(|previous| *previous != root) {
+                return Err(s3_error!(InvalidRequest, "row-level snapshot operation requires a parent snapshot"));
+            }
+            self.roots_requiring_ref.remove(&root_id);
+        }
+        self.root_by_ref.insert(name, root);
+        Ok(())
     }
 }
 
@@ -5198,32 +5160,28 @@ where
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
     let mut snapshot_state = current_metadata.clone();
-    let mut added_snapshot_ids = BTreeSet::new();
-    for (index, update) in updates.iter().enumerate() {
+    let mut roots = RowLevelSnapshotRoots::new(current_metadata);
+    for update in updates {
         match update.get("action").and_then(serde_json::Value::as_str) {
             Some("add-snapshot") => {
                 let snapshot = update
                     .get("snapshot")
                     .ok_or_else(|| s3_error!(InvalidRequest, "add-snapshot requires snapshot"))?;
-                validate_snapshot_file_conflicts(
-                    metadata_backend,
-                    bucket,
-                    entry,
-                    current_metadata,
-                    &snapshot_state,
-                    snapshot,
-                    &updates[index + 1..],
-                )
-                .await?;
-                added_snapshot_ids.insert(apply_add_snapshot_update(&mut snapshot_state, update)?);
+                validate_snapshot_file_conflicts(metadata_backend, bucket, entry, &snapshot_state, snapshot).await?;
+                let id = apply_add_snapshot_update(&mut snapshot_state, update)?;
+                roots.add_snapshot(id, snapshot);
             }
-            Some("set-snapshot-ref") => {
-                apply_set_snapshot_ref_update(&mut snapshot_state, update, &added_snapshot_ids, 0)?;
-            }
+            Some("set-snapshot-ref") => roots.set_ref(update)?,
             Some("remove-snapshots") => apply_remove_snapshots_update(&mut snapshot_state, update)?,
-            Some("remove-snapshot-ref") => apply_remove_snapshot_ref_update(&mut snapshot_state, update)?,
+            // Iceberg table replacement explicitly removes main before publishing a new root.
+            Some("remove-snapshot-ref") if update["ref-name"] == "main" => {
+                roots.root_by_ref.remove("main");
+            }
             _ => {}
         }
+    }
+    if !roots.roots_requiring_ref.is_empty() {
+        return Err(s3_error!(InvalidRequest, "row-level snapshot operation requires a parent snapshot"));
     }
     Ok(())
 }
@@ -5232,10 +5190,8 @@ async fn validate_snapshot_file_conflicts<B>(
     metadata_backend: &B,
     bucket: &str,
     entry: &crate::table_catalog::TableEntry,
-    current_metadata: &serde_json::Value,
     snapshot_state: &serde_json::Value,
     snapshot: &serde_json::Value,
-    remaining_updates: &[serde_json::Value],
 ) -> S3Result<()>
 where
     B: crate::table_catalog::TableCatalogObjectBackend,
@@ -5263,7 +5219,6 @@ where
         snapshot,
         SnapshotChangeContext {
             current_live_files: &parent_live_files,
-            track_existing_files: true,
             snapshot_id,
             sequence_number,
         },
@@ -5294,9 +5249,7 @@ where
             }
         }
         "overwrite" | "delete" | "replace" => {
-            if parent_snapshot_id.is_none()
-                && snapshot_requires_parent(operation, snapshot_id, current_metadata, snapshot_state, remaining_updates)
-            {
+            if operation == "replace" && parent_snapshot_id.is_none() {
                 return Err(s3_error!(InvalidRequest, "row-level snapshot operation requires a parent snapshot"));
             }
             if !changes.has_any_change() {
@@ -5436,18 +5389,16 @@ where
             {
                 return Err(s3_error!(InvalidRequest, "inherited manifest must preserve its manifest-list identity"));
             }
-            if context.track_existing_files {
-                for reference in manifest
-                    .references
-                    .into_iter()
-                    .filter(|reference| matches!(reference.entry_status, Some(0 | 1)))
-                {
-                    changes.record_existing_file(
-                        reference,
-                        context.current_live_files,
-                        manifest.location.partition_spec_id.unwrap_or(0),
-                    );
-                }
+            for reference in manifest
+                .references
+                .into_iter()
+                .filter(|reference| matches!(reference.entry_status, Some(0 | 1)))
+            {
+                changes.record_existing_file(
+                    reference,
+                    context.current_live_files,
+                    manifest.location.partition_spec_id.unwrap_or(0),
+                );
             }
             continue;
         }
@@ -5501,15 +5452,11 @@ where
             }
 
             match (status, &reference.object_kind) {
-                (0, _) => {
-                    if context.track_existing_files {
-                        changes.record_existing_file(
-                            reference,
-                            context.current_live_files,
-                            manifest.location.partition_spec_id.unwrap_or(0),
-                        );
-                    }
-                }
+                (0, _) => changes.record_existing_file(
+                    reference,
+                    context.current_live_files,
+                    manifest.location.partition_spec_id.unwrap_or(0),
+                ),
                 (1, crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile) => {
                     changes.added_data_files.insert(reference.location);
                 }
