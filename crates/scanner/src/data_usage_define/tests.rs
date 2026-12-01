@@ -2402,7 +2402,7 @@ fn data_usage_cache_prepare_for_scan_fences_leader_epochs() {
 }
 
 #[test]
-fn prepare_bucket_checkpoint_migrates_legacy_epoch_bound_receipt() {
+fn prepare_bucket_checkpoint_preserves_current_and_migrates_legacy_frontiers() {
     let identity = valid_scan_identity();
     let source = DataUsageCacheSource::new(1, 2);
     let mut cache = DataUsageCache {
@@ -2436,7 +2436,9 @@ fn prepare_bucket_checkpoint_migrates_legacy_epoch_bound_receipt() {
             ..Default::default()
         },
     );
-    for legacy_digest in [
+    let current_digest = cache.coverage_prefix_digest("bucket/a").expect("current receipt digest");
+    for saved_digest in [
+        current_digest,
         cache
             .legacy_coverage_prefix_digest("bucket/a")
             .expect("epoch-bound receipt digest"),
@@ -2445,7 +2447,7 @@ fn prepare_bucket_checkpoint_migrates_legacy_epoch_bound_receipt() {
         let mut cache = cache.clone();
         cache.info.scan_coverage_receipt = Some(DataUsageScanCoverageReceipt {
             through: "bucket/a".to_string(),
-            digest: legacy_digest,
+            digest: saved_digest,
         });
         assert_eq!(cache.validated_scan_frontier(), Some("bucket/a"));
         assert_eq!(
@@ -2454,8 +2456,8 @@ fn prepare_bucket_checkpoint_migrates_legacy_epoch_bound_receipt() {
         );
         assert_eq!(cache.info.leader_epoch, 2);
         assert_eq!(cache.validated_scan_frontier(), Some("bucket/a"));
-        let digest = cache.info.scan_coverage_receipt.as_ref().expect("migrated receipt").digest;
-        assert_ne!(digest, legacy_digest);
+        let digest = cache.info.scan_coverage_receipt.as_ref().expect("retained receipt").digest;
+        assert_eq!(digest, current_digest);
         assert_ne!(digest, cache.v2_coverage_prefix_digest("bucket/a").expect("old reader v2 digest"));
         assert_ne!(
             digest,
@@ -2465,6 +2467,11 @@ fn prepare_bucket_checkpoint_migrates_legacy_epoch_bound_receipt() {
         );
         cache.cache.get_mut("bucket/a").expect("covered entry").failed_objects = 1;
         assert!(cache.validated_scan_frontier().is_none(), "tampered health debt invalidates coverage");
+        assert_eq!(
+            cache.prepare_bucket_checkpoint("bucket", 10, 3, source, TEST_PLAN_DIGEST, identity),
+            DataUsageCachePrepareOutcome::Reset
+        );
+        assert!(cache.validated_scan_frontier().is_none());
     }
 }
 

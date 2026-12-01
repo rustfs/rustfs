@@ -206,11 +206,15 @@ impl DirectoryProgress {
         self.same_source(previous) && self.through >= previous.through
     }
     pub(crate) fn covers(&self, path: &str) -> bool {
-        path.strip_prefix(&self.parent)
-            .and_then(|tail| tail.strip_prefix('/'))
-            .and_then(|tail| tail.split('/').next())
-            .is_some_and(|child| child <= self.through.as_str())
+        compacted_child_covers(&self.parent, &self.through, path)
     }
+}
+
+fn compacted_child_covers(parent: &str, through: &str, path: &str) -> bool {
+    path.strip_prefix(parent)
+        .and_then(|tail| tail.strip_prefix('/'))
+        .and_then(|tail| tail.split('/').next())
+        .is_some_and(|child| child <= through)
 }
 
 impl DirectoryCheckpoint {
@@ -240,7 +244,7 @@ impl DirectoryCheckpoint {
         }
         hash.finalize().into()
     }
-    fn checksum(&self) -> Option<[u8; 32]> {
+    fn checksum(&self, manifest: [u8; 32]) -> Option<[u8; 32]> {
         // Nested usage distributions can contain maps. Canonicalize those
         // map keys before hashing so restart hash randomization is irrelevant.
         let mut aggregate = serde_json::to_value(&self.aggregate).ok()?;
@@ -255,7 +259,7 @@ impl DirectoryCheckpoint {
             self.sealed,
             &self.part,
             self.metadata,
-            self.manifest(),
+            manifest,
             aggregate,
             &self.endpoint,
         ))
@@ -263,7 +267,10 @@ impl DirectoryCheckpoint {
         Some(Sha256::digest(header).into())
     }
     pub(crate) fn is_bound_to(&self, info: &DataUsageCacheInfo) -> bool {
-        self.version == 1
+        self.bound_manifest(info).is_some()
+    }
+    fn bound_manifest(&self, info: &DataUsageCacheInfo) -> Option<[u8; 32]> {
+        let matches_scope = self.version == 1
             && self.scope.bucket == info.name
             && self.scope.identity.is_valid()
             && Some(self.scope.identity) == info.scan_identity
@@ -276,28 +283,51 @@ impl DirectoryCheckpoint {
                     .parent
                     .strip_prefix(&info.name)
                     .and_then(|p| p.strip_prefix('/'))
-                    .is_some_and(|tail| tail.split('/').all(super::valid_component)))
-            && self.valid_payload()
+                    .is_some_and(|tail| tail.split('/').all(super::valid_component)));
+        if matches_scope { self.validated_manifest() } else { None }
     }
-    pub(crate) fn read_progress(&self, info: &DataUsageCacheInfo) -> Option<DirectoryReadProgress> {
-        let physical = self.physical.as_ref()?;
-        (self.is_bound_to(info) && (self.sealed || self.anchor.is_some()) && self.entries_read > 0).then(|| {
-            DirectoryReadProgress {
-                parent: self.parent.clone(),
-                physical: physical.clone(),
-                position: (self.entries_read, self.sealed),
-            }
-        })
+    pub(crate) fn scheduling_progress(
+        &self,
+        info: &DataUsageCacheInfo,
+    ) -> (Option<DirectoryReadProgress>, Option<DirectoryProgress>) {
+        let Some(physical) = self.physical.as_ref() else {
+            return (None, None);
+        };
+        if self.entries_read == 0 && self.aggregate.is_none() {
+            return (None, None);
+        }
+        let Some(manifest) = self.bound_manifest(info) else {
+            return (None, None);
+        };
+        let listing = (self.entries_read > 0).then(|| DirectoryReadProgress {
+            parent: self.parent.clone(),
+            physical: physical.clone(),
+            position: (self.entries_read, self.sealed),
+        });
+        let compacted = self
+            .aggregate
+            .as_ref()
+            .map(|done| self.compacted_progress(physical, manifest, &done.through));
+        (listing, compacted)
+    }
+    fn compacted_progress(&self, physical: &Physical, manifest: [u8; 32], through: &str) -> DirectoryProgress {
+        DirectoryProgress {
+            parent: self.parent.clone(),
+            physical: physical.clone(),
+            manifest,
+            through: through.to_owned(),
+        }
     }
     pub(crate) fn progress(&self, info: &DataUsageCacheInfo) -> Option<DirectoryProgress> {
         let done = self.aggregate.as_ref()?;
         let physical = self.physical.as_ref()?;
-        (self.sealed && self.is_bound_to(info)).then(|| DirectoryProgress {
-            parent: self.parent.clone(),
-            physical: physical.clone(),
-            manifest: self.manifest(),
-            through: done.through.clone(),
-        })
+        let manifest = self.bound_manifest(info)?;
+        Some(self.compacted_progress(physical, manifest, &done.through))
+    }
+    pub(crate) fn covers_bound_path(&self, info: &DataUsageCacheInfo, path: &str) -> bool {
+        self.aggregate
+            .as_ref()
+            .is_some_and(|done| compacted_child_covers(&self.parent, &done.through, path) && self.is_bound_to(info))
     }
     /// A display contribution contains only acknowledged compacted children.
     pub(crate) fn display_usage(&self, info: &DataUsageCacheInfo) -> Option<(DirectoryProgress, &DataUsageEntry, Option<u64>)> {
@@ -307,12 +337,16 @@ impl DirectoryCheckpoint {
         &self.endpoint
     }
     fn valid_for(&self, parent: &str, owner: &Scope) -> bool {
-        self.version == 1 && self.parent == parent && self.scope.may_adopt(owner) && self.valid_payload()
+        self.version == 1 && self.parent == parent && self.scope.may_adopt(owner) && self.validated_manifest().is_some()
     }
-    fn valid_payload(&self) -> bool {
-        self.physical.as_ref().is_some_and(|source| source.endpoint == self.endpoint)
-            && (self.sealed || self.anchor.is_some())
-            && self.checksum() == Some(self.digest)
+    fn validated_manifest(&self) -> Option<[u8; 32]> {
+        if !(self.physical.as_ref().is_some_and(|source| source.endpoint == self.endpoint)
+            && (self.sealed || self.anchor.is_some()))
+        {
+            return None;
+        }
+        let manifest = self.manifest();
+        (self.checksum(manifest) == Some(self.digest)
             && self.pages.iter().all(NamePage::valid)
             && self.part.as_deref().is_none_or(super::super::is_erasure_part_name)
             && self.aggregate.as_ref().is_none_or(|done| {
@@ -321,7 +355,8 @@ impl DirectoryCheckpoint {
                     && done.value.children.is_empty()
                     && done.value.failed_objects == 0
                     && self.pages.iter().any(|page| page.contains(&done.through))
-            })
+            }))
+        .then_some(manifest)
     }
     pub(super) fn restore_allowed(&self, parent: &str, owner: &Scope, physical: &Option<Physical>) -> bool {
         self.valid_for(parent, owner)
@@ -402,7 +437,7 @@ impl Recorder {
                 digest: [0; 32],
                 measured_at: work.measured_at,
             };
-            checkpoint.checksum().map(|digest| {
+            checkpoint.checksum(checkpoint.manifest()).map(|digest| {
                 checkpoint.digest = digest;
                 checkpoint
             })
