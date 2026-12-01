@@ -451,7 +451,11 @@ fn sized_filterable_metadata(size: usize) -> HashMap<String, Document> {
         object.insert(key.clone(), Document::String(val.clone()));
         json_map.insert(key, Value::String(val));
     }
-    let tail_len = size.checked_sub(40_230).expect("filterable size >= 40230");
+    json_map.insert("f20".into(), Value::String(String::new()));
+    let empty_tail_bytes = serde_json::to_vec(&json_map).unwrap().len();
+    let tail_len = size
+        .checked_sub(empty_tail_bytes)
+        .expect("filterable size >= empty f20 baseline");
     assert!(tail_len <= 2_048, "each filterable string stays within 2048 UTF-8 bytes");
     let tail = "x".repeat(tail_len);
     object.insert("f20".into(), Document::String(tail.clone()));
