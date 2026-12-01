@@ -22,7 +22,7 @@ use rustfs_common::mrf_channel::{
 };
 use rustfs_heal_contracts::heal_channel::HealAdmissionResult;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
@@ -420,7 +420,7 @@ impl PartialWrites {
     ) -> Option<MrfDurableRepairAnchor> {
         let now = Instant::now();
         let mut held = None;
-        let mut intents_by_generation: HashMap<(Arc<str>, Uuid), Vec<&MrfIntent>> = HashMap::new();
+        let mut generations = HashMap::new();
         for (key, entry) in &self.entries {
             if !entry.persisted {
                 continue;
@@ -431,12 +431,36 @@ impl PartialWrites {
             if !MrfDurableRepairAnchor::is_eligible_for_source(&entry.intent, source_incarnation) {
                 continue;
             }
-            intents_by_generation
-                .entry((entry.intent.bucket.clone(), source_incarnation))
-                .or_default()
-                .push(&entry.intent);
-            // Reuse the retirement scan and give the oldest due hold the next
-            // probe. No second index or scan is needed when a key is parked.
+            let bucket = &entry.intent.bucket;
+            let retirement = match generations.entry((bucket.as_ref(), source_incarnation)) {
+                Entry::Occupied(previous) => previous.into_mut(),
+                Entry::Vacant(generation) => {
+                    let cache_key = (bucket.clone(), source_incarnation);
+                    let retired = match self.retirement_checks.get(&cache_key) {
+                        Some((_, true)) => true,
+                        Some((checked_at, false))
+                            if now.saturating_duration_since(*checked_at) < MRF_RETIREMENT_PROOF_RECHECK_INTERVAL =>
+                        {
+                            false
+                        }
+                        _ => {
+                            let retired = manager
+                                .mrf_bucket_incarnation_retired(bucket, source_incarnation)
+                                .await
+                                .unwrap_or(false);
+                            self.retirement_checks.insert(cache_key, (now, retired));
+                            retired
+                        }
+                    };
+                    generation.insert(retired.then(Vec::new))
+                }
+            };
+            if let Some(intents) = retirement {
+                intents.push(&entry.intent);
+                continue;
+            }
+
+            // Schedule the oldest due hold during the same retirement scan.
             if probe_held
                 && matches!(entry.state, ResponsibilityState::HeldUnverifiedLegacy { .. })
                 && entry.intent.kind == MrfKind::PartialWrite
@@ -451,35 +475,15 @@ impl PartialWrites {
         }
 
         self.retirement_checks
-            .retain(|generation, _| intents_by_generation.contains_key(generation));
-        for ((bucket, incarnation), intents) in intents_by_generation {
-            let retired = match self.retirement_checks.get(&(bucket.clone(), incarnation)) {
-                Some((_, true)) => true,
-                Some((checked_at, false))
-                    if now.saturating_duration_since(*checked_at) < MRF_RETIREMENT_PROOF_RECHECK_INTERVAL =>
-                {
-                    false
-                }
-                _ => {
-                    let retired = manager
-                        .mrf_bucket_incarnation_retired(bucket.as_ref(), incarnation)
-                        .await
-                        .unwrap_or(false);
-                    self.retirement_checks.insert((bucket.clone(), incarnation), (now, retired));
-                    retired
-                }
-            };
-            if !retired {
-                continue;
-            }
+            .retain(|(bucket, incarnation), _| generations.contains_key(&(bucket.as_ref(), *incarnation)));
 
-            for intent in intents {
-                let Some(anchor) = MrfDurableRepairAnchor::from_intent(intent, incarnation)
-                    .filter(|anchor| anchor.bucket_incarnation_id == incarnation)
-                else {
-                    continue;
-                };
-                publish_mrf_absence(anchor);
+        // Group emitted proofs by incarnation. Only retired generations need
+        // per-intent scratch storage.
+        for ((_, incarnation), intents) in generations {
+            for intent in intents.into_iter().flatten() {
+                if let Some(anchor) = MrfDurableRepairAnchor::from_intent(intent, incarnation) {
+                    publish_mrf_absence(anchor);
+                }
             }
         }
 

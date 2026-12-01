@@ -740,7 +740,7 @@ async fn degraded_deleted_partial_write_is_discharged_by_an_absence_proof_inner(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_unversioned_partial_write_is_discharged_automatically_after_delete() {
     use rustfs_common::mrf_channel::{MrfDurableRepairAnchor, MrfIntent, MrfKind, MrfScope, try_rearm_mrf_replay_intent};
-    use storage_api::integration::{DeleteOptions, lookup_config_for_pools};
+    use storage_api::integration::{DeleteOptions, NamespaceLocking as _, lookup_config_for_pools};
 
     const BUCKET: &str = "held-absence";
     const OBJECT: &str = "chunks/held-then-deleted";
@@ -802,12 +802,18 @@ async fn held_unversioned_partial_write_is_discharged_automatically_after_delete
                 rustfs_common::mrf_channel::MrfIngressResult::Enqueued
             );
             let mut anchor = MrfDurableRepairAnchor::from_intent(&intent, incarnation).expect("valid exact test anchor");
+            let namespace = set.new_ns_lock(BUCKET, OBJECT).await.expect("object namespace lock");
+            let writer = namespace
+                .get_write_lock(Duration::from_secs(2))
+                .await
+                .expect("hold object write lock");
             assert!(
-                !env.ecstore
-                    .probe_mrf_unversioned_absence(&anchor)
+                !tokio::time::timeout(Duration::from_secs(2), env.ecstore.probe_mrf_unversioned_absence(&anchor))
                     .await
+                    .expect("a present object must finish the probe while the writer owns its namespace")
                     .expect("check the present object")
             );
+            drop(writer);
             assert!(snapshot_contains(OBJECT).await, "a healthy legacy object cannot retire the obligation");
 
             const PREPARED: &str = "chunks/prepared-delete";

@@ -242,7 +242,7 @@ pub(crate) fn classify_heal_error(error: &Error) -> HealErrorClass {
         | Error::ReplacementNamespaceChanged
         | Error::TransientSkip { .. }
         | Error::BucketDiscoveryIncomplete => HealErrorClass::Transient,
-        Error::LegacyMrfUnverified { .. } => HealErrorClass::Permanent,
+        Error::LegacyMrfUnverified { .. } | Error::MrfStorageProofUnavailable { .. } => HealErrorClass::Permanent,
         Error::Storage(error) => classify_storage_error(error),
         Error::Disk(error) => classify_disk_error(error),
         Error::Io(error) => classify_io_error(error),

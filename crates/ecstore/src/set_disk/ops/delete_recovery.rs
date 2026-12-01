@@ -603,18 +603,18 @@ impl SetDisks {
     /// With the lifecycle fence held by the caller, check the exact set without
     /// repairing payloads or settling delete transactions.
     pub(crate) async fn probe_mrf_unversioned_absence(&self, bucket: &str, object: &str) -> crate::error::Result<bool> {
-        // Lock order matches delete recovery: lifecycle, raw object, transaction, then inventory validation.
-        let namespace = self.new_ns_lock(bucket, object).await?;
-        let object_guard = namespace.get_read_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
-        let disks = self.get_disks_internal().await;
-        if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
+        let first = {
+            let disks = self.disks.read().await;
+            disks
+                .iter()
+                .flatten()
+                .find(|disk| disk.is_local())
+                .or_else(|| disks.iter().flatten().next())
+                .cloned()
+        };
+        let Some(first) = first else {
             return Ok(false);
-        }
-
-        let first_disk = disks
-            .iter()
-            .position(|disk| disk.as_ref().is_some_and(|disk| disk.is_local()))
-            .unwrap_or(0);
+        };
         let missing = async |disk: &DiskStore| match disk
             .read_version("", bucket, object, "", &crate::disk::ReadOptions::default())
             .await
@@ -623,13 +623,17 @@ impl SetDisks {
             Ok(_) => Ok(false),
             Err(error) => Err(error),
         };
-        let Some(first) = disks.get(first_disk).and_then(Option::as_ref) else {
-            return Ok(false);
-        };
-        if !missing(first).await? {
+        if !missing(&first).await? {
             return Ok(false);
         }
+        // Lock order matches delete recovery: lifecycle, raw object, transaction, then inventory validation.
+        let namespace = self.new_ns_lock(bucket, object).await?;
+        let object_guard = namespace.get_read_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
         let transaction_guard = self.acquire_delete_transaction_lock(bucket, object).await?;
+        let disks = self.get_disks_internal().await;
+        if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
+            return Ok(false);
+        }
         // The fast rejection is a hint. Read every member under both locks
         // before accepting a candidate absence.
         if try_join_all(disks.iter().flatten().map(missing)).await?.contains(&false) {
