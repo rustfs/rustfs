@@ -217,3 +217,75 @@ async fn single_page_query_does_not_persist_a_session() {
         .unwrap();
     assert!(objects.iter().all(|object| !object.contains("/query-results/")));
 }
+
+#[tokio::test]
+async fn list_pages_allow_dynamic_max_results_and_never_return_empty_segment_pages() {
+    let fixture = catalog_fixture().await;
+    let mut context = service_request(&fixture);
+    execute(&fixture, &context).await.unwrap();
+    context.request = Request::PutVectors(dto::PutVectorsInput {
+        vector_bucket_name: Some("vectors".into()),
+        index_name: Some("service-index".into()),
+        index_arn: None,
+        vectors: (0..18)
+            .map(|ordinal| dto::PutInputVector {
+                key: format!("seg-{ordinal:02}"),
+                data: dto::VectorData {
+                    float32: vec![1.0, 2.0, 3.0],
+                },
+                metadata: Some(serde_json::json!({"private": "p".repeat(80 * 1024)})),
+            })
+            .collect(),
+    });
+    execute(&fixture, &context).await.unwrap();
+
+    // Segment 15 of 16 skips 15 x 80 KiB (~1.2 MiB > 1 MiB) unselected rows before its first match;
+    // page 1 must still return non-empty vectors rather than an empty page.
+    context.request = Request::ListVectors(dto::ListVectorsInput {
+        vector_bucket_name: Some("vectors".into()),
+        index_name: Some("service-index".into()),
+        index_arn: None,
+        max_results: Some(10),
+        next_token: None,
+        segment_count: Some(16),
+        segment_index: Some(15),
+        return_data: Some(true),
+        return_metadata: Some(true),
+    });
+    let VectorExecution::Complete(Response::ListVectors(seg_page)) = execute(&fixture, &context).await.unwrap() else {
+        panic!("segmented ListVectors page");
+    };
+    assert_eq!(seg_page.vectors.len(), 1);
+    assert_eq!(seg_page.vectors[0].key, "seg-15");
+    assert!(seg_page.next_token.is_none());
+
+    // Varying maxResults across continuation pages (1 -> 5 -> 500) must return the exact ordered stream.
+    let mut collected = Vec::new();
+    let mut next_token = None;
+    for page_size in [1, 5, 500] {
+        context.request = Request::ListVectors(dto::ListVectorsInput {
+            vector_bucket_name: Some("vectors".into()),
+            index_name: Some("service-index".into()),
+            index_arn: None,
+            max_results: Some(page_size),
+            next_token,
+            segment_count: None,
+            segment_index: None,
+            return_data: Some(false),
+            return_metadata: Some(false),
+        });
+        let VectorExecution::Complete(Response::ListVectors(page)) = execute(&fixture, &context).await.unwrap() else {
+            panic!("dynamic maxResults page");
+        };
+        assert!(!page.vectors.is_empty());
+        assert!(page.vectors.len() <= usize::try_from(page_size).unwrap());
+        collected.extend(page.vectors.into_iter().map(|row| row.key));
+        next_token = page.next_token;
+        if next_token.is_none() {
+            break;
+        }
+    }
+    assert!(next_token.is_none());
+    let expected: Vec<_> = (0..18).map(|ordinal| format!("seg-{ordinal:02}")).collect();
+    assert_eq!(collected, expected);
+}

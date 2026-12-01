@@ -442,6 +442,24 @@ fn sized_metadata(key: &str, size: usize, unit: &str, encoded_unit_bytes: usize)
     Document::Object(HashMap::from([(key.to_owned(), Document::String(value))]))
 }
 
+fn sized_filterable_metadata(size: usize) -> HashMap<String, Document> {
+    let mut object = HashMap::new();
+    let mut json_map = serde_json::Map::new();
+    for index in 0..20 {
+        let key = format!("f{index:02}");
+        let val = "a".repeat(2_000);
+        object.insert(key.clone(), Document::String(val.clone()));
+        json_map.insert(key, Value::String(val));
+    }
+    let tail_len = size.checked_sub(40_230).expect("filterable size >= 40230");
+    assert!(tail_len <= 2_048, "each filterable string stays within 2048 UTF-8 bytes");
+    let tail = "x".repeat(tail_len);
+    object.insert("f20".into(), Document::String(tail.clone()));
+    json_map.insert("f20".into(), Value::String(tail));
+    assert_eq!(serde_json::to_vec(&json_map).unwrap().len(), size);
+    object
+}
+
 async fn metadata_boundaries(fixture: &Fixture, server: &SdkServer, arn: &str) {
     let client = &server.client;
     client
@@ -451,7 +469,8 @@ async fn metadata_boundaries(fixture: &Fixture, server: &SdkServer, arn: &str) {
         .send()
         .await
         .unwrap();
-    for (key, maximum) in [("private", 40_960), ("秘密", 40_960), ("group", 2_048), ("é", 2_048)] {
+    // Non-filterable total metadata boundary: 102,400 serialized JSON bytes.
+    for (key, maximum) in [("private", 102_400), ("秘密", 102_400)] {
         for (unit, encoded_bytes) in [("x", 1), ("é", 2), ("\"\\\n", 6)] {
             for size in [maximum - 1, maximum, maximum + 1] {
                 let mut record = vector("saved", [5.0, 6.0], "replaced");
@@ -483,7 +502,62 @@ async fn metadata_boundaries(fixture: &Fixture, server: &SdkServer, arn: &str) {
             }
         }
     }
-    let equivalent = "é".repeat((2_048 - 12) / 2);
+    // Individual filterable string value boundary: 2,048 UTF-8 bytes.
+    for key in ["group", "é"] {
+        for unit in ["x", "é", "\"\\\n"] {
+            let unit_utf8 = unit.len();
+            for utf8_len in [2_047, 2_048, 2_049] {
+                let value = unit.repeat(utf8_len / unit_utf8) + &"x".repeat(utf8_len % unit_utf8);
+                assert_eq!(value.len(), utf8_len);
+                let mut record = vector("saved", [5.0, 6.0], "replaced");
+                record.metadata = Document::Object(HashMap::from([(key.to_owned(), Document::String(value))]));
+                if utf8_len <= 2_048 {
+                    client
+                        .put_vectors()
+                        .index_arn(arn)
+                        .vectors(record.clone())
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_saved(server, arn, &record).await;
+                } else {
+                    let before = snapshot(fixture, server, arn).await;
+                    record.key = "oversized-string".into();
+                    validation_error!(
+                        client
+                            .put_vectors()
+                            .index_arn(arn)
+                            .vectors(vector("saved", [9.0, 9.0], "must-not-replace"))
+                            .vectors(record)
+                            .send()
+                            .await
+                    );
+                    assert_eq!(snapshot(fixture, server, arn).await, before);
+                }
+            }
+        }
+    }
+    // Multi-key filterable metadata object boundary: 40,960 serialized JSON bytes.
+    for filterable_size in [40_959, 40_960, 40_961] {
+        let mut record = vector("saved", [5.0, 6.0], "filterable-obj");
+        record.metadata = Document::Object(sized_filterable_metadata(filterable_size));
+        if filterable_size <= 40_960 {
+            client
+                .put_vectors()
+                .index_arn(arn)
+                .vectors(record.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_saved(server, arn, &record).await;
+        } else {
+            let before = snapshot(fixture, server, arn).await;
+            record.key = "oversized-filterable".into();
+            validation_error!(client.put_vectors().index_arn(arn).vectors(record).send().await);
+            assert_eq!(snapshot(fixture, server, arn).await, before);
+        }
+    }
+    let equivalent = "é".repeat(2_048 / 2);
     let value = json!({"indexArn":arn,"vectors":[{"key":"saved","data":{"float32":[5,6]},"metadata":{"group":equivalent}}]});
     let literal = serde_json::to_string(&value).unwrap();
     let escaped = literal.replace('é', "\\u00e9");
@@ -500,12 +574,11 @@ async fn metadata_boundaries(fixture: &Fixture, server: &SdkServer, arn: &str) {
         assert_observation(server, &marker, body.as_bytes(), 200, true);
         assert_saved(server, arn, &expected).await;
     }
-    let metadata = Document::Object(HashMap::from([
-        ("group".into(), Document::String("g".repeat(2_048 - 12))),
-        ("private".into(), Document::String("p".repeat(40_960 - 2_048 - 13))),
-    ]));
+    // Combined exact ceiling: 40,960 B filterable + 61,440 B non-filterable = 102,400 B total.
+    let mut combined = sized_filterable_metadata(40_960);
+    combined.insert("private".into(), Document::String("p".repeat(102_400 - 40_960 - 13)));
     let mut record = vector("saved", [7.0, 8.0], "combined");
-    record.metadata = metadata;
+    record.metadata = Document::Object(combined.clone());
     client
         .put_vectors()
         .index_arn(arn)
@@ -514,6 +587,31 @@ async fn metadata_boundaries(fixture: &Fixture, server: &SdkServer, arn: &str) {
         .await
         .unwrap();
     assert_saved(server, arn, &record).await;
+    let before = snapshot(fixture, server, arn).await;
+    combined.insert("private".into(), Document::String("p".repeat(102_400 - 40_960 - 12)));
+    record.metadata = Document::Object(combined);
+    validation_error!(client.put_vectors().index_arn(arn).vectors(record.clone()).send().await);
+    assert_eq!(snapshot(fixture, server, arn).await, before);
+
+    // Key length (1..=63) and filterable value-type boundaries.
+    for invalid_meta in [
+        Document::Object(HashMap::from([(String::new(), Document::String("empty".into()))])),
+        Document::Object(HashMap::from([("k".repeat(64), Document::String("long".into()))])),
+        Document::Object(HashMap::from([("group".into(), Document::Null)])),
+        Document::Object(HashMap::from([(
+            "group".into(),
+            Document::Object(HashMap::from([("nested".into(), Document::Bool(true))])),
+        )])),
+        Document::Object(HashMap::from([(
+            "group".into(),
+            Document::Array(vec![Document::Array(vec![Document::Bool(true)])]),
+        )])),
+    ] {
+        let mut invalid = vector("saved", [9.0, 9.0], "invalid");
+        invalid.metadata = invalid_meta;
+        validation_error!(client.put_vectors().index_arn(arn).vectors(invalid).send().await);
+        assert_eq!(snapshot(fixture, server, arn).await, before);
+    }
 
     let mut fifty: HashMap<String, Document> = (0..50)
         .map(|number| (format!("k{number:02}"), Document::Bool(true)))
