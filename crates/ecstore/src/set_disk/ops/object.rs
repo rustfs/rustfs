@@ -4680,11 +4680,18 @@ impl SetDisks {
         let disks = self.get_disks_internal().await;
 
         let mut object_lock_guard = None;
-        let mut decommission_object_lock_guard = None;
+        let mut decommission_object_lock_guard: Vec<crate::store::ObjectLockDiagGuard> = Vec::new();
         let mut decommission_target_lock_covered = false;
         let mut decommission_capacity_guard = None;
         let mut bucket_lifecycle_guard = None;
         let mut publication_commit_guard: Option<RemoteTuplePublicationCommitGuard> = None;
+        let multipool_unversioned_conditional = opts.decommission_capacity_admission.is_some()
+            && opts.http_preconditions.is_some()
+            && !opts.no_lock
+            && !opts.data_movement
+            && !opts.replication_request
+            && !opts.versioned
+            && !opts.version_suspended;
 
         // This pre-body check is advisory fast-fail only: the authoritative
         // precondition evaluation happens under the commit namespace lock
@@ -4692,9 +4699,11 @@ impl SetDisks {
         // it across client-paced body ingestion starves concurrent reads of
         // the same object into lock-timeout 503s (rustfs/backlog#2074).
         // Data movement skips the advisory read: its staleness predicate is
-        // only meaningful at commit time.
+        // only meaningful at commit time. Multi-pool unversioned conditional
+        // PUTs run a cross-pool advisory check in ECStore before pool selection.
         if opts.http_preconditions.is_some()
             && !opts.data_movement
+            && !multipool_unversioned_conditional
             && let Some(err) = self.check_write_precondition(bucket, object, opts).await
         {
             return Err(err);
@@ -4783,6 +4792,9 @@ impl SetDisks {
             &mut user_defined,
             crate::object_api::ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX,
         );
+        if !opts.data_movement {
+            rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX);
+        }
         if crate::io_support::rio::encryption_frame_v2_enabled()
             && !opts.preserve_ciphertext
             && !opts.data_movement
@@ -5342,44 +5354,30 @@ impl SetDisks {
                 opts
             };
 
-            if let Some(store) = opts.decommission_capacity_admission.as_ref() {
+            let decommission_store = opts.decommission_capacity_admission.clone();
+            let multipool_conditional_commit = multipool_unversioned_conditional
+                && publication_fence.is_none()
+                && write_context.acquires_namespace()
+                && decommission_store.is_some()
+                && !self.ctx.lock_manager().is_disabled();
+            if multipool_conditional_commit {
+                let store = decommission_store.as_ref().expect("checked decommission_store above");
                 #[cfg(test)]
                 {
                     crate::core::pools::notify_decommission_external_object_commit_phase_started(store.id);
                     crate::core::pools::wait_for_decommission_external_object_commit_phase_release(store.id).await;
                 }
-                let (object_guard, target_lock_covered, capacity_guard) = store
-                    .acquire_external_decommission_commit_guards(
-                        self.pool_index,
-                        bucket,
-                        object,
-                        !write_context.acquires_namespace() || object_lock_guard.is_some(),
-                        DecommissionCapacityAdmission::Mutation,
-                    )
-                    .await?;
-                decommission_object_lock_guard = object_guard;
-                decommission_target_lock_covered = target_lock_covered;
-                decommission_capacity_guard = capacity_guard;
-            }
-            if publication_fence.is_some()
-                || (write_context.acquires_namespace() && object_lock_guard.is_none() && !decommission_target_lock_covered)
-            {
                 #[cfg(any(test, feature = "test-util"))]
                 pause_put_object_commit(bucket, object, PutObjectCommitPause::BeforeNamespace).await;
                 if let Some(expected_incarnation_id) = source_bucket_incarnation_id
                     && opts.bucket_lifecycle_lock_fence.is_none()
                 {
                     bucket_lifecycle_guard = Some(
-                        metadata_sys::object_store_in(&self.ctx)
-                            .await?
+                        store
                             .acquire_bucket_incarnation_fence(bucket, expected_incarnation_id)
                             .await?,
                     );
                 }
-                // Capture the metadata-transaction snapshot before taking the object
-                // write lock so reservation::begin reuses it without calling
-                // new_ns_lock(bucket, bucket) (preventing self-deadlock on key == bucket
-                // and avoiding bucket-namespace contention with concurrent writers).
                 if metadata_sys::needs_commit_metadata_snapshot(&self.ctx, bucket, opts) {
                     let mut pre_snapshot_opts = opts.clone();
                     if let Some(guard) = bucket_lifecycle_guard.as_ref() {
@@ -5394,22 +5392,84 @@ impl SetDisks {
                     .await?;
                     opts = &pre_lock_commit_opts;
                 }
-                if let Some(fence) = publication_fence.take() {
-                    publication_commit_guard = Some(fence.into_commit_guard(self.pool_index, bucket, object).await?);
-                } else {
-                    #[cfg(any(test, feature = "test-util"))]
+                #[cfg(any(test, feature = "test-util"))]
+                notify_put_object_commit_namespace_pending(bucket, object);
+                decommission_object_lock_guard = store
+                    .acquire_all_physical_object_write_locks("put_object_commit", bucket, object)
+                    .await?;
+                #[cfg(any(test, feature = "test-util"))]
+                notify_put_object_commit_namespace_acquired(bucket, object);
+                decommission_target_lock_covered = true;
+            } else {
+                if let Some(store) = decommission_store.as_ref() {
+                    #[cfg(test)]
                     {
-                        object_lock_guard = Some(
-                            self.acquire_write_lock_diag_with_pending_hook("put_object_commit", bucket, object, || {
-                                notify_put_object_commit_namespace_pending(bucket, object);
-                            })
-                            .await?,
-                        );
-                        notify_put_object_commit_namespace_acquired(bucket, object);
+                        crate::core::pools::notify_decommission_external_object_commit_phase_started(store.id);
+                        crate::core::pools::wait_for_decommission_external_object_commit_phase_release(store.id).await;
                     }
-                    #[cfg(not(any(test, feature = "test-util")))]
+                    let (object_guard, target_lock_covered, capacity_guard) = store
+                        .acquire_external_decommission_commit_guards(
+                            self.pool_index,
+                            bucket,
+                            object,
+                            !write_context.acquires_namespace() || object_lock_guard.is_some(),
+                            DecommissionCapacityAdmission::Mutation,
+                        )
+                        .await?;
+                    decommission_object_lock_guard.extend(object_guard);
+                    decommission_target_lock_covered = target_lock_covered;
+                    decommission_capacity_guard = capacity_guard;
+                }
+                if publication_fence.is_some()
+                    || (write_context.acquires_namespace() && object_lock_guard.is_none() && !decommission_target_lock_covered)
+                {
+                    #[cfg(any(test, feature = "test-util"))]
+                    pause_put_object_commit(bucket, object, PutObjectCommitPause::BeforeNamespace).await;
+                    if let Some(expected_incarnation_id) = source_bucket_incarnation_id
+                        && opts.bucket_lifecycle_lock_fence.is_none()
                     {
-                        object_lock_guard = Some(self.acquire_write_lock_diag("put_object_commit", bucket, object).await?);
+                        bucket_lifecycle_guard = Some(
+                            metadata_sys::object_store_in(&self.ctx)
+                                .await?
+                                .acquire_bucket_incarnation_fence(bucket, expected_incarnation_id)
+                                .await?,
+                        );
+                    }
+                    // Capture the metadata-transaction snapshot before taking the object
+                    // write lock so reservation::begin reuses it without calling
+                    // new_ns_lock(bucket, bucket) (preventing self-deadlock on key == bucket
+                    // and avoiding bucket-namespace contention with concurrent writers).
+                    if metadata_sys::needs_commit_metadata_snapshot(&self.ctx, bucket, opts) {
+                        let mut pre_snapshot_opts = opts.clone();
+                        if let Some(guard) = bucket_lifecycle_guard.as_ref() {
+                            guard.attach_to_object_options(&mut pre_snapshot_opts);
+                        }
+                        pre_lock_commit_opts = metadata_sys::capture_commit_metadata_snapshot_for_options_in(
+                            &self.ctx,
+                            bucket,
+                            source_bucket_incarnation_id,
+                            &pre_snapshot_opts,
+                        )
+                        .await?;
+                        opts = &pre_lock_commit_opts;
+                    }
+                    if let Some(fence) = publication_fence.take() {
+                        publication_commit_guard = Some(fence.into_commit_guard(self.pool_index, bucket, object).await?);
+                    } else {
+                        #[cfg(any(test, feature = "test-util"))]
+                        {
+                            object_lock_guard = Some(
+                                self.acquire_write_lock_diag_with_pending_hook("put_object_commit", bucket, object, || {
+                                    notify_put_object_commit_namespace_pending(bucket, object);
+                                })
+                                .await?,
+                            );
+                            notify_put_object_commit_namespace_acquired(bucket, object);
+                        }
+                        #[cfg(not(any(test, feature = "test-util")))]
+                        {
+                            object_lock_guard = Some(self.acquire_write_lock_diag("put_object_commit", bucket, object).await?);
+                        }
                     }
                 }
             }
@@ -5418,11 +5478,21 @@ impl SetDisks {
             let namespace_lock_acquired_to_commit_ready_started = rustfs_io_metrics::put_stage_timer();
             let commit_ready_precondition_and_timestamp_started = rustfs_io_metrics::put_stage_timer();
 
-            if opts.http_preconditions.is_some()
-                && let Some(err) = self.check_write_precondition(bucket, object, opts).await
+            let multipool_commit_time_floor = if multipool_unversioned_conditional
+                && write_context.acquires_namespace()
+                && let Some(store) = decommission_store.as_ref()
             {
-                return Err(err);
-            }
+                store
+                    .evaluate_multipool_unversioned_write_precondition_at_commit(self.pool_index, bucket, object, opts)
+                    .await?
+            } else {
+                if opts.http_preconditions.is_some()
+                    && let Some(err) = self.check_write_precondition(bucket, object, opts).await
+                {
+                    return Err(err);
+                }
+                None
+            };
 
             if bucket == RUSTFS_META_BUCKET
                 && object == "pool.bin"
@@ -5486,7 +5556,8 @@ impl SetDisks {
             // the same object. Internal callers with an explicit timestamp keep
             // their supplied value.
             if opts.mod_time.is_none() {
-                let commit_time = Some(OffsetDateTime::now_utc());
+                let now = OffsetDateTime::now_utc();
+                let commit_time = Some(multipool_commit_time_floor.map_or(now, |floor| std::cmp::max(now, floor)));
                 for pfi in &mut parts_metadatas {
                     pfi.mod_time = commit_time;
                     for part in &mut pfi.parts {
@@ -5654,8 +5725,8 @@ impl SetDisks {
                                 });
                             }
                             if decommission_object_lock_guard
-                                .as_ref()
-                                .is_some_and(|guard| guard.is_lock_lost())
+                                .iter()
+                                .any(crate::store::ObjectLockDiagGuard::is_lock_lost)
                             {
                                 return Err(StorageError::NamespaceLockQuorumUnavailable {
                                     mode: "put_object_external_namespace",
@@ -5807,8 +5878,8 @@ impl SetDisks {
             // against the decommission capacity ledger; holding this guard
             // through rename_data keeps the namespace -> capacity order.
             if decommission_object_lock_guard
-                .as_ref()
-                .is_some_and(|guard| guard.is_lock_lost())
+                .iter()
+                .any(crate::store::ObjectLockDiagGuard::is_lock_lost)
             {
                 return Err(StorageError::NamespaceLockQuorumUnavailable {
                     mode: "put_object_external_namespace",
@@ -5839,7 +5910,13 @@ impl SetDisks {
             );
 
             let quota_begin_started = rustfs_io_metrics::put_stage_timer();
-            let quota_context = reservation::begin(&self.ctx, bucket, object, opts, self.pool_index, self.set_index).await?;
+            let quota_begin_bucket = if opts.skip_quota_enforcement {
+                RUSTFS_META_BUCKET
+            } else {
+                bucket
+            };
+            let quota_context =
+                reservation::begin(&self.ctx, quota_begin_bucket, object, opts, self.pool_index, self.set_index).await?;
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_READY_QUOTA_BEGIN,
                 quota_begin_started,
@@ -5977,7 +6054,7 @@ impl SetDisks {
             let commit_tmp_dir = tmp_dir.clone();
             let commit_rollback_receipt = rollback_receipt.clone();
             let commit_object_lock_guard = object_lock_guard.take();
-            let commit_decommission_object_lock_guard = decommission_object_lock_guard.take();
+            let commit_decommission_object_lock_guard = std::mem::take(&mut decommission_object_lock_guard);
             let commit_publication_guard = publication_commit_guard.take();
             let commit_bucket_lifecycle_guard = bucket_lifecycle_guard.take();
             let commit_object_lock_config_snapshot = opts.object_lock_config_snapshot.clone();
@@ -5989,7 +6066,7 @@ impl SetDisks {
             // remote leases.
             let commit_owns_namespace_guard = write_context.has_borrowed_owner()
                 || commit_object_lock_guard.is_some()
-                || commit_decommission_object_lock_guard.is_some()
+                || !commit_decommission_object_lock_guard.is_empty()
                 || commit_publication_guard.is_some();
             let commit_write_completion = opts.write_completion;
             let bound_rename_dispatch = commit_write_completion == crate::object_api::WriteCompletion::TailDrained
@@ -6074,8 +6151,8 @@ impl SetDisks {
                         || write_context.is_lock_lost()
                         || _object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
                         || _decommission_object_lock_guard
-                            .as_ref()
-                            .is_some_and(|guard| guard.is_lock_lost())
+                            .iter()
+                            .any(crate::store::ObjectLockDiagGuard::is_lock_lost)
                         || _publication_guard
                             .as_ref()
                             .is_some_and(RemoteTuplePublicationCommitGuard::is_lock_lost)
@@ -6148,8 +6225,8 @@ impl SetDisks {
                         || write_context.is_lock_lost()
                         || _object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
                         || _decommission_object_lock_guard
-                            .as_ref()
-                            .is_some_and(|guard| guard.is_lock_lost())
+                            .iter()
+                            .any(crate::store::ObjectLockDiagGuard::is_lock_lost)
                         || _publication_guard
                             .as_ref()
                             .is_some_and(RemoteTuplePublicationCommitGuard::is_lock_lost)
@@ -6390,7 +6467,7 @@ impl SetDisks {
                         let publication_guard = _publication_guard.take();
                         let bucket_lifecycle_guard = _bucket_lifecycle_guard.take();
                         let object_lock_config_snapshot = _object_lock_config_snapshot.take();
-                        let decommission_object_lock_guard = _decommission_object_lock_guard.take();
+                        let decommission_object_lock_guard = std::mem::take(&mut _decommission_object_lock_guard);
                         let decommission_capacity_guard = _decommission_capacity_guard.take();
                         let cleanup_bucket = commit_bucket.clone();
                         let cleanup_object = commit_object.clone();
@@ -10700,6 +10777,21 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         };
         let mut replacement_metadata = (*src_info.user_defined).clone();
         rustfs_filemeta::shard_integrity::clear_integrity_metadata(&mut replacement_metadata);
+        rustfs_utils::http::metadata_compat::remove_str(
+            &mut replacement_metadata,
+            crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+        );
+        if !src_info.version_only
+            && let Some(value) =
+                rustfs_utils::http::get_consistent_str(&fi.metadata, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX)
+                    .filter(|val| Uuid::parse_str(val.trim()).ok().is_some_and(|id| !id.is_nil()))
+        {
+            rustfs_utils::http::insert_str(
+                &mut replacement_metadata,
+                crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+                value.to_owned(),
+            );
+        }
         if src_info.version_only {
             // Shared shard files retain the selected version's persisted framing.
             let suffix = crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX;
@@ -11226,7 +11318,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // Only a concrete generation with a different identity is stale.
             if let Some(expected) = dobj.expected_identity
                 && (gerr.is_none() || matches!(gerr.as_ref(), Some(StorageError::MethodNotAllowed)))
-                && (goi.data_dir != expected.data_dir
+                && ((goi.data_dir != expected.data_dir && goi.logical_body_revision() != expected.data_dir)
                     || goi.mod_time != expected.mod_time
                     || goi.delete_marker != expected.delete_marker)
             {
