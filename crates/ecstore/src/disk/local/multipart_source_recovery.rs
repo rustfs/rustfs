@@ -135,6 +135,7 @@ impl LocalDisk {
             }
             MultipartSourceOperation::UpgradeLegacy { .. }
             | MultipartSourceOperation::PrepareAbort { .. }
+            | MultipartSourceOperation::PrepareMissingAbort { .. }
             | MultipartSourceOperation::CommitAbort { .. }
             | MultipartSourceOperation::DeleteAborted { .. }
             | MultipartSourceOperation::ConfirmCleanupTarget { .. } => futures::future::Either::Right(
@@ -205,6 +206,7 @@ impl LocalDisk {
             MultipartSourceOperation::Inspect { .. }
             | MultipartSourceOperation::UpgradeLegacy { .. }
             | MultipartSourceOperation::PrepareAbort { .. }
+            | MultipartSourceOperation::PrepareMissingAbort { .. }
             | MultipartSourceOperation::CommitAbort { .. }
             | MultipartSourceOperation::DeleteAborted { .. }
             | MultipartSourceOperation::ConfirmCleanupTarget { .. } => Err(DiskError::UnsupportedDisk),

@@ -812,6 +812,7 @@ impl DataMovementMultipartAbortGuard {
             let disks = set.get_disks_internal().await;
             let cleanup = prepare_source_cleanup(
                 &disks,
+                set.cohort_disk_ids()?,
                 bucket,
                 object,
                 &self.upload_path,
@@ -871,6 +872,7 @@ impl StaleMultipartCleanupGuard {
         let disks = set.get_disks_internal().await;
         let cleanup = prepare_source_cleanup(
             &disks,
+            set.cohort_disk_ids()?,
             bucket,
             object,
             &self.upload_path,
@@ -2118,6 +2120,7 @@ impl SetDisks {
             }
         }
         let mut inspection_error = None;
+        let mut quorum_retired = false;
         if include_recovery {
             let observed = cleanup_source_metadata(
                 &disks,
@@ -2132,6 +2135,12 @@ impl SetDisks {
             inspection_error = observed.inspection_error;
             if let Some(original) = observed.certified_original {
                 return Ok((original, parts_metadata));
+            }
+            if let Some(original) = observed.quorum_retired_original {
+                if quorum_mode == MultipartMetadataQuorum::Cleanup {
+                    return Ok((original, parts_metadata));
+                }
+                quorum_retired = true;
             }
         }
         let mut recovery_seen = false;
@@ -2193,8 +2202,9 @@ impl SetDisks {
         }
         // A partial Abort can leave only primary metadata below identity
         // quorum. Recovery callers must preserve that uncertainty just as
-        // they do for retained publication authority, without authorizing GC.
-        let authority_seen = recovery_seen || (include_recovery && errs.iter().any(Option::is_none));
+        // they do for retained publication authority, without authorizing GC,
+        // except when write_quorum verified missing roots prove retirement.
+        let authority_seen = !quorum_retired && (recovery_seen || (include_recovery && errs.iter().any(Option::is_none)));
         let map_error = |error| {
             let error = map_upload_id_metadata_error(bucket, object, upload_id, error);
             if quorum_mode == MultipartMetadataQuorum::BindingRead
@@ -4440,6 +4450,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         let disks = self.get_disks_internal().await;
         let cleanup = prepare_source_cleanup(
             &disks,
+            self.cohort_disk_ids()?,
             bucket,
             object,
             &upload_id_path,
