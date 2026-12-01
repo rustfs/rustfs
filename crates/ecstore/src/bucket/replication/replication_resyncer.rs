@@ -354,9 +354,8 @@ fn replica_etag_verification_enabled() -> bool {
 /// mismatch fails the replication instead. Encrypted sources are exempt: an
 /// SSE-C ciphertext passthrough sends ciphertext while the source ETag is the
 /// plaintext MD5 (that path has its own HEAD-back audit), and a managed-SSE
-/// (SSE-S3 / SSE-KMS) source stores a keyed fingerprint, or a legacy plaintext
-/// MD5, that the ETag of the target's re-encrypted replica can neither confirm
-/// nor refute. A managed-SSE source forwards no checksum either
+/// source can carry either a content MD5 or an opaque fingerprint depending
+/// on its scheme and writer version. A target can assign its own ETag. A managed-SSE source forwards no checksum either
 /// (`replication_put_object_options`), so its replica has no post-PUT
 /// content audit.
 fn verify_single_part_replica(

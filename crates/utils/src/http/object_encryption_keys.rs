@@ -73,13 +73,15 @@ pub const REPLICATION_SSE_SEALED_KEY_HEADER: &str = "X-Rustfs-Replication-Server
 pub const REPLICATION_ENCRYPTED_MULTIPART_HEADER: &str = "X-Rustfs-Replication-Encrypted-Multipart";
 
 pub const SUFFIX_OPAQUE_ENCRYPTED_ETAG: &str = "server-side-encryption-opaque-etag";
+/// The writer selected SSE-S3's content ETag for this object or multipart session.
+pub const SUFFIX_SSE_S3_ETAG: &str = "server-side-encryption-s3-etag";
 
-/// Old encrypted objects can carry a plaintext MD5. Keyless listings expose
-/// an encrypted ETag only when its producer recorded the protected format.
+/// Keyless listings require a writer marker for an opaque ETag or for the SSE-S3 content ETag.
 /// Legacy multipart original-size fields alone do not establish encryption.
 pub fn etag_can_be_listed(metadata: &HashMap<String, String>) -> bool {
     let mut requires_proof = false;
     let mut protected_format_seen = false;
+    let mut s3_format_seen = false;
     for (key, value) in metadata {
         if super::metadata_compat::matches_either_internal_key_ignore_ascii_case(key, SUFFIX_OPAQUE_ENCRYPTED_ETAG) {
             // Every alias must attest the same protected format, even after a valid one.
@@ -87,13 +89,30 @@ pub fn etag_can_be_listed(metadata: &HashMap<String, String>) -> bool {
                 return false;
             }
             protected_format_seen = true;
+        } else if super::metadata_compat::matches_either_internal_key_ignore_ascii_case(key, SUFFIX_SSE_S3_ETAG) {
+            if value != "v1" {
+                return false;
+            }
+            s3_format_seen = true;
+            requires_proof = true;
         } else if !requires_proof && !protected_format_seen {
             requires_proof = super::is_object_encryption_marker(key)
                 || key.eq_ignore_ascii_case(SSEC_ORIGINAL_SIZE_HEADER)
                 || super::starts_with_ignore_ascii_case(key, RUSTFS_INTERNAL_ENCRYPTION_PREFIX);
         }
     }
-    !requires_proof || protected_format_seen
+    !requires_proof
+        || protected_format_seen
+        || (s3_format_seen
+            && metadata
+                .get("x-amz-server-side-encryption")
+                .is_some_and(|value| value == "AES256")
+            && contains_managed_encryption_metadata(metadata)
+            && !metadata.keys().any(|key| {
+                super::starts_with_ignore_ascii_case(key, "x-amz-server-side-encryption-customer-")
+                    || key.eq_ignore_ascii_case(MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER)
+                    || key.eq_ignore_ascii_case("x-amz-server-side-encryption-aws-kms-key-id")
+            }))
 }
 
 /// Stored SSE-C metadata keys and the wire names they replicate under.
@@ -357,6 +376,22 @@ mod tests {
             ("x-minio-encryption-original-size".to_owned(), "10485760".to_owned()),
         ]);
         assert!(etag_can_be_listed(&both_sizes));
+    }
+
+    #[test]
+    fn keyless_listings_require_the_sse_s3_writer_marker_and_scheme() {
+        let mut metadata = HashMap::from([
+            ("x-amz-server-side-encryption".to_owned(), "AES256".to_owned()),
+            (INTERNAL_ENCRYPTION_KEY_HEADER.to_owned(), "wrapped".to_owned()),
+        ]);
+        assert!(!etag_can_be_listed(&metadata));
+        super::super::metadata_compat::insert_str(&mut metadata, SUFFIX_SSE_S3_ETAG, "v1".to_owned());
+        assert!(etag_can_be_listed(&metadata));
+        metadata.insert(SSEC_ALGORITHM_HEADER.to_owned(), "AES256".to_owned());
+        assert!(!etag_can_be_listed(&metadata));
+        metadata.remove(SSEC_ALGORITHM_HEADER);
+        metadata.insert("x-amz-server-side-encryption".to_owned(), "aws:kms".to_owned());
+        assert!(!etag_can_be_listed(&metadata));
     }
 
     #[test]

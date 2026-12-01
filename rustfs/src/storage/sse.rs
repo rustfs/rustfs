@@ -510,6 +510,7 @@ impl EncryptionMaterialExt for EncryptionMaterial {
             }
             (EncryptionKeyKind::Direct, None) => WriteEncryption::singlepart(self.key_bytes, self.base_nonce),
         }
+        .for_sse_type(self.sse_type)
     }
 }
 

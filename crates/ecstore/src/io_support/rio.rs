@@ -31,6 +31,7 @@ use native as variant;
 pub use variant::*;
 
 use rustfs_utils::CompressionAlgorithm;
+use rustfs_utils::http::object_encryption_keys::SSEType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadCompressionBackend {
@@ -61,6 +62,7 @@ pub enum ReadEncryptionBackend {
 pub struct WriteEncryption {
     key_bytes: [u8; 32],
     mode: WriteEncryptionMode,
+    s3_content_etag: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -83,6 +85,7 @@ impl WriteEncryption {
         Self {
             key_bytes: object_key,
             mode: WriteEncryptionMode::SinglepartObjectKey,
+            s3_content_etag: false,
         }
     }
 
@@ -90,6 +93,7 @@ impl WriteEncryption {
         Self {
             key_bytes,
             mode: WriteEncryptionMode::Singlepart { base_nonce },
+            s3_content_etag: false,
         }
     }
 
@@ -100,6 +104,7 @@ impl WriteEncryption {
                 base_nonce,
                 multipart_part_number,
             },
+            s3_content_etag: false,
         }
     }
 
@@ -107,7 +112,30 @@ impl WriteEncryption {
         Self {
             key_bytes: object_key,
             mode: WriteEncryptionMode::MultipartObjectKey { multipart_part_number },
+            s3_content_etag: false,
         }
+    }
+
+    /// SSE-S3 clients verify a single PUT or upload part against the MD5 of the original bytes.
+    pub const fn for_sse_type(mut self, scheme: SSEType) -> Self {
+        self.s3_content_etag = matches!(scheme, SSEType::SseS3);
+        self
+    }
+
+    fn encrypt(self, reader: impl rustfs_rio::Reader + 'static, actual_size: i64) -> std::io::Result<HashReader> {
+        let key = self.key_bytes;
+        let encrypted = match self.mode {
+            WriteEncryptionMode::SinglepartObjectKey => variant::encrypt_under_object_key(reader, key),
+            WriteEncryptionMode::Singlepart { base_nonce } => variant::encrypt_singlepart(reader, key, base_nonce),
+            WriteEncryptionMode::MultipartLegacy {
+                base_nonce,
+                multipart_part_number,
+            } => variant::encrypt_part(reader, key, base_nonce, multipart_part_number),
+            WriteEncryptionMode::MultipartObjectKey { multipart_part_number } => {
+                variant::encrypt_part_under_object_key(reader, key, multipart_part_number)
+            }
+        };
+        HashReader::from_reader(encrypted, HashReader::SIZE_PRESERVE_LAYER, actual_size, None, None, false)
     }
 }
 
@@ -148,6 +176,19 @@ impl WritePlan {
 
         let delegate_inner_etag = self.compression.is_none() && reader.is_etag_reader();
         let encrypted = self.encryption.is_some();
+        let s3_content_etag = self.encryption.is_some_and(|enc| enc.s3_content_etag);
+        if s3_content_etag {
+            // The incoming hash may be disabled or use a bucket-specific algorithm.
+            // Hash the original stream so every SSE-S3 write has the same MD5 contract.
+            reader = HashReader::from_reader(
+                rustfs_rio::EtagReader::new(reader, None),
+                HashReader::SIZE_PRESERVE_LAYER,
+                actual_size,
+                None,
+                None,
+                false,
+            )?;
+        }
         if let Some(algorithm) = self.compression {
             reader = HashReader::from_reader(
                 compression_reader(reader, algorithm, encrypted),
@@ -159,7 +200,11 @@ impl WritePlan {
             )?;
         }
 
-        if let Some(encryption) = self.encryption {
+        if let Some(encryption) = self.encryption
+            && encryption.s3_content_etag
+        {
+            reader = encryption.encrypt(reader, actual_size)?;
+        } else if let Some(encryption) = self.encryption {
             let etag_nonce = match encryption.mode {
                 WriteEncryptionMode::Singlepart { base_nonce } => base_nonce,
                 WriteEncryptionMode::SinglepartObjectKey => [0u8; 12],
@@ -170,25 +215,13 @@ impl WritePlan {
             };
             let protected_reader = rustfs_rio::EtagReader::new_encrypted(reader, encryption.key_bytes, etag_nonce)?
                 .with_inner_etag_delegation(delegate_inner_etag);
-            let key = encryption.key_bytes;
-            let encrypt_reader = match encryption.mode {
-                WriteEncryptionMode::SinglepartObjectKey => variant::encrypt_under_object_key(protected_reader, key),
-                WriteEncryptionMode::Singlepart { base_nonce } => variant::encrypt_singlepart(protected_reader, key, base_nonce),
-                WriteEncryptionMode::MultipartLegacy {
-                    base_nonce,
-                    multipart_part_number,
-                } => variant::encrypt_part(protected_reader, key, base_nonce, multipart_part_number),
-                WriteEncryptionMode::MultipartObjectKey { multipart_part_number } => {
-                    variant::encrypt_part_under_object_key(protected_reader, key, multipart_part_number)
-                }
-            };
-            reader = HashReader::from_reader(encrypt_reader, HashReader::SIZE_PRESERVE_LAYER, actual_size, None, None, false)?;
+            reader = encryption.encrypt(protected_reader, actual_size)?;
         }
 
         // `ignore_value` deliberately avoids a second hasher over compressed or
         // encrypted bytes. The inner reader still validates the plaintext request
         // checksum while this outer reader exposes the request checksum context.
-        reader.encrypted_etag = encrypted;
+        reader.encrypted_etag = encrypted && !s3_content_etag;
         reader.add_non_trailing_checksum(checksum, true)?;
         reader.set_trailer(trailer);
 
@@ -204,6 +237,35 @@ mod tests {
     use rustfs_utils::CompressionAlgorithm;
     use std::io::Cursor;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn sse_s3_content_etag_hashes_plaintext_before_compression_and_encryption() {
+        let data = b"same bytes through each write plan";
+        let size = data.len() as i64;
+        let mut control = HashReader::from_stream(Cursor::new(data), size, size, None, None, false).unwrap();
+        control.read_to_end(&mut Vec::new()).await.unwrap();
+        let expected = control.try_resolve_etag().unwrap();
+        for encryption in [
+            WriteEncryption::singlepart([1; 32], [2; 12]),
+            WriteEncryption::singlepart_object_key([1; 32]),
+            WriteEncryption::multipart([1; 32], [2; 12], 1),
+            WriteEncryption::multipart_object_key([1; 32], 1),
+        ] {
+            for compress in [false, true] {
+                let mut plan = WritePlan::new().with_encryption(encryption.for_sse_type(SSEType::SseS3));
+                if compress {
+                    plan = plan.with_compression(CompressionAlgorithm::default());
+                }
+                let source = HashReader::from_stream(Cursor::new(data), size, size, None, None, false).unwrap();
+                let mut reader = plan.apply(source, size).unwrap();
+                let mut stored = Vec::new();
+                reader.read_to_end(&mut stored).await.unwrap();
+                assert_ne!(stored, data);
+                assert_eq!(reader.try_resolve_etag().as_ref(), Some(&expected));
+                assert!(!reader.encrypted_etag, "a plaintext MD5 cannot attest an opaque ETag");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn write_plan_encryption_persists_protected_etags_for_every_mode() {
