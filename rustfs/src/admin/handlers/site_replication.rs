@@ -1683,6 +1683,9 @@ async fn site_replicator_secret_from_bucket_targets(access_key: &str, state: &Si
     let mut recovered: Option<String> = None;
 
     for bucket in buckets {
+        if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+            continue;
+        }
         let Ok(targets) = metadata_sys::list_bucket_targets(&bucket.name).await else {
             continue;
         };
@@ -1928,6 +1931,9 @@ async fn reconcile_site_replication_buckets() -> S3Result<()> {
     let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
 
     for bucket in buckets {
+        if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+            continue;
+        }
         if let Err(err) = ensure_site_replication_bucket_setup_with_runtime(&bucket.name, &runtime).await {
             warn!(
                 event = EVENT_ADMIN_SITE_REPLICATION_STATE,
@@ -5374,6 +5380,9 @@ async fn cleanup_removed_site_replication_buckets(removed_deployment_ids: &HashS
     let mut removed = 0usize;
 
     for bucket in buckets {
+        if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+            continue;
+        }
         match cleanup_removed_site_replication_bucket(&bucket.name, removed_deployment_ids).await {
             Ok(bucket_removed) => {
                 removed = removed.saturating_add(bucket_removed);
@@ -5489,6 +5498,9 @@ async fn backfill_existing_buckets_after_add(
 
     let resync_id = Uuid::new_v4().to_string();
     for bucket in &buckets {
+        if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+            continue;
+        }
         let operation_name = bucket.name.clone();
         let lock_bucket = operation_name.clone();
         let operation_state = state.clone();
@@ -5644,6 +5656,9 @@ async fn refresh_bucket_targets_after_service_account_rotation() {
     };
 
     for bucket in buckets {
+        if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+            continue;
+        }
         if let Err(err) = ensure_site_replication_bucket_targets(&bucket.name).await {
             warn!(
                 event = EVENT_ADMIN_SITE_REPLICATION_STATE,
@@ -5669,6 +5684,9 @@ async fn refresh_bucket_targets_after_endpoint_edit(pending_id: &str, service_ac
     // bucket this loop wrote afterwards.
     let mut rewritten = Vec::new();
     for bucket in buckets {
+        if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+            continue;
+        }
         let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(&bucket.name)
             .await
             .map_err(ApiError::from)?;
@@ -7283,6 +7301,9 @@ impl Operation for SiteReplicationAddHandler {
                     .map_err(ApiError::from)?
                     .into_iter()
                     .map(|bucket| bucket.name)
+                    .filter(|name| {
+                        !crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(name)
+                    })
                     .collect::<HashSet<_>>();
                 ensure_add_bucket_set_matches_preflight(&expected_buckets, &present)?;
                 let (state, edit_generation) = update_site_replication_state(move |state| {
@@ -8629,6 +8650,9 @@ impl Operation for SiteReplicationResyncOpHandler {
                     .map_err(ApiError::from)?
                     .into_iter()
                     .map(|bucket| bucket.name)
+                    .filter(|name| {
+                        !crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(name)
+                    })
                     .collect();
                 bucket_names.sort();
                 let now = OffsetDateTime::now_utc();

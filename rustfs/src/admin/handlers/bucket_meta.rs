@@ -399,6 +399,12 @@ impl Operation for ExportBucketMetadata {
                 .await
                 .map_err(|e| s3_error!(InternalError, "failed to list buckets: {e}"))?
         } else {
+            if BucketMetadata::is_canonical_vector_storage_bucket_id(&query.bucket) {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "vector storage buckets are not managed via S3 bucket metadata export"
+                ));
+            }
             let bucket = store
                 .get_bucket_info(&query.bucket, &BucketOptions::default())
                 .await
@@ -410,6 +416,9 @@ impl Operation for ExportBucketMetadata {
         let mut errors = Vec::new();
 
         for bucket in buckets {
+            if BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                continue;
+            }
             for &conf in BUCKET_METADATA_CONFIG_FILES {
                 let conf_path = path_join_buf(&[bucket.name.as_str(), conf]);
                 let config = match exported_bucket_config(&bucket.name, conf).await {
@@ -565,6 +574,9 @@ impl Operation for ImportBucketMetadata {
             }
 
             let bucket_name = file_path_split[0].to_string();
+            if BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket_name) {
+                continue;
+            }
             if !bucket_names.contains(&bucket_name) {
                 bucket_names.push(bucket_name);
             }
@@ -628,6 +640,9 @@ impl Operation for ImportBucketMetadata {
             }
 
             let bucket_name = file_path_split[0];
+            if BucketMetadata::is_canonical_vector_storage_bucket_id(bucket_name) {
+                continue;
+            }
             let conf_name = file_path_split[1];
 
             // create bucket if not exists
