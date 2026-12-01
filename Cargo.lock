@@ -13379,8 +13379,9 @@ dependencies = [
 
 [[package]]
 name = "rustfs-uring"
-version = "0.3.0"
-source = "git+https://github.com/rustfs/uring.git?rev=eb8fc160e71d804427de1e905f5c226d580f71bf#eb8fc160e71d804427de1e905f5c226d580f71bf"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5d9b7f02481f7a178db09da8dc3ed63c85debb370ecfa8b5a015706b58025ba"
 dependencies = [
  "io-uring",
  "libc",
