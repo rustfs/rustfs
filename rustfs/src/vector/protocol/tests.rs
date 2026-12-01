@@ -888,7 +888,7 @@ fn query_response_preserves_finite_and_absent_distances() {
 }
 
 #[test]
-fn policy_length_untag_count_and_kms_arn_pattern_are_enforced() {
+fn bucket_policy_size_is_validated_in_bytes() {
     let valid_policy = format!("{{\"s\":\"{}\"}}", "x".repeat(20 * 1024 - 8));
     assert_eq!(valid_policy.len(), 20 * 1024);
     assert!(parse("PutVectorBucketPolicy", json!({"vectorBucketName":"test-bucket","policy":valid_policy})).is_ok());
@@ -899,21 +899,30 @@ fn policy_length_untag_count_and_kms_arn_pattern_are_enforced() {
         let body: Value = serde_json::from_slice(&error.body_bytes()).unwrap();
         assert_eq!(body["fieldList"][0]["path"], "policy");
     }
+}
 
-    let untag_route =
-        Route::recognize(&Method::DELETE, "/tags/arn%3Aaws%3As3vectors%3Aus-east-1%3A%3Abucket%2Ftest-bucket").unwrap();
-    let fifty_query = (0..50).map(|idx| format!("tagKeys=k{idx}")).collect::<Vec<_>>().join("&");
-    assert!(untag_route.parse(Some(&fifty_query), b"", REGION).is_ok());
-    let fifty_one_query = (0..51).map(|idx| format!("tagKeys=k{idx}")).collect::<Vec<_>>().join("&");
-    let untag_err = untag_route.parse(Some(&fifty_one_query), b"", REGION).unwrap_err();
-    assert_eq!(untag_err.code(), ErrorCode::Validation);
-    let untag_body: Value = serde_json::from_slice(&untag_err.body_bytes()).unwrap();
-    assert_eq!(untag_body["fieldList"][0]["path"], "tagKeys");
+#[test]
+fn untag_resource_validates_each_requested_key() {
+    let route = Route::recognize(&Method::DELETE, "/tags/arn%3Aaws%3As3vectors%3Aus-east-1%3A%3Abucket%2Ftest-bucket").unwrap();
+    let query = (0..51).map(|idx| format!("tagKeys=k{idx}")).collect::<Vec<_>>().join("&");
+    let Request::UntagResource(input) = route.parse(Some(&query), b"", REGION).unwrap() else {
+        panic!("expected UntagResource")
+    };
+    assert_eq!(input.tag_keys.len(), 51);
+    let error = route.parse(Some(&format!("{query}&tagKeys=")), b"", REGION).unwrap_err();
+    let body: Value = serde_json::from_slice(&error.body_bytes()).unwrap();
+    assert_eq!(body["fieldList"][0]["path"], "tagKeys[51]");
+}
 
+#[test]
+fn kms_key_arn_follows_the_service_model() {
+    let prefix = "arn:aws:kms:us-east-1:123456789012:key/";
+    let longest = format!("{prefix}{}", "a".repeat(2048 - prefix.len()));
     for valid_kms_arn in [
         "arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
         "arn:aws-cn:kms:cn-north-1:123456789012:key/mrk-1234567890abcdef",
         "arn:aws-us-gov:kms:us-gov-west-1:123456789012:key/key_1.2",
+        &longest,
     ] {
         assert!(
             parse(
@@ -929,12 +938,10 @@ fn policy_length_untag_count_and_kms_arn_pattern_are_enforced() {
     }
 
     for invalid_kms_arn in [
-        "arn:aws:kms::123456789012:key/1234abcd",
-        "arn:aws--bad:kms:us-east-1:123456789012:key/1234abcd",
-        "arn:aws:kms:us-east-1:123456789012:key/nested/slash",
-        "arn:aws:kms:us-east-1:123456789012:key/with space",
-        "arn:aws:kms:us-east-1:123456789012:key/trailing\n",
-        &format!("arn:aws:kms:us-east-1:123456789012:key/{}", "a".repeat(257)),
+        "arn:aws:kms:us-east-1:12345:key/1234abcd",
+        "arn:aws:kms:us-east-1:123456789012:alias/example",
+        "arn:aws:kms:us-east-1:123456789012:key/",
+        &format!("{longest}a"),
     ] {
         assert_validation(
             "CreateVectorBucket",

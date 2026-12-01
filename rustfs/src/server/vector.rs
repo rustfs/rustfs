@@ -302,29 +302,30 @@ fn claims_vector_service<B>(request: &http::Request<B>) -> bool {
             (Some(_), Some(_), Some(_), Some("s3vectors"), Some("aws4_request"), None)
         )
     }
-    let mut saw_authorization = false;
-    for value in request.headers().get_all(http::header::AUTHORIZATION) {
-        saw_authorization = true;
-        if value
-            .to_str()
-            .ok()
-            .and_then(|value| value.strip_prefix("AWS4-HMAC-SHA256 "))
-            .is_some_and(|value| {
-                value
-                    .split(',')
-                    .any(|field| field.trim().strip_prefix("Credential=").is_some_and(vector_scope))
-            })
-        {
-            return true;
-        }
-    }
-    if saw_authorization {
-        return false;
+    if request.headers().contains_key(http::header::AUTHORIZATION) {
+        return request.headers().get_all(http::header::AUTHORIZATION).iter().any(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.strip_prefix("AWS4-HMAC-SHA256 "))
+                .is_some_and(|value| {
+                    value
+                        .split(',')
+                        .any(|field| field.trim().strip_prefix("Credential=").is_some_and(vector_scope))
+                })
+        });
     }
     request.uri().query().is_some_and(|query| {
-        query.contains("X-Amz-Credential")
-            && query.contains("s3vectors")
-            && url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| key == "X-Amz-Credential" && vector_scope(&value))
+        query.split('&').any(|pair| {
+            let Some((key, _)) = pair.split_once('=') else { return false };
+            (key == "X-Amz-Credential" || key.contains('%'))
+                && rustfs_gateway::sig::RawQuery::new(pair)
+                    .decoded_value("X-Amz-Credential")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .is_some_and(vector_scope)
+        })
     })
 }
 

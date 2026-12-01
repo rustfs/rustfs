@@ -79,6 +79,20 @@ fn dispatch_uses_signing_scope_without_claiming_action_named_s3_objects() {
     }
 }
 
+#[test]
+fn presigned_routing_uses_the_decoded_credential_name_and_scope() {
+    for (name, service, expected) in [
+        ("%58-Amz-Credential", "s3vectors", true),
+        ("X-Amz-Credential", "s3%76ectors", true),
+        ("%58-Amz-Credential", "%733", false),
+        ("prefix", "s3%76ectors", false),
+    ] {
+        let uri = format!("/ListIndexes?{name}=test%2F20261121%2Fus-east-1%2F{service}%2Faws4_request");
+        let request = http::Request::builder().uri(uri).body(()).unwrap();
+        assert_eq!(claims_vector_service(&request), expected);
+    }
+}
+
 #[tokio::test]
 async fn pre_readiness_dispatch_returns_service_unavailable() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));

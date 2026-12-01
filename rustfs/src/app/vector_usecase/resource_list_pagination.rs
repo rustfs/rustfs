@@ -7,10 +7,7 @@ use super::*;
 use crate::table_catalog::VectorBucketBindingV1;
 use rustfs_utils::crypto::{HmacSha256, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
 use zeroize::Zeroizing;
-
-static PROCESS_FALLBACK_CURSOR_SECRET: LazyLock<Zeroizing<[u8; 32]>> = LazyLock::new(|| Zeroizing::new(rand::random()));
 
 #[derive(Serialize)]
 struct ResourceListCursorBody<'a> {
@@ -67,15 +64,8 @@ impl ResourceListPagination {
     ) -> Result<Self, ProtocolError> {
         let app = service.server.installed_app_context().ok_or_else(unavailable)?;
         let deployment = app.object_store().id;
-        let root_secret = app
-            .action_credentials()
-            .get()
-            .filter(|cred| !cred.secret_key.is_empty())
-            .map(|cred| Zeroizing::new(cred.secret_key.into_bytes()));
-        let master_secret = root_secret
-            .as_deref()
-            .map(Vec::as_slice)
-            .unwrap_or_else(|| PROCESS_FALLBACK_CURSOR_SECRET.as_slice());
+        let root = app.action_credentials().get().ok_or_else(unavailable)?;
+        let master_secret = Zeroizing::new(root.secret_key.into_bytes());
         let prefix = match request {
             Request::ListVectorBuckets(input) => input.prefix.as_deref(),
             Request::ListIndexes(input) => input.prefix.as_deref(),
@@ -84,7 +74,7 @@ impl ResourceListPagination {
         Self::new(
             request.operation(),
             deployment,
-            master_secret,
+            &master_secret,
             &service.region,
             authorization.verified.pagination_principal()?,
             prefix,

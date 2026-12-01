@@ -169,40 +169,47 @@ fn vector_condition_is_supported(action: S3VectorsAction, key: &KeyName) -> bool
 }
 
 fn validate_vector_statement(
+    effect: &Effect,
     actions: &ActionSet,
     not_actions: &ActionSet,
     resources: &ResourceSet,
     not_resources: &ResourceSet,
     conditions: &Functions,
 ) -> Result<()> {
-    let has_vector_action = actions.iter().any(|action| matches!(action, Action::S3VectorsAction(_)));
-    let has_vector_not_action = not_actions.iter().any(|action| matches!(action, Action::S3VectorsAction(_)));
+    // Allow/NotAction is limited to the named families. Deny/NotAction covers the
+    // complement across services, so its exceptions do not scope the resources.
+    let exclusions_scope_grant = matches!(effect, Effect::Allow) && !not_actions.is_empty();
+    let scoped_actions = if exclusions_scope_grant { not_actions } else { actions };
+    let has_vector_action = scoped_actions
+        .iter()
+        .any(|action| matches!(action, Action::S3VectorsAction(_)));
     let has_vector_resource = resources
         .iter()
         .chain(not_resources.iter())
         .any(|resource| matches!(resource, Resource::S3Vectors(_)));
-    if (has_vector_action && actions.iter().any(|action| !matches!(action, Action::S3VectorsAction(_))))
-        || (has_vector_not_action && not_actions.iter().any(|action| !matches!(action, Action::S3VectorsAction(_))))
+    if has_vector_action
+        && scoped_actions
+            .iter()
+            .any(|action| !matches!(action, Action::S3VectorsAction(_)))
     {
         return Err(IamError::MixedActionFamilies.into());
     }
-    if ((has_vector_action || has_vector_not_action)
+    if (has_vector_action
         && resources
             .iter()
             .chain(not_resources.iter())
             .any(|resource| !matches!(resource, Resource::S3Vectors(_) | Resource::All)))
         || (has_vector_resource
-            && actions
+            && scoped_actions
                 .iter()
-                .chain(not_actions.iter())
                 .any(|action| !matches!(action, Action::S3VectorsAction(_) | Action::All)))
     {
         return Err(IamError::InvalidResource("s3vectors".into(), "resource and action families differ".into()).into());
     }
-    if has_vector_action || has_vector_not_action || has_vector_resource {
+    if has_vector_action || has_vector_resource {
         for key in conditions.keys() {
             key.is_valid()?;
-            let supported = if has_vector_action {
+            let supported = if has_vector_action && !exclusions_scope_grant {
                 actions.iter().any(|action| {
                     matches!(action, Action::S3VectorsAction(action) if vector_condition_is_supported(*action, &key.name))
                 })
@@ -518,8 +525,15 @@ impl Statement {
             let Some(resource) = requested_vector_resource(action, args.bucket, args.object, args.conditions) else {
                 return false;
             };
-            if validate_vector_statement(&self.actions, &self.not_actions, &self.resources, &self.not_resources, &self.conditions)
-                .is_err()
+            if validate_vector_statement(
+                &self.effect,
+                &self.actions,
+                &self.not_actions,
+                &self.resources,
+                &self.not_resources,
+                &self.conditions,
+            )
+            .is_err()
             {
                 return false;
             }
@@ -648,7 +662,14 @@ impl Validator for Statement {
         self.not_actions.is_valid()?;
         self.resources.is_valid()?;
         self.not_resources.is_valid()?;
-        validate_vector_statement(&self.actions, &self.not_actions, &self.resources, &self.not_resources, &self.conditions)?;
+        validate_vector_statement(
+            &self.effect,
+            &self.actions,
+            &self.not_actions,
+            &self.resources,
+            &self.not_resources,
+            &self.conditions,
+        )?;
 
         Ok(())
     }
@@ -720,8 +741,15 @@ impl BPStatement {
             let Some(resource) = requested_vector_resource(action, args.bucket, args.object, args.conditions) else {
                 return false;
             };
-            if validate_vector_statement(&self.actions, &self.not_actions, &self.resources, &self.not_resources, &self.conditions)
-                .is_err()
+            if validate_vector_statement(
+                &self.effect,
+                &self.actions,
+                &self.not_actions,
+                &self.resources,
+                &self.not_resources,
+                &self.conditions,
+            )
+            .is_err()
             {
                 return false;
             }
@@ -818,7 +846,14 @@ impl Validator for BPStatement {
         self.not_actions.is_valid()?;
         self.resources.is_valid()?;
         self.not_resources.is_valid()?;
-        validate_vector_statement(&self.actions, &self.not_actions, &self.resources, &self.not_resources, &self.conditions)?;
+        validate_vector_statement(
+            &self.effect,
+            &self.actions,
+            &self.not_actions,
+            &self.resources,
+            &self.not_resources,
+            &self.conditions,
+        )?;
 
         Ok(())
     }
@@ -1289,25 +1324,36 @@ mod s3vectors_tests {
         assert!(!policy.statements[0].principal.is_match("*"));
     }
 
+    #[tokio::test]
+    async fn s3vectors_deny_not_action_preserves_cross_service_exceptions() {
+        let policy = policy(json!([
+            {"Effect":"Allow","Action":"s3vectors:*","Resource":INDEX},
+            {"Effect":"Deny","NotAction":["s3:GetObject","s3vectors:GetVectors"],"Resource":INDEX}
+        ]));
+        let context = conditions();
+        assert!(allowed(&policy, "s3vectors:GetVectors", "media", "embeddings.v1", &context).await);
+        assert!(!allowed(&policy, "s3vectors:QueryVectors", "media", "embeddings.v1", &context).await);
+    }
+
     #[test]
-    fn s3vectors_not_action_enforces_family_resource_and_condition_isolation() {
+    fn s3vectors_allow_not_action_enforces_family_resource_and_condition_isolation() {
         for invalid in [
             json!({
                 "Version":"2012-10-17",
-                "Statement":[{"Effect":"Deny","NotAction":["s3vectors:GetVectors","s3:GetObject"],"Resource":"*"}]
+                "Statement":[{"Effect":"Allow","NotAction":["s3vectors:GetVectors","s3:GetObject"],"Resource":"*"}]
             }),
             json!({
                 "Version":"2012-10-17",
-                "Statement":[{"Effect":"Deny","NotAction":"s3vectors:GetVectors","Resource":"arn:aws:s3:::my-bucket"}]
+                "Statement":[{"Effect":"Allow","NotAction":"s3vectors:GetVectors","Resource":"arn:aws:s3:::my-bucket"}]
             }),
             json!({
                 "Version":"2012-10-17",
-                "Statement":[{"Effect":"Deny","NotAction":"s3:GetObject","Resource":INDEX}]
+                "Statement":[{"Effect":"Allow","NotAction":"s3:GetObject","Resource":INDEX}]
             }),
             json!({
                 "Version":"2012-10-17",
                 "Statement":[{
-                    "Effect":"Deny",
+                    "Effect":"Allow",
                     "NotAction":"s3vectors:GetVectors",
                     "Resource":"*",
                     "Condition":{"StringEquals":{"s3:prefix":"secret"}}
@@ -1321,7 +1367,7 @@ mod s3vectors_tests {
         let valid: Policy = parse_json(json!({
             "Version":"2012-10-17",
             "Statement":[{
-                "Effect":"Deny",
+                "Effect":"Allow",
                 "NotAction":"s3vectors:GetVectors",
                 "Resource":"*",
                 "Condition":{"StringEquals":{"aws:RequestedRegion":"us-east-1"}}

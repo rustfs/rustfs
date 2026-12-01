@@ -792,16 +792,19 @@ fn service_error(operation: Operation, error: VectorServiceError) -> ProtocolErr
         }
         VectorServiceError::Input(error)
         | VectorServiceError::Dataset(crate::vector::lance::DatasetError::InvalidVector(error)) => {
-            let message = error.to_string();
-            let path = match operation {
-                Operation::QueryVectors => "queryVector.float32",
-                Operation::CreateIndex if message.contains("non-filterable metadata") => {
-                    "metadataConfiguration.nonFilterableMetadataKeys"
-                }
-                Operation::CreateIndex => "dimension",
+            use crate::vector::model::VectorInputError::{
+                DuplicateNonFilterableKey, InvalidNonFilterableKeyCount, InvalidNonFilterableKeyLength,
+            };
+            let path = match (operation, &error) {
+                (Operation::QueryVectors, _) => "queryVector.float32",
+                (
+                    Operation::CreateIndex,
+                    InvalidNonFilterableKeyCount | InvalidNonFilterableKeyLength | DuplicateNonFilterableKey,
+                ) => "metadataConfiguration.nonFilterableMetadataKeys",
+                (Operation::CreateIndex, _) => "dimension",
                 _ => "vectors",
             };
-            ProtocolError::validation(path, message)
+            ProtocolError::validation(path, error.to_string())
         }
         VectorServiceError::OperationUnavailable(_) => unavailable(),
         VectorServiceError::Manifest(crate::vector::lance::LanceManifestError::ExpectedHeadConflict) => {

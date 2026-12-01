@@ -23,8 +23,7 @@ pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 20 * 1024 * 1024;
 static TAG_CHARACTERS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[\p{L}\p{Z}\p{N}_.:/=+\-@]*\z").expect("the pinned tag character pattern is valid"));
 static KMS_KEY_ARN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\Aarn:aws(?:-[a-z0-9-]+)?:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9._-]{1,256}\z")
-        .expect("the pinned KMS ARN pattern is valid")
+    Regex::new(r"\Aarn:aws[-a-z0-9]*:kms:[-a-z0-9]*:[0-9]{12}:key/.+\z").expect("the pinned KMS ARN pattern is valid")
 });
 
 pub(super) trait Validate {
@@ -673,7 +672,6 @@ impl Validate for UntagResourceInput {
         {
             let value = &self.tag_keys;
             let field_path = child_path(path, "tagKeys");
-            validate_length(value.len(), 1, 50, &field_path)?;
             for (index, item) in value.iter().enumerate() {
                 let item_path = format!("{field_path}[{index}]");
                 validate_string("TagKey", item, &item_path, region)?;

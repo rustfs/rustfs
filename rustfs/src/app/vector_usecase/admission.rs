@@ -11,7 +11,7 @@ use rustfs_gateway::{
 };
 use rustfs_policy::policy::action::Action;
 use sha2::{Digest as _, Sha256};
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::sync::OnceLock;
 use time::OffsetDateTime;
 
 pub(super) struct VerifiedVectorRequest {
@@ -31,10 +31,6 @@ fn compute_pagination_principal(
     let session_token = request_session_token
         .filter(|token| !token.is_empty())
         .unwrap_or(cred.session_token.as_str());
-    let canonical_claims: Option<BTreeMap<&str, &serde_json::Value>> = cred
-        .claims
-        .as_ref()
-        .map(|claims| claims.iter().map(|(key, value)| (key.as_str(), value)).collect());
     crate::vector::pagination::digest(&(
         "vector-pagination-principal-v2",
         cred.access_key.as_str(),
@@ -42,7 +38,7 @@ fn compute_pagination_principal(
         secret_key_digest,
         session_token,
         sts_generation,
-        canonical_claims,
+        &cred.claims,
     ))
     .map_err(|_| unavailable())
 }
@@ -92,25 +88,7 @@ impl VerifiedVectorRequest {
     }
 
     pub(super) fn pagination_principal(&self) -> Result<[u8; 32], ProtocolError> {
-        if let Some(principal) = self.pagination_principal.get() {
-            return Ok(*principal);
-        }
-        if let Some(cred) = self.envelope.req_info().and_then(|info| info.cred.as_ref()) {
-            let session_token = self.envelope.credentials().and_then(|c| c.session_token());
-            return compute_pagination_principal(cred, session_token, None);
-        }
-        let credentials = self.envelope.credentials().ok_or_else(denied)?;
-        let secret_key_digest: [u8; 32] = Sha256::digest(credentials.secret_key().unwrap_or_default().as_bytes()).into();
-        crate::vector::pagination::digest(&(
-            "vector-pagination-principal-v2",
-            credentials.access_key(),
-            "",
-            secret_key_digest,
-            credentials.session_token().unwrap_or_default(),
-            Option::<[u8; 16]>::None,
-            Option::<BTreeMap<&str, &serde_json::Value>>::None,
-        ))
-        .map_err(|_| unavailable())
+        self.pagination_principal.get().copied().ok_or_else(unavailable)
     }
 
     #[cfg(test)]
@@ -157,35 +135,27 @@ impl VerifiedVectorRequest {
         )
         .await
         .map_err(s3_error)?;
-        let cred = info.cred.as_ref().ok_or_else(denied)?;
-        let sts_generation = if let Some(app) = self.server.installed_app_context()
-            && app.iam().is_ready()
-        {
-            let effective_user = if cred.is_temp() || cred.is_service_account() {
-                cred.parent_user.as_str()
+        if matches!(
+            self.request.operation(),
+            Operation::ListVectorBuckets | Operation::ListIndexes | Operation::ListVectors | Operation::QueryVectors
+        ) {
+            let cred = info.cred.as_ref().ok_or_else(denied)?;
+            let account = if cred.is_temp() || cred.is_service_account() {
+                &cred.parent_user
             } else {
-                cred.access_key.as_str()
+                &cred.access_key
             };
-            if effective_user.is_empty() {
+            let generation = if account.is_empty() {
                 None
             } else {
-                app.iam()
-                    .handle()
-                    .check_key(effective_user)
-                    .await
-                    .ok()
-                    .and_then(|(user, _)| user.and_then(|identity| identity.sts_generation))
-            }
-        } else {
-            None
-        };
-        let principal = compute_pagination_principal(cred, credential.session_token(), sts_generation)?;
-        if let Some(existing) = self.pagination_principal.get() {
-            if existing != &principal {
+                let app = self.server.installed_app_context().ok_or_else(unavailable)?;
+                let (user, _) = app.iam().handle().check_key(account).await.map_err(|_| unavailable())?;
+                user.and_then(|identity| identity.sts_generation)
+            };
+            let principal = compute_pagination_principal(cred, credential.session_token(), generation)?;
+            if self.pagination_principal.get_or_init(|| principal) != &principal {
                 return Err(denied());
             }
-        } else {
-            let _ = self.pagination_principal.set(principal);
         }
         match RequestTarget::resolve(&self.request, &self.region)? {
             RequestTarget::Service => {}
