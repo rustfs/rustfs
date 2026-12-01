@@ -532,9 +532,8 @@ impl PreparedIntegrity {
     }
 }
 
-/// A shared, two-stripe cache coalesces the N readers' proof fetches. The only
-/// async lock is held across a bounded read from at most N replicas; it never
-/// nests another lock. A missing local index may use any authenticated replica.
+/// A shared, two-stripe cache coalesces the N readers' external proof fetches.
+/// A missing local index may use any authenticated replica.
 pub(crate) struct PartProofReader {
     pub(crate) part: PartIntegrity,
     sources: Vec<(DiskStore, String)>,
@@ -549,32 +548,33 @@ struct ProofCache {
     preferred: usize,
 }
 
-type VerifiedStripeKey = (uuid::Uuid, [u8; 32], u32);
+// The root is checked against the complete descriptor during authentication.
+// A cache hit must carry the same geometry, part number, size and stripe count.
+type VerifiedStripeKey = (PartIntegrity, u32);
+const MAX_SHARED_CACHE_STRIPES: u32 = 4;
 
 static VERIFIED_STRIPE_RECORDS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<VerifiedStripeKey, Bytes>>> =
     std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
 fn get_verified_stripe_record(part: &PartIntegrity, stripe: u32) -> Option<Bytes> {
-    VERIFIED_STRIPE_RECORDS
-        .lock()
-        .get(&(part.generation, part.root, stripe))
-        .cloned()
+    VERIFIED_STRIPE_RECORDS.lock().get(&(part.clone(), stripe)).cloned()
 }
 
 fn put_verified_stripe_record(part: &PartIntegrity, stripe: u32, record: Bytes) {
     let mut map = VERIFIED_STRIPE_RECORDS.lock();
+    let key = (part.clone(), stripe);
     if map.len() >= 4096
-        && let Some(evict_key) = map.keys().next().copied()
+        && let Some(evict_key) = map.keys().next().cloned()
     {
         map.remove(&evict_key);
     }
-    map.insert((part.generation, part.root, stripe), record);
+    map.insert(key, record);
 }
 
 pub(crate) fn invalidate_verified_stripe_records(generation: uuid::Uuid) {
     VERIFIED_STRIPE_RECORDS
         .lock()
-        .retain(|(stored_gen, _, _), _| *stored_gen != generation);
+        .retain(|(part, _), _| part.generation != generation);
 }
 
 impl PartProofReader {
@@ -654,72 +654,79 @@ impl PartProofReader {
 
     pub(crate) async fn record(&self, stripe: u32) -> io::Result<Bytes> {
         let offset = self.part.record_offset(stripe).map_err(|_| corrupt())?;
-        if let Some(bytes) = get_verified_stripe_record(&self.part, stripe) {
-            return Ok(bytes);
+        let size = self.part.record_size();
+        // Inline records are immutable and authenticated at construction.
+        if let Some(inline) = &self.inline {
+            return Ok(inline.slice(offset..offset + size));
         }
         let mut cached = self.cached.lock().await;
         if let Some((_, bytes)) = cached.records.iter().find(|(number, _)| *number == stripe) {
             return Ok(bytes.clone());
         }
-        let size = self.part.record_size();
-        let record = if let Some(inline) = &self.inline {
-            inline.slice(offset..offset + size)
+        let share = self.part.stripes <= MAX_SHARED_CACHE_STRIPES;
+        let shared = if share {
+            get_verified_stripe_record(&self.part, stripe)
         } else {
-            let read = |index: usize| async move {
-                let (disk, path) = &self.sources[index];
-                let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                    let mut reader = disk
-                        .read_file_stream(&self.volume, path, offset, size)
-                        .await
-                        .map_err(io::Error::other)?;
-                    let mut bytes = vec![0; size];
-                    reader.read_exact(&mut bytes).await?;
-                    self.part.verify_record(stripe, &bytes).map_err(|_| corrupt())?;
-                    io::Result::Ok(Bytes::from(bytes))
-                })
-                .await;
-                (index, result)
-            };
-            if self.sources.is_empty() {
-                return Err(corrupt());
-            }
-            let preferred = cached.preferred % self.sources.len();
-            let mut pending = FuturesUnordered::new();
-            pending.push(read(preferred));
-            let first = tokio::select! {
-                result = pending.next() => result,
-                () = tokio::time::sleep(std::time::Duration::from_millis(50)) => None,
-            };
-            let mut found = match first {
-                Some((index, Ok(Ok(bytes)))) => Some((index, bytes)),
-                _ => None,
-            };
-            if found.is_none() {
-                for index in 0..self.sources.len() {
-                    if index != preferred {
-                        pending.push(read(index));
-                    }
-                }
-                while let Some((index, result)) = pending.next().await {
-                    if let Ok(Ok(bytes)) = result {
-                        found = Some((index, bytes));
-                        break;
-                    }
-                }
-            }
-            let (index, bytes) = found.ok_or_else(corrupt)?;
-            cached.preferred = index;
-            bytes
+            None
         };
-        self.part.verify_record(stripe, &record).map_err(|_| corrupt())?;
-        if self.part.stripes <= 4 {
-            put_verified_stripe_record(&self.part, stripe, record.clone());
-        }
+        let record = if let Some(record) = shared {
+            record
+        } else {
+            let (replica, record) = self.read_verified_record(stripe, offset, size, cached.preferred).await?;
+            cached.preferred = replica;
+            if share {
+                put_verified_stripe_record(&self.part, stripe, record.clone());
+            }
+            record
+        };
         if cached.records.len() == 2 {
             cached.records.pop_front();
         }
         cached.records.push_back((stripe, record.clone()));
         Ok(record)
+    }
+
+    async fn read_verified_record(
+        &self,
+        stripe: u32,
+        offset: usize,
+        size: usize,
+        preferred: usize,
+    ) -> io::Result<(usize, Bytes)> {
+        if self.sources.is_empty() {
+            return Err(corrupt());
+        }
+        let read = |index: usize| async move {
+            let (disk, path) = &self.sources[index];
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let mut reader = disk
+                    .read_file_stream(&self.volume, path, offset, size)
+                    .await
+                    .map_err(io::Error::other)?;
+                let mut bytes = vec![0; size];
+                reader.read_exact(&mut bytes).await?;
+                self.part.verify_record(stripe, &bytes).map_err(|_| corrupt())?;
+                io::Result::Ok((index, Bytes::from(bytes)))
+            })
+            .await
+        };
+        let mut pending = FuturesUnordered::new();
+        pending.push(read(preferred));
+        tokio::select! {
+            result = pending.next() => {
+                if let Some(Ok(Ok(record))) = result {
+                    return Ok(record);
+                }
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+        pending.extend((0..self.sources.len()).filter(|&index| index != preferred).map(read));
+        while let Some(result) = pending.next().await {
+            if let Ok(Ok(record)) = result {
+                return Ok(record);
+            }
+        }
+        Err(corrupt())
     }
 
     pub(crate) async fn verify(&self, stripe: u32, index: usize, payload: &[u8]) -> io::Result<()> {
@@ -1118,36 +1125,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verified_stripe_record_cache_serves_verified_record_and_still_verifies_payload() {
+    async fn verified_stripe_record_cache_requires_exact_part_descriptor_and_verifies_payload() {
         let layout = IntegrityLayout::new(2, 2, 8, false).expect("layout");
         let mut builder = IntegrityBuilder::new(layout, 1).expect("builder");
         let shards = [b"ABCD".as_slice(), b"EFGH", b"IJKL", b"MNOP"];
         builder.push(shards.into_iter()).await.expect("stripe");
-        let prepared = builder.finish(8).await.expect("index");
-        let inline_bytes = prepared.inline_bytes().expect("inline bytes");
+        builder.push(shards.into_iter()).await.expect("next stripe");
+        let prepared = builder.finish(16).await.expect("index");
+        let bytes = prepared.inline_bytes().expect("index bytes");
         let part = prepared.part;
+        let offset = part.record_offset(0).expect("record offset");
+        let record = bytes.slice(offset..offset + part.record_size());
+        part.verify_record(0, &record)
+            .expect("cache admission requires the exact descriptor");
+        put_verified_stripe_record(&part, 0, record);
 
-        let warm_reader = PartProofReader {
-            part: part.clone(),
-            sources: Vec::new(),
-            volume: "bucket".to_owned(),
-            inline: Some(inline_bytes),
-            cached: Mutex::new(ProofCache::default()),
-        };
-        warm_reader.verify(0, 0, shards[0]).await.expect("warm verify");
+        let mut shortened = part.clone();
+        shortened.size = 8;
+        shortened.stripes = 1;
+        let mismatched_reader =
+            PartProofReader::new(shortened, &[], &[], "bucket", "object").expect("the altered descriptor is structurally valid");
         assert!(
-            get_verified_stripe_record(&part, 0).is_some(),
-            "small verified stripe record should populate the verified stripe cache"
+            mismatched_reader.verify(0, 0, shards[0]).await.is_err(),
+            "a matching generation and root must not admit a shortened part"
         );
 
-        let cached_reader = Arc::new(PartProofReader {
-            part,
-            sources: Vec::new(),
-            volume: "bucket".to_owned(),
-            inline: None,
-            cached: Mutex::new(ProofCache::default()),
-        });
+        let cached_reader = PartProofReader::new(part.clone(), &[], &[], "bucket", "object").expect("matching descriptor");
         cached_reader.verify(0, 0, shards[0]).await.expect("cached verify");
+        invalidate_verified_stripe_records(part.generation);
+        assert!(get_verified_stripe_record(&part, 0).is_none());
+        cached_reader.verify(0, 0, shards[0]).await.expect("request-local verify");
         assert!(
             cached_reader.verify(0, 0, shards[1]).await.is_err(),
             "cached record must still reject corrupt or mismatched shard payloads"
