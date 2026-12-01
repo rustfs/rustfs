@@ -1304,6 +1304,7 @@ pub(crate) fn bucket_target_matches_peer(target: &BucketTarget, peer: &PeerInfo)
 }
 
 pub(crate) fn site_replication_target_arns_by_peer(
+    bucket: &str,
     config: Option<&PersistedReplicationConfiguration>,
 ) -> HashMap<String, String> {
     let mut arns_by_peer = HashMap::new();
@@ -1312,12 +1313,13 @@ pub(crate) fn site_replication_target_arns_by_peer(
     };
 
     let mut configured_arns = Vec::new();
-    if !config.role.trim().is_empty() {
-        configured_arns.push(config.role.clone());
+    let role_arn = config.role.trim();
+    if !role_arn.is_empty() && role_arn.parse::<ARN>().is_ok_and(|parsed| parsed.bucket == bucket) {
+        configured_arns.push(role_arn.to_string());
     }
-    for rule in &config.rules {
+    for rule in config.rules.iter().filter(|rule| is_derived_site_replication_rule(rule)) {
         let arn = rule.destination.bucket.trim();
-        if !arn.is_empty() {
+        if !arn.is_empty() && arn.parse::<ARN>().is_ok_and(|parsed| parsed.bucket == bucket) {
             configured_arns.push(arn.to_string());
         }
     }
@@ -1399,7 +1401,7 @@ pub(crate) fn reconcile_site_replication_bucket_targets(
         return Ok(existing);
     }
 
-    let configured_arns = site_replication_target_arns_by_peer(config);
+    let configured_arns = site_replication_target_arns_by_peer(bucket, config);
     let mut targets = existing.targets;
 
     for peer in state.peers.values() {
@@ -1662,7 +1664,7 @@ pub(crate) fn build_site_replication_config(
     // Reuse the ARN already recorded for a peer so the rule keeps pointing at the same
     // bucket target `reconcile_site_replication_bucket_targets` keys off (a MinIO-era
     // `arn:minio:...` target would otherwise be orphaned by a freshly minted ARN).
-    let configured_arns = site_replication_target_arns_by_peer(existing);
+    let configured_arns = site_replication_target_arns_by_peer(bucket, existing);
     let mut rules = Vec::new();
     for peer in state.peers.values() {
         if peer.deployment_id == local_peer.deployment_id || same_identity_endpoint(&peer.endpoint, &local_peer.endpoint) {

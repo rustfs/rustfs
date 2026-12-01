@@ -138,8 +138,17 @@ impl<T: Send + 'static> Drop for InFlightRpc<'_, T> {
 const LOCK_RPC_LIVENESS_WINDOW_DEADLINES: u32 = 2;
 const LOCK_RPC_REQUEST_BACKOFF_THRESHOLD: u32 = 3;
 const LOCK_RPC_REQUEST_BACKOFF_MAX: Duration = Duration::from_secs(30);
-const LATE_RELEASE_RETRY_DELAYS: [Duration; 3] = [Duration::from_millis(100), Duration::from_millis(500), Duration::from_secs(1)];
-const LATE_RELEASE_IN_FLIGHT_LIMIT: usize = 32;
+const LATE_RELEASE_RETRY_DELAYS: [Duration; 8] = [
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+];
+const LATE_RELEASE_IN_FLIGHT_LIMIT: usize = 256;
 const TIMEOUT_LOG_STATE_MAX: usize = 1024;
 const TIMEOUT_LOG_STATE_RETENTION: Duration = Duration::from_secs(600);
 
@@ -458,6 +467,7 @@ impl RemoteClient {
             suppress_contention_logs: false,
             refresh_interval: None,
             cache_fence_stamp_requested: false,
+            owner_incarnation: None,
         }
     }
 
@@ -468,6 +478,15 @@ impl RemoteClient {
         if let Some(reason) = crate::cluster::rpc::remote_disk::internode_offline_bypass_reason(&self.addr) {
             return Err(LockError::internal(reason));
         }
+        self.get_client_for_cleanup().await
+    }
+
+    async fn get_client_for_cleanup(
+        &self,
+    ) -> Result<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>> {
+        // Unlock and late-release cleanup RPCs intentionally bypass `internode_offline_bypass_reason`
+        // so that as soon as a partitioned or paused peer becomes reachable again, pending lock
+        // releases clear immediately instead of waiting for `remote_disk`'s periodic health monitor.
         node_service_time_out_client(&self.addr, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
             .await
             .map_err(|err| LockError::internal(format!("can not get client, err: {err}")))
@@ -744,6 +763,9 @@ impl RemoteClient {
     fn bounded_acquire_request(request: &LockRequest, deadline: Duration) -> LockRequest {
         let mut bounded = request.clone();
         bounded.acquire_timeout = bounded.acquire_timeout.min(deadline);
+        if bounded.owner_incarnation.is_none() {
+            bounded.owner_incarnation = Some(crate::cluster::rpc::http_auth::tonic_rpc_boot_epoch());
+        }
         bounded
     }
 
@@ -973,7 +995,7 @@ impl RemoteClient {
         let unlock_request = Self::create_unlock_request(lock_id);
         let request_string = serde_json::to_string(&unlock_request)
             .map_err(|e| LockError::internal(format!("Failed to serialize request: {e}")))?;
-        let mut client = self.get_client().await?;
+        let mut client = self.get_client_for_cleanup().await?;
         let resource_summary = unlock_request.resource.to_string();
         let mut req = Request::new(GenerallyLockRequest { args: request_string });
         attach_lock_mutation_body_digest(&mut req)?;
@@ -991,7 +1013,7 @@ impl RemoteClient {
 
     async fn request_release_batch(&self, lock_ids: &[LockId]) -> Result<BatchGenerallyLockResponse> {
         let unlock_requests = lock_ids.iter().map(Self::create_unlock_request).collect::<Vec<_>>();
-        let mut client = self.get_client().await?;
+        let mut client = self.get_client_for_cleanup().await?;
         let resource_summary = Self::summarize_resources(&unlock_requests);
         let mut req = Request::new(BatchGenerallyLockRequest {
             args: unlock_requests
@@ -2284,10 +2306,12 @@ mod tests {
         let request = test_lock_request(Duration::from_secs(30));
         let bounded = RemoteClient::bounded_acquire_request(&request, Duration::from_secs(3));
         assert_eq!(bounded.acquire_timeout, Duration::from_secs(3));
+        assert_eq!(bounded.owner_incarnation, Some(crate::cluster::rpc::http_auth::tonic_rpc_boot_epoch()));
 
         let request = test_lock_request(Duration::from_secs(1));
         let bounded = RemoteClient::bounded_acquire_request(&request, Duration::from_secs(3));
         assert_eq!(bounded.acquire_timeout, Duration::from_secs(1));
+        assert_eq!(bounded.owner_incarnation, Some(crate::cluster::rpc::http_auth::tonic_rpc_boot_epoch()));
     }
 
     #[test]

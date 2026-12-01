@@ -738,6 +738,12 @@ pub trait HealStorageAPI: Send + Sync {
         Ok(None)
     }
 
+    /// Return online formatted drive counts per `(pool_index, set_index)` so
+    /// MRF backoff timers can wake immediately when an offline drive recovers.
+    async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
+        Vec::new()
+    }
+
     /// List versions for healing via a per-erasure-set DISK-WALK union enumerator
     /// (backlog#920). Unlike `list_objects_for_heal_page` (which reflects only the
     /// READ-QUORUM metadata view via `list_object_versions`), this surfaces every
@@ -2187,6 +2193,10 @@ impl HealStorageAPI for ECStoreHealStorage {
             .await
             .map(Some)
             .map_err(Error::Storage)
+    }
+
+    async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
+        self.live_ecstore().online_drive_counts_by_set().await
     }
 
     async fn list_versions_for_heal_page_disk_walk(

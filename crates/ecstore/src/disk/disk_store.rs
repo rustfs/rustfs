@@ -1832,7 +1832,7 @@ impl LocalDiskWrapper {
 
     /// Only suppresses idle monitoring; request paths still validate the format on disk.
     pub(crate) async fn can_skip_background_probe(&self) -> bool {
-        if self.runtime_state() != RuntimeDriveHealthState::Online {
+        if self.retired.is_cancelled() || self.runtime_state() != RuntimeDriveHealthState::Online {
             return false;
         }
         let observed = self.disk.format_info.read().await.id;

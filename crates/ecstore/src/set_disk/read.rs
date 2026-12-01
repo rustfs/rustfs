@@ -1113,10 +1113,26 @@ impl SetDisks {
         };
         let (read_quorum, write_quorum) = match Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count)
             .map_err(|err| dangling_not_found(&err).unwrap_or(err))
-            .map_err(|err| to_object_err(err.into(), vec![bucket, object, &vid]))
         {
             Ok(v) => v,
-            Err(e) => {
+            Err(raw_err) => {
+                if raw_err == DiskError::ErasureReadQuorum
+                    && vid.is_empty()
+                    && dangling_read != DanglingRead::KeepQuorumError
+                    && metadata_fanout_complete
+                    && !crate::bucket::utils::is_meta_bucketname(bucket)
+                    && let Some(snapshot) =
+                        Box::pin(self.read_latest_past_dangling_versions(bucket, object, opts, read_data, purpose, &disks)).await
+                {
+                    rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "reached");
+                    record_get_stage_duration_if_enabled(
+                        GET_OBJECT_PATH_SET_DISK,
+                        GET_STAGE_METADATA_RESOLVE,
+                        metadata_resolve_stage_start,
+                    );
+                    return Ok(snapshot);
+                }
+                let e = to_object_err(raw_err.into(), vec![bucket, object, &vid]);
                 rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, metadata_quorum_outcome(&e));
                 // error!("Self::object_quorum_from_meta: {:?}, bucket: {}, object: {}", &e, bucket, object);
                 record_get_stage_duration_if_enabled(
@@ -1192,14 +1208,30 @@ impl SetDisks {
             && late_materialization_candidate_is_safe(&fi);
         let mut snapshot = if !opts.suppress_read_repair && errs.iter().any(|err| err.is_some()) {
             let version_id = resolved_read_repair_version_id(&fi, opts.version_id.as_deref());
-            submit_read_repair_heal(
-                &fi.volume,
-                &fi.name,
-                version_id.as_deref(),
-                self.pool_index,
-                self.set_index,
-                None,
-                "metadata_read_error",
+            let has_metadata_corruption = errs.iter().any(|err| {
+                matches!(
+                    err,
+                    Some(
+                        DiskError::FileCorrupt
+                            | DiskError::CorruptedFormat
+                            | DiskError::CorruptedBackend
+                            | DiskError::OutdatedXLMeta
+                    )
+                )
+            });
+            submit_read_repair_heal_with_submitter(
+                ReadRepairHealSubmission {
+                    bucket: &fi.volume,
+                    object: &fi.name,
+                    version_id: version_id.as_deref(),
+                    pool_index: self.pool_index,
+                    set_index: self.set_index,
+                    part_number: None,
+                    reason: "metadata_read_error",
+                    mrf_intent: has_metadata_corruption
+                        .then_some((rustfs_common::mrf_channel::MrfKind::MetadataCorruption, None)),
+                },
+                send_read_repair_heal_request,
             )
             .await;
             let mut snapshot = GetObjectFileInfo::owned(fi, parts_metadata, op_online_disks);
@@ -1344,6 +1376,7 @@ impl SetDisks {
 
         let mut best: Option<(Option<time::OffsetDateTime>, GetObjectFileInfo)> = None;
         let mut skipped = Vec::new();
+        let mut recovered_null_overwrite = false;
         let mut settled = false;
         for (reads, (version_id, newest_mod_time)) in candidates.into_iter().enumerate() {
             if best.as_ref().is_some_and(|(selected, _)| newest_mod_time < *selected) {
@@ -1359,7 +1392,7 @@ impl SetDisks {
                 version_id: Some(version_id.clone()),
                 ..opts.clone()
             };
-            match Box::pin(self.get_object_fileinfo_gated_inner(
+            let resolved_snapshot = match Box::pin(self.get_object_fileinfo_gated_inner(
                 bucket,
                 object,
                 &exact,
@@ -1370,21 +1403,41 @@ impl SetDisks {
             ))
             .await
             {
-                Ok(snapshot) => {
-                    let selected = snapshot.fi().mod_time;
-                    let replace = match best.as_ref() {
-                        Some((current, previous)) if selected == *current => {
-                            selected_header(&snapshot)?.sorts_before(&selected_header(previous)?)
-                        }
-                        Some((current, _)) => selected > *current,
-                        None => true,
-                    };
-                    if replace {
-                        best = Some((selected, snapshot));
-                    }
+                Ok(snapshot) => Some((snapshot, true)),
+                Err(StorageError::VersionNotFound(..)) => {
+                    skipped.push(version_id);
+                    None
                 }
-                Err(StorageError::VersionNotFound(..)) => skipped.push(version_id),
+                Err(StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(..))
+                    if version_id == uuid::Uuid::nil().to_string() =>
+                {
+                    let snapshot = self
+                        .read_null_version_past_incomplete_overwrites(bucket, object, &exact, read_data, disks)
+                        .await?;
+                    recovered_null_overwrite = true;
+                    Some((snapshot, false))
+                }
                 Err(_) => return None,
+            };
+            if let Some((snapshot, require_live_header)) = resolved_snapshot {
+                let selected = snapshot.fi().mod_time;
+                let replace = match best.as_ref() {
+                    Some((current, previous)) if selected == *current => {
+                        if require_live_header {
+                            selected_header(&snapshot)?.sorts_before(&selected_header(previous)?)
+                        } else {
+                            match (selected_header(&snapshot), selected_header(previous)) {
+                                (Some(left), Some(right)) => left.sorts_before(&right),
+                                _ => false,
+                            }
+                        }
+                    }
+                    Some((current, _)) => selected > *current,
+                    None => true,
+                };
+                if replace {
+                    best = Some((selected, snapshot));
+                }
             }
         }
         // Headers past each drive's first few were not compared; only a walk
@@ -1407,8 +1460,74 @@ impl SetDisks {
                 )
                 .await;
             }
+            if recovered_null_overwrite {
+                submit_read_repair_heal(
+                    bucket,
+                    object,
+                    None,
+                    self.pool_index,
+                    self.set_index,
+                    None,
+                    "incomplete_overwrite_rollback",
+                )
+                .await;
+            }
         }
         Some(snapshot)
+    }
+
+    async fn read_null_version_past_incomplete_overwrites(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+        read_data: bool,
+        disks: &[Option<DiskStore>],
+    ) -> Option<GetObjectFileInfo> {
+        let metadata_read = Self::read_metadata_observed(
+            disks,
+            "",
+            bucket,
+            object,
+            "",
+            read_data,
+            false,
+            opts.incl_free_versions,
+            false,
+            self.default_parity_count,
+        )
+        .await
+        .ok()?;
+        if !metadata_read.is_complete() {
+            return None;
+        }
+        let (parts_metadata, errs, _) = metadata_read.into_legacy();
+        let include_part_checksums =
+            opts.include_part_checksums || opts.part_number.is_some() || opts.data_movement || opts.raw_data_movement_read;
+        let mut resolution = self
+            .discover_incomplete_overwrite_rollbacks(
+                disks,
+                bucket,
+                object,
+                "",
+                &parts_metadata,
+                &errs,
+                read_data,
+                include_part_checksums,
+            )
+            .await?;
+        if include_part_checksums {
+            Self::hydrate_selected_fileinfo_part_checksums(&mut resolution.fi).ok()?;
+        } else {
+            for metadata in std::iter::once(&mut resolution.fi).chain(resolution.parts_metadata.iter_mut()) {
+                rustfs_utils::http::remove_str(&mut metadata.metadata, rustfs_utils::http::SUFFIX_PART_CHECKSUMS);
+            }
+        }
+        Some(GetObjectFileInfo::owned(
+            resolution.fi,
+            resolution.parts_metadata,
+            resolution.online_disks,
+        ))
     }
 
     #[hotpath::measure(impl_type = "SetDisks")]

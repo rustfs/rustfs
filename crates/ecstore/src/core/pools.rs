@@ -185,8 +185,10 @@ const DECOMMISSION_CAPACITY_INTENT_CONFLICT_MAX_ATTEMPTS: usize = 12;
 // A scanner pause backlog handoff conflict is a transient membership
 // transition: the native authority is expected to converge once surviving
 // replicas advance their durable commit. Bound the wait so a genuinely
-// divergent authority still reaches a terminal, attributable failure.
-const DECOMMISSION_SCANNER_BACKLOG_HANDOFF_MAX_ATTEMPTS: usize = 12;
+// divergent authority still reaches a terminal, attributable failure, while
+// giving multi-second network partitions and post-partition membership commits
+// enough budget (~65s at the 1.5s backoff cap) to converge.
+const DECOMMISSION_SCANNER_BACKLOG_HANDOFF_MAX_ATTEMPTS: usize = 48;
 const DECOMMISSION_SOURCE_CLEANUP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 /// In-place attempts for a source cleanup quorum failure before the entry is
 /// deferred to the end of the round.

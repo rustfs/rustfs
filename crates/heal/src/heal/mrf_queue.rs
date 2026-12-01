@@ -2389,6 +2389,7 @@ async fn run_mrf_consumer_with_stop(
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut batch: Vec<MrfIntent> = Vec::with_capacity(runtime.config.replay_batch);
     let mut durable_batch = Vec::with_capacity(runtime.config.replay_batch);
+    let mut observed_online_drives: HashMap<(u32, u32), usize> = HashMap::new();
 
     loop {
         if stop.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
@@ -2505,6 +2506,21 @@ async fn run_mrf_consumer_with_stop(
                 }
             }
             _ = flush_tick.tick() => {
+                if runtime.partial_writes.depth() > 0 {
+                    let mut recovered_scopes = HashSet::new();
+                    for (scope, online_count) in manager.online_drive_counts_by_set().await {
+                        if let Some(previous) = observed_online_drives.insert(scope, online_count)
+                            && online_count > previous
+                        {
+                            recovered_scopes.insert(scope);
+                        }
+                    }
+                    runtime.partial_writes.wake_recovered_scopes(&recovered_scopes);
+                } else if !observed_online_drives.is_empty() {
+                    for (scope, online_count) in manager.online_drive_counts_by_set().await {
+                        observed_online_drives.insert(scope, online_count);
+                    }
+                }
                 runtime.partial_writes.note_retired_generation_proofs(manager.as_ref()).await;
                 runtime.discharge_durable_replay_anchors();
                 match tick_action(

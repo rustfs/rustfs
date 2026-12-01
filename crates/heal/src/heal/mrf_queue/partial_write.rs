@@ -783,6 +783,35 @@ impl PartialWrites {
         Ok((entry.intent.clone(), previous))
     }
 
+    /// Reset exponential retry backoff for active obligations in `(pool, set)`
+    /// (plus unscoped obligations) whenever an offline drive returns online.
+    pub(super) fn wake_recovered_scopes(&mut self, recovered_scopes: &HashSet<(u32, u32)>) -> bool {
+        if recovered_scopes.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut woke = false;
+        for (key, entry) in &mut self.entries {
+            if entry.is_parked() || entry.attempt_in_flight || !entry.persisted {
+                continue;
+            }
+            let scope_matches = entry
+                .intent
+                .scope
+                .is_none_or(|scope| recovered_scopes.contains(&(scope.pool_index, scope.set_index)));
+            if scope_matches && (entry.next_attempt > now || entry.consecutive_unverified_attempts > 0) {
+                entry.next_attempt = now;
+                entry.consecutive_unverified_attempts = 0;
+                if !entry.retry_queued && self.retry_index.insert(key.clone()) {
+                    self.retry_order.push_back(key.clone());
+                    entry.retry_queued = true;
+                }
+                woke = true;
+            }
+        }
+        woke
+    }
+
     pub(super) fn restore_operator_state(
         &mut self,
         responsibility_id: Uuid,

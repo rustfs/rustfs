@@ -939,7 +939,7 @@ impl BucketTargetSys {
                     found = true;
                     break;
                 }
-                if existing_target.endpoint == target.endpoint {
+                if existing_target.endpoint == target.endpoint && existing_target.target_bucket == target.target_bucket {
                     return Err(BucketTargetError::BucketRemoteAlreadyExists {
                         bucket: existing_target.target_bucket.clone(),
                     });
@@ -5590,5 +5590,26 @@ mod tests {
         let base = sys.targets_base_for_write(bucket).await.expect("read targets");
         assert_eq!(base.targets.len(), 1);
         assert_eq!(base.targets[0].arn, existing.arn);
+    }
+
+    #[test]
+    fn upsert_target_entry_allows_distinct_target_buckets_on_same_endpoint() {
+        let bucket = "bkt-bucket-repl";
+        let mut site_target = repair_target(bucket, "site-repl");
+        site_target.target_bucket = bucket.to_string();
+
+        let mut bucket_repl_target = repair_target(bucket, "bucket-repl");
+        bucket_repl_target.target_bucket = "bkt-bucket-repl-replica".to_string();
+
+        let mut targets = vec![site_target];
+        BucketTargetSys::upsert_target_entry(&mut targets, &bucket_repl_target, false)
+            .expect("distinct target bucket on same endpoint should succeed");
+        assert_eq!(targets.len(), 2);
+
+        let mut duplicate_bucket_target = repair_target(bucket, "dup-arn");
+        duplicate_bucket_target.target_bucket = "bkt-bucket-repl-replica".to_string();
+        let err = BucketTargetSys::upsert_target_entry(&mut targets, &duplicate_bucket_target, false)
+            .expect_err("duplicate endpoint + target_bucket should be rejected");
+        assert!(matches!(err, BucketTargetError::BucketRemoteAlreadyExists { .. }));
     }
 }

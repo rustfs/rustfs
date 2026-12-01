@@ -58,6 +58,7 @@ pub use types::{
     RebalanceStats, RebalanceStopPropagationRecord,
 };
 use types::{RebalanceBucketConfigs, RebalanceBucketOutcome, RebalanceDeferKind, RebalanceEntryOutcome};
+pub(crate) use worker::is_transient_rebalance_error;
 
 #[cfg(any(test, feature = "test-util"))]
 pub async fn test_store_with_persisted_rebalance_meta(

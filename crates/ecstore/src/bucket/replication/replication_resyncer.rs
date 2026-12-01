@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::replication_bandwidth_boundary;
-use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt as _};
+use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt as _, legacy_role_target_arn};
 use super::replication_config_store::ReplicationConfigStore;
 use super::replication_error_boundary::{Error, Result, is_err_object_not_found, is_err_version_not_found};
 use super::replication_event_sink::{EventArgs, send_event, send_local_event};
@@ -2195,14 +2195,14 @@ pub async fn get_heal_replicate_object_info(oi: &ObjectInfo, rcfg: &ReplicationC
     let has_stored_delete_decision = stored_delete_decision.is_some();
 
     if let Some(rc) = rcfg.config.as_ref()
-        && !rc.role.is_empty()
+        && let Some(role) = legacy_role_target_arn(&rc.role)
     {
         if oi.version_purge_status_internal.is_none() && !oi.version_purge_status.is_empty() {
-            oi.version_purge_status_internal = Some(format!("{}={};", rc.role, oi.version_purge_status.as_str()));
+            oi.version_purge_status_internal = Some(format!("{role}={};", oi.version_purge_status.as_str()));
         }
 
         if oi.replication_status_internal.is_none() && !oi.replication_status.is_empty() {
-            oi.replication_status_internal = Some(format!("{}={};", rc.role, oi.replication_status.as_str()));
+            oi.replication_status_internal = Some(format!("{role}={};", oi.replication_status.as_str()));
         }
 
         let keys_to_update: Vec<_> = user_defined
@@ -2213,7 +2213,7 @@ pub async fn get_heal_replicate_object_info(oi: &ObjectInfo, rcfg: &ReplicationC
 
         for (k, v) in keys_to_update {
             user_defined.remove(&k);
-            user_defined.insert(target_reset_header(rc.role.as_str()), v);
+            user_defined.insert(target_reset_header(role), v);
         }
     }
 
@@ -2686,7 +2686,25 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
         let purge_source = purge_source.clone();
 
         // Spawn task in the join set
-        join_set.spawn(async move { replicate_delete_to_target(&dobj_clone, tgt_client.clone(), purge_source).await });
+        let is_site_peer = tgt_client.is_site_replication_peer();
+        join_set.spawn(async move {
+            let tgt_info = replicate_delete_to_target(&dobj_clone, tgt_client.clone(), purge_source).await;
+            let source = if is_site_peer {
+                rustfs_scanner_metrics::metrics::ScannerWorkSource::SiteReplication
+            } else {
+                rustfs_scanner_metrics::metrics::ScannerWorkSource::BucketReplication
+            };
+            match tgt_info.replication_status {
+                ReplicationStatusType::Completed | ReplicationStatusType::CompletedLegacy => {
+                    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_source_executed(source, 1);
+                }
+                ReplicationStatusType::Failed => {
+                    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_source_failed(source, 1);
+                }
+                _ => {}
+            }
+            tgt_info
+        });
     }
 
     // Collect all results
@@ -4328,12 +4346,28 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
 
         let roi_clone = roi.clone();
         let storage_clone = storage.clone();
+        let is_site_peer = tgt_client.is_site_replication_peer();
         join_set.spawn(async move {
-            if roi.op_type == ReplicationType::Object {
+            let tgt_info = if roi.op_type == ReplicationType::Object {
                 roi_clone.replicate_object(storage_clone, tgt_client).await
             } else {
                 roi_clone.replicate_all(storage_clone, tgt_client).await
+            };
+            let source = if is_site_peer {
+                rustfs_scanner_metrics::metrics::ScannerWorkSource::SiteReplication
+            } else {
+                rustfs_scanner_metrics::metrics::ScannerWorkSource::BucketReplication
+            };
+            match tgt_info.replication_status {
+                ReplicationStatusType::Completed | ReplicationStatusType::CompletedLegacy => {
+                    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_source_executed(source, 1);
+                }
+                ReplicationStatusType::Failed => {
+                    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_source_failed(source, 1);
+                }
+                _ => {}
             }
+            tgt_info
         });
     }
 

@@ -11166,9 +11166,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // needs below. These reads are pure quorum lookups under the locks
         // already held; sequencing one metadata fan-out per key made a
         // 1000-key batch pay a full round of drive reads at a time.
-        const DELETE_OBJECTS_SOURCE_READ_CONCURRENCY: usize = 16;
-        let mut source_reads: HashMap<usize, (ObjectInfo, FileInfo, Option<Error>)> =
+        const DELETE_OBJECTS_SOURCE_READ_CONCURRENCY: usize = 64;
+        let mut source_reads: HashMap<usize, (ObjectInfo, FileInfo, Option<Error>, bool)> =
             HashMap::with_capacity(DELETE_OBJECTS_SOURCE_READ_CONCURRENCY);
+        let recovery_prefetch_allowed =
+            !is_meta_bucketname(bucket) && !opts.data_movement && !opts.replication_request && opts.http_preconditions.is_none();
         let mut vers_map: HashMap<&String, FileInfoVersions> = HashMap::new();
         let mut tier_reference_leases: Vec<(usize, String, Option<TierDestinationId>)> = Vec::new();
         let mut tier_free_version_receipt_candidates: HashMap<usize, TierFreeVersionReceiptCandidate> = HashMap::new();
@@ -11179,6 +11181,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         for (i, dobj) in objects.iter().enumerate() {
             if i.is_multiple_of(DELETE_OBJECTS_SOURCE_READ_CONCURRENCY) {
                 source_reads.clear();
+                let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
                 let mut pending = Vec::new();
                 for (i, source) in source_inputs
                     .iter()
@@ -11195,13 +11198,28 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     if !source.needs_source_read {
                         continue;
                     }
+                    let guarded_prefetch =
+                        current_generations.is_some_and(|generations| generations.contains_key(&objects[i].object_name));
+                    let can_check_empty_recovery = recovery_prefetch_allowed
+                        && !guarded_prefetch
+                        && transaction_guards
+                            .get(lock_names[i].as_ref())
+                            .is_some_and(|guard| !guard.is_lock_lost());
                     let object_name = objects[i].object_name.clone();
                     let check_opts = &source.check_opts;
                     pending.push(async move {
                         let (goi, file_info, _write_quorum, gerr) = self
                             .get_object_info_fileinfo_and_quorum(bucket, &object_name, check_opts)
                             .await;
-                        (i, (goi, file_info, gerr))
+                        let confirmed_no_recovery = can_check_empty_recovery
+                            && goi.name.is_empty()
+                            && gerr
+                                .as_ref()
+                                .is_some_and(|error| is_err_object_not_found(error) || is_err_version_not_found(error))
+                            && self
+                                .has_no_pending_delete_recovery_transactions(bucket, &object_name, recovery_work_budget)
+                                .await;
+                        (i, (goi, file_info, gerr, confirmed_no_recovery))
                     });
                 }
                 let reads = futures::stream::iter(pending)
@@ -11237,25 +11255,26 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 replicate_delete,
                 needs_source_read,
             } = source;
-            let (mut goi, mut authoritative_file_info, mut gerr) = if needs_source_read {
+            let (mut goi, mut authoritative_file_info, mut gerr, confirmed_no_recovery) = if needs_source_read {
                 match source_reads.remove(&i) {
                     Some(read) => read,
                     None => {
                         let (goi, file_info, _write_quorum, gerr) = self
                             .get_object_info_fileinfo_and_quorum(bucket, &dobj.object_name, &check_opts)
                             .await;
-                        (goi, file_info, gerr)
+                        (goi, file_info, gerr, false)
                     }
                 }
             } else {
-                (ObjectInfo::default(), FileInfo::default(), None)
+                (ObjectInfo::default(), FileInfo::default(), None, false)
             };
             // A quorum-resolved marker returns not-found with a populated name.
             // Only missing metadata needs recovery; unrelated legacy residue or
             // an offline disk must not block a new marker write at quorum.
-            if gerr
-                .as_ref()
-                .is_some_and(|error| is_err_object_not_found(error) || is_err_version_not_found(error))
+            if !confirmed_no_recovery
+                && gerr
+                    .as_ref()
+                    .is_some_and(|error| is_err_object_not_found(error) || is_err_version_not_found(error))
                 && !is_meta_bucketname(bucket)
                 && !opts.data_movement
                 && !opts.replication_request
@@ -11574,15 +11593,26 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
 
         let mut vers = Vec::with_capacity(vers_map.len());
+        let mut coalesced_delete_marker_aliases: Vec<(usize, usize)> = Vec::new();
 
         for (_, mut fi_vers) in vers_map {
             fi_vers.versions.sort_by_key(|a| a.deleted);
+            fi_vers.versions.retain(|fi| del_errs[fi.idx].is_none());
 
             if let Some(index) = fi_vers.versions.iter().position(|fi| fi.deleted) {
+                let canonical_idx = fi_vers.versions[index].idx;
+                for dup in &fi_vers.versions[(index + 1)..] {
+                    if dup.deleted {
+                        del_objects[dup.idx] = del_objects[canonical_idx].clone();
+                        coalesced_delete_marker_aliases.push((dup.idx, canonical_idx));
+                    }
+                }
                 fi_vers.versions.truncate(index + 1);
             }
 
-            vers.push(fi_vers);
+            if !fi_vers.versions.is_empty() {
+                vers.push(fi_vers);
+            }
         }
 
         let rollback_dir = Uuid::new_v4();
@@ -11859,6 +11889,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             };
             group_results.push((true, error));
         }
+        for &(dup_idx, canonical_idx) in &coalesced_delete_marker_aliases {
+            group_by_object[dup_idx] = group_by_object[canonical_idx];
+        }
 
         for obj_idx in 0..objects.len() {
             let mut has_err = match group_by_object[obj_idx] {
@@ -11984,6 +12017,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     for version in &group.versions {
                         del_errs[version.idx] = Some(to_object_err(error.clone().into(), vec![bucket, &group.name]));
                     }
+                }
+            }
+            for &(dup_idx, canonical_idx) in &coalesced_delete_marker_aliases {
+                if del_errs[dup_idx].is_none() && del_errs[canonical_idx].is_some() {
+                    del_errs[dup_idx] = del_errs[canonical_idx].clone();
                 }
             }
             receipt_summary.log(self.pool_index, self.set_index, None);

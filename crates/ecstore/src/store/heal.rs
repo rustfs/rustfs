@@ -850,6 +850,24 @@ impl ECStore {
         .await
     }
 
+    /// Return online formatted drive counts for every live `(pool_idx, set_idx)` in the cluster.
+    pub async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
+        let mut counts = Vec::new();
+        for pool in &self.pools {
+            let Ok(pool_idx) = u32::try_from(pool.pool_idx) else {
+                continue;
+            };
+            for set in &pool.disk_set {
+                let Ok(set_idx) = u32::try_from(set.set_index) else {
+                    continue;
+                };
+                let (disks, _) = set.get_online_disks_with_healing(false).await;
+                counts.push(((pool_idx, set_idx), disks.len()));
+            }
+        }
+        counts
+    }
+
     /// Return every live erasure set selected by an object-heal scope.
     pub async fn heal_erasure_set_scopes(&self, opts: &HealOpts) -> Result<Vec<(usize, usize)>> {
         let pools = self.get_pools_for_heal_object(opts)?;

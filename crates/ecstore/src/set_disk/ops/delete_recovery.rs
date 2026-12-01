@@ -917,6 +917,29 @@ impl SetDisks {
         self.recover_delete_key(bucket, object, context).await
     }
 
+    /// Fast-path check used while holding the key's write and transaction locks:
+    /// returns `true` only when every drive in the set is online and reports zero
+    /// pending delete recovery transactions for `bucket/object`.
+    pub(in crate::set_disk) async fn has_no_pending_delete_recovery_transactions(
+        &self,
+        bucket: &str,
+        object: &str,
+        work_budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+    ) -> bool {
+        let disks = self.disk_inventory().await;
+        if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
+            return false;
+        }
+        let pages = join_all(disks.iter().flatten().map(|disk| async {
+            match work_budget {
+                Some(budget) => discover_bounded(disk, bucket, object, budget).await,
+                None => discover(disk, bucket, Some(object)).await,
+            }
+        }))
+        .await;
+        pages.into_iter().all(|page| matches!(page, Ok(ids) if ids.is_empty()))
+    }
+
     /// Caller retains the exact key's write lock and its lifecycle owner.
     pub(in crate::set_disk) async fn recover_delete_key(
         &self,

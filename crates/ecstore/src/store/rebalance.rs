@@ -878,7 +878,7 @@ impl ECStore {
 
     /// Observe every pool for a conditional-write preflight. This does not
     /// hold the namespace locks needed to prove a condition at publication.
-    pub(super) async fn get_latest_object_info_for_conditional_write(
+    pub(crate) async fn get_latest_object_info_for_conditional_write(
         &self,
         bucket: &str,
         object: &str,

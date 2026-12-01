@@ -1378,6 +1378,11 @@ impl ExpiryState {
                             .await
                         };
                         if deleted {
+                            runtime_sources::notify_scanner_dirty_usage_mutation(
+                                &v.obj_info.bucket,
+                                &v.obj_info.name,
+                                runtime_sources::ScannerDirtyUsageMutationSource::TierExpiration,
+                            );
                             trace.emit(EVENT_LIFECYCLE_DELETE_COMPLETED, "delete_completed", None);
                         } else {
                             record_scanner_lifecycle_expiry_delete_failed(&v.src, 1);
@@ -1401,6 +1406,15 @@ impl ExpiryState {
                             v.bucket_incarnation_id,
                         )
                         .await;
+                        if v.versions.len() > failed {
+                            for ver in &v.versions {
+                                runtime_sources::notify_scanner_dirty_usage_mutation(
+                                    &v.bucket,
+                                    &ver.object_name,
+                                    runtime_sources::ScannerDirtyUsageMutationSource::TierExpiration,
+                                );
+                            }
+                        }
                         if failed == 0 {
                             trace.emit(EVENT_LIFECYCLE_DELETE_COMPLETED, "delete_completed", None);
                         } else {
@@ -2247,6 +2261,11 @@ impl TransitionState {
                                 ts.num_objects = 1;
                             }
                             transition_state.add_lastday_stats(&task.event.storage_class, ts);
+                            runtime_sources::notify_scanner_dirty_usage_mutation(
+                                &task.obj_info.bucket,
+                                &task.obj_info.name,
+                                runtime_sources::ScannerDirtyUsageMutationSource::TierExpiration,
+                            );
 
                             emit_transition_complete_event(obj_info_for_event, incarnation_id);
                         }

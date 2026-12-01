@@ -195,7 +195,7 @@ impl GatewayStack {
         let iam = Arc::new(ServerIam {
             server_ctx: Arc::clone(&assembly.server_ctx),
         });
-        let root = Arc::new(live_root(Arc::clone(&assembly.server_ctx)));
+        let root = Arc::new(control_plane_root(&assembly)?);
         admin::assemble(assembly, iam, root)
     }
 
@@ -207,7 +207,7 @@ impl GatewayStack {
         let iam = Arc::new(ServerIam {
             server_ctx: Arc::clone(&assembly.server_ctx),
         });
-        let root = Arc::new(live_root(Arc::clone(&assembly.server_ctx)));
+        let root = Arc::new(control_plane_root(&assembly)?);
         control_plane::assemble(assembly, iam, root, router)
     }
 
@@ -217,7 +217,7 @@ impl GatewayStack {
         let iam = Arc::new(ServerIam {
             server_ctx: Arc::clone(&assembly.server_ctx),
         });
-        let root = Arc::new(live_root(Arc::clone(&assembly.server_ctx)));
+        let root = Arc::new(control_plane_root(&assembly)?);
         reserved_console::assemble(assembly, iam, root)
     }
 
@@ -726,6 +726,29 @@ impl EarlyAuthHandoff {
             None
         }
     }
+}
+
+/// Control-plane and admin hosts bypass `ReadinessGateLayer` so their own admission gates
+/// (`AdminBridge`, `S3Router::admit`, `ReservedConsole`) can return an audited `503
+/// ServiceUnavailable` after signature verification. While `server_ctx` has no installed
+/// `AppContext`, verify root signatures against this server's configured `GatewayAssembly`
+/// credentials; once `AppContext` is installed, delegate strictly to `live_root`.
+pub(super) fn control_plane_root(
+    assembly: &GatewayAssembly,
+) -> Result<impl Fn() -> Option<Arc<RootCredentials>> + Send + Sync + 'static, GatewayAssemblyError> {
+    let startup_root = Arc::new(
+        RootCredentials::new(&assembly.root_access_key, &assembly.root_secret_key, &assembly.root_secret_key)
+            .map_err(GatewayAssemblyError::RootCredentials)?,
+    );
+    let server_ctx = Arc::clone(&assembly.server_ctx);
+    let live = live_root(Arc::clone(&server_ctx));
+    Ok(move || {
+        if server_ctx.installed_app_context().is_some() {
+            live()
+        } else {
+            Some(Arc::clone(&startup_root))
+        }
+    })
 }
 
 /// The root credentials of one server as they are now, read strictly from this server's installed

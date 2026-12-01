@@ -439,14 +439,22 @@ async fn resume_rebalance_after_init(store: Arc<ECStore>, rx: CancellationToken)
 
         match store.start_rebalance().await {
             Ok(()) => return,
-            Err(err) if crate::core::pools::is_pool_activation_fleet_proof_error(&err) => {
+            Err(err)
+                if crate::core::pools::is_pool_activation_fleet_proof_error(&err)
+                    || crate::services::rebalance::is_transient_rebalance_error(&err) =>
+            {
+                let reason = if crate::core::pools::is_pool_activation_fleet_proof_error(&err) {
+                    "fleet_capability_proof_unavailable"
+                } else {
+                    "transient_rebalance_error"
+                };
                 warn!(
                     event = EVENT_ECSTORE_INIT_STATUS,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_STORE_INIT,
                     stage = "start_rebalance",
                     state = "retrying",
-                    reason = "fleet_capability_proof_unavailable",
+                    reason = reason,
                     error = %err,
                     retry_delay_secs = REBALANCE_RESUME_RETRY_DELAY.as_secs(),
                     "Retrying deferred rebalance auto-start"
@@ -1085,7 +1093,14 @@ impl ECStore {
                     "Deferred rebalance auto-start until a live fleet capability proof is available"
                 );
             } else if let Err(err) = self.start_rebalance().await {
-                if crate::core::pools::is_pool_activation_fleet_proof_error(&err) {
+                if crate::core::pools::is_pool_activation_fleet_proof_error(&err)
+                    || crate::services::rebalance::is_transient_rebalance_error(&err)
+                {
+                    let reason = if crate::core::pools::is_pool_activation_fleet_proof_error(&err) {
+                        "fleet_capability_proof_changed"
+                    } else {
+                        "transient_rebalance_error"
+                    };
                     rebalance_auto_start_deferred = true;
                     warn!(
                         event = EVENT_ECSTORE_INIT_STATUS,
@@ -1093,10 +1108,10 @@ impl ECStore {
                         subsystem = LOG_SUBSYSTEM_STORE_INIT,
                         stage = "start_rebalance",
                         state = "deferred",
-                        reason = "fleet_capability_proof_changed",
+                        reason = reason,
                         error = %err,
                         retry_delay_secs = REBALANCE_RESUME_RETRY_DELAY.as_secs(),
-                        "Deferred rebalance auto-start after the fleet capability proof changed"
+                        "Deferred rebalance auto-start after transient startup failure"
                     );
                 } else {
                     return resolve_store_init_stage_result(Err(err), "start_rebalance");

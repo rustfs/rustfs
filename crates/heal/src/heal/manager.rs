@@ -885,7 +885,12 @@ fn retry_budget_for_result(task: &HealTask, result: &Result<()>, retryable_batch
         tokio::time::Instant::now().checked_add(delay)?;
         return Some((delay, err.to_string()));
     }
-    if task.retry_attempts >= MAX_RECOVERABLE_HEAL_RETRIES {
+    let max_retries = if err.is_slow_down() {
+        12
+    } else {
+        MAX_RECOVERABLE_HEAL_RETRIES
+    };
+    if task.retry_attempts >= max_retries {
         return None;
     }
     // Admin traversals already exhaust their per-object retries. Restarting
@@ -2209,6 +2214,10 @@ impl HealManager {
     /// Submit heal request
     pub async fn submit_heal_request_with_receipt(&self, request: HealRequest) -> Result<HealAdmissionReceipt> {
         self.submit_heal_request_with_receipt_and_alias(request, false).await
+    }
+
+    pub(crate) async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
+        self.storage.online_drive_counts_by_set().await
     }
 
     pub(crate) async fn submit_heal_request_with_receipt_and_alias(

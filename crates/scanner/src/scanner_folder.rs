@@ -263,10 +263,15 @@ pub fn heal_object_select_prob() -> u32 {
 }
 
 fn deep_verify_cooldown() -> Duration {
-    Duration::from_secs(rustfs_utils::get_env_u64(
-        ENV_SCANNER_DEEP_VERIFY_COOLDOWN_SECS,
-        DEFAULT_SCANNER_DEEP_VERIFY_COOLDOWN_SECS,
-    ))
+    let default_secs = if rustfs_utils::get_env_opt_str(rustfs_config::ENV_SCANNER_BITROT_CYCLE_SECS)
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        == Some(0)
+    {
+        0
+    } else {
+        DEFAULT_SCANNER_DEEP_VERIFY_COOLDOWN_SECS
+    };
+    Duration::from_secs(rustfs_utils::get_env_u64(ENV_SCANNER_DEEP_VERIFY_COOLDOWN_SECS, default_secs))
 }
 
 fn object_is_within_deep_verify_cooldown(mod_time: Option<OffsetDateTime>, now: OffsetDateTime, cooldown: Duration) -> bool {
@@ -368,6 +373,23 @@ fn record_scanner_replication_admission(metrics: &Metrics, roi: &ReplicationHeal
     let work = scanner_replication_work_update(admission);
     metrics.record_scanner_source_work(ScannerWorkSource::BucketReplication, work);
     if let Some(kind) = scanner_replication_repair_kind(roi) {
+        metrics.record_scanner_replication_repair_work(kind, work);
+    }
+}
+
+fn record_scanner_site_replication_admission(
+    metrics: &Metrics,
+    roi: &ReplicationHealObject,
+    admission: ReplicationQueueAdmission,
+) {
+    let work = scanner_replication_work_update(admission);
+    metrics.record_scanner_source_work(ScannerWorkSource::SiteReplication, work);
+    if !roi.is_empty_identity() {
+        let kind = if roi.is_existing_object_repair() {
+            ScannerReplicationRepairKind::SiteActiveResync
+        } else {
+            ScannerReplicationRepairKind::SitePassiveRequeue
+        };
         metrics.record_scanner_replication_repair_work(kind, work);
     }
 }
@@ -2622,10 +2644,13 @@ impl FolderScanner {
 
             let work_started = tokio::time::Instant::now();
 
-            let heal_enabled = this_hash.mod_alt(
-                self.old_cache.info.next_cycle as u32 / folder.object_heal_prob_div,
-                self.heal_object_select / folder.object_heal_prob_div,
-            ) && self.try_should_heal().await?;
+            let heal_bitrot = self.scan_mode == HealScanMode::Deep;
+            let selected_for_heal = heal_bitrot
+                || this_hash.mod_alt(
+                    self.old_cache.info.next_cycle as u32 / folder.object_heal_prob_div,
+                    self.heal_object_select / folder.object_heal_prob_div,
+                );
+            let heal_enabled = selected_for_heal && self.try_should_heal().await?;
 
             let mut item = ScannerItem {
                 path: file_path,
@@ -2637,7 +2662,7 @@ impl FolderScanner {
                 replication: active_replication.clone(),
                 heal_scope: None,
                 heal_enabled,
-                heal_bitrot: self.scan_mode == HealScanMode::Deep,
+                heal_bitrot,
                 debug: self.data_usage_scanner_debug,
                 file_type: entry_type,
                 notification_bucket_incarnation: self.notification_bucket_incarnation,
@@ -2834,7 +2859,9 @@ impl FolderScanner {
                 self.coverage_gap |= self.old_cache.info.scan_progress.is_some();
             }
             self.apply_size_reconciliation(&sz);
-            into.objects += 1;
+            if !sz.all_versions_queued_for_delete {
+                into.objects += 1;
+            }
             object_count += 1;
             self.budget.record_object_scanned();
             self.checkpoint_objects = self.checkpoint_objects.saturating_add(1);
