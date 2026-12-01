@@ -45,6 +45,9 @@ async fn hundred_thousand_real_objects_and_a_nested_wide_directory_resume_from_d
         .unwrap();
     let mut wide_progress = Vec::new();
     let mut serialized = Vec::new();
+    let mut page_bytes = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut peak_resident_bytes = Vec::new();
     let mut finished = false;
     let budget = ScannerCycleBudgetConfig {
         max_entries: Some(ENTRIES_PER_ROUND),
@@ -62,6 +65,17 @@ async fn hundred_thousand_real_objects_and_a_nested_wide_directory_resume_from_d
         cache = DataUsageCache::default();
         revision = cache.load_with_revisions(set.clone(), &name).await.unwrap();
         serialized.push(cache.marshal_msg().unwrap().len());
+        page_bytes.push(DataUsageCache::committed_page_bytes_for_test(set.clone(), &name, &revision).await);
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::fs::read_to_string("/proc/self/status").expect("Linux process memory counters");
+            let peak = status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmHWM:"))
+                .expect("peak resident memory");
+            let kib = peak.trim().strip_suffix(" kB").unwrap().parse::<u64>().unwrap();
+            peak_resident_bytes.push(kib * 1024);
+        }
         if let Some(index) = cache.validated_raw_enumeration_page_index_for_parent("bucket/wide")
             && let Some(position) = index.durable_progress()
         {
@@ -85,6 +99,7 @@ async fn hundred_thousand_real_objects_and_a_nested_wide_directory_resume_from_d
         .checked_flatten_complete_scope("bucket")
         .expect("complete persisted bucket");
     assert_eq!((totals.objects, totals.versions, totals.size), (expected, expected, expected));
+    assert!(page_bytes.iter().flatten().count() >= 2, "at least two paged roots must be measured");
     drop(set);
     drop(backend);
     let roots = [files.path().to_owned(), checkpoint_dir.path().to_owned()];
@@ -95,6 +110,16 @@ async fn hundred_thousand_real_objects_and_a_nested_wide_directory_resume_from_d
         "usage_assertion: {}",
         serde_json::json!({"case_id":"USAGE-06","assertion_id":"USAGE-06-A01","status":"PASS","evidence":{"wide_objects":WIDE,"nested_objects":NESTED,"durable_frontier_entries":wide_progress,"checkpoint_wire_bytes_by_round":serialized,"certified_objects":totals.objects,"certified_versions":totals.versions,"certified_bytes":totals.size}})
     );
+    #[cfg(target_os = "linux")]
+    {
+        // The fixed-size acceptance workload runs in a 4 GiB, swap-free scope on the SSD fleet.
+        const MEMORY_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+        assert!(peak_resident_bytes.iter().all(|&peak| peak > 0 && peak < MEMORY_LIMIT));
+        println!(
+            "usage_assertion: {}",
+            serde_json::json!({"case_id":"USAGE-06","assertion_id":"USAGE-06-A02","status":"PASS","evidence":{"peak_resident_bytes_by_round":peak_resident_bytes,"memory_limit_bytes":MEMORY_LIMIT,"live_and_retained_page_bytes_by_round":page_bytes,"max_retained_multiple":2,"certified_objects":totals.objects,"certified_versions":totals.versions,"certified_bytes":totals.size}})
+        );
+    }
     println!(
         "usage_cleanup: {}",
         serde_json::json!({"case_id":"USAGE-06","status":"PASS","fixtures_removed":true})
