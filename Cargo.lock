@@ -1264,9 +1264,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-s3"
-version = "1.162.0"
+version = "1.163.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ffd93a622eaef65d9dee213b1c8afb8b5d999aa2020fe1c9ba6a94ec5e973e4"
+checksum = "e9765cbe48081570df401ebc65cae8a9e32912fac5f4cf3c6bdb2547b8ecb62c"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1293,7 +1293,7 @@ dependencies = [
  "lru 0.18.5",
  "percent-encoding",
  "regex-lite",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tracing",
  "url",
 ]
@@ -1417,7 +1417,7 @@ dependencies = [
  "http 1.5.0",
  "p256",
  "percent-encoding",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "subtle",
  "time",
  "tracing",
@@ -1452,7 +1452,7 @@ dependencies = [
  "md-5",
  "pin-project-lite",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tracing",
 ]
 
@@ -1801,7 +1801,7 @@ checksum = "144e573728da132683b9488acd528274c790e07fc06ff81ee29f9d8f8b1041e0"
 dependencies = [
  "blowfish",
  "pbkdf2 0.13.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -2112,9 +2112,9 @@ dependencies = [
 
 [[package]]
 name = "brotli-decompressor"
-version = "6.4.0"
+version = "6.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "664148598c930650998ef56df301329ffe7b4cdb02d49b2a3fca3bcaf2185bcb"
+checksum = "50986a054f56ca3e15382f3c09abee2bf494c00311b238daae118a06bc1c15f1"
 dependencies = [
  "alloc-no-stdlib",
  "alloc-stdlib",
@@ -3961,7 +3961,7 @@ dependencies = [
  "num-traits",
  "rand 0.9.5",
  "regex",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "uuid",
 ]
 
@@ -5148,7 +5148,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "suppaftp",
  "tempfile",
  "time",
@@ -5200,7 +5200,7 @@ dependencies = [
  "ed25519",
  "rand_core 0.10.1",
  "serde",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature 3.0.0",
  "subtle",
  "zeroize",
@@ -5695,14 +5695,12 @@ dependencies = [
 
 [[package]]
 name = "generator"
-version = "0.8.12"
+version = "0.8.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea6c6a73cd1aa4f4f00c02b109fa55d3a9d6ecc2fc4f53177b74ed6ee23b0c53"
+checksum = "66831419d9074e766421508dff218bf79d99616bc5e56e34599d3b433714a4a4"
 dependencies = [
- "cc",
  "libc",
  "log",
- "rustversion",
  "windows-core 0.100.0",
  "windows-sys 0.61.2",
 ]
@@ -5851,7 +5849,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -6014,7 +6012,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -6844,9 +6842,9 @@ checksum = "2f0fb0570afe1fed943c5c3d4102d5358592d8625fda6a0007fdbe65a92fba96"
 
 [[package]]
 name = "io-uring"
-version = "0.7.16"
+version = "0.7.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "878c26bc5e45fe089ce2ca25689260c152a87ce1d7de2ca86101efeea6973932"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -8108,7 +8106,7 @@ version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef1d73c59a56771343712b22ea5615092c612c16ba291c0979e3105dfeec4890"
 dependencies = [
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -9462,7 +9460,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -9476,7 +9474,7 @@ dependencies = [
  "fiat-crypto",
  "primefield",
  "primeorder",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -9490,7 +9488,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -9516,7 +9514,7 @@ dependencies = [
  "futures",
  "log",
  "rand 0.10.4",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "windows",
@@ -9958,7 +9956,7 @@ dependencies = [
  "pbkdf2 0.13.0",
  "rand_core 0.10.1",
  "scrypt 0.12.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "spki 0.8.1",
 ]
 
@@ -10076,7 +10074,7 @@ dependencies = [
  "md-5",
  "memchr",
  "rand 0.10.4",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "stringprep",
 ]
 
@@ -11290,7 +11288,7 @@ dependencies = [
  "pkcs1",
  "pkcs8 0.11.0",
  "rand_core 0.10.1",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature 3.0.0",
  "spki 0.8.1",
  "zeroize",
@@ -11404,7 +11402,7 @@ dependencies = [
  "scrypt 0.12.0",
  "sec1",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sha3",
  "signature 3.0.0",
  "spki 0.8.1",
@@ -11494,7 +11492,7 @@ version = "8.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b"
 dependencies = [
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "walkdir",
 ]
 
@@ -11671,7 +11669,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "serial_test",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "shadow-rs",
  "snap",
  "socket2",
@@ -11735,7 +11733,7 @@ dependencies = [
  "md-5",
  "pretty_assertions",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "xxhash-rust",
 ]
 
@@ -11782,7 +11780,7 @@ dependencies = [
  "object 0.41.0",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "symbolic-demangle",
 ]
 
@@ -11795,7 +11793,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "time",
 ]
 
@@ -11813,7 +11811,7 @@ dependencies = [
  "rsa",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "test-case",
  "thiserror 2.0.21",
  "time",
@@ -11974,7 +11972,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "shadow-rs",
  "slab",
  "smallvec",
@@ -12043,7 +12041,7 @@ dependencies = [
  "rustfs-utils",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -12076,7 +12074,7 @@ dependencies = [
  "rustfs-gateway-stream",
  "rustfs-gateway-types",
  "rustfs-gateway-xml",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tokio",
  "tower",
  "tracing",
@@ -12128,7 +12126,7 @@ source = "git+https://github.com/rustfs/gateway.git?rev=ac50e9af28fd1cbb2a643e3f
 dependencies = [
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -12173,7 +12171,7 @@ dependencies = [
  "phf 0.14.0",
  "rustfs-gateway-stream",
  "rustfs-gateway-types",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "subtle",
  "zeroize",
@@ -12199,7 +12197,7 @@ dependencies = [
  "p256",
  "rustfs-gateway-http",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "subtle",
  "zeroize",
@@ -12231,7 +12229,7 @@ dependencies = [
  "rustfs-gateway-stream",
  "rustfs-gateway-xml",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "time",
  "twox-hash",
  "unicode-normalization",
@@ -12275,7 +12273,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "temp-env",
  "tempfile",
  "thiserror 2.0.21",
@@ -12334,7 +12332,7 @@ dependencies = [
  "serde_with",
  "serial_test",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "subtle",
  "temp-env",
  "tempfile",
@@ -12390,7 +12388,7 @@ dependencies = [
  "pbkdf2 0.13.0",
  "rand 0.10.4",
  "rustls",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "socket2",
  "thiserror 2.0.21",
  "tracing",
@@ -12414,7 +12412,7 @@ dependencies = [
  "rand 0.10.4",
  "rustfs-kafka",
  "rustls",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -12483,7 +12481,7 @@ dependencies = [
  "serde",
  "serde_ignored",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "subtle",
  "temp-env",
  "tempfile",
@@ -12560,7 +12558,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -12841,7 +12839,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "socket2",
  "subtle",
  "sync_wrapper",
@@ -12941,7 +12939,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "temp-env",
  "thiserror 2.0.21",
  "tokio",
@@ -12969,7 +12967,7 @@ dependencies = [
  "rustfs-utils",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tokio",
  "walkdir",
 ]
@@ -13007,7 +13005,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -13150,7 +13148,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "temp-env",
  "tempfile",
  "thiserror 2.0.21",
@@ -13224,7 +13222,7 @@ dependencies = [
  "rustfs-utils",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "temp-env",
  "tempfile",
  "tokio",
@@ -13283,7 +13281,7 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "snap",
  "sysinfo",
  "tempfile",
@@ -13328,7 +13326,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -13381,8 +13379,9 @@ dependencies = [
 
 [[package]]
 name = "rustfs-uring"
-version = "0.3.0"
-source = "git+https://github.com/rustfs/uring.git?rev=eb8fc160e71d804427de1e905f5c226d580f71bf#eb8fc160e71d804427de1e905f5c226d580f71bf"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5d9b7f02481f7a178db09da8dc3ed63c85debb370ecfa8b5a015706b58025ba"
 dependencies = [
  "io-uring",
  "libc",
@@ -13420,7 +13419,7 @@ dependencies = [
  "rustix",
  "serde",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "siphasher",
  "snap",
  "temp-env",
@@ -13444,7 +13443,7 @@ dependencies = [
  "rustfs-tokio-tar",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tar-codec",
  "tar-framing",
  "thiserror 2.0.21",
@@ -13681,7 +13680,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "std-next",
  "subtle",
@@ -13745,7 +13744,7 @@ dependencies = [
  "jiff 0.2.46",
  "nom 8.0.0",
  "serde",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "std-next",
  "subtle",
@@ -13867,7 +13866,7 @@ dependencies = [
  "cfg-if",
  "pbkdf2 0.13.0",
  "salsa20 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -14175,9 +14174,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -14607,7 +14606,7 @@ dependencies = [
  "sec1",
  "serde",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature 3.0.0",
  "ssh-cipher",
  "ssh-encoding",
@@ -14853,9 +14852,9 @@ dependencies = [
 
 [[package]]
 name = "sysinfo"
-version = "0.40.4"
+version = "0.40.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e80749408e2d8bec0ffa303012cf4e1b3b355f4a09087b4fdf7473680f6a2de"
+checksum = "0ebe31c61260d7bc4bfc204a2d096c428a4c9ef59ca48bfa693d17fec4f129ad"
 dependencies = [
  "libc",
  "memchr",
@@ -15244,7 +15243,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c2ad44aa0ae96db89c4742212ed41645b2f597311ff6e1945542a4d9fadc2fb"
 dependencies = [
  "rustls",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",

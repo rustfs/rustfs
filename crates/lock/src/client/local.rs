@@ -28,6 +28,10 @@ use crate::{
 
 /// Default shard count for guard storage (must be power of 2)
 const DEFAULT_GUARD_SHARD_COUNT: usize = 64;
+/// Default interval for reaping expired local lease guards.
+/// Kept independent of `fast_lock::CLEANUP_INTERVAL` (which sweeps idle state pools)
+/// so expired leases are released promptly even when the cluster is quiescent.
+pub(crate) const DEFAULT_LEASE_REAPER_INTERVAL: Duration = Duration::from_secs(1);
 const EVENT_NAMESPACE_LOCK_ACQUIRE: &str = "namespace_lock_acquire";
 const EVENT_NAMESPACE_LOCK_RELEASE: &str = "namespace_lock_release";
 const EVENT_LOCK_GUARD_RECLAIMED: &str = "lock_guard_reclaimed";
@@ -467,7 +471,7 @@ impl LocalClient {
 
         let guard_storage: Vec<GuardShard> = (0..shard_count).map(|_| Arc::new(GuardRegistry::default())).collect();
 
-        Self::with_storage(Arc::new(guard_storage), None, crate::fast_lock::CLEANUP_INTERVAL)
+        Self::with_storage(Arc::new(guard_storage), None, DEFAULT_LEASE_REAPER_INTERVAL)
     }
 
     fn with_storage(guard_storage: GuardStorage, manager: Option<Arc<GlobalLockManager>>, reaper_interval: Duration) -> Self {
@@ -518,7 +522,7 @@ impl LocalClient {
         let guard_storage = (0..DEFAULT_GUARD_SHARD_COUNT)
             .map(|_| Arc::new(GuardRegistry::default()))
             .collect();
-        Self::with_storage(Arc::new(guard_storage), Some(manager), crate::fast_lock::CLEANUP_INTERVAL)
+        Self::with_storage(Arc::new(guard_storage), Some(manager), DEFAULT_LEASE_REAPER_INTERVAL)
     }
 
     #[cfg(test)]
@@ -561,25 +565,35 @@ impl LocalClient {
         reclaimed_for_resource
     }
 
-    async fn extract_expired_guards(storage: &GuardStorage) -> Vec<LocalGuardEntry> {
-        let mut expired_entries = Vec::new();
+    async fn reclaim_expired_guards(storage: &GuardStorage) -> usize {
+        let mut total_reclaimed = 0;
         for shard in storage.iter() {
             if !shard.read().await.sweep_due() {
                 continue;
             }
-            let mut guards = shard.write().await;
-            expired_entries.extend(guards.extract_expired());
+            let expired_entries = {
+                let mut guards = shard.write().await;
+                guards.extract_expired()
+            };
+            // Drop physical guards outside the shard lock immediately so contention on a later
+            // shard cannot delay releasing expired guards extracted from earlier shards.
+            total_reclaimed += Self::release_reclaimed_guards_unlogged(expired_entries);
         }
-        expired_entries
+        Self::log_reclaimed_guards(total_reclaimed);
+        total_reclaimed
     }
 
-    fn release_reclaimed_guards(entries: impl IntoIterator<Item = LocalGuardEntry>) -> usize {
+    fn release_reclaimed_guards_unlogged(entries: impl IntoIterator<Item = LocalGuardEntry>) -> usize {
         let mut reclaimed = 0;
         for mut entry in entries {
             let _ = entry.guard.release();
             rustfs_io_metrics::record_lock_reclaimed();
             reclaimed += 1;
         }
+        reclaimed
+    }
+
+    fn log_reclaimed_guards(reclaimed: usize) {
         if reclaimed > 0 {
             tracing::debug!(
                 event = EVENT_LOCK_GUARD_RECLAIMED,
@@ -590,6 +604,11 @@ impl LocalClient {
                 "Expired lock guards reclaimed"
             );
         }
+    }
+
+    fn release_reclaimed_guards(entries: impl IntoIterator<Item = LocalGuardEntry>) -> usize {
+        let reclaimed = Self::release_reclaimed_guards_unlogged(entries);
+        Self::log_reclaimed_guards(reclaimed);
         reclaimed
     }
 
@@ -601,13 +620,13 @@ impl LocalClient {
         let interval = self.reaper_interval;
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticker.tick().await;
                 let Some(storage) = storage.upgrade() else {
                     break;
                 };
-                let expired_entries = Self::extract_expired_guards(&storage).await;
-                Self::release_reclaimed_guards(expired_entries);
+                Self::reclaim_expired_guards(&storage).await;
             }
         });
     }
@@ -972,7 +991,7 @@ mod tests {
             assert!(client.acquire_lock(&request).await.expect("register shared lease").success);
             requests.push(request);
         }
-        assert!(LocalClient::extract_expired_guards(&client.guard_storage).await.is_empty());
+        assert_eq!(LocalClient::reclaim_expired_guards(&client.guard_storage).await, 0);
         {
             let registry = client.get_shard(&requests[0].lock_id).read().await;
             assert_eq!(registry.entries.len(), 512);
@@ -1079,8 +1098,7 @@ mod tests {
         assert_eq!(backend.get_shard(&resource).active_guard_count(), 1);
 
         tokio::time::advance(Duration::from_secs(5)).await;
-        let expired = LocalClient::extract_expired_guards(&client.guard_storage).await;
-        assert_eq!(LocalClient::release_reclaimed_guards(expired), 1);
+        assert_eq!(LocalClient::reclaim_expired_guards(&client.guard_storage).await, 1);
         assert_eq!(backend.get_shard(&resource).active_guard_count(), 0);
         assert!(
             client
@@ -1812,5 +1830,265 @@ mod tests {
             .cache_fence_stamp
             .expect("second collision stamp");
         assert_eq!(after.generation(), before.generation() + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_reaper_reclaims_expired_read_lock_without_reacquire_or_diagnostics() {
+        assert_eq!(DEFAULT_LEASE_REAPER_INTERVAL, Duration::from_secs(1));
+        assert_eq!(LocalClient::new().reaper_interval, DEFAULT_LEASE_REAPER_INTERVAL);
+
+        let manager = Arc::new(GlobalLockManager::new());
+        let client = LocalClient::with_manager(manager.clone());
+        let resource = crate::ObjectKey::new("jepsen-xpool-worm", ".rustfs-table/warehouses/default/publication.lock");
+        let read_req =
+            LockRequest::new(resource.clone(), LockType::Shared, "peer-n6").with_ttl(crate::fast_lock::DEFAULT_LOCK_TIMEOUT);
+        assert!(
+            client
+                .acquire_lock(&read_req)
+                .await
+                .expect("acquire default-ttl shared lock")
+                .success
+        );
+
+        let backend = manager.as_fast_lock_manager().expect("enabled physical lock backend");
+        tokio::time::advance(Duration::from_secs(29)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            backend.get_shard(&resource).active_guard_count(),
+            1,
+            "unexpired read lock must remain held before its 30s lease deadline"
+        );
+
+        // Advance just past the 30s lease plus one 1s reaper interval without calling
+        // list_lock_leases() or issuing any acquire on the same shard.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            backend.get_shard(&resource).active_guard_count(),
+            0,
+            "default 1s reaper must release the physical guard within 2s after expiry"
+        );
+        assert!(
+            client
+                .check_status(&read_req.lock_id)
+                .await
+                .expect("check reaped read lock status")
+                .is_none()
+        );
+        let writer = manager
+            .acquire_lock(crate::ObjectLockRequest::new_write(resource, "writer"))
+            .await
+            .expect("conflicting writer must succeed immediately once the expired read guard is reaped");
+        drop(writer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_reaper_preserves_refreshed_read_lock_and_reclaims_after_extended_deadline() {
+        let manager = Arc::new(GlobalLockManager::new());
+        let client = LocalClient::with_manager(manager.clone());
+        let resource = crate::ObjectKey::new("jepsen-xpool-worm", "");
+        let read_req =
+            LockRequest::new(resource.clone(), LockType::Shared, "peer-n6").with_ttl(crate::fast_lock::DEFAULT_LOCK_TIMEOUT);
+        assert!(
+            client
+                .acquire_lock(&read_req)
+                .await
+                .expect("acquire default-ttl bucket read lock")
+                .success
+        );
+
+        let backend = manager.as_fast_lock_manager().expect("enabled physical lock backend");
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert!(
+            client
+                .refresh(&read_req.lock_id)
+                .await
+                .expect("refresh shared lease before deadline")
+        );
+
+        // Cross the original 30s deadline (which triggers one due-hint rescan on the shard)
+        // and verify the refreshed lease remains held until t=50s.
+        tokio::time::advance(Duration::from_secs(15)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            backend.get_shard(&resource).active_guard_count(),
+            1,
+            "refreshed read lock must survive past its original deadline"
+        );
+        assert!(
+            client
+                .check_status(&read_req.lock_id)
+                .await
+                .expect("read refreshed lease status")
+                .is_some()
+        );
+
+        tokio::time::advance(Duration::from_secs(17)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            backend.get_shard(&resource).active_guard_count(),
+            0,
+            "default 1s reaper must release the physical guard promptly after the refreshed deadline"
+        );
+        let writer = manager
+            .acquire_lock(crate::ObjectLockRequest::new_write(resource, "writer"))
+            .await
+            .expect("conflicting writer must succeed after the refreshed lease expires");
+        drop(writer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reaper_releases_earlier_shard_before_waiting_on_contended_later_shard() {
+        let manager = Arc::new(GlobalLockManager::new());
+        let client = LocalClient::with_manager(manager.clone());
+        client.reaper_started.store(true, Ordering::Release);
+
+        let mut early_resource = None;
+        let mut later_resource = None;
+        for index in 0..4096 {
+            let candidate = crate::ObjectKey::new("bucket", format!("shard-order-{index}"));
+            let shard_idx = client.get_resource_shard_index(&candidate);
+            if shard_idx == 0 && early_resource.is_none() {
+                early_resource = Some(candidate);
+            } else if shard_idx > 0 && later_resource.is_none() {
+                later_resource = Some(candidate);
+            }
+            if early_resource.is_some() && later_resource.is_some() {
+                break;
+            }
+        }
+        let early_resource = early_resource.expect("find resource hashed to shard 0");
+        let later_resource = later_resource.expect("find resource hashed to a later shard");
+        let later_shard_idx = client.get_resource_shard_index(&later_resource);
+
+        let early_req =
+            LockRequest::new(early_resource.clone(), LockType::Shared, "owner-early").with_ttl(Duration::from_secs(5));
+        let later_req =
+            LockRequest::new(later_resource.clone(), LockType::Shared, "owner-later").with_ttl(Duration::from_secs(5));
+        assert!(
+            client
+                .acquire_lock(&early_req)
+                .await
+                .expect("acquire early shard lock")
+                .success
+        );
+        assert!(
+            client
+                .acquire_lock(&later_req)
+                .await
+                .expect("acquire later shard lock")
+                .success
+        );
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+
+        let (release_later, later_owner) = hold_guard_shard(client.guard_storage[later_shard_idx].clone());
+        let mut sweep = Box::pin(LocalClient::reclaim_expired_guards(&client.guard_storage));
+        assert!(
+            matches!(futures::poll!(&mut sweep), Poll::Pending),
+            "sweep must pause while the later shard is contended"
+        );
+
+        let backend = manager.as_fast_lock_manager().expect("enabled physical lock backend");
+        assert_eq!(
+            backend.get_shard(&early_resource).active_guard_count(),
+            0,
+            "expired physical guard from earlier shard must already be released outside the shard lock"
+        );
+        let writer = manager
+            .acquire_lock(crate::ObjectLockRequest::new_write(early_resource, "writer"))
+            .await
+            .expect("writer on earlier shard must not be blocked by later shard contention");
+        drop(writer);
+
+        release_later.send(()).expect("release contended later shard");
+        later_owner.join().expect("later shard owner must finish");
+        assert_eq!(sweep.await, 2);
+        assert_eq!(backend.get_shard(&later_resource).active_guard_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn default_reaper_reclaims_expired_read_lock_under_hot_shard_contention_within_budget() {
+        let manager = Arc::new(GlobalLockManager::new());
+        let client = Arc::new(LocalClient::with_manager(manager.clone()));
+        let backend = manager.as_fast_lock_manager().expect("enabled physical lock backend");
+        let expired_resource = crate::ObjectKey::new("jepsen-xpool-worm", "expired-hot-target");
+        let hot_shard = client.get_resource_shard_index(&expired_resource);
+        let contending_resource = (0..4096)
+            .map(|index| crate::ObjectKey::new("jepsen-xpool-worm", format!("hot-peer-{index}")))
+            .find(|candidate| {
+                candidate != &expired_resource
+                    && client.get_resource_shard_index(candidate) == hot_shard
+                    && !Arc::ptr_eq(backend.get_shard(candidate), backend.get_shard(&expired_resource))
+            })
+            .expect("find sibling resource sharing the hot guard shard on a distinct backend shard");
+
+        // Pre-register sibling leases on the same guard shard and continuously refresh/inspect
+        // them. Unlike acquire_lock(), refresh() contends on the shard write lock without running
+        // eager reclaim, so only the background 1s reaper can release `expired_resource`.
+        let mut sibling_ids = Vec::with_capacity(8);
+        for worker_idx in 0..8 {
+            let req = LockRequest::new(contending_resource.clone(), LockType::Shared, format!("hot-{worker_idx}"))
+                .with_ttl(Duration::from_secs(30));
+            assert!(
+                client
+                    .acquire_lock(&req)
+                    .await
+                    .expect("register contending sibling read lock")
+                    .success
+            );
+            sibling_ids.push(req.lock_id);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = tokio::task::JoinSet::new();
+        for lock_id in sibling_ids.clone() {
+            let client = client.clone();
+            let stop = stop.clone();
+            workers.spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    assert!(client.refresh(&lock_id).await.expect("hot worker refresh"));
+                    let _ = client.check_status(&lock_id).await.expect("hot worker status");
+                    tokio::task::yield_now().await;
+                }
+            });
+        }
+
+        let ttl = Duration::from_millis(100);
+        let expired_req = LockRequest::new(expired_resource.clone(), LockType::Shared, "peer-n6").with_ttl(ttl);
+        let acquired_at = Instant::now();
+        assert!(
+            client
+                .acquire_lock(&expired_req)
+                .await
+                .expect("acquire target read lock on hot shard")
+                .success
+        );
+
+        let expiry_at = acquired_at + ttl;
+        let deadline = expiry_at + Duration::from_secs(3);
+        while backend.get_lock_info(&expired_resource).is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "default 1s reaper failed to release expired read guard within 3s under hot-shard contention"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(backend.get_shard(&expired_resource).active_guard_count(), 0);
+
+        let writer = manager
+            .acquire_lock(crate::ObjectLockRequest::new_write(expired_resource, "writer"))
+            .await
+            .expect("writer must succeed once the expired read guard is physically released");
+        drop(writer);
+
+        stop.store(true, Ordering::Relaxed);
+        while let Some(joined) = workers.join_next().await {
+            joined.expect("hot-shard worker must exit cleanly");
+        }
+        for lock_id in sibling_ids {
+            assert!(client.release(&lock_id).await.expect("release contending sibling read lock"));
+        }
+        assert_eq!(backend.get_shard(&contending_resource).active_guard_count(), 0);
     }
 }

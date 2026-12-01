@@ -69,9 +69,14 @@ pub(crate) fn stored_bucket_name(name: &str) -> S3Result<BucketName> {
 /// The store's write rule refuses every such key (pinned by `dto_values::tests`), so this is a
 /// store defect, never a key to leave out.
 pub(crate) fn stored_object_key(key: &str) -> S3Result<ObjectKey> {
+    stored_object_key_owned(key.to_owned())
+}
+
+/// Owned counterpart of [`stored_object_key`] that moves `key` without cloning.
+pub(crate) fn stored_object_key_owned(key: String) -> S3Result<ObjectKey> {
     // The floor alone: a request name policy also refuses control characters, which a stored key
     // can hold.
-    ObjectKey::new(key.to_owned()).map_err(|rejection| {
+    ObjectKey::new(key).map_err(|rejection| {
         S3Error::with_message(
             S3ErrorCode::InternalError,
             format!("a stored object key the gateway cannot represent: {rejection}"),
@@ -128,6 +133,16 @@ pub(crate) fn stored_etag(stored: &str) -> ETag {
         .and_then(|rest| rest.strip_suffix('"'))
         .unwrap_or(stored);
     ETag::from_stored(inside.to_owned())
+}
+
+/// Owned counterpart of [`stored_etag`] that moves unquoted stored tags without cloning;
+/// `stored.len() >= 2` matches `stored_etag`'s `strip_prefix('"').and_then(|r| r.strip_suffix('"'))`
+/// so a single-character `"` remains unstripped.
+pub(crate) fn stored_etag_owned(stored: String) -> ETag {
+    if stored.starts_with("W/\"") || (stored.starts_with('"') && stored.ends_with('"') && stored.len() >= 2) {
+        return stored_etag(&stored);
+    }
+    ETag::from_stored(stored)
 }
 
 /// A stored bucket configuration as the gateway DTO holds it: the bytes RustFS persists, read by
@@ -336,6 +351,7 @@ mod tests {
         let mut differing = Vec::new();
         for (stored, opaque, weak, main_header, gateway_header, xml) in rows {
             let etag = stored_etag(stored);
+            assert_eq!(stored_etag_owned(stored.to_owned()), etag, "stored_etag_owned mismatch for {stored:?}");
             let header_fact = crate::app::object::ResponseEtag {
                 opaque: etag.opaque_tag().to_owned(),
                 weak: etag.is_weak(),
@@ -351,6 +367,9 @@ mod tests {
             }
         }
         assert!(differing.is_empty(), "(stored tag, object header, gateway header, XML): {differing:?}");
+        for edge in [r#"""#, r#"W/"abc"#] {
+            assert_eq!(stored_etag_owned(edge.to_owned()), stored_etag(edge));
+        }
     }
 
     #[test]

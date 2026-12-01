@@ -322,7 +322,7 @@ for bad_field in leg phase bucket binary_sha256 dataset_reset; do
   rg -qx 'performance_conclusion=not_claimed_gate_and_artifacts_required' "$bad_out_dir/manifest.env"
 done
 
-# Exercise the actual command-substitution path with a failing load driver.
+# Exercise failure propagation with a failing load driver.
 FAILURE_REPO="$TMP_DIR/failed-driver-repo"
 mkdir -p "$FAILURE_REPO/scripts" "$FAILURE_REPO/bin"
 git init -q "$FAILURE_REPO"
@@ -336,7 +336,14 @@ while [[ $# -gt 0 ]]; do
   fi
   shift
 done
-exit 42
+if [[ "${DRIVER_HANG:-false}" == true ]]; then
+  sleep 60 &
+  child=$!
+  trap 'wait "$child" 2>/dev/null || true; exit 143' TERM
+  printf '%s\n' "$child" > "$DRIVER_PID_FILE"
+  wait "$child"
+fi
+exit "${DRIVER_STATUS:-42}"
 DRIVER
 cat >"$FAILURE_REPO/scripts/hotpath_warp_ab_gate.sh" <<'GATE'
 #!/usr/bin/env bash
@@ -369,6 +376,8 @@ cat >"$FAILURE_REPO/deploy.sh" <<'DEPLOY'
 #!/usr/bin/env bash
 set -euo pipefail
 echo "deploy:$HOTPATH_ABBA_LEG" >>"$FAILURE_TRACE"
+if [[ "${DEPLOY_HANG:-false}" == true ]]; then exec sleep 60; fi
+if [[ "${DEPLOY_STATUS:-0}" != 0 ]]; then exit "$DEPLOY_STATUS"; fi
 cat >"$HOTPATH_ABBA_DEPLOY_EVIDENCE_FILE" <<EOF
 leg=$HOTPATH_ABBA_LEG
 phase=$HOTPATH_ABBA_PHASE
@@ -432,5 +441,99 @@ for failure_mode in external local; do
   [[ ! -e "$FAILURE_OUT_DIR/candidate_gate.md" ]]
   [[ ! -e "$FAILURE_OUT_DIR/baseline_drift_gate.md" ]]
 done
+
+# Managed lifecycle checks use actual locks and process groups on Linux.
+if command -v flock >/dev/null 2>&1; then
+  export MANAGED_LOCK="$TMP_DIR/cluster.lock"
+  cat > "$FAILURE_REPO/restore.sh" <<'RESTORE'
+#!/usr/bin/env bash
+set -euo pipefail
+test -d "$HOTPATH_ABBA_OUT_DIR"
+test -n "$HOTPATH_ABBA_DATASET_NAMESPACE"
+if flock -n "$MANAGED_LOCK" true; then
+  echo "expected the controller to still own the lock during restore" >&2
+  exit 1
+fi
+if [[ -n "${DRIVER_PID_FILE:-}" && -f "$DRIVER_PID_FILE" ]]; then
+  read -r pid < "$DRIVER_PID_FILE"
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "the measured workload survived interruption" >&2
+    exit 1
+  fi
+fi
+echo restore >> "$FAILURE_TRACE"
+exit "${RESTORE_STATUS:-0}"
+RESTORE
+  chmod +x "$FAILURE_REPO/restore.sh"
+  run_managed_fixture() (
+    local scenario="$1"
+    shift
+    cd "$FAILURE_REPO"
+    export PATH="$FAILURE_REPO/bin:$PATH" FAILURE_TRACE="$TMP_DIR/managed-$scenario.trace"
+    if [[ -n "${RUNNER_PID_FILE:-}" ]]; then printf "%s\n" "$BASHPID" > "$RUNNER_PID_FILE"; fi
+    exec "$RUNNER" --baseline-bin "$FAILURE_REPO/bin/rustfs" --candidate-bin "$FAILURE_REPO/bin/rustfs" \
+      --baseline-revision baseline-test --candidate-revision candidate-test --warp-bin /usr/bin/true \
+      --endpoint 'https://localhost:9000' --deploy-hook "$FAILURE_REPO/deploy.sh" \
+      --cluster-lock-file "$MANAGED_LOCK" --restore-hook "$FAILURE_REPO/restore.sh" \
+      --workload 'put-32kib|put|32KiB' --drive-sync 'sync-on|true' \
+      --out-dir "$TMP_DIR/managed-$scenario" "$@"
+  )
+
+  (
+    exec 8>>"$MANAGED_LOCK"
+    flock -n 8
+    if run_managed_fixture busy >"$TMP_DIR/managed-busy.log" 2>&1; then
+      echo "expected an occupied cluster lock to fail" >&2
+      exit 1
+    fi
+    test ! -e "$TMP_DIR/managed-busy.trace"
+  )
+  for scenario in driver-error deploy-error success restore-error; do
+    expected=0
+    driver=0
+    deploy=0
+    restore=0
+    case "$scenario" in
+      driver-error) driver=42; expected=42 ;;
+      deploy-error) deploy=43; expected=43 ;;
+      restore-error) restore=1; expected=1 ;;
+    esac
+    status=0
+    DRIVER_STATUS="$driver" DEPLOY_STATUS="$deploy" RESTORE_STATUS="$restore" \
+      run_managed_fixture "$scenario" >"$TMP_DIR/managed-$scenario.log" 2>&1 || status=$?
+    [[ "$status" == "$expected" ]]
+    [[ "$(grep -cx restore "$TMP_DIR/managed-$scenario.trace")" == 1 ]]
+    [[ "$(tail -1 "$TMP_DIR/managed-$scenario.trace")" == restore ]]
+    grep -qx "exit_code=$restore" "$TMP_DIR/managed-$scenario/restore.status"
+    if [[ "$scenario" == deploy-error ]]; then
+      [[ "$(cat "$TMP_DIR/managed-$scenario.trace")" == $'deploy:A1\nrestore' ]]
+    fi
+    flock -n "$MANAGED_LOCK" true
+  done
+
+  status=0
+  DEPLOY_HANG=true run_managed_fixture hook-timeout --hook-timeout-secs 1 >"$TMP_DIR/managed-timeout.log" 2>&1 || status=$?
+  [[ "$status" == 124 ]]
+  [[ "$(cat "$TMP_DIR/managed-hook-timeout.trace")" == $'deploy:A1\nrestore' ]]
+  flock -n "$MANAGED_LOCK" true
+
+  export DRIVER_PID_FILE="$TMP_DIR/managed-driver.pid" RUNNER_PID_FILE="$TMP_DIR/managed-runner.pid"
+  DRIVER_HANG=true run_managed_fixture interrupt >"$TMP_DIR/managed-interrupt.log" 2>&1 &
+  runner_pid=$!
+  for ((i=0; i<500; i++)); do
+    [[ -s "$DRIVER_PID_FILE" ]] && break
+    kill -0 "$runner_pid" 2>/dev/null || break
+    sleep 0.01
+  done
+  test -s "$DRIVER_PID_FILE"
+  read -r controller_pid < "$RUNNER_PID_FILE"
+  kill -TERM "$controller_pid"
+  status=0
+  wait "$runner_pid" || status=$?
+  [[ "$status" == 143 ]]
+  [[ "$(cat "$TMP_DIR/managed-interrupt.trace")" == $'deploy:A1\nmeasure:A1\nrestore' ]]
+  ! grep -q 'restore hook failed' "$TMP_DIR/managed-interrupt.log"
+  flock -n "$MANAGED_LOCK" true
+fi
 
 echo "hotpath warp ABBA tests passed"

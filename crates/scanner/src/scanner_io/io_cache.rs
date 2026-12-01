@@ -2157,7 +2157,7 @@ impl ScannerIOCache for SetDisks {
                                 )
                                 .await
                             {
-                                Ok(()) => true,
+                                Ok(_) => true,
                                 Err(e) => {
                                     if scanner_bucket_generation_is_retired(
                                         &store_clone_clone,
@@ -2212,9 +2212,10 @@ impl ScannerIOCache for SetDisks {
                                 ).await;
                                 bucket_observations_clone.lock().await.insert(bucket.name.clone(), observation.clone());
                             }
-                            if partial_progress_proven && cache.durable_scan_progress().advanced_from(&scan_position_before) {
-                                bucket_budget.record_durable_turn_progress();
-                            }
+                        }
+                        let advanced = partial_progress_proven && cache.durable_scan_progress().advanced_from(&scan_position_before);
+                        if advanced {
+                            bucket_budget.record_durable_turn_progress();
                         }
                         if local_stop.reason().is_some() {
                             // Recovery is independent of durable forward progress, but
@@ -2243,9 +2244,8 @@ impl ScannerIOCache for SetDisks {
                         }
                         // Only saved forward motion earns another turn in this
                         // cycle; otherwise the bucket waits for the next one.
-                        if partial_progress_proven
+                        if advanced
                             && bucket_budget.quantum_exhausted()
-                            && cache.durable_scan_progress().advanced_from(&scan_position_before)
                             && requeue_bucket_work(&bucket_tx_clone, &bucket, &mut work_guard).await
                         {
                             increment_disk_bucket_scans_queued(

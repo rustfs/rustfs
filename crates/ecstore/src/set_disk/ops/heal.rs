@@ -11827,32 +11827,51 @@ mod shard_identity_tests {
 
     #[tokio::test]
     async fn shard_integrity_heal_rejects_complete_donor_shards_ec12_4() {
-        let (dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity_isolated(16, 0, 4).await;
+        assert_complete_donor_shards_rejected(
+            12,
+            4,
+            5 * 1024 * 1024 + 123,
+            &[
+                (&[1], false),
+                (&[6], false),
+                (&[12], false),
+                (&[13], false),
+                (&[16], false),
+                (&[1, 2, 3, 4], false),
+                (&[1, 2, 3, 4, 5], false),
+                (&[1], true),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn shard_integrity_heal_rejects_complete_donor_shards_ec3_3() {
+        assert_complete_donor_shards_rejected(3, 3, 128 * 1024, &[(&[1], false), (&[1, 2, 3, 4], false)]).await;
+    }
+
+    async fn assert_complete_donor_shards_rejected(
+        data_shards: usize,
+        parity_shards: usize,
+        size: usize,
+        cases: &[(&[usize], bool)],
+    ) {
+        let (dirs, disks, set) =
+            hermetic_set_disks_for_pool_with_default_parity_isolated(data_shards + parity_shards, 0, parity_shards).await;
         let bucket = "donor-shard-identity";
         for disk in &disks {
             disk.make_volume(bucket).await.expect("create fixture bucket");
         }
-        let expected = vec![0x5a; 5 * 1024 * 1024 + 123];
+        let expected = vec![0x5a; size];
         let donor_body = vec![0xa6; expected.len()];
         let options = ObjectOptions {
             shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Protected),
             no_lock: true,
             versioned: true,
+            suppress_read_repair: true,
             ..Default::default()
         };
-        for (case, (coding_indexes, replace_descriptor)) in [
-            (vec![1], false),
-            (vec![6], false),
-            (vec![12], false),
-            (vec![13], false),
-            (vec![16], false),
-            (vec![1, 2, 3, 4], false),
-            (vec![1, 2, 3, 4, 5], false),
-            (vec![1], true),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (case, &(coding_indexes, replace_descriptor)) in cases.iter().enumerate() {
             let target = format!("target-{case}");
             let donor = format!("donor-{case}");
             set.put_object(bucket, &target, &mut PutObjReader::from_vec(expected.clone()), &options)
@@ -11875,7 +11894,10 @@ mod shard_identity_tests {
                         .expect("donor metadata"),
                 );
             }
-            assert_eq!((target_meta[0].erasure.data_blocks, target_meta[0].erasure.parity_blocks), (12, 4));
+            assert_eq!(
+                (target_meta[0].erasure.data_blocks, target_meta[0].erasure.parity_blocks),
+                (data_shards, parity_shards)
+            );
             let mut before = Vec::new();
             let mut paths = Vec::new();
             let mut meta_before = Vec::new();
@@ -11888,7 +11910,7 @@ mod shard_identity_tests {
                 meta_before.push(tokio::fs::read(object_path.join("xl.meta")).await.expect("original xl.meta"));
                 paths.push(path);
             }
-            for index in &coding_indexes {
+            for index in coding_indexes {
                 let target_slot = target_meta
                     .iter()
                     .position(|m| m.erasure.index == *index)
@@ -11926,18 +11948,37 @@ mod shard_identity_tests {
                 }
             }
             let version = target_meta[0].version_id.expect("versioned fixture").to_string();
-            if coding_indexes.len() <= 4 {
-                let mut reader = set
-                    .get_object_reader(bucket, &target, None, Default::default(), &options)
-                    .await
-                    .expect("recoverable GET before explicit heal");
-                let mut body = Vec::new();
-                reader
-                    .stream
-                    .read_to_end(&mut body)
-                    .await
-                    .expect("verify and reconstruct every GET block");
-                assert_eq!(body, expected, "GET must not expose donor data before explicit heal");
+            if coding_indexes.len() <= parity_shards {
+                let explicit_version = ObjectOptions {
+                    version_id: Some(version.clone()),
+                    ..options.clone()
+                };
+                let range_start = size / 5 + 17;
+                let range_end = size / 2 + 99;
+                for (range, expected_body, options) in [
+                    (None, expected.as_slice(), &options),
+                    (
+                        Some(HTTPRangeSpec {
+                            start: i64::try_from(range_start).expect("fixture range start"),
+                            end: i64::try_from(range_end).expect("fixture range end"),
+                            is_suffix_length: false,
+                        }),
+                        &expected[range_start..=range_end],
+                        &explicit_version,
+                    ),
+                ] {
+                    let mut reader = set
+                        .get_object_reader(bucket, &target, range, Default::default(), options)
+                        .await
+                        .expect("recoverable GET before explicit heal");
+                    let mut body = Vec::new();
+                    reader
+                        .stream
+                        .read_to_end(&mut body)
+                        .await
+                        .expect("complete verified GET body");
+                    assert_eq!(body, expected_body, "GET must not expose donor data before explicit heal");
+                }
             }
             let heal = set
                 .heal_object(
@@ -11951,7 +11992,7 @@ mod shard_identity_tests {
                     },
                 )
                 .await;
-            if coding_indexes.len() <= 4 {
+            if coding_indexes.len() <= parity_shards {
                 let (result, error) = heal.expect("recoverable donor mismatch");
                 assert!(error.is_none(), "{error:?}");
                 assert_eq!(
@@ -11966,42 +12007,10 @@ mod shard_identity_tests {
                         "reconstruct exact original bytes at slot {slot}"
                     );
                 }
-                for (range, expected_range) in [
-                    (None, expected.as_slice()),
-                    (
-                        Some(HTTPRangeSpec {
-                            start: 1024 * 1024 + 17,
-                            end: 2 * 1024 * 1024 + 99,
-                            is_suffix_length: false,
-                        }),
-                        &expected[1024 * 1024 + 17..2 * 1024 * 1024 + 100],
-                    ),
-                ] {
-                    let mut reader = set
-                        .get_object_reader(
-                            bucket,
-                            &target,
-                            range,
-                            Default::default(),
-                            &ObjectOptions {
-                                version_id: Some(version.clone()),
-                                ..options.clone()
-                            },
-                        )
-                        .await
-                        .expect("read repaired version");
-                    let mut body = Vec::new();
-                    reader
-                        .stream
-                        .read_to_end(&mut body)
-                        .await
-                        .expect("complete verified GET body");
-                    assert_eq!(body, expected_range, "full and range GET must match original bytes");
-                }
             } else {
                 assert!(
                     heal.as_ref().map_or(true, |(_, error)| error.is_some()),
-                    "eleven authoritative sources must not produce a successful heal"
+                    "read quorum minus one authoritative sources must not produce a successful heal"
                 );
                 let read = set
                     .get_object_reader(bucket, &target, None, Default::default(), &options)
