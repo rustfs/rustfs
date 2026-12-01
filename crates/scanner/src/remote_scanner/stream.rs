@@ -1841,16 +1841,19 @@ where
             }
             RemoteScannerFrameResult::DurableProgress(receipt) => {
                 let actual = receipt.identity.tier_registry_generation;
-                let expected_identity = crate::DataUsageScanIdentity {
-                    tier_registry_generation: expected.tier_registry_generation,
-                    ..receipt.identity
-                };
                 if !(expected.supports_durable_progress || expected.supports_complete_observation)
                     || (!expected.supports_durable_progress && receipt.advanced)
                     || (!expected.supports_complete_observation && receipt.observation.is_some())
                     || frame.phase != RemoteScannerPhase::Persisting
                     || receipt.source != expected.source
-                    || Some(expected_identity) != expected.checkpoint_identity
+                    || expected.checkpoint_identity.is_none_or(|identity| {
+                        // The worker fences persistence with its own process-local epoch.
+                        crate::DataUsageScanIdentity {
+                            publication_epoch: identity.publication_epoch,
+                            tier_registry_generation: expected.tier_registry_generation,
+                            ..receipt.identity
+                        } != identity
+                    })
                     || receipt.scan_plan_digest != expected.scan_plan_digest
                     || receipt.checkpoint_plan_digest != expected.checkpoint_plan_digest
                     || receipt.leader_epoch != expected.leader_epoch
