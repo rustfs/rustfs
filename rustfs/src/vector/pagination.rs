@@ -81,6 +81,7 @@ pub(crate) struct SessionState {
 pub(crate) struct PaginationSession {
     session_signing_key: Zeroizing<[u8; 32]>,
     pub state: SessionState,
+    state_digest: std::sync::OnceLock<[u8; 32]>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -141,6 +142,99 @@ pub(crate) fn digest(value: &impl Serialize) -> Result<[u8; 32], PaginationError
     Ok(Sha256::digest(serde_json::to_vec(&value).map_err(PaginationError::Encoding)?).into())
 }
 
+/// Stream canonical sorted-key JSON for [`SessionState`] directly into SHA-256
+/// without allocating a `serde_json::Value` DOM or intermediate `Vec<u8>`.
+pub(crate) fn digest_session_state(state: &SessionState) -> Result<[u8; 32], PaginationError> {
+    #[derive(Serialize)]
+    struct CanonicalSessionBindingRef<'a> {
+        principal: &'a [u8; 32],
+        request: &'a [u8; 32],
+        resource: &'a [u8; 32],
+    }
+
+    #[derive(Serialize)]
+    struct CanonicalStoredMatchRef<'a> {
+        distance_bits: u64,
+        key: &'a str,
+        row_id: u64,
+    }
+
+    struct CanonicalStoredMatchesRef<'a>(&'a [StoredMatch]);
+
+    impl Serialize for CanonicalStoredMatchesRef<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq;
+            let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+            for item in self.0 {
+                seq.serialize_element(&CanonicalStoredMatchRef {
+                    distance_bits: item.distance_bits,
+                    key: &item.key,
+                    row_id: item.row_id,
+                })?;
+            }
+            seq.end()
+        }
+    }
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum CanonicalSessionResultsRef<'a> {
+        Query {
+            matches: CanonicalStoredMatchesRef<'a>,
+            operation: &'static str,
+        },
+        List {
+            operation: &'static str,
+        },
+    }
+
+    #[derive(Serialize)]
+    struct CanonicalSessionStateRef<'a> {
+        binding: CanonicalSessionBindingRef<'a>,
+        expires_at: i64,
+        issued_at: i64,
+        results: CanonicalSessionResultsRef<'a>,
+        snapshot_digest: &'a [u8; 32],
+        snapshot_version: u64,
+    }
+
+    struct Sha256Writer(Sha256);
+
+    impl std::io::Write for Sha256Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let results = match &state.results {
+        SessionResults::Query { matches } => CanonicalSessionResultsRef::Query {
+            matches: CanonicalStoredMatchesRef(matches),
+            operation: "Query",
+        },
+        SessionResults::List => CanonicalSessionResultsRef::List { operation: "List" },
+    };
+    let canonical = CanonicalSessionStateRef {
+        binding: CanonicalSessionBindingRef {
+            principal: &state.binding.principal,
+            request: &state.binding.request,
+            resource: &state.binding.resource,
+        },
+        expires_at: state.expires_at,
+        issued_at: state.issued_at,
+        results,
+        snapshot_digest: &state.snapshot_digest,
+        snapshot_version: state.snapshot_version,
+    };
+    let mut writer = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut writer, &canonical).map_err(PaginationError::Encoding)?;
+    Ok(writer.0.finalize().into())
+}
+
 impl PaginationSession {
     pub(crate) fn new(state: SessionState) -> Result<Self, PaginationError> {
         let mut session_signing_key = Zeroizing::new([0_u8; 32]);
@@ -150,6 +244,7 @@ impl PaginationSession {
         let session = Self {
             session_signing_key,
             state,
+            state_digest: std::sync::OnceLock::new(),
         };
         session.validate()?;
         Ok(session)
@@ -202,6 +297,7 @@ impl PaginationSession {
         let session = Self {
             session_signing_key,
             state,
+            state_digest: std::sync::OnceLock::new(),
         };
         if session.id() != expected_id {
             return Err(PaginationError::CorruptSession);
@@ -210,11 +306,20 @@ impl PaginationSession {
         Ok(session)
     }
 
+    fn cached_state_digest(&self) -> Result<[u8; 32], PaginationError> {
+        if let Some(cached) = self.state_digest.get() {
+            return Ok(*cached);
+        }
+        let computed = digest_session_state(&self.state)?;
+        let _ = self.state_digest.set(computed);
+        Ok(computed)
+    }
+
     pub(crate) fn token(&self, position: u64) -> Result<String, PaginationError> {
         let claims = TokenClaims {
             version: 1,
             session_id: self.id(),
-            state_digest: digest(&self.state)?,
+            state_digest: self.cached_state_digest()?,
             binding: self.state.binding.clone(),
             snapshot_version: self.state.snapshot_version,
             snapshot_digest: self.state.snapshot_digest,
@@ -243,7 +348,7 @@ impl PaginationSession {
         mac.verify_slice(&token.tag).map_err(|_| PaginationError::InvalidToken)?;
         let claims = &token.claims;
         if claims.session_id != self.id()
-            || claims.state_digest != digest(&self.state)?
+            || claims.state_digest != self.cached_state_digest()?
             || &claims.binding != binding
             || claims.binding != self.state.binding
             || claims.snapshot_version != self.state.snapshot_version
