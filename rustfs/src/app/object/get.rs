@@ -12627,6 +12627,7 @@ mod tests {
                     get_concurrency_manager(),
                     "test-bucket",
                     "path/raw",
+                    false,
                     info.clone(),
                     Some(info),
                     wrap_reader(tokio::io::empty()),

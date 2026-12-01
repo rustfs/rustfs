@@ -1552,6 +1552,7 @@ impl ExtractPaxOverrides {
         let Some(meta_key) = key.strip_prefix("minio.metadata.") else {
             return Ok(());
         };
+        let value = std::str::from_utf8(value).map_err(map_extract_pax_text_error)?;
         if meta_key.is_empty() {
             return Ok(());
         }
@@ -1571,7 +1572,6 @@ impl ExtractPaxOverrides {
             }
             return Ok(());
         }
-        let value = std::str::from_utf8(value).map_err(map_extract_pax_text_error)?;
         let header_value = HeaderValue::from_str(value)
             .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid Snowball PAX metadata value"))?;
 
@@ -5523,7 +5523,12 @@ mod tests {
 
     #[tokio::test]
     async fn pax_binary_object_metadata_still_requires_utf8() {
-        for key in ["minio.metadata.x-amz-meta-owner", "minio.versionId"] {
+        for key in [
+            "minio.metadata.x-amz-meta-owner",
+            "minio.versionId",
+            "minio.metadata.x-amz-meta-snowball-auto-extract",
+            "minio.metadata.",
+        ] {
             let mut entry = entry_with_local_pax(&pax_record(key, &[0xff]), EntryType::Regular).await;
             let mut overrides = ExtractPaxOverrides::default();
 
