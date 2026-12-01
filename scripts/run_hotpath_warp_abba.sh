@@ -22,6 +22,12 @@ BASELINE_REVISION="unknown"
 CANDIDATE_REVISION="unknown"
 ENDPOINT=""
 DEPLOY_HOOK=""
+CLUSTER_LOCK_FILE=""
+RESTORE_HOOK=""
+HOOK_TIMEOUT_SECS=180
+NODE_QUEUE_DEVICES=()
+NODE_QUEUE_TIMEOUT_SECS=60
+REQUIRE_RENAME_RANK_METRICS=false
 HEALTH_PATH="/health"
 ADDRESS="127.0.0.1:9000"
 DATA_ROOT="/tmp/rustfs-hotpath-abba"
@@ -103,6 +109,17 @@ Production / cluster mode:
                               The hook must deploy the selected binary, reset or
                               provision HOTPATH_ABBA_BUCKET for the requested
                               mode, then write a non-empty evidence file.
+  --cluster-lock-file <path> Reserve this cluster on the controller using flock.
+  --restore-hook <path>      Executable run once after deployment starts, even on
+                            failure or interruption. Requires --cluster-lock-file.
+  --hook-timeout-secs <n>    Bound managed deploy and restore hooks (default 180).
+  --node-queue-devices <node=dev+dev>
+                            Wait for two quiet 5s windows before each PUT attempt.
+  --node-queue-timeout-secs <n>
+                            Bound the cluster queue wait (default 60).
+  --require-rename-rank-metrics
+                            Require both rename completion ranks to advance in
+                            each PUT attempt's service metrics.
   --allow-unmanaged-external Preserve legacy external mode without a deploy
                               hook. Its output is not formal ABBA evidence.
   --after-probe              Enable per-round PUT HEAD/GET/hash verification.
@@ -214,6 +231,12 @@ while [[ $# -gt 0 ]]; do
     --candidate-revision) CANDIDATE_REVISION="$2"; shift 2 ;;
     --endpoint) ENDPOINT="$2"; shift 2 ;;
     --deploy-hook) DEPLOY_HOOK="$2"; shift 2 ;;
+    --cluster-lock-file) CLUSTER_LOCK_FILE="$2"; shift 2 ;;
+    --restore-hook) RESTORE_HOOK="$2"; shift 2 ;;
+    --hook-timeout-secs) HOOK_TIMEOUT_SECS="$2"; shift 2 ;;
+    --node-queue-devices) NODE_QUEUE_DEVICES+=("$2"); shift 2 ;;
+    --node-queue-timeout-secs) NODE_QUEUE_TIMEOUT_SECS="$2"; shift 2 ;;
+    --require-rename-rank-metrics) REQUIRE_RENAME_RANK_METRICS=true; shift ;;
     --health-path) HEALTH_PATH="$2"; shift 2 ;;
     --address) ADDRESS="$2"; shift 2 ;;
     --data-root) DATA_ROOT="$2"; shift 2 ;;
@@ -298,6 +321,38 @@ if [[ -n "$ENDPOINT" ]]; then
   [[ -n "$DEPLOY_HOOK" ]] || log "warning: unmanaged external mode does not establish binary or data isolation and is not formal ABBA evidence"
 fi
 
+if (("${#NODE_QUEUE_DEVICES[@]}")); then
+  [[ "$EXTERNAL" == true && -n "$DEPLOY_HOOK" ]] || die "node queue checks require a managed endpoint with --deploy-hook"
+  queue_args=(--validate-only --timeout-secs "$NODE_QUEUE_TIMEOUT_SECS")
+  for entry in "${NODE_QUEUE_DEVICES[@]}"; do queue_args+=(--devices "$entry"); done
+  for entry in "${NODE_SSH_TARGETS[@]}"; do queue_args+=(--target "$entry"); done
+  "$PROJECT_ROOT/scripts/wait_cluster_disk_queue.sh" "${queue_args[@]}"
+fi
+if [[ "$REQUIRE_RENAME_RANK_METRICS" == true ]]; then
+  [[ -n "$SERVICE_PROMETHEUS_QUERY_URL" ]] || die "rename rank checks require --service-prometheus-query-url"
+fi
+if (("${#NODE_QUEUE_DEVICES[@]}")) || [[ "$REQUIRE_RENAME_RANK_METRICS" == true ]]; then
+  for spec in "${WORKLOADS[@]}"; do
+    IFS='|' read -r _ mode _ <<<"$spec"
+    [[ "$mode" == put ]] || die "node queue and rename rank checks require a PUT-only workload matrix"
+  done
+fi
+
+if [[ -n "$CLUSTER_LOCK_FILE" || -n "$RESTORE_HOOK" ]]; then
+  [[ "$EXTERNAL" == true && -n "$DEPLOY_HOOK" && -n "$CLUSTER_LOCK_FILE" && -n "$RESTORE_HOOK" ]] ||
+    die "managed cluster runs require --endpoint, --deploy-hook, --cluster-lock-file and --restore-hook"
+  [[ "$RESTORE_HOOK" == */* && -f "$RESTORE_HOOK" && -x "$RESTORE_HOOK" ]] ||
+    die "--restore-hook must be an executable file path"
+  validate_positive_int "$HOOK_TIMEOUT_SECS" "--hook-timeout-secs"
+  if [[ "$DRY_RUN" != true ]]; then
+    command -v flock >/dev/null && command -v timeout >/dev/null || die "managed cluster runs require flock and timeout"
+    exec 9>>"$CLUSTER_LOCK_FILE"
+    flock -n 9 || die "cluster lock is busy: $CLUSTER_LOCK_FILE"
+    mkdir -p -- "$(dirname -- "$OUT_DIR")"
+    mkdir -- "$OUT_DIR" || die "managed cluster runs require a fresh --out-dir"
+  fi
+fi
+
 mkdir -p "$OUT_DIR"
 SERVER_LOG_DIR="$OUT_DIR/server-logs"
 DEPLOY_EVIDENCE_DIR="$OUT_DIR/deploy-evidence"
@@ -319,7 +374,66 @@ tear_down() {
   run kill "$SERVER_PID" 2>/dev/null || true
   SERVER_PID=""
 }
-trap tear_down EXIT INT TERM
+ACTIVE_PID=""
+RESTORE_NEEDED=false
+
+stop_active() {
+  [[ -n "$ACTIVE_PID" ]] || return 0
+  local i
+  kill -TERM -- "-$ACTIVE_PID" 2>/dev/null || kill -TERM "$ACTIVE_PID" 2>/dev/null || true
+  for ((i=0; i<5; i++)); do
+    kill -0 -- "-$ACTIVE_PID" 2>/dev/null || break
+    sleep 1
+  done
+  kill -KILL -- "-$ACTIVE_PID" 2>/dev/null || true
+  wait "$ACTIVE_PID" 2>/dev/null || true
+  ACTIVE_PID=""
+}
+
+run_managed() {
+  if [[ -z "$CLUSTER_LOCK_FILE" || "$DRY_RUN" == true ]]; then
+    run "$@"
+    return $?
+  fi
+  local status=0
+  # Give benchmark and hook descendants a process group we can stop before
+  # restoring the cluster. Only the controller holds the lock descriptor.
+  set -m
+  "$@" 9>&- &
+  ACTIVE_PID=$!
+  set +m
+  wait "$ACTIVE_PID" || status=$?
+  if kill -0 -- "-$ACTIVE_PID" 2>/dev/null; then
+    log "stopping remaining controller processes before restore"
+    stop_active
+    if ((status == 0)); then status=1; fi
+  fi
+  ACTIVE_PID=""
+  return "$status"
+}
+
+finish() {
+  local status=$?
+  trap - EXIT
+  trap '' INT TERM
+  stop_active
+  tear_down
+  if [[ "$RESTORE_NEEDED" == true ]]; then
+    log "restore hook: $DATASET_NAMESPACE"
+    local restore_status=0
+    HOTPATH_ABBA_DATASET_NAMESPACE="$DATASET_NAMESPACE" HOTPATH_ABBA_OUT_DIR="$OUT_DIR" \
+        timeout --kill-after=5s "${HOOK_TIMEOUT_SECS}s" "$RESTORE_HOOK" 9>&- >"$OUT_DIR/restore.log" 2>&1 || restore_status=$?
+    printf "exit_code=%s\n" "$restore_status" >"$OUT_DIR/restore.status"
+    if ((restore_status != 0)); then
+      log "restore hook failed; see $OUT_DIR/restore.log"
+      if ((status == 0)); then status=1; fi
+    fi
+  fi
+  exit "$status"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 dump_server_log() {
   [[ -n "$SERVER_LOG" && -f "$SERVER_LOG" ]] || return 0
@@ -330,19 +444,24 @@ dump_server_log() {
 
 wait_health() {
   [[ "$DRY_RUN" == "true" ]] && return 0
-  local i
-  for ((i = 0; i < HEALTH_TIMEOUT_SECS; i++)); do
+  local i remaining curl_timeout health_url="$ADDRESS" deadline=$((SECONDS+HEALTH_TIMEOUT_SECS))
+  case "$health_url" in http://*|https://*) ;; *) health_url="http://$health_url";; esac
+  while ((SECONDS < deadline)); do
+    i=$((HEALTH_TIMEOUT_SECS - (deadline - SECONDS)))
     if [[ "$EXTERNAL" != "true" && -n "$SERVER_PID" ]] && ! kill -0 "$SERVER_PID" 2>/dev/null; then
       echo "error: rustfs server (pid $SERVER_PID) exited before becoming healthy after ${i}s" >&2
       dump_server_log
       return 1
     fi
-    if curl -fsS "http://${ADDRESS}${HEALTH_PATH}" >/dev/null 2>&1; then
+    remaining=$((deadline - SECONDS))
+    ((remaining > 0)) || break
+    curl_timeout=$((remaining < 5 ? remaining : 5))
+    if curl -fsS --max-time "$curl_timeout" "${health_url%/}${HEALTH_PATH}" >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
   done
-  echo "error: endpoint http://${ADDRESS}${HEALTH_PATH} did not become healthy within ${HEALTH_TIMEOUT_SECS}s" >&2
+  echo "error: endpoint ${health_url%/}${HEALTH_PATH} did not become healthy within ${HEALTH_TIMEOUT_SECS}s" >&2
   dump_server_log
   return 1
 }
@@ -382,8 +501,13 @@ bring_up() {
       local binary_sha
       binary_sha="$(sha256_file "$bin")"
       [[ "$binary_sha" != "unknown" ]] || die "cannot attest external binary without a SHA-256 tool"
+      local hook_cmd=(bash -c "$DEPLOY_HOOK")
+      if [[ -n "$RESTORE_HOOK" && "$DRY_RUN" != true ]]; then
+        RESTORE_NEEDED=true
+        hook_cmd=(timeout --foreground --kill-after=5s "${HOOK_TIMEOUT_SECS}s" "${hook_cmd[@]}")
+      fi
       HOTPATH_ABBA_LEG="$leg" HOTPATH_ABBA_PHASE="$phase" HOTPATH_ABBA_BINARY="$bin" HOTPATH_ABBA_BINARY_SHA256="$binary_sha" HOTPATH_ABBA_DRIVE_SYNC="$drive_sync" HOTPATH_ABBA_WORKLOAD="$workload" HOTPATH_ABBA_MODE="$mode" HOTPATH_ABBA_SIZE="$size" HOTPATH_ABBA_CELL_ID="$sync_label/$workload/$leg" HOTPATH_ABBA_DATASET_NAMESPACE="$DATASET_NAMESPACE" HOTPATH_ABBA_BUCKET="$bucket" HOTPATH_ABBA_DEPLOY_EVIDENCE_FILE="$evidence_file" \
-        run bash -c "$DEPLOY_HOOK"
+        run_managed "${hook_cmd[@]}"
       if [[ "$DRY_RUN" != "true" ]]; then
         [[ -s "$evidence_file" ]] || die "deploy hook did not write evidence for $sync_label/$workload/$leg: $evidence_file"
         [[ "$(awk -F= '$1=="leg" {print substr($0, length($1) + 2)}' "$evidence_file")" == "$leg" ]] || die "deploy evidence leg does not match $sync_label/$workload/$leg"
@@ -465,6 +589,11 @@ measure() {
     args+=(--require-node-telemetry)
   fi
   args+=(--node-ssh-timeout-secs "$NODE_SSH_TIMEOUT_SECS")
+  if (("${#NODE_QUEUE_DEVICES[@]}")); then
+    args+=(--node-queue-timeout-secs "$NODE_QUEUE_TIMEOUT_SECS")
+    for node_target in "${NODE_QUEUE_DEVICES[@]}"; do args+=(--node-queue-devices "$node_target"); done
+  fi
+  [[ "$REQUIRE_RENAME_RANK_METRICS" != true ]] || args+=(--require-rename-rank-metrics)
   if [[ -n "$SERVICE_PROMETHEUS_QUERY_URL" ]]; then
     args+=(--service-prometheus-query-url "$SERVICE_PROMETHEUS_QUERY_URL" --service-metrics-dir "$cell/service_metrics")
     [[ -n "$SERVICE_PROMETHEUS_QUERY" ]] && args+=(--service-prometheus-query "$SERVICE_PROMETHEUS_QUERY")
@@ -478,9 +607,8 @@ measure() {
     args+=(--extra-args "--objects $((CONCURRENCY * DATASET_OBJECTS_PER_WORKER)) --noclear")
   fi
   [[ -n "$baseline_csv" ]] && args+=(--baseline-csv "$baseline_csv")
-  # Command substitution may clear errexit; emit a cell path only after success.
-  run "$ENHANCED_BENCH" "${args[@]}" >&2 || return $?
-  echo "$cell"
+  run_managed "$ENHANCED_BENCH" "${args[@]}" >&2 || return $?
+  MEASURE_CELL="$cell"
 }
 
 write_schedule_header() {
@@ -571,6 +699,12 @@ external_isolation=$(isolation_mode)
 evidence_mode=$(evidence_mode)
 formal_evidence=$(formal_evidence)
 performance_conclusion=$(performance_conclusion)
+cluster_lock_enabled=$([[ -n "$CLUSTER_LOCK_FILE" ]] && echo true || echo false)
+restore_hook_enabled=$([[ -n "$RESTORE_HOOK" ]] && echo true || echo false)
+hook_timeout_secs=$HOOK_TIMEOUT_SECS
+node_queue_device_mappings=${#NODE_QUEUE_DEVICES[@]}
+node_queue_timeout_secs=$NODE_QUEUE_TIMEOUT_SECS
+require_rename_rank_metrics=$REQUIRE_RENAME_RANK_METRICS
 after_probe=$AFTER_PROBE
 node_docker_container_count=${#NODE_DOCKER_CONTAINERS[@]}
 node_ssh_target_count=${#NODE_SSH_TARGETS[@]}
@@ -615,7 +749,8 @@ for ds_spec in "${DRIVE_SYNC_MATRIX[@]}"; do
         baseline_csv="$OUT_DIR/$workload/$sync_label/A1/median_summary.csv"
       fi
 
-      cell="$(measure "$leg" "$workload" "$mode" "$size" "$sync_label" "$bucket" "$baseline_csv")" || exit $?
+      measure "$leg" "$workload" "$mode" "$size" "$sync_label" "$bucket" "$baseline_csv" || exit $?
+      cell="$MEASURE_CELL"
       case "$leg" in
         B1|B2)
           CANDIDATE_COMPARE_CSVS+=("$cell/baseline_compare.csv")
