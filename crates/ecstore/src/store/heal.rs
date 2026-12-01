@@ -592,6 +592,59 @@ impl ECStore {
         .await
     }
 
+    /// Check whether an unversioned MRF target is absent from its original set.
+    /// A true result requires every configured drive and no pending delete recovery.
+    ///
+    /// # Errors
+    /// Returns an error if storage cannot establish identity, locks, or complete reads.
+    pub async fn probe_mrf_unversioned_absence(
+        &self,
+        anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor,
+    ) -> Result<bool> {
+        use rustfs_common::mrf_channel::MrfKind;
+
+        let (Some(scope), None, MrfKind::PartialWrite) = (anchor.scope, anchor.version_id, anchor.kind) else {
+            return Ok(false);
+        };
+        let bucket = anchor.bucket.as_ref();
+        let object = anchor.object.as_ref();
+        if anchor.bucket_incarnation_id.is_nil()
+            || self.ctx.lock_manager().is_disabled()
+            || super::utils::is_reserved_or_invalid_bucket(bucket, false)
+            || object.ends_with('/')
+        {
+            return Ok(false);
+        }
+        let pool_index = scope.pool_index as usize;
+        let set_index = scope.set_index as usize;
+        let opts = HealOpts {
+            pool: Some(pool_index),
+            set: Some(set_index),
+            ..Default::default()
+        };
+        let bucket_guard = self
+            .acquire_bucket_incarnation_fence(bucket, anchor.bucket_incarnation_id)
+            .await?;
+        let pool = self
+            .pools
+            .get(pool_index)
+            .ok_or_else(|| invalid_heal_pool_index(pool_index, self.pools.len()))?;
+        if self.pool_meta.read().await.is_suspended(pool_index) {
+            return Ok(false);
+        }
+        let set = pool.get_disks_for_heal_object(object, &opts)?;
+        let absent = self
+            .run_external_decommission_capacity_heal(pool_index, bucket, object, opts, |opts| async move {
+                if opts.no_lock {
+                    return Ok(false);
+                }
+                set.probe_mrf_unversioned_absence(bucket, object).await
+            })
+            .await?;
+        self.validate_bucket_incarnation_fence(&bucket_guard, bucket)?;
+        Ok(absent)
+    }
+
     async fn acquire_heal_format_fence(
         &self,
     ) -> Result<(

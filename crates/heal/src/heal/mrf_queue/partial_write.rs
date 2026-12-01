@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::{
-    HealManager, MrfConsumerConfig, MrfDurableRepairAnchor, MrfIntent, MrfLegacyRiskAcceptanceRequest, MrfQueueKey, queue_key,
-    submit_mrf_heal_request,
+    HealManager, MrfConsumerConfig, MrfDurableRepairAnchor, MrfIntent, MrfKind, MrfLegacyRiskAcceptanceRequest, MrfQueueKey,
+    queue_key, submit_mrf_heal_request,
 };
 use rustfs_common::mrf_channel::{
     MrfDurableAdmissionError, MrfIngressResult, MrfVerifiedRepairDisposition, MrfVerifiedRepairEvent, release_mrf_intent,
@@ -34,6 +34,7 @@ const MAX_OPERATOR_REFERENCE_BYTES: usize = 256;
 const LIFECYCLE_CHECKPOINT_RECORD_OVERHEAD_BYTES: usize = 256;
 const MAX_UNVERIFIED_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 const MRF_RETIREMENT_PROOF_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+const MRF_HELD_ABSENCE_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const MRF_IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -412,9 +413,15 @@ impl PartialWrites {
         self.entries.values().filter_map(|entry| entry.anchor.as_ref())
     }
 
-    pub(super) async fn note_retired_generation_proofs(&mut self, manager: &HealManager) {
+    pub(super) async fn note_retired_generation_proofs(
+        &mut self,
+        manager: &HealManager,
+        probe_held: bool,
+    ) -> Option<MrfDurableRepairAnchor> {
+        let now = Instant::now();
+        let mut held = None;
         let mut intents_by_generation: HashMap<(Arc<str>, Uuid), Vec<&MrfIntent>> = HashMap::new();
-        for entry in self.entries.values() {
+        for (key, entry) in &self.entries {
             if !entry.persisted {
                 continue;
             }
@@ -428,11 +435,23 @@ impl PartialWrites {
                 .entry((entry.intent.bucket.clone(), source_incarnation))
                 .or_default()
                 .push(&entry.intent);
+            // Reuse the retirement scan and give the oldest due hold the next
+            // probe. No second index or scan is needed when a key is parked.
+            if probe_held
+                && matches!(entry.state, ResponsibilityState::HeldUnverifiedLegacy { .. })
+                && entry.intent.kind == MrfKind::PartialWrite
+                && entry.intent.scope.is_some()
+                && entry.intent.version_id.is_none_or(|version| version == [0; 16])
+                && !entry.intent.object.ends_with('/')
+                && entry.next_attempt <= now
+                && held.is_none_or(|(_, due)| entry.next_attempt < due)
+            {
+                held = Some((key, entry.next_attempt));
+            }
         }
 
         self.retirement_checks
             .retain(|generation, _| intents_by_generation.contains_key(generation));
-        let now = Instant::now();
         for ((bucket, incarnation), intents) in intents_by_generation {
             let retired = match self.retirement_checks.get(&(bucket.clone(), incarnation)) {
                 Some((_, true)) => true,
@@ -460,19 +479,29 @@ impl PartialWrites {
                 else {
                     continue;
                 };
-                rustfs_common::mrf_channel::note_mrf_verified_repair(MrfVerifiedRepairEvent {
-                    kind: anchor.kind,
-                    bucket: anchor.bucket,
-                    object: anchor.object,
-                    version_id: anchor.version_id,
-                    scope: anchor.scope,
-                    delete_marker_purge: anchor.delete_marker_purge,
-                    lease: Some(anchor.lease),
-                    bucket_incarnation_id: anchor.bucket_incarnation_id,
-                    disposition: MrfVerifiedRepairDisposition::AuthoritativelyAbsent,
-                });
+                publish_mrf_absence(anchor);
             }
         }
+
+        let key = held?.0.clone();
+        let entry = self.entries.get_mut(&key)?;
+        let anchor = MrfDurableRepairAnchor::from_intent(&entry.intent, key.source_bucket_incarnation_id?)?;
+        entry.next_attempt = Instant::now() + MRF_HELD_ABSENCE_RECHECK_INTERVAL;
+        entry.anchor = Some(anchor.clone());
+        Some(anchor)
+    }
+
+    pub(super) fn note_held_absence_proof(&self, anchor: MrfDurableRepairAnchor) -> bool {
+        let key = PartialWriteKey::from_anchor(&anchor);
+        if self.entries.get(&key).is_some_and(|entry| {
+            entry.persisted
+                && matches!(entry.state, ResponsibilityState::HeldUnverifiedLegacy { .. })
+                && entry.anchor.as_ref() == Some(&anchor)
+        }) {
+            publish_mrf_absence(anchor);
+            return true;
+        }
+        false
     }
 
     pub(super) fn park_unverified_legacy(&mut self, anchor: &MrfDurableRepairAnchor) -> bool {
@@ -1199,6 +1228,20 @@ impl PartialWrites {
         self.identity_probe_index.retain(|key| self.entries.contains_key(key));
         true
     }
+}
+
+fn publish_mrf_absence(anchor: MrfDurableRepairAnchor) {
+    rustfs_common::mrf_channel::note_mrf_verified_repair(MrfVerifiedRepairEvent {
+        kind: anchor.kind,
+        bucket: anchor.bucket,
+        object: anchor.object,
+        version_id: anchor.version_id,
+        scope: anchor.scope,
+        delete_marker_purge: anchor.delete_marker_purge,
+        lease: Some(anchor.lease),
+        bucket_incarnation_id: anchor.bucket_incarnation_id,
+        disposition: MrfVerifiedRepairDisposition::AuthoritativelyAbsent,
+    });
 }
 
 fn validate_operator_audit_fields(actor: &str, reason: &str, reference: &str, request_id: Uuid) -> Result<(), &'static str> {
@@ -2696,7 +2739,7 @@ mod tests {
             .await
             .expect("normal bucket deletion publishes durable retirement evidence");
 
-        partial_writes.note_retired_generation_proofs(manager.as_ref()).await;
+        partial_writes.note_retired_generation_proofs(manager.as_ref(), false).await;
         let config = MrfConsumerConfig::default();
         let mut runtime = MrfRuntime {
             partial_writes,

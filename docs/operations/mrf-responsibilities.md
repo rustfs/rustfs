@@ -25,7 +25,9 @@ Read the returned per-node outcome before treating an action as acknowledged. Su
 
 ## Held legacy object deleted after the repair
 
-A `held_unverified_legacy` responsibility leaves automatic object-heal dispatch. Deleting the object later can leave the same responsibility visible. For a known matching bucket incarnation, target that responsibility with `recheck` so its owner runs the storage proof again. The responsibility is released only after the storage layer verifies the exact object or proves its absence in the original scope. S3 HEAD and the action acknowledgement are observations along the way.
+A `held_unverified_legacy` responsibility leaves automatic Deep heal dispatch. The owner can release a held unversioned partial-write responsibility after a read-only probe establishes absence on every member in its original pool/set and finds no pending delete transactions. This requires the recorded bucket incarnation and the same responsibility lease. A live object, incomplete evidence, unavailable disks, or a changed identity leaves the responsibility pending.
+
+The owner starts at most one probe per second with one in flight. An individual key is eligible again after one minute. The owner schedules probes independently of foreground DELETE. Monitor `rustfs_heal_mrf_held_absence_probe_total` for proof, retention, timeout, and unavailable outcomes. An operator can still target a matching responsibility with `recheck`.
 
 ## Blocked delete generation
 

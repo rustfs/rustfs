@@ -22,7 +22,8 @@ use crate::disk::{
 };
 use crate::error::StorageError;
 use crate::set_disk::SetDisks;
-use futures::future::join_all;
+use futures::future::{join_all, try_join_all};
+use rustfs_storage_api::NamespaceLocking as _;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -599,6 +600,70 @@ fn causal_transaction_order(states: &BTreeMap<Uuid, Vec<DeleteRecoveryInspection
 }
 
 impl SetDisks {
+    /// With the lifecycle fence held by the caller, check the exact set without
+    /// repairing payloads or settling delete transactions.
+    pub(crate) async fn probe_mrf_unversioned_absence(&self, bucket: &str, object: &str) -> crate::error::Result<bool> {
+        // Lock order matches delete recovery: lifecycle, raw object, transaction, then inventory validation.
+        let namespace = self.new_ns_lock(bucket, object).await?;
+        let object_guard = namespace.get_read_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
+        let disks = self.get_disks_internal().await;
+        if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
+            return Ok(false);
+        }
+
+        let first_disk = disks
+            .iter()
+            .position(|disk| disk.as_ref().is_some_and(|disk| disk.is_local()))
+            .unwrap_or(0);
+        let missing = async |disk: &DiskStore| match disk
+            .read_version("", bucket, object, "", &crate::disk::ReadOptions::default())
+            .await
+        {
+            Err(DiskError::FileNotFound | DiskError::FileVersionNotFound) => Ok(true),
+            Ok(_) => Ok(false),
+            Err(error) => Err(error),
+        };
+        let Some(first) = disks.get(first_disk).and_then(Option::as_ref) else {
+            return Ok(false);
+        };
+        if !missing(first).await? {
+            return Ok(false);
+        }
+        let transaction_guard = self.acquire_delete_transaction_lock(bucket, object).await?;
+        // The fast rejection is a hint. Read every member under both locks
+        // before accepting a candidate absence.
+        if try_join_all(disks.iter().flatten().map(missing)).await?.contains(&false) {
+            return Ok(false);
+        }
+
+        // A recoverable transaction or legacy backup can restore the object.
+        // Require complete, empty discovery on every disk. No inspection or
+        // settlement is needed for this read-only path.
+        let budget = crate::object_api::DeleteRecoveryWorkBudget::for_disks(disks.len());
+        let transactions = try_join_all(
+            disks
+                .iter()
+                .flatten()
+                .map(|disk| discover_bounded(disk, bucket, object, &budget)),
+        )
+        .await?;
+        if transactions.iter().any(|transactions| !transactions.is_empty()) {
+            return Ok(false);
+        }
+        // Do not hold the registry read guard across RPC or disk I/O. A
+        // topology writer may have replaced a member while the probe ran.
+        let current = self.disks.read().await;
+        Ok(current.len() == disks.len()
+            && current.iter().zip(&disks).all(|(current, probed)| {
+                current
+                    .as_ref()
+                    .zip(probed.as_ref())
+                    .is_some_and(|(current, probed)| Arc::ptr_eq(current, probed))
+            })
+            && !object_guard.is_lock_lost()
+            && !transaction_guard.is_lock_lost())
+    }
+
     /// Publication follows the ordinary metadata quorum. Once a publication is
     /// attempted, response loss must never trigger blind rollback.
     pub(in crate::set_disk) async fn publish_delete_commit(

@@ -2317,6 +2317,13 @@ impl HealManager {
         self.storage.mrf_bucket_incarnation_retired(bucket, expected).await
     }
 
+    pub(super) async fn probe_mrf_unversioned_absence(
+        &self,
+        anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor,
+    ) -> Result<bool> {
+        self.storage.probe_mrf_unversioned_absence(anchor).await
+    }
+
     async fn submit_heal_request_with_receipt_alias_and_mrf_notice(
         &self,
         mut request: HealRequest,

@@ -57,6 +57,8 @@ use partial_write::{PartialWrites, ResponsibilityCheckpoint};
 
 const MRF_LIFECYCLE_CONTROL_CAPACITY: usize = 128;
 const MRF_JOURNAL_DISK_CONCURRENCY: usize = 4;
+const MRF_HELD_ABSENCE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+const MRF_HELD_ABSENCE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MRF_LIFECYCLE_LIST_MAX_LIMIT: usize = 256;
 
 static GLOBAL_MRF_LIFECYCLE_SENDER: std::sync::OnceLock<mpsc::Sender<MrfLifecycleCommand>> = std::sync::OnceLock::new();
@@ -1861,7 +1863,8 @@ impl MrfRuntime {
         let previous_replay_anchor_count = self.durable_replay_anchors.len();
         self.durable_replay_anchors.retain(|anchor| remaining.contains(anchor));
         let replay_anchors_changed = self.durable_replay_anchors.len() != previous_replay_anchor_count;
-        self.dirty |= replay_anchors_changed || self.partial_writes.retain_unproven(&remaining);
+        let partial_writes_changed = self.partial_writes.retain_unproven(&remaining);
+        self.dirty |= replay_anchors_changed || partial_writes_changed;
         for bucket in buckets {
             for event in rustfs_common::mrf_channel::take_mrf_unverified_legacy_events_for(bucket.as_ref()) {
                 if self.partial_writes.park_unverified_legacy(&event.anchor) {
@@ -2389,6 +2392,8 @@ async fn run_mrf_consumer_with_stop(
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut batch: Vec<MrfIntent> = Vec::with_capacity(runtime.config.replay_batch);
     let mut durable_batch = Vec::with_capacity(runtime.config.replay_batch);
+    let mut held_probe = tokio::task::JoinSet::new();
+    let mut next_held_probe = tokio::time::Instant::now();
 
     loop {
         if stop.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
@@ -2504,8 +2509,36 @@ async fn run_mrf_consumer_with_stop(
                     runtime.flush().await;
                 }
             }
+            Some(result) = held_probe.join_next(), if !held_probe.is_empty() => {
+                let result = match result {
+                    Ok((anchor, Ok(Ok(true)))) => {
+                        if runtime.partial_writes.note_held_absence_proof(anchor) {
+                            "proved"
+                        } else {
+                            "superseded"
+                        }
+                    }
+                    Ok((_, Ok(Ok(false)))) => "retained",
+                    Ok((_, Ok(Err(_)))) | Err(_) => "unavailable",
+                    Ok((_, Err(_))) => "timed_out",
+                };
+                counter!("rustfs_heal_mrf_held_absence_probe_total", "result" => result).increment(1);
+            }
             _ = flush_tick.tick() => {
-                runtime.partial_writes.note_retired_generation_proofs(manager.as_ref()).await;
+                let now = tokio::time::Instant::now();
+                let can_probe = runtime.replay_readable && held_probe.is_empty() && now >= next_held_probe;
+                let candidate = runtime.partial_writes.note_retired_generation_proofs(manager.as_ref(), can_probe).await;
+                if let Some(anchor) = candidate {
+                    next_held_probe = tokio::time::Instant::now() + MRF_HELD_ABSENCE_PROBE_INTERVAL;
+                    let manager = manager.clone();
+                    held_probe.spawn(async move {
+                        let outcome = tokio::time::timeout(
+                            MRF_HELD_ABSENCE_PROBE_TIMEOUT,
+                            manager.probe_mrf_unversioned_absence(&anchor),
+                        ).await;
+                        (anchor, outcome)
+                    });
+                }
                 runtime.discharge_durable_replay_anchors();
                 match tick_action(
                     runtime.dirty,

@@ -184,7 +184,7 @@ async fn retirement_avoids_prepared_object_handles_and_preserves_false_error_tru
     let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
     let original = writes.checkpoint_records(super::super::super::intent_digest);
     let started = Instant::now();
-    writes.note_retired_generation_proofs(&manager).await;
+    writes.note_retired_generation_proofs(&manager, false).await;
     assert_eq!(storage.calls().len(), 1);
     assert_eq!(
         storage.calls()[0].object_refs,
@@ -194,12 +194,12 @@ async fn retirement_avoids_prepared_object_handles_and_preserves_false_error_tru
     assert!(take_mrf_verified_repair_events_for(&bucket).is_empty());
     assert_eq!(writes.retirement_checks[&(Arc::from(bucket.as_str()), source)], (started, false));
     tokio::time::advance(Duration::from_millis(4999)).await;
-    writes.note_retired_generation_proofs(&manager).await;
+    writes.note_retired_generation_proofs(&manager, false).await;
     assert_eq!(storage.calls().len(), 1, "cached false does not query or refresh its timestamp");
     storage.result.store(2, Ordering::Relaxed);
     tokio::time::advance(Duration::from_millis(1)).await;
     let failed_at = Instant::now();
-    writes.note_retired_generation_proofs(&manager).await;
+    writes.note_retired_generation_proofs(&manager, false).await;
     assert_eq!(storage.calls().len(), 2, "the exact TTL boundary must recheck");
     assert_eq!(
         writes.retirement_checks[&(Arc::from(bucket.as_str()), source)],
@@ -207,11 +207,11 @@ async fn retirement_avoids_prepared_object_handles_and_preserves_false_error_tru
         "I/O error is cached false"
     );
     tokio::time::advance(Duration::from_millis(4999)).await;
-    writes.note_retired_generation_proofs(&manager).await;
+    writes.note_retired_generation_proofs(&manager, false).await;
     assert_eq!(storage.calls().len(), 2);
     storage.result.store(1, Ordering::Relaxed);
     tokio::time::advance(Duration::from_millis(1)).await;
-    writes.note_retired_generation_proofs(&manager).await;
+    writes.note_retired_generation_proofs(&manager, false).await;
     assert_eq!(storage.calls().len(), 3);
     assert!(storage.calls().iter().all(|call| call.object_refs == baseline));
     let expected = writes
@@ -225,7 +225,7 @@ async fn retirement_avoids_prepared_object_handles_and_preserves_false_error_tru
         "proofs preserve exact fields and entry order"
     );
     tokio::time::advance(Duration::from_secs(100)).await;
-    writes.note_retired_generation_proofs(&manager).await;
+    writes.note_retired_generation_proofs(&manager, false).await;
     assert_eq!(storage.calls().len(), 3, "true is sticky while the eligible generation remains");
     assert_eq!(
         take_mrf_verified_repair_events_for(&bucket),
@@ -251,7 +251,7 @@ async fn retirement_keeps_one_preawait_now_and_one_query_per_generation() {
     let storage = Arc::new(RetirementStorage::new(Vec::new(), Duration::from_secs(3)));
     let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
     let started = Instant::now();
-    writes.note_retired_generation_proofs(&manager).await;
+    writes.note_retired_generation_proofs(&manager, false).await;
     assert_eq!(storage.calls().len(), 2);
     assert!(
         writes.retirement_checks.values().all(|value| *value == (started, false)),
@@ -272,13 +272,13 @@ async fn retirement_keeps_one_preawait_now_and_one_query_per_generation() {
     );
     let next = Instant::now();
     assert!(next.duration_since(started) >= Duration::from_secs(6));
-    writes.note_retired_generation_proofs(&manager).await;
+    writes.note_retired_generation_proofs(&manager, false).await;
     assert_eq!(storage.calls().len(), 4, "both false groups expire from the same pre-await timestamp");
     assert!(writes.retirement_checks.values().all(|value| *value == (next, false)));
     assert!(take_mrf_verified_repair_events_for(&bucket).is_empty());
     storage.result.store(1, Ordering::Relaxed);
     // The preceding callbacks took six seconds, so both false entries expire.
-    writes.note_retired_generation_proofs(&manager).await;
+    writes.note_retired_generation_proofs(&manager, false).await;
     assert_eq!(storage.calls().len(), 6);
     let events = take_mrf_verified_repair_events_for(&bucket);
     assert_eq!(events.len(), 4);
@@ -347,7 +347,7 @@ async fn retirement_cache_membership_uses_only_exact_eligible_persisted_sources(
     }
     let storage = Arc::new(RetirementStorage::new(Vec::new(), Duration::ZERO));
     let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
-    writes.note_retired_generation_proofs(&manager).await;
+    writes.note_retired_generation_proofs(&manager, false).await;
     assert_eq!(writes.retirement_checks.len(), 1);
     assert!(writes.retirement_checks.contains_key(&(Arc::from(bucket.as_str()), valid)));
     assert!(storage.calls().is_empty(), "the only eligible generation uses its sticky true cache");
@@ -356,7 +356,7 @@ async fn retirement_cache_membership_uses_only_exact_eligible_persisted_sources(
         vec![expected_event(&writes.entries[&valid_key], valid)]
     );
     writes.entries.remove(&valid_key);
-    writes.note_retired_generation_proofs(&manager).await;
+    writes.note_retired_generation_proofs(&manager, false).await;
     assert!(
         writes.retirement_checks.is_empty(),
         "None and ineligible entries cannot keep an old cache generation alive"
@@ -366,7 +366,7 @@ async fn retirement_cache_membership_uses_only_exact_eligible_persisted_sources(
         .get_mut(&unpersisted_key)
         .expect("activate persisted source")
         .persisted = true;
-    writes.note_retired_generation_proofs(&manager).await;
+    writes.note_retired_generation_proofs(&manager, false).await;
     assert_eq!(storage.calls().len(), 1, "a newly eligible source needs a real retirement lookup");
     assert_eq!(storage.calls()[0].incarnation, unpersisted);
     assert_eq!(
@@ -388,7 +388,7 @@ async fn retirement_cancellation_cannot_publish_an_unfinished_retirement() {
     storage.result.store(1, Ordering::Relaxed);
     let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), writes.note_retired_generation_proofs(&manager))
+        tokio::time::timeout(Duration::from_secs(1), writes.note_retired_generation_proofs(&manager, false))
             .await
             .is_err()
     );
@@ -396,4 +396,52 @@ async fn retirement_cancellation_cannot_publish_an_unfinished_retirement() {
     assert!(writes.retirement_checks.is_empty());
     assert!(take_mrf_verified_repair_events_for(&bucket).is_empty());
     assert_eq!(writes.checkpoint_records(super::super::super::intent_digest), original);
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_absence_probe_rotates_due_keys_and_rejects_a_superseded_lease() {
+    let bucket = format!("held-probe-{}", Uuid::new_v4());
+    let source = Uuid::new_v4();
+    let mut writes = PartialWrites::default();
+    let first = admit(&mut writes, &bucket, "first", Some(source), true);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let second = admit(&mut writes, &bucket, "second", Some(source), true);
+    let uncommitted = admit(&mut writes, &bucket, "uncommitted", Some(source), false);
+    for key in [&first, &second, &uncommitted] {
+        let entry = writes.entries.get_mut(key).expect("retained entry");
+        entry.state = ResponsibilityState::HeldUnverifiedLegacy {
+            bucket_incarnation_id: source,
+            since_ms: 0,
+        };
+    }
+    let storage = Arc::new(RetirementStorage::new(Vec::new(), Duration::ZERO));
+    let manager = HealManager::new_without_root_recovery_for_test(storage, None);
+    assert!(writes.note_retired_generation_proofs(&manager, false).await.is_none());
+    let old = writes
+        .note_retired_generation_proofs(&manager, true)
+        .await
+        .expect("oldest due hold");
+    assert_eq!(old.object.as_ref(), "first");
+    let next = writes
+        .note_retired_generation_proofs(&manager, true)
+        .await
+        .expect("second due hold");
+    assert_eq!(next.object.as_ref(), "second");
+    assert!(writes.note_retired_generation_proofs(&manager, true).await.is_none());
+
+    let mut replacement = writes.entries[&first].intent.clone();
+    replacement.lease = None;
+    writes
+        .admit_with_source_incarnation(replacement, Some(source), 256, usize::MAX)
+        .expect("admit new write");
+    writes.mark_persisted();
+    assert!(
+        !writes.note_held_absence_proof(old),
+        "an older incarnation lease cannot clear a new write"
+    );
+    assert!(writes.note_held_absence_proof(next.clone()));
+    let events = take_mrf_verified_repair_events_for(&bucket);
+    assert_eq!(events.len(), 1);
+    assert!(next.is_proven_by(&events[0]));
+    assert_eq!(writes.depth(), 3, "proof recording precedes durable discharge");
 }
