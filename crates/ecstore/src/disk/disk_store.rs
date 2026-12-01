@@ -1472,6 +1472,23 @@ impl DiskHealthTracker {
         became_online
     }
 
+    /// Promote an offline/returning/suspect drive directly to `Online` once an authenticated peer
+    /// restart (`boot_epoch` change) or quorum-critical recovery probe succeeds, avoiding a multi-second
+    /// `Returning` stall during rolling upgrades and rollbacks.
+    pub fn mark_peer_restarted_online(&self, endpoint: &Endpoint, reason: &'static str) -> bool {
+        #[cfg(test)]
+        if self.test_forced_offline.load(Ordering::Acquire) {
+            return false;
+        }
+        let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = self.runtime_state();
+        self.consecutive_failures.store(0, Ordering::Release);
+        self.consecutive_successes.store(0, Ordering::Release);
+        self.transition_state(endpoint, current, RuntimeDriveHealthState::Online, reason);
+        self.log_success();
+        true
+    }
+
     pub fn record_operation_success(&self, endpoint: &Endpoint, reason: &'static str) {
         if self.runtime_state() == RuntimeDriveHealthState::Online {
             self.log_success();
@@ -2482,17 +2499,22 @@ impl LocalDiskWrapper {
             && self.disk.has_clean_active_multipart_source(upload_or_part_path, part_path)
     }
 
-    pub(crate) fn has_active_multipart_source_matching(
+    pub(crate) fn check_active_multipart_source_matching_and_clean_part(
         &self,
         upload_path: &str,
         expected_data_dir: Option<uuid::Uuid>,
         expected_mod_time: Option<::time::OffsetDateTime>,
-    ) -> bool {
-        !self.health.is_faulty()
-            && !self.retired.is_cancelled()
-            && self
-                .disk
-                .has_active_multipart_source_matching(upload_path, expected_data_dir, expected_mod_time)
+        part_number: usize,
+    ) -> (bool, bool) {
+        if self.health.is_faulty() || self.retired.is_cancelled() {
+            return (false, false);
+        }
+        self.disk.check_active_multipart_source_matching_and_clean_part(
+            upload_path,
+            expected_data_dir,
+            expected_mod_time,
+            part_number,
+        )
     }
 
     pub(crate) async fn try_publish_prepared_delete_local(

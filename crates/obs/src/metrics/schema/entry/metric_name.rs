@@ -135,9 +135,15 @@ pub enum MetricName {
     TransitionedObjects,
     TransitionedVersions,
 
-    //Tier request metrics
+    // Tier metrics
     TierRequestsSuccess,
     TierRequestsFailure,
+    TierInventoryBytes,
+    TierInventoryObjectsCount,
+    TierInventoryVersionsCount,
+    TierInventoryAccounted,
+    TierTransitionsLast24hBytes,
+    TierTransitionsLast24hObjectsCount,
 
     // KMS metrics
     KmsOnline,
@@ -560,6 +566,12 @@ impl MetricName {
 
             Self::TierRequestsSuccess => "requests_success",
             Self::TierRequestsFailure => "requests_failure",
+            Self::TierInventoryBytes => "inventory_bytes",
+            Self::TierInventoryObjectsCount => "inventory_objects_count",
+            Self::TierInventoryVersionsCount => "inventory_versions_count",
+            Self::TierInventoryAccounted => "inventory_accounted",
+            Self::TierTransitionsLast24hBytes => "transitions_last24h_bytes",
+            Self::TierTransitionsLast24hObjectsCount => "transitions_last24h_objects_count",
 
             Self::KmsOnline => "online",
             Self::KmsRequestsSuccess => "request_success",

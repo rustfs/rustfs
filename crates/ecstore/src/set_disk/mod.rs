@@ -4434,7 +4434,8 @@ fn record_lock_acquire(bucket: &str, object: &str, lock_type: &str) -> String {
         return lock_id;
     }
 
-    let request_id = format!("get-{}-{}", bucket, object);
+    let request_id =
+        crate::cluster::rpc::context_propagation::current_request_id_or_fallback(|| format!("get-{}-{}", bucket, object));
     let resource = format!("{}/{}", bucket, object);
 
     // Log with structured fields for analysis
@@ -4456,7 +4457,8 @@ fn record_lock_release(bucket: &str, object: &str, lock_id: &str, lock_type: &st
         return;
     }
 
-    let request_id = format!("get-{}-{}", bucket, object);
+    let request_id =
+        crate::cluster::rpc::context_propagation::current_request_id_or_fallback(|| format!("get-{}-{}", bucket, object));
 
     debug!(
         request_id = %request_id,

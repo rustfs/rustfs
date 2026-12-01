@@ -212,6 +212,9 @@ struct SingleLedger {
     reconcile_required: bool,
     #[serde(default)]
     reap_cursor: Option<Uuid>,
+    /// Present while a recount is walking the bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scan_seed: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -622,6 +625,28 @@ mod tests {
         snapshot.records[0] = observed("ledger", &serde_json::to_vec(&ledger).expect("corrupt ledger fixture"));
         validate_records(&mut snapshot, 42);
         assert!(!snapshot.validation);
+    }
+
+    #[test]
+    fn a_ledger_written_during_a_recount_is_valid() {
+        let mut snapshot = fixture(1);
+        let mut ledger = single(&snapshot);
+        ledger["scan_seed"] = json!(Uuid::new_v4());
+        snapshot
+            .records
+            .push(observed("ledger", &serde_json::to_vec(&ledger).expect("seeded ledger fixture")));
+        validate_records(&mut snapshot, 42);
+        assert!(snapshot.validation, "a recount in progress is not corruption");
+        assert!(snapshot.issues.is_empty());
+
+        ledger["unknown_field"] = json!(1);
+        let mut snapshot = fixture(1);
+        snapshot
+            .records
+            .push(observed("ledger", &serde_json::to_vec(&ledger).expect("unknown field fixture")));
+        validate_records(&mut snapshot, 42);
+        assert!(!snapshot.validation);
+        assert!(matches!(snapshot.issues[0].code, QuotaIssueCode::MalformedRecord));
     }
 
     #[test]

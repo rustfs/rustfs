@@ -1025,6 +1025,7 @@ pub struct Metrics {
     current_scan_cycle_replication_checks_start: AtomicU64,
     current_scan_cycle_usage_saves_start: AtomicU64,
     scanner_set_scan_concurrency_limit: AtomicU64,
+    last_scan_cycle_set_scan_concurrency_limit: AtomicU64,
     scanner_set_scans_queued: AtomicU64,
     scanner_set_scans_active: AtomicU64,
     scanner_disk_bucket_scan_states: Mutex<HashMap<ScannerDiskBucketScanKey, ScannerDiskBucketScanState>>,
@@ -1559,6 +1560,8 @@ pub struct ScannerMetricsReport {
     pub last_cycle_end_unix_secs: u64,
     #[serde(default)]
     pub current_set_scan_concurrency_limit: u64,
+    #[serde(default)]
+    pub last_cycle_set_scan_concurrency_limit: u64,
     #[serde(default)]
     pub current_set_scans_queued: u64,
     #[serde(default)]
@@ -2246,6 +2249,7 @@ impl Metrics {
             current_scan_cycle_replication_checks_start: AtomicU64::new(0),
             current_scan_cycle_usage_saves_start: AtomicU64::new(0),
             scanner_set_scan_concurrency_limit: AtomicU64::new(0),
+            last_scan_cycle_set_scan_concurrency_limit: AtomicU64::new(0),
             scanner_set_scans_queued: AtomicU64::new(0),
             scanner_set_scans_active: AtomicU64::new(0),
             scanner_disk_bucket_scan_states: Mutex::new(HashMap::new()),
@@ -3039,6 +3043,10 @@ impl Metrics {
         if let Some(concurrency_limit) = concurrency_limit {
             self.scanner_set_scan_concurrency_limit
                 .store(concurrency_limit as u64, Ordering::Relaxed);
+            if concurrency_limit > 0 {
+                self.last_scan_cycle_set_scan_concurrency_limit
+                    .store(concurrency_limit as u64, Ordering::Relaxed);
+            }
         }
         if let Some(queued) = queued {
             self.scanner_set_scans_queued.store(queued as u64, Ordering::Relaxed);
@@ -3938,6 +3946,7 @@ impl Metrics {
         m.leader_lock_last_update_unix_secs = self.scanner_leader_lock_last_update_unix_secs.load(Ordering::Relaxed);
         m.last_cycle_end_unix_secs = self.last_scan_cycle_end_unix_secs.load(Ordering::Relaxed);
         m.current_set_scan_concurrency_limit = self.scanner_set_scan_concurrency_limit.load(Ordering::Relaxed);
+        m.last_cycle_set_scan_concurrency_limit = self.last_scan_cycle_set_scan_concurrency_limit.load(Ordering::Relaxed);
         m.current_set_scans_queued = self.scanner_set_scans_queued.load(Ordering::Relaxed);
         m.current_set_scans_active = self.scanner_set_scans_active.load(Ordering::Relaxed);
         let disk_bucket_scan_states = self.scanner_disk_bucket_scan_state_snapshots();
@@ -4483,6 +4492,7 @@ mod tests {
         let report = metrics.report().await;
 
         assert_eq!(report.current_set_scan_concurrency_limit, 3);
+        assert_eq!(report.last_cycle_set_scan_concurrency_limit, 3);
         assert_eq!(report.current_set_scans_queued, 5);
         assert_eq!(report.current_set_scans_active, 2);
         assert_eq!(report.current_disk_scan_concurrency_limit, 6);
@@ -4493,6 +4503,7 @@ mod tests {
         let report = metrics.report().await;
 
         assert_eq!(report.current_set_scan_concurrency_limit, 0);
+        assert_eq!(report.last_cycle_set_scan_concurrency_limit, 3);
         assert_eq!(report.current_set_scans_queued, 0);
         assert_eq!(report.current_set_scans_active, 0);
         assert_eq!(report.current_disk_scan_concurrency_limit, 0);

@@ -1054,6 +1054,23 @@ impl Drop for NewMultipartUploadCommitObservation {
     }
 }
 
+#[cfg(feature = "dst")]
+fn should_dst_crash_multipart(
+    disks: &[Option<DiskStore>],
+    point: rustfs_dst_faults::crash::CrashPoint,
+    bucket: &str,
+    object: &str,
+) -> bool {
+    let full_key = format!("{bucket}/{object}");
+    disks.iter().flatten().any(|disk| match disk.as_ref() {
+        crate::disk::Disk::Sim(sim) => {
+            let registry = sim.crash_registry();
+            registry.take_if_armed(point, object) || registry.take_if_armed(point, &full_key)
+        }
+        _ => false,
+    })
+}
+
 #[cfg(test)]
 fn observe_new_multipart_upload_commit(bucket: &str, object: &str) {
     let state = NEW_MULTIPART_UPLOAD_COMMIT_OBSERVATION
@@ -3730,15 +3747,39 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 let opts = &commit_opts;
                 let result: Result<PartInfo> = async {
                     let commit_check_started = rustfs_io_metrics::put_stage_timer();
-                    let fast_commit_head_verified = _upload_commit_guard.is_some() && multipart_size_limit.is_none() && {
-                        let commit_disks = commit_set.get_disks_internal().await;
-                        commit_disks.len() == commit_set.set_drive_count
-                            && commit_disks.iter().all(|disk| {
-                                disk.as_ref().is_some_and(|disk| {
-                                    disk.has_active_multipart_source_matching(&upload_id_path, fi.data_dir, fi.mod_time)
-                                })
-                            })
-                    };
+                    let (fast_commit_head_verified, fast_part_clean_verified) =
+                        if _upload_commit_guard.is_some() && multipart_size_limit.is_none() {
+                            let commit_disks = commit_set.get_disks_internal().await;
+                            if commit_disks.len() == commit_set.set_drive_count {
+                                let mut all_head_matched = true;
+                                let mut all_part_clean = true;
+                                for disk in &commit_disks {
+                                    let Some(disk) = disk.as_ref() else {
+                                        all_head_matched = false;
+                                        all_part_clean = false;
+                                        break;
+                                    };
+                                    let (head_matched, part_clean) = disk
+                                        .check_active_multipart_source_matching_and_clean_part(
+                                            &upload_id_path,
+                                            fi.data_dir,
+                                            fi.mod_time,
+                                            part_id,
+                                        );
+                                    if !head_matched {
+                                        all_head_matched = false;
+                                        all_part_clean = false;
+                                        break;
+                                    }
+                                    all_part_clean &= part_clean;
+                                }
+                                (all_head_matched, all_part_clean)
+                            } else {
+                                (false, false)
+                            }
+                        } else {
+                            (false, false)
+                        };
                     let commit_fi = if fast_commit_head_verified {
                         fi.clone()
                     } else {
@@ -3845,7 +3886,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                     commit_staging_cleanup.disarm();
                     let rename_started = rustfs_io_metrics::put_stage_timer();
                     let rename_result = commit_set
-                        .rename_part(
+                        .rename_part_with_clean_hint(
                             &shuffle_disks,
                             RUSTFS_META_TMP_BUCKET,
                             &tmp_part_path,
@@ -3860,6 +3901,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                                 upload_id,
                                 part_number: Some(part_id),
                             }),
+                            fast_part_clean_verified,
                         )
                         .await;
                     rustfs_io_metrics::record_put_object_stage_duration_from("multipart_set_disk_rename_part", rename_started);
@@ -5776,6 +5818,15 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 if crash_inject::should_crash_at(CrashPoint::MultipartBeforeCommitRename, &commit_object) {
                     return Err(StorageError::Unexpected);
                 }
+                #[cfg(feature = "dst")]
+                if should_dst_crash_multipart(
+                    &commit_disks,
+                    rustfs_dst_faults::crash::CrashPoint::MultipartBeforeCommitRename,
+                    &commit_bucket,
+                    &commit_object,
+                ) {
+                    return Err(StorageError::Unexpected);
+                }
                 quota_reservation.mark_commit_started().await?;
                 #[cfg(any(test, feature = "test-util"))]
                 pause_multipart_commit(&commit_bucket, &commit_object, MultipartCommitPause::BeforeQuotaRename).await;
@@ -5976,6 +6027,15 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             // parts are swept by a retried completion or upload GC (rustfs/backlog#946).
             // Compiles to a no-op outside `#[cfg(test)]`.
             if crash_inject::should_crash_at(CrashPoint::MultipartAfterCommitBeforePartsCleanup, &commit_object) {
+                return Err(StorageError::Unexpected);
+            }
+            #[cfg(feature = "dst")]
+            if should_dst_crash_multipart(
+                &commit_disks,
+                rustfs_dst_faults::crash::CrashPoint::MultipartAfterCommitBeforeCleanup,
+                &commit_bucket,
+                &commit_object,
+            ) {
                 return Err(StorageError::Unexpected);
             }
 

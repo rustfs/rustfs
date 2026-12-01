@@ -1565,6 +1565,7 @@ impl HealStorageAPI for ECStoreHealStorage {
 
         match self.live_ecstore().get_bucket_info(bucket, &Default::default()).await {
             Ok(info) => Ok(Some(info)),
+            Err(StorageError::VolumeNotFound | StorageError::BucketNotFound(_)) => Ok(None),
             Err(e) => {
                 error!(
                     target: "rustfs::heal::storage",
@@ -1583,13 +1584,8 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn mrf_bucket_incarnation_id(&self, bucket: &str) -> Result<Option<Uuid>> {
-        match self.live_ecstore().bucket_incarnation_id(bucket).await {
-            Ok(incarnation) => Ok(Some(incarnation)),
-            // A missing bucket leaves the current identity unresolved. It is
-            // not a retirement receipt for an unknown source generation.
-            Err(StorageError::BucketNotFound(_)) => Ok(None),
-            Err(error) => Err(Error::Storage(error)),
-        }
+        // A missing identity leaves the source generation unresolved for MRF replay.
+        self.bucket_incarnation_id(bucket).await
     }
 
     async fn replacement_bucket_incarnation(&self, bucket: &str) -> Result<Option<Uuid>> {
@@ -1834,11 +1830,11 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn bucket_incarnation_id(&self, bucket: &str) -> Result<Option<Uuid>> {
-        self.live_ecstore()
-            .bucket_incarnation_id(bucket)
-            .await
-            .map(Some)
-            .map_err(Error::Storage)
+        match self.live_ecstore().bucket_incarnation_id(bucket).await {
+            Ok(id) => Ok(Some(id)),
+            Err(StorageError::BucketNotFound(_)) => Ok(None),
+            Err(error) => Err(Error::Storage(error)),
+        }
     }
 
     async fn heal_object(
@@ -1899,7 +1895,10 @@ impl HealStorageAPI for ECStoreHealStorage {
         self.live_ecstore()
             .recover_delete_transactions_at_incarnation(bucket, object, expected, opts)
             .await
-            .map_err(Error::Storage)
+            .map_err(|error| match expected {
+                Some(expected) => incarnation_storage_error(bucket, expected, error),
+                None => Error::Storage(error),
+            })
     }
 
     async fn recover_delete_prefix_transactions(
@@ -1912,7 +1911,10 @@ impl HealStorageAPI for ECStoreHealStorage {
         self.live_ecstore()
             .recover_delete_prefix_at_incarnation(bucket, prefix, expected, opts)
             .await
-            .map_err(Error::Storage)
+            .map_err(|error| match expected {
+                Some(expected) => incarnation_storage_error(bucket, expected, error),
+                None => Error::Storage(error),
+            })
     }
 
     async fn heal_bucket(&self, bucket: &str, opts: &HealOpts) -> Result<HealResultItem> {

@@ -320,6 +320,7 @@ pub(crate) mod request_context_consumer {
     pub(crate) use super::super::request_context::{
         RequestContext, extract_request_id_from_headers, spawn_traced, spawn_traced_join,
     };
+    pub(crate) use rustfs_ecstore::api::rpc::in_propagated_request_id;
 }
 
 pub(crate) mod rpc_consumer {

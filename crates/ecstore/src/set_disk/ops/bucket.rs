@@ -114,31 +114,62 @@ impl SetDisks {
     pub(crate) async fn stat_bucket_with_quorum(&self, bucket: &str, quorum: BucketInfoQuorum) -> Result<BucketInfo> {
         let disks = self.disk_inventory().await;
         let disk_count = disks.len();
-        let probes = disks.into_iter().map(|disk| stat_bucket_volume(disk, bucket));
-        let results = join_all(probes).await;
+        let required = match quorum {
+            // Bucket mutations use a majority regardless of object storage
+            // class. A namespace read must intersect that majority; object
+            // readers still enforce the persisted layout's data-shard quorum.
+            BucketInfoQuorum::Read => disk_count.div_ceil(2).max(1),
+            BucketInfoQuorum::Write | BucketInfoQuorum::HealCandidates => disk_count / 2 + 1,
+        };
+        let strict_majority = disk_count / 2 + 1;
+        let mut probes = disks
+            .into_iter()
+            .map(|disk| stat_bucket_volume(disk, bucket))
+            .collect::<FuturesUnordered<_>>();
         let mut first_info = None;
-        let mut errs = Vec::with_capacity(results.len());
-        for result in results {
+        let mut errs = Vec::with_capacity(disk_count);
+        let mut successes = 0usize;
+        let mut not_found = 0usize;
+        let mut remaining = disk_count;
+        while let Some(result) = probes.next().await {
+            remaining = remaining.saturating_sub(1);
             match result {
                 Ok(info) => {
+                    successes += 1;
                     if first_info.is_none() {
                         first_info = Some(info);
                     }
                     errs.push(None);
+                    // Once enough disks confirm the bucket exists, remaining hung
+                    // peers (e.g. SIGSTOP grey failure) cannot overturn quorum.
+                    if successes >= required {
+                        return first_info
+                            .map(|info| BucketInfo {
+                                name: info.name,
+                                created: info.created,
+                                ..Default::default()
+                            })
+                            .ok_or(Error::VolumeNotFound);
+                    }
                 }
                 Err(err) => {
+                    if matches!(err, DiskError::VolumeNotFound) {
+                        not_found += 1;
+                    }
                     errs.push(Some(err));
+                    // If a strict majority reports VolumeNotFound and remaining
+                    // disks can no longer reach success quorum, absence is decisive.
+                    if not_found >= strict_majority && successes + remaining < required {
+                        return Err(Error::VolumeNotFound);
+                    }
                 }
             }
         }
 
         let error = match quorum {
-            // Bucket mutations use a majority regardless of object storage
-            // class. A namespace read must intersect that majority; object
-            // readers still enforce the persisted layout's data-shard quorum.
-            BucketInfoQuorum::Read => reduce_read_quorum_errs(&errs, BUCKET_OP_IGNORED_ERRS, disk_count.div_ceil(2).max(1)),
+            BucketInfoQuorum::Read => reduce_read_quorum_errs(&errs, BUCKET_OP_IGNORED_ERRS, required),
             BucketInfoQuorum::Write | BucketInfoQuorum::HealCandidates => {
-                reduce_write_quorum_errs(&errs, BUCKET_OP_IGNORED_ERRS, disk_count / 2 + 1)
+                reduce_write_quorum_errs(&errs, BUCKET_OP_IGNORED_ERRS, required)
             }
         };
         if let Some(err) = error {

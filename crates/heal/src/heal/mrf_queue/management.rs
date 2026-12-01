@@ -4,7 +4,9 @@
 //! Bounded runtime observations. These values never authorize lifecycle changes or prove retirement.
 
 use super::{GLOBAL_MRF_LIFECYCLE_SENDER, MrfLegacyResponsibility, MrfLifecycleCommand, MrfLifecycleControlError, MrfRuntime};
+use rustfs_heal_contracts::heal_channel::HealRequestSource;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use uuid::Uuid;
@@ -12,6 +14,28 @@ use uuid::Uuid;
 const READ_CAPACITY: usize = 8;
 static READ_BUDGET: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(READ_CAPACITY)));
 static SUMMARY: RwLock<Option<MrfLifecycleSummary>> = RwLock::new(None);
+static SCANNER_HEAL_EXECUTED: AtomicU64 = AtomicU64::new(0);
+static READ_REPAIR_EXECUTED: AtomicU64 = AtomicU64::new(0);
+static MRF_RECREATE_FAILED_LOOPS: AtomicU64 = AtomicU64::new(0);
+
+/// Records lifetime execution of a scheduled heal task by source for MRF
+/// anti-starvation and discharge telemetry.
+pub(crate) fn record_heal_source_executed(source: HealRequestSource) {
+    match source {
+        HealRequestSource::Scanner => {
+            SCANNER_HEAL_EXECUTED.fetch_add(1, Ordering::Relaxed);
+        }
+        HealRequestSource::ReadRepair => {
+            READ_REPAIR_EXECUTED.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+}
+
+/// Records an MRF task retry/error caused by an absent-object recreate failure loop.
+pub(crate) fn record_mrf_recreate_failed_loop() {
+    MRF_RECREATE_FAILED_LOOPS.fetch_add(1, Ordering::Relaxed);
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +52,12 @@ pub struct MrfLifecycleSummary {
     pub operator_accepted_count: usize,
     pub best_effort_queue_depth: usize,
     pub responsibility_bytes: usize,
+    #[serde(default)]
+    pub scanner_heal_executed: u64,
+    #[serde(default)]
+    pub read_repair_executed: u64,
+    #[serde(default)]
+    pub recreate_failed_loops: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,11 +77,15 @@ pub fn lifecycle_summary() -> Result<MrfLifecycleSummary, MrfLifecycleControlErr
     if GLOBAL_MRF_LIFECYCLE_SENDER.get().is_none_or(mpsc::Sender::is_closed) {
         return Err(MrfLifecycleControlError::Unavailable);
     }
-    SUMMARY
+    let mut summary = SUMMARY
         .read()
         .map_err(|_| MrfLifecycleControlError::Unavailable)?
         .clone()
-        .ok_or(MrfLifecycleControlError::Unavailable)
+        .ok_or(MrfLifecycleControlError::Unavailable)?;
+    summary.scanner_heal_executed = SCANNER_HEAL_EXECUTED.load(Ordering::Relaxed);
+    summary.read_repair_executed = READ_REPAIR_EXECUTED.load(Ordering::Relaxed);
+    summary.recreate_failed_loops = MRF_RECREATE_FAILED_LOOPS.load(Ordering::Relaxed);
+    Ok(summary)
 }
 
 /// Observes one current responsibility, including Active entries excluded from legacy lists.
@@ -117,6 +151,9 @@ pub(super) fn publish_summary(runtime: &MrfRuntime, counts: &super::partial_writ
         operator_accepted_count: counts.operator_accepted_count,
         best_effort_queue_depth: runtime.queue.depth(),
         responsibility_bytes: runtime.partial_writes.bytes(),
+        scanner_heal_executed: SCANNER_HEAL_EXECUTED.load(Ordering::Relaxed),
+        read_repair_executed: READ_REPAIR_EXECUTED.load(Ordering::Relaxed),
+        recreate_failed_loops: MRF_RECREATE_FAILED_LOOPS.load(Ordering::Relaxed),
     };
     if let Ok(mut published) = SUMMARY.write() {
         *published = Some(summary);

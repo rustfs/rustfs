@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::{
-    ClusterHealthProbeKind, DependencyReadiness, DependencyReadinessReport, EndpointServerPools, StorageAdminApi,
-    StorageWriteReadinessStatus, collect_peer_health_readiness, configured_readiness_topology,
+    ClusterHealthProbeKind, DependencyReadiness, DependencyReadinessReport, DiskSetSelector, EndpointServerPools,
+    StorageAdminApi, StorageWriteReadinessStatus, collect_peer_health_readiness, configured_readiness_topology,
     dependency_readiness_report_from_write_status, disk_is_online_for_readiness, exclusive_lock_quorum, is_dist_erasure,
     pool_metadata_write_readiness, pool_read_quorum, pool_write_quorum, runtime_sources,
 };
@@ -85,6 +85,28 @@ pub(super) async fn collect_cluster_probe_report(kind: ClusterHealthProbeKind) -
         );
     };
     let backend = StorageAdminApi::backend_info(store.as_ref()).await;
+    // Snapshot this node's own local RemoteDisk/LocalDisk health so a peer reporting its
+    // local disks healthy cannot vote for read/write quorum while this node's own disk handle
+    // is Offline/Faulty/Returning (backlog#3390 health-probe blind spot).
+    let mut local_unavailable_slots: HashSet<DiskSlot> = HashSet::new();
+    for (pool_idx, &set_count) in backend.total_sets.iter().enumerate() {
+        let drive_count = backend.drives_per_set.get(pool_idx).copied().unwrap_or(0);
+        for set_idx in 0..set_count {
+            if let Ok(inventory) = store.disk_set_inventory(DiskSetSelector::new(pool_idx, set_idx)).await {
+                for disk_idx in 0..drive_count {
+                    let locally_usable = inventory
+                        .get(disk_idx)
+                        .and_then(|slot| slot.as_ref())
+                        .is_some_and(|disk| !disk.is_faulty() && disk.runtime_state().as_str() == rustfs_madmin::ITEM_ONLINE);
+                    if !locally_usable
+                        && let (Ok(p), Ok(s), Ok(d)) = (i32::try_from(pool_idx), i32::try_from(set_idx), i32::try_from(disk_idx))
+                    {
+                        local_unavailable_slots.insert((p, s, d));
+                    }
+                }
+            }
+        }
+    }
     let storage_probes = StorageProbes::new();
     storage_probes.push(
         async move {
@@ -116,7 +138,11 @@ pub(super) async fn collect_cluster_probe_report(kind: ClusterHealthProbeKind) -
     }
 
     let (storage_ready, lock_quorum_ready) = tokio::join!(
-        async { metadata.ready && collect_storage_quorum(kind, backend, &endpoints, storage_probes).await },
+        async {
+            metadata.ready
+                && collect_storage_quorum_with_exclusions(kind, backend, &endpoints, storage_probes, &local_unavailable_slots)
+                    .await
+        },
         collect_lock_quorum(&endpoints),
     );
     let readiness = DependencyReadiness {
@@ -201,7 +227,11 @@ fn disk_slot(disk: &Disk) -> DiskSlot {
     (disk.pool_index, disk.set_index, disk.disk_index)
 }
 
-fn accept_storage_observation(observation: StorageObservation, quorum: &mut StorageQuorum) {
+fn accept_storage_observation_with_exclusions(
+    observation: StorageObservation,
+    quorum: &mut StorageQuorum,
+    local_unavailable_slots: &HashSet<DiskSlot>,
+) {
     let Some(info) = observation.info else {
         return;
     };
@@ -220,10 +250,15 @@ fn accept_storage_observation(observation: StorageObservation, quorum: &mut Stor
             continue;
         }
         configured.observed = true;
-        if disk_is_online_for_readiness(&disk) {
+        if !local_unavailable_slots.contains(&slot) && disk_is_online_for_readiness(&disk) {
             count_quorum_vote(&mut quorum.votes_needed, &mut quorum.unsatisfied_sets, configured.set_index);
         }
     }
+}
+
+#[cfg(test)]
+fn accept_storage_observation(observation: StorageObservation, quorum: &mut StorageQuorum) {
+    accept_storage_observation_with_exclusions(observation, quorum, &HashSet::new());
 }
 
 fn count_quorum_vote(votes_needed: &mut [usize], unsatisfied_sets: &mut usize, set_index: usize) {
@@ -236,17 +271,28 @@ fn count_quorum_vote(votes_needed: &mut [usize], unsatisfied_sets: &mut usize, s
     }
 }
 
+#[cfg(test)]
 async fn collect_storage_quorum(
     kind: ClusterHealthProbeKind,
     backend: BackendInfo,
     endpoints: &EndpointServerPools,
+    probes: StorageProbes,
+) -> bool {
+    collect_storage_quorum_with_exclusions(kind, backend, endpoints, probes, &HashSet::new()).await
+}
+
+async fn collect_storage_quorum_with_exclusions(
+    kind: ClusterHealthProbeKind,
+    backend: BackendInfo,
+    endpoints: &EndpointServerPools,
     mut probes: StorageProbes,
+    local_unavailable_slots: &HashSet<DiskSlot>,
 ) -> bool {
     let Some(mut quorum) = configured_storage_quorum(kind, backend, endpoints) else {
         return false;
     };
     while let Some(observation) = probes.next().await {
-        accept_storage_observation(observation, &mut quorum);
+        accept_storage_observation_with_exclusions(observation, &mut quorum, local_unavailable_slots);
         if quorum.unsatisfied_sets == 0 {
             return true;
         }
@@ -765,5 +811,25 @@ mod tests {
             probes.push(future::ready(reply).boxed());
         }
         assert!(collect_storage_quorum(ClusterHealthProbeKind::Write, backend, &endpoints, probes).await);
+    }
+
+    #[tokio::test]
+    async fn locally_unavailable_remote_slots_do_not_vote_for_cluster_read_quorum() {
+        let (backend, endpoints) = topology(&[(1, 16, 4)]);
+        // 3 nodes report online locally (12/16 drives = read quorum), EXCEPT this node's own
+        // RemoteDisk handles for node-2 (4 drives) are locally Returning/Faulty.
+        let probes = ready_probes(&endpoints, &[0, 1, 2]);
+        let excluded: HashSet<DiskSlot> = endpoints.as_ref()[0]
+            .endpoints
+            .as_ref()
+            .iter()
+            .filter(|ep| ep.host_port() == "node-2:9000")
+            .map(|ep| (ep.pool_idx, ep.set_idx, ep.disk_idx))
+            .collect();
+        assert_eq!(excluded.len(), 4);
+        assert!(
+            !collect_storage_quorum_with_exclusions(ClusterHealthProbeKind::Read, backend, &endpoints, probes, &excluded).await,
+            "peer local-online reports must not satisfy local read quorum when this node's RemoteDisk handles are unavailable"
+        );
     }
 }

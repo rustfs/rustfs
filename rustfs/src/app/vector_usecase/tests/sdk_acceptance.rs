@@ -455,8 +455,7 @@ fn vector_aws_sdk_business_operations_use_real_iam_and_storage() {
                 .metadata_configuration(
                     MetadataConfiguration::builder()
                         .non_filterable_metadata_keys("private")
-                        .build()
-                        .unwrap(),
+                        .build(),
                 )
                 .tags("seed", "index")
                 .send()

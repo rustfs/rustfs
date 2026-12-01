@@ -97,7 +97,7 @@ impl Served for dto::GetObject {
         let log_error = super::error::object_error_logger("GetObject", request.context().transport_extensions().clone());
         let result = get_result(
             DefaultObjectUsecase::with_context(context)
-                .execute_get_object(envelope, request.into_input())
+                .execute_gateway_get_object(envelope, request.into_input())
                 .await,
         );
         result.inspect_err(log_error)

@@ -71,7 +71,7 @@ impl Served for dto::PutObject {
             input.capture_frame_trailers();
         }
         let output = DefaultObjectUsecase::with_context(context)
-            .execute_put_object_owned(envelope, input)
+            .execute_put_object(envelope, input)
             .await?;
         native_output(output)
     }

@@ -426,6 +426,7 @@ pub(super) fn has_clean_active_multipart_source(source: &Path, part_number: Opti
     clean
 }
 
+#[cfg(test)]
 pub(super) fn has_active_multipart_source_matching(
     source: &Path,
     expected_data_dir: Option<Uuid>,
@@ -445,6 +446,29 @@ pub(super) fn has_active_multipart_source_matching(
         return false;
     }
     matches
+}
+
+pub(super) fn check_active_multipart_source_matching_and_clean_part(
+    source: &Path,
+    expected_data_dir: Option<Uuid>,
+    expected_mod_time: Option<time::OffsetDateTime>,
+    part_number: usize,
+) -> (bool, bool) {
+    if part_number == 0 || expected_data_dir.is_none_or(|dir| dir.is_nil()) || expected_mod_time.is_none() {
+        return (false, false);
+    }
+    let Some((head_stamp, matches, clean)) = ACTIVE_MULTIPART_SOURCE_HEADS.with_get(source, |entry| {
+        let matches = !entry.fi.deleted && entry.fi.data_dir == expected_data_dir && entry.fi.mod_time == expected_mod_time;
+        let clean = !entry.unsettled_parts.contains(&part_number);
+        (entry.head_stamp, matches, clean)
+    }) else {
+        return (false, false);
+    };
+    if !stamp_matches_active_disk(source, head_stamp) {
+        ACTIVE_MULTIPART_SOURCE_HEADS.remove(source);
+        return (false, false);
+    }
+    (matches, matches && clean)
 }
 
 pub(super) fn begin_active_multipart_part_transaction(source: &Path, part_number: usize) {

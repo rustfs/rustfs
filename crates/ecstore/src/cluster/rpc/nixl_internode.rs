@@ -63,6 +63,8 @@ pub const READ_FILE_NIXL_PATH: &str = "/rustfs/rpc/read_file_nixl";
 pub const WRITE_FILE_NIXL_PATH: &str = "/rustfs/rpc/write_file_nixl";
 /// Comma-separated buffers a NIXL shard write pulls, in file order (signed).
 pub const NIXL_BUFFERS_QUERY: &str = "nixl_buffers";
+/// Starting file offset of a NIXL shard write segment (signed).
+pub const NIXL_OFFSET_QUERY: &str = "nixl_offset";
 /// One-time nonce of a NIXL shard write (signed; recorded to refuse replays).
 pub const NIXL_NONCE_QUERY: &str = "nixl_nonce";
 /// Buffers a writer fills before it sends a segment; a part's shard file
@@ -428,6 +430,7 @@ async fn send_segment(
     request: WriteStreamRequest,
     buffers: Vec<(LentBuffer, usize)>,
     append: bool,
+    offset: Option<u64>,
     last: bool,
     timeout: Duration,
 ) -> io::Result<()> {
@@ -443,7 +446,7 @@ async fn send_segment(
         })
         .collect::<Vec<_>>()
         .join(",");
-    let url = format!(
+    let mut url = format!(
         "{}{WRITE_FILE_NIXL_PATH}?disk={}&volume={}&path={}&append={append}&size={}&last={last}&{NIXL_NONCE_QUERY}={}&{NIXL_AGENT_QUERY}={}&{NIXL_BUFFERS_QUERY}={}&{NIXL_METADATA_SHA256_QUERY}={}",
         request.endpoint,
         urlencoding::encode(&request.disk),
@@ -455,6 +458,9 @@ async fn send_segment(
         urlencoding::encode(&descriptors),
         pool.metadata_sha256_hex()
     );
+    if let Some(offset) = offset {
+        url.push_str(&format!("&{NIXL_OFFSET_QUERY}={offset}"));
+    }
     let mut headers = json_headers();
     headers.insert(
         NIXL_METADATA_HEADER,
@@ -509,6 +515,7 @@ struct WriterState {
     reserving: Option<ReserveFuture>,
     sending: Option<SegmentFuture>,
     segments_sent: usize,
+    bytes_sent: u64,
     shut_down: bool,
 }
 
@@ -516,12 +523,16 @@ impl WriterState {
     fn start_segment(&mut self, last: bool) {
         let buffers = std::mem::take(&mut self.filled);
         let append = self.base.append || self.segments_sent > 0;
+        let offset = (!self.base.append).then_some(self.bytes_sent);
+        let segment_bytes = buffers.iter().fold(0u64, |acc, (_, len)| acc.saturating_add(*len as u64));
+        self.bytes_sent = self.bytes_sent.saturating_add(segment_bytes);
         self.segments_sent += 1;
         self.sending = Some(Box::pin(send_segment(
             Arc::clone(&self.pool),
             self.base.clone(),
             buffers,
             append,
+            offset,
             last,
             self.timeout,
         )));
@@ -595,6 +606,26 @@ impl WriterState {
                 }
             }
             self.shut_down = true;
+            if !self.base.append
+                && let Ok(expected) = u64::try_from(self.base.size)
+            {
+                let pending_bytes = self.filled.iter().fold(0u64, |acc, (_, len)| acc.saturating_add(*len as u64));
+                let total_bytes = self.bytes_sent.saturating_add(pending_bytes);
+                if total_bytes != expected {
+                    debug!(
+                        component = LOG_COMPONENT_INTERNODE,
+                        subsystem = LOG_SUBSYSTEM_NIXL,
+                        result = "failed",
+                        total_bytes,
+                        expected,
+                        "nixl internode write length does not match declared size"
+                    );
+                    for (buffer, _) in std::mem::take(&mut self.filled) {
+                        buffer.release();
+                    }
+                    return Poll::Ready(Err(io::Error::other("nixl internode write length does not match declared size")));
+                }
+            }
             if !self.filled.is_empty() || self.segments_sent == 0 {
                 // The last segment; with nothing written at all it still creates the file.
                 self.start_segment(true);
@@ -623,6 +654,7 @@ impl NixlFileWriter {
                 reserving: None,
                 sending: None,
                 segments_sent: 0,
+                bytes_sent: 0,
                 shut_down: false,
             }),
         }
@@ -857,6 +889,14 @@ mod tests {
                     let request = std::str::from_utf8(&request).expect("request text");
                     let target = request.split_whitespace().nth(1).expect("request target");
                     let url = url::Url::parse(&format!("http://{address}{target}")).expect("segment URL");
+                    let offset = url
+                        .query_pairs()
+                        .find(|(name, _)| name == NIXL_OFFSET_QUERY)
+                        .expect("signed segment offset")
+                        .1
+                        .parse::<usize>()
+                        .expect("numeric offset");
+                    assert_eq!(offset, received, "each segment carries its starting file offset");
                     let descriptors = url
                         .query_pairs()
                         .find(|(name, _)| name == NIXL_BUFFERS_QUERY)
@@ -967,5 +1007,24 @@ mod tests {
         let bytes = lent.complete(5).expect("bytes");
         assert_eq!(bytes.len(), 5);
         assert_eq!(released.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_short_or_long_declared_shard_writes() {
+        use tokio::io::AsyncWriteExt;
+        for (declared, written) in [(20, 12usize), (12, 20usize), (0, 4usize)] {
+            let request = WriteStreamRequest {
+                endpoint: "http://127.0.0.1:1".to_owned(),
+                disk: "disk".to_owned(),
+                volume: "volume".to_owned(),
+                path: "path".to_owned(),
+                append: false,
+                size: declared,
+            };
+            let mut writer = NixlFileWriter::new(Arc::new(VecPool), request);
+            writer.write_all(&vec![3u8; written]).await.expect("stage bytes");
+            let error = writer.shutdown().await.expect_err("mismatched declared size must fail");
+            assert!(error.to_string().contains("does not match declared size"));
+        }
     }
 }

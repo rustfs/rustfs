@@ -289,7 +289,7 @@ pub(crate) mod server {
 
         pub(crate) mod request_context {
             pub(crate) use crate::storage::storage_api::request_context_consumer::{
-                RequestContext, extract_request_id_from_headers, spawn_traced,
+                RequestContext, extract_request_id_from_headers, in_propagated_request_id, spawn_traced,
             };
         }
     }
