@@ -173,6 +173,11 @@ pub fn replace_hourly_lifecycle_config<'a>(
     update: HourlyLifecycleUpdate,
 ) -> BoxFuture<'a, Result<HourlyLifecycleConfiguration>> {
     Box::pin(async move {
+        if crate::bucket::metadata::is_canonical_vector_storage_bucket_id(bucket) {
+            return Err(crate::bucket::metadata::identity_config_error(
+                "managed bucket configuration is immutable or unsupported",
+            ));
+        }
         // Match CreateBucket: keep the topology cutover gate outside the per-bucket locks.
         let topology_gate = store.ctx.bucket_topology_gate();
         let _topology = topology_gate.read().await;
@@ -181,6 +186,12 @@ pub fn replace_hourly_lifecycle_config<'a>(
         }
         let metadata = require_bucket_metadata_sys_in(&store.ctx)?;
         let metadata_view = metadata.read().await.clone();
+        let (bm, _) = metadata_view.get_config(bucket).await?;
+        if bm.bucket_kind()? == crate::storage_api_contracts::bucket::BucketKind::Vector {
+            return Err(crate::bucket::metadata::identity_config_error(
+                "managed bucket configuration is immutable or unsupported",
+            ));
+        }
         let guard = acquire_config_write_guard_for_incarnation(metadata, bucket, Some(incarnation)).await?;
         let old = read_config(metadata_view.object_store(), bucket, incarnation).await?;
         if old.revision != previous_revision {
@@ -301,6 +312,28 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn hourly_lifecycle_rejects_canonical_vector_storage_buckets() {
+        use super::super::test_support::isolated_store_over_temp_disks;
+
+        let (_drives, store) = isolated_store_over_temp_disks().await;
+        let update: HourlyLifecycleUpdate = serde_json::from_str(
+            r#"{"version":1,"rules":[{"id":"cache","status":"Enabled","hours":6,"filter":{"prefix":"cache/"}}]}"#,
+        )
+        .expect("hourly rule");
+        let err = replace_hourly_lifecycle_config(
+            &store,
+            "rustfs-v-0123456789abcdef0123456789abcdef",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            store.topology_generation(),
+            update,
+        )
+        .await
+        .expect_err("canonical vector storage bucket must reject hourly lifecycle");
+        assert!(err.to_string().contains("immutable or unsupported"), "got {err:?}");
     }
 
     proptest! {
