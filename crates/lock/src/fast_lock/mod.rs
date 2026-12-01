@@ -32,6 +32,7 @@ pub mod metrics;
 pub mod object_pool;
 pub mod optimized_notify;
 mod publication;
+pub(crate) use publication::applies as is_publication_fence;
 pub mod shard;
 pub mod state;
 pub mod types;
