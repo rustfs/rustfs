@@ -193,7 +193,7 @@ hyper = { version = "=1.12.0" } # Keep the HTTP/2 Expect backport below active.
 h2 = { version = "0.4.21" }
 hyper-rustls = { default-features = false, version = "0.27.10" }
 hyper-util = { version = "0.1.21" }
-http = "1.5.0"
+http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
 memchr = "2.8.3"
