@@ -66,12 +66,8 @@ async fn backup_revision<S: ScannerObjectIO>(
         Err(StorageError::FileNotFound | StorageError::ObjectNotFound(..)) => return Ok(Some(DataUsageCacheRevision::Missing)),
         Err(error) => return Err(error),
     };
-    if usize::try_from(reader.object_info.size).ok() == Some(expected.len()) {
-        let mut bytes = Vec::with_capacity(expected.len());
-        (&mut reader).take(PAGE_MAX as u64 + 1).read_to_end(&mut bytes).await?;
-        if bytes == expected.as_ref() {
-            return Ok(None);
-        }
+    if usize::try_from(reader.object_info.size).ok() == Some(expected.len()) && cache_body_matches(&mut reader, expected).await? {
+        return Ok(None);
     }
     let etag = reader
         .object_info

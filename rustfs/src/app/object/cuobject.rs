@@ -71,8 +71,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
-use transport::{Error as CuObjectError, RdmaToken, RegisteredArena, Server as CuObjectServer, StagingChunk};
-pub(crate) use transport::{RDMA_BYTES_TRANSFERRED_HEADER, RDMA_REPLY_HEADER};
+use transport::{Error as CuObjectError, RegisteredArena, Server as CuObjectServer, StagingChunk};
+pub(crate) use transport::{RDMA_BYTES_TRANSFERRED_HEADER, RDMA_REPLY_HEADER, RdmaToken};
 
 const LOG_COMPONENT_OBJECT: &str = "object";
 const LOG_SUBSYSTEM_CUOBJECT: &str = "cuobject";
@@ -162,15 +162,26 @@ async fn resolve_addrs() -> io::Result<Vec<IpAddr>> {
     Ok(ips.into_iter().collect())
 }
 
-/// Whether the RDMA transport of this build is switched on.
+/// Whether the S3-over-RDMA object surface of this build is switched on.
 #[cfg(not(feature = "nixl"))]
-fn transport_enabled() -> bool {
+fn s3_transport_enabled() -> bool {
     get_env_bool(rustfs_config::ENV_RUSTFS_CUOBJECT_ENABLE, rustfs_config::DEFAULT_RUSTFS_CUOBJECT_ENABLE)
 }
 
 #[cfg(feature = "nixl")]
-fn transport_enabled() -> bool {
+fn s3_transport_enabled() -> bool {
     get_env_bool(rustfs_config::ENV_RUSTFS_NIXL_ENABLE, rustfs_config::DEFAULT_RUSTFS_NIXL_ENABLE)
+}
+
+#[cfg(not(feature = "nixl"))]
+fn internode_nixl_enabled() -> bool {
+    false
+}
+
+#[cfg(feature = "nixl")]
+fn internode_nixl_enabled() -> bool {
+    get_env_opt_str(rustfs_config::ENV_RUSTFS_INTERNODE_DATA_TRANSPORT)
+        .is_some_and(|raw| raw.trim().eq_ignore_ascii_case(rustfs_config::INTERNODE_DATA_TRANSPORT_NIXL))
 }
 
 /// The transport servers of this node plus (control port, chunk bytes, pool
@@ -279,13 +290,16 @@ async fn build_servers() -> io::Result<(Vec<Arc<CuObjectServer>>, u16, usize, us
     Ok((vec![server], 0, chunk_bytes, pool_bytes))
 }
 
-/// Starts the RDMA transport servers of this node when the transport is
-/// enabled (`RUSTFS_CUOBJECT_ENABLE` or `RUSTFS_NIXL_ENABLE`).
+/// Starts the RDMA transport servers of this node when the S3 transport
+/// (`RUSTFS_CUOBJECT_ENABLE` or `RUSTFS_NIXL_ENABLE`) or internode NIXL
+/// (`RUSTFS_INTERNODE_DATA_TRANSPORT=nixl`) is enabled.
 ///
 /// Invalid settings and server construction failures fail startup; a node
 /// without RDMA addresses logs and serves GETs over HTTP only.
 pub(crate) async fn init_cuobject_service() -> io::Result<()> {
-    if !transport_enabled() {
+    let s3_enabled = s3_transport_enabled();
+    let internode_enabled = internode_nixl_enabled();
+    if !s3_enabled && !internode_enabled {
         return Ok(());
     }
     let inflight_writes = get_env_usize(ENV_RUSTFS_CUOBJECT_INFLIGHT_WRITES, DEFAULT_RUSTFS_CUOBJECT_INFLIGHT_WRITES).max(1);
@@ -307,7 +321,11 @@ pub(crate) async fn init_cuobject_service() -> io::Result<()> {
         );
         return Ok(());
     }
-    let shard_arena = install_cuobject_shard_arena(&servers).await?;
+    let shard_arena = if s3_enabled {
+        install_cuobject_shard_arena(&servers).await?
+    } else {
+        None
+    };
     #[cfg(feature = "nixl")]
     install_nixl_recv_pool(&servers)?;
     let (major, minor) = transport::library_version();
@@ -316,6 +334,8 @@ pub(crate) async fn init_cuobject_service() -> io::Result<()> {
         component = LOG_COMPONENT_OBJECT,
         subsystem = LOG_SUBSYSTEM_CUOBJECT,
         state = "started",
+        s3_enabled,
+        internode_enabled,
         server_count = servers.len(),
         port,
         chunk_bytes,
@@ -333,18 +353,20 @@ pub(crate) async fn init_cuobject_service() -> io::Result<()> {
     if let Some(server) = servers.first() {
         crate::storage::rpc::nixl_read::install_nixl_server(Arc::clone(server));
     }
-    let _ = SERVICE.set(Arc::new(CuObjectService {
-        servers,
-        inflight_writes,
-        put_read_ahead,
-        get_fanout,
-        get_fanout_min_bytes,
-        get_fanout_budget,
-        get_fanout_permits: Arc::new(tokio::sync::Semaphore::new(get_fanout_budget)),
-        active_gets: Arc::new(AtomicUsize::new(0)),
-        shard_arena,
-        next: AtomicUsize::new(0),
-    }));
+    if s3_enabled {
+        let _ = SERVICE.set(Arc::new(CuObjectService {
+            servers,
+            inflight_writes,
+            put_read_ahead,
+            get_fanout,
+            get_fanout_min_bytes,
+            get_fanout_budget,
+            get_fanout_permits: Arc::new(tokio::sync::Semaphore::new(get_fanout_budget)),
+            active_gets: Arc::new(AtomicUsize::new(0)),
+            shard_arena,
+            next: AtomicUsize::new(0),
+        }));
+    }
     Ok(())
 }
 
@@ -577,6 +599,9 @@ pub(crate) fn rdma_token_for_request(headers: &HeaderMap) -> Option<RdmaToken> {
 }
 
 fn transfer_error(context: &str, error: CuObjectError) -> S3Error {
+    if matches!(error, CuObjectError::TokenTooSmall { .. }) {
+        return S3Error::with_message(S3ErrorCode::InvalidRange, error.to_string());
+    }
     S3Error::with_message(S3ErrorCode::InternalError, format!("rdma get {context}: {error}"))
 }
 
@@ -841,7 +866,7 @@ pub(crate) fn rdma_put_body(bucket: &str, key: &str, token: &RdmaToken) -> S3Res
     let read_ahead = service.put_read_ahead;
     let total = token.buffer_len;
     let length = usize::try_from(total).map_err(|_| S3Error::with_message(S3ErrorCode::EntityTooLarge, "rdma put too large"))?;
-    let mut reads = PutReads {
+    let reads = PutReads {
         server,
         object: format!("{bucket}/{key}"),
         token: token.clone(),
@@ -849,7 +874,6 @@ pub(crate) fn rdma_put_body(bucket: &str, key: &str, token: &RdmaToken) -> S3Res
         read_ahead,
         pending: VecDeque::new(),
     };
-    reads.prefetch();
     let stream = futures::stream::try_unfold(reads, move |mut reads| async move {
         let Some(chunk) = reads.next().await? else { return Ok(None) };
         Ok::<_, io::Error>(Some((Bytes::from_owner(chunk), reads)))
@@ -1408,4 +1432,38 @@ pub(crate) async fn finish_get_through_sink(
         started.elapsed().as_secs_f64(),
     );
     Ok(moved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_too_small_maps_to_invalid_range() {
+        let error = transfer_error(
+            "write",
+            CuObjectError::TokenTooSmall {
+                buffer: 1024,
+                needed: 2048,
+            },
+        );
+        assert_eq!(error.code(), &S3ErrorCode::InvalidRange);
+
+        let other = transfer_error("write", CuObjectError::PoolExhausted);
+        assert_eq!(other.code(), &S3ErrorCode::InternalError);
+    }
+
+    #[cfg(feature = "nixl")]
+    #[test]
+    fn internode_nixl_switch_recognizes_trimmed_nixl_backend() {
+        temp_env::with_var(rustfs_config::ENV_RUSTFS_INTERNODE_DATA_TRANSPORT, Some(" nixl "), || {
+            assert!(internode_nixl_enabled());
+        });
+        temp_env::with_var(rustfs_config::ENV_RUSTFS_INTERNODE_DATA_TRANSPORT, Some("tcp-http"), || {
+            assert!(!internode_nixl_enabled());
+        });
+        temp_env::with_var_unset(rustfs_config::ENV_RUSTFS_INTERNODE_DATA_TRANSPORT, || {
+            assert!(!internode_nixl_enabled());
+        });
+    }
 }
