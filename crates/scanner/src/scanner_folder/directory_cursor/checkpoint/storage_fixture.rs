@@ -121,10 +121,23 @@ async fn display_progress_measurement_metadata_keeps_version_one_checkpoint_comp
         .expect("same validated receipt provides display usage");
     assert!(compacted.extends(&display) && display.extends(&compacted));
     assert_eq!(value.objects, 2);
+    let covered = "bucket/obj-000001/nested";
+    assert!(recovered.covers_bound_path(&info, covered));
+    assert!(!recovered.covers_bound_path(&info, "bucket/obj-000002/nested"));
+    assert!(!recovered.covers_bound_path(&info, "bucket-sibling/obj-000001"));
+    let other_incarnation = DataUsageCacheInfo {
+        scan_identity: info.scan_identity.map(|identity| DataUsageScanIdentity {
+            bucket_incarnation: uuid::Uuid::from_u128(2),
+            ..identity
+        }),
+        ..info.clone()
+    };
+    assert!(!recovered.covers_bound_path(&other_incarnation, covered));
 
     let mut damaged = recovered;
     damaged.digest[0] ^= 1;
     assert!(matches!(damaged.scheduling_progress(&info), (None, None)));
+    assert!(!damaged.covers_bound_path(&info, covered));
     assert!(damaged.display_usage(&info).is_none());
 }
 

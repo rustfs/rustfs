@@ -1693,16 +1693,14 @@ impl FolderScanner {
         snapshot.seal_scan_frontier(self.coverage_frontier.as_deref()).ok()?;
         // A resumed readdir can run before covered subtrees are copied. Keep
         // its durable receipt until this snapshot can represent that coverage.
-        let compacted_work = snapshot
-            .info
-            .scan_directory_work
-            .iter()
-            .filter_map(|directory| directory.progress(&snapshot.info));
-        if self
-            .coverage_frontier
-            .as_deref()
-            .is_some_and(|frontier| !compacted_work.clone().any(|proof| proof.covers(frontier)))
-            && snapshot.info.scan_coverage_receipt.is_none()
+        if snapshot.info.scan_coverage_receipt.is_none()
+            && self.coverage_frontier.as_deref().is_some_and(|frontier| {
+                !snapshot
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .any(|directory| directory.covers_bound_path(&snapshot.info, frontier))
+            })
         {
             return None;
         }

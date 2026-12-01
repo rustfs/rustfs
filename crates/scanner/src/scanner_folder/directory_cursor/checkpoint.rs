@@ -206,11 +206,15 @@ impl DirectoryProgress {
         self.same_source(previous) && self.through >= previous.through
     }
     pub(crate) fn covers(&self, path: &str) -> bool {
-        path.strip_prefix(&self.parent)
-            .and_then(|tail| tail.strip_prefix('/'))
-            .and_then(|tail| tail.split('/').next())
-            .is_some_and(|child| child <= self.through.as_str())
+        compacted_child_covers(&self.parent, &self.through, path)
     }
+}
+
+fn compacted_child_covers(parent: &str, through: &str, path: &str) -> bool {
+    path.strip_prefix(parent)
+        .and_then(|tail| tail.strip_prefix('/'))
+        .and_then(|tail| tail.split('/').next())
+        .is_some_and(|child| child <= through)
 }
 
 impl DirectoryCheckpoint {
@@ -319,6 +323,11 @@ impl DirectoryCheckpoint {
         let physical = self.physical.as_ref()?;
         let manifest = self.bound_manifest(info)?;
         Some(self.compacted_progress(physical, manifest, &done.through))
+    }
+    pub(crate) fn covers_bound_path(&self, info: &DataUsageCacheInfo, path: &str) -> bool {
+        self.aggregate
+            .as_ref()
+            .is_some_and(|done| compacted_child_covers(&self.parent, &done.through, path) && self.is_bound_to(info))
     }
     /// A display contribution contains only acknowledged compacted children.
     pub(crate) fn display_usage(&self, info: &DataUsageCacheInfo) -> Option<(DirectoryProgress, &DataUsageEntry, Option<u64>)> {
