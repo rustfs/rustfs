@@ -4064,12 +4064,18 @@ fn metadata_byte_limits_validate_complete_records_before_batch_creation() {
         }
     }
     // Filterable metadata object limit across multiple keys: 40,960 serialized JSON bytes.
-    for filterable_size in [40_959, 40_960, 40_961] {
+    for filterable_size in [40_959usize, 40_960, 40_961] {
         let mut metadata = serde_json::Map::new();
         for ordinal in 0..20 {
             metadata.insert(format!("f{ordinal:02}"), serde_json::Value::String("a".repeat(2_000)));
         }
-        metadata.insert("f20".into(), serde_json::Value::String("x".repeat(filterable_size - 40_230)));
+        metadata.insert("f20".into(), serde_json::Value::String(String::new()));
+        let empty_tail_bytes = serde_json::to_vec(&metadata).unwrap().len();
+        let tail_len = filterable_size
+            .checked_sub(empty_tail_bytes)
+            .expect("filterable size >= empty f20 baseline");
+        assert!(tail_len <= 2_048, "each filterable string stays within 2048 UTF-8 bytes");
+        metadata.insert("f20".into(), serde_json::Value::String("x".repeat(tail_len)));
         assert_eq!(serde_json::to_vec(&metadata).unwrap().len(), filterable_size);
         let result = record_batch(
             &[VectorRecord {
@@ -4097,7 +4103,12 @@ fn metadata_non_filterable_exclusion_only_removes_configured_root_fields() {
     for ordinal in 0..20 {
         both_limits.insert(format!("f{ordinal:02}"), serde_json::Value::String("a".repeat(2_000)));
     }
-    both_limits.insert("f20".into(), serde_json::Value::String("g".repeat(40_960 - 40_230)));
+    both_limits.insert("f20".into(), serde_json::Value::String(String::new()));
+    let empty_tail_bytes = serde_json::to_vec(&both_limits).unwrap().len();
+    both_limits.insert(
+        "f20".into(),
+        serde_json::Value::String("g".repeat(40_960usize.checked_sub(empty_tail_bytes).unwrap())),
+    );
     assert_eq!(serde_json::to_vec(&both_limits).unwrap().len(), 40_960);
     // Adding `"private":"..."` adds 13 bytes of JSON syntax plus the value payload.
     both_limits.insert("private".into(), serde_json::Value::String("p".repeat(102_400 - 40_960 - 13)));
@@ -4108,11 +4119,10 @@ fn metadata_non_filterable_exclusion_only_removes_configured_root_fields() {
         metadata: Some(both_limits),
     };
     assert_eq!(record_batch(&[record.clone()], &index).unwrap().num_rows(), 1);
-    record
-        .metadata
-        .as_mut()
-        .unwrap()
-        .insert("f20".into(), serde_json::Value::String("g".repeat(40_961 - 40_230)));
+    record.metadata.as_mut().unwrap().insert(
+        "f20".into(),
+        serde_json::Value::String("g".repeat(40_961usize.checked_sub(empty_tail_bytes).unwrap())),
+    );
     record
         .metadata
         .as_mut()
@@ -5700,14 +5710,6 @@ async fn shared_session_caches_and_committed_opens_avoid_ann_redownloads_and_ful
     // 3. Appending a new vector must NOT download `_indices/*` during PutVectors, and subsequent
     // QueryVectors uses base_index_proofs + unindexed-delta check without re-walking old manifests!
     let covered_manifest = indexed.info().reference.object_key().as_str().to_string();
-    let manifest_reads_before = {
-        let state = fixture.backend.state.lock().await;
-        state
-            .read_attempts
-            .get(&(bucket.clone(), covered_manifest.clone()))
-            .copied()
-            .unwrap_or(0)
-    };
     let mut delta = records[42].clone();
     delta.key = "delta-nearest".into();
     let append_req = maintenance_request(&fixture, &third_access, &index, 96_003).await;
@@ -5725,6 +5727,14 @@ async fn shared_session_caches_and_committed_opens_avoid_ann_redownloads_and_ful
         "PutVectors must not re-download unchanged ANN index"
     );
 
+    let manifest_reads_before = {
+        let state = fixture.backend.state.lock().await;
+        state
+            .read_attempts
+            .get(&(bucket.clone(), covered_manifest.clone()))
+            .copied()
+            .unwrap_or(0)
+    };
     let delta_matches = appended
         .query_matches(query, NonZeroUsize::new(5).unwrap(), None)
         .await
