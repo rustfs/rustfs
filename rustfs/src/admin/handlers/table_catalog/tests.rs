@@ -12879,15 +12879,9 @@ async fn row_level_conflict_allows_add_only_overwrite_snapshot() {
         .expect("created metadata should have table location");
     let current_manifest_list = format!("{table_location}/metadata/snap-10.avro");
     let current_data_file = format!("{table_location}/data/part-10.parquet");
-    seed_test_snapshot_manifest(
-        &metadata_backend,
-        "warehouse",
-        &current_manifest_list,
-        10,
-        1,
-        &[(&current_data_file, 0, 1, 10, 1)],
-    )
-    .await;
+    let current_manifest = format!("{table_location}/metadata/manifest-10.avro");
+    seed_test_manifest(&metadata_backend, "warehouse", &current_manifest, &[(&current_data_file, 0, 1, 10, 1)]).await;
+    seed_test_manifest_list(&metadata_backend, "warehouse", &current_manifest_list, &[&current_manifest], 1, 10).await;
     let append_request: RestCommitTableRequest = serde_json::from_value(serde_json::json!({
         "requirements": [],
         "updates": [
@@ -12925,13 +12919,13 @@ async fn row_level_conflict_allows_add_only_overwrite_snapshot() {
 
     let overwrite_manifest_list = format!("{table_location}/metadata/snap-11.avro");
     let added_data_file = format!("{table_location}/data/part-11.parquet");
-    seed_test_snapshot_manifest(
+    let added_manifest = format!("{table_location}/metadata/manifest-11.avro");
+    seed_test_manifest(&metadata_backend, "warehouse", &added_manifest, &[(&added_data_file, 0, 1, 11, 2)]).await;
+    seed_test_manifest_list_entries(
         &metadata_backend,
         "warehouse",
         &overwrite_manifest_list,
-        11,
-        2,
-        &[(&added_data_file, 0, 1, 11, 2)],
+        &[(&current_manifest, 1, 10), (&added_manifest, 2, 11)],
     )
     .await;
     let overwrite_request: RestCommitTableRequest = serde_json::from_value(serde_json::json!({
@@ -14918,7 +14912,31 @@ async fn snapshot_commit_rejects_silent_truncation_tampered_existing_and_disguis
     )
     .await;
 
-    let cases: &[(&str, Option<i64>, &str, &str, StatusCode, &str)] = &[
+    let cases = &[
+        (
+            "delete-omits-untouched-data-file",
+            Some(10),
+            "delete",
+            &forged_del_data_list,
+            StatusCode::BAD_REQUEST,
+            "snapshot must retain or explicitly delete each live file in the parent snapshot",
+        ),
+        (
+            "overwrite-omits-untouched-data-file",
+            Some(10),
+            "overwrite",
+            &partial_append_list,
+            StatusCode::BAD_REQUEST,
+            "snapshot must retain or explicitly delete each live file in the parent snapshot",
+        ),
+        (
+            "replace-omits-untouched-data-file",
+            Some(10),
+            "replace",
+            &forged_del_data_list,
+            StatusCode::BAD_REQUEST,
+            "snapshot must retain or explicitly delete each live file in the parent snapshot",
+        ),
         // Silent truncation via empty or partial manifest-list on populated delete, overwrite, append.
         (
             "delete-empty-truncation",

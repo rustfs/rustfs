@@ -5216,8 +5216,9 @@ impl SnapshotFileChanges {
         );
     }
 
-    fn preserves_live_files(&self, parent_live_files: &SnapshotLiveFiles) -> bool {
-        !self.invalid_existing_files && self.existing_files.len() == parent_live_files.live_file_count()
+    fn accounts_for_parent_files(&self, parent: &SnapshotLiveFiles) -> bool {
+        // Existing and deleted entries are unique, disjoint, and checked against the parent.
+        self.existing_files.len() + self.deleted_data_files.len() + self.deleted_delete_files.len() == parent.live_file_count()
     }
 
     fn has_delete_or_row_level_change(&self) -> bool {
@@ -5343,82 +5344,51 @@ where
             ));
         }
     }
+    match operation {
+        "append" if !changes.deleted_data_files.is_empty() || !changes.added_delete_files.is_empty() => {
+            return Err(s3_error!(InvalidRequest, "append snapshot cannot delete data files or add delete files"));
+        }
+        "replace" if changes.has_any_change() && !changes.has_deleted_files() => {
+            return Err(s3_error!(InvalidRequest, "replace snapshot operation requires deleted files"));
+        }
+        "delete" if changes.has_any_change() && !changes.has_delete_or_row_level_change() => {
+            return Err(s3_error!(
+                InvalidRequest,
+                "row-level snapshot operation requires deleted data files or added delete files"
+            ));
+        }
+        "append" | "overwrite" | "delete" | "replace" => {}
+        _ => return Err(s3_error!(InvalidRequest, "unsupported snapshot operation: {operation}")),
+    }
+
     for location in changes.deleted_data_files.iter().chain(changes.deleted_delete_files.iter()) {
         if changes.existing_files.contains(location) {
             return Err(s3_error!(InvalidRequest, "snapshot cannot mark the same file as existing and deleted"));
         }
+        let Some(identity) = parent_live_files.live_identity(location) else {
+            return Err(commit_requirement_failed(
+                "commit requirement failed: deleted file is not in the parent snapshot",
+            ));
+        };
+        if operation == "append"
+            && changes
+                .min_live_data_sequence_number
+                .is_some_and(|min_data_seq| identity.sequence_number.unwrap_or(0) >= min_data_seq)
+        {
+            return Err(s3_error!(InvalidRequest, "append snapshot cannot delete active delete files"));
+        }
     }
 
-    match operation {
-        "append" => {
-            if !changes.deleted_data_files.is_empty() || !changes.added_delete_files.is_empty() {
-                return Err(s3_error!(InvalidRequest, "append snapshot cannot delete data files or add delete files"));
-            }
-            for location in &changes.deleted_delete_files {
-                if !parent_live_files.delete_files.contains_key(location) {
-                    return Err(commit_requirement_failed(
-                        "commit requirement failed: deleted file is not in the parent snapshot",
-                    ));
-                }
-            }
-            if changes.invalid_existing_files
-                || changes.existing_files.len() + changes.deleted_delete_files.len() != parent_live_files.live_file_count()
-            {
-                return Err(s3_error!(
-                    InvalidRequest,
-                    "append snapshot must preserve the parent snapshot's live files"
-                ));
-            }
-            if let Some(min_data_seq) = changes.min_live_data_sequence_number {
-                for location in &changes.deleted_delete_files {
-                    let del_seq = parent_live_files
-                        .delete_files
-                        .get(location)
-                        .and_then(|identity| identity.sequence_number)
-                        .unwrap_or(0);
-                    if del_seq >= min_data_seq {
-                        return Err(s3_error!(InvalidRequest, "append snapshot cannot delete active delete files"));
-                    }
-                }
-            }
-        }
-        "overwrite" | "delete" | "replace" => {
-            if !changes.has_any_change() {
-                if !changes.preserves_live_files(&parent_live_files) {
-                    return Err(if operation == "replace" {
-                        s3_error!(InvalidRequest, "manifest rewrite must preserve the parent snapshot's live files")
-                    } else {
-                        s3_error!(InvalidRequest, "no-op snapshot must preserve the parent snapshot's live files")
-                    });
-                }
-            } else {
-                if changes.invalid_existing_files {
-                    return Err(s3_error!(
-                        InvalidRequest,
-                        "existing manifest entry must match a live file in the parent snapshot"
-                    ));
-                }
-                if operation == "replace" && !changes.has_deleted_files() {
-                    return Err(s3_error!(InvalidRequest, "replace snapshot operation requires deleted files"));
-                }
-                if operation == "delete" && !changes.has_delete_or_row_level_change() {
-                    return Err(s3_error!(
-                        InvalidRequest,
-                        "row-level snapshot operation requires deleted data files or added delete files"
-                    ));
-                }
-                for location in changes.deleted_data_files.iter().chain(changes.deleted_delete_files.iter()) {
-                    if !parent_live_files.contains(location) {
-                        return Err(commit_requirement_failed(
-                            "commit requirement failed: deleted file is not in the parent snapshot",
-                        ));
-                    }
-                }
-            }
-        }
-        _ => return Err(s3_error!(InvalidRequest, "unsupported snapshot operation: {operation}")),
+    if changes.invalid_existing_files || !changes.accounts_for_parent_files(&parent_live_files) {
+        let message = match operation {
+            "append" => "append snapshot must preserve the parent snapshot's live files",
+            "replace" if !changes.has_any_change() => "manifest rewrite must preserve the parent snapshot's live files",
+            _ if !changes.has_any_change() => "no-op snapshot must preserve the parent snapshot's live files",
+            _ if changes.invalid_existing_files => "existing manifest entry must match a live file in the parent snapshot",
+            _ => "snapshot must retain or explicitly delete each live file in the parent snapshot",
+        };
+        return Err(s3_error!(InvalidRequest, "{message}"));
     }
-
     Ok(())
 }
 
