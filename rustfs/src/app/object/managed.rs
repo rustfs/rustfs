@@ -164,10 +164,6 @@ impl ManagedObjectContext {
         &self.encryption
     }
 
-    pub(in crate::app) fn is_ephemeral_query_results(&self) -> bool {
-        self.access.allowed_prefix().ends_with("/query-results/")
-    }
-
     pub(super) async fn validate_object(
         &self,
         info: &ObjectInfo,
@@ -3205,9 +3201,7 @@ pub(super) mod tests {
             ManagedEncryption::Unencrypted,
         )
         .expect("query-results context");
-        assert!(query_ctx.is_ephemeral_query_results());
-
-        let session_key = format!("{query_prefix}page-1.session");
+        let session_key = format!("{query_prefix}{}.session", "a".repeat(64));
         let session_info = usecase
             .managed_create_object(&query_ctx, &session_key, 128, futures::stream::iter([Ok(Bytes::from(vec![b's'; 128]))]))
             .await
@@ -3217,6 +3211,27 @@ pub(super) mod tests {
             .await
             .expect("read back pagination session");
         assert_eq!(read_back.len(), 128);
+
+        // A new quota revision rebuilds the ledger from the persisted objects.
+        let metadata_sys = crate::app::storage_api::test::get_global_bucket_metadata_sys().expect("bucket metadata");
+        QuotaChecker::new(metadata_sys)
+            .set_quota_config(&bucket, BucketQuota::new(Some(96)))
+            .await
+            .expect("increase quota by exactly one dataset chunk");
+        crate::app::storage_api::test::set_disk::initialize_quota_ledger_for_test(store.clone(), &bucket)
+            .await
+            .expect("reconcile persisted usage");
+        usecase
+            .managed_create_object(&dataset_ctx, &second_key, 32, futures::stream::iter([Ok(Bytes::from(vec![b'b'; 32]))]))
+            .await
+            .expect("remaining dataset capacity survives reconciliation");
+        let invalid_session = format!("{query_prefix}other.session");
+        assert!(
+            usecase
+                .managed_create_object(&query_ctx, &invalid_session, 1, futures::stream::iter([Ok(Bytes::from_static(b"x"))]))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -3266,6 +3281,39 @@ pub(super) mod tests {
             .expect("managed_get_object must accept preserved logical_body_revision across get.rs physical check");
         assert_eq!(read_info.logical_body_revision(), Some(original_logical_rev));
         assert_eq!(bytes, payload);
+
+        // The physical copy can change again between the preflight HEAD and the actual body read.
+        let second = store
+            .put_object(
+                bucket,
+                &key,
+                &mut crate::app::storage_api::test::StoragePutObjReader::from_vec(payload.to_vec()),
+                &ObjectOptions {
+                    data_movement: true,
+                    user_defined: (*head.user_defined).clone(),
+                    preserve_etag: head.etag.clone(),
+                    mod_time: head.mod_time,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("second relocation");
+        assert_ne!(second.data_dir, head.data_dir);
+        let principal = SseKmsPrincipal::from_request(context.request_for_test().as_ref()).expect("request principal");
+        let (_, body) = usecase
+            .managed_read_bytes_core(super::super::get::ManagedReadInput {
+                context: &context,
+                key: &key,
+                opts: &ObjectOptions::default(),
+                range: None,
+                expected: &head,
+                max_bytes: payload.len(),
+                principal: &principal,
+                request_id: "managed-relocation",
+            })
+            .await
+            .expect("HEAD and body reader share the logical revision across relocations");
+        assert_eq!(body, payload);
     }
 
     #[tokio::test]

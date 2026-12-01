@@ -697,7 +697,7 @@ impl Drop for DistributedLockGuard {
 
 /// Distributed lock handler for distributed use cases
 /// Uses quorum-based acquisition and aggregate lock ID mapping
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DistributedLock {
     /// Lock clients for this namespace
     clients: Arc<[Arc<dyn LockClient>]>,
@@ -745,6 +745,17 @@ struct LockAcquireQuorumResult {
 }
 
 impl DistributedLock {
+    pub(crate) fn shares_write_backend(&self, other: &Self) -> bool {
+        self.quorum == other.quorum
+            && !self.clients.is_empty()
+            && self.clients.len() == other.clients.len()
+            && self
+                .clients
+                .iter()
+                .zip(other.clients.iter())
+                .all(|(left, right)| Arc::ptr_eq(left, right))
+    }
+
     /// Create new distributed lock
     pub fn new(namespace: String, clients: Vec<Arc<dyn LockClient>>, quorum: usize) -> Self {
         Self::new_shared(namespace.into(), clients.into(), quorum)

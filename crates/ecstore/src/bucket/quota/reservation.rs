@@ -814,8 +814,9 @@ pub(crate) async fn begin(
     // A lockless cache PUT is only taken when the bucket has no quota, so it
     // reserves nothing and needs no metadata-transaction lock.
     let lockless_cache = opts.is_lockless_cache_write() && snapshot_admission.is_none();
-    if lockless_cache || crate::bucket::utils::is_meta_bucketname(bucket) {
-        if !lockless_cache {
+    let meta_bucket = crate::bucket::utils::is_meta_bucketname(bucket);
+    if lockless_cache || meta_bucket || crate::bucket::metadata::is_vector_pagination_session(bucket, object) {
+        if meta_bucket && !lockless_cache {
             let meta_bucket_fast_path_started = rustfs_io_metrics::put_stage_timer();
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_QUOTA_BEGIN_META_BUCKET_FAST_PATH,

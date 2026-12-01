@@ -22,6 +22,21 @@ use std::sync::{
 };
 use std::time::Duration;
 
+#[tokio::test]
+async fn borrowed_catalog_guard_requires_identical_write_backends() {
+    let manager = Arc::new(GlobalLockManager::new());
+    let local = NamespaceLock::with_local_manager("first".into(), manager.clone());
+    assert!(local.shares_write_backend(&NamespaceLock::with_local_manager("second".into(), manager)));
+    let unrelated = NamespaceLock::with_local_manager("first".into(), Arc::new(GlobalLockManager::new()));
+    assert!(!local.shares_write_backend(&unrelated));
+
+    let clients: Vec<Arc<dyn LockClient>> = vec![Arc::new(FailingClient), Arc::new(FailingClient)];
+    let distributed = NamespaceLock::with_clients_and_quorum("first".into(), clients.clone(), 2);
+    assert!(distributed.shares_write_backend(&NamespaceLock::with_clients_and_quorum("second".into(), clients.clone(), 2)));
+    assert!(!distributed.shares_write_backend(&NamespaceLock::with_clients_and_quorum("first".into(), clients, 1)));
+    assert!(!distributed.shares_write_backend(&local));
+}
+
 #[derive(Debug, Default)]
 struct FailingClient;
 

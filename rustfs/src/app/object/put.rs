@@ -1250,7 +1250,7 @@ pub(super) struct PutObjectCommitted {
     pub(super) put_extra_checksum_headers: Vec<(&'static str, String)>,
     pub(super) ec_block_size_hint_outcome: EcBlockSizeHintOutcome,
     completion: Option<PutObjectCompletion>,
-    put_request_guard: Option<PutObjectGuard>,
+    put_request_guard: PutObjectGuard,
     record_s3_metrics: bool,
     bucket: String,
     key: String,
@@ -1298,9 +1298,7 @@ impl Drop for PutObjectCommitted {
             buffer_size = self.buffer_size,
             "PutObject request completed"
         );
-        if let Some(guard) = self.put_request_guard.as_mut() {
-            guard.finish_ok();
-        }
+        self.put_request_guard.finish_ok();
     }
 }
 
@@ -1820,8 +1818,8 @@ impl DefaultObjectUsecase {
         // commit path reserves the exact net logical growth under its locks.
         // Ephemeral query-results pagination sessions are server-internal read
         // cursors and must not fail with QuotaExceeded on a full Vector bucket.
-        let skip_quota_enforcement =
-            matches!(&origin, PutObjectOrigin::Managed { context, .. } if context.is_ephemeral_query_results());
+        let skip_quota_enforcement = matches!(&origin, PutObjectOrigin::Managed { .. })
+            && crate::app::storage_api::managed::is_vector_pagination_session(&bucket, &key);
         let quota_stage_start = put_stage_metrics_enabled.then(Instant::now);
         let quota_check = if skip_quota_enforcement {
             None
@@ -1881,7 +1879,7 @@ impl DefaultObjectUsecase {
             }
         };
 
-        let mut put_request_guard = record_s3_metrics.then(PutObjectGuard::new);
+        let mut put_request_guard = PutObjectGuard::for_request(record_s3_metrics);
         let concurrent_put_requests = PutObjectGuard::concurrent_requests();
 
         // Apply adaptive buffer sizing based on file size for optimal streaming performance.
@@ -1891,7 +1889,7 @@ impl DefaultObjectUsecase {
         let base_buffer_size = get_buffer_size_opt_in(size);
         let use_large_put_concurrency_tuning = Self::should_use_large_put_concurrency_tuning(size);
         let buffer_size = if use_large_put_concurrency_tuning {
-            get_put_concurrency_aware_buffer_size(size, base_buffer_size)
+            put_request_guard.buffer_size(size, base_buffer_size)
         } else {
             base_buffer_size
         };
@@ -2043,7 +2041,6 @@ impl DefaultObjectUsecase {
         }
         if matches!(origin, PutObjectOrigin::Managed { .. }) {
             opts.preserve_delete_marker = true;
-            opts.skip_quota_enforcement = skip_quota_enforcement;
         }
         if let Some(quota_check) = quota_check.as_ref() {
             apply_quota_admission(&mut opts, quota_check)?;
@@ -2765,15 +2762,11 @@ impl DefaultObjectUsecase {
             let PutObjectCommitResult { obj_info, put_versioned } = match result {
                 Ok(Ok(result)) => result,
                 Ok(Err(err)) => {
-                    if let Some(guard) = put_request_guard.as_mut() {
-                        guard.finish_err();
-                    }
+                    put_request_guard.finish_err();
                     return Err(fail_put_object(completion, err));
                 }
                 Err(_) => {
-                    if let Some(guard) = put_request_guard.as_mut() {
-                        guard.finish_err();
-                    }
+                    put_request_guard.finish_err();
                     return Err(fail_put_object(
                         completion,
                         rustfs_s3_types::s3_error!(InternalError, "put object commit owner task panicked"),

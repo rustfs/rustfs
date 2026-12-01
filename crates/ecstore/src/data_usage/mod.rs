@@ -2121,6 +2121,9 @@ impl BucketUsageAccumulator {
 }
 
 pub fn quota_object_size(object: &ObjectInfo) -> Result<u64, Error> {
+    if crate::bucket::metadata::is_vector_pagination_session(&object.bucket, &object.name) {
+        return Ok(0);
+    }
     // A compressed object may carry -1 while the transformed size is unknown
     // (legacy streaming sentinel). In that case the persisted physical size
     // is still a valid accounting floor; every other negative value is corrupt.
@@ -5788,6 +5791,26 @@ mod tests {
             quota_object_size(&poisoned).expect("persisted part accounting must bound legacy user metadata"),
             4096
         );
+    }
+
+    #[test]
+    fn quota_exempt_sessions_require_the_vector_storage_bucket_and_session_key() {
+        let table = uuid::Uuid::new_v4();
+        let session = "b".repeat(64);
+        let key = format!(".rustfs-table/{table}/query-results/{session}.session");
+        let size = |bucket: &str, name: &str| {
+            quota_object_size(&ObjectInfo {
+                bucket: bucket.to_owned(),
+                name: name.to_owned(),
+                size: 17,
+                ..Default::default()
+            })
+            .expect("quota size")
+        };
+        assert_eq!(size("rustfs-v-abc", &key), 0);
+        assert_eq!(size("general-bucket", &key), 17);
+        assert_eq!(size("rustfs-v-abc", &key.replace("/query-results/", "/dataset/")), 17);
+        assert_eq!(size("rustfs-v-abc", &key.replace(&session, "other")), 17);
     }
 
     #[test]

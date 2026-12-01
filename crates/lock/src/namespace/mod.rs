@@ -46,7 +46,21 @@ pub struct NamespaceLockWrapper {
     owner: String,
 }
 
+/// Identifies the acquisition backend without granting access to other resources.
+#[derive(Clone, Debug)]
+pub struct WriteLockBackend(NamespaceLock);
+
+impl WriteLockBackend {
+    pub fn matches(&self, lock: &NamespaceLockWrapper) -> bool {
+        self.0.shares_write_backend(&lock.lock)
+    }
+}
+
 impl NamespaceLockWrapper {
+    pub fn write_backend(&self) -> WriteLockBackend {
+        WriteLockBackend(self.lock.clone())
+    }
+
     /// Create a new wrapper with the lock, resource, and owner
     pub fn new(lock: NamespaceLock, resource: ObjectKey, owner: String) -> Self {
         Self { lock, resource, owner }
@@ -196,7 +210,7 @@ impl NamespaceLockGuard {
 
 /// Namespace lock for managing locks by resource namespaces
 /// Supports DistributedLock and LocalLock
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum NamespaceLock {
     /// Distributed lock (distributed use case)
     Distributed(DistributedLock),
@@ -205,6 +219,15 @@ pub enum NamespaceLock {
 }
 
 impl NamespaceLock {
+    /// Whether both handles acquire the same exclusive lock for a given resource.
+    fn shares_write_backend(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local(left), Self::Local(right)) => left.shares_write_backend(right),
+            (Self::Distributed(left), Self::Distributed(right)) => left.shares_write_backend(right),
+            _ => false,
+        }
+    }
+
     /// Create new namespace lock with single client (local use case)
     /// Uses DistributedLock with quorum=1 for single client
     pub fn new(namespace: String, client: Arc<dyn LockClient>) -> Self {

@@ -2716,7 +2716,7 @@ fn merge_object_entry_versions(
                     let equivalent = if info.delete_marker && previous_info.delete_marker {
                         super::object::is_equivalent_data_movement_delete_marker(&info, previous_info)
                     } else {
-                        crate::data_movement::is_equivalent_data_movement_object_identity(&info, previous_info, true, true)
+                        crate::data_movement::equivalent_listed_object_versions(&info, previous_info)
                     };
                     if !equivalent {
                         return Err(corrupt("version_identity_conflict"));
@@ -9085,7 +9085,15 @@ mod test {
         let first = test_object_meta_entry_with_erasure_versions("key", &[(time, "same-etag", 4, 2)]);
         let second = rewrite_test_version(
             test_object_meta_entry_with_erasure_versions("key", &[(time, "same-etag", 6, 2)]),
-            |version| version.object.as_mut().expect("object version").data_dir = Some(Uuid::from_u128(42)),
+            |version| {
+                let object = version.object.as_mut().expect("object version");
+                let original = object.data_dir.replace(Uuid::from_u128(42)).expect("source data directory");
+                rustfs_utils::http::insert_bytes(
+                    &mut object.meta_sys,
+                    crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+                    original.to_string().into_bytes(),
+                );
+            },
         );
         let forward = merge_test_object_entries(vec![first.clone(), second.clone()])
             .await

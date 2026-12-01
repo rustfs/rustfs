@@ -1437,10 +1437,6 @@ pub struct ObjectOptions {
     pub capacity_scope_token: Option<Uuid>,
     /// Server-derived bucket-quota snapshot for commit-boundary admission.
     pub quota_admission: Option<QuotaAdmission>,
-    /// Internal exemption for ephemeral pagination session objects that do not
-    /// represent user dataset bytes.
-    #[doc(hidden)]
-    pub skip_quota_enforcement: bool,
     /// Storage-owned journal writer used by the atomic delete path. This is
     /// populated only by the `ECStore` wrapper that holds the namespace locks.
     pub tier_delete_journal_api: Option<Arc<crate::store::ECStore>>,

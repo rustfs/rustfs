@@ -1111,6 +1111,13 @@ pub(crate) fn is_equivalent_data_movement_metadata(
             .all(|(key, value)| source.user_defined.get(key) == Some(value))
 }
 
+/// A listing can encounter either physical copy first. Migration verification
+/// itself remains directional so it still detects metadata lost on the target.
+pub(crate) fn equivalent_listed_object_versions(left: &ObjectInfo, right: &ObjectInfo) -> bool {
+    is_equivalent_data_movement_object_identity(left, right, true, true)
+        || is_equivalent_data_movement_object_identity(right, left, true, true)
+}
+
 pub(crate) fn is_equivalent_data_movement_object_identity(
     source: &ObjectInfo,
     target: &ObjectInfo,
