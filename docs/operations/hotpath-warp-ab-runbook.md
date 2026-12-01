@@ -81,6 +81,27 @@ Ansible-shaped hook (replace `/path/to/ansible` and the inventory group; the `co
 
 For the quick A/B rig use the `HOTPATH_AB_*` names.
 
+### Managed cluster acceptance
+
+For a dedicated Linux test cluster, add the following flags to the ABBA command with an existing deploy hook and a fresh output directory.
+
+```bash
+--cluster-lock-file /path/to/lab/cluster.lock \
+--restore-hook ./restore-test-cluster.sh \
+--hook-timeout-secs 180 \
+--node-ssh-target node-a=bench-node-a \
+--node-queue-devices node-a=nvme1n1+nvme2n1 \
+--node-queue-timeout-secs 60 \
+--workload 'put-32kib|put|32KiB' \
+--drive-sync 'sync-on|true'
+```
+
+Repeat the SSH target and device mapping for every node. Specify the Linux kernel device names of the benchmark volumes. With the queue check enabled, each PUT attempt waits for two consecutive rounds of parallel five-second sampling. Each node must have mean queue depth at most 0.25 and no listed device above 0.75. Queue depth uses the change in weighted I/O milliseconds divided by elapsed monotonic milliseconds. Each attempt records the collected samples in its cell's `node_telemetry/queue_*.tsv`. An unavailable node, invalid counter or timeout fails the attempt before Warp starts. The ABBA drift and regression budgets still apply. [Linux block device counters](https://docs.kernel.org/admin-guide/iostats.html)
+
+Use the same persistent lock file for cooperating commands on the same controller. An occupied lock makes the runner exit before deployment. Keep the lock file in place so every command locks the same inode. The controller runs the restore hook once after any deployment attempt, including a failed deploy, interrupted workload or failed gate. The hook receives `HOTPATH_ABBA_DATASET_NAMESPACE` and `HOTPATH_ABBA_OUT_DIR`. It owns the site-specific cleanup and must reconcile partially completed remote deployment, restore services and verify readiness before returning. Use bounded, synchronous hooks on the controller. The runner stops the active controller process group before restoration, holds the lock through restoration and records `restore.log` and `restore.status`. Managed runs require `flock` and a `timeout` implementation supporting `--foreground` and `--kill-after`.
+
+For diagnostic PUT runs using `--service-prometheus-query-url`, add `--require-rename-rank-metrics` after enabling PUT stage metrics and warming that deployment. The service snapshots must include `rustfs_s3_put_object_rename_disk_wait_completion_ms_count` for both `position="quorum_first"` and `position="quorum_tail"`. Each group must advance across the attempt without series resets or changes in membership. Use the existing query or service-name filter to scope snapshots to the benchmark service. These counters describe completion order. Per-request attribution also needs a join with the coordinator's ACK decision.
+
 ## Quick A/B (`run_hotpath_warp_ab.sh`)
 
 ```bash
