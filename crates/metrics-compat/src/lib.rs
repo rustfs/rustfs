@@ -15,7 +15,7 @@
 //! Share the metrics recorder with dependencies requiring metrics 0.24.
 
 // RUSTFS_COMPAT_TODO(metrics-024-recorder): Share the recorder with 0.24 consumers. Remove after all consumers accept metrics 0.25 directly.
-pub use metrics::*;
+pub use metrics_025::*;
 
 #[cfg(test)]
 mod tests {
@@ -24,9 +24,9 @@ mod tests {
     #[test]
     fn legacy_macros_reach_the_metrics_025_recorder() {
         let recorder = DebuggingRecorder::new();
-        metrics::with_local_recorder(&recorder, || {
+        metrics_025::with_local_recorder(&recorder, || {
             crate::counter!("messages", "topic" => "events").increment(2);
-            metrics::counter!("messages", "topic" => "events").increment(3);
+            metrics_025::counter!("messages", "topic" => "events").increment(3);
             crate::gauge!("connections").set(4.0);
             crate::histogram!("latency").record(5.0);
         });
@@ -34,11 +34,11 @@ mod tests {
         let entries = recorder.snapshotter().snapshot().into_vec();
         let expected = [
             (
-                metrics::Key::from_parts("messages", vec![metrics::Label::new("topic", "events")]),
+                metrics_025::Key::from_parts("messages", vec![metrics_025::Label::new("topic", "events")]),
                 DebugValue::Counter(5),
             ),
-            (metrics::Key::from_name("connections"), DebugValue::Gauge(4.0.into())),
-            (metrics::Key::from_name("latency"), DebugValue::Histogram(vec![5.0.into()])),
+            (metrics_025::Key::from_name("connections"), DebugValue::Gauge(4.0.into())),
+            (metrics_025::Key::from_name("latency"), DebugValue::Histogram(vec![5.0.into()])),
         ];
         assert_eq!(entries.len(), expected.len());
         for (key, value) in expected {
