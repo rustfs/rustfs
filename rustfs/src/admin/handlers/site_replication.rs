@@ -5881,7 +5881,11 @@ async fn start_site_bucket_resync(bucket: &str, target_arn: &str, resync_id: &st
     let _committed_targets = match replication::commit_resync_target(
         targets,
         opts,
-        move |opts| async move { admission_pool.admit_bucket_resync(opts).await },
+        move |opts| async move {
+            let admission = admission_pool.admit_bucket_resync(opts).await;
+            rustfs_scanner_metrics::metrics::global_metrics().record_site_resync_admission(&admission);
+            admission
+        },
         move |encoded| async move {
             metadata_sys::update_bucket_targets_under_transaction_lock(&transaction_guard, bucket, encoded)
                 .await

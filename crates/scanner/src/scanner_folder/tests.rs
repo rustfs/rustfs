@@ -1071,6 +1071,7 @@ async fn test_scanner_heal_admission_accounting_maps_normal_scan_to_heal() {
         .find(|work| work.source == ScannerWorkSource::Bitrot.as_str())
         .expect("bitrot source work should be visible");
 
+    assert_eq!((heal.checked, bitrot.checked), (5, 0));
     assert_eq!(heal.queued, 1);
     assert_eq!(heal.skipped, 1);
     assert_eq!(heal.missed, 3);
@@ -1098,6 +1099,7 @@ async fn test_scanner_heal_admission_accounting_maps_deep_scan_to_bitrot() {
         .find(|work| work.source == ScannerWorkSource::Bitrot.as_str())
         .expect("bitrot source work should be visible");
 
+    assert_eq!((bitrot.checked, heal.checked), (3, 0));
     assert_eq!(bitrot.queued, 1);
     assert_eq!(bitrot.skipped, 1);
     assert_eq!(bitrot.missed, 1);

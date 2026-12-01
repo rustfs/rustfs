@@ -391,7 +391,7 @@ fn record_scanner_heal_admission(metrics: &Metrics, scan_mode: HealScanMode, adm
         ),
         Ok(HealAdmissionResult::Full | HealAdmissionResult::Dropped(_)) | Err(_) => (ScannerSourceWorkUpdate::missed(1), false),
     };
-    metrics.record_scanner_source_work(scanner_heal_source(scan_mode), work);
+    metrics.record_scanner_source_work(scanner_heal_source(scan_mode), ScannerSourceWorkUpdate { checked: 1, ..work });
     admitted
 }
 
