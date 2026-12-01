@@ -1854,23 +1854,20 @@ impl MrfRuntime {
             .chain(self.partial_writes.anchors())
             .cloned()
             .collect();
-        let mut buckets: Vec<Arc<str>> = anchors.iter().map(|anchor| anchor.bucket.clone()).collect();
-        buckets.sort_unstable();
-        buckets.dedup();
-        for bucket in &buckets {
-            rustfs_common::mrf_channel::consume_recorded_verified_mrf_repair_events_for(bucket.as_ref(), &mut anchors);
+        let buckets = anchors.iter().map(|anchor| anchor.bucket.as_ref()).collect();
+        let legacy = rustfs_common::mrf_channel::take_mrf_unverified_legacy_events_for_buckets(&buckets);
+        if rustfs_common::mrf_channel::consume_recorded_verified_mrf_repair_events(&mut anchors) != 0 {
+            let remaining: HashSet<_> = anchors.into_iter().collect();
+            let previous_replay_anchor_count = self.durable_replay_anchors.len();
+            self.durable_replay_anchors.retain(|anchor| remaining.contains(anchor));
+            let replay_anchors_changed = self.durable_replay_anchors.len() != previous_replay_anchor_count;
+            let partial_writes_changed = self.partial_writes.retain_unproven(&remaining);
+            self.dirty |= replay_anchors_changed || partial_writes_changed;
         }
-        let remaining: HashSet<_> = anchors.into_iter().collect();
-        let previous_replay_anchor_count = self.durable_replay_anchors.len();
-        self.durable_replay_anchors.retain(|anchor| remaining.contains(anchor));
-        let replay_anchors_changed = self.durable_replay_anchors.len() != previous_replay_anchor_count;
-        let partial_writes_changed = self.partial_writes.retain_unproven(&remaining);
-        self.dirty |= replay_anchors_changed || partial_writes_changed;
-        for bucket in buckets {
-            for event in rustfs_common::mrf_channel::take_mrf_unverified_legacy_events_for(bucket.as_ref()) {
-                if self.partial_writes.park_unverified_legacy(&event.anchor) {
-                    self.dirty = true;
-                }
+        // Exact discharge takes precedence over held notices from this batch.
+        for event in legacy {
+            if self.partial_writes.park_unverified_legacy(&event.anchor) {
+                self.dirty = true;
             }
         }
         self.publish_metrics();
