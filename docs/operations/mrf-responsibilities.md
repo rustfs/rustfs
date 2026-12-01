@@ -29,6 +29,8 @@ A `held_unverified_legacy` responsibility leaves automatic Deep heal dispatch. T
 
 The owner starts at most one probe per second with one in flight. An individual key is eligible again after one minute. The owner schedules probes independently of foreground DELETE. Monitor `rustfs_heal_mrf_held_absence_probe_total` for proof, retention, timeout, and unavailable outcomes. An operator can still target a matching responsibility with `recheck`.
 
+The owner also checks exact bucket retirement records in a separate background slot. One lookup may run at a time with a five-second deadline, and a generation becomes eligible again five seconds after a lookup starts. While the lookup waits, the consumer can accept and commit new durable responsibilities. Monitor `rustfs_heal_mrf_bucket_retirement_probe_total` for the lookup outcomes.
+
 ## Blocked delete generation
 
 The status `blocked_delete_generation_conflict` means repeated inspection found a live object generation that the committed delete cannot remove. The responsibility lists the bucket, object, and `deleteTransactionId`. RustFS retains the receipts, the live generation, and the partial-write responsibility. Automatic dispatch pauses on the owning node. After resolving the generation conflict, use `recheck` with the responsibility ID and bucket incarnation. On restart, the owner reads the retained receipts again before deciding whether to resume or block.

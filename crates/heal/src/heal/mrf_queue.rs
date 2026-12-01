@@ -59,6 +59,7 @@ const MRF_LIFECYCLE_CONTROL_CAPACITY: usize = 128;
 const MRF_JOURNAL_DISK_CONCURRENCY: usize = 4;
 const MRF_HELD_ABSENCE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const MRF_HELD_ABSENCE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MRF_BUCKET_RETIREMENT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MRF_LIFECYCLE_LIST_MAX_LIMIT: usize = 256;
 
 static GLOBAL_MRF_LIFECYCLE_SENDER: std::sync::OnceLock<mpsc::Sender<MrfLifecycleCommand>> = std::sync::OnceLock::new();
@@ -2393,6 +2394,7 @@ async fn run_mrf_consumer_with_stop(
     let mut batch: Vec<MrfIntent> = Vec::with_capacity(runtime.config.replay_batch);
     let mut durable_batch = Vec::with_capacity(runtime.config.replay_batch);
     let mut held_probe = tokio::task::JoinSet::new();
+    let mut retirement_probe = tokio::task::JoinSet::new();
     let mut next_held_probe = tokio::time::Instant::now();
 
     loop {
@@ -2509,6 +2511,18 @@ async fn run_mrf_consumer_with_stop(
                     runtime.flush().await;
                 }
             }
+            Some(result) = retirement_probe.join_next(), if !retirement_probe.is_empty() => {
+                let result = match result {
+                    Ok((generation, Ok(Ok(true)))) => {
+                        runtime.partial_writes.note_bucket_retired(&generation);
+                        "proved"
+                    }
+                    Ok((_, Ok(Ok(false)))) => "retained",
+                    Ok((_, Ok(Err(_)))) | Err(_) => "unavailable",
+                    Ok((_, Err(_))) => "timed_out",
+                };
+                counter!("rustfs_heal_mrf_bucket_retirement_probe_total", "result" => result).increment(1);
+            }
             Some(result) = held_probe.join_next(), if !held_probe.is_empty() => {
                 let result = match result {
                     Ok((anchor, Ok(Ok(true)))) => {
@@ -2527,8 +2541,21 @@ async fn run_mrf_consumer_with_stop(
             _ = flush_tick.tick() => {
                 let now = tokio::time::Instant::now();
                 let can_probe = runtime.replay_readable && held_probe.is_empty() && now >= next_held_probe;
-                let candidate = runtime.partial_writes.note_retired_generation_proofs(manager.as_ref(), can_probe).await;
-                if let Some(anchor) = candidate {
+                let (retirement, held) = runtime.partial_writes.plan_maintenance(
+                    runtime.replay_readable && retirement_probe.is_empty(),
+                    can_probe,
+                );
+                if let Some(generation) = retirement {
+                    let manager = manager.clone();
+                    retirement_probe.spawn(async move {
+                        let outcome = tokio::time::timeout(
+                            MRF_BUCKET_RETIREMENT_PROBE_TIMEOUT,
+                            manager.mrf_bucket_incarnation_retired(&generation.0, generation.1),
+                        ).await;
+                        (generation, outcome)
+                    });
+                }
+                if let Some(anchor) = held {
                     next_held_probe = tokio::time::Instant::now() + MRF_HELD_ABSENCE_PROBE_INTERVAL;
                     let manager = manager.clone();
                     held_probe.spawn(async move {
