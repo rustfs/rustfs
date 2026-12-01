@@ -7,6 +7,9 @@ use crate::scanner_budget::ScannerCycleBudgetConfig;
 use std::cell::Cell;
 use std::path::PathBuf;
 
+#[cfg(feature = "e2e-test-hooks")]
+mod large_directory;
+
 const PHYSICAL_READ_COST: Duration = Duration::from_secs(60);
 
 tokio::task_local! {
