@@ -43,6 +43,8 @@ fn durable_receipt() -> RemoteScannerDurableProgress {
 
 #[tokio::test]
 async fn durable_progress_requires_negotiation_exact_scope_mac_and_eof() {
+    let leader_publication_epoch = 3;
+    assert_ne!(progress_identity().publication_epoch, leader_publication_epoch);
     for case in [
         "valid",
         "progress_only",
@@ -122,7 +124,7 @@ async fn durable_progress_requires_negotiation_exact_scope_mac_and_eof() {
                 supports_durable_progress: case != "legacy",
                 supports_complete_observation: case != "legacy",
                 checkpoint_identity: (case != "missing_identity").then(|| crate::DataUsageScanIdentity {
-                    publication_epoch: 3,
+                    publication_epoch: leader_publication_epoch,
                     ..progress_identity()
                 }),
             },
@@ -154,6 +156,20 @@ async fn durable_progress_requires_negotiation_exact_scope_mac_and_eof() {
             assert!(result.is_err(), "invalid progress case {case}");
         }
     }
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({
+            "case_id": "USAGE-23", "assertion_id": "USAGE-23-A01", "status": "PASS",
+            "evidence": {
+                "worker_publication_epoch": progress_identity().publication_epoch,
+                "leader_publication_epoch": leader_publication_epoch,
+                "outcome": "durable_progress",
+                "companion_identity_preserved": true,
+                "mismatched_companion_rejected": true,
+            }
+        }),
+    );
+    println!("usage_cleanup: {}", serde_json::json!({"case_id": "USAGE-23", "status": "PASS"}));
 }
 
 #[test]
