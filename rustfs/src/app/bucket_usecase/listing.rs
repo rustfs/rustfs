@@ -14,7 +14,7 @@
 
 //! Object and version listing use-case operations, including the metadata listing extension.
 
-use super::list_objects::listed_etag;
+use super::list_objects::listed_etag_owned;
 use super::*;
 use crate::app::metadata_listing::{MetadataListQuery, ObjectsQuery, VersionsQuery};
 use crate::app::storage_api::bucket_usecase::access::{versioned_read_action, versioned_tagging_action};
@@ -326,15 +326,31 @@ fn encode_list_versions_value(value: &str, encoding_type: Option<&EncodingType>)
     }
 }
 
-fn encode_list_objects_v2_value(value: &str, encoding_type: Option<&EncodingType>) -> String {
+fn encode_list_versions_value_owned(value: String, encoding_type: Option<&EncodingType>) -> String {
     if encoding_type == Some(&EncodingType::URL) {
-        value
-            .split('/')
-            .map(|part| encode(part).into_owned())
-            .collect::<Vec<_>>()
-            .join("/")
+        match encode(&value) {
+            Cow::Borrowed(_) => value,
+            Cow::Owned(encoded) => encoded,
+        }
     } else {
-        value.to_string()
+        value
+    }
+}
+
+fn encode_list_objects_v2_value_owned(value: String, encoding_type: Option<&EncodingType>) -> String {
+    if encoding_type != Some(&EncodingType::URL) {
+        return value;
+    }
+    // ListObjectsV2 preserves path separators and RFC 3986 unreserved characters.
+    const ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'/')
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    match Cow::from(percent_encoding::utf8_percent_encode(&value, ENCODE_SET)) {
+        Cow::Borrowed(_) => value,
+        Cow::Owned(encoded) => encoded,
     }
 }
 
@@ -463,7 +479,7 @@ fn build_list_object_versions_metadata_output(
     let common_prefixes = object_infos
         .prefixes
         .into_iter()
-        .map(|prefix_value| encode_list_versions_value(&prefix_value, encoding_type))
+        .map(|prefix_value| encode_list_versions_value_owned(prefix_value, encoding_type))
         .collect::<Vec<_>>();
 
     let entries = object_infos
@@ -471,26 +487,44 @@ fn build_list_object_versions_metadata_output(
         .into_iter()
         .filter(|object| !object.name.is_empty())
         .map(|object| {
-            let object_name = encode_list_versions_value(&object.name, encoding_type);
-            let version_id = list_object_version_id(object.version_id);
-            let permission = permissions
-                .get(&(object.name.clone(), object.version_id))
-                .copied()
-                .unwrap_or_default();
+            let size = if object.delete_marker {
+                0
+            } else {
+                object.get_actual_size_or_physical()
+            };
+            let ObjectInfo {
+                name,
+                mod_time,
+                etag,
+                storage_class,
+                user_defined,
+                user_tags,
+                data_blocks,
+                parity_blocks,
+                delete_marker,
+                version_id,
+                is_latest,
+                ..
+            } = object;
+            let version_id_str = list_object_version_id(version_id);
+            let lookup_key = (name, version_id);
+            let permission = permissions.get(&lookup_key).copied().unwrap_or_default();
+            let (name, _) = lookup_key;
+            let object_name = encode_list_versions_value_owned(name, encoding_type);
             let user_metadata = if permission.metadata_allowed {
-                build_metadata_extension_user_metadata(&object.user_defined)
+                build_metadata_extension_user_metadata(&user_defined)
             } else {
                 None
             };
-            let user_tags = if permission.tags_allowed && !object.user_tags.is_empty() {
-                Some((*object.user_tags).clone())
+            let user_tags = if permission.tags_allowed && !user_tags.is_empty() {
+                Some((*user_tags).clone())
             } else {
                 None
             };
-            let internal = if permission.metadata_allowed && (object.data_blocks > 0 || object.parity_blocks > 0) {
+            let internal = if permission.metadata_allowed && (data_blocks > 0 || parity_blocks > 0) {
                 Some(ObjectInternalInfo {
-                    k: metadata_count_to_i32(object.data_blocks),
-                    m: metadata_count_to_i32(object.parity_blocks),
+                    k: metadata_count_to_i32(data_blocks),
+                    m: metadata_count_to_i32(parity_blocks),
                 })
             } else {
                 None
@@ -502,32 +536,28 @@ fn build_list_object_versions_metadata_output(
                 internal,
             };
 
-            if object.delete_marker {
+            if delete_marker {
                 ListObjectVersionMetadataEntry::DeleteMarker(
                     MetadataObject {
                         key: object_name,
-                        last_modified: object.mod_time,
+                        last_modified: mod_time,
                         owner: Some(owner.clone()),
-                        version_id: Some(version_id),
-                        is_latest: Some(object.is_latest),
+                        version_id: Some(version_id_str),
+                        is_latest: Some(is_latest),
                         ..Default::default()
                     },
                     extension,
                 )
             } else {
                 ListObjectVersionMetadataEntry::Version(ObjectMetadataEntry {
-                    e_tag: listed_etag(&object),
+                    e_tag: listed_etag_owned(etag, &user_defined),
                     object: MetadataObject {
                         key: object_name,
-                        last_modified: object.mod_time,
-                        size: Some(object.get_actual_size_or_physical()),
-                        version_id: Some(version_id),
-                        is_latest: Some(object.is_latest),
-                        storage_class: Some(
-                            object
-                                .storage_class
-                                .unwrap_or_else(|| StorageClass::STANDARD.as_str().to_owned()),
-                        ),
+                        last_modified: mod_time,
+                        size: Some(size),
+                        version_id: Some(version_id_str),
+                        is_latest: Some(is_latest),
+                        storage_class: Some(storage_class.unwrap_or_else(|| StorageClass::STANDARD.as_str().to_owned())),
                         owner: Some(owner.clone()),
                     },
                     extension,
@@ -539,7 +569,7 @@ fn build_list_object_versions_metadata_output(
     let next_key_marker = object_infos
         .next_marker
         .filter(|marker| !marker.is_empty())
-        .map(|marker| encode_list_versions_value(&marker, encoding_type));
+        .map(|marker| encode_list_versions_value_owned(marker, encoding_type));
     let next_version_id_marker = object_infos.next_version_idmarker.filter(|marker| !marker.is_empty());
 
     ListObjectVersionsMetadataOutput {
@@ -574,46 +604,51 @@ fn build_list_objects_v2_metadata_output(
     fetch_owner: bool,
     permissions: &HashMap<String, ObjectMetadataPermissions>,
 ) -> ListObjectsV2MetadataOutput {
-    let owner = rustfs_owner();
-
     let contents = object_infos
         .objects
-        .iter()
+        .into_iter()
         .filter(|object| !object.name.is_empty())
         .map(|object| {
-            let permission = permissions.get(&object.name).copied().unwrap_or_default();
+            let size = object.get_actual_size_or_physical();
+            let ObjectInfo {
+                name,
+                mod_time,
+                etag,
+                storage_class,
+                user_defined,
+                user_tags,
+                data_blocks,
+                parity_blocks,
+                ..
+            } = object;
+            let permission = permissions.get(&name).copied().unwrap_or_default();
             let user_metadata = if permission.metadata_allowed {
-                build_metadata_extension_user_metadata(&object.user_defined)
+                build_metadata_extension_user_metadata(&user_defined)
             } else {
                 None
             };
-            let user_tags = if permission.tags_allowed && !object.user_tags.is_empty() {
-                Some((*object.user_tags).clone())
+            let user_tags = if permission.tags_allowed && !user_tags.is_empty() {
+                Some((*user_tags).clone())
             } else {
                 None
             };
-            let internal = if permission.metadata_allowed && (object.data_blocks > 0 || object.parity_blocks > 0) {
+            let internal = if permission.metadata_allowed && (data_blocks > 0 || parity_blocks > 0) {
                 Some(ObjectInternalInfo {
-                    k: metadata_count_to_i32(object.data_blocks),
-                    m: metadata_count_to_i32(object.parity_blocks),
+                    k: metadata_count_to_i32(data_blocks),
+                    m: metadata_count_to_i32(parity_blocks),
                 })
             } else {
                 None
             };
 
             ObjectMetadataEntry {
-                e_tag: listed_etag(object),
+                e_tag: listed_etag_owned(etag, &user_defined),
                 object: MetadataObject {
-                    key: encode_list_objects_v2_value(&object.name, encoding_type),
-                    last_modified: object.mod_time,
-                    size: Some(object.get_actual_size_or_physical()),
-                    storage_class: Some(
-                        object
-                            .storage_class
-                            .clone()
-                            .unwrap_or_else(|| StorageClass::STANDARD.as_str().to_owned()),
-                    ),
-                    owner: fetch_owner.then_some(owner.clone()),
+                    key: encode_list_objects_v2_value_owned(name, encoding_type),
+                    last_modified: mod_time,
+                    size: Some(size),
+                    storage_class: Some(storage_class.unwrap_or_else(|| StorageClass::STANDARD.as_str().to_owned())),
+                    owner: fetch_owner.then(rustfs_owner),
                     ..Default::default()
                 },
                 extension: ObjectMetadataExtension {
@@ -628,7 +663,7 @@ fn build_list_objects_v2_metadata_output(
     let common_prefixes = object_infos
         .prefixes
         .into_iter()
-        .map(|prefix| encode_list_objects_v2_value(&prefix, encoding_type))
+        .map(|prefix| encode_list_objects_v2_value_owned(prefix, encoding_type))
         .collect::<Vec<_>>();
 
     let key_count = metadata_count_to_i32(contents.len() + common_prefixes.len());
