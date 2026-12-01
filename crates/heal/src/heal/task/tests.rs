@@ -3338,13 +3338,18 @@ async fn durable_mrf_grace_remains_owned_by_the_responsibility() {
 
 #[tokio::test]
 async fn durable_mrf_unverified_object_names_cannot_change_retry_classification() {
-    for object in ["ordinary", "timed out", "network error"] {
+    for object in ["ordinary", "timed out", "network error", "file not found"] {
         let (task, _) = mrf_task_for_item(object, HealResultItem::default());
         let error = task
             .execute()
             .await
             .expect_err("missing proof must retain the responsibility");
-        assert!(!error.is_recoverable_heal(), "object name must not change retry classification: {object}");
+        assert!(
+            matches!(crate::error::classify_heal_error(&error), crate::error::HealErrorClass::Permanent),
+            "case={object}: {error}"
+        );
+        assert!(!error.is_recoverable_heal(), "case={object}: {error}");
+        assert!(!error.is_object_absent(), "case={object}: {error}");
         assert_eq!(task.get_outcome().await.counters.healed, 0);
     }
 }
@@ -3490,6 +3495,14 @@ async fn mrf_legacy_pause_requires_storage_owned_healthy_deep_result() {
                 "storage_error" | "dry_run" => continue,
                 _ => panic!("unexpected case {case}"),
             };
+            assert!(
+                matches!(
+                    &error,
+                    Error::MrfStorageProofUnavailable { target, reason: actual }
+                        if target == "bucket-a/object" && *actual == reason
+                ),
+                "case={case}: {error:?}"
+            );
             assert!(error.to_string().ends_with(reason), "case={case}: {error}");
         }
     }
