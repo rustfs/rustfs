@@ -211,6 +211,7 @@ fn ordinary_s3_gateway_copy_and_multipart_refuse_vector_storage_without_mutation
             handle: original_access.bucket().clone(),
             tags: BTreeMap::new(),
             policy: None,
+            encryption: VectorEffectiveEncryptionV1::Unencrypted,
         };
         let resource = CatalogResourceIdentity::try_new(
             bucket_facts.handle.clone(),

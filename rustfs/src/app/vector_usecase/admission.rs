@@ -10,6 +10,8 @@ use rustfs_gateway::{
     sig::{SigFamily, SigLocation},
 };
 use rustfs_policy::policy::action::Action;
+use sha2::{Digest as _, Sha256};
+use std::{collections::BTreeMap, sync::OnceLock};
 use time::OffsetDateTime;
 
 pub(super) struct VerifiedVectorRequest {
@@ -17,6 +19,32 @@ pub(super) struct VerifiedVectorRequest {
     envelope: RequestEnvelope,
     request: Request,
     region: String,
+    pagination_principal: OnceLock<[u8; 32]>,
+}
+
+fn compute_pagination_principal(
+    cred: &rustfs_credentials::Credentials,
+    request_session_token: Option<&str>,
+    sts_generation: Option<[u8; 16]>,
+) -> Result<[u8; 32], ProtocolError> {
+    let secret_key_digest: [u8; 32] = Sha256::digest(cred.secret_key.as_bytes()).into();
+    let session_token = request_session_token
+        .filter(|token| !token.is_empty())
+        .unwrap_or(cred.session_token.as_str());
+    let canonical_claims: Option<BTreeMap<&str, &serde_json::Value>> = cred
+        .claims
+        .as_ref()
+        .map(|claims| claims.iter().map(|(key, value)| (key.as_str(), value)).collect());
+    crate::vector::pagination::digest(&(
+        "vector-pagination-principal-v2",
+        cred.access_key.as_str(),
+        cred.parent_user.as_str(),
+        secret_key_digest,
+        session_token,
+        sts_generation,
+        canonical_claims,
+    ))
+    .map_err(|_| unavailable())
 }
 
 impl VerifiedVectorRequest {
@@ -55,6 +83,7 @@ impl VerifiedVectorRequest {
             envelope,
             request: request.clone(),
             region: region.to_owned(),
+            pagination_principal: OnceLock::new(),
         })
     }
 
@@ -63,9 +92,25 @@ impl VerifiedVectorRequest {
     }
 
     pub(super) fn pagination_principal(&self) -> Result<[u8; 32], ProtocolError> {
+        if let Some(principal) = self.pagination_principal.get() {
+            return Ok(*principal);
+        }
+        if let Some(cred) = self.envelope.req_info().and_then(|info| info.cred.as_ref()) {
+            let session_token = self.envelope.credentials().and_then(|c| c.session_token());
+            return compute_pagination_principal(cred, session_token, None);
+        }
         let credentials = self.envelope.credentials().ok_or_else(denied)?;
-        crate::vector::pagination::digest(&("vector-pagination-principal-v1", credentials.access_key()))
-            .map_err(|_| unavailable())
+        let secret_key_digest: [u8; 32] = Sha256::digest(credentials.secret_key().unwrap_or_default().as_bytes()).into();
+        crate::vector::pagination::digest(&(
+            "vector-pagination-principal-v2",
+            credentials.access_key(),
+            "",
+            secret_key_digest,
+            credentials.session_token().unwrap_or_default(),
+            Option::<[u8; 16]>::None,
+            Option::<BTreeMap<&str, &serde_json::Value>>::None,
+        ))
+        .map_err(|_| unavailable())
     }
 
     #[cfg(test)]
@@ -112,6 +157,36 @@ impl VerifiedVectorRequest {
         )
         .await
         .map_err(s3_error)?;
+        let cred = info.cred.as_ref().ok_or_else(denied)?;
+        let sts_generation = if let Some(app) = self.server.installed_app_context()
+            && app.iam().is_ready()
+        {
+            let effective_user = if cred.is_temp() || cred.is_service_account() {
+                cred.parent_user.as_str()
+            } else {
+                cred.access_key.as_str()
+            };
+            if effective_user.is_empty() {
+                None
+            } else {
+                app.iam()
+                    .handle()
+                    .check_key(effective_user)
+                    .await
+                    .ok()
+                    .and_then(|(user, _)| user.and_then(|identity| identity.sts_generation))
+            }
+        } else {
+            None
+        };
+        let principal = compute_pagination_principal(cred, credential.session_token(), sts_generation)?;
+        if let Some(existing) = self.pagination_principal.get() {
+            if existing != &principal {
+                return Err(denied());
+            }
+        } else {
+            let _ = self.pagination_principal.set(principal);
+        }
         match RequestTarget::resolve(&self.request, &self.region)? {
             RequestTarget::Service => {}
             RequestTarget::NewBucket(bucket) | RequestTarget::Bucket(bucket) => info.bucket = Some(bucket),
@@ -125,7 +200,12 @@ impl VerifiedVectorRequest {
         Ok(envelope)
     }
 
-    pub(super) async fn authorize(&self, request: &Request, target: &VectorTarget<'_>) -> Result<RequestEnvelope, ProtocolError> {
+    pub(super) async fn authorize_with_envelope(
+        &self,
+        envelope: &RequestEnvelope,
+        request: &Request,
+        target: &VectorTarget<'_>,
+    ) -> Result<(), ProtocolError> {
         if request != &self.request {
             return Err(denied());
         }
@@ -133,15 +213,19 @@ impl VerifiedVectorRequest {
         if !app.iam().is_ready() {
             return Err(unavailable());
         }
-        let envelope = self.current_envelope().await?;
         let info = envelope.req_info().ok_or_else(denied)?;
         let credentials = info.cred.as_ref().ok_or_else(denied)?;
         let (conditions, root_or_parent) =
-            authorization_conditions(&app, &envelope, Action::S3VectorsAction(primary_action(request.operation())))?;
+            authorization_conditions(&app, envelope, Action::S3VectorsAction(primary_action(request.operation())))?;
         let iam = app.iam().handle();
         authorize_with_iam(iam.as_ref(), credentials, root_or_parent, request, target, &self.region, conditions)
             .await
-            .map_err(access_error)?;
+            .map_err(access_error)
+    }
+
+    pub(super) async fn authorize(&self, request: &Request, target: &VectorTarget<'_>) -> Result<RequestEnvelope, ProtocolError> {
+        let envelope = self.current_envelope().await?;
+        self.authorize_with_envelope(&envelope, request, target).await?;
         Ok(envelope)
     }
 
@@ -152,6 +236,7 @@ impl VerifiedVectorRequest {
             envelope,
             request,
             region,
+            pagination_principal: OnceLock::new(),
         }
     }
 }
@@ -212,4 +297,44 @@ pub(super) fn authorization_conditions(
             rustfs_iam::sys::is_rustfs_oidc_claims(claims) || claims.contains_key("x-rustfs-internal-federated-policy")
         });
     Ok((conditions, root_or_parent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[test]
+    fn pagination_principal_binds_secret_parent_session_generation_and_canonical_claims() {
+        let base = rustfs_credentials::Credentials {
+            access_key: "alice".into(),
+            secret_key: "secret-v1".into(),
+            parent_user: "parent-a".into(),
+            session_token: "token-1".into(),
+            claims: Some(HashMap::from([("a".into(), json!(1)), ("b".into(), json!("two"))])),
+            ..Default::default()
+        };
+        let baseline = compute_pagination_principal(&base, None, Some([7; 16])).unwrap();
+
+        let mut reordered_claims = base.clone();
+        reordered_claims.claims = Some(HashMap::from([("b".into(), json!("two")), ("a".into(), json!(1))]));
+        assert_eq!(baseline, compute_pagination_principal(&reordered_claims, None, Some([7; 16])).unwrap());
+
+        let mut rotated_secret = base.clone();
+        rotated_secret.secret_key = "secret-v2".into();
+        assert_ne!(baseline, compute_pagination_principal(&rotated_secret, None, Some([7; 16])).unwrap());
+
+        let mut changed_parent = base.clone();
+        changed_parent.parent_user = "parent-b".into();
+        assert_ne!(baseline, compute_pagination_principal(&changed_parent, None, Some([7; 16])).unwrap());
+
+        assert_ne!(baseline, compute_pagination_principal(&base, Some("token-2"), Some([7; 16])).unwrap());
+        assert_ne!(baseline, compute_pagination_principal(&base, None, Some([8; 16])).unwrap());
+        assert_ne!(baseline, compute_pagination_principal(&base, None, None).unwrap());
+
+        let mut changed_claims = base;
+        changed_claims.claims = Some(HashMap::from([("a".into(), json!(2)), ("b".into(), json!("two"))]));
+        assert_ne!(baseline, compute_pagination_principal(&changed_claims, None, Some([7; 16])).unwrap());
+    }
 }
