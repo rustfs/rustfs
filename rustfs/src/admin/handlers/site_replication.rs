@@ -6832,7 +6832,7 @@ async fn apply_iam_user_item(
     if user.is_delete_req {
         iam_sys.delete_user(&user.access_key, true).await.map_err(ApiError::from)?;
     } else {
-        let Some(user_req) = user.user_req else {
+        let Some(mut user_req) = user.user_req else {
             return Err(s3_error!(InvalidRequest, "userReq is required"));
         };
         let is_status_only_update = user_req.secret_key.is_empty() && user_req.policy.is_none();
@@ -6842,6 +6842,11 @@ async fn apply_iam_user_item(
                 .await
                 .map_err(ApiError::from)?;
         } else {
+            // Older peers included the display policy on credential snapshots.
+            // Only a separate policy-mapping item can change the assignment.
+            if !user_req.secret_key.is_empty() {
+                user_req.policy = None;
+            }
             iam_sys
                 .create_user_at(&user.access_key, &user_req, stamp)
                 .await
@@ -9405,6 +9410,33 @@ mod tests {
         let iam = current_iam_handle().expect("test IAM");
         let doc = iam.get_policy_doc(name).await.expect("policy doc");
         (serde_json::to_string(&doc.policy).expect("serialize policy"), doc.update_date)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn durable_iam_state_legacy_bootstrap_user_leaves_grants_to_policy_mappings() {
+        publish_ready_iam_context().await;
+        seed_two_peer_state_for_iam_apply().await;
+        let iam = current_iam_handle().expect("test IAM");
+        let user = "sr-bootstrap-mapped-user";
+        let user_time = OffsetDateTime::now_utc() - time::Duration::hours(2);
+        let mapping_time = user_time - time::Duration::minutes(5);
+        let user_type = rustfs_iam::store::UserType::Reg;
+        let mut request = user_req("bootstrap-user-secret", rustfs_madmin::AccountStatus::Enabled);
+        request.policy = Some("readwrite".to_string());
+        apply_iam_item(sr_user_item(user, Some(request), user_time))
+            .await
+            .expect("legacy user snapshot");
+        assert_eq!(iam.get_user(user).await.expect("user").update_at, Some(user_time));
+        assert!(iam.get_mapped_policy_record(user, user_type, false).await.is_none());
+
+        apply_iam_item(sr_mapping_item(user, "readonly", mapping_time))
+            .await
+            .expect("separate mapping");
+        let mapping = iam.get_mapped_policy_record(user, user_type, false).await.expect("mapping");
+        assert_eq!(mapping.policies, "readonly");
+        assert_eq!(mapping.update_at, mapping_time);
+        clear_seeded_state().await;
     }
 
     /// Review finding on rustfs#7195 (P1): two source edits T1 < T2 that both
