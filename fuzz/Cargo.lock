@@ -4527,13 +4527,6 @@ dependencies = [
 
 [[package]]
 name = "metrics"
-version = "0.24.6"
-dependencies = [
- "metrics 0.25.0",
-]
-
-[[package]]
-name = "metrics"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddbb68b0f5966fd46a635378ab73f7b65b2023f4e8b2d9cb85bc4c2cc186b395"
@@ -6269,7 +6262,7 @@ name = "rustfs-common"
 version = "1.0.8"
 dependencies = [
  "arc-swap",
- "metrics 0.25.0",
+ "metrics",
  "smallvec",
  "thiserror",
  "tokio",
@@ -6374,7 +6367,7 @@ dependencies = [
  "libc",
  "md-5",
  "memmap2",
- "metrics 0.25.0",
+ "metrics",
  "moka",
  "num_cpus",
  "opentelemetry",
@@ -6588,7 +6581,7 @@ dependencies = [
 name = "rustfs-io-metrics"
 version = "1.0.8"
 dependencies = [
- "metrics 0.25.0",
+ "metrics",
  "num_cpus",
  "rustfs-s3-ops",
  "sysinfo",
@@ -6599,9 +6592,9 @@ dependencies = [
 
 [[package]]
 name = "rustfs-kafka"
-version = "1.4.1"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82dc39ba1a5a9f6b2e49decb0b54c23ebaebdfb08a899307c266694bfd269bf9"
+checksum = "d66b41fff6ef985a310f7dac070fda947b7588e56decd837084c41edc24841a0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -6609,7 +6602,7 @@ dependencies = [
  "hmac 0.13.0",
  "indexmap",
  "kafka-protocol",
- "metrics 0.24.6",
+ "metrics",
  "pbkdf2 0.13.0",
  "rand 0.10.4",
  "rustls",
@@ -6624,15 +6617,16 @@ dependencies = [
 
 [[package]]
 name = "rustfs-kafka-async"
-version = "1.4.1"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "684f5e78ea1421bbf915e4cd0515bdefd587cfa281da000e41ae4a434f90195a"
+checksum = "7ceb19d7045aa067259792637be2f72c971aece9ccaf7f6c76ec7ac272904d37"
 dependencies = [
  "base64 0.23.1",
  "bytes",
  "hmac 0.13.0",
+ "indexmap",
  "kafka-protocol",
- "metrics 0.24.6",
+ "metrics",
  "pbkdf2 0.13.0",
  "rand 0.10.4",
  "rustfs-kafka",
@@ -6663,7 +6657,7 @@ dependencies = [
  "hotpath",
  "jiff 1.0.3",
  "md-5",
- "metrics 0.25.0",
+ "metrics",
  "moka",
  "rand 0.10.4",
  "rustfs-s3-types",
@@ -6689,7 +6683,7 @@ version = "1.0.8"
 dependencies = [
  "async-trait",
  "hotpath",
- "metrics 0.25.0",
+ "metrics",
  "rustfs-config",
  "rustfs-gateway-types",
  "rustfs-replication",
@@ -6750,7 +6744,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "hotpath",
  "jiff 1.0.3",
- "metrics 0.25.0",
+ "metrics",
  "percent-encoding",
  "quick-xml 0.42.0",
  "rayon",
@@ -6982,7 +6976,7 @@ dependencies = [
  "lz4",
  "lz4_flex",
  "memchr",
- "metrics 0.25.0",
+ "metrics",
  "parking_lot 0.13.0",
  "rustfs-common",
  "rustfs-ecstore",
@@ -7024,7 +7018,7 @@ name = "rustfs-scanner-metrics"
 version = "1.0.8"
 dependencies = [
  "jiff 1.0.3",
- "metrics 0.25.0",
+ "metrics",
  "rmp-serde",
  "rustfs-heal-contracts",
  "serde",
@@ -7102,7 +7096,7 @@ dependencies = [
  "jiff 1.0.3",
  "lapin",
  "libc",
- "metrics 0.25.0",
+ "metrics",
  "mysql_async",
  "parking_lot 0.13.0",
  "pulsar",
@@ -7140,7 +7134,7 @@ name = "rustfs-tls-runtime"
 version = "1.0.8"
 dependencies = [
  "arc-swap",
- "metrics 0.25.0",
+ "metrics",
  "rustfs-common",
  "rustfs-config",
  "rustls",

@@ -11,7 +11,7 @@
 
 ## Open Items
 
-- `metrics-024-recorder` dependency constraint bridge. Kafka and other resolved consumers still require metrics 0.24. The local crate re-exports metrics 0.25 so all producers share the same recorder. Remove the crate and both Cargo patches after every resolved consumer accepts metrics 0.25 directly.
+- `metrics-024-recorder` dependency constraint bridge. The workspace still resolves metrics 0.24 for Metrique and its metrics utility. The local crate re-exports metrics 0.25 so all producers share the same recorder. Remove the crate and workspace Cargo patch after every resolved consumer accepts metrics 0.25 directly.
 
 - `9526` NIXL shard reads recognize the exact file-missing response from peers that predate the disk error header. Remove the response-body check once all supported NIXL peers send the header.
 

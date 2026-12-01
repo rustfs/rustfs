@@ -52,18 +52,22 @@ mod tests {
 
     #[test]
     fn workspace_and_fuzz_use_only_one_recorder_implementation() {
-        for lockfile in [include_str!("../../../Cargo.lock"), include_str!("../../../fuzz/Cargo.lock")] {
+        for (lockfile, needs_facade) in [
+            (include_str!("../../../Cargo.lock"), true),
+            (include_str!("../../../fuzz/Cargo.lock"), false),
+        ] {
             let lock: toml::Value = toml::from_str(lockfile).expect("Cargo lockfile should parse");
             let packages = lock["package"].as_array().expect("Cargo lockfile should list packages");
             let metrics: Vec<_> = packages
                 .iter()
                 .filter(|package| package["name"].as_str() == Some("metrics"))
                 .collect();
-            assert_eq!(metrics.len(), 2, "metrics must resolve to the facade and one implementation");
-            assert!(
+            assert_eq!(metrics.len(), 1 + usize::from(needs_facade), "metrics must have one implementation");
+            assert_eq!(
                 metrics
                     .iter()
-                    .any(|package| { package["version"].as_str() == Some("0.24.6") && package.get("source").is_none() })
+                    .any(|package| { package["version"].as_str() == Some("0.24.6") && package.get("source").is_none() }),
+                needs_facade,
             );
             assert!(metrics.iter().any(|package| {
                 package["version"]

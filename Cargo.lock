@@ -12428,9 +12428,9 @@ dependencies = [
 
 [[package]]
 name = "rustfs-kafka"
-version = "1.4.1"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82dc39ba1a5a9f6b2e49decb0b54c23ebaebdfb08a899307c266694bfd269bf9"
+checksum = "d66b41fff6ef985a310f7dac070fda947b7588e56decd837084c41edc24841a0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -12438,7 +12438,7 @@ dependencies = [
  "hmac 0.13.0",
  "indexmap 2.14.2",
  "kafka-protocol",
- "metrics 0.24.6",
+ "metrics 0.25.0",
  "pbkdf2 0.13.0",
  "rand 0.10.4",
  "rustls",
@@ -12453,15 +12453,16 @@ dependencies = [
 
 [[package]]
 name = "rustfs-kafka-async"
-version = "1.4.1"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "684f5e78ea1421bbf915e4cd0515bdefd587cfa281da000e41ae4a434f90195a"
+checksum = "7ceb19d7045aa067259792637be2f72c971aece9ccaf7f6c76ec7ac272904d37"
 dependencies = [
  "base64 0.23.1",
  "bytes",
  "hmac 0.13.0",
+ "indexmap 2.14.2",
  "kafka-protocol",
- "metrics 0.24.6",
+ "metrics 0.25.0",
  "pbkdf2 0.13.0",
  "rand 0.10.4",
  "rustfs-kafka",
