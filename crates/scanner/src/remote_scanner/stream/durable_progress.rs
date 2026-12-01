@@ -45,11 +45,16 @@ fn durable_receipt() -> RemoteScannerDurableProgress {
 async fn durable_progress_requires_negotiation_exact_scope_mac_and_eof() {
     for case in [
         "valid",
+        "progress_only",
         "generation",
         "after_preflight",
         "legacy",
         "source",
         "identity",
+        "layout",
+        "mode",
+        "missing_identity",
+        "observation_epoch",
         "epoch",
         "plan",
         "future_observation",
@@ -61,16 +66,13 @@ async fn durable_progress_requires_negotiation_exact_scope_mac_and_eof() {
         let writer_auth = FrameAuthenticator::for_test(request_id);
         let reader_auth = FrameAuthenticator::for_test(if case == "mac" { Uuid::new_v4() } else { request_id });
         let mut receipt = durable_receipt();
-        if case != "valid" {
-            receipt.identity.tier_registry_generation = 1;
-            receipt.observation.as_mut().expect("fixture observation").identity = receipt.identity;
-        }
         match case {
+            "generation" | "after_preflight" => receipt.identity.tier_registry_generation = 1,
+            "progress_only" => receipt.observation = None,
             "source" => receipt.source = DataUsageCacheSource::new(99, 99),
-            "identity" => {
-                receipt.identity.bucket_incarnation = Uuid::from_u128(99);
-                receipt.observation.as_mut().expect("fixture observation").identity = receipt.identity;
-            }
+            "identity" => receipt.identity.bucket_incarnation = Uuid::from_u128(99),
+            "layout" => receipt.identity.set_layout = DataUsageScanPlanDigest([99; 32]),
+            "mode" => receipt.identity.scan_mode = HealScanMode::Deep,
             "epoch" => receipt.leader_epoch += 1,
             "plan" => receipt.checkpoint_plan_digest = DataUsageScanPlanDigest([99; 32]),
             "future_observation" => receipt.observation.as_mut().expect("fixture observation").completed_cycle += 1,
@@ -80,6 +82,12 @@ async fn durable_progress_requires_negotiation_exact_scope_mac_and_eof() {
                 observation.completed_cycle += 1;
             }
             _ => {}
+        }
+        if let Some(observation) = receipt.observation.as_mut() {
+            observation.identity = receipt.identity;
+            if case == "observation_epoch" {
+                observation.identity.publication_epoch += 1;
+            }
         }
         let mut bytes = Vec::new();
         write_frame(
@@ -113,13 +121,16 @@ async fn durable_progress_requires_negotiation_exact_scope_mac_and_eof() {
                 tier_registry_generation: 0,
                 supports_durable_progress: case != "legacy",
                 supports_complete_observation: case != "legacy",
-                checkpoint_identity: Some(progress_identity()),
+                checkpoint_identity: (case != "missing_identity").then(|| crate::DataUsageScanIdentity {
+                    publication_epoch: 3,
+                    ..progress_identity()
+                }),
             },
             reader_auth,
             Instant::now() + Duration::from_secs(5),
         )
         .await;
-        if case == "valid" {
+        if matches!(case, "valid" | "progress_only") {
             let RemoteScannerOutcome::DurableProgress {
                 advanced, observation, ..
             } = result.expect("validated progress")
@@ -127,7 +138,13 @@ async fn durable_progress_requires_negotiation_exact_scope_mac_and_eof() {
                 panic!("progress cannot become Complete")
             };
             assert!(advanced);
-            assert_eq!(observation.expect("preserved companion").entry.objects, 5);
+            if case == "valid" {
+                let observation = observation.expect("preserved companion");
+                assert_eq!(observation.identity, progress_identity());
+                assert_eq!(observation.entry.objects, 5);
+            } else {
+                assert!(observation.is_none());
+            }
         } else if case == "generation" {
             assert!(matches!(
                 result,
