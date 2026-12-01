@@ -22,8 +22,8 @@ use crate::disk::{
 };
 use crate::error::StorageError;
 use crate::set_disk::SetDisks;
+use crate::storage_api_contracts::namespace::NamespaceLocking as _;
 use futures::future::{join_all, try_join_all};
-use rustfs_storage_api::NamespaceLocking as _;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
