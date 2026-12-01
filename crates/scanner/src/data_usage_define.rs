@@ -695,9 +695,10 @@ impl DataUsageDurableProgress {
                     _ => return false,
                 }
             }
-            advanced |= self.raw.iter().any(|(parent, after)| {
-                after.committed_entries() > previous.raw.get(parent).map_or(0, |before| before.committed_entries())
-            });
+            advanced = advanced
+                || self.raw.iter().any(|(parent, after)| {
+                    after.committed_entries() > previous.raw.get(parent).map_or(0, |before| before.committed_entries())
+                });
         }
         for before in &previous.listings {
             if !self.listings.iter().any(|after| after.extends(before))
@@ -713,14 +714,13 @@ impl DataUsageDurableProgress {
                 return false;
             }
         }
-        advanced |= self.listings.iter().any(|after| {
-            Some(after.physical.endpoint.as_str()) == active && !previous.listings.iter().any(|before| before.extends(after))
-        });
-        advanced |= self.compacted.iter().any(|after| {
-            Some(after.physical.endpoint.as_str()) == active && !previous.compacted.iter().any(|before| before.extends(after))
-        });
-
         advanced
+            || self.listings.iter().any(|after| {
+                Some(after.physical.endpoint.as_str()) == active && !previous.listings.iter().any(|before| before.extends(after))
+            })
+            || self.compacted.iter().any(|after| {
+                Some(after.physical.endpoint.as_str()) == active && !previous.compacted.iter().any(|before| before.extends(after))
+            })
     }
 }
 
@@ -1361,6 +1361,13 @@ impl DataUsageCache {
     }
 
     pub(crate) fn durable_scan_progress(&self) -> DataUsageDurableProgress {
+        let mut listings = Vec::new();
+        let mut compacted = Vec::new();
+        for directory in &self.info.scan_directory_work {
+            let (listing, aggregate) = directory.scheduling_progress(&self.info);
+            listings.extend(listing);
+            compacted.extend(aggregate);
+        }
         DataUsageDurableProgress {
             bucket: self.info.name.clone(),
             source: self.info.source,
@@ -1374,18 +1381,8 @@ impl DataUsageCache {
                 .filter_map(|(source, tree)| tree.frontier(&self.info).map(|last| (source.clone(), last.to_owned())))
                 .collect(),
             active_source: self.info.scan_directory_source.clone(),
-            listings: self
-                .info
-                .scan_directory_work
-                .iter()
-                .filter_map(|d| d.read_progress(&self.info))
-                .collect(),
-            compacted: self
-                .info
-                .scan_directory_work
-                .iter()
-                .filter_map(|d| d.progress(&self.info))
-                .collect(),
+            listings,
+            compacted,
             raw: self
                 .info
                 .scan_raw_enumeration_page_index

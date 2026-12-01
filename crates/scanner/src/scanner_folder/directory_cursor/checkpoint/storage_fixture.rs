@@ -109,4 +109,17 @@ async fn display_progress_measurement_metadata_keeps_version_one_checkpoint_comp
         recovered.is_bound_to(&info),
         "diagnostic metadata must not change the version-one coverage checksum"
     );
+    let (listing, compacted) = recovered.scheduling_progress(&info);
+    assert!(listing.is_some(), "valid receipt proves listing progress");
+    let compacted = compacted.expect("valid receipt proves compacted progress");
+    let (display, value, _) = recovered
+        .display_usage(&info)
+        .expect("same validated receipt provides display usage");
+    assert!(compacted.extends(&display) && display.extends(&compacted));
+    assert_eq!(value.objects, 2);
+
+    let mut damaged = recovered;
+    damaged.digest[0] ^= 1;
+    assert!(matches!(damaged.scheduling_progress(&info), (None, None)));
+    assert!(damaged.display_usage(&info).is_none());
 }
