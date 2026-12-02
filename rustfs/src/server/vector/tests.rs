@@ -120,6 +120,7 @@ async fn pre_readiness_dispatch_returns_service_unavailable() {
 #[tokio::test]
 #[serial_test::serial]
 async fn production_dispatch_routes_vector_requests_to_vector_gateway() {
+    use futures::FutureExt;
     use rustfs_gateway::{
         Limits, WireRequest,
         sig::{AmzDate, PayloadMode, SigV4Signer, SigningCredentials, SigningRequest, SigningScope},
@@ -209,8 +210,52 @@ async fn production_dispatch_routes_vector_requests_to_vector_gateway() {
         .extensions_mut()
         .insert(crate::app::storage_api::vector_usecase::RequestContext::fallback());
 
-    let response = VectorDispatch::new(s3, Ok(vector)).oneshot(request).await.unwrap();
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let vector = VectorGateway {
+        service: tower::util::FutureService::new(
+            async move {
+                wait.await.expect("Vector readiness released by test");
+                Ok(vector.service)
+            }
+            .shared(),
+        ),
+        server_ctx: vector.server_ctx,
+    };
+    let (release_s3, wait_s3) = tokio::sync::oneshot::channel::<()>();
+    let s3 = tower::util::FutureService::new(Box::pin(async move {
+        wait_s3.await.expect("S3 readiness released by test");
+        Ok(s3)
+    }));
+    let mut dispatch = VectorDispatch::new(s3, Ok(vector));
+    assert!(dispatch.ready().now_or_never().is_none(), "the dispatcher must preserve S3 backpressure");
+    release_s3.send(()).expect("S3 readiness is still pending");
+    let ready = dispatch
+        .ready()
+        .now_or_never()
+        .expect("the dispatcher follows S3 readiness")
+        .unwrap();
+    let mut vector_response = std::pin::pin!(ready.call(request));
+    assert!(futures::poll!(&mut vector_response).is_pending());
+    for (scope, path) in [("s3", "/ordinary-bucket/object"), ("s3tables", "/buckets")] {
+        let request = http::Request::builder()
+            .uri(path)
+            .header(http::header::AUTHORIZATION, signed_hint(scope))
+            .body(Full::new(bytes::Bytes::new()))
+            .unwrap();
+        let response = dispatch
+            .ready()
+            .now_or_never()
+            .expect("S3 and S3 Tables readiness is independent of Vector capacity")
+            .unwrap()
+            .call(request)
+            .now_or_never()
+            .expect("non-Vector requests reach the ready fallback")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{scope}");
+    }
+    release.send(()).expect("Vector request is still waiting");
+    let response = vector_response.await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/json");
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -247,7 +292,7 @@ async fn vector_assembly_error_fails_closed_without_blocking_ordinary_s3() {
             Ok::<_, crate::server::EdgeError>(response)
         }
     });
-    let mut dispatch = VectorDispatch::new(s3, Err(assembly_err));
+    let mut dispatch = VectorDispatch::<_>::new(s3, Err(assembly_err));
 
     let vector_req = http::Request::builder()
         .method(Method::POST)

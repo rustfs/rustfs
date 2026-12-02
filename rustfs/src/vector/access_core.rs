@@ -337,13 +337,13 @@ pub(crate) fn vector_conditions(
     Ok(base)
 }
 
-/// Apply this before any persisted policy write, including writes made by root.
+/// Every AWS principal in a Vector bucket Allow statement must name a caller explicitly, even on writes by root.
 pub(crate) fn validate_private_bucket_policy(policy: &BucketPolicy) -> Result<(), VectorAccessError> {
     policy.is_valid()?;
     if policy
         .statements
         .iter()
-        .any(|statement| statement.effect == Effect::Allow && statement.principal.has_wildcard())
+        .any(|statement| statement.effect == Effect::Allow && statement.principal.has_non_exact_aws_principal())
     {
         return Err(VectorAccessError::Denied);
     }

@@ -141,10 +141,9 @@ impl Principal {
         self.is_match("*") || self.is_match("")
     }
 
-    /// Returns `true` when the principal is public (`"*"` or `""`) or contains any
-    /// wildcard pattern (`*` or `?`) in its AWS principal set.
-    pub fn has_wildcard(&self) -> bool {
-        self.is_public() || self.aws.iter().any(|pattern| pattern.contains('*') || pattern.contains('?'))
+    /// Whether an AWS entry is empty or uses a wildcard in a name or ARN.
+    pub fn has_non_exact_aws_principal(&self) -> bool {
+        self.aws.iter().any(|entry| entry.is_empty() || entry.contains(['*', '?']))
     }
 }
 
@@ -278,10 +277,11 @@ mod test {
     #[test_case(r#"{"AWS": "?"}"#, true ; "question_mark")]
     #[test_case(r#"{"AWS": ["alice*"]}"#, true ; "prefix_wildcard")]
     #[test_case(r#"{"AWS": ["user-?"]}"#, true ; "single_char_pattern")]
+    #[test_case(r#"{"AWS": ["alice", "arn:aws:iam::123456789012:user/*"]}"#, true ; "mixed_exact_and_arn_pattern")]
     #[test_case(r#"{"AWS": ["alice"]}"#, false ; "exact_user")]
     #[test_case(r#"{"Service": "logging.s3.amazonaws.com"}"#, false ; "exact_service")]
-    fn test_principal_has_wildcard(json: &str, expected: bool) {
+    fn test_principal_has_non_exact_aws_principal(json: &str, expected: bool) {
         let principal: Principal = serde_json::from_str(json).expect("Should parse");
-        assert_eq!(principal.has_wildcard(), expected, "input: {json}");
+        assert_eq!(principal.has_non_exact_aws_principal(), expected, "input: {json}");
     }
 }

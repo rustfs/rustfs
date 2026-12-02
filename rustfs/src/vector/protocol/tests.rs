@@ -904,6 +904,7 @@ fn bucket_policy_size_is_validated_in_bytes() {
 #[test]
 fn untag_resource_validates_each_requested_key() {
     let route = Route::recognize(&Method::DELETE, "/tags/arn%3Aaws%3As3vectors%3Aus-east-1%3A%3Abucket%2Ftest-bucket").unwrap();
+    // The S3 Vectors model bounds each TagKey, but gives TagKeyList no maximum length.
     let query = (0..51).map(|idx| format!("tagKeys=k{idx}")).collect::<Vec<_>>().join("&");
     let Request::UntagResource(input) = route.parse(Some(&query), b"", REGION).unwrap() else {
         panic!("expected UntagResource")

@@ -17,6 +17,7 @@ use crate::vector::{
 use rustfs_gateway::{BoxFuture, Decision, MintedTraces, RegionSet, ServiceBuilder, SigService, SigV4Authenticator, decide_with};
 use rustfs_gateway_adapter::{IamCredentials, RootCredentials};
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use tower::{Service, ServiceExt};
 
 pub(crate) struct VectorAssembly {
     pub(crate) server_ctx: Arc<ServerContextSlot>,
@@ -39,30 +40,28 @@ pub(crate) enum VectorAssemblyError {
 }
 
 #[derive(Clone)]
-pub(crate) struct VectorGateway {
-    service: rustfs_gateway::S3Service,
+pub(crate) struct VectorGateway<G = rustfs_gateway::S3Service> {
+    service: G,
     server_ctx: Arc<ServerContextSlot>,
 }
 
-impl VectorGateway {
-    pub(crate) fn call<B>(
-        &self,
-        mut request: http::Request<B>,
-    ) -> impl Future<Output = http::Response<rustfs_gateway::Body>> + Send + 'static
+impl<G> VectorGateway<G> {
+    fn call<B>(self, mut request: http::Request<B>) -> impl Future<Output = http::Response<rustfs_gateway::Body>> + Send + 'static
     where
-        B: http_body::Body + Send + 'static,
-        B::Data: Send,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+        B: Send + 'static,
+        G: Service<http::Request<B>, Response = http::Response<rustfs_gateway::Body>, Error = std::convert::Infallible>
+            + Send
+            + 'static,
+        G::Future: Send,
     {
         let extensions = request.extensions_mut();
         extensions.remove::<rustfs_gateway_adapter::KeystoneEstablished>();
         extensions.remove::<super::gateway_stack::OwnedKeystoneIdentity>();
         let unsupported_identity = extensions.remove::<rustfs_keystone::KeystoneRequestIdentity>().is_some();
         attach_host_facts(extensions);
-        let mut service = self.service.clone();
-        let server_ctx = self.server_ctx.clone();
         async move {
-            if !server_ctx
+            if !self
+                .server_ctx
                 .installed_app_context()
                 .is_some_and(|context| context.iam().is_ready())
             {
@@ -76,7 +75,7 @@ impl VectorGateway {
             if unsupported_identity {
                 return unsupported_identity_response();
             }
-            match tower::Service::call(&mut service, request).await {
+            match self.service.oneshot(request).await {
                 Ok(response) => response,
                 Err(never) => match never {},
             }
@@ -212,14 +211,14 @@ where
 /// ordinary S3 service and its readiness/backpressure behavior. Assembly failures fail
 /// closed for Vector requests without preventing ordinary S3 startup.
 #[derive(Clone)]
-pub(crate) struct VectorDispatch<S> {
+pub(crate) struct VectorDispatch<S, G = rustfs_gateway::S3Service> {
     s3: S,
-    vector: Result<VectorGateway, Arc<VectorAssemblyError>>,
+    vector: Result<VectorGateway<G>, Arc<VectorAssemblyError>>,
     enabled: bool,
 }
 
-impl<S> VectorDispatch<S> {
-    pub(crate) fn new(s3: S, vector: Result<VectorGateway, VectorAssemblyError>) -> Self {
+impl<S, G> VectorDispatch<S, G> {
+    pub(crate) fn new(s3: S, vector: Result<VectorGateway<G>, VectorAssemblyError>) -> Self {
         let enabled = s3vectors_enabled_from_env();
         if let Err(err) = &vector {
             tracing::error!(
@@ -235,10 +234,15 @@ impl<S> VectorDispatch<S> {
     }
 }
 
-impl<S, B> tower::Service<http::Request<B>> for VectorDispatch<S>
+impl<S, G, B> Service<http::Request<B>> for VectorDispatch<S, G>
 where
-    S: tower::Service<http::Request<B>, Response = http::Response<super::http::EdgeBody>, Error = super::http::EdgeError>,
+    S: Service<http::Request<B>, Response = http::Response<super::http::EdgeBody>, Error = super::http::EdgeError>,
     S::Future: Send + 'static,
+    G: Service<http::Request<B>, Response = http::Response<rustfs_gateway::Body>, Error = std::convert::Infallible>
+        + Clone
+        + Send
+        + 'static,
+    G::Future: Send,
     B: http_body::Body<Data = bytes::Bytes> + Send + 'static,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
@@ -247,16 +251,7 @@ where
     type Future = VectorDispatchFuture<S::Future, Self::Response, Self::Error>;
 
     fn poll_ready(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
-        std::task::ready!(self.s3.poll_ready(context))?;
-        if self.enabled
-            && let Ok(vector) = &mut self.vector
-        {
-            match std::task::ready!(tower::Service::<http::Request<B>>::poll_ready(&mut vector.service, context)) {
-                Ok(()) => {}
-                Err(never) => match never {},
-            }
-        }
-        std::task::Poll::Ready(Ok(()))
+        self.s3.poll_ready(context)
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
@@ -278,7 +273,7 @@ where
                 };
             }
         };
-        let response = vector.call(request);
+        let response = vector.clone().call(request);
         VectorDispatchFuture::Vector {
             future: Box::pin(async move { Ok(response.await.map(super::http::EdgeBody::new)) }),
         }

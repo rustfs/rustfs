@@ -183,6 +183,7 @@ async fn vector_bpa_and_bucket_deny_cover_all_21_actions_including_owner_policy_
             json!({"AWS":[""]}),
             json!({"AWS":"?"}),
             json!({"AWS":"user-*"}),
+            json!({"AWS":["user", "arn:aws:iam::123456789012:user/*"]}),
         ] {
             let policy: BucketPolicy = serde_json::from_slice(
                 &serde_json::to_vec(&json!({
