@@ -78,6 +78,8 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const VECTOR_MAINTENANCE_MEMORY_UNIT_BYTES: u64 = 65_536;
 pub(crate) const VECTOR_MAINTENANCE_MAX_BATCH_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const VECTOR_MAINTENANCE_MAX_RETAINED_BATCHES: usize = 2;
+pub(crate) const ENV_S3VECTORS_MAINTENANCE_ENABLE: &str = "RUSTFS_S3VECTORS_MAINTENANCE_ENABLE";
+pub(crate) const ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT: &str = "RUSTFS_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT";
 
 #[derive(Clone, Debug)]
 pub(crate) struct VectorMaintenanceRuntimeConfig {
@@ -105,7 +107,7 @@ pub(crate) struct VectorMaintenanceRuntimeConfig {
 impl Default for VectorMaintenanceRuntimeConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             execution_account: String::new(),
             discovery_interval: Duration::from_secs(300),
             pass_admission_budget: Duration::from_secs(30),
@@ -133,6 +135,7 @@ impl VectorMaintenanceRuntimeConfig {
     pub(crate) fn from_server_config(config: &rustfs_config::server_config::Config) -> TableCatalogStoreResult<Self> {
         let mut runtime = Self::default();
         let Some(targets) = config.0.get(rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS) else {
+            runtime.validate()?;
             return Ok(runtime);
         };
         if targets.len() != 1 || !targets.contains_key(rustfs_config::DEFAULT_DELIMITER) {
@@ -162,9 +165,36 @@ impl VectorMaintenanceRuntimeConfig {
         Ok(runtime)
     }
 
+    /// Apply explicit process environment overrides (`RUSTFS_S3VECTORS_MAINTENANCE_ENABLE`
+    /// and `RUSTFS_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT`) on top of the server snapshot.
+    pub(crate) fn with_env_overrides(self) -> TableCatalogStoreResult<Self> {
+        let enable = std::env::var(ENV_S3VECTORS_MAINTENANCE_ENABLE).ok();
+        let account = std::env::var(ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT).ok();
+        self.apply_env_overrides(enable.as_deref(), account.as_deref())
+    }
+
+    pub(crate) fn apply_env_overrides(
+        mut self,
+        enable: Option<&str>,
+        execution_account: Option<&str>,
+    ) -> TableCatalogStoreResult<Self> {
+        if let Some(raw) = enable.map(str::trim).filter(|value| !value.is_empty()) {
+            self.enabled = match raw {
+                "off" | "false" | "0" => false,
+                "on" | "true" | "1" => true,
+                _ => return Err(vector_config_error("enable override must be off/false/0 or on/true/1")),
+            };
+        }
+        if let Some(account) = execution_account {
+            self.execution_account = account.to_owned();
+        }
+        self.validate()?;
+        Ok(self)
+    }
+
     pub(crate) fn validate(&self) -> TableCatalogStoreResult<()> {
         let account = &self.execution_account;
-        if (self.enabled || !account.is_empty())
+        if !account.is_empty()
             && (!rustfs_policy::auth::is_access_key_valid(account)
                 || account.len() > 65_536
                 || account.chars().any(char::is_control)
@@ -525,15 +555,23 @@ mod vector_tests {
     }
 
     #[test]
-    fn vector_runtime_is_disabled_by_default() {
+    fn vector_runtime_is_enabled_by_default_with_system_identity() {
         let config = VectorMaintenanceRuntimeConfig::from_server_config(&Config(HashMap::new())).unwrap();
-        assert!(!config.enabled);
+        assert!(config.enabled);
         assert!(config.execution_account.is_empty());
         assert_eq!(config.discovery_interval, std::time::Duration::from_secs(300));
         assert_eq!(config.memory_bytes.get(), 256 * 1024 * 1024);
         assert_eq!(config.compute_concurrency.get(), 1);
         assert_eq!(config.control_concurrency.get(), 1);
         config.validate().unwrap();
+
+        let disabled = config.clone().apply_env_overrides(Some("off"), None).unwrap();
+        assert!(!disabled.enabled);
+        assert!(disabled.execution_account.is_empty());
+
+        let custom = config.apply_env_overrides(Some("true"), Some("maintenance-user")).unwrap();
+        assert!(custom.enabled);
+        assert_eq!(custom.execution_account, "maintenance-user");
     }
 
     #[test]
@@ -541,16 +579,21 @@ mod vector_tests {
         for (target, values) in [
             ("other", vec![("enable", "off")]),
             ("_", vec![("enable", "true")]),
-            ("_", vec![("enable", "on")]),
             ("_", vec![("enable", "off"), ("enable", "off")]),
             ("_", vec![("comment", "unused")]),
             ("_", vec![("execution_account", "ab")]),
             ("_", vec![("execution_account", "abc,def")]),
             ("_", vec![("execution_account", "abc/def/")]),
             ("_", vec![("execution_account", "abc\ndef")]),
+            ("_", vec![("execution_account", "sys:vector-maintenance")]),
         ] {
             assert!(VectorMaintenanceRuntimeConfig::from_server_config(&server_config(target, &values)).is_err());
         }
+        let default_on = VectorMaintenanceRuntimeConfig::from_server_config(&server_config("_", &[("enable", "on")])).unwrap();
+        assert!(default_on.enabled);
+        assert!(default_on.execution_account.is_empty());
+        let explicit_off = VectorMaintenanceRuntimeConfig::from_server_config(&server_config("_", &[("enable", "off")])).unwrap();
+        assert!(!explicit_off.enabled);
         let config = VectorMaintenanceRuntimeConfig::from_server_config(&server_config(
             "_",
             &[("enable", "on"), ("execution_account", "maintenance-user")],

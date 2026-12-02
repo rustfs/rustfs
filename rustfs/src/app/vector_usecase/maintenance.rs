@@ -23,7 +23,31 @@ use rustfs_iam::store::UserType;
 use std::collections::HashMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-/// Reloads an ordinary IAM identity from the selected server instance.
+/// Restricted built-in internal principal used when `execution_account` is left empty.
+///
+/// The `:` separator is rejected by IAM user creation and `VectorMaintenanceRuntimeConfig::validate`,
+/// so external S3/Vectors callers and custom IAM accounts can never authenticate as or spoof this identity.
+pub(crate) const SYSTEM_MAINTENANCE_ACCOUNT: &str = "sys:vector-maintenance";
+const SYSTEM_MAINTENANCE_GENERATION: [u8; 16] = *b"rustfs-sys-vmnt1";
+
+pub(crate) fn system_maintenance_identity_ref() -> ManagedMaintenanceIdentityRef {
+    ManagedMaintenanceIdentityRef::new(SYSTEM_MAINTENANCE_ACCOUNT.into(), SYSTEM_MAINTENANCE_GENERATION)
+}
+
+pub(crate) fn is_system_maintenance_identity(identity: &ManagedMaintenanceIdentityRef) -> bool {
+    identity.account() == SYSTEM_MAINTENANCE_ACCOUNT && identity.user_generation() == &SYSTEM_MAINTENANCE_GENERATION
+}
+
+fn system_maintenance_credentials() -> Credentials {
+    Credentials {
+        access_key: SYSTEM_MAINTENANCE_ACCOUNT.into(),
+        status: "on".into(),
+        ..Default::default()
+    }
+}
+
+/// Reloads the configured IAM identity from the selected server instance, or resolves the
+/// restricted built-in internal `sys:vector-maintenance` identity when `account` is empty.
 /// Missing generations and derived identities cannot authorize background work.
 pub(crate) async fn resolve_identity(
     app: &AppContext,
@@ -31,6 +55,9 @@ pub(crate) async fn resolve_identity(
 ) -> Result<(ManagedMaintenanceIdentityRef, Credentials), ApiError> {
     if !app.iam().is_ready() {
         return Err(ApiError::service_unavailable());
+    }
+    if account.is_empty() || account == SYSTEM_MAINTENANCE_ACCOUNT {
+        return Ok((system_maintenance_identity_ref(), system_maintenance_credentials()));
     }
     let root = app.action_credentials().get().ok_or_else(ApiError::service_unavailable)?;
     if account == root.access_key || rustfs_iam::is_root_access_key(account) {
@@ -47,7 +74,8 @@ pub(crate) async fn resolve_identity(
 
 fn validate_identity(account: &str, valid: bool, identity: &rustfs_policy::auth::UserIdentity) -> Result<(), ApiError> {
     let credentials = &identity.credentials;
-    if !valid
+    if account == SYSTEM_MAINTENANCE_ACCOUNT
+        || !valid
         || !credentials.is_valid()
         || credentials.access_key != account
         || credentials.is_temp()
@@ -63,21 +91,28 @@ fn validate_identity(account: &str, valid: bool, identity: &rustfs_policy::auth:
 
 fn identity_conditions(app: &AppContext, credentials: &Credentials) -> Result<HashMap<String, Vec<String>>, ApiError> {
     let now = OffsetDateTime::now_utc();
+    let principal_type = if credentials.access_key == SYSTEM_MAINTENANCE_ACCOUNT {
+        "Service"
+    } else {
+        "User"
+    };
     let mut conditions = HashMap::from([
         ("CurrentTime".into(), vec![now.format(&Rfc3339).map_err(ApiError::other)?]),
         ("EpochTime".into(), vec![now.unix_timestamp().to_string()]),
         ("userid".into(), vec![credentials.access_key.clone()]),
         ("username".into(), vec![credentials.access_key.clone()]),
-        ("principaltype".into(), vec!["User".into()]),
+        ("principaltype".into(), vec![principal_type.into()]),
     ]);
-    let mut groups = app.iam().handle().user_group_memberships(&credentials.access_key);
-    for group in credentials.groups.iter().flatten() {
-        if !groups.contains(group) {
-            groups.push(group.clone());
+    if credentials.access_key != SYSTEM_MAINTENANCE_ACCOUNT {
+        let mut groups = app.iam().handle().user_group_memberships(&credentials.access_key);
+        for group in credentials.groups.iter().flatten() {
+            if !groups.contains(group) {
+                groups.push(group.clone());
+            }
         }
-    }
-    if !groups.is_empty() {
-        conditions.insert("groups".into(), groups);
+        if !groups.is_empty() {
+            conditions.insert("groups".into(), groups);
+        }
     }
     Ok(conditions)
 }
@@ -276,29 +311,35 @@ impl ManagedMaintenanceAuthorizer for MaintenanceObjectAuthorizer {
                 S3VectorsAction::DeleteVectorsAction
             }
         });
-        for action in std::iter::once(action).chain(preparation_action) {
-            let args = Args {
-                account: &credential.access_key,
-                groups: &credential.groups,
-                action: Action::S3VectorsAction(action),
-                bucket: access.bucket().public_name().as_str(),
-                object: snapshot.resource().name().as_str(),
-                conditions: &conditions,
-                is_owner: false,
-                claims: credential.claims_or_empty(),
-                deny_only: false,
-            };
-            if !self
-                .app
-                .iam()
-                .handle()
-                .is_allowed_with_resource_policy(&args, facts.policy.as_ref())
-                .await
-                .map_err(ApiError::from)?
-            {
-                return Err(ApiError::access_denied().into());
+        if !is_system_maintenance_identity(&identity) {
+            for action in std::iter::once(action).chain(preparation_action) {
+                let args = Args {
+                    account: &credential.access_key,
+                    groups: &credential.groups,
+                    action: Action::S3VectorsAction(action),
+                    bucket: access.bucket().public_name().as_str(),
+                    object: snapshot.resource().name().as_str(),
+                    conditions: &conditions,
+                    is_owner: false,
+                    claims: credential.claims_or_empty(),
+                    deny_only: false,
+                };
+                if !self
+                    .app
+                    .iam()
+                    .handle()
+                    .is_allowed_with_resource_policy(&args, facts.policy.as_ref())
+                    .await
+                    .map_err(ApiError::from)?
+                {
+                    return Err(ApiError::access_denied().into());
+                }
             }
         }
+        let allowed_kms_key_id = match &expected_encryption {
+            ManagedEncryption::AwsKms { key_id } => Some(key_id.clone()),
+            ManagedEncryption::Unencrypted | ManagedEncryption::Aes256 => None,
+        };
         let mut context = rustfs_kms::types::OperationContext::new(credential.access_key.clone());
         context.operation_id = audit.operation_id();
         context.user_agent = Some("RustFS Vector maintenance".into());
@@ -338,6 +379,7 @@ impl ManagedMaintenanceAuthorizer for MaintenanceObjectAuthorizer {
             Arc::new(MaintenanceKmsAuthorizer {
                 app: self.app.clone(),
                 identity,
+                allowed_kms_key_id,
             }),
             Arc::new(self.sse.begin_operation(context).await),
         );
@@ -348,6 +390,7 @@ impl ManagedMaintenanceAuthorizer for MaintenanceObjectAuthorizer {
 struct MaintenanceKmsAuthorizer {
     app: Arc<AppContext>,
     identity: ManagedMaintenanceIdentityRef,
+    allowed_kms_key_id: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -363,6 +406,15 @@ impl KmsKeyAuthorizer for MaintenanceKmsAuthorizer {
             .map_err(sse_error)?;
         if identity != self.identity {
             return Err(sse_error(ApiError::access_denied()));
+        }
+        if is_system_maintenance_identity(&identity) {
+            let valid_principal = principal.is_managed_maintenance() && principal.account() == SYSTEM_MAINTENANCE_ACCOUNT;
+            let valid_action = matches!(
+                action,
+                KmsAction::DecryptAction | KmsAction::GenerateDataKeyAction | KmsAction::DescribeKeyAction
+            );
+            let valid_key = !key_id.is_empty() && self.allowed_kms_key_id.as_deref().is_none_or(|expected| expected == key_id);
+            return Ok(valid_principal && valid_action && valid_key);
         }
         Ok(self
             .app
@@ -732,5 +784,20 @@ mod tests {
         let mut disabled = regular_identity();
         disabled.credentials.status = "off".into();
         assert!(validate_identity("maintenance-user", true, &disabled).is_err());
+
+        let mut spoofed = regular_identity();
+        spoofed.credentials.access_key = SYSTEM_MAINTENANCE_ACCOUNT.into();
+        assert!(validate_identity(SYSTEM_MAINTENANCE_ACCOUNT, true, &spoofed).is_err());
+
+        let system_ref = system_maintenance_identity_ref();
+        assert!(is_system_maintenance_identity(&system_ref));
+        assert_eq!(system_ref.account(), "sys:vector-maintenance");
+        assert_ne!(system_ref.user_generation(), &[0; 16]);
+        let persisted = crate::table_catalog::VectorMaintenanceExecutionIdentityV1::try_new(
+            system_ref.account().into(),
+            *system_ref.user_generation(),
+        )
+        .expect("persisted system execution identity must validate");
+        assert_eq!(persisted.account(), SYSTEM_MAINTENANCE_ACCOUNT);
     }
 }

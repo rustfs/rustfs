@@ -75,7 +75,7 @@ async fn admitted_runtime(
     cancellation: &CancellationToken,
 ) -> Result<Option<CatalogBackgroundTask>, VectorMaintenanceExecutionError> {
     let snapshot = app.server_config().get().unwrap_or_default();
-    let config = VectorMaintenanceRuntimeConfig::from_server_config(&snapshot)?;
+    let config = VectorMaintenanceRuntimeConfig::from_server_config(&snapshot)?.with_env_overrides()?;
     if !config.enabled {
         return Ok(None);
     }

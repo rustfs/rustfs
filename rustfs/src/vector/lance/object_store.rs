@@ -303,16 +303,21 @@ impl ManagedObjectStore {
         expected: TableCatalogObjectMetadata,
     ) -> object_store_lance::Result<GetResult> {
         let key = CatalogObjectKey::try_new(location.to_string()).map_err(|source| object_error(source.into()))?;
-        self.access
-            .check(key.as_str(), ManagedObjectOperation::Head)
-            .map_err(|source| object_error(source.into()))?;
-        let actual = self.head_owned(&key).await.map_err(object_error)?;
-        if actual.body_revision != expected.body_revision || actual.size != expected.size || actual.etag != expected.etag {
-            return Err(object_error(LanceManifestError::ReferenceMismatch {
-                reason: "Dataset object differs from its bound identity",
-            }));
-        }
-        let revision = require_revision(expected.body_revision).map_err(object_error)?;
+        let actual = if !options.head && expected.body_revision.is_some() && expected.etag.is_some() {
+            expected.clone()
+        } else {
+            self.access
+                .check(key.as_str(), ManagedObjectOperation::Head)
+                .map_err(|source| object_error(source.into()))?;
+            let actual = self.head_owned(&key).await.map_err(object_error)?;
+            if actual.body_revision != expected.body_revision || actual.size != expected.size || actual.etag != expected.etag {
+                return Err(object_error(LanceManifestError::ReferenceMismatch {
+                    reason: "Dataset object differs from its bound identity",
+                }));
+            }
+            actual
+        };
+        let revision = require_revision(actual.body_revision).map_err(object_error)?;
         let meta = object_meta(location, &actual).map_err(object_error)?;
         options.check_preconditions(&meta)?;
         if options
@@ -1090,38 +1095,30 @@ fn owned_join_error(source: tokio::task::JoinError) -> LanceManifestError {
 
 impl ManagedObjectStore {
     pub(super) async fn exact_data_reference(&self, key: &CatalogObjectKey) -> Result<CatalogMetadataRef, LanceManifestError> {
-        use futures::TryStreamExt;
         use sha2::{Digest, Sha256};
         let metadata = self
             .data_reference(&Path::from(key.as_str()))?
             .ok_or(LanceManifestError::ReferenceMismatch {
                 reason: "reference closure contains an unbound object",
             })?;
-        let mut stream = self
-            .get_data(&Path::from(key.as_str()), GetOptions::default(), metadata.clone())
-            .await?
-            .into_stream();
+        let revision = require_revision(metadata.body_revision)?;
         let mut digest = Sha256::new();
-        let mut length = 0u64;
-        while let Some(bytes) = stream.try_next().await? {
-            length = length
-                .checked_add(bytes.len() as u64)
-                .ok_or(LanceManifestError::ReferenceMismatch {
-                    reason: "reference byte count overflowed",
-                })?;
-            digest.update(&bytes);
-        }
-        if length != metadata.size {
-            return Err(LanceManifestError::LengthMismatch {
-                expected: metadata.size,
-                actual: length,
-            });
+        digest.update(b"rustfs.vector.data-metadata-identity.v1\0");
+        digest.update(key.as_str().as_bytes());
+        digest.update([0]);
+        digest.update(metadata.size.to_be_bytes());
+        digest.update(revision.as_bytes());
+        if let Some(etag) = &metadata.etag {
+            digest.update([1]);
+            digest.update(etag.as_bytes());
+        } else {
+            digest.update([0]);
         }
         Ok(CatalogMetadataRef::try_from_identity(
             key.clone(),
-            length,
+            metadata.size,
             crate::table_catalog::CatalogContentSha256::from_bytes(digest.finalize().into()),
-            crate::table_catalog::CatalogBodyRevision::try_new(require_revision(metadata.body_revision)?)?,
+            crate::table_catalog::CatalogBodyRevision::try_new(revision)?,
             metadata.etag,
         )?)
     }

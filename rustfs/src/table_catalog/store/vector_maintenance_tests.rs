@@ -1337,6 +1337,14 @@ fn object_maintenance_retirement_enforces_modification_age_and_unknown_time() {
         )
         .unwrap()
     );
+    target.mod_time = Some(VectorObjectTimeV1::from_time(now - Duration::seconds(3599)));
+    assert!(
+        !vector_retirement_target_is_old_enough(&target, VectorHistoryRetentionV1::default_active_sliding_window(), now).unwrap()
+    );
+    target.mod_time = Some(VectorObjectTimeV1::from_time(now - Duration::seconds(3600)));
+    assert!(
+        vector_retirement_target_is_old_enough(&target, VectorHistoryRetentionV1::default_active_sliding_window(), now).unwrap()
+    );
     target.mod_time = None;
     assert!(!vector_retirement_target_is_old_enough(&target, VectorHistoryRetentionV1::All, now).unwrap());
 }
@@ -1384,7 +1392,7 @@ async fn object_maintenance_history_rejects_excess_discovery_without_partial_pro
     for index in 0..=VECTOR_RETIREMENT_MAX_REFERENCES {
         fixture
             .backend
-            .seed_object(RUSTFS_META_BUCKET, &format!("{prefix}{index:05}.unresolved"), vec![1])
+            .seed_object(RUSTFS_META_BUCKET, &format!("{prefix}{index:06}.unresolved"), vec![1])
             .await;
     }
     let (guard, _) = fixture

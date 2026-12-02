@@ -571,7 +571,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             .maintenance
             .as_ref()
             .ok_or_else(|| TableCatalogStoreError::Unsupported("MaintenanceEnrollmentRequired".into()))?;
-        if binding.retirement_count >= 4096 {
+        if binding.retirement_count >= VECTOR_MAX_RETIREMENT_AUTHORIZATIONS {
             return Err(TableCatalogStoreError::Unavailable("CapacityExceeded: retirement chain is full".into()));
         }
         let evidence_object = self.maintenance_read_ref(&prepared.evidence_ref).await?;
@@ -1150,6 +1150,17 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         &self,
         guard: &VectorCatalogOperationGuard,
     ) -> TableCatalogStoreResult<Vec<CatalogCommittedVersion>> {
+        self.validate_vector_operation_guard(guard)?;
+        let scope_key = Arc::as_ptr(&guard.inner.retirement_validation_owner) as usize;
+        if let Some(scoped) = SCOPED_MAINTENANCE_HISTORIES
+            .get_or_init(Default::default)
+            .lock()
+            .get(&scope_key)
+            .cloned()
+        {
+            guard.check_held()?;
+            return Ok(scoped);
+        }
         let snapshot = self.read_vector_maintenance_resource_with_guard(guard).await?;
         let object = self.maintenance_read_ref(&snapshot.observed_object).await?;
         let entry = if snapshot.state == VectorMaintenanceResourceState::Active {
@@ -1168,9 +1179,255 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             ));
         };
         let logs = self.read_vector_maintenance_commit_logs_bounded(&entry).await?;
-        let result = vector_committed_history_versions(&entry, &logs)?;
+        let mut result = vector_committed_history_versions(&entry, &logs)?;
+        if let Some(binding) = &snapshot.maintenance {
+            self.visit_vector_retirements(&snapshot.resource, binding, |authorization| {
+                result.retain(|version| {
+                    !authorization.targets.iter().any(|target| {
+                        target.object_key == version.metadata().object_key().as_str()
+                            && Some(target.body_revision) == version.metadata().body_revision().map(|body| body.as_uuid())
+                    })
+                });
+                Ok(())
+            })
+            .await?;
+        }
         guard.check_held()?;
         Ok(result)
+    }
+
+    pub(crate) async fn with_vector_maintenance_history_scope<F, R>(
+        &self,
+        guard: &VectorCatalogOperationGuard,
+        versions: Vec<CatalogCommittedVersion>,
+        operation: F,
+    ) -> TableCatalogStoreResult<R>
+    where
+        F: std::future::Future<Output = R>,
+    {
+        self.validate_vector_operation_guard(guard)?;
+        let scope_key = Arc::as_ptr(&guard.inner.retirement_validation_owner) as usize;
+        struct ScopeReset(usize);
+        impl Drop for ScopeReset {
+            fn drop(&mut self) {
+                SCOPED_MAINTENANCE_HISTORIES
+                    .get_or_init(Default::default)
+                    .lock()
+                    .remove(&self.0);
+            }
+        }
+        {
+            let mut active = SCOPED_MAINTENANCE_HISTORIES.get_or_init(Default::default).lock();
+            if active.contains_key(&scope_key) {
+                return Err(maintenance_error("nested Vector maintenance history scope"));
+            }
+            active.insert(scope_key, versions);
+        }
+        let _reset = ScopeReset(scope_key);
+        let output = operation.await;
+        guard.check_held()?;
+        Ok(output)
+    }
+
+    pub(crate) async fn vector_object_metadata_with_guard(
+        &self,
+        guard: &VectorCatalogOperationGuard,
+        key: &CatalogObjectKey,
+    ) -> TableCatalogStoreResult<Option<TableCatalogObjectMetadata>> {
+        self.validate_vector_operation_guard(guard)?;
+        let resource = guard.resource_identity();
+        vector_retirement_object_prefix(resource, key.as_str())?;
+        let metadata = self
+            .backend
+            .object_metadata(resource.storage_bucket_id(), key.as_str())
+            .await?;
+        guard.check_held()?;
+        Ok(metadata)
+    }
+
+    pub(crate) async fn read_vector_prior_retired_history_refs_with_guard(
+        &self,
+        guard: &VectorCatalogOperationGuard,
+    ) -> TableCatalogStoreResult<Vec<CatalogMetadataRef>> {
+        self.validate_vector_operation_guard(guard)?;
+        let snapshot = self.read_vector_maintenance_resource_with_guard(guard).await?;
+        let Some(binding) = &snapshot.maintenance else {
+            return Ok(Vec::new());
+        };
+        let mut evidence_refs = Vec::new();
+        self.visit_vector_retirements(&snapshot.resource, binding, |authorization| {
+            evidence_refs.push(authorization.reference_evidence_ref.clone());
+            Ok(())
+        })
+        .await?;
+        let mut seen = BTreeSet::new();
+        let mut prior_refs = BTreeMap::new();
+        for evidence_record in evidence_refs {
+            if !seen.insert(evidence_record.object_key.clone()) {
+                continue;
+            }
+            let exact = CatalogMetadataRef::try_from(&evidence_record)?;
+            let object = self.maintenance_read_ref(&exact).await?;
+            let evidence = decode_vector_maintenance_record::<VectorRetirementEvidenceV1>(&object.data)?;
+            if evidence.resource.identity()? != snapshot.resource {
+                return Err(TableCatalogStoreError::Conflict("published retirement evidence resource changed".into()));
+            }
+            for item in &evidence.history_refs {
+                let parsed = CatalogMetadataRef::try_from(item)?;
+                if let Some(existing) = prior_refs.get(parsed.object_key().as_str()) {
+                    if existing != &parsed {
+                        return Err(TableCatalogStoreError::Conflict(
+                            "published retirement evidence has conflicting history references".into(),
+                        ));
+                    }
+                } else {
+                    prior_refs.insert(parsed.object_key().as_str().to_owned(), parsed);
+                }
+            }
+        }
+        guard.check_held()?;
+        Ok(prior_refs.into_values().collect())
+    }
+
+    pub(crate) async fn reclaim_expired_failed_vector_commit_logs_with_guard(
+        &self,
+        guard: &VectorCatalogOperationGuard,
+    ) -> TableCatalogStoreResult<usize> {
+        self.validate_vector_operation_guard(guard)?;
+        let snapshot = self.read_vector_maintenance_resource_with_guard(guard).await?;
+        let entry = self.read_vector_maintenance_entry_with_operation_guard(guard).await?;
+        let logs = self.read_vector_maintenance_commit_logs_bounded(&entry.entry).await?;
+        vector_committed_history_versions(&entry.entry, &logs)?;
+        let failed_logs: Vec<CommitLogEntry> = {
+            let history = TableCommitHistoryIndex::new(&entry.entry, logs.iter());
+            logs.iter()
+                .filter(|log| log.status == CommitLogStatus::Failed && !history.proves_committed(log))
+                .cloned()
+                .collect()
+        };
+        if failed_logs.is_empty() {
+            return Ok(0);
+        }
+        let resource = guard.resource_identity();
+        let jobs_prefix = format!("{}jobs/", self.paths.vector_maintenance_prefix(resource)?);
+        let page_limit = NonZeroUsize::new(64).ok_or_else(|| maintenance_error("invalid job page size"))?;
+        let mut after = None;
+        let mut protected_commit_ids = BTreeSet::new();
+        loop {
+            let page = self
+                .backend
+                .list_catalog_objects_page(self.catalog_bucket(), &jobs_prefix, after.as_deref(), page_limit)
+                .await?;
+            validate_maintenance_page(&page, &jobs_prefix, after.as_deref(), page_limit.get())?;
+            for item in page.objects {
+                after = Some(item.key.clone());
+                if !item.key.ends_with(".json") {
+                    continue;
+                }
+                let Some(stored) = self
+                    .backend
+                    .read_object_limited(self.catalog_bucket(), &item.key, VECTOR_MAINTENANCE_JOB_MAX_BYTES)
+                    .await?
+                else {
+                    continue;
+                };
+                let job = decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&stored.data)?;
+                for attempt in 1..=job.policy.max_attempts {
+                    for stage in ["ann-build", "reserve-fragments", "rewrite"] {
+                        if let Ok(stage_id) = vector_maintenance_stage_commit_id(*job.job_id(), attempt, stage) {
+                            protected_commit_ids.insert(stage_id.as_str().to_owned());
+                        }
+                    }
+                }
+                if let Some(source) = job.input().source()
+                    && *source.kind() == VectorMaintenanceSourceKind::CommitLog
+                {
+                    let source_obj = self
+                        .maintenance_read_ref(&CatalogMetadataRef::try_from(source.reference())?)
+                        .await?;
+                    let source_log: CommitLogEntry =
+                        serde_json::from_slice(&source_obj.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    protected_commit_ids.insert(source_log.commit_id);
+                }
+                if let Some(result_ref) = &job.result_ref {
+                    let result_obj = self.maintenance_read_ref(&CatalogMetadataRef::try_from(result_ref)?).await?;
+                    let result = decode_vector_maintenance_record::<VectorMaintenanceResultV1>(&result_obj.data)?;
+                    for stage in result.stages {
+                        protected_commit_ids.insert(stage.commit_id);
+                    }
+                }
+            }
+            if !page.is_truncated {
+                break;
+            }
+        }
+
+        let cutoff_seconds = if snapshot.state == VectorMaintenanceResourceState::Deleted {
+            TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS
+        } else {
+            VECTOR_EXPIRED_FAILED_COMMIT_RETENTION_SECONDS
+        };
+        let cutoff = OffsetDateTime::now_utc() - Duration::seconds(cutoff_seconds);
+        let mut reclaimed = 0usize;
+        for log in failed_logs {
+            if protected_commit_ids.contains(&log.commit_id) {
+                continue;
+            }
+            let path = self
+                .paths
+                .commit_log_entry_path(&entry.entry.table_bucket, &entry.entry.table_id, &log.commit_id);
+            let Some(metadata) = self.backend.object_metadata(self.catalog_bucket(), &path).await? else {
+                continue;
+            };
+            if !metadata.mod_time.is_some_and(|mod_time| mod_time <= cutoff) {
+                continue;
+            }
+            if let Some(idem_key) = &log.idempotency_key {
+                let idem_path =
+                    self.paths
+                        .commit_idempotency_entry_path(&entry.entry.table_bucket, &entry.entry.table_id, idem_key);
+                let idem_lock = self.backend.acquire_write_lock(self.catalog_bucket(), &idem_path).await?;
+                let mut idem_fence = guard.inner.fence.clone();
+                idem_fence.extend_signals([idem_lock.lock_lost_signal()]);
+                if let Some(idem_obj) = self
+                    .backend
+                    .read_object_unlocked_limited(self.catalog_bucket(), &idem_path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
+                    .await?
+                {
+                    let idem_log: CommitLogEntry =
+                        serde_json::from_slice(&idem_obj.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    if idem_log.commit_id == log.commit_id && idem_log.status == CommitLogStatus::Failed {
+                        self.backend
+                            .delete_object_unlocked_fenced(
+                                self.catalog_bucket(),
+                                &idem_path,
+                                idem_lock.write_commit_guards(),
+                                &idem_fence,
+                            )
+                            .await?;
+                    }
+                }
+            }
+            let lock = self.backend.acquire_write_lock(self.catalog_bucket(), &path).await?;
+            let mut fence = guard.inner.fence.clone();
+            fence.extend_signals([lock.lock_lost_signal()]);
+            if let Some(current_obj) = self
+                .backend
+                .read_object_unlocked_limited(self.catalog_bucket(), &path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
+                .await?
+            {
+                let current_log: CommitLogEntry =
+                    serde_json::from_slice(&current_obj.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                if current_log == log && current_log.status == CommitLogStatus::Failed {
+                    self.backend
+                        .delete_object_unlocked_fenced(self.catalog_bucket(), &path, lock.write_commit_guards(), &fence)
+                        .await?;
+                    reclaimed += 1;
+                }
+            }
+            guard.check_held()?;
+        }
+        Ok(reclaimed)
     }
     /// LIST discovers candidates; exact metadata reads bind each returned body identity.
     pub(crate) async fn list_vector_maintenance_object_candidates(
@@ -2960,6 +3217,9 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
 mod job_recovery;
 pub(crate) use job_recovery::{VectorMaintenanceRecoveryOperation, VectorMaintenanceRecoveryOwner};
 
+static SCOPED_MAINTENANCE_HISTORIES: std::sync::OnceLock<parking_lot::Mutex<BTreeMap<usize, Vec<CatalogCommittedVersion>>>> =
+    std::sync::OnceLock::new();
+
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     /// GC proof limits apply only to maintenance readers; an incomplete history is never returned.
     async fn read_vector_maintenance_commit_logs_bounded(
@@ -3003,26 +3263,27 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 bytes = bytes
                     .checked_add(overhead)
                     .ok_or_else(|| maintenance_error("history accounting overflow"))?;
-                let remaining = VECTOR_MAINTENANCE_RECORD_MAX_BYTES
+                let remaining = VECTOR_MAINTENANCE_HISTORY_MAX_BYTES
                     .checked_sub(bytes)
                     .filter(|value| *value > 0)
                     .ok_or_else(|| TableCatalogStoreError::Unavailable("CapacityExceeded: maintenance history bytes".into()))?;
+                let per_record_limit = remaining.min(VECTOR_MAINTENANCE_RECORD_MAX_BYTES);
                 let metadata = self
                     .backend
                     .object_metadata(self.catalog_bucket(), &item.key)
                     .await?
                     .ok_or_else(|| TableCatalogStoreError::NotFound("discovered maintenance commit".into()))?;
-                if metadata.size > remaining as u64 {
+                if metadata.size > per_record_limit as u64 {
                     return Err(TableCatalogStoreError::Unavailable("CapacityExceeded: maintenance history bytes".into()));
                 }
                 let object = self
                     .backend
-                    .read_object_limited(self.catalog_bucket(), &item.key, remaining)
+                    .read_object_limited(self.catalog_bucket(), &item.key, per_record_limit)
                     .await?
                     .ok_or_else(|| TableCatalogStoreError::NotFound("discovered maintenance commit".into()))?;
                 bytes = bytes
                     .checked_add(object.data.len())
-                    .filter(|value| *value <= VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
+                    .filter(|value| *value <= VECTOR_MAINTENANCE_HISTORY_MAX_BYTES)
                     .ok_or_else(|| TableCatalogStoreError::Unavailable("CapacityExceeded: maintenance history bytes".into()))?;
                 let log: CommitLogEntry = serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
                 object::validate_commit_log_entry_object(&self.paths, &item.key, &entry.table_bucket, &entry.table_id, &log)?;

@@ -915,7 +915,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         let prefix = self.paths.vector_maintenance_prefix(resource)?;
         let mut next = binding.retirement_tip.clone();
         let mut seen = BTreeSet::new();
-        let mut chain = Vec::with_capacity(usize::try_from(binding.retirement_count).unwrap_or(0).min(1024));
+        let mut chain = Vec::with_capacity(usize::try_from(binding.retirement_count).unwrap_or(0).min(4096));
         for _ in 0..binding.retirement_count {
             let reference = next
                 .take()

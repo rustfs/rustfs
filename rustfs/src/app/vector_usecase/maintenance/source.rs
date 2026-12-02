@@ -268,6 +268,9 @@ impl MaintenanceSource {
         if current.user_generation() != expected.user_generation() {
             return Err(authorization_error(ApiError::access_denied()));
         }
+        if is_system_maintenance_identity(&current) {
+            return Ok(());
+        }
         let mut conditions = identity_conditions(&self.app, &credential).map_err(authorization_error)?;
         conditions.insert("RequestedRegion".into(), vec![bucket.region().into()]);
         for (key, value) in facts.tags {

@@ -274,7 +274,8 @@ impl ManagedManifestObjects for ManagedLanceObjects {
                 objects,
                 key,
                 upload,
-                state: Arc::new(tokio::sync::Mutex::new(ManagedObjectMultipartState::default())),
+                state: Arc::new(parking_lot::Mutex::new(ManagedObjectMultipartState::default())),
+                lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             }) as Arc<dyn ManagedDatasetMultipart>)
         })
         .await
@@ -522,16 +523,28 @@ struct ManagedObjectMultipartSession {
     objects: ManagedLanceObjects,
     key: CatalogObjectKey,
     upload: Arc<ManagedMultipartUpload>,
-    state: Arc<tokio::sync::Mutex<ManagedObjectMultipartState>>,
+    state: Arc<parking_lot::Mutex<ManagedObjectMultipartState>>,
+    lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
 struct ManagedObjectMultipartState {
-    // An absent receipt retains the identity of an interrupted or failed part.
-    parts: BTreeMap<u16, Option<(CompletePart, u64)>>,
+    parts: BTreeMap<u16, (CompletePart, u64)>,
+    in_flight: std::collections::BTreeSet<u16>,
     completing: Option<u16>,
     completed: Option<TableCatalogObjectMetadata>,
     aborted: bool,
+}
+
+struct MultipartInFlightGuard {
+    state: Arc<parking_lot::Mutex<ManagedObjectMultipartState>>,
+    part_number: u16,
+}
+
+impl Drop for MultipartInFlightGuard {
+    fn drop(&mut self) {
+        self.state.lock().in_flight.remove(&self.part_number);
+    }
 }
 
 impl ManagedObjectMultipartSession {
@@ -541,30 +554,40 @@ impl ManagedObjectMultipartSession {
 
     async fn complete_owned(&self, expected_parts: u16) -> Result<TableCatalogObjectMetadata, LanceManifestError> {
         self.objects.check_access(self.objects.context.access())?;
-        let mut state = self.state.lock().await;
-        if expected_parts == 0 || state.aborted || state.completing.is_some_and(|count| count != expected_parts) {
-            return Err(Self::invalid("multipart completion differs from its admitted upload"));
-        }
-        if state.parts.len() != usize::from(expected_parts) {
-            return Err(Self::invalid("multipart completion requires every part in 1..N"));
-        }
-        let mut total = 0_u64;
-        let mut receipts = Vec::with_capacity(usize::from(expected_parts));
-        for number in 1..=expected_parts {
-            let (receipt, size) = state
-                .parts
-                .get(&number)
-                .and_then(Option::as_ref)
-                .ok_or_else(|| Self::invalid("multipart completion is missing an accepted part receipt"))?;
-            if receipt.part_num != usize::from(number) || receipt.etag.as_ref().is_none_or(String::is_empty) {
-                return Err(Self::invalid("multipart receipt does not identify its accepted part"));
+        let _lifecycle_guard = self.lifecycle_lock.lock().await;
+        let (receipts, total, completed) = {
+            let mut state = self.state.lock();
+            if expected_parts == 0
+                || state.aborted
+                || !state.in_flight.is_empty()
+                || state.completing.is_some_and(|count| count != expected_parts)
+            {
+                return Err(Self::invalid("multipart completion differs from its admitted upload"));
             }
-            total = total
-                .checked_add(*size)
-                .ok_or_else(|| Self::invalid("multipart byte count overflow"))?;
-            receipts.push(receipt.clone());
-        }
-        if let Some(completed) = &state.completed {
+            if state.parts.len() != usize::from(expected_parts) {
+                return Err(Self::invalid("multipart completion requires every part in 1..N"));
+            }
+            let mut total = 0_u64;
+            let mut receipts = Vec::with_capacity(usize::from(expected_parts));
+            for number in 1..=expected_parts {
+                let (receipt, size) = state
+                    .parts
+                    .get(&number)
+                    .ok_or_else(|| Self::invalid("multipart completion is missing an accepted part receipt"))?;
+                if receipt.part_num != usize::from(number) || receipt.etag.as_ref().is_none_or(String::is_empty) {
+                    return Err(Self::invalid("multipart receipt does not identify its accepted part"));
+                }
+                total = total
+                    .checked_add(*size)
+                    .ok_or_else(|| Self::invalid("multipart byte count overflow"))?;
+                receipts.push(receipt.clone());
+            }
+            if state.completed.is_none() {
+                state.completing = Some(expected_parts);
+            }
+            (receipts, total, state.completed.clone())
+        };
+        if let Some(completed) = &completed {
             let revision = completed
                 .body_revision
                 .filter(|revision| !revision.is_nil())
@@ -584,7 +607,6 @@ impl ManagedObjectMultipartSession {
             self.objects.check_access(self.objects.context.access())?;
             return Ok(metadata);
         }
-        state.completing = Some(expected_parts);
         let info = self
             .objects
             .usecase
@@ -595,23 +617,26 @@ impl ManagedObjectMultipartSession {
         if metadata.size != total || metadata.body_revision.is_none() {
             return Err(Self::invalid("completed multipart metadata differs from its accepted parts"));
         }
-        state.completed = Some(metadata.clone());
+        self.state.lock().completed = Some(metadata.clone());
         self.objects.check_access(self.objects.context.access())?;
         Ok(metadata)
     }
 
     async fn abort_owned(&self) -> Result<(), LanceManifestError> {
         self.objects.check_access(self.objects.context.access())?;
-        let mut state = self.state.lock().await;
-        if state.aborted || state.completed.is_some() {
-            return Ok(());
+        let _lifecycle_guard = self.lifecycle_lock.lock().await;
+        {
+            let state = self.state.lock();
+            if state.aborted || state.completed.is_some() {
+                return Ok(());
+            }
         }
         self.objects
             .usecase
             .managed_abort_multipart_upload(&self.upload)
             .await
             .map_err(|error| ManagedLanceObjects::error("abort Managed Dataset multipart", self.key.as_str(), error))?;
-        state.aborted = true;
+        self.state.lock().aborted = true;
         self.objects.check_access(self.objects.context.access())
     }
 }
@@ -629,12 +654,28 @@ impl ManagedDatasetMultipart for ManagedObjectMultipartSession {
         if measured != Some(size) {
             return Err(Self::invalid("multipart part byte count differs from its declared length"));
         }
-        let mut state = self.state.lock().await;
-        if state.aborted || state.completing.is_some() || state.parts.contains_key(&part_number) {
-            return Err(Self::invalid("multipart part is duplicated or the upload is sealed"));
-        }
-        state.parts.insert(part_number, None);
-        // UploadPart keeps the application's native cancellation semantics.
+        let _in_flight = {
+            let mut state = self.state.lock();
+            if state.aborted || state.completing.is_some() || state.completed.is_some() {
+                return Err(Self::invalid("multipart upload is sealed"));
+            }
+            if state.in_flight.contains(&part_number) {
+                return Err(Self::invalid("multipart part is already in flight"));
+            }
+            if state
+                .parts
+                .get(&part_number)
+                .is_some_and(|(_, existing_size)| *existing_size != size)
+            {
+                return Err(Self::invalid("multipart part retry changed its declared length"));
+            }
+            state.in_flight.insert(part_number);
+            MultipartInFlightGuard {
+                state: Arc::clone(&self.state),
+                part_number,
+            }
+        };
+        // UploadPart runs concurrently across distinct part numbers without holding the session mutex.
         let receipt = self
             .objects
             .usecase
@@ -644,7 +685,13 @@ impl ManagedDatasetMultipart for ManagedObjectMultipartSession {
         if receipt.part_num != usize::from(part_number) || receipt.etag.as_ref().is_none_or(String::is_empty) {
             return Err(Self::invalid("multipart response has no exact part receipt"));
         }
-        state.parts.insert(part_number, Some((receipt, size)));
+        {
+            let mut state = self.state.lock();
+            if state.aborted || state.completing.is_some() || state.completed.is_some() {
+                return Err(Self::invalid("multipart upload was sealed before part receipt was recorded"));
+            }
+            state.parts.insert(part_number, (receipt, size));
+        }
         self.objects.check_access(self.objects.context.access())
     }
 

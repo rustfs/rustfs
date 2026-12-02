@@ -340,6 +340,7 @@ impl MaintenanceExecutor {
                 Arc::new(MaintenanceKmsAuthorizer {
                     app: self.app.clone(),
                     identity,
+                    allowed_kms_key_id: None,
                 }),
                 Arc::new(runtime.begin_operation(operation).await),
             );

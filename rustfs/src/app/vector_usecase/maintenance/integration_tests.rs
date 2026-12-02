@@ -865,3 +865,183 @@ fn vector_maintenance_deleted_discovery_refreshes_enrolled_intent_before_recover
         assert_eq!(bytes.data, read.data);
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn vector_system_maintenance_executes_active_dual_gate_history_gc() {
+    use crate::app::storage_api::object_usecase::StorageObjectOptions;
+    use crate::app::storage_api::object_usecase::contract::object::ObjectOperations;
+    use crate::app::storage_api::vector_usecase::StorageError;
+    use std::num::{NonZeroU16, NonZeroUsize};
+    use time::{Duration, OffsetDateTime};
+
+    run_large_stack_test("vector-system-active-dual-gate-gc", || async {
+        let (fixture, _, catalog, initial, _) = fixture().await;
+        let identity = initial.head().resource_identity().clone();
+        let bucket = identity.vector_bucket().unwrap().clone();
+        let public_name = bucket.public_name().as_str();
+        for index in 0..18 {
+            fixture
+                .execute(Request::PutVectors(
+                    serde_json::from_value(json!({
+                        "vectorBucketName": public_name,
+                        "indexName": "maintenance.index",
+                        "vectors": [{"key": format!("sys-key-{index}"), "data": {"float32": [1.0, 2.0]}}]
+                    }))
+                    .unwrap(),
+                ))
+                .await
+                .unwrap();
+        }
+
+        let (sys_identity, _) = resolve_identity(&fixture.app, "").await.unwrap();
+        assert_eq!(sys_identity.account(), SYSTEM_MAINTENANCE_ACCOUNT);
+        let source = Arc::new(source::MaintenanceSource {
+            app: fixture.app.clone(),
+            backend: Backend::new_with_managed_candidate_reader(
+                fixture.app.object_store(),
+                Arc::new(super::super::dataset::CandidateReader::default()),
+            ),
+            identity: VectorMaintenanceExecutionIdentityV1::try_new(
+                sys_identity.account().into(),
+                *sys_identity.user_generation(),
+            )
+            .unwrap(),
+            policy: VectorMaintenancePolicyV1::try_new(900, 60, 3, 5, 300).unwrap(),
+            gc_scan: parking_lot::Mutex::new(None),
+        });
+        let sys_executor = Arc::new(MaintenanceExecutor::new(
+            fixture.app.clone(),
+            sys_identity,
+            fixture.service.limits,
+            source,
+        ));
+
+        let (guard, current) = catalog
+            .begin_vector_operation(&bucket, initial.head().namespace(), initial.head().name())
+            .await
+            .unwrap();
+        drop(guard);
+        sys_executor
+            .prepare(
+                catalog.clone(),
+                VectorMaintenancePreparationAction::EnrollCurrent {
+                    commit_id: vector_maintenance_enroll_commit_id(
+                        &identity,
+                        &VectorMaintenanceHeadV1::from_entry(&current).unwrap(),
+                    )
+                    .unwrap(),
+                    expected: Box::new(current),
+                },
+                fresh_control(),
+            )
+            .await
+            .expect("built-in sys:vector-maintenance must authorize index enrollment");
+
+        let enrolled = catalog
+            .read_vector_maintenance_resource(&identity, initial.head().namespace(), initial.head().name())
+            .await
+            .unwrap();
+        let guard = catalog.begin_vector_maintenance_resource_operation(&enrolled).await.unwrap();
+        let history = catalog.read_vector_maintenance_history_with_guard(&guard).await.unwrap();
+        assert!(history.len() > 18, "fixture must exceed the 16-version count gate");
+        let oldest_manifest = history.last().unwrap().metadata().object_key().as_str().to_owned();
+        let young_old_gen_manifest = history[history.len() - 2].metadata().object_key().as_str().to_owned();
+        drop(guard);
+
+        // Backdate only the very oldest manifest beyond 3,600s while keeping the second-oldest young.
+        let native = fixture.app.object_store();
+        let expired_time = OffsetDateTime::now_utc() - Duration::seconds(7200);
+        let mut info = native
+            .get_object_info(identity.storage_bucket_id(), &oldest_manifest, &StorageObjectOptions::default())
+            .await
+            .unwrap();
+        info.metadata_only = true;
+        info.mod_time = Some(expired_time);
+        native
+            .copy_object(
+                identity.storage_bucket_id(),
+                &oldest_manifest,
+                identity.storage_bucket_id(),
+                &oldest_manifest,
+                &mut info,
+                &StorageObjectOptions::default(),
+                &StorageObjectOptions {
+                    mod_time: Some(expired_time),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let resource =
+            VectorMaintenanceResourceV1::try_new(&identity, initial.head().namespace(), initial.head().name()).unwrap();
+        let expected_head = enrolled.head().unwrap().clone();
+        for _ in 0..4 {
+            sys_executor
+                .prepare(
+                    catalog.clone(),
+                    VectorMaintenancePreparationAction::PrepareGc {
+                        resource: resource.clone(),
+                        kind: VectorMaintenanceKind::HistoryGc,
+                        expected_head: Box::new(expected_head.clone()),
+                    },
+                    fresh_control(),
+                )
+                .await
+                .unwrap();
+            let budget = VectorMaintenanceDiscoveryBudget::new(
+                CancellationToken::new(),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                NonZeroUsize::new(64).unwrap(),
+            );
+            let (jobs, _) = catalog
+                .list_vector_maintenance_jobs(&identity, None, NonZeroU16::new(64).unwrap(), &budget)
+                .await
+                .unwrap()
+                .into_parts();
+            for job in jobs
+                .into_iter()
+                .filter(|job| *job.job().state() == VectorMaintenanceJobState::Queued)
+            {
+                let outcome = execute_vector_maintenance_job(
+                    catalog.as_ref().clone(),
+                    resource.clone(),
+                    *job.job().job_id(),
+                    VectorMaintenanceWorker::try_new(
+                        "sys-history-gc".into(),
+                        uuid::Uuid::new_v4(),
+                        sys_executor.source.identity.clone(),
+                    )
+                    .unwrap(),
+                    VectorMaintenanceExecutionContext {
+                        identity: sys_executor.source.identity.clone(),
+                        source: sys_executor.source.clone(),
+                        executor: sys_executor.clone(),
+                    },
+                    fresh_control(),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(
+                    outcome,
+                    VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)
+                ));
+            }
+        }
+
+        assert!(matches!(
+            native
+                .get_object_info(identity.storage_bucket_id(), &oldest_manifest, &StorageObjectOptions::default())
+                .await,
+            Err(StorageError::ObjectNotFound(_, _))
+        ));
+        assert!(
+            native
+                .get_object_info(identity.storage_bucket_id(), &young_old_gen_manifest, &StorageObjectOptions::default(),)
+                .await
+                .is_ok(),
+            "versions younger than 3,600s must stay protected even outside the latest 16 versions"
+        );
+    });
+}

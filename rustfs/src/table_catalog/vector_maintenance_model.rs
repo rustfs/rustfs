@@ -18,10 +18,15 @@ use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 pub(crate) const VECTOR_MAINTENANCE_JOB_MAX_BYTES: usize = 65_536;
-pub(crate) const VECTOR_MAINTENANCE_RECORD_MAX_BYTES: usize = 4_194_304;
+pub(crate) const VECTOR_MAINTENANCE_RECORD_MAX_BYTES: usize = 16_777_216;
+pub(crate) const VECTOR_MAINTENANCE_HISTORY_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const VECTOR_RETIREMENT_PROGRESS_MAX_BYTES: usize = 262_144;
 pub(crate) const VECTOR_RETIREMENT_MAX_TARGETS: usize = 256;
-pub(crate) const VECTOR_RETIREMENT_MAX_REFERENCES: usize = 4096;
+pub(crate) const VECTOR_RETIREMENT_MAX_REFERENCES: usize = 65_536;
+pub(crate) const VECTOR_MAX_RETIREMENT_AUTHORIZATIONS: u32 = 65_536;
+pub(crate) const VECTOR_ACTIVE_HISTORY_MIN_RETAINED_VERSIONS: u32 = 16;
+pub(crate) const VECTOR_ACTIVE_HISTORY_MIN_AGE_SECONDS: u64 = 3600;
+pub(crate) const VECTOR_EXPIRED_FAILED_COMMIT_RETENTION_SECONDS: i64 = 3600;
 /// Query sessions expire within fifteen minutes; retain their immutable objects for an hour.
 pub(crate) const VECTOR_QUERY_RESULTS_RETENTION_SECONDS: i64 = 3600;
 
@@ -502,6 +507,15 @@ pub(crate) enum VectorHistoryRetentionV1 {
     Last { count: u32, min_age_seconds: u64 },
 }
 
+impl VectorHistoryRetentionV1 {
+    pub(crate) const fn default_active_sliding_window() -> Self {
+        Self::Last {
+            count: VECTOR_ACTIVE_HISTORY_MIN_RETAINED_VERSIONS,
+            min_age_seconds: VECTOR_ACTIVE_HISTORY_MIN_AGE_SECONDS,
+        }
+    }
+}
+
 maintenance_record! { VectorRetirementEvidenceV1 {
     version: u16,
     resource: VectorMaintenanceResourceV1,
@@ -769,7 +783,9 @@ impl VectorMaintenancePolicyV1 {
 impl VectorMaintenanceRecord for VectorMaintenanceBindingV1 {
     fn validate(&self) -> TableCatalogStoreResult<()> {
         ensure(
-            self.version == 1 && self.retirement_count <= 4096 && (self.retirement_count == 0) == self.retirement_tip.is_none(),
+            self.version == 1
+                && self.retirement_count <= VECTOR_MAX_RETIREMENT_AUTHORIZATIONS
+                && (self.retirement_count == 0) == self.retirement_tip.is_none(),
             "invalid maintenance binding",
         )?;
         if let Some(value) = &self.retirement_tip {
@@ -1309,15 +1325,20 @@ impl VectorMaintenanceRecord for VectorRetirementEvidenceV1 {
             reference(value)?;
         }
         ensure(
-            self.history_refs.len() + self.protected_refs.len() + self.unresolved_refs.len() <= VECTOR_RETIREMENT_MAX_REFERENCES,
+            self.history_refs
+                .len()
+                .saturating_add(self.protected_refs.len())
+                .saturating_add(self.unresolved_refs.len())
+                <= VECTOR_RETIREMENT_MAX_REFERENCES.saturating_mul(2),
             "retirement evidence exceeds reference limit",
         )?;
         for values in [&self.history_refs, &self.protected_refs, &self.unresolved_refs] {
             references(values, VECTOR_RETIREMENT_MAX_REFERENCES)?;
         }
         if let VectorHistoryRetentionV1::Last { count, min_age_seconds } = self.retention {
+            let max_count = u32::try_from(VECTOR_RETIREMENT_MAX_REFERENCES).unwrap_or(u32::MAX);
             ensure(
-                (1..=4096).contains(&count) && (900..=31536000).contains(&min_age_seconds),
+                (1..=max_count).contains(&count) && (900..=31536000).contains(&min_age_seconds),
                 "invalid Vector history retention",
             )?;
         }

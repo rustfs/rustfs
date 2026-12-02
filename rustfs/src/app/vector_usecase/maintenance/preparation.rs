@@ -169,10 +169,6 @@ impl MaintenanceExecutor {
         if snapshot.head() != Some(&expected_head) {
             return Err(TableCatalogStoreError::Conflict("GC input changed before preparation".into()).into());
         }
-        // The default retention policy protects every committed Active Index version.
-        if kind == VectorMaintenanceKind::HistoryGc && snapshot.state() == VectorMaintenanceResourceState::Active {
-            return Ok(());
-        }
         let guard = catalog.begin_vector_maintenance_resource_operation(&snapshot).await?;
         let (bound, adapter) = self
             .preparation_adapter(
@@ -185,7 +181,17 @@ impl MaintenanceExecutor {
             .await?;
         // Account for both exact references and map keys while constructing the bounded proof.
         let _proof_memory = control.reserve_memory(64 * 1024 * 1024)?;
+        bound.reclaim_expired_failed_vector_commit_logs_with_guard(&guard).await?;
+
+        let retention = if snapshot.state() == VectorMaintenanceResourceState::Active && kind == VectorMaintenanceKind::HistoryGc
+        {
+            VectorHistoryRetentionV1::default_active_sliding_window()
+        } else {
+            VectorHistoryRetentionV1::All
+        };
+        let now = OffsetDateTime::now_utc();
         let mut history_refs = BTreeMap::new();
+        let mut protected_map = BTreeMap::new();
         let mut unresolved_refs = BTreeMap::new();
         let retained_evidence = if snapshot.state() == VectorMaintenanceResourceState::Deleted {
             bound.read_vector_deleted_retirement_evidence_with_guard(&guard).await?
@@ -208,16 +214,101 @@ impl MaintenanceExecutor {
             }
         } else {
             let history = bound.read_vector_maintenance_history_with_guard(&guard).await?;
+            let prior_retired = bound.read_vector_prior_retired_history_refs_with_guard(&guard).await?;
             let candidates = bound.read_vector_maintenance_candidate_roots_with_guard(&guard).await?;
-            if let Some(version) = history.first() {
-                for reference in adapter
-                    .collect_references(version.metadata(), version.format_descriptor())
-                    .await
-                    .map_err(maintenance_execution_error)?
-                {
-                    history_refs.insert(reference.object_key().as_str().to_owned(), reference);
+
+            if snapshot.state() == VectorMaintenanceResourceState::Active && kind == VectorMaintenanceKind::HistoryGc {
+                let min_keep = usize::try_from(VECTOR_ACTIVE_HISTORY_MIN_RETAINED_VERSIONS).unwrap_or(16);
+                let age_seconds = i64::try_from(VECTOR_ACTIVE_HISTORY_MIN_AGE_SECONDS).unwrap_or(3600);
+                let cutoff = now - time::Duration::seconds(age_seconds);
+                let mut retained_versions = Vec::new();
+                let mut expired_versions = Vec::new();
+                for (index, version) in history.into_iter().enumerate() {
+                    if index < min_keep {
+                        retained_versions.push(version);
+                        continue;
+                    }
+                    let metadata = bound
+                        .vector_object_metadata_with_guard(&guard, version.metadata().object_key())
+                        .await?;
+                    if metadata
+                        .and_then(|meta| meta.mod_time)
+                        .is_some_and(|mod_time| mod_time <= cutoff)
+                    {
+                        expired_versions.push(version);
+                    } else {
+                        retained_versions.push(version);
+                    }
+                }
+                if expired_versions.is_empty() && prior_retired.is_empty() {
+                    self.save_gc_continuation(resource, kind, expected_head, None, &control)?;
+                    return Ok(());
+                }
+                if let Some(first) = retained_versions.first().cloned() {
+                    let refs = bound
+                        .with_vector_maintenance_history_scope(&guard, retained_versions, async {
+                            adapter.collect_references(first.metadata(), first.format_descriptor()).await
+                        })
+                        .await?
+                        .map_err(maintenance_execution_error)?;
+                    for reference in refs {
+                        protected_map.insert(reference.object_key().as_str().to_owned(), reference);
+                    }
+                }
+                if let Some(first) = expired_versions.first().cloned() {
+                    let refs = bound
+                        .with_vector_maintenance_history_scope(&guard, expired_versions, async {
+                            adapter.collect_references(first.metadata(), first.format_descriptor()).await
+                        })
+                        .await?
+                        .map_err(maintenance_execution_error)?;
+                    for reference in refs {
+                        if !protected_map.contains_key(reference.object_key().as_str()) {
+                            history_refs.insert(reference.object_key().as_str().to_owned(), reference);
+                        }
+                    }
+                }
+                for reference in prior_retired {
+                    if !protected_map.contains_key(reference.object_key().as_str()) {
+                        history_refs
+                            .entry(reference.object_key().as_str().to_owned())
+                            .or_insert(reference);
+                    }
+                }
+            } else if snapshot.state() == VectorMaintenanceResourceState::Active {
+                if let Some(version) = history.first() {
+                    for reference in adapter
+                        .collect_references(version.metadata(), version.format_descriptor())
+                        .await
+                        .map_err(maintenance_execution_error)?
+                    {
+                        protected_map.insert(reference.object_key().as_str().to_owned(), reference);
+                    }
+                }
+                for reference in prior_retired {
+                    if !protected_map.contains_key(reference.object_key().as_str()) {
+                        history_refs
+                            .entry(reference.object_key().as_str().to_owned())
+                            .or_insert(reference);
+                    }
+                }
+            } else {
+                if let Some(version) = history.first() {
+                    for reference in adapter
+                        .collect_references(version.metadata(), version.format_descriptor())
+                        .await
+                        .map_err(maintenance_execution_error)?
+                    {
+                        history_refs.insert(reference.object_key().as_str().to_owned(), reference);
+                    }
+                }
+                for reference in prior_retired {
+                    history_refs
+                        .entry(reference.object_key().as_str().to_owned())
+                        .or_insert(reference);
                 }
             }
+
             for version in &candidates {
                 for reference in adapter
                     .collect_candidate_references(version.metadata(), version.format_descriptor())
@@ -228,23 +319,21 @@ impl MaintenanceExecutor {
                 }
             }
         }
-        let protected_count = if snapshot.state() == VectorMaintenanceResourceState::Active {
-            history_refs.len()
-        } else {
-            0
-        };
-        if history_refs
-            .len()
-            .saturating_add(unresolved_refs.len())
-            .saturating_add(protected_count)
-            > VECTOR_RETIREMENT_MAX_REFERENCES
+        if history_refs.len() > VECTOR_RETIREMENT_MAX_REFERENCES
+            || protected_map.len() > VECTOR_RETIREMENT_MAX_REFERENCES
+            || unresolved_refs.len() > VECTOR_RETIREMENT_MAX_REFERENCES
+            || history_refs
+                .len()
+                .saturating_add(protected_map.len())
+                .saturating_add(unresolved_refs.len())
+                > VECTOR_RETIREMENT_MAX_REFERENCES.saturating_mul(2)
         {
             return Err(
                 TableCatalogStoreError::Unavailable("CapacityExceeded: retirement proof exceeds reference limit".into()).into(),
             );
         }
         let protected_refs = if snapshot.state() == VectorMaintenanceResourceState::Active {
-            history_refs.values().map(CatalogMetadataRefRecordV1::from).collect()
+            protected_map.values().map(CatalogMetadataRefRecordV1::from).collect()
         } else {
             Vec::new()
         };
@@ -272,7 +361,7 @@ impl MaintenanceExecutor {
         for (key, metadata) in objects {
             control.check_admission()?;
             if unresolved_refs.contains_key(key.as_str())
-                || (snapshot.state() == VectorMaintenanceResourceState::Active && history_refs.contains_key(key.as_str()))
+                || (snapshot.state() == VectorMaintenanceResourceState::Active && protected_map.contains_key(key.as_str()))
             {
                 continue;
             }
@@ -286,7 +375,7 @@ impl MaintenanceExecutor {
                 continue;
             }
             let target = VectorRetirementTargetV1::from_object_metadata(&identity, key, &metadata)?;
-            if vector_retirement_target_is_old_enough(&target, VectorHistoryRetentionV1::All, OffsetDateTime::now_utc())? {
+            if vector_retirement_target_is_old_enough(&target, retention.clone(), OffsetDateTime::now_utc())? {
                 targets.push(target);
             }
         }
@@ -309,7 +398,7 @@ impl MaintenanceExecutor {
             history_refs.values().map(Into::into).collect(),
             protected_refs,
             unresolved_refs.values().map(Into::into).collect(),
-            VectorHistoryRetentionV1::All,
+            retention,
         )?;
         let prepared = bound.prepare_vector_retirement(&guard, evidence, targets).await?;
         let plan = prepared.plan_ref().clone();
