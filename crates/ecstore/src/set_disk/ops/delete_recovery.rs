@@ -18,7 +18,7 @@
 use crate::disk::error::{DiskError, Result, RpcStatusError};
 use crate::disk::{
     DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryAction, DeleteRecoveryInspection, DeleteRecoveryJournal, DeleteRecoveryState,
-    DeleteRecoveryVersionIdentity, DeleteTransactionId, DiskAPI, DiskStore,
+    DeleteRecoveryVersionIdentity, DeleteTransactionId, DiskAPI, DiskStore, ReadOptions, is_unprotected_null_object,
 };
 use crate::error::StorageError;
 use crate::set_disk::SetDisks;
@@ -249,13 +249,50 @@ fn superseded_write_backup_group(copies: &[DeleteRecoveryInspection]) -> bool {
 /// Each drive judged its backup against its own live metadata. Only identical
 /// live metadata on every drive of the set proves that the successor, rather
 /// than the backed-up generation, is the committed one.
-fn live_generation_is_unanimous(copies: &[DeleteRecoveryInspection]) -> bool {
-    copies.split_first().is_some_and(|(first, rest)| {
-        first.current_digest.is_some()
-            && rest
-                .iter()
-                .all(|copy| copy.current_digest.is_some() && copy.current_versions == first.current_versions)
-    })
+fn unanimous_live_versions(copies: &[DeleteRecoveryInspection]) -> Option<&[DeleteRecoveryVersionIdentity]> {
+    let (first, rest) = copies.split_first()?;
+    (first.current_digest.is_some()
+        && rest
+            .iter()
+            .all(|copy| copy.current_digest.is_some() && copy.current_versions == first.current_versions))
+    .then_some(first.current_versions.as_slice())
+}
+
+async fn verify_unprotected_successor(
+    disks: &[Option<DiskStore>],
+    versions: &[DeleteRecoveryVersionIdentity],
+    bucket: &str,
+    object: &str,
+) -> Result<bool> {
+    let Some(expected) = versions
+        .iter()
+        .find(|version| version.version_id.is_none_or(|id| id.is_nil()))
+    else {
+        return Ok(false);
+    };
+    let Some(disk) = disks
+        .iter()
+        .flatten()
+        .find(|disk| disk.is_local())
+        .or_else(|| disks.iter().flatten().next())
+    else {
+        return Ok(false);
+    };
+    // Older peers can report a superseded backup without checking the successor's
+    // protection. The agreed identity lets one member verify it under the fence.
+    let mut selector = Uuid::encode_buffer();
+    let null_version = Uuid::nil().hyphenated().encode_lower(&mut selector);
+    let info = match disk
+        .read_version("", bucket, object, null_version, &ReadOptions::default())
+        .await
+    {
+        Ok(info) => info,
+        Err(error) if unavailable(&error) || matches!(error, DiskError::FileNotFound | DiskError::FileVersionNotFound) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(is_unprotected_null_object(&info) && DeleteRecoveryVersionIdentity::from_file_info(info)? == *expected)
 }
 
 pub(in crate::set_disk) fn unsupported_recovery(error: &DiskError) -> bool {
@@ -1174,6 +1211,15 @@ impl SetDisks {
                 continue;
             }
             if copies.iter().any(|state| state.state == DeleteRecoveryState::LegacyAmbiguous) {
+                let (can_repair, can_discard) = if !explicit_legacy_removal && superseded_write_backup_group(copies) {
+                    if discard_superseded_write_backups && let Some(versions) = unanimous_live_versions(copies) {
+                        (false, verify_unprotected_successor(&disks, versions, bucket, object).await?)
+                    } else {
+                        (true, false)
+                    }
+                } else {
+                    (false, false)
+                };
                 if explicit_legacy_removal {
                     if dry_run {
                         summary.reclaimed += 1;
@@ -1201,10 +1247,7 @@ impl SetDisks {
                     } else {
                         summary.reclaimed += 1;
                     }
-                } else if discard_superseded_write_backups
-                    && superseded_write_backup_group(copies)
-                    && live_generation_is_unanimous(copies)
-                {
+                } else if can_discard {
                     if dry_run {
                         summary.discarded_write_backups += 1;
                         continue;
@@ -1234,7 +1277,7 @@ impl SetDisks {
                 } else {
                     summary.blocked += 1;
                     summary.legacy_ambiguous += 1;
-                    if superseded_write_backup_group(copies) {
+                    if can_repair {
                         summary.superseded_write_backups += 1;
                     }
                     unresolved = true;
@@ -2839,8 +2882,8 @@ mod tests {
     /// and keeps failing closed while the backup may still be needed.
     #[tokio::test]
     async fn heal_converges_past_superseded_overwrite_backups() {
-        for stale in [0, 1, 2] {
-            let bucket = format!("heal-superseded-backup-{stale}");
+        for (stale, locked_quorum) in [(0, false), (1, false), (2, false), (0, true)] {
+            let bucket = format!("heal-superseded-backup-{stale}-{locked_quorum}");
             let bucket = bucket.as_str();
             let (dirs, store, disks) = fixture(bucket).await;
             put(&store, bucket, &vec![71; 1024 * 1024], false).await;
@@ -2859,6 +2902,21 @@ mod tests {
                 .to_string();
             let latest = vec![72; 1024 * 1024];
             put(&store, bucket, &latest, false).await;
+            if locked_quorum {
+                for disk in &disks[1..] {
+                    let mut successor = disk
+                        .read_version("", bucket, "object", "", &ReadOptions::default())
+                        .await
+                        .expect("read successor metadata");
+                    successor.mod_time = successor.mod_time.map(|time| time + std::time::Duration::from_secs(1));
+                    successor
+                        .metadata
+                        .insert("x-amz-object-lock-legal-hold".to_owned(), "ON".to_owned());
+                    disk.write_metadata("", bucket, "object", successor)
+                        .await
+                        .expect("write locked successor metadata");
+                }
+            }
             // The last `stale` drives never saw the overwrite. The others kept
             // the replaced parts and their backup beside the new metadata.
             let reached = disks.len() - stale;
@@ -2879,7 +2937,7 @@ mod tests {
                         .expect("replaced generation directory");
                     tokio::fs::write(path, bytes).await.expect("replaced generation bytes");
                 }
-                if index < reached {
+                if index < reached && (!locked_quorum || index == 0) {
                     tokio::fs::write(
                         root.join(&old_data_dir).join("xl.meta.bkp"),
                         &previous[index][std::path::Path::new(STORAGE_FORMAT_FILE)],
@@ -2900,10 +2958,10 @@ mod tests {
                 Ok(result) => result.error,
                 Err(error) => Some(error),
             };
-            if reached < store.pools[0].disk_set[0].default_write_quorum() {
+            if locked_quorum || reached < store.pools[0].disk_set[0].default_write_quorum() {
                 assert!(
                     matches!(failure, Some(StorageError::DeleteRecoveryLegacyAmbiguous)),
-                    "stale={stale}: an uncommitted successor cannot retire the backup: {failure:?}"
+                    "stale={stale}, locked_quorum={locked_quorum}: the backup must remain blocked: {failure:?}"
                 );
                 for (index, dir) in dirs.iter().enumerate() {
                     assert_eq!(
@@ -2934,6 +2992,42 @@ mod tests {
             }
             assert_eq!(body(&store, bucket, None).await, latest, "stale={stale}");
         }
+    }
+
+    #[tokio::test]
+    async fn unanimous_overwrite_backup_reports_cannot_authorize_a_protected_successor() {
+        let bucket = "heal-superseded-backup-old-peers";
+        let (_dirs, store, disks) = fixture(bucket).await;
+        put(&store, bucket, &vec![73; 1024 * 1024], false).await;
+        for disk in &disks {
+            let mut successor = disk
+                .read_version("", bucket, "object", "", &ReadOptions::default())
+                .await
+                .expect("read successor metadata");
+            successor
+                .metadata
+                .insert("x-amz-object-lock-legal-hold".to_owned(), "ON".to_owned());
+            disk.write_metadata("", bucket, "object", successor)
+                .await
+                .expect("write protected successor metadata");
+        }
+        let disks: Vec<_> = disks.into_iter().map(Some).collect();
+        let mut copies = inspect(&disks, bucket, "object", Uuid::new_v4(), None)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .expect("inspect unanimous metadata");
+        // Model an older peer that approved supersession based on its backup alone.
+        copies[0].state = DeleteRecoveryState::LegacyAmbiguous;
+        copies[0].commit_data_safe = true;
+        assert!(superseded_write_backup_group(&copies));
+        let versions = unanimous_live_versions(&copies).expect("all members report the same protected successor");
+        assert!(
+            !verify_unprotected_successor(&disks, versions, bucket, "object")
+                .await
+                .expect("verify physical successor"),
+            "old peer reports must not authorize discarding a backup beside a protected successor"
+        );
     }
 
     #[tokio::test]
