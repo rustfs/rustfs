@@ -750,17 +750,8 @@ async fn verify_create_after_fault(
             no_created_target(clients, bucket, key).await?;
             return Ok(None);
         }
-        let error = clients[0]
-            .abort_multipart_upload()
-            .bucket(bucket)
-            .key(key)
-            .upload_id(upload)
-            .send()
-            .await
-            .expect_err("transport recovery cannot create missing all-N Abort witnesses");
-        assert_unavailable(&error, "storage_write_quorum", None);
-        unchanged_create_sources(cluster, bucket, key, &sources)?;
-        no_created_target(clients, bucket, key).await?;
+        // Keep the same-upload Part and Complete quorum oracle independent of
+        // the post-rejoin Abort matrix.
         let body = payload_for(key, if participants == 16 { 9 * 1024 * 1024 } else { 1024 * 1024 });
         let part = recover_after_fault(&format!("UploadPart same admitted Create {key}"), || {
             clients[0]

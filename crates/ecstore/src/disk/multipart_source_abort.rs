@@ -101,6 +101,7 @@ impl MultipartAbortRound {
 #[serde(rename_all = "snake_case")]
 pub enum MultipartAbortProofKind {
     Prepared,
+    PreparedAbsent,
     Committed,
     Deleted,
     CleanupTarget,
@@ -151,16 +152,27 @@ impl MultipartAbortProof {
     fn validate(&self) -> Result<()> {
         self.round.validate()?;
         let snapshot = &self.snapshot;
+        let absent = self.kind == MultipartAbortProofKind::PreparedAbsent;
         if snapshot.disk_id.is_nil()
             || snapshot.lineage != self.round.lineage
             || snapshot.physical_slot >= snapshot.lineage.geometry.disks()
             || self.challenge.is_nil()
-            || snapshot.phase != MultipartSourcePhase::Aborting
+            || snapshot.phase
+                != if absent {
+                    MultipartSourcePhase::RootMissing
+                } else {
+                    MultipartSourcePhase::Aborting
+                }
             || snapshot.head_sha256.is_some()
             || snapshot.capability_sha256.is_some()
             || snapshot.generation.epoch < self.round.generation.epoch
             || (snapshot.generation.epoch == self.round.generation.epoch && snapshot.generation != self.round.generation)
-            || (self.kind == MultipartAbortProofKind::Prepared
+            || (absent
+                && (snapshot.revision != 0
+                    || snapshot.state_sha256 == [0; 32]
+                    || snapshot.inventory_sha256 != [0; 32]
+                    || snapshot.publication.is_some()))
+            || (matches!(self.kind, MultipartAbortProofKind::Prepared | MultipartAbortProofKind::PreparedAbsent)
                 && (self.challenge != self.round.round
                     || snapshot.generation != self.round.generation
                     || self.certificate_sha256.is_some()
@@ -289,18 +301,21 @@ impl MultipartAbortCertificate {
         if ids.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(DiskError::FileCorrupt);
         }
-        let mut slots = [false; 16];
+        let mut prepared = 0;
         for (expected_slot, proof) in self.proofs.iter().enumerate() {
             proof.validate()?;
             let slot = proof.snapshot.physical_slot;
             if slot != expected_slot
-                || proof.kind != MultipartAbortProofKind::Prepared
+                || !matches!(proof.kind, MultipartAbortProofKind::Prepared | MultipartAbortProofKind::PreparedAbsent)
                 || proof.round != self.round
                 || self.disk_ids.get(slot) != Some(&proof.snapshot.disk_id)
-                || std::mem::replace(&mut slots[slot], true)
             {
                 return Err(DiskError::FileCorrupt);
             }
+            prepared += usize::from(proof.kind == MultipartAbortProofKind::Prepared);
+        }
+        if prepared < self.round.lineage.geometry.write_quorum() {
+            return Err(DiskError::FileCorrupt);
         }
         Ok(())
     }
@@ -540,6 +555,7 @@ mod tests {
             ready_certificate: None,
             terminal_certificate: Vec::new(),
             root_missing: false,
+            absence_fence_sha256: None,
             abort_round: None,
             abort_certificate: None,
         };

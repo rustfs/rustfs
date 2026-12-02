@@ -15,6 +15,7 @@ use crate::disk::{
 };
 use rustfs_filemeta::FileMeta;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     io::{self, ErrorKind},
     path::{Path, PathBuf},
@@ -23,6 +24,45 @@ use std::{
 use uuid::Uuid;
 
 const STATE: &str = ".mpu-source-state";
+const ABSENT_ABORT_FENCE_DIR: &str = ".mpu-abort-absent";
+const ABSENT_ABORT_FENCE_DOMAIN: &str = "rustfs-multipart-absent-abort-fence-v1";
+
+fn absence_fence_path(source: &Path, base: &Path) -> Option<PathBuf> {
+    let volume = Path::new(RUSTFS_META_MULTIPART_BUCKET);
+    let mut relative = source.strip_prefix(base).ok()?.strip_prefix(volume).ok()?.iter();
+    let hash = relative.next()?.to_str()?;
+    let leaf = relative.next()?.to_str()?;
+    let (upload, created) = leaf.split_once(['x', 'X'])?;
+    if relative.next().is_some()
+        || hash.len() != 64
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || upload.len() != 36
+        || !Uuid::parse_str(upload).is_ok_and(|id| !id.is_nil())
+        || created.parse::<i128>().is_err()
+    {
+        return None;
+    }
+    Some(base.join(volume).join(ABSENT_ABORT_FENCE_DIR).join(format!("{hash}-{leaf}")))
+}
+
+fn observe_absence_fence(path: &Path, base: &Path, root: &os::PublicationRoot) -> io::Result<Option<[u8; 32]>> {
+    match os::observe_multipart_source_metadata(path, base, root, 32) {
+        Ok((32, digest)) => Ok(Some(digest)),
+        Ok(_) => Err(io::Error::new(ErrorKind::InvalidData, "invalid multipart absence fence length")),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn ensure_initial_multipart_source_unfenced(source: &Path, base: &Path, root: &os::PublicationRoot) -> Result<()> {
+    if let Some(path) = absence_fence_path(source, base)
+        && observe_absence_fence(&path, base, root)?.is_some()
+    {
+        return Err(DiskError::ConditionalDeleteConflict);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RetiredHead {
@@ -128,6 +168,108 @@ pub(super) fn validate_retired_head(
 }
 
 impl SourceStore {
+    fn absence_fence(&self, lineage: &SourceLineage) -> Result<(PathBuf, [u8; 32])> {
+        let path = absence_fence_path(&self.source, &self.base).ok_or(DiskError::InvalidPath)?;
+        let (hash, leaf) = self.path.split_once('/').ok_or(DiskError::InvalidPath)?;
+        let (id, timestamp) = leaf.split_once('x').ok_or(DiskError::InvalidPath)?;
+        let mut scope_hash = Sha256::new();
+        scope_hash.update(lineage.bucket.as_bytes());
+        scope_hash.update(b"/");
+        scope_hash.update(lineage.object.as_bytes());
+        if lineage.path != self.path
+            || hash != rustfs_utils::crypto::hex(scope_hash.finalize())
+            || id.bytes().any(|b| b.is_ascii_uppercase())
+            || timestamp != lineage.created_unix_nanos.to_string()
+            || self.disk_ids.len() != lineage.geometry.disks()
+            || self.disk_ids.get(self.physical_slot) != Some(&self.disk_id)
+        {
+            return Err(DiskError::ConditionalDeleteConflict);
+        }
+        let contents = raw_sha(&encode(&(ABSENT_ABORT_FENCE_DOMAIN, lineage, self.disk_id, self.physical_slot))?);
+        Ok((path, contents))
+    }
+
+    pub(super) async fn inspect_absence_fence(
+        &self,
+        lineage: Option<&SourceLineage>,
+        root_missing: bool,
+    ) -> Result<Option<[u8; 32]>> {
+        if !root_missing {
+            return Ok(None);
+        }
+        let (path, expected) = if let Some(lineage) = lineage {
+            let (path, contents) = self.absence_fence(lineage)?;
+            (Some(path), Some(raw_sha(&contents)))
+        } else {
+            (absence_fence_path(&self.source, &self.base), None)
+        };
+        let Some(path) = path else {
+            return Ok(None);
+        };
+        let base = self.base.clone();
+        let root = self.publication_root.clone();
+        let observed =
+            os::run_blocking_namespace_operation(self.lease.clone(), move || observe_absence_fence(&path, &base, &root)).await?;
+        if observed
+            .zip(expected)
+            .is_some_and(|(observed, expected)| observed != expected)
+        {
+            return Err(DiskError::ConditionalDeleteConflict);
+        }
+        Ok(observed)
+    }
+
+    async fn prepare_absent_abort(&self, round: &MultipartAbortRound) -> Result<MultipartAbortProof> {
+        let (path, contents) = self.absence_fence(&round.lineage)?;
+        let digest = raw_sha(&contents);
+        let source = self.source.clone();
+        let base = self.base.clone();
+        let root = self.publication_root.clone();
+        os::run_blocking_namespace_operation_with_sync(self.lease.clone(), true, move || {
+            match os::pin_multipart_source_directory(&source, &base, &root) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+                Ok(_) => return Err(io::Error::other(DiskError::ConditionalDeleteConflict)),
+            }
+            let volume = base.join(RUSTFS_META_MULTIPART_BUCKET);
+            let parent = path
+                .parent()
+                .ok_or_else(|| io::Error::other("multipart absence fence has no parent"))?;
+            let needs_parent_sync = match observe_absence_fence(&path, &base, &root)? {
+                Some(observed) if observed == digest => true,
+                Some(_) => return Err(io::Error::other(DiskError::ConditionalDeleteConflict)),
+                None => {
+                    os::replace_multipart_source_metadata_creating_parent(&path, &contents, &volume, &base, &root)?;
+                    false
+                }
+            };
+            // Repair the directory barriers on an equal retry after an interrupted publication.
+            os::sync_multipart_owned_record_parents(&volume, parent, needs_parent_sync, &base, &root)
+        })
+        .await?;
+        MultipartAbortProof::issue(
+            &self.authority,
+            MultipartAbortProofKind::PreparedAbsent,
+            round.round,
+            round.clone(),
+            MultipartSourceSnapshot {
+                disk_id: self.disk_id,
+                physical_slot: self.physical_slot,
+                lineage: round.lineage.clone(),
+                generation: round.generation,
+                revision: 0,
+                phase: MultipartSourcePhase::RootMissing,
+                state_sha256: digest,
+                inventory_sha256: [0; 32],
+                head_sha256: None,
+                capability_sha256: None,
+                publication: None,
+            },
+            None,
+            None,
+        )
+    }
+
     fn verify_abort_cohort(&self, certificate: &MultipartAbortCertificate) -> Result<()> {
         certificate.verify_with_authority(&self.authority)?;
         if certificate.disk_ids != self.disk_ids
@@ -255,6 +397,7 @@ impl SourceStore {
         Ok(MultipartSourceInspection {
             disk_id: self.disk_id,
             root_missing: loaded.root_missing,
+            absence_fence_sha256: None,
             abort_round: loaded
                 .state
                 .as_ref()
@@ -277,6 +420,9 @@ impl LocalDisk {
         operation: MultipartSourceOperation,
     ) -> Result<MultipartSourceResponse> {
         match operation {
+            MultipartSourceOperation::PrepareAbsentAbort { round } => {
+                Ok(MultipartSourceResponse::AbortPrepared(store.prepare_absent_abort(&round).await?))
+            }
             MultipartSourceOperation::UpgradeLegacy { expected } => {
                 let loaded = store.load().await?;
                 if loaded.snapshot.as_ref() != Some(&expected)

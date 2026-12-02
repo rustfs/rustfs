@@ -21,9 +21,8 @@
 //! cases do not attribute their final error solely to metadata latency.
 //!
 //! Ordinary Create/Part/Complete keep write quorum three. Initial native Abort
-//! needs every original participant: a Q-only Create is settled by completing
-//! that same upload, while an unacknowledged sub-Q orphan retains its bytes.
-//! Peer restart supplies availability, not a missing original or cleanup vote.
+//! closes every physical participant. Once all are available, even a Q-only
+//! Create can be aborted. An unacknowledged sub-Q orphan retains its bytes.
 //!
 //! RPC entry owner IDs and real lock-table snapshots are recorded. Full owner
 //! lifetime intervals and exported lock counters remain separate acceptance
@@ -528,71 +527,6 @@ impl Session {
         Ok(ids)
     }
 
-    async fn settle_admitted_create(&self, run: &Run, upload_id: String) -> TestResult {
-        let client = run.client(0)?;
-        // This is the same acknowledged Q-only upload, with its genuine
-        // original heads. Part cannot initialize the missing participant.
-        let part = client
-            .upload_part()
-            .bucket(&self.bucket)
-            .key(&self.key)
-            .upload_id(&upload_id)
-            .part_number(1)
-            .body(ByteStream::from_static(NEW_PART))
-            .send()
-            .await?;
-        let path = self.upload_path(&upload_id)?;
-        let raw = path.split_once('/').ok_or("admitted upload path missing root")?.1;
-        let sources = actual_upload_sources(run, self)?;
-        assert_eq!(
-            actual_head_count(sources.get(raw).ok_or("admitted source disappeared after Part")?),
-            3,
-            "Part must use ordinary Q3 without initializing the missing original"
-        );
-        let completed = client
-            .complete_multipart_upload()
-            .bucket(&self.bucket)
-            .key(&self.key)
-            .upload_id(&upload_id)
-            .multipart_upload(
-                CompletedMultipartUpload::builder()
-                    .parts(
-                        CompletedPart::builder()
-                            .part_number(1)
-                            .e_tag(part.e_tag().ok_or("admitted upload's part omitted ETag")?)
-                            .build(),
-                    )
-                    .build(),
-            )
-            .send()
-            .await?;
-        let etag = completed.e_tag().ok_or("admitted upload completion omitted ETag")?;
-        for node in 0..4 {
-            let response = run
-                .client(node)?
-                .get_object()
-                .bucket(&self.bucket)
-                .key(&self.key)
-                .set_version_id(completed.version_id().map(str::to_owned))
-                .send()
-                .await?;
-            assert_eq!(response.e_tag(), Some(etag), "same-upload completion identity through node {node}");
-            if let Some(version) = completed.version_id() {
-                assert_eq!(response.version_id(), Some(version), "same-upload version through node {node}");
-            }
-            assert_eq!(
-                response.body.collect().await?.into_bytes().as_ref(),
-                NEW_PART,
-                "same admitted upload must retain its complete acknowledged payload through node {node}"
-            );
-        }
-        assert!(
-            self.listed_upload_ids(&client).await?.is_empty(),
-            "same-upload completion must settle its upload"
-        );
-        Ok(())
-    }
-
     async fn verify_created_upload(&self, run: &Run, ack: Option<Ack>, available_at_create: usize) -> TestResult {
         // A returned HTTP response does not itself prove ownership drain.
         run.drained(&self.bucket, Uuid::new_v4()).await?;
@@ -611,35 +545,30 @@ impl Session {
                 "count actual initialized physical participants"
             );
             assert!(available_at_create >= 3, "an acknowledgement still needs ordinary write quorum three");
-            let abort = client
+            client
                 .abort_multipart_upload()
                 .bucket(&self.bucket)
                 .key(&self.key)
                 .upload_id(&upload_id)
                 .send()
-                .await;
-            if available_at_create == 4 {
-                abort?;
-                assert!(
-                    self.listed_upload_ids(&client).await?.is_empty(),
-                    "all-N native Abort must clean its upload"
-                );
-                self.assert_no_target(run).await?;
-            } else {
-                let failure =
-                    Failure::from_sdk(abort.expect_err("a rejoined peer cannot supply an original it never initialized"));
-                failure.assert_unavailable();
-                assert_eq!(failure.cause.as_deref(), Some("storage_write_quorum"));
-                assert_sources_unchanged(run, self, &sources)?;
-                self.assert_no_target(run).await?;
-                atomic_json(
-                    &run.directory.join(format!("create-q-only.{}.json", Uuid::new_v4())),
-                    &json!({"physical_originals": available_at_create, "native_abort": "retryable_503",
-                        "original_bytes_unchanged": true, "settlement": "same_upload_part_and_complete", "write_quorum": 3}),
-                )
                 .await?;
-                self.settle_admitted_create(run, upload_id).await?;
+            assert!(actual_upload_sources(run, self)?.is_empty(), "Abort must remove every upload root");
+            for node in 0..4 {
+                let reader = run.client(node)?;
+                assert!(self.listed_upload_ids(&reader).await?.is_empty(), "upload was listed through node {node}");
+                let error = reader
+                    .list_parts()
+                    .bucket(&self.bucket)
+                    .key(&self.key)
+                    .upload_id(&upload_id)
+                    .send()
+                    .await
+                    .expect_err("Abort must retire the same upload");
+                let failure = Failure::from_sdk(error);
+                assert_eq!(failure.status, Some(404));
+                assert_eq!(failure.code.as_deref(), Some("NoSuchUpload"));
             }
+            self.assert_no_target(run).await?;
             return Ok(());
         }
 

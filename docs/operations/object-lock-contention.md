@@ -1,6 +1,6 @@
 # Object lock contention diagnostics
 
-**Use this when:** an S3 operation returns `ServiceUnavailable` near the namespace lock acquisition deadline, including multipart session creation or abort, or an object GET overlaps PUT or Heal on the same key.
+**Use this guide** to diagnose `ServiceUnavailable` during multipart requests or near the namespace lock acquisition deadline. Use it also when an object GET overlaps PUT or Heal on the same key.
 
 ## Client-visible acquisition timeouts
 
@@ -33,6 +33,12 @@ Object Lock snapshots validate through their own transaction guard even when the
 Session creation writes metadata through `write_unique_file_info` and the metadata RPC; abort uses metadata checks and quorum deletion. These paths do not use the five-second PUT-file capability probe in `internode_data_transport`. Raising that probe deadline does not change session metadata or lock deadlines.
 
 Capture the response headers, request ID, operation, and the `rustfs_s3_lock_failures_total` counter by `op`, `resource_class`, `mode`, and `reason` during a bounded reproduction. Combine them with acquisition events where available; these events do not yet cover every lifecycle or metadata lock. Do not infer the failing phase from timing alone. Retain HTTP 503 and `ServiceUnavailable` for lock/write-quorum availability failures rather than recoding them as `InternalError` or assuming every failure is request-rate overload. Avoid automatic server-side create retries after uncertain writes: a retry creates a new upload ID and can leave another incomplete session.
+
+## Multipart cancellation after a storage member rejoins
+
+A native `CreateMultipartUpload` can succeed at write quorum while a storage member is offline. Its first `AbortMultipartUpload` requires every physical slot in that erasure set to respond and close its write authority. Restore all members and retry the same upload ID. When the upload has a write quorum of original metadata, RustFS can safely cancel it even if a returning member never initialized its source. Every member must support this recovery before it can run.
+
+If HTTP 503 `ServiceUnavailable` with `x-rustfs-error-cause: storage_write_quorum` persists after recovery, retain the request ID and preserve the staging data for diagnosis. A healthy cluster or successful `ListParts` alone gives no assurance that the upload can be canceled. [Stale-upload cleanup](scanner-runtime-controls.md#migrating-from-minio-scanner-settings) uses the same storage checks. See the [multipart storage authority contract](../architecture/erasure-coding.md#7-write-path-and-write-quorum).
 
 ## Capture one acquisition and its competing owners
 

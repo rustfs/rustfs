@@ -130,11 +130,12 @@ impl LocalDisk {
         request: MultipartSourceRequest,
     ) -> impl std::future::Future<Output = Result<MultipartSourceResponse>> + Send + '_ {
         match &request.operation {
-            MultipartSourceOperation::Inspect { .. } => {
+            MultipartSourceOperation::Inspect { .. } | MultipartSourceOperation::InspectAbortFence { .. } => {
                 futures::future::Either::Left(Box::pin(self.inspect_multipart_source_native(request)))
             }
             MultipartSourceOperation::UpgradeLegacy { .. }
             | MultipartSourceOperation::PrepareAbort { .. }
+            | MultipartSourceOperation::PrepareAbsentAbort { .. }
             | MultipartSourceOperation::CommitAbort { .. }
             | MultipartSourceOperation::DeleteAborted { .. }
             | MultipartSourceOperation::ConfirmCleanupTarget { .. } => futures::future::Either::Right(
@@ -150,8 +151,10 @@ impl LocalDisk {
         request.validate()?;
         // Preserve source ownership before reading any source state or proof.
         let store = self.open_multipart_source_store(&request.path, None).await?;
-        let MultipartSourceOperation::Inspect { lineage } = request.operation else {
-            return Err(DiskError::UnsupportedDisk);
+        let (lineage, fence_probe) = match request.operation {
+            MultipartSourceOperation::Inspect { lineage } => (lineage, false),
+            MultipartSourceOperation::InspectAbortFence { lineage } => (Some(lineage), true),
+            _ => return Err(DiskError::UnsupportedDisk),
         };
         let loaded = store.load().await?;
         if let (Some(expected), Some(snapshot)) = (lineage.as_ref(), loaded.snapshot.as_ref())
@@ -181,6 +184,9 @@ impl LocalDisk {
             negative_certificate,
             ready_certificate,
             root_missing: loaded.root_missing,
+            absence_fence_sha256: store
+                .inspect_absence_fence(if fence_probe { lineage.as_ref() } else { None }, loaded.root_missing)
+                .await?,
             abort_round: loaded
                 .state
                 .as_ref()
@@ -203,8 +209,10 @@ impl LocalDisk {
         let store = self.open_multipart_source_store(&request.path, None).await?;
         match request.operation {
             MultipartSourceOperation::Inspect { .. }
+            | MultipartSourceOperation::InspectAbortFence { .. }
             | MultipartSourceOperation::UpgradeLegacy { .. }
             | MultipartSourceOperation::PrepareAbort { .. }
+            | MultipartSourceOperation::PrepareAbsentAbort { .. }
             | MultipartSourceOperation::CommitAbort { .. }
             | MultipartSourceOperation::DeleteAborted { .. }
             | MultipartSourceOperation::ConfirmCleanupTarget { .. } => Err(DiskError::UnsupportedDisk),
@@ -3209,6 +3217,112 @@ mod tests {
         );
         assert!(!upload.exists(), "late part publication cannot recreate the upload");
         assert_eq!(std::fs::read(source_path).expect("late shard remains retryable in TMP"), payload);
+    }
+
+    #[tokio::test]
+    async fn native_absent_abort_fence_survives_reopen_and_rejects_initial_metadata() {
+        use crate::disk::multipart_source::{MultipartAbortProofKind, MultipartAbortRound};
+
+        let mut fixture = Fixture::new_with_missing_source(Some(3)).await;
+        for volume in [RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET] {
+            match fixture.disks[3].make_volume(volume).await {
+                Ok(()) | Err(DiskError::VolumeExists) => {}
+                Err(error) => panic!("prepare absent source volume: {error}"),
+            }
+        }
+        let mut initial = get_file_info(
+            &std::fs::read(fixture.head(0)).expect("surviving original upload metadata"),
+            RUSTFS_META_MULTIPART_BUCKET,
+            &fixture.path,
+            "",
+            FileInfoOpts {
+                data: false,
+                include_free_versions: false,
+                include_part_checksums: true,
+            },
+        )
+        .expect("decode original Init metadata");
+        initial.erasure.index = 4;
+        initial.fresh = true;
+        let snapshot = Box::pin(fixture.snapshot(0)).await;
+        let round = MultipartAbortRound {
+            lineage: snapshot.lineage,
+            generation: SourceGeneration {
+                epoch: snapshot.generation.epoch + 1,
+                nonce: Uuid::new_v4(),
+            },
+            round: Uuid::new_v4(),
+        };
+        let volume = fixture.disks[3].root.join(RUSTFS_META_MULTIPART_BUCKET);
+        os::fsync_dir_recorder::set_failure(&volume, std::io::ErrorKind::Other);
+        assert!(
+            fixture.disks[3]
+                .recover_multipart_source_native(
+                    fixture.request(MultipartSourceOperation::PrepareAbsentAbort { round: round.clone() })
+                )
+                .await
+                .is_err(),
+            "absence proof cannot precede the multipart volume barrier"
+        );
+        assert!(os::fsync_dir_recorder::take_failure(&volume).is_none());
+        let raw_path = format!(".mpu-abort-absent/{}", fixture.path.replace('/', "-"));
+        let marker = volume.join(&raw_path);
+        let marker_bytes = std::fs::read(&marker).expect("the first attempt published the marker before the failed barrier");
+        assert_eq!(marker_bytes.len(), 32);
+        assert!(!fixture.head(3).parent().expect("actual upload root").exists());
+
+        fixture.reopen().await;
+        let response = fixture.disks[3]
+            .recover_multipart_source_native(
+                fixture.request(MultipartSourceOperation::PrepareAbsentAbort { round: round.clone() }),
+            )
+            .await
+            .expect("retry repairs the durable marker barriers");
+        let MultipartSourceResponse::AbortPrepared(proof) = response else {
+            panic!("expected a physical absence proof")
+        };
+        assert_eq!(proof.kind, MultipartAbortProofKind::PreparedAbsent);
+        assert_eq!(proof.snapshot.disk_id, fixture.disk_ids[3]);
+        assert_eq!(proof.snapshot.phase, MultipartSourcePhase::RootMissing);
+        let marker_digest: [u8; 32] = Sha256::digest(&marker_bytes).into();
+        assert_eq!(proof.snapshot.state_sha256, marker_digest);
+        proof
+            .verify_with_authority(&fixture.disks[3].multipart_proof_verification_context())
+            .expect("proof issued by the reopened physical member");
+        let inspection = Box::pin(fixture.inspect(3)).await;
+        assert!(inspection.root_missing && inspection.snapshot.is_none() && inspection.original.is_none());
+        assert_eq!(inspection.absence_fence_sha256, Some(proof.snapshot.state_sha256));
+        assert!(
+            fixture.disks[3]
+                .delete(RUSTFS_META_MULTIPART_BUCKET, &raw_path, Default::default())
+                .await
+                .is_err(),
+            "generic file deletion cannot invalidate the closure receipt"
+        );
+        assert!(
+            fixture.disks[3]
+                .write_metadata("", RUSTFS_META_MULTIPART_BUCKET, &fixture.path, initial.clone())
+                .await
+                .is_err(),
+            "a late Init cannot recreate an upload after the physical member reopens"
+        );
+        assert!(!fixture.head(3).parent().expect("actual upload root").exists());
+        std::fs::write(&marker, [0x6au8; 32]).expect("model corrupt closure evidence");
+        assert!(
+            fixture.disks[3]
+                .recover_multipart_source_native(fixture.request(MultipartSourceOperation::PrepareAbsentAbort { round }))
+                .await
+                .is_err(),
+            "conflicting marker content cannot be overwritten or certified"
+        );
+        assert!(
+            fixture.disks[3]
+                .write_metadata("", RUSTFS_META_MULTIPART_BUCKET, &fixture.path, initial)
+                .await
+                .is_err(),
+            "an invalid marker still fails closed during physical Init"
+        );
+        assert!(!fixture.head(3).parent().expect("actual upload root").exists());
     }
 
     #[tokio::test]

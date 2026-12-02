@@ -279,6 +279,116 @@ mod native_abort_closure_tests {
     }
 
     #[tokio::test]
+    async fn native_abort_closes_upload_created_with_one_disk_offline_after_rejoin() {
+        let (dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "native-abort-returned-participant";
+        let object = "object";
+        let opts = ObjectOptions::default();
+        let committed = [0x65; 4096];
+        make_bucket_on_all(&disks, bucket).await;
+        let (previous_upload, parts) = stage_upload_with_create_opts(&set, bucket, object, &committed, &opts).await;
+        set.clone()
+            .complete_multipart_upload(bucket, object, &previous_upload, parts, &opts)
+            .await
+            .expect("publish an object on the same key before starting the degraded upload");
+
+        let returned = set.disks.write().await[3].take().expect("take a formatted disk offline");
+        let (upload, _) = stage_upload_with_create_opts(&set, bucket, object, &[0x66; 4096], &opts).await;
+        let path = SetDisks::get_upload_id_dir(bucket, object, &upload);
+        let roots = dirs
+            .iter()
+            .map(|dir| dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path))
+            .collect::<Vec<_>>();
+        assert!(!roots[3].try_exists().expect("inspect the absent participant's upload root"));
+        let before = originals(&disks[..3], &path).await;
+        let offline = set.abort_multipart_upload(bucket, object, &upload, &opts).await;
+        assert!(
+            matches!(offline, Err(StorageError::ErasureWriteQuorum | StorageError::InsufficientWriteQuorum(..))),
+            "an offline physical participant must keep Abort retryable: {offline:?}"
+        );
+        assert_eq!(
+            originals(&disks[..3], &path).await,
+            before,
+            "offline refusal preserves the surviving heads"
+        );
+
+        set.disks.write().await[3] = Some(returned);
+        set.abort_multipart_upload(bucket, object, &upload, &opts)
+            .await
+            .expect("the same upload can abort after the original uninitialized disk returns");
+        for root in &roots {
+            assert!(
+                !root.try_exists().expect("inspect the physical upload root"),
+                "upload root remains: {root:?}"
+            );
+        }
+        assert!(
+            matches!(
+                set.get_multipart_info(bucket, object, &upload, &opts).await,
+                Err(StorageError::InvalidUploadID(..))
+            ),
+            "a completed Abort retires the upload ID"
+        );
+        assert_eq!(body(&set, bucket, object, &opts).await, committed);
+    }
+
+    #[tokio::test]
+    async fn native_abort_retries_degraded_source_only_with_the_persisted_absence_fence() {
+        let (dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "native-abort-rejoined-cold-retry";
+        let object = "object";
+        let opts = ObjectOptions::default();
+        make_bucket_on_all(&disks, bucket).await;
+        let returning = set.disks.write().await[3].take().expect("offline original disk");
+        let (upload, _) = stage_upload_with_create_opts(&set, bucket, object, &[0x68; 4096], &opts).await;
+        let path = SetDisks::get_upload_id_dir(bucket, object, &upload);
+        let original = originals(&disks[..3], &path).await;
+        set.disks.write().await[3] = Some(returning);
+
+        {
+            let physical = disks.iter().cloned().map(Some).collect::<Vec<_>>();
+            let SourceCleanupAuthority::Native { certificate, snapshots } =
+                prepare_source_cleanup(&physical, bucket, object, &path, true, &set.multipart_proof_verification_context())
+                    .await
+                    .expect("complete mixed closure certificate")
+            else {
+                panic!("a native upload must persist a native certificate");
+            };
+            assert!(snapshots[3].is_none(), "an absent slot has no upload root to delete");
+            for slot in [0, 1] {
+                let response = operation(
+                    &disks[slot],
+                    &path,
+                    MultipartSourceOperation::DeleteAborted {
+                        expected: snapshots[slot].clone().expect("real certified source"),
+                        certificate: certificate.as_ref().clone(),
+                    },
+                )
+                .await;
+                assert!(matches!(response, MultipartSourceResponse::AbortDeleted(_)));
+            }
+        }
+
+        let (reopened, cold) = cold_reopen(disks, set).await;
+        let root = dirs[3].path().join(RUSTFS_META_MULTIPART_BUCKET);
+        let fence = root.join(".mpu-abort-absent").join(path.replace('/', "-"));
+        let parked = root.join(".mpu-abort-absent").join(".parked-test-fence");
+        std::fs::rename(&fence, &parked).expect("simulate the absence fence being unavailable after restart");
+        assert!(cold.abort_multipart_upload(bucket, object, &upload, &opts).await.is_err());
+        assert_eq!(
+            retained_native_multipart_original(&reopened[2], 2, bucket, object, &path).await,
+            original[2]
+        );
+        std::fs::rename(&parked, &fence).expect("restore the durable absence fence");
+        cold.abort_multipart_upload(bucket, object, &upload, &opts)
+            .await
+            .expect("a certified below-quorum residual can be cleaned after the fence is available");
+        for disk in dirs {
+            assert!(!disk.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
+        }
+    }
+
+    #[tokio::test]
     async fn native_abort_partial_prepare_cold_reopen_unifies_without_recreating_a_head() {
         let (dirs, disks, set) = hermetic_set_disks(4).await;
         let bucket = "native-abort-partial-prepare";

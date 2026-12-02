@@ -6651,6 +6651,7 @@ mod tests {
             ready_certificate: None,
             terminal_certificate: Vec::new(),
             root_missing: false,
+            absence_fence_sha256: None,
             abort_round: None,
             abort_certificate: None,
         });
@@ -6673,6 +6674,7 @@ mod tests {
             ready_certificate: None,
             terminal_certificate: Vec::new(),
             root_missing: false,
+            absence_fence_sha256: None,
             abort_round: None,
             abort_certificate: None,
         });

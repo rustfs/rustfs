@@ -600,7 +600,11 @@ pub(super) fn validate_source_mutation(source: &Path, base: &Path, root: &os::Pu
     let pinned = match os::pin_multipart_source_directory(source, base, root) {
         Ok(pinned) => pinned,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return if initial { Ok(()) } else { Err(DiskError::FileNotFound) };
+            return if initial {
+                super::multipart_source_abort::ensure_initial_multipart_source_unfenced(source, base, root)
+            } else {
+                Err(DiskError::FileNotFound)
+            };
         }
         Err(error) => return Err(error.into()),
     };
@@ -608,7 +612,7 @@ pub(super) fn validate_source_mutation(source: &Path, base: &Path, root: &os::Pu
     let head = read_optional_in_pinned(&pinned, source, STORAGE_FORMAT_FILE, base, root)?;
     let Some(head) = head else {
         return if initial && state.is_none() {
-            Ok(())
+            super::multipart_source_abort::ensure_initial_multipart_source_unfenced(source, base, root)
         } else {
             Err(DiskError::FileNotFound)
         };
