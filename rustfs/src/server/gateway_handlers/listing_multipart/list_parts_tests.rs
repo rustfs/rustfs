@@ -85,6 +85,36 @@ fn test_list_parts_output_maps_parts_and_owner() {
 }
 
 #[test]
+fn test_list_parts_output_maps_recorded_checksums() {
+    let output = list_parts_output(ListPartsInfo {
+        checksum_algorithm: "SHA256".into(),
+        checksum_type: "COMPOSITE".into(),
+        parts: vec![PartInfo {
+            size: 5,
+            checksums: Some(std::collections::HashMap::from([
+                ("CRC32".to_owned(), "part-crc32".to_owned()),
+                ("SHA256".to_owned(), "part-sha256".to_owned()),
+            ])),
+            ..part(1)
+        }],
+        ..page()
+    })
+    .unwrap();
+
+    assert_eq!(output.checksum_algorithm.as_ref().map(|value| value.as_str()), Some("SHA256"));
+    assert_eq!(output.checksum_type.as_ref().map(|value| value.as_str()), Some("COMPOSITE"));
+    assert_eq!(output.parts[0].checksum_crc32.as_deref(), Some("part-crc32"));
+    assert_eq!(output.parts[0].checksum_sha256.as_deref(), Some("part-sha256"));
+    assert!(output.parts[0].checksum_sha1.is_none());
+
+    let xml = encode_xml(output);
+    assert!(xml.contains("<ChecksumAlgorithm>SHA256</ChecksumAlgorithm>"), "{xml}");
+    assert!(xml.contains("<ChecksumType>COMPOSITE</ChecksumType>"), "{xml}");
+    assert!(xml.contains("<ChecksumCRC32>part-crc32</ChecksumCRC32>"), "{xml}");
+    assert!(xml.contains("<ChecksumSHA256>part-sha256</ChecksumSHA256>"), "{xml}");
+}
+
+#[test]
 fn test_list_parts_output_xml_omits_terminal_marker() {
     for (marker, parts) in [(0, vec![]), (3, vec![10]), (0, vec![1, 3])] {
         let output = list_parts_output(ListPartsInfo {
