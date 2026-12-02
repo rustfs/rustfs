@@ -693,14 +693,21 @@ impl RemoteClient {
 
         let now = Instant::now();
         with_lock_peer_health(&self.addr, |health| {
+            // While the breaker is actively open (`now < until`), no half-open probe could have been
+            // admitted yet; straggler timeouts from the pre-breaker in-flight wave must not compound
+            // the initial backoff into a 30s blackout. Only a failed half-open probe (`now >= until`)
+            // escalates the backoff window.
+            if health.request_backoff_until.is_some_and(|until| now < until) {
+                return;
+            }
             health.request_consecutive_timeouts = health.request_consecutive_timeouts.saturating_add(1);
             if health.request_consecutive_timeouts < LOCK_RPC_REQUEST_BACKOFF_THRESHOLD {
                 return;
             }
 
-            let initial = deadline / 2;
+            let initial = (deadline / 4).clamp(Duration::from_millis(1), Duration::from_millis(500));
             let next = if health.request_backoff.is_zero() {
-                initial.max(Duration::from_millis(1))
+                initial
             } else {
                 health.request_backoff.saturating_mul(2)
             };

@@ -1484,6 +1484,33 @@ static HOST_TIMEOUT_DEGRADATION: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, HostTimeoutDegradationState>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+static HOST_RPC_PROGRESS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicU64>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn host_progress_counter(addr: &str) -> Arc<std::sync::atomic::AtomicU64> {
+    let mut map = HOST_RPC_PROGRESS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(counter) = map.get(addr) {
+        return Arc::clone(counter);
+    }
+    let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    map.insert(addr.to_owned(), Arc::clone(&counter));
+    counter
+}
+
+pub(crate) fn host_completed_ops(addr: &str) -> u64 {
+    let Ok(map) = HOST_RPC_PROGRESS.lock() else {
+        return 0;
+    };
+    map.get(addr)
+        .map_or(0, |counter| counter.load(std::sync::atomic::Ordering::Acquire))
+}
+
+fn record_host_rpc_success(addr: &str) {
+    host_progress_counter(addr).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    clear_host_timeout_degradation(addr);
+}
+
 fn record_host_disk_timeout(addr: &str, endpoint: &str) {
     let now = tokio::time::Instant::now();
     let Ok(mut map) = HOST_TIMEOUT_DEGRADATION.lock() else {
@@ -2506,8 +2533,15 @@ impl RemoteDisk {
     /// same host to time out within the correlation window, so a single slow HDD
     /// never engages host-level fast-fail while a `SIGSTOP`'d peer holding 4
     /// drives fast-fails immediately on subsequent requests.
-    pub(crate) fn record_straggler_timeout(&self) {
+    pub(crate) fn record_straggler_timeout_if_stalled(&self, host_completed_before: u64) {
+        if host_completed_ops(&self.addr) > host_completed_before {
+            return;
+        }
         record_host_disk_timeout(&self.addr, &self.endpoint.to_string());
+    }
+
+    pub(crate) fn host_completed_ops(&self) -> u64 {
+        host_completed_ops(&self.addr)
     }
 
     /// On-demand bounded recovery probe used only when a read is about to fail read quorum due to
@@ -2520,7 +2554,7 @@ impl RemoteDisk {
         else {
             return false;
         };
-        clear_host_timeout_degradation(&self.addr);
+        record_host_rpc_success(&self.addr);
         rustfs_io_metrics::internode_metrics::record_peer_reachable(&self.addr);
         self.health
             .mark_peer_restarted_online(&self.endpoint, "on_demand_quorum_recovery_probe_success")
@@ -2623,6 +2657,8 @@ impl RemoteDisk {
                 .unwrap_or_else(|| time::sleep(timeout_duration).deadline())
         });
         let max_retries = internode_idempotent_read_retries();
+        let drive_completed_before = self.health.completed_ops();
+        let host_completed_before = host_completed_ops(&self.addr);
         let mut attempt = 0usize;
         loop {
             let attempt_timeout = deadline
@@ -2647,7 +2683,11 @@ impl RemoteDisk {
                         return Err(err);
                     }
                     if matches!(err, DiskError::Timeout) && deadline.is_some_and(|deadline| time::Instant::now() >= deadline) {
-                        self.mark_faulty("read_operation_deadline");
+                        if self.health.completed_ops() == drive_completed_before
+                            && host_completed_ops(&self.addr) == host_completed_before
+                        {
+                            self.mark_faulty("read_operation_deadline");
+                        }
                         return Err(err);
                     }
                     attempt += 1;
@@ -2739,35 +2779,46 @@ impl RemoteDisk {
         let _waiting_guard = self.health.waiting_guard();
 
         if timeout_duration == Duration::ZERO {
+            let drive_completed_before = self.health.completed_ops();
+            let host_completed_before = host_completed_ops(&self.addr);
             let operation_result = operation().await;
             if operation_result.is_ok() {
-                clear_host_timeout_degradation(&self.addr);
+                record_host_rpc_success(&self.addr);
                 self.health.record_operation_success(&self.endpoint, "operation_success");
                 rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
             }
-            self.handle_network_like_error(op, timeout_duration, &operation_result, failure_health_action)
+            let stalled =
+                self.health.completed_ops() == drive_completed_before && host_completed_ops(&self.addr) == host_completed_before;
+            self.handle_network_like_error(op, timeout_duration, &operation_result, failure_health_action, stalled)
                 .await;
             return operation_result;
         }
 
         // Execute operation with timeout
+        let drive_completed_before = self.health.completed_ops();
+        let host_completed_before = host_completed_ops(&self.addr);
         let result = time::timeout(timeout_duration, operation()).await;
 
         match result {
             Ok(operation_result) => {
                 // Log success; the waiting guard balances every exit path.
                 if operation_result.is_ok() {
-                    clear_host_timeout_degradation(&self.addr);
+                    record_host_rpc_success(&self.addr);
                     self.health.record_operation_success(&self.endpoint, "operation_success");
                     rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
                 }
-                self.handle_network_like_error(op, timeout_duration, &operation_result, failure_health_action)
+                let stalled = self.health.completed_ops() == drive_completed_before
+                    && host_completed_ops(&self.addr) == host_completed_before;
+                self.handle_network_like_error(op, timeout_duration, &operation_result, failure_health_action, stalled)
                     .await;
                 operation_result
             }
             Err(_) => {
                 self.record_timeout(op, timeout_duration);
-                if failure_health_action == FailureHealthAction::MarkFailure {
+                if failure_health_action == FailureHealthAction::MarkFailure
+                    && self.health.completed_ops() == drive_completed_before
+                    && host_completed_ops(&self.addr) == host_completed_before
+                {
                     record_host_disk_timeout(&self.addr, &self.endpoint.to_string());
                     self.mark_faulty_and_evict("operation_timeout").await;
                 }
@@ -2790,17 +2841,30 @@ impl RemoteDisk {
             self.record_timeout(op, timeout_duration);
             return Err(DiskError::Timeout);
         }
+        let drive_completed_before = self.health.completed_ops();
+        let host_completed_before = host_completed_ops(&self.addr);
         match time::timeout(timeout_duration, operation()).await {
             Ok(operation_result) => {
                 if operation_result.is_ok() {
+                    record_host_rpc_success(&self.addr);
+                    self.health.record_operation_success(&self.endpoint, "operation_success");
                     rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
                 }
-                let evict = operation_result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| !error.is_metacache_output_stream_closed() && is_network_like_disk_error(error));
-                self.handle_network_like_error(op, timeout_duration, &operation_result, FailureHealthAction::IgnoreFailure)
-                    .await;
+                let stalled = self.health.completed_ops() == drive_completed_before
+                    && host_completed_ops(&self.addr) == host_completed_before;
+                let evict = stalled
+                    && operation_result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| !error.is_metacache_output_stream_closed() && is_network_like_disk_error(error));
+                self.handle_network_like_error(
+                    op,
+                    timeout_duration,
+                    &operation_result,
+                    FailureHealthAction::IgnoreFailure,
+                    stalled,
+                )
+                .await;
                 if evict {
                     evict_failed_connection_with_reason(
                         &self.addr,
@@ -2813,12 +2877,16 @@ impl RemoteDisk {
             }
             Err(_) => {
                 self.record_timeout(op, timeout_duration);
-                evict_failed_connection_with_reason(
-                    &self.addr,
-                    ChannelRebuildReason::OperationTimeout,
-                    ConnectionEvictionLogLevel::Debug,
-                )
-                .await;
+                if self.health.completed_ops() == drive_completed_before
+                    && host_completed_ops(&self.addr) == host_completed_before
+                {
+                    evict_failed_connection_with_reason(
+                        &self.addr,
+                        ChannelRebuildReason::OperationTimeout,
+                        ConnectionEvictionLogLevel::Debug,
+                    )
+                    .await;
+                }
                 Err(DiskError::Timeout)
             }
         }
@@ -2853,6 +2921,7 @@ impl RemoteDisk {
         timeout_duration: Duration,
         operation_result: &Result<T>,
         failure_health_action: FailureHealthAction,
+        stalled: bool,
     ) {
         if let Err(err) = operation_result
             && !err.is_metacache_output_stream_closed()
@@ -2878,7 +2947,7 @@ impl RemoteDisk {
                     "Remote disk operation returned network-like error"
                 );
             }
-            if failure_health_action == FailureHealthAction::MarkFailure {
+            if failure_health_action == FailureHealthAction::MarkFailure && stalled {
                 self.mark_faulty_and_evict("operation_network_error").await;
             }
         }

@@ -197,6 +197,10 @@ fn service_not_ready_response(stage: rustfs_common::SystemStage) -> Response<Box
     response
         .headers_mut()
         .insert(READINESS_PENDING_HEADER, HeaderValue::from_static(pending));
+    response.headers_mut().insert(
+        http::HeaderName::from_static("x-rustfs-503-subcause"),
+        HeaderValue::from_static("readiness_pending"),
+    );
     response
 }
 

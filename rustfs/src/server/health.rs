@@ -321,21 +321,25 @@ pub(crate) fn build_health_response_parts(
             ),
         };
 
-    let readiness_overlay_degraded = degraded_reasons.iter().any(|reason| {
-        matches!(
-            reason,
-            ReadinessDegradedReason::ObjectReadStalled
-                | ReadinessDegradedReason::ObjectWriteStalled
-                | ReadinessDegradedReason::StartupFinalizationPending
-        )
-    });
-    if probe == HealthProbe::Readiness && (readiness_overlay_degraded || matches!(kms_ready, Some(false))) {
+    let startup_pending = degraded_reasons.contains(&ReadinessDegradedReason::StartupFinalizationPending);
+    let write_stalled = degraded_reasons.contains(&ReadinessDegradedReason::ObjectWriteStalled);
+    let read_stalled = degraded_reasons.contains(&ReadinessDegradedReason::ObjectReadStalled);
+    let readiness_overlay_degraded = match probe {
+        HealthProbe::Readiness => startup_pending || write_stalled || read_stalled || matches!(kms_ready, Some(false)),
+        HealthProbe::ClusterWrite => startup_pending || write_stalled,
+        HealthProbe::ClusterRead => startup_pending || read_stalled,
+        HealthProbe::Liveness => false,
+    };
+    if readiness_overlay_degraded {
         health = HealthCheckState {
             status_code: StatusCode::SERVICE_UNAVAILABLE,
             status: "degraded",
             ready: false,
         };
-        if matches!(kms_ready, Some(false)) && !degraded_reasons.contains(&ReadinessDegradedReason::KmsNotReady) {
+        if probe == HealthProbe::Readiness
+            && matches!(kms_ready, Some(false))
+            && !degraded_reasons.contains(&ReadinessDegradedReason::KmsNotReady)
+        {
             degraded_reasons.push(ReadinessDegradedReason::KmsNotReady);
         }
     }
@@ -878,6 +882,22 @@ mod tests {
             let payload = parts.payload.expect("GET should include payload");
             assert!(payload["details"].get("kms").is_none());
             assert_eq!(payload["degradedReasons"], json!([]));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn startup_finalization_pending_degrades_cluster_write_and_read_probes() {
+        with_var(rustfs_config::ENV_HEALTH_MINIMAL_RESPONSE_ENABLE, Some("false"), || {
+            let mut report = ready_report();
+            report
+                .degraded_reasons
+                .push(ReadinessDegradedReason::StartupFinalizationPending);
+
+            for probe in [HealthProbe::ClusterWrite, HealthProbe::ClusterRead, HealthProbe::Readiness] {
+                let parts = build_health_response_parts(Method::GET, probe, Some(&report), "rustfs-endpoint", None, None);
+                assert_eq!(parts.status_code, StatusCode::SERVICE_UNAVAILABLE, "{probe:?}");
+            }
         });
     }
 }

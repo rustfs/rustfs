@@ -1887,7 +1887,14 @@ impl DistributedLock {
             // A peer may grant promptly but deliver its response after its local
             // contention budget. Keep this round's owners until a response proves
             // quorum impossible or the caller's remaining budget expires.
-            let result = self.acquire_lock_quorum_once(&attempt_request, remaining).await?;
+            // On Exclusive contention retries (`attempt > 1`), serialize on the
+            // canonical anchor voter (`clients[0]`) before fanning out to remaining
+            // voters so N-node local-first split-votes do not livelock across rounds
+            // while preserving 1-RTT initial fanout and 2s reader-outlast queue time.
+            let serialize_on_anchor = request.lock_type == LockType::Exclusive && attempt > 1;
+            let result = self
+                .acquire_lock_quorum_once_inner(&attempt_request, remaining, serialize_on_anchor)
+                .await?;
             if !result.response.success {
                 tracing::trace!(
                     target: "rustfs_lock::namespace_owner",
@@ -1973,10 +1980,21 @@ impl DistributedLock {
     /// Quorum-based lock acquisition: success if at least the required quorum succeeds.
     /// Collects all individual lock_ids from successful clients and creates an aggregate lock_id.
     /// Returns the LockResponse with aggregate lock_id and individual lock mappings.
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn acquire_lock_quorum_once(&self, request: &LockRequest, quorum_timeout: Duration) -> Result<LockAcquireQuorumResult> {
+        self.acquire_lock_quorum_once_inner(request, quorum_timeout, false).await
+    }
+
+    async fn acquire_lock_quorum_once_inner(
+        &self,
+        request: &LockRequest,
+        quorum_timeout: Duration,
+        serialize_on_anchor: bool,
+    ) -> Result<LockAcquireQuorumResult> {
         let voter_count =
             u32::try_from(self.clients.len().max(1)).map_err(|_| LockError::internal("lock voter count exceeds u32"))?;
         let required_quorum = self.required_quorum(request.lock_type);
+        let anchor_serialized = serialize_on_anchor && self.clients.len() > 1;
         let attempt_started = Instant::now();
         let quorum_deadline = attempt_started.checked_add(quorum_timeout).unwrap_or(attempt_started);
         let grant_valid_until = attempt_started.checked_add(request.ttl).unwrap_or(attempt_started);
@@ -1987,14 +2005,14 @@ impl DistributedLock {
             fallback_lock_id: request.lock_id.clone(),
         };
         let mut next_client_index = 0usize;
-        self.spawn_lock_requests_until(
-            &mut round.pending,
-            request,
-            &mut next_client_index,
+        let initial_target = if anchor_serialized {
+            1
+        } else {
             required_quorum
                 .saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
-                .min(self.clients.len()),
-        );
+                .min(self.clients.len())
+        };
+        self.spawn_lock_requests_until(&mut round.pending, request, &mut next_client_index, initial_target);
         let mut last_failure = None;
         let mut last_failure_kind = None;
         let mut last_hard_failure_kind = None;
@@ -2258,6 +2276,32 @@ impl DistributedLock {
                     response: resp,
                     individual_locks: std::mem::take(&mut round.grants),
                     failure_kind: None,
+                    quorum_impossible: false,
+                    attempt_timed_out: false,
+                });
+            }
+
+            // When serializing a contended Exclusive retry on the healthy anchor voter
+            // (`clients[0]`), yield immediately if `clients[0]` rejected due to contention
+            // rather than fanning out and split-voting on `clients[1..]`. If `clients[0]`
+            // granted (`!round.grants.is_empty()`), failed with an RPC error (`hard_failures > 0`),
+            // or timed out its silent-prefix hedge (`next_client_index > 1`), fall through
+            // and fan out normally so offline/hung anchor nodes never block quorum.
+            if anchor_serialized
+                && round.grants.is_empty()
+                && hard_failures == 0
+                && next_client_index == 1
+                && round.pending.is_empty()
+            {
+                let mut error = format!("Anchor voter contended: 0/{required_quorum} required");
+                if let Some(last_failure) = last_failure {
+                    error.push_str("; last failure: ");
+                    error.push_str(&last_failure);
+                }
+                return Ok(LockAcquireQuorumResult {
+                    response: LockResponse::failure(error, Duration::ZERO),
+                    individual_locks: Vec::new(),
+                    failure_kind: Some(LockAcquireFailureKind::RetryableContention),
                     quorum_impossible: false,
                     attempt_timed_out: false,
                 });
