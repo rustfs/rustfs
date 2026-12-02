@@ -1018,3 +1018,35 @@ async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source()
     );
     println!("usage_cleanup: {}", serde_json::json!({"case_id": "USAGE-13", "status": "PASS"}));
 }
+
+#[test]
+fn paced_peer_retry_requires_durable_scoped_entries_and_no_pending_maintenance() {
+    let entry = crate::storage_api::EcstoreScannerScopedDirtyUsageAckEntry {
+        bucket: PROOF_BUCKET.to_owned(),
+        bucket_incarnation: uuid::Uuid::from_u128(1),
+        generation: 7,
+    };
+    let scoped = |entries| ScannerDirtyUsageAcknowledgement {
+        host: "peer:9000".to_owned(),
+        instance_id: "peer-instance".to_owned(),
+        kind: ScannerDirtyUsageAcknowledgementKind::Scoped {
+            owner_id: "peer-owner".to_owned(),
+            entries,
+        },
+    };
+    let generation = ScannerDirtyUsageAcknowledgement {
+        host: "peer:9000".to_owned(),
+        instance_id: "peer-instance".to_owned(),
+        kind: ScannerDirtyUsageAcknowledgementKind::Generation(7),
+    };
+    let certified = [scoped(vec![entry])];
+    assert_eq!(
+        ScannerScopeRetry::after_durable_ack(true, false, &certified),
+        Some(ScannerScopeRetry::RetainedPeerUsage)
+    );
+    assert_eq!(ScannerScopeRetry::after_durable_ack(false, false, &certified), None);
+    assert_eq!(ScannerScopeRetry::after_durable_ack(true, true, &certified), None);
+    assert_eq!(ScannerScopeRetry::after_durable_ack(true, false, &[]), None);
+    assert_eq!(ScannerScopeRetry::after_durable_ack(true, false, &[generation]), None);
+    assert_eq!(ScannerScopeRetry::after_durable_ack(true, false, &[scoped(vec![])]), None);
+}

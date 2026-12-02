@@ -1919,7 +1919,7 @@ async fn assert_bootstrap_authority_during_pending_put(drives_per_set: usize) {
             ScannerCycleScheduling {
                 requires_full_scan: true,
                 service_cohort: None,
-                scope_fallback: None,
+                scope_retry: None,
             },
         ),
     )
@@ -2007,7 +2007,7 @@ async fn assert_bootstrap_authority_during_pending_put(drives_per_set: usize) {
                     true,
                 ),
                 service_cohort: None,
-                scope_fallback: None,
+                scope_retry: None,
             },
         ),
     )
