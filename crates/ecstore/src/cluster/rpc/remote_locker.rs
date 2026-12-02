@@ -707,7 +707,7 @@ impl RemoteClient {
             }
 
             let next = if health.request_backoff.is_zero() {
-                (deadline / 2).max(Duration::from_millis(1))
+                (deadline / 4).clamp(Duration::from_millis(1), Duration::from_millis(500))
             } else {
                 health.request_backoff.saturating_mul(2)
             };

@@ -67,6 +67,7 @@ const UNRECOVERABLE_QUORUM_FAILURE_PREFIX: &str = "unrecoverable quorum failure"
 enum LockAcquireFailureKind {
     NonRetryable,
     RetryableContention,
+    AnchorContention,
     UnrecoverableQuorum,
 }
 
@@ -393,6 +394,12 @@ impl Drop for LockAcquireRound {
             );
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LockVoterRetry {
+    deadline: Option<Instant>,
+    attempts: u32,
 }
 
 /// Keep completed grants and every unconsumed batch reply owned across cancellation.
@@ -852,7 +859,10 @@ impl DistributedLock {
                         "acquire_lock_quorum error: {}",
                         error_msg
                     );
-                } else if matches!(failure_kind, Some(LockAcquireFailureKind::RetryableContention)) {
+                } else if matches!(
+                    failure_kind,
+                    Some(LockAcquireFailureKind::RetryableContention | LockAcquireFailureKind::AnchorContention)
+                ) {
                     debug!(
                         resource = %request.resource,
                         owner = %request.owner,
@@ -1357,6 +1367,7 @@ impl DistributedLock {
         request: &LockRequest,
         next_client_index: &mut usize,
         target_pending: usize,
+        quorum_deadline: Instant,
     ) {
         while pending.len() < target_pending {
             if *next_client_index >= self.clients.len() {
@@ -1364,18 +1375,29 @@ impl DistributedLock {
             }
             let idx = *next_client_index;
             *next_client_index = (*next_client_index).saturating_add(1);
-            self.spawn_lock_request(pending, request, idx);
+            self.spawn_lock_request(pending, request, idx, quorum_deadline);
         }
     }
 
-    fn spawn_lock_request(&self, pending: &mut JoinSet<LockAcquireTaskResult>, request: &LockRequest, idx: usize) {
+    fn spawn_lock_request(
+        &self,
+        pending: &mut JoinSet<LockAcquireTaskResult>,
+        request: &LockRequest,
+        idx: usize,
+        quorum_deadline: Instant,
+    ) {
         let Some(client) = self.clients.get(idx).cloned() else {
             return;
         };
-        let request = request.clone();
+        let mut request = request.clone();
         let scheduled = Instant::now();
         pending.spawn(async move {
             let entered = Instant::now();
+            let remaining = quorum_deadline.saturating_duration_since(entered);
+            if remaining.is_zero() {
+                return (idx, Err(LockError::timeout(request.resource.to_string(), Duration::ZERO)));
+            }
+            request.acquire_timeout = request.acquire_timeout.min(remaining);
             let response = client.acquire_lock(&request).await;
             if scheduled.elapsed() >= Duration::from_millis(100) {
                 tracing::trace!(
@@ -1887,9 +1909,13 @@ impl DistributedLock {
             // A peer may grant promptly but deliver its response after its local
             // contention budget. Keep this round's owners until a response proves
             // quorum impossible or the caller's remaining budget expires.
-            // Give the first voter a chance to arbitrate competing writers on retry.
-            // The normal hedge still covers a silent voter.
-            let serialize_on_anchor = request.lock_type == LockType::Exclusive && attempt > 1;
+            // An anchor-only refusal can describe a single stale or contended
+            // voter. Let the next round try the remaining quorum in parallel.
+            let serialize_on_anchor = request.lock_type == LockType::Exclusive
+                && attempt > 1
+                && !last_result
+                    .as_ref()
+                    .is_some_and(|result| matches!(result.failure_kind, Some(LockAcquireFailureKind::AnchorContention)));
             let result = self
                 .acquire_lock_quorum_once(&attempt_request, remaining, serialize_on_anchor)
                 .await?;
@@ -1913,7 +1939,12 @@ impl DistributedLock {
                     "Namespace quorum acquisition round failed"
                 );
             }
-            if result.response.success || !matches!(result.failure_kind, Some(LockAcquireFailureKind::RetryableContention)) {
+            if result.response.success
+                || !matches!(
+                    result.failure_kind,
+                    Some(LockAcquireFailureKind::RetryableContention | LockAcquireFailureKind::AnchorContention)
+                )
+            {
                 return Ok(result);
             }
 
@@ -2005,69 +2036,60 @@ impl DistributedLock {
                 .saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
                 .min(self.clients.len())
         };
-        self.spawn_lock_requests_until(&mut round.pending, request, &mut next_client_index, initial_target);
+        self.spawn_lock_requests_until(&mut round.pending, request, &mut next_client_index, initial_target, quorum_deadline);
         let mut last_failure = None;
         let mut last_failure_kind = None;
         let mut last_hard_failure_kind = None;
         let mut hard_failures = 0usize;
-        let mut retry_at = vec![None; self.clients.len()];
-        let mut contention_retries = vec![0usize; self.clients.len()];
-        let start = attempt_started;
-        // A silent prefix must not hide healthy voters later in the list.
-        // Spread additional hedges across the existing attempt budget; fast
-        // quorums still use only the initial quorum-plus-spare requests.
+        let mut retries: Vec<LockVoterRetry> = Vec::new();
         let hedge_interval = request.acquire_timeout / voter_count;
-        let hedge_timer = tokio::time::sleep(hedge_interval);
-        tokio::pin!(hedge_timer);
+        // Let the anchor use its peer wait before hedging where the budget allows.
+        // Keep at least half the round available for a quorum without the anchor.
+        let first_hedge = if anchor_serialized {
+            request.acquire_timeout.saturating_add(hedge_interval).min(quorum_timeout / 2)
+        } else {
+            hedge_interval
+        };
+        let hedge_timer = tokio::time::sleep_until(attempt_started.checked_add(first_hedge).unwrap_or(quorum_deadline));
+        let deadline_timer = tokio::time::sleep_until(quorum_deadline);
+        tokio::pin!(hedge_timer, deadline_timer);
 
         while !round.pending.is_empty() {
-            let remaining = quorum_timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                Self::spawn_release_cleanup(
-                    round.grants.iter().map(HeldLockEntry::release_entry).collect(),
-                    "distributed_lock_attempt_timeout",
-                );
-                Self::spawn_pending_cleanup(
-                    std::mem::take(&mut round.pending),
-                    self.clients.clone(),
-                    round.fallback_lock_id.clone(),
-                    "distributed_lock_attempt_timeout_cleanup",
-                );
-                return Ok(Self::lock_acquire_attempt_timeout_result(
-                    quorum_timeout,
-                    std::mem::take(&mut round.grants),
-                    last_failure,
-                    last_failure_kind,
-                ));
-            }
-
-            let next_retry = retry_at.iter().flatten().copied().min();
+            let next_retry = retries.iter().filter_map(|retry| retry.deadline).min();
             let next_result = tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(quorum_deadline) => None,
-                result = round.pending.join_next(), if !round.pending.is_empty() => result,
-                _ = tokio::time::sleep_until(next_retry.unwrap_or(quorum_deadline)), if next_retry.is_some() => {
+                _ = &mut deadline_timer => None,
+                result = round.pending.join_next() => result,
+                _ = async {
+                    if let Some(deadline) = next_retry {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if next_retry.is_some() => {
                     let now = Instant::now();
                     if now < quorum_deadline {
-                        for (idx, retry) in retry_at.iter_mut().enumerate() {
-                            if retry.is_some_and(|deadline| deadline <= now) {
-                                *retry = None;
-                                let mut retry_request = request.clone();
-                                retry_request.acquire_timeout = request.acquire_timeout.min(quorum_deadline - now);
-                                self.spawn_lock_request(&mut round.pending, &retry_request, idx);
+                        for (idx, retry) in retries.iter_mut().enumerate() {
+                            if retry.deadline.is_some_and(|deadline| deadline <= now) {
+                                retry.deadline = None;
+                                self.spawn_lock_request(&mut round.pending, request, idx, quorum_deadline);
                             }
                         }
                     }
                     continue;
                 }
                 _ = &mut hedge_timer, if next_client_index < self.clients.len() => {
-                    if start.elapsed() < quorum_timeout {
-                        let target_in_flight = round.pending.len().saturating_add(1);
+                    let now = Instant::now();
+                    if now < quorum_deadline {
+                        // A silent anchor should not force one timer interval per voter.
+                        let target_pending = if anchor_serialized && next_client_index == 1 {
+                            required_quorum.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
+                        } else {
+                            round.pending.len().saturating_add(1)
+                        };
                         self.spawn_lock_requests_until(
-                            &mut round.pending, request, &mut next_client_index, target_in_flight,
+                            &mut round.pending, request, &mut next_client_index, target_pending, quorum_deadline,
                         );
                     }
-                    hedge_timer.set(tokio::time::sleep(hedge_interval));
+                    hedge_timer.as_mut().reset(now.checked_add(hedge_interval).unwrap_or(quorum_deadline));
                     continue;
                 }
             };
@@ -2125,15 +2147,18 @@ impl DistributedLock {
                                 return Ok(LockAcquireQuorumResult {
                                     response: LockResponse::failure(error, resp.wait_time),
                                     individual_locks: Vec::new(),
-                                    failure_kind: Some(LockAcquireFailureKind::RetryableContention),
+                                    failure_kind: Some(LockAcquireFailureKind::AnchorContention),
                                     quorum_impossible: false,
                                     attempt_timed_out: false,
                                 });
                             }
-                            contention_retries[idx] = contention_retries[idx].saturating_add(1);
-                            let backoff = LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF
-                                .saturating_mul(contention_retries[idx].try_into().unwrap_or(u32::MAX));
-                            retry_at[idx] = Instant::now()
+                            if retries.is_empty() {
+                                retries.resize(self.clients.len(), LockVoterRetry::default());
+                            }
+                            let retry = &mut retries[idx];
+                            retry.attempts = retry.attempts.saturating_add(1);
+                            let backoff = LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF.saturating_mul(retry.attempts);
+                            retry.deadline = Instant::now()
                                 .checked_add(backoff)
                                 .filter(|deadline| *deadline < quorum_deadline);
                         }
@@ -2291,6 +2316,7 @@ impl DistributedLock {
                 request,
                 &mut next_client_index,
                 needed.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES),
+                quorum_deadline,
             );
             let unstarted_clients = self.clients.len().saturating_sub(next_client_index);
             // Scheduled retries cannot rescue an otherwise impossible round. Roll back
@@ -3814,19 +3840,65 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn exclusive_retry_skips_unresponsive_anchor_without_skipping_quorum() {
-        for error in [
-            "Remote lock RPC timed out: peer request breaker is open",
-            "Remote lock RPC timed out: transport deadline exceeded",
+        for (plan, expected_elapsed) in [
+            (
+                AcquirePlan::Failure {
+                    error: "Remote lock RPC timed out: peer request breaker is open",
+                    delay: Duration::ZERO,
+                },
+                Duration::ZERO,
+            ),
+            (
+                AcquirePlan::Failure {
+                    error: "Remote lock RPC timed out: transport deadline exceeded",
+                    delay: Duration::ZERO,
+                },
+                Duration::ZERO,
+            ),
+            (
+                AcquirePlan::Success {
+                    delay: Duration::from_secs(3),
+                },
+                Duration::from_secs(1),
+            ),
         ] {
+            let anchor = Arc::new(SequencedClient::new(vec![plan], Arc::default()));
+            let clients = std::iter::once(anchor.clone() as Arc<dyn LockClient>)
+                .chain((0..3).map(|_| Arc::new(SequencedClient::new(Vec::new(), Arc::default())) as Arc<dyn LockClient>))
+                .collect();
+            let lock = DistributedLock::new("test".to_owned(), clients, 3);
+            let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
+                .with_acquire_timeout(Duration::from_secs(2));
+            let started = tokio::time::Instant::now();
+
+            let result = lock
+                .acquire_lock_quorum_once(&request, request.acquire_timeout, true)
+                .await
+                .expect("the three remaining peers can form quorum");
+
+            assert!(result.response.success, "{:?}", result.response.error);
+            assert_eq!(result.individual_locks.len(), 3);
+            assert_eq!(started.elapsed(), expected_elapsed);
+            assert_eq!(anchor.requested_acquires.load(Ordering::SeqCst), 1);
+            wait_for_acquisition_cleanup(&[anchor]).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exclusive_retry_avoids_fanout_after_definitive_anchor_contention() {
+        for delay in [Duration::ZERO, Duration::from_millis(750)] {
             let anchor = Arc::new(SequencedClient::new(
                 vec![AcquirePlan::Failure {
-                    error,
-                    delay: Duration::ZERO,
+                    error: "Lock acquisition timeout",
+                    delay,
                 }],
                 Arc::default(),
             ));
-            let clients = std::iter::once(anchor.clone() as Arc<dyn LockClient>)
-                .chain((0..3).map(|_| Arc::new(SequencedClient::new(Vec::new(), Arc::default())) as Arc<dyn LockClient>))
+            let others: Vec<_> = (0..3)
+                .map(|_| Arc::new(SequencedClient::new(Vec::new(), Arc::default())))
+                .collect();
+            let clients = std::iter::once(anchor as Arc<dyn LockClient>)
+                .chain(others.iter().cloned().map(|client| client as Arc<dyn LockClient>))
                 .collect();
             let lock = DistributedLock::new("test".to_owned(), clients, 3);
             let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
@@ -3835,36 +3907,83 @@ mod tests {
             let result = lock
                 .acquire_lock_quorum_once(&request, request.acquire_timeout, true)
                 .await
-                .expect("the three remaining peers can form quorum");
+                .expect("the first voter can report definitive contention");
 
-            assert!(result.response.success, "anchor returned {error}: {:?}", result.response.error);
-            assert_eq!(result.individual_locks.len(), 3);
-            assert_eq!(anchor.requested_acquires.load(Ordering::SeqCst), 1);
+            let fallback_calls: usize = others
+                .iter()
+                .map(|client| client.requested_acquires.load(Ordering::SeqCst))
+                .sum();
+            assert_eq!(fallback_calls, 0, "anchor replied after {delay:?}");
+            assert!(!result.response.success);
+            assert!(matches!(result.failure_kind, Some(LockAcquireFailureKind::AnchorContention)));
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn exclusive_retry_avoids_fanout_after_definitive_anchor_contention() {
+    async fn exclusive_retry_hedge_dispatches_the_remaining_quorum_with_the_remaining_budget() {
         let anchor = Arc::new(SequencedClient::new(
-            vec![AcquirePlan::Failure {
-                error: "Lock acquisition timeout",
-                delay: Duration::ZERO,
+            vec![AcquirePlan::Success {
+                delay: Duration::from_secs(3),
             }],
             Arc::default(),
         ));
-        let other = Arc::new(SequencedClient::new(Vec::new(), Arc::default()));
-        let lock = DistributedLock::new("test".to_owned(), vec![anchor, other.clone()], 2);
+        let seen_timeouts = Arc::new(Mutex::new(Vec::new()));
+        let clients = std::iter::once(anchor as Arc<dyn LockClient>)
+            .chain((0..3).map(|_| TimeoutRecordingClient::new(seen_timeouts.clone()).into_client()))
+            .collect();
+        let lock = DistributedLock::new("test".to_owned(), clients, 3);
         let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
             .with_acquire_timeout(Duration::from_secs(2));
+        let started = tokio::time::Instant::now();
 
         let result = lock
             .acquire_lock_quorum_once(&request, request.acquire_timeout, true)
             .await
-            .expect("the first voter can report definitive contention");
+            .expect("the silent anchor must leave time for the remaining voters");
 
         assert!(!result.response.success);
-        assert!(matches!(result.failure_kind, Some(LockAcquireFailureKind::RetryableContention)));
-        assert_eq!(other.requested_acquires.load(Ordering::SeqCst), 0);
+        let calls = seen_timeouts.lock().expect("record fallback voter waits");
+        assert!(calls.len() >= 3);
+        for (_, dispatched, wait) in &calls[..3] {
+            assert_eq!(dispatched.duration_since(started), request.acquire_timeout / 2);
+            assert!(*wait <= request.acquire_timeout.saturating_sub(dispatched.duration_since(started)));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exclusive_retry_can_bypass_an_anchor_with_an_isolated_contender() {
+        let anchor = Arc::new(SequencedClient::new(
+            (0..16)
+                .map(|_| AcquirePlan::Failure {
+                    error: "Lock acquisition timeout",
+                    delay: Duration::ZERO,
+                })
+                .collect(),
+            Arc::default(),
+        ));
+        let clients = std::iter::once(anchor as Arc<dyn LockClient>)
+            .chain((0..3).map(|_| {
+                Arc::new(SequencedClient::new(
+                    vec![AcquirePlan::Failure {
+                        error: "Lock acquisition timeout",
+                        delay: Duration::ZERO,
+                    }],
+                    Arc::default(),
+                )) as Arc<dyn LockClient>
+            }))
+            .collect();
+        let lock = DistributedLock::new("test".to_owned(), clients, 3);
+        let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
+            .with_acquire_timeout(Duration::from_secs(4))
+            .with_refresh_interval(Duration::ZERO);
+
+        let guard = lock
+            .acquire_guard(&request)
+            .await
+            .expect("the other three voters remain available")
+            .expect("one contended voter must not control all later rounds");
+
+        assert_eq!(guard.entries.len(), 3);
     }
 
     fn clients_with_initial_quorum_loss(retries: &[AcquirePlan]) -> Vec<Arc<dyn LockClient>> {
