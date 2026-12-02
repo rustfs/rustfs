@@ -4046,12 +4046,12 @@ dependencies = [
 
 [[package]]
 name = "jiff"
-version = "1.0.3"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
+checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
 dependencies = [
- "jiff-core 1.0.2",
- "jiff-static 1.0.3",
+ "jiff-core 1.1.0",
+ "jiff-static 1.1.0",
  "jiff-tzdb-platform 1.0.0",
  "log",
  "portable-atomic",
@@ -4072,9 +4072,9 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.0.2"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d44c923edf2bf456a982253f1a9ee1f6e89e421dffd0065d9b9a581da0def58f"
+checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
 dependencies = [
  "log",
 ]
@@ -4093,11 +4093,11 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "1.0.3"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
+checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
 dependencies = [
- "jiff-core 1.0.2",
+ "jiff-core 1.1.0",
  "proc-macro2",
  "quote",
  "syn 3.0.9",
@@ -4527,9 +4527,9 @@ dependencies = [
 
 [[package]]
 name = "metrics"
-version = "0.25.0"
+version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddbb68b0f5966fd46a635378ab73f7b65b2023f4e8b2d9cb85bc4c2cc186b395"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
 dependencies = [
  "portable-atomic",
  "rapidhash",
@@ -6362,7 +6362,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "lazy_static",
  "libc",
  "md-5",
@@ -6492,7 +6492,7 @@ dependencies = [
  "arbitrary",
  "bytes",
  "http",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "libfuzzer-sys",
  "quick-xml 0.42.0",
  "rustfs-ecstore",
@@ -6655,7 +6655,7 @@ dependencies = [
  "chacha20poly1305",
  "hex-simd",
  "hotpath",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "md-5",
  "metrics",
  "moka",
@@ -6725,7 +6725,7 @@ dependencies = [
  "http",
  "humantime",
  "hyper",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "reqwest",
  "rustfs-signer",
  "serde",
@@ -6743,7 +6743,7 @@ dependencies = [
  "form_urlencoded",
  "hashbrown 0.17.2",
  "hotpath",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "metrics",
  "percent-encoding",
  "quick-xml 0.42.0",
@@ -6796,7 +6796,7 @@ dependencies = [
  "base64-simd",
  "futures",
  "ipnetwork",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "jsonwebtoken",
  "moka",
  "regex",
@@ -6972,7 +6972,7 @@ dependencies = [
  "futures-core",
  "hotpath",
  "http",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "lz4",
  "lz4_flex",
  "memchr",
@@ -7017,7 +7017,7 @@ dependencies = [
 name = "rustfs-scanner-metrics"
 version = "1.0.8"
 dependencies = [
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "metrics",
  "rmp-serde",
  "rustfs-heal-contracts",
@@ -7093,7 +7093,7 @@ dependencies = [
  "hotpath",
  "hyper",
  "hyper-rustls",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "lapin",
  "libc",
  "metrics",
@@ -7786,9 +7786,9 @@ dependencies = [
 
 [[package]]
 name = "starshard"
-version = "2.4.1"
+version = "2.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0883700b50fd0b62120ebc4c07230e02f0cf1ead474c3b3b44eaa13e0a999ea"
+checksum = "adc82b6d069d07eb9b6433ccabdaf31ea1508cd240f6fe12284e0dd3d7609bd5"
 dependencies = [
  "async-trait",
  "hashbrown 0.17.2",

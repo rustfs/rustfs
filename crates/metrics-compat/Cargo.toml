@@ -10,7 +10,7 @@ description = "RustFS compatibility facade for dependencies requiring metrics 0.
 
 [dependencies]
 # Use a distinct extern name when rustdoc also links the facade as metrics.
-metrics_025 = { package = "metrics", version = "0.25.0" }
+metrics_025 = { package = "metrics", version = "0.25.1" }
 
 [dev-dependencies]
 metrics-util = { workspace = true, features = ["debugging"] }
