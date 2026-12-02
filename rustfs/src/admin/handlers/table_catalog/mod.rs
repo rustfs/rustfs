@@ -5776,16 +5776,26 @@ fn apply_set_snapshot_ref_update(
         .filter(|(key, _)| key.as_str() != "action" && key.as_str() != "ref-name")
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<serde_json::Map<_, _>>();
-    if !metadata
+    let snapshot = metadata
         .get("snapshots")
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|snapshots| {
+        .and_then(|snapshots| {
             snapshots
                 .iter()
-                .any(|snapshot| snapshot.get("snapshot-id").and_then(serde_json::Value::as_i64) == Some(snapshot_id))
+                .find(|snapshot| snapshot.get("snapshot-id").and_then(serde_json::Value::as_i64) == Some(snapshot_id))
         })
+        .ok_or_else(|| s3_error!(InvalidRequest, "set-snapshot-ref targets an unknown snapshot"))?;
+    let new_snapshot = added_snapshot_ids.contains(&snapshot_id);
+    if new_snapshot
+        && reference.get("type").and_then(serde_json::Value::as_str) == Some("branch")
+        && snapshot.get("parent-snapshot-id").is_none()
+        && snapshot.pointer("/summary/operation").and_then(serde_json::Value::as_str) == Some("delete")
+        && crate::table_catalog::table_snapshot_ref_id(metadata, ref_name).is_some_and(|head| head != snapshot_id)
     {
-        return Err(s3_error!(InvalidRequest, "set-snapshot-ref targets an unknown snapshot"));
+        return Err(s3_error!(
+            InvalidRequest,
+            "new delete snapshot on an existing branch requires a parent snapshot"
+        ));
     }
     let next_reference = serde_json::Value::Object(reference);
     let unchanged = metadata
@@ -5793,25 +5803,18 @@ fn apply_set_snapshot_ref_update(
         .and_then(serde_json::Value::as_object)
         .and_then(|refs| refs.get(ref_name))
         == Some(&next_reference);
+    let timestamp_ms = if ref_name == "main" && !unchanged && new_snapshot {
+        snapshot
+            .get("timestamp-ms")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| s3_error!(InvalidRequest, "snapshot timestamp-ms must be an integer"))?
+    } else {
+        commit_timestamp_ms
+    };
     ensure_object_field(metadata, "refs")?.insert(ref_name.to_string(), next_reference);
     if ref_name == "main" {
         metadata_object_mut(metadata)?.insert("current-snapshot-id".to_string(), serde_json::Value::from(snapshot_id));
         if !unchanged {
-            let timestamp_ms = if added_snapshot_ids.contains(&snapshot_id) {
-                metadata
-                    .get("snapshots")
-                    .and_then(serde_json::Value::as_array)
-                    .and_then(|snapshots| {
-                        snapshots
-                            .iter()
-                            .find(|snapshot| snapshot.get("snapshot-id").and_then(serde_json::Value::as_i64) == Some(snapshot_id))
-                    })
-                    .and_then(|snapshot| snapshot.get("timestamp-ms"))
-                    .and_then(serde_json::Value::as_i64)
-                    .ok_or_else(|| s3_error!(InvalidRequest, "snapshot timestamp-ms must be an integer"))?
-            } else {
-                commit_timestamp_ms
-            };
             ensure_array_field(metadata, "snapshot-log")?.push(serde_json::json!({
                 "timestamp-ms": timestamp_ms,
                 "snapshot-id": snapshot_id
@@ -5904,8 +5907,9 @@ fn apply_remove_snapshot_ref_update(metadata: &mut serde_json::Value, update: &s
         .get("ref-name")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| s3_error!(InvalidRequest, "remove-snapshot-ref requires ref-name"))?;
-    let removed = ensure_object_field(metadata, "refs")?.remove(ref_name).is_some();
-    if removed && ref_name == "main" {
+    let clears_current = ref_name == "main" && crate::table_catalog::table_snapshot_ref_id(metadata, ref_name).is_some();
+    ensure_object_field(metadata, "refs")?.remove(ref_name);
+    if clears_current {
         metadata_object_mut(metadata)?.insert("current-snapshot-id".to_string(), serde_json::Value::from(-1));
     }
     Ok(())
