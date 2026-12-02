@@ -89,7 +89,7 @@ Check these gauges on the same reporting node as the bucket values:
 
 The separate bucket collector publishes `rustfs_bucket_usage_objects_total` and `rustfs_bucket_usage_usage_bytes` for buckets with measurements, including validated observational values from the cached admin view. It collects `rustfs_bucket_usage_quota_bytes` independently. A missing measurement is omitted. A measured empty bucket exports zero bytes and zero objects.
 
-Cluster totals and the supplementary bucket usage gauges can use an observational snapshot when it has usable scanner generations for its live sources and covers the exact current bucket namespace. The convergence gauge is 0 for that view. The publication age applies to the snapshot as a whole, and individual bucket measurements can be older. See [scanner usage provenance](scanner-usage-statistics.md#bucket-value-provenance).
+Cluster totals and the supplementary bucket usage gauges can use an observational snapshot when a complete live topology listing matches its scanner source set and bucket names, with a usable scanner generation for every source. The convergence gauge is 0 for that view. The publication age applies to the snapshot as a whole, and individual bucket measurements can be older. See [scanner usage provenance](scanner-usage-statistics.md#bucket-value-provenance).
 
 A temporary collection failure preserves the last valid export snapshot.
 RustFS stops exporting that snapshot once collection stalls beyond three times

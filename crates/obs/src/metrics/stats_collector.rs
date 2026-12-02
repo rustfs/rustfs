@@ -70,7 +70,7 @@ type ObsBackendInfo = <ObsStore as StorageAdminApi>::BackendInfo;
 struct ObsDataUsageInfo {
     last_update: Option<SystemTime>,
     usage_snapshot_complete: bool,
-    usage_snapshot_projected: bool,
+    projected_usage_sources: Vec<(usize, usize)>,
     usage_snapshot_converged: bool,
     buckets_count: u64,
     objects_total_count: u64,
@@ -108,19 +108,25 @@ async fn load_obs_data_usage_from_backend(store: Arc<ObsStore>) -> ObsEcstoreRes
     let usage_snapshot_complete = data_usage.is_complete_bucket_usage_snapshot();
     // Projected values have already passed the admin reader's incarnation
     // checks. An absent source can still make a partial set sum misleading.
-    let mut live_sets = data_usage
-        .usage_snapshot_set_states
-        .iter()
-        .filter(|state| !state.tombstone)
-        .peekable();
-    let usage_snapshot_projected = data_usage.usage_snapshot_admin_projection
-        && live_sets.peek().is_some()
-        && live_sets.all(|state| state.scanner_epoch.zip(state.scanner_cycle).is_some());
+    let projected_usage_sources = if data_usage.usage_snapshot_admin_projection {
+        data_usage
+            .usage_snapshot_set_states
+            .iter()
+            .filter(|state| !state.tombstone)
+            .map(|state| {
+                state.scanner_epoch.zip(state.scanner_cycle)?;
+                Some((usize::try_from(state.pool_index).ok()?, usize::try_from(state.set_index).ok()?))
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     Ok(ObsDataUsageInfo {
         last_update: data_usage.last_update,
         usage_snapshot_complete,
-        usage_snapshot_projected,
+        projected_usage_sources,
         usage_snapshot_converged: data_usage.usage_snapshot_converged == Some(true),
         buckets_count: data_usage.buckets_count,
         objects_total_count: data_usage.objects_total_count,
@@ -165,14 +171,14 @@ async fn load_obs_data_usage_from_backend(store: Arc<ObsStore>) -> ObsEcstoreRes
 
 fn bucket_usage_metric_values(data_usage: Option<&ObsDataUsageInfo>, bucket: &str) -> (Option<u64>, Option<u64>) {
     data_usage
-        .filter(|usage| usage.usage_snapshot_complete || usage.usage_snapshot_projected)
+        .filter(|usage| usage.usage_snapshot_complete || !usage.projected_usage_sources.is_empty())
         .and_then(|usage| usage.buckets_usage.get(bucket))
         .map(|usage| (Some(usage.size), Some(usage.objects_count)))
         .unwrap_or((None, None))
 }
 
 fn data_usage_snapshot_covers_bucket_namespace(data_usage: &ObsDataUsageInfo, buckets: &HashSet<String>) -> bool {
-    (data_usage.usage_snapshot_complete || (data_usage.usage_snapshot_projected && !buckets.is_empty()))
+    (data_usage.usage_snapshot_complete || (!data_usage.projected_usage_sources.is_empty() && !buckets.is_empty()))
         && u64::try_from(buckets.len()).ok() == Some(data_usage.buckets_count)
         && buckets.len() == data_usage.buckets_usage.len()
         && buckets.iter().all(|bucket| data_usage.buckets_usage.contains_key(bucket))
@@ -596,8 +602,8 @@ pub(crate) async fn collect_cluster_storage_snapshot() -> Option<ClusterStorageS
 
     let data_usage = match load_obs_data_usage_from_backend(store.clone()).await {
         Ok(data_usage) if data_usage.usage_snapshot_complete => Some(data_usage),
-        Ok(data_usage) if data_usage.usage_snapshot_projected && !data_usage.buckets_usage.is_empty() => {
-            let namespace = current_usage_bucket_namespace(&store).await;
+        Ok(data_usage) if !data_usage.projected_usage_sources.is_empty() && !data_usage.buckets_usage.is_empty() => {
+            let namespace = current_usage_bucket_namespace(&store, &data_usage).await;
             namespace
                 .filter(|buckets| data_usage_snapshot_covers_bucket_namespace(&data_usage, buckets))
                 .map(|_| data_usage)
@@ -1271,19 +1277,28 @@ pub async fn collect_iam_stats() -> Option<IamStats> {
 pub async fn collect_cluster_usage_metric_stats() -> Option<(ClusterUsageStats, Vec<BucketUsageStats>)> {
     let store = resolve_obs_object_store_handle()?;
     let data_usage = load_obs_data_usage_from_backend(store.clone()).await.ok()?;
-    let bucket_namespace = current_usage_bucket_namespace(&store).await?;
+    let bucket_namespace = current_usage_bucket_namespace(&store, &data_usage).await?;
     collect_cluster_usage_metric_stats_from_data_usage(data_usage, &bucket_namespace).await
 }
 
-async fn current_usage_bucket_namespace(store: &ObsStore) -> Option<HashSet<String>> {
-    let buckets = store
-        .list_bucket(&BucketOptions {
-            cached: true,
-            no_metadata: true,
-            ..Default::default()
-        })
-        .await
-        .ok()?;
+async fn current_usage_bucket_namespace(store: &ObsStore, data_usage: &ObsDataUsageInfo) -> Option<HashSet<String>> {
+    let opts = BucketOptions {
+        cached: true,
+        no_metadata: true,
+        ..Default::default()
+    };
+    let buckets = if data_usage.usage_snapshot_complete {
+        store.list_bucket(&opts).await.ok()?
+    } else if !data_usage.projected_usage_sources.is_empty() {
+        let listing = store.list_bucket_for_scanner(&opts).await.ok()?;
+        let sources = listing.set_buckets.iter().map(|scope| (scope.pool_index, scope.set_index));
+        if !projected_usage_covers_live_sets(&data_usage.projected_usage_sources, listing.topology_complete, sources) {
+            return None;
+        }
+        listing.buckets
+    } else {
+        return None;
+    };
     Some(
         buckets
             .into_iter()
@@ -1291,6 +1306,14 @@ async fn current_usage_bucket_namespace(store: &ObsStore) -> Option<HashSet<Stri
             .map(|bucket| bucket.name)
             .collect(),
     )
+}
+
+fn projected_usage_covers_live_sets(
+    projected_sources: &[(usize, usize)],
+    topology_complete: bool,
+    live_sources: impl Iterator<Item = (usize, usize)>,
+) -> bool {
+    topology_complete && projected_sources.iter().copied().eq(live_sources)
 }
 
 /// Collect cluster/bucket usage and configured remote-tier usage from one
@@ -1321,7 +1344,7 @@ pub(crate) async fn collect_supplementary_usage_metric_stats()
     };
 
     let cluster_bucket_usage = match (store, data_usage) {
-        (Some(store), Some(data_usage)) => match current_usage_bucket_namespace(&store).await {
+        (Some(store), Some(data_usage)) => match current_usage_bucket_namespace(&store, &data_usage).await {
             Some(bucket_namespace) => collect_cluster_usage_metric_stats_from_data_usage(data_usage, &bucket_namespace).await,
             None => None,
         },
@@ -2047,7 +2070,7 @@ mod tests {
         assert!(!data_usage_snapshot_covers_bucket_namespace(&data_usage, &namespace));
         assert_eq!(bucket_usage_metric_values(Some(&data_usage), "busy-bucket"), (None, None));
 
-        data_usage.usage_snapshot_projected = true;
+        data_usage.projected_usage_sources.push((0, 0));
         assert_eq!(bucket_usage_metric_values(Some(&data_usage), "busy-bucket"), (Some(42), Some(3)));
         assert_eq!(bucket_usage_metric_values(Some(&data_usage), "unmeasured"), (None, None));
         assert!(!data_usage_snapshot_covers_bucket_namespace(
@@ -2068,10 +2091,19 @@ mod tests {
     }
 
     #[test]
+    fn projected_usage_requires_the_same_complete_live_topology() {
+        let sources = [(0, 0), (0, 1)];
+        assert!(projected_usage_covers_live_sets(&sources, true, sources.into_iter()));
+        assert!(!projected_usage_covers_live_sets(&sources, false, sources.into_iter()));
+        assert!(!projected_usage_covers_live_sets(&sources, true, [(0, 0), (1, 0)].into_iter()));
+        assert!(!projected_usage_covers_live_sets(&sources, true, [(0, 0), (0, 1), (1, 0)].into_iter()));
+    }
+
+    #[test]
     fn projected_usage_cannot_establish_an_empty_namespace() {
         let data_usage = ObsDataUsageInfo {
             last_update: Some(SystemTime::now()),
-            usage_snapshot_projected: true,
+            projected_usage_sources: vec![(0, 0)],
             ..Default::default()
         };
         assert!(!data_usage_snapshot_covers_bucket_namespace(&data_usage, &HashSet::new()));
