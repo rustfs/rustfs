@@ -34,14 +34,14 @@ services:
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfsadmin} # CHANGEME
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfsadmin} # CHANGEME
       - RUSTFS_OBS_LOGGER_LEVEL=info
-      - RUSTFS_OBS_LOG_DIRECTORY=/app/logs
+      - RUSTFS_OBS_LOG_DIRECTORY=/logs
       # Optional TLS:
       # - mount your cert directory to /opt/tls
       # - set RUSTFS_TLS_PATH=/opt/tls
       # - when TLS is enabled, health checks automatically switch to HTTPS
     volumes:
       - rustfs_data:/data
-      - logs:/app/logs
+      - logs:/logs
     ulimits:
       nofile:
         soft: 65535
@@ -88,10 +88,10 @@ services:
     network_mode: none
     volumes:
       - rustfs_data:/data
-      - logs:/app/logs
+      - logs:/logs
     command: >
       sh -ec '
-        for dir in /data /app/logs; do
+        for dir in /data /logs; do
           if [ "$$(stat -c %u:%g "$$dir")" != "10001:10001" ]; then
             chown -R 10001:10001 "$$dir"
           fi
