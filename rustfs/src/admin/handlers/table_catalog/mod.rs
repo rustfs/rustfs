@@ -5221,10 +5221,6 @@ impl SnapshotFileChanges {
         self.existing_files.len() + self.deleted_data_files.len() + self.deleted_delete_files.len() == parent.live_file_count()
     }
 
-    fn has_delete_or_row_level_change(&self) -> bool {
-        !self.added_delete_files.is_empty() || !self.deleted_data_files.is_empty() || !self.deleted_delete_files.is_empty()
-    }
-
     fn has_any_change(&self) -> bool {
         !self.added_data_files.is_empty() || !self.added_delete_files.is_empty() || self.has_deleted_files()
     }
@@ -5351,11 +5347,8 @@ where
         "replace" if changes.has_any_change() && !changes.has_deleted_files() => {
             return Err(s3_error!(InvalidRequest, "replace snapshot operation requires deleted files"));
         }
-        "delete" if changes.has_any_change() && !changes.has_delete_or_row_level_change() => {
-            return Err(s3_error!(
-                InvalidRequest,
-                "row-level snapshot operation requires deleted data files or added delete files"
-            ));
+        "delete" if !changes.added_data_files.is_empty() => {
+            return Err(s3_error!(InvalidRequest, "delete snapshot cannot add data files"));
         }
         "append" | "overwrite" | "delete" | "replace" => {}
         _ => return Err(s3_error!(InvalidRequest, "unsupported snapshot operation: {operation}")),

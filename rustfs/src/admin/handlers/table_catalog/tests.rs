@@ -14829,6 +14829,14 @@ async fn snapshot_commit_rejects_silent_truncation_tampered_existing_and_disguis
     .await;
     let add_only_root_list = put_list("snap-add-only-root", &[(&m_add_d3, m_add_d3_len, 0, 0, 2, 2, 11)]).await;
     let add_del_root_list = put_list("snap-add-del-root", &[(&m_add_del, m_add_del_len, 0, 1, 2, 2, 11)]).await;
+    let mixed_root_list = put_list(
+        "snap-mixed-root",
+        &[
+            (&m_add_d3, m_add_d3_len, 0, 0, 2, 2, 11),
+            (&m_add_del, m_add_del_len, 0, 1, 2, 2, 11),
+        ],
+    )
+    .await;
 
     let (m_forged_existing, m_forged_existing_len) =
         put_manifest("m-forged-existing", test_manifest_avro_bytes(&[(&forged, 0, 0, 10, 1)])).await;
@@ -14913,6 +14921,14 @@ async fn snapshot_commit_rejects_silent_truncation_tampered_existing_and_disguis
     .await;
 
     let cases = &[
+        (
+            "root-delete-adds-data-and-delete-files",
+            None,
+            "delete",
+            &mixed_root_list,
+            StatusCode::BAD_REQUEST,
+            "delete snapshot cannot add data files",
+        ),
         (
             "delete-omits-untouched-data-file",
             Some(10),
@@ -15115,7 +15131,7 @@ async fn snapshot_commit_rejects_silent_truncation_tampered_existing_and_disguis
             "delete",
             &add_only_full_list,
             StatusCode::BAD_REQUEST,
-            "row-level snapshot operation requires deleted data files or added delete files",
+            "delete snapshot cannot add data files",
         ),
         (
             "root-add-only-disguised-as-delete",
@@ -15123,7 +15139,7 @@ async fn snapshot_commit_rejects_silent_truncation_tampered_existing_and_disguis
             "delete",
             &add_only_root_list,
             StatusCode::BAD_REQUEST,
-            "row-level snapshot operation requires deleted data files or added delete files",
+            "delete snapshot cannot add data files",
         ),
         (
             "populated-add-only-disguised-as-replace",
