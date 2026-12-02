@@ -1409,12 +1409,19 @@ def check_scheduled_alerts(root: Path) -> list[str]:
                     errors.append(f"{relative}: missing simple numeric schedule")
                     continue
                 minute, hour = map(int, schedule.groups())
-                if minute == 0:
-                    errors.append(f"{relative}: scheduled validation must avoid minute zero")
                 entry_end = cron_indices[position + 1] if position + 1 < len(cron_indices) else len(schedule_lines)
                 entry = "\n".join(schedule_lines[cron_index + 1 : entry_end])
                 timezone_match = re.search(r"^\s*timezone:\s*[\"']?([^\"'\s]+)", entry, re.MULTILINE)
                 timezone_name = timezone_match.group(1) if timezone_match else None
+                # nightly-rdma.yml is pinned to midnight Asia/Shanghai. Every
+                # other scheduled validation still avoids minute zero. The UTC
+                # slot is checked for collisions below.
+                midnight_shanghai = (
+                    relative == ".github/workflows/nightly-rdma.yml"
+                    and (minute, hour, timezone_name) == (0, 0, "Asia/Shanghai")
+                )
+                if minute == 0 and not midnight_shanghai:
+                    errors.append(f"{relative}: scheduled validation must avoid minute zero")
                 try:
                     utc_slots = schedule_utc_slots(hour, minute, timezone_name)
                 except ZoneInfoNotFoundError:
@@ -6836,6 +6843,19 @@ class SelfTests(unittest.TestCase):
             first.write_text(re.sub(r'- cron: "\d+ \d+', '- cron: "0 0', original, count=1))
             self.assertEqual(len(check_scheduled_alerts(root)), 1)
             first.write_text(original)
+
+            rdma = root / ".github/workflows/nightly-rdma.yml"
+            rdma_original = rdma.read_text()
+            rdma.write_text(re.sub(
+                r'- cron: "\d+ \d+ \* \* \*"\n',
+                '- cron: "0 0 * * *"\n      timezone: "Asia/Shanghai"\n',
+                rdma_original,
+                count=1,
+            ))
+            self.assertEqual(check_scheduled_alerts(root), [])
+            rdma.write_text(re.sub(r'- cron: "\d+ \d+', '- cron: "0 0', rdma_original, count=1))
+            self.assertTrue(any("must avoid minute zero" in error for error in check_scheduled_alerts(root)))
+            rdma.write_text(rdma_original)
 
             second = root / SCHEDULED_ALERT_WORKFLOWS[1]
             second_original = second.read_text()

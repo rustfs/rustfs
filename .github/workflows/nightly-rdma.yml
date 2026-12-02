@@ -20,13 +20,13 @@ name: Nightly RDMA Build
 # rustfs-functional-chain.yml listens only for "Nightly GNU Build", so a
 # failure here cannot block or break the GNU nightly functional-testing chain.
 #
-# The schedule is 00:37 Asia/Shanghai, thirty minutes after nightly-gnu.yml.
+# The schedule is midnight Asia/Shanghai.
 # NIXL links the runner's native libraries, so this job uses cargo build
 # rather than cargo zigbuild and the glibc 2.31 cross baseline.
 
 on:
   schedule:
-    - cron: "37 0 * * *"
+    - cron: "0 0 * * *"
       timezone: "Asia/Shanghai"
   workflow_dispatch:
     inputs:
@@ -505,61 +505,57 @@ jobs:
           aws s3 cp "${LATEST_FILE}" "${R2_PREFIX}" --endpoint-url "${R2_ENDPOINT}" --only-show-errors
           echo "R2 upload complete"
 
-      # Rolling release on rustfs/auto-testing tag nightly-rdma. Separate from
-      # the GNU nightly tag, so this step never reads or patches that release
-      # body. Skipped when PF_TESTING_GH_TOKEN is not configured.
-      - name: Publish package to auto-testing nightly-rdma release
+      # Add rustfs-nightly-rdma-latest.deb to the rolling `nightly` release
+      # on rustfs/auto-testing, the same tag nightly-gnu.yml publishes to.
+      # Only that asset is replaced. rustfs-nightly-latest.deb,
+      # rustfs-nightly-latest.rpm, and the release body written by
+      # scripts/release/publish_nightly_assets.sh are left untouched.
+      # The release is created only when the tag does not exist yet.
+      # Skipped when PF_TESTING_GH_TOKEN is not configured.
+      # Does not dispatch nightly-candidate-ready.
+      - name: Publish RDMA package to the auto-testing nightly release
         env:
           ASSETS_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
           DEB_FILE: rustfs-nightly-rdma-latest.deb
           DEB_DATE: ${{ steps.deb.outputs.deb_date }}
-          BUILD_REF: ${{ env.NIGHTLY_BUILD_REF }}
         shell: bash
         run: |
           set -euo pipefail
 
           if [[ -z "${ASSETS_TOKEN}" ]]; then
-            echo "PF_TESTING_GH_TOKEN is missing, skipping nightly-rdma release publish"
+            echo "PF_TESTING_GH_TOKEN is missing, skipping nightly release asset publish"
             exit 0
           fi
 
           : "${DEB_FILE:?DEB_FILE is required}"
           : "${DEB_DATE:?DEB_DATE is required}"
-          : "${BUILD_REF:?BUILD_REF is required}"
           [[ -f "${DEB_FILE}" ]] || { echo "missing package: ${DEB_FILE}" >&2; exit 1; }
           [[ "${DEB_DATE}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
 
           API="https://api.github.com/repos/rustfs/auto-testing"
           UPLOADS="https://uploads.github.com/repos/rustfs/auto-testing/releases"
           AUTH="Authorization: token ${ASSETS_TOKEN}"
-          RELEASE_TAG="nightly-rdma"
+          RELEASE_TAG="nightly"
           ASSET_NAME="rustfs-nightly-rdma-latest.deb"
-          SOURCE_SHA="$(git rev-parse HEAD)"
 
           release_id="$(curl -fsS --retry 3 -H "${AUTH}" "${API}/releases/tags/${RELEASE_TAG}" \
             | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null || true)"
           if [[ -z "${release_id}" ]]; then
-            echo "creating the rolling nightly-rdma release"
-            create_body="$(python3 - <<'PY'
-          import json
-          print(json.dumps({
-              "tag_name": "nightly-rdma",
-              "name": "Nightly RDMA builds",
-              "body": "Rolling RDMA/NIXL nightly builds. The asset is replaced on every build. This release is separate from the GNU nightly tag.",
-          }))
-          PY
-          )"
+            echo "creating the rolling nightly release"
             release_id="$(curl -fsS --retry 3 -X POST -H "${AUTH}" -H "Content-Type: application/json" \
-              -d "${create_body}" \
+              -d '{"tag_name":"nightly","name":"Nightly builds","body":"Rolling nightly builds. Assets are replaced on every build; the release body documents the provenance of the current files."}' \
               "${API}/releases" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
           fi
-          [[ -n "${release_id}" ]] || { echo "could not resolve the nightly-rdma release id" >&2; exit 1; }
+          [[ -n "${release_id}" ]] || { echo "could not resolve the nightly release id" >&2; exit 1; }
 
           asset_id="$(curl -fsS --retry 3 -H "${AUTH}" "${API}/releases/tags/${RELEASE_TAG}" \
             | ASSET_NAME="${ASSET_NAME}" python3 -c '
           import json, os, sys
           release = json.load(sys.stdin)
           asset_name = os.environ["ASSET_NAME"]
+          protected = {"rustfs-nightly-latest.deb", "rustfs-nightly-latest.rpm"}
+          if asset_name in protected:
+              raise SystemExit("refusing to replace a GNU nightly asset")
           print(next((asset["id"] for asset in release.get("assets", []) if asset["name"] == asset_name), ""))
           ')"
           if [[ -n "${asset_id}" ]]; then
@@ -570,29 +566,7 @@ jobs:
             -H "Content-Type: application/octet-stream" \
             --data-binary "@${DEB_FILE}" \
             "${UPLOADS}/${release_id}/assets?name=${ASSET_NAME}" >/dev/null
-          echo "uploaded ${ASSET_NAME}"
-
-          DEB_SHA="$(sha256sum "${DEB_FILE}" | awk '{print $1}')"
-          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          export BUILD_REF SOURCE_SHA DEB_DATE DEB_FILE DEB_SHA RUN_URL
-          python3 - <<'PY' > "${RUNNER_TEMP}/nightly-rdma-release-body.json"
-          import json
-          import os
-          env = os.environ
-          size_mb = os.path.getsize(env["DEB_FILE"]) // 1048576
-          body = (
-              f"RDMA/NIXL nightly from `{env['BUILD_REF']}@{env['SOURCE_SHA'][:12]}`, built {env['DEB_DATE']}.\n\n"
-              f"[Build run]({env['RUN_URL']}). This rolling `nightly-rdma` release is separate from the GNU `nightly` tag. "
-              "The asset is replaced in place on every build.\n\n"
-              "| Asset | Size | SHA256 |\n|---|---|---|\n"
-              f"| rustfs-nightly-rdma-latest.deb | {size_mb} MB | `{env['DEB_SHA']}` |\n"
-          )
-          print(json.dumps({"body": body}))
-          PY
-          curl -fsS --retry 3 -X PATCH -H "${AUTH}" -H "Content-Type: application/json" \
-            --data-binary @"${RUNNER_TEMP}/nightly-rdma-release-body.json" \
-            "${API}/releases/${release_id}" >/dev/null
-          echo "published ${DEB_FILE} to the rustfs/auto-testing nightly-rdma release"
+          echo "published ${ASSET_NAME} to the rustfs/auto-testing nightly release without changing its body"
 
   alert-on-failure:
     name: Alert on scheduled failure

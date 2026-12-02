@@ -1254,14 +1254,14 @@
       "cadence": "nightly",
       "timezone": "UTC",
       "schedule": [
-        "37 0 * * *"
+        "0 0 * * *"
       ],
       "owner": "@overtrue",
       "policy": "active",
       "monitor": "workflow",
       "max_age_hours": 36,
       "result_owner": "nightly-rdma.yml",
-      "disposition": "independent RDMA/NIXL nightly package; does not dispatch nightly-candidate-ready or join the functional chain",
+      "disposition": "independent RDMA/NIXL nightly package; adds rustfs-nightly-rdma-latest.deb on the shared nightly release without replacing GNU assets or dispatching nightly-candidate-ready",
       "failure_owner": "workflow",
       "origin": "added",
       "alert_contract": "scheduled-validation"
