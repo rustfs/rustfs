@@ -348,3 +348,257 @@ fn upload_part_copy_range_error_and_cancellation_release_foreground_permit() {
         }
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn upload_part_copy_prelock_wait_revalidates_source_conditions_and_tracks_split_metrics() {
+    crate::app::gating_test_env::run_large_stack_test("copy-part-prelock-revalidation", || async {
+        use rustfs_gateway_types::{ETag, dto};
+        use rustfs_io_metrics::{ForegroundWriteOp, foreground_write_op_snapshot};
+
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+        let context = Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
+        let bucket = format!("copy-prelock-revalidate-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create test bucket");
+
+        let initial_bytes = vec![0x33_u8; 5 * 1024 * 1024];
+        let initial_obj = store
+            .put_object(
+                &bucket,
+                "source",
+                &mut PutObjReader::from_vec(initial_bytes.clone()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("write initial copy source");
+        let initial_etag = initial_obj.etag.expect("initial source ETag");
+
+        let upload = store
+            .new_multipart_upload(&bucket, "dest", &ObjectOptions::default())
+            .await
+            .expect("create multipart session");
+
+        // Pool capacity = 1, wait_timeout = 3s, bounded multipart queue max_pending = 1.
+        let manager = Arc::new(ConcurrencyManager::with_multipart_admission_queue_for_test(1, Duration::from_secs(3), 1));
+        let usecase = DefaultMultipartUsecase::with_context_and_concurrency_manager(Some(context), Arc::clone(&manager));
+
+        let before_copy = foreground_write_op_snapshot(ForegroundWriteOp::UploadPartCopy);
+        let before_complete = foreground_write_op_snapshot(ForegroundWriteOp::CompleteMultipartUpload);
+
+        // Hold the single permit so the first Copy queues pre-lock and the second Copy hits QueueFull!
+        let held = manager.admit_multipart_part(1024).await.expect("hold permit");
+        assert!(matches!(held, ForegroundWriteAdmission::Admitted(_)));
+
+        // Spawn a Copy carrying If-Match of `initial_etag`; it must wait *before* taking source locks.
+        let stale_if_match_usecase = usecase.clone();
+        let stale_bucket = bucket.clone();
+        let stale_upload_id = upload.upload_id.clone();
+        let stale_etag_cond = initial_etag.trim_matches('"').to_owned();
+        let queued_stale_copy = tokio::spawn(async move {
+            let input = UploadPartCopyWriteInput {
+                copy_source_if_match: Some(CopySourceCondition::Strong(stale_etag_cond)),
+                ..copy_part_input(
+                    &stale_bucket,
+                    "dest",
+                    &stale_upload_id,
+                    1,
+                    CopySourceValue::Bucket {
+                        bucket: stale_bucket.clone(),
+                        key: "source".into(),
+                        version_id: None,
+                    },
+                )
+            };
+            Box::pin(stale_if_match_usecase.execute_upload_part_copy_with_audit(owned_envelope(Method::PUT), input)).await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.put_object_admission_snapshot().queued != Some(1) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("copy enters bounded pre-lock queue");
+
+        // Overflowing `max_pending = 1` rejects immediately with `QueueFull` and exact subcause!
+        let overflow_err = Box::pin(usecase.execute_upload_part_copy_with_audit(
+            owned_envelope(Method::PUT),
+            copy_part_input(
+                &bucket,
+                "dest",
+                &upload.upload_id,
+                2,
+                CopySourceValue::Bucket {
+                    bucket: bucket.clone(),
+                    key: "source".into(),
+                    version_id: None,
+                },
+            ),
+        ))
+        .await
+        .err()
+        .expect("second copy must reject on QueueFull");
+        assert_eq!(overflow_err.code(), &S3ErrorCode::SlowDown);
+        let overflow_parts = overflow_err.into_parts();
+        assert_eq!(
+            crate::error::classify_s3_503_subcause(
+                &overflow_parts.code,
+                overflow_parts.message.as_deref(),
+                overflow_parts.headers.as_ref(),
+                overflow_parts
+                    .source
+                    .as_deref()
+                    .map(|e| e as &(dyn std::error::Error + 'static)),
+            ),
+            "foreground_write_multipart_copy_queue_full"
+        );
+
+        // Because the queued Copy has NOT taken the source namespace lock yet, overwriting `source`
+        // with new 1 MiB content completes immediately without lock contention or deadlock!
+        let updated_bytes = vec![0x77_u8; 1024 * 1024];
+        let updated_obj = tokio::time::timeout(
+            Duration::from_secs(5),
+            store.put_object(
+                &bucket,
+                "source",
+                &mut PutObjReader::from_vec(updated_bytes.clone()),
+                &ObjectOptions::default(),
+            ),
+        )
+        .await
+        .expect("queued pre-lock copy must not hold source namespace lock")
+        .expect("overwrite source while copy is queued");
+        let updated_etag = updated_obj.etag.expect("updated source ETag");
+        assert_ne!(initial_etag, updated_etag);
+
+        // Release the permit: the queued Copy wakes up, acquires locks, re-validates `If-Match`
+        // against `updated_etag` inside the lock, and rejects with `412 PreconditionFailed`!
+        drop(held);
+        let stale_res = queued_stale_copy.await.expect("join queued copy");
+        assert_eq!(
+            stale_res.err().expect("stale If-Match must fail in-lock revalidation").code(),
+            &S3ErrorCode::PreconditionFailed
+        );
+        assert_eq!(manager.put_object_admission_snapshot().active, Some(0));
+
+        // Next, verify a Copy queued behind a held permit whose bounded `CopySourceRange` exceeds
+        // the truncated 1 MiB source fails in-lock revalidation with `416 InvalidRange`!
+        let held_range = manager.admit_multipart_part(1024).await.expect("hold permit for range check");
+        let range_usecase = usecase.clone();
+        let range_bucket = bucket.clone();
+        let range_upload_id = upload.upload_id.clone();
+        let queued_oob_range_copy = tokio::spawn(async move {
+            let input = UploadPartCopyWriteInput {
+                copy_source_range: Some("bytes=0-2097151".to_owned()),
+                ..copy_part_input(
+                    &range_bucket,
+                    "dest",
+                    &range_upload_id,
+                    1,
+                    CopySourceValue::Bucket {
+                        bucket: range_bucket.clone(),
+                        key: "source".into(),
+                        version_id: None,
+                    },
+                )
+            };
+            Box::pin(range_usecase.execute_upload_part_copy_with_audit(owned_envelope(Method::PUT), input)).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.put_object_admission_snapshot().queued != Some(1) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("oob range copy enters pre-lock queue");
+        drop(held_range);
+        let oob_res = queued_oob_range_copy.await.expect("join oob range copy");
+        assert_eq!(
+            oob_res
+                .err()
+                .expect("truncated source range must fail in-lock revalidation")
+                .code(),
+            &S3ErrorCode::InvalidRange
+        );
+        assert_eq!(manager.put_object_admission_snapshot().active, Some(0));
+
+        // Now verify a valid Copy waiting behind a short burst succeeds once the permit is freed!
+        let held2 = manager.admit_multipart_part(1024).await.expect("hold permit 2");
+        let valid_usecase = usecase.clone();
+        let valid_bucket = bucket.clone();
+        let valid_upload_id = upload.upload_id.clone();
+        let valid_etag_cond = updated_etag.trim_matches('"').to_owned();
+        let queued_valid_copy = tokio::spawn(async move {
+            let input = UploadPartCopyWriteInput {
+                copy_source_if_match: Some(CopySourceCondition::Strong(valid_etag_cond)),
+                copy_source_range: Some("bytes=0-1048575".to_owned()),
+                ..copy_part_input(
+                    &valid_bucket,
+                    "dest",
+                    &valid_upload_id,
+                    1,
+                    CopySourceValue::Bucket {
+                        bucket: valid_bucket.clone(),
+                        key: "source".into(),
+                        version_id: None,
+                    },
+                )
+            };
+            Box::pin(valid_usecase.execute_upload_part_copy_with_audit(owned_envelope(Method::PUT), input)).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.put_object_admission_snapshot().queued != Some(1) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("valid copy enters pre-lock queue");
+        drop(held2);
+
+        let copied = queued_valid_copy
+            .await
+            .expect("join valid copy")
+            .expect("queued valid copy succeeds once permit releases");
+        let part_etag = copied.e_tag.expect("copied ETag");
+        assert_eq!(manager.put_object_admission_snapshot().active, Some(0));
+
+        // Complete the multipart upload through `execute_complete_multipart_upload` and verify
+        // split stage counts + `completed_bytes_total` reconciliation!
+        let parsed_etag = ETag::parse_http_header(&part_etag).expect("parse part ETag");
+        let complete_in = super::super::completion_input(
+            &bucket,
+            "dest",
+            &upload.upload_id,
+            vec![dto::CompletedPart {
+                part_number: 1,
+                e_tag: Some(parsed_etag),
+                ..Default::default()
+            }],
+        );
+        Box::pin(usecase.execute_complete_multipart_upload(owned_envelope(Method::POST), complete_in))
+            .await
+            .expect("complete multipart upload succeeds");
+
+        let after_copy = foreground_write_op_snapshot(ForegroundWriteOp::UploadPartCopy);
+        let after_complete = foreground_write_op_snapshot(ForegroundWriteOp::CompleteMultipartUpload);
+
+        assert_eq!(after_copy.rejected_queue_full - before_copy.rejected_queue_full, 1);
+        assert_eq!(after_copy.completed_ok - before_copy.completed_ok, 1);
+        assert_eq!(after_copy.completed_bytes_total - before_copy.completed_bytes_total, 1024 * 1024);
+        assert_eq!(
+            after_copy.admitted - before_copy.admitted,
+            after_copy.terminal_post_admission_total() - before_copy.terminal_post_admission_total()
+        );
+
+        assert_eq!(after_complete.completed_ok - before_complete.completed_ok, 1);
+        assert_eq!(after_complete.completed_bytes_total - before_complete.completed_bytes_total, 1024 * 1024);
+        assert_eq!(
+            after_complete.admitted - before_complete.admitted,
+            after_complete.terminal_post_admission_total() - before_complete.terminal_post_admission_total()
+        );
+    });
+}

@@ -687,6 +687,7 @@ pub mod cache_config;
 pub mod capacity_metrics;
 pub mod collector;
 pub mod deadlock_metrics;
+pub mod foreground_write_metrics;
 pub mod internode_metrics;
 pub mod io_metrics;
 pub mod list_objects_metrics;
@@ -701,6 +702,11 @@ pub mod timeout_metrics;
 pub mod walk_metrics;
 
 pub use autotuner::{AutoTuner, TunerConfig, TuningResult};
+pub use foreground_write_metrics::{
+    FOREGROUND_WRITE_COMPLETED_BYTES_TOTAL_METRIC, FOREGROUND_WRITE_STAGE_TOTAL_METRIC, ForegroundWriteOp,
+    ForegroundWriteOpSnapshot, ForegroundWriteStageGuard, ForegroundWriteStageOutcome, foreground_write_metrics_snapshot,
+    foreground_write_op_snapshot, record_foreground_write_admitted, record_foreground_write_rejected,
+};
 
 // Cache config exports
 pub use cache_config::{AdaptiveTTL, CacheConfig, CacheConfigError, CacheHealthStatus, CacheStats};

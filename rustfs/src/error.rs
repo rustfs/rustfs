@@ -226,6 +226,57 @@ impl std::error::Error for ServerSideSourceReadError {
     }
 }
 
+/// Operation class for foreground write admission rejection subcauses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForegroundWriteAdmissionOp {
+    LargePut,
+    MultipartPart,
+    MultipartPartCopy,
+}
+
+/// Typed marker carried on foreground write admission `SlowDown` errors so
+/// `x-rustfs-503-subcause` and `rustfs_s3_503_responses_total` distinguish
+/// operation and `queue_full` vs `wait_timeout` without changing the S3 XML message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ForegroundWriteAdmissionError {
+    pub op: ForegroundWriteAdmissionOp,
+    pub reason: crate::storage::concurrency::ForegroundWriteRejectionReason,
+}
+
+impl ForegroundWriteAdmissionError {
+    pub(crate) const fn subcause(self) -> &'static str {
+        use crate::storage::concurrency::ForegroundWriteRejectionReason::{QueueFull, WaitTimeout};
+        match (self.op, self.reason) {
+            (ForegroundWriteAdmissionOp::LargePut, QueueFull) => "foreground_write_large_put_queue_full",
+            (ForegroundWriteAdmissionOp::LargePut, WaitTimeout) => "foreground_write_large_put_wait_timeout",
+            (ForegroundWriteAdmissionOp::MultipartPart, QueueFull) => "foreground_write_multipart_part_queue_full",
+            (ForegroundWriteAdmissionOp::MultipartPart, WaitTimeout) => "foreground_write_multipart_part_wait_timeout",
+            (ForegroundWriteAdmissionOp::MultipartPartCopy, QueueFull) => "foreground_write_multipart_copy_queue_full",
+            (ForegroundWriteAdmissionOp::MultipartPartCopy, WaitTimeout) => "foreground_write_multipart_copy_wait_timeout",
+        }
+    }
+}
+
+impl std::fmt::Display for ForegroundWriteAdmissionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.subcause())
+    }
+}
+
+impl std::error::Error for ForegroundWriteAdmissionError {}
+
+pub(crate) fn foreground_write_slowdown_error(
+    op: ForegroundWriteAdmissionOp,
+    reason: crate::storage::concurrency::ForegroundWriteRejectionReason,
+) -> rustfs_s3_types::S3Error {
+    let mut err = rustfs_s3_types::S3Error::with_message(
+        S3ErrorCode::SlowDown,
+        "foreground write concurrency limit reached, please reduce your request rate",
+    );
+    err.set_source(Box::new(ForegroundWriteAdmissionError { op, reason }));
+    err
+}
+
 #[derive(Debug)]
 pub struct ApiError {
     pub code: S3ErrorCode,
@@ -730,6 +781,13 @@ pub(crate) fn classify_s3_503_subcause(
 }
 
 fn classify_503_source_chain(source: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    if let Some(admission_subcause) = error_chain_find(source, |error| {
+        error
+            .downcast_ref::<ForegroundWriteAdmissionError>()
+            .map(|err| err.subcause())
+    }) {
+        return Some(admission_subcause);
+    }
     if let Some(lock_or_write_cause) = service_unavailable_cause(source) {
         return Some(lock_or_write_cause);
     }
@@ -785,6 +843,125 @@ fn classify_503_source_chain(source: &(dyn std::error::Error + 'static)) -> Opti
         }
         None
     })
+}
+
+/// Classify a post-admission write/multipart failure into bounded stage outcomes:
+/// - `CommitQuorumInsufficient` (`提交法定人数不足`)
+/// - `TransportError` (`传输失败`)
+/// - `PostAdmissionShardIoError` (`准入后分片 RPC/落盘`)
+/// - `ClientOrOtherError` (client 4xx preconditions, invalid range, digest, etc.)
+pub(crate) fn classify_post_admission_write_failure(
+    error: &rustfs_s3_types::S3Error,
+) -> rustfs_io_metrics::ForegroundWriteStageOutcome {
+    use rustfs_io_metrics::ForegroundWriteStageOutcome;
+
+    if let Some(hdrs) = error.headers()
+        && let Some(cause) = hdrs.get("x-rustfs-error-cause").and_then(|v| v.to_str().ok())
+        && matches!(cause, "storage_write_quorum" | "namespace_lock_unavailable" | "namespace_lock_timeout")
+    {
+        return ForegroundWriteStageOutcome::CommitQuorumInsufficient;
+    }
+
+    if matches!(error.code(), S3ErrorCode::IncompleteBody | S3ErrorCode::RequestTimeout) {
+        return ForegroundWriteStageOutcome::TransportError;
+    }
+
+    if error
+        .message()
+        .is_some_and(|msg| msg.contains("write quorum unavailable after encode"))
+    {
+        return ForegroundWriteStageOutcome::CommitQuorumInsufficient;
+    }
+
+    let is_5xx = error
+        .status_code()
+        .or_else(|| error.code().status_code())
+        .is_none_or(|status| status.is_server_error());
+
+    if let Some(src) = std::error::Error::source(error)
+        && let Some(classified) = error_chain_find(src, |cause| {
+            if let Some(lock_err) = cause.downcast_ref::<LockError>() {
+                return Some(match lock_err {
+                    LockError::Network { .. } => ForegroundWriteStageOutcome::TransportError,
+                    LockError::QuorumNotReached { .. } | LockError::InsufficientNodes { .. } | LockError::Timeout { .. } => {
+                        ForegroundWriteStageOutcome::CommitQuorumInsufficient
+                    }
+                    _ => ForegroundWriteStageOutcome::ClientOrOtherError,
+                });
+            }
+            if cause.is::<ClientBodyReadTimeout>()
+                || cause.is::<rustfs_rio::IncompleteBody>()
+                || is_hyper_body_eof(cause)
+                || cause.is::<ServerSideSourceReadError>()
+            {
+                return Some(ForegroundWriteStageOutcome::TransportError);
+            }
+            if let Some(internode_err) = cause.downcast_ref::<rustfs_rio::InternodeHttpError>() {
+                return Some(match internode_err.kind() {
+                    rustfs_rio::InternodeHttpErrorKind::ConnectTimeout
+                    | rustfs_rio::InternodeHttpErrorKind::ConnectionRefused
+                    | rustfs_rio::InternodeHttpErrorKind::DnsResolutionFailed
+                    | rustfs_rio::InternodeHttpErrorKind::ConnectionReset
+                    | rustfs_rio::InternodeHttpErrorKind::BodyStreamAborted => ForegroundWriteStageOutcome::TransportError,
+                    rustfs_rio::InternodeHttpErrorKind::HttpStatus(_) | rustfs_rio::InternodeHttpErrorKind::Unknown => {
+                        ForegroundWriteStageOutcome::PostAdmissionShardIoError
+                    }
+                });
+            }
+            if let Some(status) = cause.downcast_ref::<tonic::Status>()
+                && matches!(
+                    status.code(),
+                    tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+                )
+            {
+                return Some(ForegroundWriteStageOutcome::TransportError);
+            }
+            if let Some(storage_err) = cause.downcast_ref::<StorageError>() {
+                match storage_err {
+                    StorageError::ErasureWriteQuorum
+                    | StorageError::InsufficientWriteQuorum(_, _)
+                    | StorageError::ErasureReadQuorum
+                    | StorageError::InsufficientReadQuorum(_, _)
+                    | StorageError::NamespaceLockQuorumUnavailable { .. } => {
+                        return Some(ForegroundWriteStageOutcome::CommitQuorumInsufficient);
+                    }
+                    StorageError::DiskFull
+                    | StorageError::StorageFull
+                    | StorageError::FaultyDisk
+                    | StorageError::FaultyRemoteDisk
+                    | StorageError::DiskNotFound
+                    | StorageError::TooManyOpenFiles
+                    | StorageError::Timeout
+                    | StorageError::FileCorrupt
+                    | StorageError::PartMissingOrCorrupt => {
+                        return Some(ForegroundWriteStageOutcome::PostAdmissionShardIoError);
+                    }
+                    StorageError::Io(_) => {
+                        // Continue walking inner io::Error payload first; if no more specific
+                        // inner cause exists and the S3 response is 5xx, classify below.
+                    }
+                    _ => {}
+                }
+            }
+            None
+        })
+    {
+        return classified;
+    }
+
+    if is_5xx
+        && let Some(src) = std::error::Error::source(error)
+        && error_chain_find(src, |cause| {
+            matches!(cause.downcast_ref::<StorageError>(), Some(StorageError::Io(_)))
+                .then_some(())
+                .or_else(|| cause.downcast_ref::<std::io::Error>().map(|_| ()))
+        })
+        .is_some()
+    {
+        return ForegroundWriteStageOutcome::PostAdmissionShardIoError;
+    }
+
+    ForegroundWriteStageOutcome::ClientOrOtherError
 }
 
 /// Carry an owned refusal into a fixture that invokes the pinned transport.
@@ -3087,5 +3264,144 @@ mod tests {
             ),
             "storage_timeout"
         );
+    }
+
+    #[test]
+    fn test_classify_s3_503_subcause_splits_foreground_write_ops_and_reasons() {
+        use crate::storage::concurrency::ForegroundWriteRejectionReason::{QueueFull, WaitTimeout};
+
+        for (op, reason, expected) in [
+            (ForegroundWriteAdmissionOp::LargePut, QueueFull, "foreground_write_large_put_queue_full"),
+            (
+                ForegroundWriteAdmissionOp::LargePut,
+                WaitTimeout,
+                "foreground_write_large_put_wait_timeout",
+            ),
+            (
+                ForegroundWriteAdmissionOp::MultipartPart,
+                QueueFull,
+                "foreground_write_multipart_part_queue_full",
+            ),
+            (
+                ForegroundWriteAdmissionOp::MultipartPart,
+                WaitTimeout,
+                "foreground_write_multipart_part_wait_timeout",
+            ),
+            (
+                ForegroundWriteAdmissionOp::MultipartPartCopy,
+                QueueFull,
+                "foreground_write_multipart_copy_queue_full",
+            ),
+            (
+                ForegroundWriteAdmissionOp::MultipartPartCopy,
+                WaitTimeout,
+                "foreground_write_multipart_copy_wait_timeout",
+            ),
+        ] {
+            let err = foreground_write_slowdown_error(op, reason);
+            assert_eq!(err.code(), &S3ErrorCode::SlowDown);
+            let parts = err.into_parts();
+            assert_eq!(
+                classify_s3_503_subcause(
+                    &parts.code,
+                    parts.message.as_deref(),
+                    parts.headers.as_ref(),
+                    parts.source.as_deref().map(|e| e as &(dyn std::error::Error + 'static)),
+                ),
+                expected
+            );
+        }
+
+        // Verify hot-key-contention's exact `namespace_lock_timeout` subcause remains unchanged.
+        let lock_timeout = rustfs_s3_types::S3Error::from(ApiError::from(StorageError::Lock(LockError::Timeout {
+            resource: "bucket/hot-key".to_owned(),
+            timeout: std::time::Duration::from_secs(5),
+        })));
+        let parts = lock_timeout.into_parts();
+        assert_eq!(
+            classify_s3_503_subcause(
+                &parts.code,
+                parts.message.as_deref(),
+                parts.headers.as_ref(),
+                parts.source.as_deref().map(|e| e as &(dyn std::error::Error + 'static)),
+            ),
+            "namespace_lock_timeout"
+        );
+    }
+
+    #[test]
+    fn test_classify_post_admission_write_failure_splits_shard_io_quorum_and_transport() {
+        use rustfs_io_metrics::ForegroundWriteStageOutcome;
+
+        // 1. Commit quorum insufficient (`提交法定人数不足`)
+        for quorum_err in [
+            rustfs_s3_types::S3Error::from(ApiError::from(StorageError::ErasureWriteQuorum)),
+            rustfs_s3_types::S3Error::from(ApiError::from(StorageError::InsufficientWriteQuorum("b".into(), "k".into()))),
+            rustfs_s3_types::S3Error::from(ApiError::from(StorageError::ErasureReadQuorum)),
+            rustfs_s3_types::S3Error::from(ApiError::from(StorageError::NamespaceLockQuorumUnavailable {
+                mode: "write",
+                bucket: "b".into(),
+                object: "k".into(),
+                required: 3,
+                achieved: 1,
+            })),
+            rustfs_s3_types::S3Error::with_message(
+                S3ErrorCode::InternalError,
+                "put_object_part write quorum unavailable after encode: 7 shard(s) committed, need 9",
+            ),
+        ] {
+            assert_eq!(
+                classify_post_admission_write_failure(&quorum_err),
+                ForegroundWriteStageOutcome::CommitQuorumInsufficient,
+                "{quorum_err:?}"
+            );
+        }
+
+        // 2. Post-admission shard RPC / disk I/O (`准入后分片 RPC/落盘`)
+        for shard_err in [
+            rustfs_s3_types::S3Error::from(ApiError::from(StorageError::DiskFull)),
+            rustfs_s3_types::S3Error::from(ApiError::from(StorageError::FaultyDisk)),
+            rustfs_s3_types::S3Error::from(ApiError::from(StorageError::PartMissingOrCorrupt)),
+            rustfs_s3_types::S3Error::from(ApiError::from(StorageError::Io(IoError::other("shard fsync failed")))),
+        ] {
+            assert_eq!(
+                classify_post_admission_write_failure(&shard_err),
+                ForegroundWriteStageOutcome::PostAdmissionShardIoError,
+                "{shard_err:?}"
+            );
+        }
+
+        // 3. Transport failures (`传输失败`)
+        let source_read_err = rustfs_s3_types::S3Error::from(ApiError::from(StorageError::Io(IoError::other(
+            ServerSideSourceReadError::new("UploadPartCopy", IoError::new(ErrorKind::BrokenPipe, "peer closed")),
+        ))));
+        let grpc_transport_err = rustfs_s3_types::S3Error::from(ApiError::from(StorageError::Io(IoError::other(
+            tonic::Status::unavailable("peer connection closed"),
+        ))));
+        for transport_err in [
+            rustfs_s3_types::S3Error::new(S3ErrorCode::IncompleteBody),
+            rustfs_s3_types::S3Error::new(S3ErrorCode::RequestTimeout),
+            source_read_err,
+            grpc_transport_err,
+        ] {
+            assert_eq!(
+                classify_post_admission_write_failure(&transport_err),
+                ForegroundWriteStageOutcome::TransportError,
+                "{transport_err:?}"
+            );
+        }
+
+        // 4. Client 4xx preconditions/range/digest must not pollute 5xx shard/quorum/transport buckets
+        for client_err in [
+            rustfs_s3_types::S3Error::new(S3ErrorCode::PreconditionFailed),
+            rustfs_s3_types::S3Error::new(S3ErrorCode::InvalidRange),
+            rustfs_s3_types::S3Error::new(S3ErrorCode::BadDigest),
+        ] {
+            assert_eq!(
+                classify_post_admission_write_failure(&client_err),
+                ForegroundWriteStageOutcome::ClientOrOtherError,
+                "{client_err:?}"
+            );
+        }
     }
 }
