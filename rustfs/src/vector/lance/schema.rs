@@ -21,6 +21,11 @@ use super::LanceManifestError;
 
 pub(crate) use crate::vector::model::VectorDistanceMetric;
 
+pub(super) const KEY_COLUMN: &str = "key";
+pub(super) const VECTOR_COLUMN: &str = "vector";
+pub(super) const FILTER_METADATA_COLUMN: &str = "filter_metadata";
+pub(super) const PAYLOAD_METADATA_COLUMN: &str = "payload_metadata";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VectorIndexManifestSpec {
     pub schema_version: u16,
@@ -42,7 +47,7 @@ impl VectorIndexManifestSpec {
     }
 }
 
-pub(super) fn vector_schema(dimension: NonZeroU32) -> Result<Schema, LanceManifestError> {
+pub(super) fn arrow_vector_schema(dimension: NonZeroU32) -> Result<ArrowSchema, LanceManifestError> {
     if dimension.get() > 4096 {
         return Err(LanceManifestError::SchemaMismatch {
             reason: "vector dimension exceeds 4096",
@@ -51,15 +56,20 @@ pub(super) fn vector_schema(dimension: NonZeroU32) -> Result<Schema, LanceManife
     let dimension = i32::try_from(dimension.get()).map_err(|_| LanceManifestError::SchemaMismatch {
         reason: "vector dimension cannot be represented by Arrow",
     })?;
-    let arrow_schema = ArrowSchema::new(vec![
-        Field::new("key", DataType::Utf8, false),
+    Ok(ArrowSchema::new(vec![
+        Field::new(KEY_COLUMN, DataType::Utf8, false),
         Field::new(
-            "vector",
+            VECTOR_COLUMN,
             DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), dimension),
             false,
         ),
-        lance_arrow::json::json_field("metadata", true),
-    ]);
+        Field::new(FILTER_METADATA_COLUMN, DataType::Utf8, true),
+        Field::new(PAYLOAD_METADATA_COLUMN, DataType::LargeBinary, true),
+    ]))
+}
+
+pub(super) fn vector_schema(dimension: NonZeroU32) -> Result<Schema, LanceManifestError> {
+    let arrow_schema = arrow_vector_schema(dimension)?;
     Schema::try_from(&arrow_schema).map_err(|source| LanceManifestError::engine("create schema", source))
 }
 
@@ -68,11 +78,41 @@ pub(super) fn validate_schema(schema: &Schema, dimension: NonZeroU32) -> Result<
     // Primitive fixed-size list item nullability is not preserved by Lance's logical type encoding.
     if schema != &expected {
         return Err(LanceManifestError::SchemaMismatch {
-            reason: "fields, field IDs, nullability, vector type, dimension or JSON extension differ",
+            reason: "fields, field IDs, nullability, vector type, dimension or metadata columns differ",
         });
     }
     schema
         .validate()
         .map_err(|source| LanceManifestError::engine("validate schema", source))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_column_schema_uses_standard_arrow_types_without_jsonb_extension() {
+        let dim = NonZeroU32::new(1536).unwrap();
+        let arrow = arrow_vector_schema(dim).unwrap();
+        assert_eq!(arrow.fields().len(), 4);
+        assert_eq!(arrow.field(0).name(), KEY_COLUMN);
+        assert_eq!(arrow.field(0).data_type(), &DataType::Utf8);
+        assert!(!arrow.field(0).is_nullable());
+        assert_eq!(arrow.field(1).name(), VECTOR_COLUMN);
+        assert!(!arrow.field(1).is_nullable());
+        assert_eq!(arrow.field(2).name(), FILTER_METADATA_COLUMN);
+        assert_eq!(arrow.field(2).data_type(), &DataType::Utf8);
+        assert!(arrow.field(2).is_nullable());
+        assert!(arrow.field(2).metadata().is_empty());
+        assert_eq!(arrow.field(3).name(), PAYLOAD_METADATA_COLUMN);
+        assert_eq!(arrow.field(3).data_type(), &DataType::LargeBinary);
+        assert!(arrow.field(3).is_nullable());
+        assert!(arrow.field(3).metadata().is_empty());
+
+        let lance_schema = vector_schema(dim).unwrap();
+        validate_schema(&lance_schema, dim).unwrap();
+        assert!(validate_schema(&lance_schema, NonZeroU32::new(768).unwrap()).is_err());
+        assert!(vector_schema(NonZeroU32::new(4097).unwrap()).is_err());
+    }
 }

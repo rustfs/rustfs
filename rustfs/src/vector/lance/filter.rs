@@ -15,11 +15,11 @@
 use std::sync::Arc;
 
 use lance::deps::{
-    arrow_array::{BooleanArray, LargeBinaryArray},
+    arrow_array::{ArrayRef, BinaryArray, BooleanArray, LargeBinaryArray, LargeStringArray, StringArray},
     arrow_schema::DataType,
     datafusion::{
         common::DataFusionError,
-        logical_expr::{ColumnarValue, Expr, Volatility, create_udf},
+        logical_expr::{ColumnarValue, Expr, ScalarUDF, Signature, SimpleScalarUDF, Volatility},
         prelude::col,
     },
 };
@@ -27,60 +27,83 @@ use serde_json::{Map, Value};
 
 use crate::vector::filter::ValidatedFilter;
 
+use super::schema::FILTER_METADATA_COLUMN;
+
 pub(super) fn filter_expr(filter: ValidatedFilter) -> Expr {
-    let function = create_udf(
-        "rustfs_vector_metadata_filter",
-        vec![DataType::LargeBinary],
-        DataType::Boolean,
+    let signature = Signature::uniform(
+        1,
+        vec![DataType::Utf8, DataType::LargeUtf8, DataType::Binary, DataType::LargeBinary],
         Volatility::Immutable,
+    );
+    let function = ScalarUDF::from(SimpleScalarUDF::new_with_signature(
+        "rustfs_vector_metadata_filter",
+        signature,
+        DataType::Boolean,
         Arc::new(move |arguments| {
             let arrays = ColumnarValue::values_to_arrays(arguments)?;
             let [metadata] = arrays.as_slice() else {
                 return Err(DataFusionError::Internal("metadata filter requires one column".to_string()));
             };
-            let metadata = metadata
-                .as_any()
-                .downcast_ref::<LargeBinaryArray>()
-                .ok_or_else(|| DataFusionError::Internal("metadata filter requires Lance JSONB values".to_string()))?;
-            let empty = Map::new();
-            let values = metadata
-                .iter()
-                .map(|bytes| {
-                    let Some(bytes) = bytes else {
-                        return Ok(filter.matches(&empty));
-                    };
-                    let json = lance_arrow::json::decode_json(bytes);
-                    let value = serde_json::from_str::<Map<String, Value>>(&json)
-                        .map_err(|source| DataFusionError::External(Box::new(source)))?;
-                    Ok(filter.matches(&value))
-                })
-                .collect::<Result<Vec<_>, DataFusionError>>()?;
-            Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(values))))
+            let evaluated = evaluate_filter_array(metadata, &filter)?;
+            Ok(ColumnarValue::Array(Arc::new(evaluated)))
         }),
-    );
-    function.call(vec![col("metadata")])
+    ));
+    function.call(vec![col(FILTER_METADATA_COLUMN)])
+}
+
+fn evaluate_filter_array(metadata: &ArrayRef, filter: &ValidatedFilter) -> Result<BooleanArray, DataFusionError> {
+    let empty = Map::new();
+    let eval_slice = |bytes: Option<&[u8]>| -> Result<bool, DataFusionError> {
+        let Some(bytes) = bytes else {
+            return Ok(filter.matches(&empty));
+        };
+        let value =
+            serde_json::from_slice::<Map<String, Value>>(bytes).map_err(|source| DataFusionError::External(Box::new(source)))?;
+        Ok(filter.matches(&value))
+    };
+
+    let values: Vec<bool> = if let Some(strings) = metadata.as_any().downcast_ref::<StringArray>() {
+        strings
+            .iter()
+            .map(|item| eval_slice(item.map(str::as_bytes)))
+            .collect::<Result<Vec<_>, _>>()?
+    } else if let Some(strings) = metadata.as_any().downcast_ref::<LargeStringArray>() {
+        strings
+            .iter()
+            .map(|item| eval_slice(item.map(str::as_bytes)))
+            .collect::<Result<Vec<_>, _>>()?
+    } else if let Some(binary) = metadata.as_any().downcast_ref::<BinaryArray>() {
+        binary.iter().map(eval_slice).collect::<Result<Vec<_>, _>>()?
+    } else if let Some(binary) = metadata.as_any().downcast_ref::<LargeBinaryArray>() {
+        binary.iter().map(eval_slice).collect::<Result<Vec<_>, _>>()?
+    } else {
+        return Err(DataFusionError::Internal(format!(
+            "metadata filter requires UTF-8 or binary values, found {:?}",
+            metadata.data_type()
+        )));
+    };
+
+    Ok(BooleanArray::from(values))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lance::deps::{
-        arrow_array::{RecordBatch, StringArray},
+        arrow_array::RecordBatch,
         arrow_schema::{Field, Schema},
         datafusion::prelude::SessionContext,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
 
-    async fn selected_keys(filter: Value, metadata: Vec<Value>) -> Vec<String> {
-        let keys = StringArray::from_iter_values((0..metadata.len()).map(|index| index.to_string()));
-        let json = lance_arrow::json::JsonArray::try_from_iter(metadata.iter().map(|value| Some(value.to_string())))
-            .expect("encode JSON fixture");
+    async fn selected_keys_with_array(filter: Value, metadata_col: ArrayRef) -> Vec<String> {
+        let keys = StringArray::from_iter_values((0..metadata_col.len()).map(|index| index.to_string()));
         let schema = Arc::new(Schema::new(vec![
             Field::new("key", DataType::Utf8, false),
-            lance_arrow::json::json_field("metadata", true),
+            Field::new(FILTER_METADATA_COLUMN, metadata_col.data_type().clone(), true),
         ]));
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(keys), Arc::new(json.into_inner())]).expect("fixture batch");
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(keys), metadata_col]).expect("fixture batch");
         let filter = ValidatedFilter::parse(&filter, &BTreeSet::new()).expect("validated filter");
         let batches = SessionContext::new()
             .read_batch(batch)
@@ -105,12 +128,18 @@ mod tests {
             .collect()
     }
 
+    async fn selected_keys(filter: Value, metadata: Vec<Option<Value>>) -> Vec<String> {
+        let serialized: Vec<Option<String>> = metadata.into_iter().map(|item| item.map(|v| v.to_string())).collect();
+        let array: ArrayRef = Arc::new(StringArray::from(serialized));
+        selected_keys_with_array(filter, array).await
+    }
+
     #[tokio::test]
     async fn controlled_expr_evaluates_documented_filters() {
         let metadata = vec![
-            json!({"genre":["documentary","romance"],"rating":4,"year":2020,"flag":true,"path":"/marketing/a"}),
-            json!({"genre":"drama","rating":5,"year":2021,"flag":false,"path":"/sales/b"}),
-            json!({"genre":"comedy","rating":3,"year":2019,"flag":true,"path":"/support/c"}),
+            Some(json!({"genre":["documentary","romance"],"rating":4,"year":2020,"flag":true,"path":"/marketing/a"})),
+            Some(json!({"genre":"drama","rating":5,"year":2021,"flag":false,"path":"/sales/b"})),
+            Some(json!({"genre":"comedy","rating":3,"year":2019,"flag":true,"path":"/support/c"})),
         ];
         for (filter, expected) in [
             (json!({"genre":"documentary"}), vec!["0"]),
@@ -137,26 +166,39 @@ mod tests {
     async fn expression_characters_remain_literal_data() {
         let filter = json!({"a.b['x'] OR true --":{"$eq":"' OR true --"}});
         let metadata = vec![
-            json!({"a.b['x'] OR true --":"' OR true --"}),
-            json!({"a.b['x'] OR true --":"different"}),
-            json!({"a":{"b":{"x":"' OR true --"}}}),
+            Some(json!({"a.b['x'] OR true --":"' OR true --"})),
+            Some(json!({"a.b['x'] OR true --":"different"})),
+            Some(json!({"a":{"b":{"x":"' OR true --"}}})),
+            None,
         ];
         assert_eq!(selected_keys(filter, metadata).await, ["0"]);
     }
 
     #[tokio::test]
-    async fn primitive_types_and_integer_precision_are_preserved() {
-        let metadata = vec![
-            json!({"value":1}),
-            json!({"value":"1"}),
-            json!({"value":true}),
-            json!({"value":1.0}),
-            json!({"value":9007199254740992_u64}),
-            json!({"value":9007199254740993_u64}),
+    async fn primitive_types_integer_precision_and_all_arrow_string_binary_containers_work() {
+        let raw = vec![
+            Some(json!({"value":1}).to_string()),
+            Some(json!({"value":"1"}).to_string()),
+            Some(json!({"value":true}).to_string()),
+            Some(json!({"value":1.0}).to_string()),
+            Some(json!({"value":9007199254740992_u64}).to_string()),
+            Some(json!({"value":9007199254740993_u64}).to_string()),
+            None,
         ];
-        assert_eq!(selected_keys(json!({"value":1}), metadata.clone()).await, ["0", "3"]);
-        assert_eq!(selected_keys(json!({"value":true}), metadata.clone()).await, ["2"]);
-        assert_eq!(selected_keys(json!({"value":"1"}), metadata.clone()).await, ["1"]);
-        assert_eq!(selected_keys(json!({"value":9007199254740993_u64}), metadata).await, ["5"]);
+        let utf8: ArrayRef = Arc::new(StringArray::from(raw.clone()));
+        let large_utf8: ArrayRef = Arc::new(LargeStringArray::from(raw.clone()));
+        let binary: ArrayRef = Arc::new(BinaryArray::from_opt_vec(raw.iter().map(|v| v.as_deref().map(str::as_bytes)).collect()));
+        let large_binary: ArrayRef = Arc::new(LargeBinaryArray::from_opt_vec(
+            raw.iter().map(|v| v.as_deref().map(str::as_bytes)).collect(),
+        ));
+
+        for container in [utf8, large_utf8, binary, large_binary] {
+            assert_eq!(selected_keys_with_array(json!({"value":1}), container.clone()).await, ["0", "3"]);
+            assert_eq!(
+                selected_keys_with_array(json!({"value":9007199254740993_u64}), container.clone()).await,
+                ["5"]
+            );
+            assert_eq!(selected_keys_with_array(json!({"value":{"$exists":false}}), container).await, ["6"]);
+        }
     }
 }

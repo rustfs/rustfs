@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::protocol::ProtocolError;
+use super::{engine::EngineRowLocator, protocol::ProtocolError};
 
 pub(crate) const SESSION_TTL_SECONDS: i64 = 900;
 pub(crate) const SESSION_CLOCK_ALLOWANCE_SECONDS: i64 = 60;
@@ -44,7 +44,6 @@ impl PaginationError {
 
 /// Hashes bind canonical server-resolved identity and request facts without disclosing credentials.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct SessionBinding {
     pub resource: [u8; 32],
     pub principal: [u8; 32],
@@ -52,22 +51,21 @@ pub(crate) struct SessionBinding {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct StoredMatch {
     pub key: String,
-    pub row_id: u64,
+    #[serde(alias = "row_id")]
+    pub locator: EngineRowLocator,
     pub distance_bits: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "operation", deny_unknown_fields)]
+#[serde(tag = "operation")]
 pub(crate) enum SessionResults {
     Query { matches: Vec<StoredMatch> },
     List,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct SessionState {
     pub binding: SessionBinding,
     pub snapshot_version: u64,
@@ -85,7 +83,6 @@ pub(crate) struct PaginationSession {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TokenClaims {
     version: u8,
     session_id: String,
@@ -156,7 +153,7 @@ pub(crate) fn digest_session_state(state: &SessionState) -> Result<[u8; 32], Pag
     struct CanonicalStoredMatchRef<'a> {
         distance_bits: u64,
         key: &'a str,
-        row_id: u64,
+        locator: EngineRowLocator,
     }
 
     struct CanonicalStoredMatchesRef<'a>(&'a [StoredMatch]);
@@ -169,7 +166,7 @@ pub(crate) fn digest_session_state(state: &SessionState) -> Result<[u8; 32], Pag
                 seq.serialize_element(&CanonicalStoredMatchRef {
                     distance_bits: item.distance_bits,
                     key: &item.key,
-                    row_id: item.row_id,
+                    locator: item.locator,
                 })?;
             }
             seq.end()

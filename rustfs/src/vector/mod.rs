@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(crate) mod access_core;
+pub(crate) mod engine;
 #[cfg(test)]
 pub(crate) mod fault_test;
 pub(crate) mod filter;

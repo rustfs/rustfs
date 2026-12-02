@@ -53,14 +53,14 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
     pub(super) fn new_page_session(
         &self,
         binding: SessionBinding,
-        snapshot: &DatasetSnapshot<B>,
+        snapshot: &VectorSnapshot<B>,
         issued_at: i64,
         results: SessionResults,
     ) -> Result<PaginationSession, VectorServiceError> {
         Ok(PaginationSession::new(SessionState {
             binding,
-            snapshot_version: snapshot.info().manifest_version,
-            snapshot_digest: *snapshot.info().reference.content_sha256().as_bytes(),
+            snapshot_version: snapshot.snapshot_version(),
+            snapshot_digest: snapshot.snapshot_digest(),
             issued_at,
             expires_at: issued_at
                 .checked_add(pagination::SESSION_TTL_SECONDS)
@@ -97,7 +97,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         bound: &BoundIndex<B>,
         value: &str,
         binding: &SessionBinding,
-    ) -> Result<(PaginationSession, DatasetSnapshot<B>, u64), VectorServiceError> {
+    ) -> Result<(PaginationSession, VectorSnapshot<B>, u64), VectorServiceError> {
         let token = ParsedToken::parse(value).map_err(|_| PaginationError::invalid_token())?;
         let managed = context
             .managed_query_results(bound.guard.clone(), bound.entry.definition())
@@ -123,10 +123,11 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             .map_err(|_| PaginationError::invalid_token())?;
         let version = NonZeroU64::new(session.state.snapshot_version).ok_or(PaginationError::CorruptSession)?;
         let snapshot = bound
-            .adapter
+            .engine
             .open_committed_version(&bound.access, bound.guard.resource_identity(), version)
-            .await?;
-        if snapshot.info().reference.content_sha256().as_bytes() != &session.state.snapshot_digest {
+            .await
+            .map_err(snapshot_reopen_error)?;
+        if snapshot.snapshot_digest() != session.state.snapshot_digest {
             return Err(PaginationError::CorruptSession.into());
         }
         bound.guard.check_held()?;
@@ -142,9 +143,32 @@ fn session_key(access: &ManagedObjectAccess, session_id: &str) -> Result<Catalog
     Ok(CatalogObjectKey::try_new(format!("{prefix}{session_id}.session"))?)
 }
 
-fn session_read_error(error: LanceManifestError) -> VectorServiceError {
+fn session_read_error(error: VectorManifestError) -> VectorServiceError {
     match error {
-        LanceManifestError::ObjectNotFound { .. } => PaginationError::invalid_token().into(),
+        VectorManifestError::ObjectNotFound { .. } => PaginationError::invalid_token().into(),
         other => other.into(),
+    }
+}
+
+fn snapshot_reopen_error(error: VectorManifestError) -> VectorServiceError {
+    match error {
+        VectorManifestError::VersionNotCommitted { .. } | VectorManifestError::ObjectNotFound { .. } => {
+            PaginationError::invalid_token().into()
+        }
+        other => other.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_snapshot_version_maps_to_invalid_pagination_token() {
+        let mapped = snapshot_reopen_error(VectorManifestError::VersionNotCommitted { version: 7 });
+        let VectorServiceError::Protocol(error) = mapped else {
+            panic!("expected 400 protocol validation error");
+        };
+        assert_eq!(error, PaginationError::invalid_token());
     }
 }

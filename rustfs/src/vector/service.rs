@@ -4,28 +4,30 @@
 use std::{
     num::{NonZeroU32, NonZeroUsize},
     sync::Arc,
+    time::Duration,
 };
 
+use rand::{TryRng as _, rngs::SysRng};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
     storage_api::vector::{BucketHandle, ManagedObjectAccess, ManagedTableId},
     table_catalog::{
-        CatalogCommitId, CatalogCommitParts, CatalogFormat, CatalogName, CatalogResourceIdentity, Namespace,
-        ObjectTableCatalogStore, TableCatalogObjectBackend, TableCatalogStoreError, VectorCatalogEntry,
-        VectorCatalogOperationGuard, VectorEffectiveEncryptionV1, VectorIndexCreateRequest, VectorIndexCreateReservation,
-        VectorIndexDefinitionV1,
+        CatalogCommitId, CatalogCommitParts, CatalogName, CatalogResourceIdentity, Namespace, ObjectTableCatalogStore,
+        TableCatalogObjectBackend, TableCatalogStoreError, VectorCatalogEntry, VectorCatalogOperationGuard,
+        VectorEffectiveEncryptionV1, VectorIndexCreateRequest, VectorIndexCreateReservation, VectorIndexDefinitionV1,
     },
 };
 
 use super::{
-    filter::{FilterError, ValidatedFilter},
-    lance::{
-        DatasetError, DatasetSnapshot, LanceManifestAdapter, LanceManifestError, LanceOperationContext, ManagedManifestObjects,
-        ManifestIoLimits, ManifestPrepareRequest, ProjectedVector, QueryMatch, VectorIndexManifestSpec, VectorProjection,
-        VectorRecord, decode_initialization_payload, encode_initialization_payload, plan_initial_manifest, validate_record_keys,
+    engine::{
+        self, ManagedVectorObjects, ProjectedVector, QueryMatch, VectorDatasetError, VectorEngine, VectorEngineCache,
+        VectorIndexSpec, VectorIoLimits, VectorManifestError, VectorOperationContext, VectorPrepareRequest, VectorProjection,
+        VectorRecord, VectorSnapshot, VectorSnapshotOps as _, decode_initialization_payload, default_catalog_format,
+        encode_initialization_payload, index_from_catalog, plan_initial_manifest, validate_record_keys,
     },
+    filter::{FilterError, ValidatedFilter},
     model::{VectorDistanceMetric, VectorInputError, validate_non_filterable_keys},
     pagination::{
         self, PaginationError, PaginationSession, ParsedToken, SessionBinding, SessionResults, SessionState, StoredMatch,
@@ -57,9 +59,9 @@ pub(crate) enum VectorServiceError {
     #[error("Vector Catalog operation failed")]
     Catalog(#[from] TableCatalogStoreError),
     #[error("Vector manifest operation failed")]
-    Manifest(#[from] LanceManifestError),
+    Manifest(#[from] VectorManifestError),
     #[error("Vector Dataset operation failed")]
-    Dataset(#[from] DatasetError),
+    Dataset(#[from] VectorDatasetError),
     #[error("Vector value validation failed")]
     Input(#[from] VectorInputError),
     #[error("Vector filter validation failed")]
@@ -82,7 +84,7 @@ pub(crate) enum VectorServiceError {
 
 pub(crate) struct ManagedDatasetAccess {
     pub access: ManagedObjectAccess,
-    pub objects: Arc<dyn ManagedManifestObjects>,
+    pub objects: Arc<dyn ManagedVectorObjects>,
 }
 
 /// Supplies the authenticated request, identity resolution, authorization and Managed I/O.
@@ -133,9 +135,9 @@ pub(crate) trait VectorRequestAccess: Send + Sync {
 
 pub(crate) struct VectorService<B: TableCatalogObjectBackend> {
     catalog: Arc<ObjectTableCatalogStore<B>>,
-    limits: ManifestIoLimits,
+    limits: VectorIoLimits,
     max_write_attempts: NonZeroUsize,
-    numeric_proof_cache: Arc<super::lance::LanceNumericProofCache>,
+    numeric_proof_cache: Arc<VectorEngineCache>,
 }
 
 pub(crate) enum VectorExecution<B: TableCatalogObjectBackend> {
@@ -144,7 +146,7 @@ pub(crate) enum VectorExecution<B: TableCatalogObjectBackend> {
 }
 
 pub(crate) struct PreparedVectorQuery<B: TableCatalogObjectBackend> {
-    pub snapshot: DatasetSnapshot<B>,
+    pub snapshot: VectorSnapshot<B>,
     /// Preserve exact scores and ordering until conversion to the protocol Float.
     pub candidates: Vec<QueryMatch>,
     pub metadata_rows: Option<Vec<ProjectedVector>>,
@@ -166,7 +168,7 @@ impl<B: TableCatalogObjectBackend> PreparedVectorQuery<B> {
         {
             return Err(VectorServiceError::InvalidContext("query metadata differs from its fixed candidates"));
         }
-        let distance_metric = public_metric(self.snapshot.info().index.distance_metric);
+        let distance_metric = public_metric(self.snapshot.distance_metric());
         let mut metadata_rows = self.metadata_rows.into_iter().flatten();
         let vectors = self
             .candidates
@@ -195,24 +197,24 @@ struct BoundIndex<B: TableCatalogObjectBackend> {
     entry: VectorCatalogEntry,
     guard: Arc<VectorCatalogOperationGuard>,
     access: ManagedObjectAccess,
-    adapter: LanceManifestAdapter<B>,
+    engine: VectorEngine<B>,
 }
 
 impl<B: TableCatalogObjectBackend> VectorService<B> {
     pub(crate) fn new(
         catalog: Arc<ObjectTableCatalogStore<B>>,
-        limits: ManifestIoLimits,
+        limits: VectorIoLimits,
         max_write_attempts: NonZeroUsize,
     ) -> Self {
         Self {
             catalog,
             limits,
             max_write_attempts,
-            numeric_proof_cache: Arc::new(super::lance::LanceNumericProofCache::default()),
+            numeric_proof_cache: Arc::new(VectorEngineCache::default()),
         }
     }
 
-    pub(crate) fn with_numeric_proof_cache(mut self, cache: Arc<super::lance::LanceNumericProofCache>) -> Self {
+    pub(crate) fn with_numeric_proof_cache(mut self, cache: Arc<VectorEngineCache>) -> Self {
         self.numeric_proof_cache = cache;
         self
     }
@@ -262,7 +264,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 }
                 let (guard, entry) = self.begin_index(context, None).await?;
                 // Decoding the current descriptor proves this is a supported Index.
-                LanceManifestAdapter::<B>::index_from_catalog(&entry)?;
+                index_from_catalog::<B>(&entry)?;
                 guard.check_held()?;
                 Response::UpdateIndexMode(dto::UpdateIndexModeOutput {})
             }
@@ -282,7 +284,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             .begin_vector_operation(context.bucket(), &namespace, context.index_name())
             .await?;
         if expected_resource.is_some_and(|expected| expected != guard.resource_identity()) {
-            return Err(LanceManifestError::ResourceMismatch {
+            return Err(VectorManifestError::ResourceMismatch {
                 reason: "Vector retry resource identity changed",
             }
             .into());
@@ -323,11 +325,11 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         expected_resource: Option<&CatalogResourceIdentity>,
     ) -> Result<BoundIndex<B>, VectorServiceError> {
         let (guard, entry) = self.begin_index(context, expected_resource).await?;
-        let index = LanceManifestAdapter::<B>::index_from_catalog(&entry)?;
+        let index = index_from_catalog::<B>(&entry)?;
         let managed = context.managed_dataset(guard.clone(), entry.definition()).await?;
         let access = managed.access;
-        let adapter = LanceManifestAdapter::new_guarded(
-            LanceOperationContext {
+        let engine = VectorEngine::new_guarded(
+            VectorOperationContext {
                 catalog: self.catalog.clone(),
                 objects: managed.objects,
                 access: access.clone(),
@@ -337,13 +339,13 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             context.index_name().clone(),
             index,
             self.limits,
-        )?
-        .with_numeric_proof_cache(self.numeric_proof_cache.clone())?;
+            self.numeric_proof_cache.clone(),
+        )?;
         Ok(BoundIndex {
             entry,
             guard,
             access,
-            adapter,
+            engine,
         })
     }
 
@@ -366,7 +368,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 operation: "allocate Index identity",
                 source: Box::new(source),
             })?,
-            CatalogFormat::Lance,
+            default_catalog_format(),
         )?;
         context
             .authorize_index(context.request(), &resource, &definition, None)
@@ -403,11 +405,9 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         }
         let index =
             decode_initialization_payload(reservation.initialization_payload(), &reservation.definition().effective_encryption)?;
-        let plan = plan_initial_manifest(reservation.resource_identity(), &index, reservation.create_id()).await?;
-        plan.verify_reserved_reference(reservation.planned_manifest())?;
         let managed = context.managed_dataset(guard.clone(), reservation.definition()).await?;
-        let adapter = LanceManifestAdapter::new_guarded(
-            LanceOperationContext {
+        let engine = VectorEngine::new_guarded(
+            VectorOperationContext {
                 catalog: self.catalog.clone(),
                 objects: managed.objects,
                 access: managed.access.clone(),
@@ -417,12 +417,12 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             reservation.name().clone(),
             index.clone(),
             self.limits,
-        )?
-        .with_numeric_proof_cache(self.numeric_proof_cache.clone())?;
-        let prepared = adapter
-            .prepare_initial_manifest(
+            self.numeric_proof_cache.clone(),
+        )?;
+        let prepared = engine
+            .prepare_reserved_initial_manifest(
                 &managed.access,
-                ManifestPrepareRequest {
+                VectorPrepareRequest {
                     parts: CatalogCommitParts {
                         resource_identity: reservation.resource_identity().clone(),
                         namespace: reservation.namespace().clone(),
@@ -435,7 +435,6 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     },
                     index,
                 },
-                &plan,
                 reservation.planned_manifest(),
             )
             .await?;
@@ -447,7 +446,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
 
     async fn get_index(&self, context: &dyn VectorRequestAccess) -> Result<dto::GetIndexOutput, VectorServiceError> {
         let (guard, entry) = self.begin_index(context, None).await?;
-        let index = LanceManifestAdapter::<B>::index_from_catalog(&entry)?;
+        let index = index_from_catalog::<B>(&entry)?;
         let created = entry.created_at()?;
         guard.check_held()?;
         Ok(dto::GetIndexOutput {
@@ -507,9 +506,12 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             let bound = self.bind_index(context, expected_resource.as_ref()).await?;
             expected_resource.get_or_insert_with(|| bound.guard.resource_identity().clone());
             let request = mutation_request(&bound, "put-vectors")?;
-            match bound.adapter.put_vectors(&bound.access, request, &records).await {
+            match bound.engine.put_vectors(&bound.access, request, &records).await {
                 Ok(_) => return Ok(()),
-                Err(error) if error.is_definite_conflict() && attempt + 1 < self.max_write_attempts.get() => continue,
+                Err(error) if error.is_definite_conflict() && attempt + 1 < self.max_write_attempts.get() => {
+                    tokio::time::sleep(write_retry_backoff(attempt + 1)).await;
+                    continue;
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -522,9 +524,12 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             let bound = self.bind_index(context, expected_resource.as_ref()).await?;
             expected_resource.get_or_insert_with(|| bound.guard.resource_identity().clone());
             let request = mutation_request(&bound, "delete-vectors")?;
-            match bound.adapter.delete_vectors(&bound.access, request, keys).await {
+            match bound.engine.delete_vectors(&bound.access, request, keys).await {
                 Ok(_) => return Ok(()),
-                Err(error) if error.is_definite_conflict() && attempt + 1 < self.max_write_attempts.get() => continue,
+                Err(error) if error.is_definite_conflict() && attempt + 1 < self.max_write_attempts.get() => {
+                    tokio::time::sleep(write_retry_backoff(attempt + 1)).await;
+                    continue;
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -562,7 +567,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             }
             (Some(session), snapshot, position)
         } else {
-            (None, bound.adapter.open_catalog_entry(&bound.access, &bound.entry).await?, 0)
+            (None, bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?, 0)
         };
         let return_data = input.return_data.unwrap_or(false);
         let return_metadata = input.return_metadata.unwrap_or(false);
@@ -582,7 +587,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             for row in batch {
                 let selected = offset % segments == segment;
                 if !selected {
-                    offset = offset.checked_add(1).ok_or(DatasetError::InvalidOffset)?;
+                    offset = offset.checked_add(1).ok_or(VectorDatasetError::InvalidOffset)?;
                     continue;
                 }
                 if vectors.len() == max_results {
@@ -608,7 +613,9 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                         source: Box::new(source),
                     })?
                     .len();
-                let next_bytes = processed_bytes.checked_add(row_bytes).ok_or(DatasetError::InvalidOffset)?;
+                let next_bytes = processed_bytes
+                    .checked_add(row_bytes)
+                    .ok_or(VectorDatasetError::InvalidOffset)?;
                 if next_bytes > 1024 * 1024 {
                     if vectors.is_empty() {
                         return Err(VectorServiceError::InvalidContext("one vector exceeds the ListVectors processing budget"));
@@ -617,7 +624,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     break 'scan;
                 }
                 processed_bytes = next_bytes;
-                offset = offset.checked_add(1).ok_or(DatasetError::InvalidOffset)?;
+                offset = offset.checked_add(1).ok_or(VectorDatasetError::InvalidOffset)?;
                 vectors.push(vector);
             }
         }
@@ -644,7 +651,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         input: &dto::GetVectorsInput,
     ) -> Result<dto::GetVectorsOutput, VectorServiceError> {
         let bound = self.bind_index(context, None).await?;
-        let snapshot = bound.adapter.open_catalog_entry(&bound.access, &bound.entry).await?;
+        let snapshot = bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?;
         let records = snapshot
             .get(
                 &input.keys,
@@ -689,7 +696,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 .iter()
                 .map(|item| QueryMatch {
                     key: item.key.clone(),
-                    row_id: item.row_id,
+                    locator: item.locator,
                     distance_f64: f64::from_bits(item.distance_bits),
                 })
                 .collect();
@@ -700,7 +707,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             };
             (snapshot, candidates, next)
         } else {
-            let index = LanceManifestAdapter::<B>::index_from_catalog(&bound.entry)?;
+            let index = index_from_catalog::<B>(&bound.entry)?;
             let filter = input
                 .filter
                 .as_ref()
@@ -711,10 +718,10 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 .filter(|count| *count <= 10_000)
                 .and_then(NonZeroUsize::new)
                 .ok_or_else(|| ProtocolError::validation("topK", "must be between 1 and 10000"))?;
-            let snapshot = bound.adapter.open_catalog_entry(&bound.access, &bound.entry).await?;
+            let snapshot = bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?;
             #[cfg(test)]
             bound
-                .adapter
+                .engine
                 .pause_query_snapshot(&snapshot, &bound.entry.head().expected_head())
                 .await;
             let mut candidates = snapshot.query_matches(&input.query_vector.float32, top_k, filter).await?;
@@ -723,7 +730,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     .iter()
                     .map(|candidate| StoredMatch {
                         key: candidate.key.clone(),
-                        row_id: candidate.row_id,
+                        locator: candidate.locator,
                         distance_bits: candidate.distance_f64.to_bits(),
                     })
                     .collect();
@@ -737,9 +744,10 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             (snapshot, candidates, next)
         };
         let metadata_rows = if input.return_metadata.unwrap_or(false) {
+            let locators: Vec<engine::EngineRowLocator> = candidates.iter().map(|candidate| candidate.locator).collect();
             let rows = snapshot
-                .take_rows(
-                    &candidates.iter().map(|candidate| candidate.row_id).collect::<Vec<_>>(),
+                .hydrate_rows(
+                    &locators,
                     VectorProjection {
                         data: false,
                         metadata: true,
@@ -764,11 +772,21 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
     }
 }
 
+fn write_retry_backoff(retry_attempt: usize) -> Duration {
+    let mut byte = [0_u8; 1];
+    let jitter_ms = match SysRng.try_fill_bytes(&mut byte) {
+        Ok(()) => 5 + u64::from(byte[0] % 21),
+        Err(_) => 15,
+    };
+    let factor = u64::try_from(retry_attempt.max(1)).unwrap_or(u64::MAX);
+    Duration::from_millis(jitter_ms.saturating_mul(factor).min(250))
+}
+
 fn mutation_request<B: TableCatalogObjectBackend>(
     bound: &BoundIndex<B>,
     operation: &str,
-) -> Result<ManifestPrepareRequest, VectorServiceError> {
-    Ok(ManifestPrepareRequest {
+) -> Result<VectorPrepareRequest, VectorServiceError> {
+    Ok(VectorPrepareRequest {
         parts: CatalogCommitParts {
             resource_identity: bound.guard.resource_identity().clone(),
             namespace: bound.guard.namespace().clone(),
@@ -779,7 +797,7 @@ fn mutation_request<B: TableCatalogObjectBackend>(
             idempotency_key: None,
             writer: None,
         },
-        index: LanceManifestAdapter::<B>::index_from_catalog(&bound.entry)?,
+        index: index_from_catalog::<B>(&bound.entry)?,
     })
 }
 
@@ -806,7 +824,7 @@ fn index_arn(bucket: &BucketHandle, name: &CatalogName) -> String {
 fn create_index_spec(
     input: &dto::CreateIndexInput,
     encryption: &VectorEffectiveEncryptionV1,
-) -> Result<VectorIndexManifestSpec, VectorServiceError> {
+) -> Result<VectorIndexSpec, VectorServiceError> {
     let dimension = u32::try_from(input.dimension)
         .ok()
         .and_then(NonZeroU32::new)
@@ -818,7 +836,7 @@ fn create_index_spec(
         .map(|config| validate_non_filterable_keys(&config.non_filterable_metadata_keys))
         .transpose()?
         .unwrap_or_default();
-    Ok(VectorIndexManifestSpec {
+    Ok(VectorIndexSpec {
         schema_version: 1,
         dimension,
         distance_metric: match input.distance_metric {
@@ -848,5 +866,22 @@ fn public_encryption(encryption: &VectorEffectiveEncryptionV1) -> Option<dto::En
             sse_type: Some(dto::SseType::AwsKms),
             kms_key_arn: Some(kms_key_arn.clone()),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_retry_backoff_stays_within_scaled_bounded_window() {
+        for _ in 0..32 {
+            let first = write_retry_backoff(1).as_millis();
+            assert!((5..=25).contains(&first), "first retry {first}ms outside 5..=25ms");
+            let second = write_retry_backoff(2).as_millis();
+            assert!((10..=50).contains(&second), "second retry {second}ms outside 10..=50ms");
+            let capped = write_retry_backoff(100).as_millis();
+            assert!((250..=250).contains(&capped), "large retry {capped}ms must cap at 250ms");
+        }
     }
 }
