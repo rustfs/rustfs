@@ -2055,7 +2055,11 @@ mod tests {
         let Disk::Local(local) = disks[0].as_ref() else {
             panic!("expected a local drive");
         };
-        let lease = local.get_disk().lock_delete_discovery_for_test(bucket).await;
+        let lease = local
+            .get_disk()
+            .lock_delete_discovery_bucket(bucket)
+            .await
+            .expect("hold bucket lease");
         pass.discover_page(&store, Instant::now(), &cancel).await;
         assert!(
             pass.deferred.is_empty(),
@@ -2072,6 +2076,14 @@ mod tests {
             ),
             "the original page and its continuation stay owned across the deadline"
         );
+        let volumes = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::disk::with_background_disk_io(cancel.clone(), local.list_volumes()),
+        )
+        .await
+        .expect("another background operation can use the disk while discovery waits for its bucket lease")
+        .expect("list volumes under background admission");
+        assert!(volumes.iter().any(|volume| volume.name == other));
         drop(lease);
         finish_page(&mut pass, &store, &cancel).await;
         assert_eq!(
@@ -2093,7 +2105,11 @@ mod tests {
             .await
             .expect("source incarnation");
         pass.scans[0].buckets.as_mut().expect("open inventory")[0].incarnation = Some(incarnation);
-        let _lease = local.get_disk().lock_delete_discovery_for_test(other).await;
+        let _lease = local
+            .get_disk()
+            .lock_delete_discovery_bucket(other)
+            .await
+            .expect("hold bucket lease");
         tokio::time::pause();
         pass.discover_page(&store, Instant::now(), &cancel).await;
         tokio::time::advance(DISCOVERY_PAGE_STALL).await;
