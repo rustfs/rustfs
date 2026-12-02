@@ -557,6 +557,23 @@ pub fn table_bucket_catalog_metadata_prefix(bucket: &str) -> String {
 /// Internal physical names are reserved even if their identity record is missing.
 pub const BUCKET_VECTOR_STORAGE_PREFIX: &str = "rustfs-v-";
 
+/// Server-owned pagination sessions in physical Vector buckets carry no dataset quota charge.
+pub fn is_vector_pagination_session(bucket: &str, object: &str) -> bool {
+    if !bucket.starts_with(BUCKET_VECTOR_STORAGE_PREFIX) {
+        return false;
+    }
+    let Some(path) = object.strip_prefix(".rustfs-table/") else {
+        return false;
+    };
+    let Some((table, file)) = path.split_once("/query-results/") else {
+        return false;
+    };
+    Uuid::parse_str(table).is_ok_and(|id| !id.is_nil())
+        && file
+            .strip_suffix(".session")
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+}
+
 #[derive(Debug)]
 struct BucketIdentityConfigError(&'static str);
 

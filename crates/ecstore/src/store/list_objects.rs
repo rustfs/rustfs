@@ -1438,19 +1438,7 @@ impl ECStore {
             .acquire_object_read_lock_if_needed("lifecycle_versions", bucket, &disk_object, &mut opts)
             .await?;
 
-        // As with version listings, include every physical set: migration can
-        // leave a key's history in more than its current hash destination.
-        let reads = self
-            .pools
-            .iter()
-            .flat_map(|pool| &pool.disk_set)
-            .map(|set| set.read_object_versions_for_lifecycle(bucket, object));
-        let mut entries = Vec::new();
-        for result in join_all(reads).await {
-            if let Some(entry) = result.map_err(|error| to_object_err(error.into(), vec![bucket, object]))? {
-                entries.push(entry);
-            }
-        }
+        let versions = self.read_object_version_history(bucket, object, &[]).await?;
         if self.pools.is_empty()
             || bucket_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
             || opts
@@ -1462,6 +1450,34 @@ impl ECStore {
         {
             return Err(Error::PreconditionFailed);
         }
+        let versioned = versioning.versioned(object);
+        Ok(versions
+            .iter()
+            .map(|version| ObjectInfo::from_file_info(version, bucket, object, versioned))
+            .collect())
+    }
+
+    pub(super) async fn read_object_version_history(
+        &self,
+        bucket: &str,
+        object: &str,
+        retired: &[usize],
+    ) -> Result<Vec<rustfs_filemeta::FileInfo>> {
+        // As with version listings, include every physical set: migration can
+        // leave a key's history in more than its current hash destination.
+        let reads = self
+            .pools
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !retired.contains(index))
+            .flat_map(|(_, pool)| &pool.disk_set)
+            .map(|set| set.read_object_version_history(bucket, object));
+        let mut entries = Vec::new();
+        for result in join_all(reads).await {
+            if let Some(entry) = result.map_err(|error| to_object_err(error.into(), vec![bucket, object]))? {
+                entries.push(entry);
+            }
+        }
         let mut entries = entries.into_iter();
         let Some(mut entry) = entries.next() else {
             return Ok(Vec::new());
@@ -1469,15 +1485,7 @@ impl ECStore {
         if entries.len() > 0 {
             merge_object_entry_versions(&mut entry, entries, log_listing_merge_corruption)?;
         }
-        // This projection excludes tier free-version bookkeeping but retains
-        // pending version purges for the evaluator's replication safeguards.
-        let versions = entry.file_info_versions(bucket)?;
-        let versioned = versioning.versioned(object);
-        Ok(versions
-            .versions
-            .iter()
-            .map(|version| ObjectInfo::from_file_info(version, bucket, object, versioned))
-            .collect())
+        Ok(entry.file_info_versions(bucket)?.versions)
     }
 
     async fn inner_list_object_versions_with_projection(
@@ -2729,7 +2737,7 @@ fn merge_object_entry_versions(
                     let equivalent = if info.delete_marker && previous_info.delete_marker {
                         super::object::is_equivalent_data_movement_delete_marker(&info, previous_info)
                     } else {
-                        crate::data_movement::is_equivalent_data_movement_object_identity(&info, previous_info, true, true)
+                        crate::data_movement::equivalent_listed_object_versions(&info, previous_info)
                     };
                     if !equivalent {
                         return Err(corrupt("version_identity_conflict"));
@@ -9098,7 +9106,15 @@ mod test {
         let first = test_object_meta_entry_with_erasure_versions("key", &[(time, "same-etag", 4, 2)]);
         let second = rewrite_test_version(
             test_object_meta_entry_with_erasure_versions("key", &[(time, "same-etag", 6, 2)]),
-            |version| version.object.as_mut().expect("object version").data_dir = Some(Uuid::from_u128(42)),
+            |version| {
+                let object = version.object.as_mut().expect("object version");
+                let original = object.data_dir.replace(Uuid::from_u128(42)).expect("source data directory");
+                rustfs_utils::http::insert_bytes(
+                    &mut object.meta_sys,
+                    crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+                    original.to_string().into_bytes(),
+                );
+            },
         );
         let forward = merge_test_object_entries(vec![first.clone(), second.clone()])
             .await

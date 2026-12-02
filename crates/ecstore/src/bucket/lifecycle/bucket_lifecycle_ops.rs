@@ -5692,26 +5692,25 @@ const _MAX_RESTORE_OBJECT_REQUEST_SIZE: i64 = 2 << 20;
 
 /// Builds an exact-version lifecycle delete target with the concrete
 /// generation observed by the evaluator. The null S3 version ID is reusable,
-/// so null data versions additionally require a write-unique data directory.
+/// so a null data version needs a body revision that survives pool movement.
 pub fn lifecycle_version_delete_target(oi: &ObjectInfo) -> Option<ObjectToDelete> {
     let version_id = oi.version_id?;
-    if version_id.is_nil()
-        && ((!oi.delete_marker && oi.data_dir.is_none_or(|data_dir| data_dir.is_nil()))
-            || (oi.delete_marker && oi.mod_time.is_none_or(|mod_time| mod_time == OffsetDateTime::UNIX_EPOCH)))
-    {
-        return None;
-    }
-
     let target = ObjectToDelete {
         object_name: oi.name.clone(),
         version_id: Some(version_id),
         ..Default::default()
     };
-    Some(if version_id.is_nil() {
-        target.with_expected_identity(oi.data_dir, oi.mod_time, oi.delete_marker)
+    if !version_id.is_nil() {
+        return Some(target);
+    }
+    let revision = if oi.delete_marker {
+        oi.mod_time.filter(|time| *time != OffsetDateTime::UNIX_EPOCH)?;
+        oi.data_dir
     } else {
-        target
-    })
+        oi.data_dir.filter(|id| !id.is_nil())?;
+        oi.logical_body_revision()
+    };
+    Some(target.with_expected_identity(revision, oi.mod_time, oi.delete_marker))
 }
 
 pub async fn eval_action_from_lifecycle(

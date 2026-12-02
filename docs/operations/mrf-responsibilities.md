@@ -23,6 +23,16 @@ An action body has a topology-derived `nodeId` and a `request` object. Refresh n
 
 Read the returned per-node outcome before treating an action as acknowledged. Successful action replies retain the durable responsibility and explicitly report `dataVerified: false`. A timeout is ambiguous: observe the same ID on the same node before retrying, and retain the original risk-acceptance request ID. Disappearance from a parked list can mean the entry became `active`; disappearance from a single-ID lookup is not a verification receipt.
 
+## Held legacy object deleted after the repair
+
+A `held_unverified_legacy` responsibility leaves automatic Deep heal dispatch. The owner can release a held unversioned partial-write responsibility after a read-only probe establishes absence on every member in its original pool/set and finds no pending delete transactions. This requires the recorded bucket incarnation and the same responsibility lease. A live object, incomplete evidence, unavailable disks, or a changed identity leaves the responsibility pending.
+
+The owner starts at most one probe per second with one in flight. An individual key is eligible again after one minute. The owner schedules probes independently of foreground DELETE. Monitor `rustfs_heal_mrf_held_absence_probe_total` for proof, retention, timeout, and unavailable outcomes. An operator can still target a matching responsibility with `recheck`.
+
+The owner also checks exact bucket retirement records in a separate background slot. One lookup may run at a time with a five-second deadline, and a generation becomes eligible again five seconds after a lookup starts. While the lookup waits, the consumer can accept and commit new durable responsibilities. Monitor `rustfs_heal_mrf_bucket_retirement_probe_total` for the lookup outcomes.
+
+Active durable replay shares one live incarnation lookup per bucket within a dispatch pass. After one second the pass stops starting lookups for new buckets. A lookup in progress uses the storage timeout, and unexamined work stays due for a later pass. Storage checks the expected incarnation again when executing the repair.
+
 ## Blocked delete generation
 
 The status `blocked_delete_generation_conflict` means repeated inspection found a live object generation that the committed delete cannot remove. The responsibility lists the bucket, object, and `deleteTransactionId`. RustFS retains the receipts, the live generation, and the partial-write responsibility. Automatic dispatch pauses on the owning node. After resolving the generation conflict, use `recheck` with the responsibility ID and bucket incarnation. On restart, the owner reads the retained receipts again before deciding whether to resume or block.

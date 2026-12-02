@@ -277,6 +277,7 @@ pub struct LockLostSignal {
     lost: AtomicBool,
     valid_until: Mutex<Option<Instant>>,
     notify: Notify,
+    voters: Option<Box<(usize, Vec<Arc<LockLostSignal>>)>>,
 }
 
 impl LockLostSignal {
@@ -308,6 +309,12 @@ impl LockLostSignal {
         if self.lost.load(Ordering::SeqCst) {
             return true;
         }
+        if let Some((quorum, votes)) = self.voters.as_deref()
+            && votes.iter().filter(|vote| !vote.is_lost()).count() < *quorum
+        {
+            self.mark_lost();
+            return true;
+        }
         let expired = match self.valid_until.lock() {
             Ok(deadline) => deadline.is_some_and(|valid_until| Instant::now() >= valid_until),
             Err(_) => true,
@@ -320,6 +327,22 @@ impl LockLostSignal {
 
     /// Resolves once the lock is declared lost (immediately if already lost).
     pub async fn notified(&self) {
+        if let Some((_, votes)) = self.voters.as_deref() {
+            let mut losses: FuturesUnordered<_> = votes.iter().map(|vote| Box::pin(vote.notified())).collect();
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.is_lost() {
+                    break;
+                }
+                tokio::select! {
+                    _ = notified => {}
+                    _ = losses.next() => {}
+                }
+            }
+            return;
+        }
         self.notified_after_registration(|| {}).await;
     }
 
@@ -439,6 +462,20 @@ struct LockRefreshStats {
     refresh_errors: usize,
 }
 
+/// One confirmed writer grant, renewed only by the guard that acquired it.
+#[derive(Clone, Debug)]
+struct WriteVote {
+    client: Arc<dyn LockClient>,
+    lock_id: LockId,
+    lease: Arc<LockLostSignal>,
+}
+
+#[derive(Debug)]
+struct WriteDomainOwnership {
+    votes: Arc<[WriteVote]>,
+    owners: Vec<Arc<crate::namespace::NamespaceLockGuard>>,
+}
+
 /// A RAII guard for distributed locks that releases the lock asynchronously when dropped.
 #[derive(Debug)]
 pub struct DistributedLockGuard {
@@ -454,6 +491,7 @@ pub struct DistributedLockGuard {
     refresh_task: Option<JoinHandle<()>>,
     /// Lock-loss signal, shared with the heartbeat task.
     lock_lost: Arc<LockLostSignal>,
+    write_domain: Option<Box<WriteDomainOwnership>>,
     cache_fence_proof: Option<CacheFenceProof>,
 }
 
@@ -464,7 +502,13 @@ impl DistributedLockGuard {
     /// - `entries` is the full list of underlying leases that should be refreshed and released
     ///   with this guard.
     /// - `heartbeat`: lease TTL, optional renewal cadence, quorum, and diagnostics.
-    fn new(lock_id: LockId, entries: Vec<HeldLockEntry>, lock_type: LockType, heartbeat: LockHeartbeatConfig) -> Self {
+    fn new(
+        lock_id: LockId,
+        entries: Vec<HeldLockEntry>,
+        lock_type: LockType,
+        heartbeat: LockHeartbeatConfig,
+        track_write_votes: bool,
+    ) -> Self {
         record_lock_held_acquire(lock_type);
         let cache_fence_proof = (lock_type == LockType::Shared)
             .then(|| {
@@ -481,14 +525,34 @@ impl DistributedLockGuard {
             None => lock_lost.mark_lost(),
         }
         // Non-renewable guards are fenced directly by LockLostSignal's deadline checks.
+        let write_votes: Option<Arc<[WriteVote]>> = track_write_votes.then(|| {
+            entries
+                .iter()
+                .map(|entry| {
+                    let lease = Arc::new(LockLostSignal::default());
+                    lease.set_valid_until(entry.valid_until);
+                    WriteVote {
+                        client: Arc::clone(&entry.client),
+                        lock_id: entry.lock_id.clone(),
+                        lease,
+                    }
+                })
+                .collect()
+        });
         let refresh_task = heartbeat.interval.and_then(|_| {
             tokio::runtime::Handle::try_current().ok().map(|handle| {
                 let entries = entries.clone();
                 let lock_lost = lock_lost.clone();
-                handle.spawn(Self::run_heartbeat(entries, heartbeat, lock_lost))
+                handle.spawn(Self::run_heartbeat(entries, heartbeat, lock_lost, write_votes.clone()))
             })
         });
         Self {
+            write_domain: write_votes.map(|votes| {
+                Box::new(WriteDomainOwnership {
+                    votes,
+                    owners: Vec::new(),
+                })
+            }),
             lock_id,
             entries,
             lock_type,
@@ -535,7 +599,12 @@ impl DistributedLockGuard {
     /// retain the previous deadline, so transient jitter is tolerated but an unconfirmed lease
     /// can never remain valid beyond its backend TTL. Waiting for a slow refresh is also fenced
     /// by the current quorum deadline.
-    async fn run_heartbeat(mut entries: Vec<HeldLockEntry>, config: LockHeartbeatConfig, lock_lost: Arc<LockLostSignal>) {
+    async fn run_heartbeat(
+        mut entries: Vec<HeldLockEntry>,
+        config: LockHeartbeatConfig,
+        lock_lost: Arc<LockLostSignal>,
+        write_votes: Option<Arc<[WriteVote]>>,
+    ) {
         let Some(interval) = config.interval else {
             return;
         };
@@ -598,10 +667,16 @@ impl DistributedLockGuard {
                     Ok(true) => {
                         stats.refreshed += 1;
                         entries[idx].valid_until = refresh_started.checked_add(config.ttl).unwrap_or(refresh_started);
+                        if let Some(vote) = write_votes.as_deref().and_then(|votes| votes.get(idx)) {
+                            vote.lease.set_valid_until(entries[idx].valid_until);
+                        }
                     }
                     Ok(false) => {
                         stats.not_found += 1;
                         entries[idx].valid_until = Instant::now();
+                        if let Some(vote) = write_votes.as_deref().and_then(|votes| votes.get(idx)) {
+                            vote.lease.mark_lost();
+                        }
                     }
                     Err(_) => stats.refresh_errors += 1,
                 }
@@ -614,9 +689,18 @@ impl DistributedLockGuard {
         &self.lock_id
     }
 
+    fn write_votes(&self) -> &[WriteVote] {
+        self.write_domain.as_deref().map_or(&[], |domain| &domain.votes)
+    }
+
     /// Actual granted peer identities, which may differ from the logical guard ID.
     pub fn granted_lock_ids(&self) -> impl Iterator<Item = &LockId> {
-        self.entries.iter().map(|entry| &entry.lock_id)
+        self.entries.iter().map(|entry| &entry.lock_id).chain(
+            self.write_domain
+                .iter()
+                .filter(|domain| !domain.owners.is_empty())
+                .flat_map(|domain| domain.votes.iter().map(|vote| &vote.lock_id)),
+        )
     }
 
     /// Read-quorum cache-fence proof carried by this guard, when every required
@@ -646,12 +730,24 @@ impl DistributedLockGuard {
         }
     }
 
+    fn invalidate_write_votes(&mut self) {
+        if let Some(domain) = self.write_domain.take() {
+            self.lock_lost.mark_lost();
+            if domain.owners.is_empty() {
+                for vote in domain.votes.iter() {
+                    vote.lease.mark_lost();
+                }
+            }
+        }
+    }
+
     /// Manually disarm the guard so dropping it won't release the lock.
     /// Call this if you explicitly released the lock elsewhere.
     pub fn disarm(&mut self) {
         // Stop renewing a lock the caller says it released elsewhere.
         self.stop_heartbeat();
         if !self.disarmed {
+            self.invalidate_write_votes();
             record_lock_held_release(self.lock_type);
         }
         self.disarmed = true;
@@ -678,6 +774,7 @@ impl DistributedLockGuard {
 
         let entries = self.entries.iter().map(HeldLockEntry::release_entry).collect();
         DistributedLock::spawn_release_cleanup(entries, "distributed_lock_guard_release");
+        self.invalidate_write_votes();
 
         // Disarm to prevent double-release on drop
         self.disarmed = true;
@@ -697,7 +794,7 @@ impl Drop for DistributedLockGuard {
 
 /// Distributed lock handler for distributed use cases
 /// Uses quorum-based acquisition and aggregate lock ID mapping
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DistributedLock {
     /// Lock clients for this namespace
     clients: Arc<[Arc<dyn LockClient>]>,
@@ -744,7 +841,20 @@ struct LockAcquireQuorumResult {
     attempt_timed_out: bool,
 }
 
+/// Whether both domains contain the same nonempty set of distinct write voters.
+pub fn same_write_voters(left: &[Arc<dyn LockClient>], right: &[Arc<dyn LockClient>]) -> bool {
+    !left.is_empty()
+        && left.len() == right.len()
+        && left.iter().enumerate().all(|(idx, client)| {
+            !left[..idx].iter().any(|other| Arc::ptr_eq(client, other)) && right.iter().any(|other| Arc::ptr_eq(client, other))
+        })
+}
+
 impl DistributedLock {
+    pub(crate) fn shares_write_backend(&self, other: &Self) -> bool {
+        self.quorum == other.quorum && same_write_voters(&self.clients, &other.clients)
+    }
+
     /// Create new distributed lock
     pub fn new(namespace: String, clients: Vec<Arc<dyn LockClient>>, quorum: usize) -> Self {
         Self::new_shared(namespace.into(), clients.into(), quorum)
@@ -799,6 +909,14 @@ impl DistributedLock {
     /// Acquire a lock and return a RAII guard
     #[hotpath::measure]
     pub(crate) async fn acquire_guard(&self, request: &LockRequest) -> Result<Option<DistributedLockGuard>> {
+        self.acquire_guard_for_domain(request, false).await
+    }
+
+    async fn acquire_guard_for_domain(
+        &self,
+        request: &LockRequest,
+        track_write_votes: bool,
+    ) -> Result<Option<DistributedLockGuard>> {
         if self.clients.is_empty() {
             return Err(LockError::internal("No lock clients available"));
         }
@@ -834,6 +952,7 @@ impl DistributedLock {
                 individual_locks,
                 request.lock_type,
                 heartbeat,
+                track_write_votes,
             )))
         } else {
             // Check if it's a timeout or quorum failure
@@ -896,6 +1015,109 @@ impl DistributedLock {
             .with_acquire_timeout(timeout)
             .with_ttl(ttl);
         self.acquire_guard(&req).await
+    }
+
+    /// Acquire this domain's write quorum, retaining any same-key peer leases
+    /// already owned by the enclosing publication.
+    pub(crate) async fn extend_write_lock(
+        &self,
+        resource: ObjectKey,
+        owner: &str,
+        timeout: Duration,
+        held: &[Arc<crate::namespace::NamespaceLockGuard>],
+    ) -> Result<DistributedLockGuard> {
+        use crate::namespace::NamespaceLockGuard;
+        for owner in held {
+            if let NamespaceLockGuard::Standard(guard) = owner.as_ref()
+                && guard.lock_id.resource == resource
+                && !guard.disarmed
+                && guard.write_domain.is_none()
+                && guard
+                    .entries
+                    .iter()
+                    .any(|entry| self.clients.iter().any(|client| Arc::ptr_eq(client, &entry.client)))
+            {
+                return Err(LockError::invalid_handle(guard.lock_id.to_string()));
+            }
+        }
+        let mut votes: Vec<WriteVote> = Vec::new();
+        let mut missing = Vec::new();
+        let mut owners = Vec::new();
+        for client in self.clients.iter() {
+            if votes.iter().any(|vote| Arc::ptr_eq(&vote.client, client)) || missing.iter().any(|peer| Arc::ptr_eq(peer, client))
+            {
+                return Err(LockError::internal("write lock domain has a duplicate voter"));
+            }
+            let grant = held.iter().find_map(|owner| match owner.as_ref() {
+                NamespaceLockGuard::Standard(guard)
+                    if !guard.disarmed && !guard.is_lock_lost() && guard.lock_id.resource == resource =>
+                {
+                    guard
+                        .write_votes()
+                        .iter()
+                        .find(|vote| Arc::ptr_eq(&vote.client, client) && !vote.lease.is_lost())
+                        .map(|vote| (owner, vote))
+                }
+                _ => None,
+            });
+            if let Some((owner, vote)) = grant {
+                if !owners.iter().any(|held| Arc::ptr_eq(held, owner)) {
+                    owners.push(Arc::clone(owner));
+                }
+                votes.push(vote.clone());
+            } else {
+                missing.push(Arc::clone(client));
+            }
+        }
+        let request = LockRequest::new(resource.clone(), LockType::Exclusive, owner)
+            .with_acquire_timeout(timeout)
+            .with_ttl(crate::fast_lock::DEFAULT_LOCK_TIMEOUT);
+        if votes.is_empty() {
+            return self
+                .acquire_guard_for_domain(&request, true)
+                .await?
+                .ok_or_else(|| LockError::timeout(resource.to_string(), timeout));
+        }
+        if votes.len() + missing.len() < self.quorum {
+            return Err(LockError::QuorumNotReached {
+                required: self.quorum,
+                achieved: votes.len(),
+            });
+        }
+        if votes.len() < self.quorum {
+            let remaining = Self::new_shared(Arc::clone(&self.namespace), missing.into(), self.quorum - votes.len());
+            let additional = remaining
+                .acquire_guard_for_domain(&request, true)
+                .await?
+                .ok_or_else(|| LockError::timeout(resource.to_string(), timeout))?;
+            votes.extend(additional.write_votes().iter().cloned());
+            owners.push(Arc::new(NamespaceLockGuard::Standard(additional)));
+        }
+        let live = votes.iter().filter(|vote| !vote.lease.is_lost()).count();
+        if live < self.quorum {
+            return Err(LockError::QuorumNotReached {
+                required: self.quorum,
+                achieved: live,
+            });
+        }
+        let lock_lost = Arc::new(LockLostSignal {
+            voters: Some(Box::new((self.quorum, votes.iter().map(|vote| Arc::clone(&vote.lease)).collect()))),
+            ..Default::default()
+        });
+        record_lock_held_acquire(LockType::Exclusive);
+        Ok(DistributedLockGuard {
+            lock_id: LockId::new_unique(&resource),
+            entries: Vec::new(),
+            lock_type: LockType::Exclusive,
+            disarmed: false,
+            refresh_task: None,
+            lock_lost,
+            cache_fence_proof: None,
+            write_domain: Some(Box::new(WriteDomainOwnership {
+                votes: votes.into(),
+                owners,
+            })),
+        })
     }
 
     /// Convenience: acquire exclusive lock with expected contention logs suppressed
@@ -1204,6 +1426,7 @@ impl DistributedLock {
                             entries,
                             LockType::Exclusive,
                             heartbeat,
+                            false,
                         )));
                     }
                 }
@@ -2498,6 +2721,110 @@ mod tests {
         (0..count)
             .map(|_| Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new()))) as Arc<dyn LockClient>)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn extending_a_write_quorum_rejects_overlapping_untracked_owners() {
+        use crate::namespace::NamespaceLockGuard;
+        let clients = stamped_voters(2);
+        let fixed = DistributedLock::new("fixed".into(), vec![clients[0].clone()], 1);
+        let disjoint = DistributedLock::new("disjoint".into(), vec![clients[1].clone()], 1);
+        let target = DistributedLock::new("target".into(), clients, 2);
+        let key = ObjectKey::new("bucket", "object");
+        let timeout = Duration::from_secs(10);
+        let owner = fixed
+            .lock_guard(key.clone(), "fixed", timeout, timeout)
+            .await
+            .unwrap()
+            .unwrap();
+        let held = [Arc::new(NamespaceLockGuard::Standard(owner))];
+        let result = tokio::time::timeout(
+            Duration::from_millis(200),
+            target.extend_write_lock(key.clone(), "extend", timeout, &held),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(LockError::InvalidHandle { .. })));
+        assert!(disjoint.extend_write_lock(key, "disjoint", timeout, &held).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn overlapping_write_domains_reuse_only_live_same_key_grants() {
+        use crate::namespace::NamespaceLockGuard;
+        let clients = stamped_voters(4);
+        let fixed = DistributedLock::new("fixed".into(), clients[..3].to_vec(), 3);
+        let target = DistributedLock::new("target".into(), clients[1..].to_vec(), 3);
+        let key = ObjectKey::new("bucket", "catalog");
+        let timeout = Duration::from_secs(1);
+        let owner = fixed.extend_write_lock(key.clone(), "catalog", timeout, &[]).await.unwrap();
+        let original: Vec<_> = owner.granted_lock_ids().cloned().collect();
+        let fixed_guard = Arc::new(NamespaceLockGuard::Standard(owner));
+        let held = [fixed_guard];
+        let group = target.extend_write_lock(key.clone(), "put", timeout, &held).await.unwrap();
+        assert_eq!(group.granted_lock_ids().count(), 3);
+        assert_eq!(group.granted_lock_ids().filter(|id| original.contains(id)).count(), 2);
+        drop(held);
+        assert!(!group.is_lock_lost(), "the publication must retain its original owners");
+        let different = ObjectKey::new("bucket", "another-key");
+        let group = Arc::new(NamespaceLockGuard::Standard(group));
+        let independent = target
+            .extend_write_lock(different.clone(), "another", timeout, std::slice::from_ref(&group))
+            .await
+            .unwrap();
+        assert!(independent.granted_lock_ids().all(|id| id.resource == different));
+        let NamespaceLockGuard::Standard(group) = group.as_ref() else { unreachable!() };
+        group.write_votes()[0].lease.mark_lost();
+        assert!(group.is_lock_lost(), "the target requires every member of its three-vote quorum");
+        tokio::time::timeout(timeout, group.lock_lost.notified()).await.unwrap();
+        assert!(!independent.is_lock_lost());
+    }
+
+    #[tokio::test]
+    async fn releasing_extended_quorum_wakes_waiters_and_preserves_borrowed_voter() {
+        use crate::namespace::NamespaceLockGuard;
+        let clients = stamped_voters(2);
+        let fixed = DistributedLock::new("fixed".into(), vec![clients[0].clone()], 1);
+        let target = DistributedLock::new("target".into(), clients.clone(), 2);
+        let duplicate = DistributedLock::new("duplicate".into(), vec![clients[0].clone(), clients[0].clone()], 2);
+        let key = ObjectKey::new("bucket", "release");
+        let timeout = Duration::from_secs(1);
+        let original = Arc::new(NamespaceLockGuard::Standard(
+            fixed.extend_write_lock(key.clone(), "fixed", timeout, &[]).await.unwrap(),
+        ));
+        let held = std::slice::from_ref(&original);
+        assert!(
+            duplicate
+                .extend_write_lock(key.clone(), "target", timeout, held)
+                .await
+                .is_err()
+        );
+        for disarm in [false, true] {
+            let mut group = target.extend_write_lock(key.clone(), "target", timeout, held).await.unwrap();
+            let signal = group.lock_lost();
+            let wait = signal.notified();
+            tokio::pin!(wait);
+            assert!(futures::poll!(&mut wait).is_pending());
+            if disarm {
+                group.disarm();
+            } else {
+                assert!(group.release());
+            }
+            tokio::time::timeout(timeout, wait)
+                .await
+                .expect("invalidate the active waiter");
+            assert!(!original.is_lock_lost());
+            let independent = DistributedLock::new("extra".into(), vec![clients[1].clone()], 1);
+            let _extra = independent
+                .extend_write_lock(key.clone(), "next", timeout, &[])
+                .await
+                .expect("dropping the supplementary lease must not depend on dropping the extended guard");
+        }
+        let regular = fixed
+            .lock_guard(ObjectKey::new("bucket", "ordinary"), "ordinary", timeout, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(regular.write_domain.is_none(), "ordinary locks do not track per-voter proofs");
     }
 
     #[tokio::test]

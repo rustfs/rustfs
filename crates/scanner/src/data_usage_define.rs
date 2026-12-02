@@ -305,7 +305,11 @@ impl ScannerSizeSummaryExt for SizeSummary {
             self.versions = self.versions.saturating_add(1);
         }
 
-        let logical_size = size.max(0);
+        let logical_size = if crate::storage_api::is_vector_pagination_session(&oi.bucket, &oi.name) {
+            0
+        } else {
+            size.max(0)
+        };
         let size = usize::try_from(logical_size).unwrap_or(usize::MAX);
         self.total_size = self.total_size.saturating_add(size);
         let logical_bytes = u64::try_from(logical_size).unwrap_or(u64::MAX);

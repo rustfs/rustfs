@@ -6583,7 +6583,7 @@ fn linux_relative_path_has_invalid_component(relative: &Path) -> bool {
 /// Open the actual IO handle with the same containment policy as path validation.
 /// Older kernels retain fd-relative traversal; only ENOSYS enables the fallback.
 #[cfg(target_os = "linux")]
-fn open_linux_relative(
+pub(in crate::disk) fn open_linux_relative(
     directory: &std::fs::File,
     relative: &Path,
     flags: rustix::fs::OFlags,
