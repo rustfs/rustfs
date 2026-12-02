@@ -8384,6 +8384,7 @@ pub(crate) mod disk_call_counters {
     pub const KIND_INLINE_SHARD_OPEN: &str = "inline_shard_open";
     pub const KIND_DISK_SHARD_OPEN: &str = "disk_shard_open";
     pub const KIND_PROOF_STREAM_OPEN: &str = "proof_stream_open";
+    pub const KIND_PRIMARY_PROOF_STREAM_OPEN: &str = "primary_proof_stream_open";
     /// Body verification, direct shard assembly, and erasure decoder entry points.
     pub const KIND_BODY_DECODE: &str = "body_decode";
 
@@ -8457,8 +8458,11 @@ pub(crate) mod disk_call_counters {
         }
     }
 
-    pub(crate) fn record_proof_stream_open(path: &str, replica: usize) {
+    pub(crate) fn record_proof_stream_open(path: &str, replica: usize, primary: bool) {
         record(path, KIND_PROOF_STREAM_OPEN, replica);
+        if primary {
+            record(path, KIND_PRIMARY_PROOF_STREAM_OPEN, replica);
+        }
     }
 
     /// RAII scope that observes call counts for a single `object`. Counts recorded
