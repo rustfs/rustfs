@@ -132,12 +132,26 @@ const PART_METADATA_READ_CONCURRENCY: usize = 8;
 const DELETE_VERSION_PREPARE_CONCURRENCY: usize = 8;
 
 fn delete_version_batch_concurrency(versions: &[FileInfoVersions], opts: &DeleteOptions) -> usize {
-    if !cfg!(target_os = "linux") || !opts.recoverable_delete || opts.undo_write || opts.undo_delete || versions.len() < 2 {
+    if !cfg!(any(target_os = "linux", target_os = "macos"))
+        || !opts.recoverable_delete
+        || opts.undo_write
+        || opts.undo_delete
+        || versions.len() < 2
+    {
         return 1;
     }
     let mut names = HashSet::with_capacity(versions.len());
     for version in versions {
         let name = version.name.as_str();
+        // A macOS volume may fold case and normalize Unicode. Only schedule
+        // names from an unambiguous on-disk alphabet concurrently there.
+        #[cfg(target_os = "macos")]
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+        {
+            return 1;
+        }
         if name.split('/').any(|segment| matches!(segment, "" | "." | "..")) || !names.insert(name) {
             return 1;
         }
