@@ -31,7 +31,7 @@ pub(super) const PREPARED: &str = "delete-prepared";
 pub(super) const TARGET: &str = "delete-target";
 pub(super) const FINISHED: &str = "delete-commit-finished";
 const MAX_METADATA: u64 = 64 * 1024 * 1024;
-struct DiscoverySession {
+pub(crate) struct DiscoverySession {
     disk_root: PathBuf,
     volume: String,
     object: Option<String>,
@@ -52,6 +52,7 @@ const PLAIN_CHILDREN_PER_BUDGET_ENTRY: u32 = 64;
 /// Entries one step of the resumable (background) discovery may visit. The
 /// foreground bounded protocol has its own, larger per-call allowance.
 const DISCOVERY_STEP_ENTRIES: u32 = 4096;
+const BACKGROUND_DISCOVERY_SLICE: Duration = Duration::from_millis(50);
 
 /// Wall-clock allowance of one bounded discovery call: a third of the drive
 /// timeout that wraps the call (including its wait for a lane worker), capped at
@@ -90,6 +91,9 @@ impl DiscoverySession {
         max_entries: u32,
         should_stop: &dyn Fn() -> bool,
     ) -> std::io::Result<(Vec<DeleteTransactionId>, Option<Self>, u32)> {
+        if should_stop() {
+            return Ok((Vec::new(), Some(self), 0));
+        }
         if self.frames.is_empty() {
             match std::fs::read_dir(&self.root) {
                 Ok(entries) => self.frames.push((String::new(), entries)),
@@ -256,7 +260,11 @@ impl DiscoverySession {
                 if self.frames.len() >= 1024 {
                     return Err(std::io::Error::from(ErrorKind::InvalidData));
                 }
-                self.frames.push((relative, std::fs::read_dir(path)?));
+                match std::fs::read_dir(path) {
+                    Ok(entries) => self.frames.push((relative, entries)),
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                }
             }
         }
 
@@ -274,10 +282,9 @@ impl DiscoverySession {
             if !transactions.is_empty() {
                 return Ok(true);
             }
-            let Some(mut next) = next else {
+            let Some(next) = next else {
                 return Ok(false);
             };
-            next.touched = Instant::now();
             self = next;
         }
     }
@@ -1926,23 +1933,50 @@ impl LocalDisk {
         .await
         .map_err(to_file_error)?
     }
-    /// Local maintenance may pause a page behind recovery backpressure. It
-    /// retains only its own bounded set of cursors; remote callers still have
-    /// the ordinary idle deadline and every resumed page rechecks mount identity.
-    pub(crate) fn renew_delete_recovery_cursor(&self, volume: &str, cursor: &DeleteRecoveryCursor) -> bool {
-        let mut sessions = DISCOVERY_SESSIONS.lock();
-        let Some(session) = sessions.get_mut(&cursor.token) else {
-            return false;
-        };
-        if session.disk_root != self.io_root()
-            || session.volume != volume
-            || session.object.is_some()
-            || session.touched.elapsed() > Duration::from_secs(300)
-        {
-            return false;
+    #[cfg(test)]
+    pub(crate) async fn lock_delete_discovery_for_test(&self, volume: &str) -> Arc<os::NamespaceMutationLease> {
+        let path = build_local_disk_bucket_path(self.io_root(), volume);
+        os::acquire_namespace_mutation_lease_with_owner(&path, None).await
+    }
+
+    pub(in crate::disk) async fn advance_background_delete_discovery(
+        self: &Arc<Self>,
+        volume: String,
+        session: Option<DiscoverySession>,
+        limit: u32,
+        permit: Option<crate::disk::io_admission::DiskIoPermit>,
+        cancel: tokio_util::sync::CancellationToken,
+        retired: tokio_util::sync::CancellationToken,
+    ) -> Result<(Vec<DeleteTransactionId>, Option<DiscoverySession>)> {
+        if !safe_path(&volume, false) || volume.contains('/') {
+            return Err(DiskError::InvalidPath);
         }
-        session.touched = Instant::now();
-        true
+        let path = build_local_disk_bucket_path(self.io_root(), &volume);
+        let lease = os::acquire_namespace_mutation_lease_with_owner(&path, None).await;
+        let disk = Arc::clone(self);
+        crate::disk::io_admission::spawn_blocking_with_disk_io_permit(permit, move || {
+            let _lease = lease;
+            if cancel.is_cancelled() || retired.is_cancelled() {
+                return Err(DiskError::DiskNotFound);
+            }
+            let path = disk.delete_discovery_path(&volume, None)?;
+            let session = match session {
+                Some(session) => session,
+                None => disk.new_delete_discovery_session(&volume, None, &path)?,
+            };
+            disk.validate_delete_discovery_owner(&session)?;
+            let deadline = Instant::now() + BACKGROUND_DISCOVERY_SLICE;
+            let should_stop = || cancel.is_cancelled() || retired.is_cancelled() || Instant::now() >= deadline;
+            let (transactions, next, _) = session
+                .advance_bounded(limit, DISCOVERY_STEP_ENTRIES, &should_stop)
+                .map_err(to_file_error)?;
+            if cancel.is_cancelled() || retired.is_cancelled() {
+                return Err(DiskError::DiskNotFound);
+            }
+            Ok((transactions, next))
+        })
+        .await
+        .map_err(DiskError::other)?
     }
 
     fn delete_discovery_path(&self, volume: &str, object: Option<&str>) -> Result<PathBuf> {
@@ -1998,7 +2032,7 @@ impl LocalDisk {
     }
 
     fn validate_delete_discovery_owner(&self, session: &DiscoverySession) -> Result<()> {
-        if session.disk_root != self.io_root() || session.touched.elapsed() > Duration::from_secs(300) {
+        if session.disk_root != self.io_root() {
             return Err(DiskError::InvalidPath);
         }
         #[cfg(unix)]
@@ -2092,7 +2126,10 @@ impl LocalDisk {
                 .lock()
                 .remove(&cursor.token)
                 .ok_or(DiskError::FileNotFound)?;
-            if session.volume != volume || session.object.as_deref() != object {
+            if session.volume != volume
+                || session.object.as_deref() != object
+                || session.touched.elapsed() > Duration::from_secs(300)
+            {
                 return Err(DiskError::InvalidPath);
             }
             (cursor.token, session)
@@ -7740,10 +7777,6 @@ mod tests {
                 .expect("bounded discovery continues");
             found.extend(page.transactions.into_iter().map(|id| (id.object, id.transaction)));
             cursor = page.next;
-            if let Some(cursor) = cursor.as_ref() {
-                assert!(!disk.renew_delete_recovery_cursor("different-bucket", cursor));
-                assert!(disk.renew_delete_recovery_cursor("recovery", cursor));
-            }
             if cursor.is_none() {
                 break;
             }

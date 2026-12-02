@@ -1926,6 +1926,31 @@ impl LocalDiskWrapper {
             .map_err(DiskError::Io)
     }
 
+    pub(crate) async fn advance_background_delete_discovery(
+        &self,
+        volume: String,
+        session: Option<super::local::DiscoverySession>,
+        limit: u32,
+        cancel: CancellationToken,
+    ) -> Result<(Vec<super::DeleteTransactionId>, Option<super::local::DiscoverySession>)> {
+        self.check_scanner_handle()?;
+        let retired = self.retirement_token();
+        super::with_background_disk_io(
+            cancel.clone(),
+            self.track_disk_health_with_op_timeout_action_and_mutation_with_io_permit(
+                "discover_delete_transactions",
+                |permit| {
+                    self.disk
+                        .advance_background_delete_discovery(volume, session, limit, permit, cancel, retired)
+                },
+                Duration::ZERO,
+                TimeoutHealthAction::IgnoreFailure,
+                DiskMetricMutation::None,
+            ),
+        )
+        .await
+    }
+
     pub fn get_object_path_if_local(&self, volume: &str, path: &str) -> crate::disk::error::Result<std::path::PathBuf> {
         self.disk.get_object_path(volume, path)
     }
