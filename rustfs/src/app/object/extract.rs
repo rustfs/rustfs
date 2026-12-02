@@ -2178,7 +2178,7 @@ impl DefaultObjectUsecase {
             (sse_customer_algorithm, sse_customer_key, sse_customer_key_md5, original_sse)
         };
         let bucket_sse_config = load_bucket_default_sse_config(&bucket).await?;
-        let (mut effective_sse, mut effective_kms_key_id) = resolve_bucket_default_sse(
+        let (effective_sse, effective_kms_key_id) = resolve_bucket_default_sse(
             bucket_sse_config.as_ref().map(|(config, _timestamp)| config),
             original_sse,
             ssekms_key_id,
@@ -2663,8 +2663,6 @@ impl DefaultObjectUsecase {
                 }))
                 .await
             ) {
-                effective_sse = Some(material.server_side_encryption.clone());
-                effective_kms_key_id = material.response_kms_key_id();
                 write_plan = write_plan.with_encryption(material.write_encryption(None));
                 let encryption_metadata = extract_try!(encryption_material_to_metadata(&material));
                 metadata.extend(encryption_metadata.clone());
