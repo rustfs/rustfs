@@ -1428,6 +1428,9 @@ impl VaultTransitKmsClient {
                 }
             })
             .await?;
+        // Transit LIST also returns directory entries, including the BYOK
+        // wrapping-key directory. Only actual key names belong in the cursor.
+        all_keys.retain(|key| !key.ends_with('/'));
         // Vault's own LIST ordering is not part of its contract, so the sort is
         // what makes the marker a stable cursor across calls.
         all_keys.sort_unstable();
@@ -2068,6 +2071,70 @@ mod tests {
         serde_json::to_value(&response).expect("serialize transit key read response")
     }
 
+    #[tokio::test]
+    async fn list_skips_byok_directories_before_pagination() {
+        let listed = serde_json::json!({ "keys": ["zulu", "import/", "import", "alpha", "versions/"] });
+        let metadata = metadata_read_data(&TransitKeyMetadata::from_create_request(&CreateKeyRequest::default()));
+        let (vault, client) = scripted_client(vec![
+            ScriptedResponse::ok(listed.clone()),
+            ScriptedResponse::ok(transit_key_read_data("alpha")),
+            ScriptedResponse::ok(metadata.clone()),
+            ScriptedResponse::ok(transit_key_read_data("import")),
+            ScriptedResponse::ok(metadata.clone()),
+            ScriptedResponse::ok(listed),
+            ScriptedResponse::ok(transit_key_read_data("zulu")),
+            ScriptedResponse::ok(metadata),
+        ])
+        .await;
+
+        let first = client
+            .list_keys(
+                &ListKeysRequest {
+                    limit: Some(2),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("list the first page despite directory entries");
+        assert_eq!(first.keys.iter().map(|key| key.key_id.as_str()).collect::<Vec<_>>(), ["alpha", "import"]);
+        assert_eq!(first.next_marker.as_deref(), Some("import"));
+        assert!(first.truncated);
+        assert!(first.unreadable_key_ids.is_empty());
+
+        let last = client
+            .list_keys(
+                &ListKeysRequest {
+                    limit: Some(2),
+                    marker: first.next_marker,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("a sweep can continue past the wrapping-key directory");
+        assert_eq!(last.keys.iter().map(|key| key.key_id.as_str()).collect::<Vec<_>>(), ["zulu"]);
+        assert!(last.next_marker.is_none());
+        assert!(!last.truncated);
+        assert!(last.unreadable_key_ids.is_empty());
+        assert_eq!(vault.requests().len(), 8, "only actual keys should be described");
+    }
+
+    #[tokio::test]
+    async fn list_with_only_the_byok_directory_is_empty() {
+        let (vault, client) = scripted_client(vec![ScriptedResponse::ok(serde_json::json!({ "keys": ["import/"] }))]).await;
+
+        let listed = client
+            .list_keys(&ListKeysRequest::default(), None)
+            .await
+            .expect("the wrapping-key directory is not a KMS key");
+        assert!(listed.keys.is_empty());
+        assert!(listed.next_marker.is_none());
+        assert!(!listed.truncated);
+        assert!(listed.unreadable_key_ids.is_empty());
+        assert_eq!(vault.requests().len(), 1, "a directory must not be described");
+    }
+
     /// A listing must not silently shrink when the backend is the problem.
     ///
     /// Before the per-key classification this path used `?`, so any describe
@@ -2076,7 +2143,7 @@ mod tests {
     /// about it. A transit mount that stops answering must still fail loudly.
     #[tokio::test]
     async fn list_fails_when_a_transit_key_read_is_unavailable() {
-        let mut responses = vec![ScriptedResponse::ok(serde_json::json!({ "keys": ["key-a"] }))];
+        let mut responses = vec![ScriptedResponse::ok(serde_json::json!({ "keys": ["import/", "key-a"] }))];
         for _ in 0..3 {
             responses.push(ScriptedResponse::error(503, "temporarily unavailable"));
         }
