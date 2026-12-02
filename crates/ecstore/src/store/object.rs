@@ -11548,32 +11548,64 @@ mod tests {
     async fn multipool_put_requires_authoritative_reads_until_source_decommission_completes() {
         let bucket = "multipool-put-retired-source";
         let key = "committed";
-        let (_dirs, store) = multipool_delete_test_store(bucket, false).await;
-        store.pools[0]
+        let (dirs, store) = multipool_delete_test_store(bucket, false).await;
+        let initial = store.pools[0]
             .put_object(bucket, key, &mut PutObjReader::from_vec(vec![1]), &ObjectOptions::default())
             .await
             .expect("seed the writable pool");
-        *store.pool_meta.write().await = PoolMeta {
+        let active = PoolMeta {
+            version: crate::core::pools::POOL_META_VERSION,
             pools: vec![prepared_pool_test_status(0, false), prepared_pool_test_status(1, true)],
             ..Default::default()
         };
-        for disk in store.pools[1].get_disks_by_key(key).disks.read().await.iter().flatten() {
-            disk.close().await.expect("stop disk health monitoring");
-            disk.force_offline_for_test();
+        active
+            .save_for_startup(store.pools.clone())
+            .await
+            .expect("persist the active source");
+        *store.pool_meta.write().await = active;
+        for dir in &dirs[store.pools[0].set_drive_count..] {
+            let object_dir = dir.path().join(bucket).join(key);
+            tokio::fs::create_dir_all(&object_dir).await.unwrap();
+            tokio::fs::write(object_dir.join(crate::disk::STORAGE_FORMAT_FILE), b"corrupt")
+                .await
+                .unwrap();
         }
+        let source_error = store.pools[1]
+            .get_object_info(
+                bucket,
+                key,
+                &ObjectOptions {
+                    no_lock: true,
+                    suppress_read_repair: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("the source object's metadata is unreadable");
+        assert!(!is_err_object_not_found(&source_error) && !is_err_version_not_found(&source_error));
         let pending = store
             .put_object(bucket, key, &mut PutObjReader::from_vec(vec![2]), &ObjectOptions::default())
-            .await;
-        assert!(pending.is_err_and(|error| !is_err_object_not_found(&error) && !is_err_version_not_found(&error)));
-        store.pool_meta.write().await.pools[1]
-            .decommission
-            .as_mut()
-            .expect("source")
-            .complete = true;
+            .await
+            .expect_err("a readable destination cannot authorize overwriting an unreadable active source");
+        assert_eq!(pending, source_error);
+        assert_eq!(
+            store.pools[0]
+                .get_object_info(bucket, key, &ObjectOptions::default())
+                .await
+                .unwrap()
+                .etag,
+            initial.etag
+        );
+
+        assert!(store.pool_meta.write().await.decommission_complete(1));
+        store
+            .save_current_pool_meta_for_test(&[1])
+            .await
+            .expect("persist the terminal source state");
         let committed = store
             .put_object(bucket, key, &mut PutObjReader::from_vec(vec![3]), &ObjectOptions::default())
-            .await;
-        let committed = committed.expect("a verified completed source can be disconnected");
+            .await
+            .expect("a completed source no longer participates in object reads");
         assert_eq!(
             store.pools[0]
                 .get_object_info(bucket, key, &ObjectOptions::default())
@@ -11581,6 +11613,26 @@ mod tests {
                 .expect("read committed data")
                 .etag,
             committed.etag
+        );
+
+        for disk in store.pools[1]
+            .get_disks_by_key(crate::core::pools::POOL_META_NAME)
+            .disks
+            .read()
+            .await
+            .iter()
+            .flatten()
+        {
+            disk.close().await.expect("stop disk health monitoring");
+            disk.force_offline_for_test();
+        }
+        let error = store
+            .acquire_external_decommission_capacity_fence(&[0], DecommissionCapacityAdmission::Mutation)
+            .await
+            .expect_err("the configured pool's durable capacity metadata must remain readable");
+        assert_eq!(
+            error.pool_metadata_failure().map(|failure| failure.kind),
+            Some(crate::error::PoolMetadataFailure::ReadUnavailable)
         );
     }
 

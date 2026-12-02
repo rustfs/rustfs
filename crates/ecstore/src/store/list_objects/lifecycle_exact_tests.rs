@@ -224,14 +224,14 @@ async fn put_usage_counts_live_versions_hidden_by_a_current_marker() {
     let marker = FileInfo {
         name: key.into(),
         deleted: true,
-        mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+        mod_time: Some(OffsetDateTime::from_unix_timestamp(1_700_000_001).expect("marker timestamp")),
         ..Default::default()
     };
     seed(&dirs[..4], &bucket, key, std::slice::from_ref(&marker)).await;
     let current = ObjectInfo::from_file_info(&marker, &bucket, key, true);
     for had_live_version in [false, true] {
         if had_live_version {
-            seed(&dirs[4..], &bucket, key, &[version(key, Some(Uuid::new_v4()), -1)]).await;
+            seed(&dirs[4..], &bucket, key, &[version(key, Some(Uuid::new_v4()), 1_700_000_000)]).await;
         }
         let previous = store
             .resolve_put_predecessors(&bucket, key, &ObjectOptions::default(), Some(current.clone()), Some(Uuid::nil()))
