@@ -76,11 +76,10 @@ use crate::storage_api::scan::{
 use crate::{
     DiskError, ECStore, EcstoreError, ListPathRawOptions, RUSTFS_META_BUCKET, SCANNER_PUBLICATION_EPOCH_CHANGED,
     ScannerLifecycleConfigExt as _, ScannerReplicationConfigExt as _, delete_config_with_publication_admission_for_epoch,
-    get_lifecycle_config, get_replication_config, invalidate_admin_data_usage_snapshot_cache,
-    invalidate_data_usage_snapshot_cache, list_path_raw, read_config, replace_bucket_usage_memory_from_info, save_config,
-    save_config_shared_with_preconditions_and_lease_fence_and_scope, save_config_with_preconditions,
-    save_config_with_publication_admission_for_epoch, scanner_publication_admission_for_epoch, scanner_publication_epoch,
-    scanner_publication_epoch_changed,
+    invalidate_admin_data_usage_snapshot_cache, invalidate_data_usage_snapshot_cache, list_path_raw, read_config,
+    replace_bucket_usage_memory_from_info, save_config, save_config_shared_with_preconditions_and_lease_fence_and_scope,
+    save_config_with_preconditions, save_config_with_publication_admission_for_epoch, scanner_publication_admission_for_epoch,
+    scanner_publication_epoch, scanner_publication_epoch_changed,
 };
 
 const LOG_COMPONENT_SCANNER: &str = "scanner";
@@ -1493,9 +1492,28 @@ where
         }
     };
 
+    if buckets.is_empty() {
+        return features;
+    }
+    let metadata = match storeapi.scanner_bucket_metadata_sys().await {
+        Ok(metadata) => metadata,
+        Err(err) => {
+            warn!(
+                target: "rustfs::scanner",
+                event = EVENT_SCANNER_RUNTIME_CONFIG,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_RUNTIME,
+                state = "maintenance_feature_inspect_failed",
+                error = %err,
+                "Scanner could not load bucket metadata for this store"
+            );
+            features.inspection_failed = true;
+            return features;
+        }
+    };
     for bucket in buckets {
         if !features.lifecycle {
-            match get_lifecycle_config(&bucket.name).await {
+            match metadata.get_lifecycle_config(&bucket.name).await {
                 Ok((lifecycle, _)) => {
                     features.lifecycle = lifecycle.has_active_rules("");
                 }
@@ -1517,7 +1535,7 @@ where
         }
 
         if !features.replication {
-            match get_replication_config(&bucket.name).await {
+            match metadata.get_replication_config(&bucket.name).await {
                 Ok((replication, _)) => {
                     features.replication = replication.has_active_rules("", true);
                 }
