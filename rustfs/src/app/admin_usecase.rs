@@ -777,8 +777,8 @@ impl DefaultAdminUsecase {
     }
 
     pub async fn execute_collect_cluster_read_only_snapshot(&self) -> Option<ClusterReadOnlySnapshot> {
-        let endpoint_pools = current_endpoints_handle()?;
-        collect_cluster_read_only_snapshot(&endpoint_pools).await
+        let context = current_app_context()?;
+        collect_cluster_read_only_snapshot(&context).await
     }
 
     pub fn cluster_snapshot_route(&self) -> &'static str {
