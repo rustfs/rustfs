@@ -1593,7 +1593,9 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                 _ = interval.tick() => {
                     run_metrics_collector_tick(health, MetricsCollectorTaskId::ClusterStats, "cluster_stats", async {
                         let collection_started = std::time::Instant::now();
-                        let (storage, usage) = collect_cluster_storage_and_usage().await;
+                        let storage = collect_cluster_storage_and_usage(|usage| {
+                            let _ = usage_tx.try_send((collection_started, usage));
+                        }).await;
                         if let Some(stats) = storage {
                             let mut metrics = collect_cluster_metrics(&stats.cluster);
                             metrics.extend(collect_cluster_health_metrics(&stats.health));
@@ -1603,7 +1605,6 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                                 error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "cluster_stats", result = "invalid_snapshot", error = %error, "storage metrics snapshot rejected");
                             }
                         }
-                        let _ = usage_tx.try_send((collection_started, usage));
                     }).await;
                 }
                 _ = token_clone.cancelled() => {
@@ -1654,6 +1655,9 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                     let Some((usage_collection_started, usage)) = sample else {
                         return;
                     };
+                    if bucket_usage_snapshot.collection_expired(usage_collection_started) {
+                        continue;
+                    }
                     run_metrics_collector_tick(
                         health,
                         MetricsCollectorTaskId::SupplementaryClusterStats,
@@ -1669,7 +1673,9 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                                 Some(usage) => usage.into_metrics().await,
                                 None => None,
                             };
-                            if let Some((cluster_usage, bucket_usage)) = cluster_bucket_usage {
+                            if let Some((cluster_usage, bucket_usage)) = cluster_bucket_usage
+                                && !bucket_usage_snapshot.collection_expired(usage_collection_started)
+                            {
                                 let mut usage_metrics = collect_cluster_usage_metrics(&cluster_usage);
                                 usage_metrics.extend(collect_bucket_usage_metrics(&bucket_usage));
                                 update_series_zero_tombstones(

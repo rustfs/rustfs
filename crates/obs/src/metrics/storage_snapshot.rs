@@ -109,6 +109,10 @@ impl StorageSnapshotMetrics {
         }
     }
 
+    pub(crate) fn collection_expired(&self, started: Instant) -> bool {
+        started.elapsed() >= self.max_age
+    }
+
     #[cfg(test)]
     fn replace(&mut self, metrics: Vec<PrometheusMetric>) -> Result<(), SnapshotError> {
         self.replace_collected(metrics, Instant::now())
@@ -688,6 +692,17 @@ mod tests {
         drop(snapshot);
         assert!(flush(&provider, &exporter).is_empty());
         provider.shutdown().unwrap();
+    }
+
+    #[test]
+    fn queued_storage_observation_keeps_its_original_validity_budget() {
+        let (provider, _, snapshot) = setup();
+        assert!(!snapshot.collection_expired(Instant::now()));
+        let expired = Instant::now()
+            .checked_sub(snapshot.max_age)
+            .expect("clock supports snapshot age");
+        assert!(snapshot.collection_expired(expired));
+        provider.shutdown().expect("shutdown test provider");
     }
 
     #[test]

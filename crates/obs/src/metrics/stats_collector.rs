@@ -549,34 +549,46 @@ async fn collect_cluster_storage_snapshot(store: &ObsStore) -> Option<ClusterSto
     })
 }
 
-/// Share one usage projection between the cluster and supplementary collectors.
-pub(crate) async fn collect_cluster_storage_and_usage() -> (Option<ClusterStorageSnapshot>, Option<ClusterUsageObservation>) {
+/// Share one usage projection while storage capacity and usage settle independently.
+pub(crate) async fn collect_cluster_storage_and_usage(
+    publish_usage: impl FnOnce(Option<ClusterUsageObservation>),
+) -> Option<ClusterStorageSnapshot> {
     let Some(store) = resolve_obs_object_store_handle() else {
-        return (None, None);
+        publish_usage(None);
+        return None;
     };
-    let (mut storage, usage) =
-        tokio::join!(collect_cluster_storage_snapshot(&store), obs_load_data_usage_from_backend(store.clone()),);
-    let mut usage = match usage {
-        Ok(usage) => Some(ClusterUsageObservation::new(store, usage)),
-        Err(error) => {
-            warn!(event = EVENT_METRICS_COLLECTOR_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_COLLECTOR, collector = "cluster_stats", result = "data_usage_load_failed", error = %error, "metrics collector state changed");
+    let collect_usage = async {
+        let mut usage = match obs_load_data_usage_from_backend(store.clone()).await {
+            Ok(usage) => Some(ClusterUsageObservation::new(store.clone(), usage)),
+            Err(error) => {
+                warn!(event = EVENT_METRICS_COLLECTOR_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_COLLECTOR, collector = "cluster_stats", result = "data_usage_load_failed", error = %error, "metrics collector state changed");
+                None
+            }
+        };
+        let counts = if let Some(usage) = &mut usage
+            && (usage.data.is_complete_bucket_usage_snapshot() || usage.covers_namespace().await)
+        {
+            Some((usage.data.objects_total_count, usage.data.buckets_count))
+        } else {
             None
-        }
+        };
+        publish_usage(usage);
+        counts
     };
-    if let (Some(storage), Some(usage)) = (&mut storage, &mut usage)
-        && (usage.data.is_complete_bucket_usage_snapshot() || usage.covers_namespace().await)
-    {
-        storage.cluster.objects_count = Some(usage.data.objects_total_count);
-        storage.cluster.buckets_count = Some(usage.data.buckets_count);
+
+    let (storage, counts) = tokio::join!(collect_cluster_storage_snapshot(&store), collect_usage);
+    let mut storage = storage?;
+    if let Some((objects, buckets)) = counts {
+        storage.cluster.objects_count = Some(objects);
+        storage.cluster.buckets_count = Some(buckets);
     }
-    (storage, usage)
+    Some(storage)
 }
 
 /// Collect cluster statistics using the same observer snapshot as topology and health.
 pub async fn collect_cluster_and_health_stats() -> (ClusterStats, ClusterHealthStats) {
-    collect_cluster_storage_and_usage()
+    collect_cluster_storage_and_usage(drop)
         .await
-        .0
         .map(|snapshot| (snapshot.cluster, snapshot.health))
         .unwrap_or_default()
 }
