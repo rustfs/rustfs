@@ -1,8 +1,6 @@
 # Bucket usage metrics
 
-Use these metrics to collect every bucket's logical usage through the existing
-OpenTelemetry pipeline. RustFS reads the cached scanner usage snapshot once per
-collection; exporting metrics does not enumerate objects or run an inline scan.
+Use these metrics to collect logical bucket usage through the OpenTelemetry pipeline. Cluster totals and supplementary bucket gauges share one cached scanner usage read per cluster tick. The separate bucket collector reads on its own interval. Exporting metrics needs neither object enumeration nor an inline scan.
 
 ## Export and query
 

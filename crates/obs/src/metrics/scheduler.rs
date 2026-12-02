@@ -141,11 +141,11 @@ use crate::metrics::schema::system_process::{PROCESS_EXECUTABLE_NAME_LABEL, PROC
 use crate::metrics::stats_collector::{
     ProcessMetricBundle, collect_api_request_stats, collect_bucket_replication_bandwidth_stats,
     collect_bucket_replication_stats_bundle, collect_bucket_stats, collect_cluster_config_stats,
-    collect_cluster_storage_snapshot, collect_compression_cluster_stats, collect_disk_and_system_drive_runtime_stats,
+    collect_cluster_storage_and_usage, collect_compression_cluster_stats, collect_disk_and_system_drive_runtime_stats,
     collect_host_network_stats, collect_iam_stats, collect_ilm_runtime_metric_stats, collect_internode_network_stats,
     collect_on_demand_migration_backfill_stats, collect_on_demand_migration_stats, collect_process_metric_bundle_with,
-    collect_replication_stats, collect_scanner_runtime_metric_stats, collect_supplementary_usage_metric_stats,
-    collect_system_cpu_and_memory_stats_with, collect_tier_request_metric_stats,
+    collect_replication_stats, collect_scanner_runtime_metric_stats, collect_system_cpu_and_memory_stats_with,
+    collect_tier_request_metric_stats, collect_tier_usage_metric_stats,
 };
 use crate::metrics::storage_snapshot::StorageSnapshotMetrics;
 use crate::node_identity::{SERVER_LABEL, current_local_node_identity};
@@ -165,6 +165,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use sysinfo::{Networks, System};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
@@ -1578,6 +1579,10 @@ pub fn init_metrics_runtime(token: CancellationToken) {
     let notification_interval = config.notification_interval;
     let compression_enabled = obs_is_disk_compression_enabled();
 
+    // Keep quota and histogram work off the capacity collector. Bound pending
+    // work to one observation and carry the original collection timestamp.
+    let (usage_tx, mut usage_rx) = mpsc::channel(1);
+
     // Spawn task for cluster metrics
     let token_clone = token.clone();
     tokio::spawn(async move {
@@ -1588,7 +1593,8 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                 _ = interval.tick() => {
                     run_metrics_collector_tick(health, MetricsCollectorTaskId::ClusterStats, "cluster_stats", async {
                         let collection_started = std::time::Instant::now();
-                        if let Some(stats) = collect_cluster_storage_snapshot().await {
+                        let (storage, usage) = collect_cluster_storage_and_usage().await;
+                        if let Some(stats) = storage {
                             let mut metrics = collect_cluster_metrics(&stats.cluster);
                             metrics.extend(collect_cluster_health_metrics(&stats.health));
                             metrics.extend(collect_cluster_drive_metrics(&stats.drives));
@@ -1597,6 +1603,7 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                                 error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "cluster_stats", result = "invalid_snapshot", error = %error, "storage metrics snapshot rejected");
                             }
                         }
+                        let _ = usage_tx.try_send((collection_started, usage));
                     }).await;
                 }
                 _ = token_clone.cancelled() => {
@@ -1631,18 +1638,37 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                         "supplementary_cluster_stats",
                         async {
                             let mut metrics = Vec::new();
-                            let mut usage_metrics_update = None;
-
                             if let Some(stats) = collect_cluster_config_stats().await {
                                 metrics.extend(collect_cluster_config_metrics(&stats));
                             }
-
                             if let Some(stats) = collect_iam_stats().await {
                                 metrics.extend(collect_iam_metrics(&stats));
                             }
+                            if !metrics.is_empty() {
+                                report_metrics(&metrics);
+                            }
+                        },
+                    ).await;
+                }
+                sample = usage_rx.recv() => {
+                    let Some((usage_collection_started, usage)) = sample else {
+                        return;
+                    };
+                    run_metrics_collector_tick(
+                        health,
+                        MetricsCollectorTaskId::SupplementaryClusterStats,
+                        "supplementary_cluster_stats",
+                        async {
+                            let tier_usage = collect_tier_usage_metric_stats(usage.as_ref()).await;
+                            let tier_metrics = tier_usage.as_ref().map(collect_tier_usage_metrics).unwrap_or_default();
+                            if let Err(error) = tier_usage_snapshot.replace_collected(tier_metrics, usage_collection_started) {
+                                error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "supplementary_cluster_stats", result = "invalid_tier_snapshot", error = %error, "tier usage metrics snapshot rejected");
+                            }
 
-                            let usage_collection_started = std::time::Instant::now();
-                            let (cluster_bucket_usage, tier_usage) = collect_supplementary_usage_metric_stats().await;
+                            let cluster_bucket_usage = match usage {
+                                Some(usage) => usage.into_metrics().await,
+                                None => None,
+                            };
                             if let Some((cluster_usage, bucket_usage)) = cluster_bucket_usage {
                                 let mut usage_metrics = collect_cluster_usage_metrics(&cluster_usage);
                                 usage_metrics.extend(collect_bucket_usage_metrics(&bucket_usage));
@@ -1675,22 +1701,9 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                                 let _ = expire_series_zero_tombstones(&mut bucket_usage_zero_tombstones);
                                 let _ = expire_series_zero_tombstones(&mut bucket_usage_object_size_zero_tombstones);
                                 let _ = expire_series_zero_tombstones(&mut bucket_usage_version_zero_tombstones);
-                                usage_metrics_update = Some(usage_metrics);
-                            }
-
-                            if let Some(usage_metrics) = usage_metrics_update
-                                && let Err(error) = bucket_usage_snapshot.replace_collected(usage_metrics, usage_collection_started)
-                            {
-                                error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "supplementary_cluster_stats", result = "invalid_bucket_snapshot", error = %error, "bucket usage metrics snapshot rejected");
-                            }
-
-                            let tier_metrics = tier_usage.as_ref().map(collect_tier_usage_metrics).unwrap_or_default();
-                            if let Err(error) = tier_usage_snapshot.replace_collected(tier_metrics, usage_collection_started) {
-                                error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "supplementary_cluster_stats", result = "invalid_tier_snapshot", error = %error, "tier usage metrics snapshot rejected");
-                            }
-
-                            if !metrics.is_empty() {
-                                report_metrics(&metrics);
+                                if let Err(error) = bucket_usage_snapshot.replace_collected(usage_metrics, usage_collection_started) {
+                                    error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "supplementary_cluster_stats", result = "invalid_bucket_snapshot", error = %error, "bucket usage metrics snapshot rejected");
+                                }
                             }
                         },
                     ).await;
