@@ -31,6 +31,7 @@
 #   SKIP_BUILD      — set to 1 to skip build phase (default: 0)
 #   USE_PREBUILT_BINARY — set to 1 to run a prebuilt fuzz binary directly
 #   PREBUILT_BINARY_DIR — directory containing prebuilt fuzz binaries
+#   FUZZ_CODEGEN_UNITS — optional positive integer passed as --codegen-units to cargo-fuzz
 
 set -eu
 
@@ -45,6 +46,7 @@ BUILD_ONLY=${BUILD_ONLY:-0}
 SKIP_BUILD=${SKIP_BUILD:-0}
 USE_PREBUILT_BINARY=${USE_PREBUILT_BINARY:-0}
 PREBUILT_BINARY_DIR=${PREBUILT_BINARY_DIR:-}
+FUZZ_CODEGEN_UNITS=${FUZZ_CODEGEN_UNITS:-}
 
 case "$MAX_TOTAL_TIME" in
     ''|0*|*[!0-9]*)
@@ -57,6 +59,15 @@ if [ -n "$FUZZ_SEED" ]; then
     case "$FUZZ_SEED" in
         0*|*[!0-9]*)
             echo "FUZZ_SEED must be a positive decimal integer without leading zeroes: $FUZZ_SEED" >&2
+            exit 1
+            ;;
+    esac
+fi
+
+if [ -n "$FUZZ_CODEGEN_UNITS" ]; then
+    case "$FUZZ_CODEGEN_UNITS" in
+        0*|*[!0-9]*)
+            echo "FUZZ_CODEGEN_UNITS must be a positive decimal integer without leading zeroes: $FUZZ_CODEGEN_UNITS" >&2
             exit 1
             ;;
     esac
@@ -134,6 +145,9 @@ cargo_fuzz_target() {
     set -- --no-default-features --features "$fuzz_feature" ${fuzz_name:+"$fuzz_name"} "$@"
     if [ -n "${CARGO_TARGET_DIR:-}" ]; then
         set -- --target-dir "$CARGO_TARGET_DIR" "$@"
+    fi
+    if [ -n "$FUZZ_CODEGEN_UNITS" ]; then
+        set -- --codegen-units "$FUZZ_CODEGEN_UNITS" "$@"
     fi
     cargo +nightly fuzz "$fuzz_command" "$@"
 }
