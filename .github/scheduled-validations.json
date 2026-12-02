@@ -1240,6 +1240,33 @@
       "alert_contract": "scheduled-validation"
     },
     {
+      "workflow": ".github/workflows/nightly-rdma.yml",
+      "name": "Nightly RDMA Build",
+      "roles": [
+        "periodic",
+        "manual",
+        "release"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "37 0 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "result_owner": "nightly-rdma.yml",
+      "disposition": "independent RDMA/NIXL nightly package; does not dispatch nightly-candidate-ready or join the functional chain",
+      "failure_owner": "workflow",
+      "origin": "added",
+      "alert_contract": "scheduled-validation"
+    },
+    {
       "workflow": ".github/workflows/nix-flake-update.yml",
       "name": "Update Nix Flake",
       "roles": [
