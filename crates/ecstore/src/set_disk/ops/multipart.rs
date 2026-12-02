@@ -3922,6 +3922,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                         last_mod: Some(OffsetDateTime::now_utc()),
                         size: w_size,
                         actual_size,
+                        checksums: part_info.checksums,
                     };
 
                     // error!("put_object_part ret {:?}", &ret);
@@ -4020,6 +4021,19 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             bucket: owner.bucket,
             object: owner.object,
         });
+        // The upload records its checksum algorithm and type at CreateMultipartUpload.
+        // ListParts echoes them like CreateMultipartUpload and CompleteMultipartUpload do,
+        // so a client that resumes an upload can state the same checksum contract.
+        let checksum_algorithm = fi
+            .metadata
+            .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM)
+            .cloned()
+            .unwrap_or_default();
+        let checksum_type = fi
+            .metadata
+            .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE)
+            .cloned()
+            .unwrap_or_default();
         let mut ret = ListPartsInfo {
             recorded_owner,
             bucket: bucket.to_owned(),
@@ -4028,6 +4042,8 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             storage_class,
             max_parts,
             part_number_marker,
+            checksum_algorithm,
+            checksum_type,
             user_defined: {
                 let mut metadata = fi.metadata.clone();
                 strip_internal_multipart_metadata(&mut metadata);
@@ -4120,6 +4136,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 last_mod: part.mod_time,
                 size: part.size,
                 actual_size: part.actual_size,
+                checksums: part.checksums.clone(),
             });
 
             count -= 1;
@@ -7604,6 +7621,35 @@ mod tests {
             assert_eq!(page.is_truncated, next_marker.is_some());
             assert_eq!(page.next_part_number_marker, next_marker);
             assert_eq!(page.recorded_owner.as_ref(), Some(&owner));
+        }
+    }
+
+    #[tokio::test]
+    async fn list_object_parts_echoes_upload_and_part_checksums() {
+        let (_temp_dirs, disks, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "multipart-checksum-listing";
+        let object = "object";
+        make_bucket_on_all(&disks, bucket).await;
+        let payloads: [&[u8]; 2] = [b"first checksummed part", b"second checksummed part"];
+        let (upload_id, _, checksums) =
+            stage_checksummed_multipart_upload(&set_disks, bucket, object, Some(rustfs_rio::ChecksumType::SHA256), &payloads)
+                .await;
+
+        let page = set_disks
+            .list_object_parts(bucket, object, &upload_id, None, 10, &ObjectOptions::default())
+            .await
+            .expect("checksummed parts should be listable");
+
+        assert_eq!(page.checksum_algorithm, "SHA256");
+        assert_eq!(page.checksum_type, "COMPOSITE");
+        assert_eq!(page.parts.len(), payloads.len());
+        for (part, checksum) in page.parts.iter().zip(&checksums) {
+            assert_eq!(
+                part.checksums.as_ref().and_then(|checksums| checksums.get("SHA256")),
+                Some(&checksum.encoded),
+                "part {} must echo its recorded checksum",
+                part.part_num
+            );
         }
     }
 

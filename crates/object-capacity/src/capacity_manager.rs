@@ -29,6 +29,8 @@ use rustfs_config::{
     ENV_CAPACITY_STAT_TIMEOUT, ENV_CAPACITY_WRITE_FREQUENCY_THRESHOLD, ENV_CAPACITY_WRITE_TRIGGER_DELAY,
     ENV_DRIVE_TIMEOUT_PROFILE,
 };
+#[cfg(target_os = "linux")]
+use rustfs_config::{DEFAULT_CAPACITY_USE_MOUNT_USAGE, ENV_CAPACITY_USE_MOUNT_USAGE};
 use rustfs_io_metrics::capacity_metrics::{
     record_capacity_current_bytes, record_capacity_degraded_reading, record_capacity_dirty_disk_count,
     record_capacity_refresh_inflight, record_capacity_refresh_joiner, record_capacity_refresh_result,
@@ -86,6 +88,8 @@ struct CachedCapacityConfig {
     metrics_interval: Duration,
     /// Follow symlinks flag
     follow_symlinks: bool,
+    #[cfg(target_os = "linux")]
+    use_mount_usage: bool,
     /// Enable dynamic timeout flag
     enable_dynamic_timeout: bool,
     /// Min timeout
@@ -153,6 +157,8 @@ impl CachedCapacityConfig {
                 DEFAULT_CAPACITY_METRICS_INTERVAL_SECS,
             )),
             follow_symlinks: get_env_bool(ENV_CAPACITY_FOLLOW_SYMLINKS, DEFAULT_CAPACITY_FOLLOW_SYMLINKS),
+            #[cfg(target_os = "linux")]
+            use_mount_usage: get_env_bool(ENV_CAPACITY_USE_MOUNT_USAGE, DEFAULT_CAPACITY_USE_MOUNT_USAGE),
             enable_dynamic_timeout: get_env_bool(ENV_CAPACITY_ENABLE_DYNAMIC_TIMEOUT, DEFAULT_CAPACITY_ENABLE_DYNAMIC_TIMEOUT),
             min_timeout: Duration::from_secs(env_u64_at_least(ENV_CAPACITY_MIN_TIMEOUT, DEFAULT_CAPACITY_MIN_TIMEOUT_SECS, 1)),
             max_timeout: Duration::from_secs(env_u64_at_least(
@@ -285,6 +291,11 @@ pub fn get_follow_symlinks() -> bool {
     get_cached_config().follow_symlinks
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn get_use_mount_usage() -> bool {
+    get_cached_config().use_mount_usage
+}
+
 /// Get enable dynamic timeout flag from environment or default
 #[cfg(not(test))]
 pub fn get_enable_dynamic_timeout() -> bool {
@@ -353,8 +364,7 @@ pub struct CapacityUpdate {
     /// Whether the value is estimated instead of exact.
     pub is_estimated: bool,
     /// Whether the refresh behind this update had partial disk failures.
-    /// `is_estimated` only reflects sampling; this flag is the only carrier of
-    /// the "some disks failed to scan" fact (backlog#1014).
+    /// Independent of `is_estimated`, which describes how bytes were measured.
     pub degraded: bool,
     /// Whether the scan reached its time budget and returned a fallback estimate.
     pub timed_out: bool,
@@ -754,7 +764,6 @@ pub struct HybridCapacityManager {
     /// Per-disk cache populated after a successful full refresh and updated by dirty subset refreshes.
     disk_cache: Arc<RwLock<HashMap<CapacityScopeDisk, CachedDiskCapacity>>>,
     /// Whether the per-disk cache currently covers all known disks.
-    disk_cache_complete: Arc<RwLock<bool>>,
     /// Configuration
     config: HybridStrategyConfig,
     /// Shared singleflight refresh state
@@ -787,7 +796,6 @@ impl HybridCapacityManager {
             write_record: Arc::new(WriteRecord::new()),
             dirty_disks: Arc::new(RwLock::new(HashMap::new())),
             disk_cache: Arc::new(RwLock::new(HashMap::new())),
-            disk_cache_complete: Arc::new(RwLock::new(false)),
             config,
             refresh_state: Arc::new(Mutex::new(RefreshState::default())),
         }
@@ -811,57 +819,62 @@ impl HybridCapacityManager {
     /// only the scanned subset's totals; callers that publish or return this value (e.g. the
     /// `refresh_or_join` leader and joiners, admin used-capacity) must use the reconciled copy
     /// so they never report the subset bytes as the whole-cluster total.
-    pub async fn update_capacity(&self, mut update: CapacityUpdate, source: DataSource) -> CapacityUpdate {
+    pub async fn update_capacity(&self, update: CapacityUpdate, source: DataSource) -> CapacityUpdate {
+        self.commit_capacity(update, source, None).await
+    }
+
+    async fn commit_capacity(
+        &self,
+        mut update: CapacityUpdate,
+        source: DataSource,
+        full_scan_disks: Option<&[CapacityDiskRef]>,
+    ) -> CapacityUpdate {
         let start = Instant::now();
 
         if !update.per_disk.is_empty() || update.degraded {
             let mut disk_cache = self.disk_cache.write().await;
-            let mut disk_cache_complete = self.disk_cache_complete.write().await;
-
-            let recompute = if !update.per_disk.is_empty()
+            let replaces_cache = !update.per_disk.is_empty()
                 && update.replaces_disk_cache
-                && update.expected_disk_count == Some(update.per_disk.len())
-            {
+                && update.expected_disk_count == Some(update.per_disk.len());
+            if replaces_cache {
                 disk_cache.clear();
-                for entry in &update.per_disk {
-                    disk_cache.insert(
-                        entry.disk.clone(),
-                        CachedDiskCapacity {
-                            used_bytes: entry.used_bytes,
-                            file_count: entry.file_count,
-                            is_estimated: entry.is_estimated,
-                        },
-                    );
+            } else if !disk_cache.is_empty()
+                && let Some(disks) = full_scan_disks
+            {
+                // A bounded full scan may publish bytes without establishing a
+                // baseline. Do not merge a previous topology into that result.
+                let local: HashSet<_> = disks
+                    .iter()
+                    .map(|disk| (disk.endpoint.as_str(), disk.drive_path.as_str()))
+                    .collect();
+                if disk_cache.len() != local.len()
+                    || !disk_cache
+                        .keys()
+                        .all(|disk| local.contains(&(disk.endpoint.as_str(), disk.drive_path.as_str())))
+                {
+                    disk_cache.clear();
                 }
-                *disk_cache_complete = true;
-                true
-            } else if *disk_cache_complete {
-                // Merging over a complete cache also covers a degraded
-                // (partial-failure) full refresh: successfully scanned disks
-                // are refreshed while failed disks keep their last-known
-                // values, so the published total does not dip to the
-                // surviving-subset sum and bounce back on the next refresh.
-                for entry in &update.per_disk {
-                    disk_cache.insert(
-                        entry.disk.clone(),
-                        CachedDiskCapacity {
-                            used_bytes: entry.used_bytes,
-                            file_count: entry.file_count,
-                            is_estimated: entry.is_estimated,
-                        },
-                    );
-                }
-                true
-            } else {
-                false
-            };
+            }
 
-            if recompute {
-                // Reconcile cluster-wide aggregates from the full per-disk cache so a
-                // dirty-subset refresh reports the merged cluster totals, not the subset sum.
-                update.total_used = disk_cache.values().map(|entry| entry.used_bytes).sum();
-                update.file_count = disk_cache.values().map(|entry| entry.file_count).sum();
-                update.is_estimated = disk_cache.values().any(|entry| entry.is_estimated);
+            // A nonempty disk cache always covers one complete topology. A
+            // degraded refresh on that topology keeps last-known disk entries.
+            if replaces_cache || !disk_cache.is_empty() {
+                for entry in &update.per_disk {
+                    disk_cache.insert(
+                        entry.disk.clone(),
+                        CachedDiskCapacity {
+                            used_bytes: entry.used_bytes,
+                            file_count: entry.file_count,
+                            is_estimated: entry.is_estimated,
+                        },
+                    );
+                }
+                let (bytes, files, estimated) = disk_cache.values().fold((0, 0, false), |(bytes, files, estimated), entry| {
+                    (bytes + entry.used_bytes, files + entry.file_count, estimated || entry.is_estimated)
+                });
+                update.total_used = bytes;
+                update.file_count = files;
+                update.is_estimated = estimated;
             }
         }
 
@@ -1051,15 +1064,33 @@ impl HybridCapacityManager {
 
     /// Returns true if the manager has a complete per-disk cache and can safely refresh only dirty disks.
     pub async fn can_refresh_dirty_subset(&self) -> bool {
-        *self.disk_cache_complete.read().await
+        !self.disk_cache.read().await.is_empty()
+    }
+
+    pub(crate) async fn disk_cache_matches(&self, local: &HashSet<CapacityScopeDisk>) -> Option<bool> {
+        let cache = self.disk_cache.read().await;
+        (!cache.is_empty()).then(|| cache.len() == local.len() && cache.keys().all(|disk| local.contains(disk)))
     }
 
     /// Run a singleflight refresh. Callers either join an existing in-flight refresh or become the leader.
     ///
     /// Joiners subscribe to the watch channel *before* releasing the mutex, which guarantees
     /// they cannot miss the completion notification even if the leader finishes very quickly.
-    #[hotpath::measure]
     pub async fn refresh_or_join<F, Fut>(&self, source: DataSource, refresh_fn: F) -> Result<CapacityUpdate, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<CapacityUpdate, String>>,
+    {
+        self.refresh_or_join_for_disks(source, None, refresh_fn).await
+    }
+
+    #[hotpath::measure]
+    async fn refresh_or_join_for_disks<F, Fut>(
+        &self,
+        source: DataSource,
+        full_scan_disks: Option<&[CapacityDiskRef]>,
+        refresh_fn: F,
+    ) -> Result<CapacityUpdate, String>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<CapacityUpdate, String>>,
@@ -1141,7 +1172,7 @@ impl HybridCapacityManager {
         // returned to this caller and the one published to joiners carry the cluster totals
         // rather than a dirty-subset's partial bytes.
         let result = match result {
-            Ok(update) => Ok(self.update_capacity(update, source).await),
+            Ok(update) => Ok(self.commit_capacity(update, source, full_scan_disks).await),
             Err(err) => Err(err),
         };
         let refresh_duration = refresh_start.elapsed();
@@ -1427,8 +1458,8 @@ async fn run_scheduled_capacity_refresh(manager: Arc<HybridCapacityManager>, dis
                 "capacity refresh scheduled"
             );
             let result = manager
-                .refresh_or_join(DataSource::Scheduled, move || async move {
-                    refresh_capacity_with_scope(disks, dirty_subset).await
+                .refresh_or_join_for_disks(DataSource::Scheduled, (!dirty_subset).then_some(disks.as_slice()), || {
+                    refresh_capacity_with_scope(&disks, dirty_subset)
                 })
                 .await;
             scheduled_refresh_was_clean(&result)
@@ -2474,6 +2505,84 @@ mod tests {
         let cached = manager.get_capacity().await.unwrap();
         assert_eq!(cached.total_used, 200);
         assert!(!cached.degraded);
+    }
+
+    #[tokio::test]
+    async fn test_degraded_refresh_after_replacement_drops_retired_capacity() {
+        let manager = create_isolated_manager(HybridStrategyConfig::default());
+        let temp = tempfile::TempDir::new().expect("create capacity fixture");
+        let active = temp.path().join("active");
+        let replacement = temp.path().join("replacement");
+        std::fs::create_dir(&active).expect("create active disk");
+        std::fs::write(active.join("object"), b"abc").expect("write active disk data");
+        let active = active.to_str().expect("UTF-8 active path");
+        let replacement_path = replacement.to_str().expect("UTF-8 replacement path");
+        let mut old = full_two_disk_update();
+        old.per_disk[0] = disk_entry("active", active, 100, 1);
+        manager.update_capacity(old, DataSource::Scheduled).await;
+
+        let current = vec![
+            CapacityDiskRef {
+                endpoint: "active".into(),
+                drive_path: active.into(),
+            },
+            CapacityDiskRef {
+                endpoint: "replacement".into(),
+                drive_path: replacement_path.into(),
+            },
+        ];
+        assert!(!run_scheduled_capacity_refresh(manager.clone(), current.clone()).await);
+        let published = manager.get_capacity().await.expect("publish degraded refresh");
+        assert!(published.degraded);
+        assert_eq!(published.total_used, 3);
+        assert!(!manager.can_refresh_dirty_subset().await);
+        assert_eq!(
+            select_scheduled_capacity_refresh(&manager, &current).await,
+            ScheduledCapacityRefresh::Idle
+        );
+
+        std::fs::create_dir(&replacement).expect("make replacement readable");
+        std::fs::write(replacement.join("object"), b"12345").expect("write replacement disk data");
+        manager
+            .mark_dirty_scope(&CapacityScope {
+                disks: vec![scope_disk("replacement", replacement_path)],
+            })
+            .await;
+        assert!(run_scheduled_capacity_refresh(manager.clone(), current).await);
+        let published = manager.get_capacity().await.expect("publish recovered refresh");
+        assert_eq!(published.total_used, 8);
+        assert!(!published.degraded);
+        assert!(manager.can_refresh_dirty_subset().await);
+    }
+
+    #[tokio::test]
+    async fn test_timed_out_full_refresh_after_replacement_uses_current_estimate() {
+        let manager = create_isolated_manager(HybridStrategyConfig::default());
+        manager.update_capacity(full_two_disk_update(), DataSource::Scheduled).await;
+        let current = [
+            CapacityDiskRef {
+                endpoint: "node-a".into(),
+                drive_path: "/tmp/disk-a".into(),
+            },
+            CapacityDiskRef {
+                endpoint: "node-c".into(),
+                drive_path: "/tmp/disk-c".into(),
+            },
+        ];
+        let mut timed_out = CapacityUpdate::estimated(160, 2);
+        timed_out.timed_out = true;
+        timed_out.per_disk = vec![
+            disk_entry("node-a", "/tmp/disk-a", 60, 1),
+            disk_entry("node-c", "/tmp/disk-c", 100, 1),
+        ];
+        let published = manager
+            .refresh_or_join_for_disks(DataSource::Scheduled, Some(&current), || async { Ok(timed_out) })
+            .await
+            .expect("publish bounded full refresh");
+        assert_eq!(published.total_used, 160);
+        assert!(published.timed_out);
+        assert!(published.is_estimated);
+        assert!(!manager.can_refresh_dirty_subset().await);
     }
 
     #[tokio::test]

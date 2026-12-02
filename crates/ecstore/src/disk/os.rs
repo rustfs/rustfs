@@ -6252,7 +6252,7 @@ fn rename_into_existing_parent(
     // its header, the complete UTF-16 name, and trailing zeroed storage.
     // `dst_parent` and `source` remain live until the synchronous call returns.
     unsafe {
-        (*rename_info).Anonymous = FILE_RENAME_INFORMATION_0 { ReplaceIfExists: true };
+        (*rename_info).Anonymous = FILE_RENAME_INFORMATION_0 { ReplaceIfExists: 1 };
         (*rename_info).RootDirectory = dst_parent.as_raw_handle();
         (*rename_info).FileNameLength = file_name_length;
         std::ptr::copy_nonoverlapping(
@@ -7753,7 +7753,9 @@ fn set_windows_file_delete_on_close(file: &winapi_util::Handle, delete_file: boo
         Win32::{Foundation::RtlNtStatusToDosError, System::IO::IO_STATUS_BLOCK},
     };
 
-    let mut disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: delete_file };
+    let mut disposition = FILE_DISPOSITION_INFORMATION {
+        DeleteFile: u8::from(delete_file),
+    };
     let length = u32::try_from(size_of::<FILE_DISPOSITION_INFORMATION>())
         .map_err(|_| io::Error::other("Windows file disposition size exceeds u32"))?;
     let mut io_status = IO_STATUS_BLOCK::default();
