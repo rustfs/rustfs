@@ -2,6 +2,8 @@ name: S3-over-RDMA feature check
 
 # Compile the optional RDMA features independently. The cuObject tests link
 # the NVIDIA SDK and exercise the host-side behavior on a CPU runner.
+# Pushes to main are compiled by rdma-build.yml; this workflow keeps the
+# rustfs-nixl unit tests, the cuObject SDK lane, and the weekly run.
 # Not a required check and not part of the `Test and Lint` aggregate.
 
 on:
