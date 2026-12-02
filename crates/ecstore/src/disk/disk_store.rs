@@ -798,7 +798,7 @@ pub struct DiskHealthTracker {
     /// Atomic timestamp of last successful operation
     pub last_success: AtomicI64,
     /// Monotonic count of operations that completed successfully on this handle
-    pub completed_ops: AtomicU64,
+    completed_ops: AtomicU64,
     /// Atomic timestamp of last operation start
     pub last_started: AtomicI64,
     /// Atomic disk status (OK or Faulty)
@@ -1263,12 +1263,18 @@ impl DiskHealthTracker {
 
     /// Log a successful operation
     pub fn log_success(&self) {
+        self.record_success_time(true);
+    }
+
+    fn record_success_time(&self, drive_progress: bool) {
         self.last_success.store(current_unix_nanos(), Ordering::Relaxed);
-        self.completed_ops.fetch_add(1, Ordering::AcqRel);
+        if drive_progress {
+            self.completed_ops.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn completed_ops(&self) -> u64 {
-        self.completed_ops.load(Ordering::Acquire)
+        self.completed_ops.load(Ordering::Relaxed)
     }
 
     pub fn record_capacity_probe(&self, total: u64, used: u64, free: u64) {
@@ -1373,7 +1379,14 @@ impl DiskHealthTracker {
     }
 
     pub fn mark_failure(&self, endpoint: &Endpoint, reason: &'static str) -> bool {
+        self.record_failure(endpoint, reason, None).unwrap_or(false)
+    }
+
+    fn record_failure(&self, endpoint: &Endpoint, reason: &'static str, completed_before: Option<u64>) -> Option<bool> {
         let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if completed_before.is_some_and(|before| self.completed_ops() != before) {
+            return None;
+        }
         let current = self.runtime_state();
         let now = current_unix_secs();
         let next = match current {
@@ -1403,7 +1416,7 @@ impl DiskHealthTracker {
 
         let became_offline = next == RuntimeDriveHealthState::Offline && current != RuntimeDriveHealthState::Offline;
         self.transition_state(endpoint, current, next, reason);
-        became_offline
+        Some(became_offline)
     }
 
     /// Record a foreground timeout failure only when no sibling operation on this drive
@@ -1416,10 +1429,7 @@ impl DiskHealthTracker {
         reason: &'static str,
         completed_before: u64,
     ) -> Option<bool> {
-        if self.completed_ops() > completed_before {
-            return None;
-        }
-        Some(self.mark_failure(endpoint, reason))
+        self.record_failure(endpoint, reason, Some(completed_before))
     }
 
     #[allow(dead_code, reason = "asserted by this file's tests (backlog#1823)")]
@@ -1454,7 +1464,6 @@ impl DiskHealthTracker {
         self.consecutive_successes.store(0, Ordering::Release);
         self.offline_since_unix_secs.store(0, Ordering::Release);
         self.waiting.store(0, Ordering::Release);
-        self.completed_ops.store(0, Ordering::Release);
         self.last_success.store(now_nanos, Ordering::Relaxed);
         self.last_started.store(now_nanos, Ordering::Relaxed);
         self.last_transition_unix_secs.store(now_secs, Ordering::Release);
@@ -1462,6 +1471,10 @@ impl DiskHealthTracker {
     }
 
     pub fn mark_recovery_success(&self, endpoint: &Endpoint, reason: &'static str) -> bool {
+        self.recover_after_success(endpoint, reason, true)
+    }
+
+    fn recover_after_success(&self, endpoint: &Endpoint, reason: &'static str, drive_progress: bool) -> bool {
         #[cfg(test)]
         if self.test_forced_offline.load(Ordering::Acquire) {
             return false;
@@ -1492,7 +1505,7 @@ impl DiskHealthTracker {
         }
         self.transition_state(endpoint, current, next, reason);
         if became_online {
-            self.log_success();
+            self.record_success_time(drive_progress);
         }
         became_online
     }
@@ -1519,6 +1532,14 @@ impl DiskHealthTracker {
             self.log_success();
         } else {
             self.mark_recovery_success(endpoint, reason);
+        }
+    }
+
+    pub(crate) fn record_connectivity_success(&self, endpoint: &Endpoint, reason: &'static str) {
+        if self.runtime_state() == RuntimeDriveHealthState::Online {
+            self.record_success_time(false);
+        } else {
+            self.recover_after_success(endpoint, reason, false);
         }
     }
 
@@ -6925,6 +6946,12 @@ mod tests {
         let endpoint = Endpoint::try_from("/tmp/concurrent-progress-disk").expect("endpoint should parse");
         let health = DiskHealthTracker::new();
         let before = health.completed_ops();
+
+        assert!(!health.mark_failure(&endpoint, "operation_timeout"));
+        assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Suspect);
+        health.record_connectivity_success(&endpoint, "connectivity_probe_success");
+        assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Online);
+        assert_eq!(health.completed_ops(), before, "a TCP handshake does not complete drive I/O");
 
         // Sibling operation completes while a queued operation is waiting.
         health.record_operation_success(&endpoint, "operation_success");

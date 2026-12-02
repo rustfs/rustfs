@@ -91,7 +91,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex, Weak,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -1030,6 +1030,7 @@ pub struct RemoteDisk {
     health_monitor_started: AtomicBool,
     /// Health tracker for connection monitoring
     health: Arc<DiskHealthTracker>,
+    host_rpc_health: Arc<HostRpcHealth>,
     /// Cancellation token for monitoring tasks
     cancel_token: CancellationToken,
     recovery_monitor_active: Arc<AtomicBool>,
@@ -1463,13 +1464,18 @@ fn internode_idempotent_read_retries() -> usize {
 static PREWARMED_PEERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-/// Tracks multi-disk timeout bursts per peer `addr` so that when a single host
-/// stops answering across multiple drives (e.g. `SIGSTOP` grey failure in 3x4),
-/// sibling drives on that host fast-fail instead of each paying independent 5-10s
-/// timeouts. A single disk timing out never triggers host-level fast-fail, and
-/// any successful RPC or periodic re-probe clears degradation immediately.
-#[derive(Default)]
+/// Success advances a generation without taking the timeout lock. Only timeouts from the
+/// same generation contribute to host degradation.
+#[derive(Debug, Default)]
+struct HostRpcHealth {
+    completed: AtomicU64,
+    may_be_degraded: AtomicBool,
+    timeouts: StdMutex<HostTimeoutDegradationState>,
+}
+
+#[derive(Debug, Default)]
 struct HostTimeoutDegradationState {
+    completed_at_failure: u64,
     timed_out_endpoints: std::collections::HashMap<String, tokio::time::Instant>,
     degraded_until: Option<tokio::time::Instant>,
     last_probe_allowed: Option<tokio::time::Instant>,
@@ -1480,95 +1486,77 @@ const HOST_TIMEOUT_DEGRADATION_TTL: Duration = Duration::from_secs(5);
 const HOST_TIMEOUT_REPROBE_INTERVAL: Duration = Duration::from_secs(2);
 const HOST_TIMEOUT_MIN_DISTINCT_DISKS: usize = 2;
 
-static HOST_TIMEOUT_DEGRADATION: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, HostTimeoutDegradationState>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+type HostRpcHealthRegistry = StdMutex<std::collections::HashMap<String, Weak<HostRpcHealth>>>;
 
-static HOST_RPC_PROGRESS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicU64>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-fn host_progress_counter(addr: &str) -> Arc<std::sync::atomic::AtomicU64> {
-    let mut map = HOST_RPC_PROGRESS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(counter) = map.get(addr) {
-        return Arc::clone(counter);
+fn host_rpc_health(addr: &str) -> Arc<HostRpcHealth> {
+    static PEERS: std::sync::LazyLock<HostRpcHealthRegistry> = std::sync::LazyLock::new(HostRpcHealthRegistry::default);
+    let mut peers = PEERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(health) = peers.get(addr).and_then(Weak::upgrade) {
+        return health;
     }
-    let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    map.insert(addr.to_owned(), Arc::clone(&counter));
-    counter
+    peers.retain(|_, health| health.strong_count() != 0);
+    let health = Arc::new(HostRpcHealth::default());
+    peers.insert(addr.to_owned(), Arc::downgrade(&health));
+    health
 }
 
-pub(crate) fn host_completed_ops(addr: &str) -> u64 {
-    let Ok(map) = HOST_RPC_PROGRESS.lock() else {
-        return 0;
-    };
-    map.get(addr)
-        .map_or(0, |counter| counter.load(std::sync::atomic::Ordering::Acquire))
-}
-
-fn record_host_rpc_success(addr: &str) {
-    host_progress_counter(addr).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    clear_host_timeout_degradation(addr);
-}
-
-fn record_host_disk_timeout(addr: &str, endpoint: &str) {
-    let now = tokio::time::Instant::now();
-    let Ok(mut map) = HOST_TIMEOUT_DEGRADATION.lock() else {
-        return;
-    };
-    let state = map.entry(addr.to_owned()).or_default();
-    state
-        .timed_out_endpoints
-        .retain(|_, ts| now.saturating_duration_since(*ts) <= HOST_TIMEOUT_CORRELATION_WINDOW);
-    state.timed_out_endpoints.insert(endpoint.to_owned(), now);
-    if state.timed_out_endpoints.len() >= HOST_TIMEOUT_MIN_DISTINCT_DISKS {
-        state.degraded_until = Some(now + HOST_TIMEOUT_DEGRADATION_TTL);
-        state.last_probe_allowed.get_or_insert(now);
+impl HostRpcHealth {
+    fn completed_ops(&self) -> u64 {
+        self.completed.load(Ordering::Relaxed)
     }
-}
 
-fn is_host_timeout_degraded(addr: &str) -> bool {
-    let now = tokio::time::Instant::now();
-    let Ok(map) = HOST_TIMEOUT_DEGRADATION.lock() else {
-        return false;
-    };
-    map.get(addr)
-        .and_then(|state| state.degraded_until)
-        .is_some_and(|until| now < until)
-}
-
-fn clear_host_timeout_degradation(addr: &str) {
-    if let Ok(mut map) = HOST_TIMEOUT_DEGRADATION.lock() {
-        map.remove(addr);
+    fn record_success(&self) {
+        self.completed.fetch_add(1, Ordering::Relaxed);
     }
-}
 
-fn host_timeout_fast_fail_should_bypass(addr: &str) -> bool {
-    let now = tokio::time::Instant::now();
-    let Ok(mut map) = HOST_TIMEOUT_DEGRADATION.lock() else {
-        return false;
-    };
-    let Some(state) = map.get_mut(addr) else {
-        return false;
-    };
-    let Some(until) = state.degraded_until else {
-        return false;
-    };
-    if now >= until {
-        state.degraded_until = None;
+    fn record_disk_timeout(&self, endpoint: &Endpoint, completed_before: u64) {
+        if self.completed_ops() != completed_before {
+            return;
+        }
+        let now = time::Instant::now();
+        let mut state = self.timeouts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.completed_ops() != completed_before {
+            return;
+        }
+        if state.completed_at_failure != completed_before {
+            *state = HostTimeoutDegradationState {
+                completed_at_failure: completed_before,
+                ..HostTimeoutDegradationState::default()
+            };
+            self.may_be_degraded.store(false, Ordering::Relaxed);
+        }
         state
             .timed_out_endpoints
             .retain(|_, ts| now.saturating_duration_since(*ts) <= HOST_TIMEOUT_CORRELATION_WINDOW);
-        return false;
+        state.timed_out_endpoints.insert(endpoint.to_string(), now);
+        if state.timed_out_endpoints.len() >= HOST_TIMEOUT_MIN_DISTINCT_DISKS {
+            state.degraded_until = Some(now + HOST_TIMEOUT_DEGRADATION_TTL);
+            state.last_probe_allowed.get_or_insert(now);
+            self.may_be_degraded.store(true, Ordering::Relaxed);
+        }
     }
-    if state
-        .last_probe_allowed
-        .is_none_or(|last| now.saturating_duration_since(last) >= HOST_TIMEOUT_REPROBE_INTERVAL)
-    {
-        state.last_probe_allowed = Some(now);
-        return false;
+
+    fn should_bypass(&self, allow_probe: bool) -> bool {
+        if !self.may_be_degraded.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = time::Instant::now();
+        let mut state = self.timeouts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.completed_ops() != state.completed_at_failure || state.degraded_until.is_none_or(|until| now >= until) {
+            state.degraded_until = None;
+            self.may_be_degraded.store(false, Ordering::Relaxed);
+            return false;
+        }
+        if allow_probe
+            && state
+                .last_probe_allowed
+                .is_none_or(|last| now.saturating_duration_since(last) >= HOST_TIMEOUT_REPROBE_INTERVAL)
+        {
+            state.last_probe_allowed = Some(now);
+            return false;
+        }
+        true
     }
-    true
 }
 
 fn claim_control_channel_prewarm(addr: &str) -> bool {
@@ -1952,6 +1940,7 @@ impl RemoteDisk {
         let disk = Self {
             handle_id: Uuid::new_v4(),
             id: Mutex::new(None),
+            host_rpc_health: host_rpc_health(&addr),
             addr,
             endpoint: ep.clone(),
             scanning: Arc::new(AtomicU32::new(0)),
@@ -2294,10 +2283,6 @@ impl RemoteDisk {
         rx
     }
 
-    fn mark_suspect_or_offline(&self, reason: &'static str) -> bool {
-        self.health.mark_failure(&self.endpoint, reason)
-    }
-
     /// Enable health monitoring after disk creation.
     /// Used to defer health checks until after startup format loading completes,
     /// so that remote peers have time to come online.
@@ -2341,10 +2326,11 @@ impl RemoteDisk {
     ) {
         let mut interval = time::interval(get_drive_active_check_interval());
 
-        // Perform basic connectivity check
+        // A TCP handshake detects reachability. Only an RPC response can prove progress
+        // when a process has stopped servicing requests but the kernel still accepts TCP.
         let initial_probe_ok = Self::perform_connectivity_check(&addr).await.is_ok();
         if initial_probe_ok {
-            health.record_operation_success(&endpoint, "connectivity_probe_success");
+            health.record_connectivity_success(&endpoint, "connectivity_probe_success");
             rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&addr);
         } else if health.mark_failure(&endpoint, "connectivity_probe_failed") {
             warn!(
@@ -2416,7 +2402,7 @@ impl RemoteDisk {
 
                     // Perform basic connectivity check
                     if Self::perform_connectivity_check(&addr).await.is_ok() {
-                        health.record_operation_success(&endpoint, "connectivity_probe_success");
+                        health.record_connectivity_success(&endpoint, "connectivity_probe_success");
                         rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&addr);
                     } else if health.mark_failure(&endpoint, "connectivity_probe_failed") {
                         warn!(
@@ -2461,6 +2447,7 @@ impl RemoteDisk {
         health: Arc<DiskHealthTracker>,
         cancel_token: CancellationToken,
     ) {
+        let host_rpc_health = host_rpc_health(&addr);
         let mut interval = time::interval(get_drive_returning_probe_interval());
         let initial_boot_epoch = crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&addr);
         debug!(
@@ -2488,8 +2475,7 @@ impl RemoteDisk {
                     return;
                 }
                 _ = interval.tick() => {
-                    if Self::perform_recovery_probe(&addr, &endpoint).await.is_ok() {
-                        clear_host_timeout_degradation(&addr);
+                    if Self::perform_recovery_probe(&addr, &endpoint, &host_rpc_health).await.is_ok() {
                         rustfs_io_metrics::internode_metrics::record_peer_reachable(&addr);
                         let current_boot_epoch = crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&addr);
                         let peer_restarted = current_boot_epoch.is_some() && current_boot_epoch != initial_boot_epoch;
@@ -2534,14 +2520,12 @@ impl RemoteDisk {
     /// never engages host-level fast-fail while a `SIGSTOP`'d peer holding 4
     /// drives fast-fails immediately on subsequent requests.
     pub(crate) fn record_straggler_timeout_if_stalled(&self, host_completed_before: u64) {
-        if host_completed_ops(&self.addr) > host_completed_before {
-            return;
-        }
-        record_host_disk_timeout(&self.addr, &self.endpoint.to_string());
+        self.host_rpc_health
+            .record_disk_timeout(&self.endpoint, host_completed_before);
     }
 
     pub(crate) fn host_completed_ops(&self) -> u64 {
-        host_completed_ops(&self.addr)
+        self.host_rpc_health.completed_ops()
     }
 
     /// On-demand bounded recovery probe used only when a read is about to fail read quorum due to
@@ -2550,17 +2534,21 @@ impl RemoteDisk {
         if !self.health.is_faulty() {
             return false;
         }
-        let Ok(Ok(())) = timeout(Duration::from_millis(1000), Self::perform_recovery_probe(&self.addr, &self.endpoint)).await
+        let Ok(Ok(())) = timeout(
+            Duration::from_millis(1000),
+            Self::perform_recovery_probe(&self.addr, &self.endpoint, &self.host_rpc_health),
+        )
+        .await
         else {
             return false;
         };
-        record_host_rpc_success(&self.addr);
         rustfs_io_metrics::internode_metrics::record_peer_reachable(&self.addr);
         self.health
             .mark_peer_restarted_online(&self.endpoint, "on_demand_quorum_recovery_probe_success")
     }
 
-    async fn perform_recovery_probe(addr: &str, endpoint: &Endpoint) -> Result<()> {
+    async fn perform_recovery_probe(addr: &str, endpoint: &Endpoint, host_rpc_health: &HostRpcHealth) -> Result<()> {
+        let host_completed_before = host_rpc_health.completed_ops();
         let mut evict_cached_connection = false;
         let result = match timeout(get_drive_active_check_timeout(), async {
             let opts = serde_json::to_string(&DiskInfoOptions {
@@ -2588,7 +2576,10 @@ impl RemoteDisk {
         })
         .await
         {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => {
+                host_rpc_health.record_success();
+                Ok(())
+            }
             Ok(Err((err, should_evict))) => {
                 evict_cached_connection = should_evict;
                 Err(err)
@@ -2599,7 +2590,7 @@ impl RemoteDisk {
             }
         };
 
-        if evict_cached_connection {
+        if evict_cached_connection && host_rpc_health.completed_ops() == host_completed_before {
             // Cache contention must not hold the recovery lease indefinitely.
             let _ = timeout(
                 get_drive_active_check_timeout(),
@@ -2678,13 +2669,11 @@ impl RemoteDisk {
                 .await
             {
                 Err(err) if attempt < max_retries && is_network_like_disk_error(&err) => {
-                    if matches!(err, DiskError::Timeout) && is_host_timeout_degraded(&self.addr) {
+                    if matches!(err, DiskError::Timeout) && self.host_rpc_health.should_bypass(false) {
                         return Err(err);
                     }
                     if matches!(err, DiskError::Timeout) && deadline.is_some_and(|deadline| time::Instant::now() >= deadline) {
-                        if self.health.completed_ops() == drive_completed_before {
-                            self.mark_faulty("read_operation_deadline");
-                        }
+                        self.mark_faulty("read_operation_deadline", drive_completed_before);
                         return Err(err);
                     }
                     attempt += 1;
@@ -2763,7 +2752,7 @@ impl RemoteDisk {
         // same peer host recently timed out, short-circuit sibling drives (including
         // idempotent read attempts whose attempt-0 health action is IgnoreFailure)
         // so quorum operations stay sub-second while allowing periodic self-healing probes.
-        if host_timeout_fast_fail_should_bypass(&self.addr) {
+        if self.host_rpc_health.should_bypass(true) {
             return Err(DiskError::Timeout);
         }
 
@@ -2775,62 +2764,41 @@ impl RemoteDisk {
         self.health.last_started.store(now, std::sync::atomic::Ordering::Relaxed);
         let _waiting_guard = self.health.waiting_guard();
 
-        if timeout_duration == Duration::ZERO {
-            let drive_completed_before = self.health.completed_ops();
-            let host_completed_before = host_completed_ops(&self.addr);
-            let operation_result = operation().await;
-            if operation_result.is_ok() {
-                record_host_rpc_success(&self.addr);
+        let drive_completed_before = self.health.completed_ops();
+        let host_completed_before = self.host_completed_ops();
+        let timed_result = if timeout_duration.is_zero() {
+            Ok(operation().await)
+        } else {
+            time::timeout(timeout_duration, operation()).await
+        };
+
+        match timed_result {
+            Ok(Ok(value)) => {
+                self.host_rpc_health.record_success();
                 self.health.record_operation_success(&self.endpoint, "operation_success");
                 rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
+                Ok(value)
             }
-            let drive_stalled = self.health.completed_ops() == drive_completed_before;
-            let host_stalled = host_completed_ops(&self.addr) == host_completed_before;
-            self.handle_network_like_error(
-                op,
-                timeout_duration,
-                &operation_result,
-                failure_health_action,
-                drive_stalled,
-                host_stalled,
-            )
-            .await;
-            return operation_result;
-        }
-
-        // Execute operation with timeout
-        let drive_completed_before = self.health.completed_ops();
-        let host_completed_before = host_completed_ops(&self.addr);
-        let result = time::timeout(timeout_duration, operation()).await;
-
-        match result {
-            Ok(operation_result) => {
-                // Log success; the waiting guard balances every exit path.
-                if operation_result.is_ok() {
-                    record_host_rpc_success(&self.addr);
-                    self.health.record_operation_success(&self.endpoint, "operation_success");
-                    rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
+            Ok(Err(error)) => {
+                if self.record_network_like_error(op, timeout_duration, &error)
+                    && failure_health_action == FailureHealthAction::MarkFailure
+                {
+                    self.mark_faulty_and_evict_if_stalled(
+                        "operation_network_error",
+                        drive_completed_before,
+                        host_completed_before,
+                    )
+                    .await;
                 }
-                let drive_stalled = self.health.completed_ops() == drive_completed_before;
-                let host_stalled = host_completed_ops(&self.addr) == host_completed_before;
-                self.handle_network_like_error(
-                    op,
-                    timeout_duration,
-                    &operation_result,
-                    failure_health_action,
-                    drive_stalled,
-                    host_stalled,
-                )
-                .await;
-                operation_result
+                Err(error)
             }
             Err(_) => {
                 self.record_timeout(op, timeout_duration);
-                let drive_stalled = self.health.completed_ops() == drive_completed_before;
-                let host_stalled = host_completed_ops(&self.addr) == host_completed_before;
-                if failure_health_action == FailureHealthAction::MarkFailure && drive_stalled {
-                    record_host_disk_timeout(&self.addr, &self.endpoint.to_string());
-                    self.mark_faulty_with_eviction("operation_timeout", host_stalled).await;
+                if failure_health_action == FailureHealthAction::MarkFailure {
+                    self.host_rpc_health
+                        .record_disk_timeout(&self.endpoint, host_completed_before);
+                    self.mark_faulty_and_evict_if_stalled("operation_timeout", drive_completed_before, host_completed_before)
+                        .await;
                 }
                 Err(DiskError::Timeout)
             }
@@ -2847,61 +2815,34 @@ impl RemoteDisk {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        if timeout_duration == Duration::ZERO {
+        if timeout_duration.is_zero() {
             self.record_timeout(op, timeout_duration);
             return Err(DiskError::Timeout);
         }
-        let drive_completed_before = self.health.completed_ops();
-        let host_completed_before = host_completed_ops(&self.addr);
-        match time::timeout(timeout_duration, operation()).await {
-            Ok(operation_result) => {
-                if operation_result.is_ok() {
-                    record_host_rpc_success(&self.addr);
-                    self.health.record_operation_success(&self.endpoint, "operation_success");
-                    rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
+        let host_completed_before = self.host_completed_ops();
+        let (error, rebuild_reason) = match time::timeout(timeout_duration, operation()).await {
+            Ok(Ok(value)) => {
+                // Initial response headers establish peer reachability. Individual results
+                // arrive on the stream and cannot recover the representative drive here.
+                self.host_rpc_health.record_success();
+                rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
+                return Ok(value);
+            }
+            Ok(Err(error)) => {
+                if !self.record_network_like_error(op, timeout_duration, &error) {
+                    return Err(error);
                 }
-                let drive_stalled = self.health.completed_ops() == drive_completed_before;
-                let host_stalled = host_completed_ops(&self.addr) == host_completed_before;
-                let evict = drive_stalled
-                    && host_stalled
-                    && operation_result
-                        .as_ref()
-                        .err()
-                        .is_some_and(|error| !error.is_metacache_output_stream_closed() && is_network_like_disk_error(error));
-                self.handle_network_like_error(
-                    op,
-                    timeout_duration,
-                    &operation_result,
-                    FailureHealthAction::IgnoreFailure,
-                    drive_stalled,
-                    host_stalled,
-                )
-                .await;
-                if evict {
-                    evict_failed_connection_with_reason(
-                        &self.addr,
-                        ChannelRebuildReason::RpcFailure,
-                        ConnectionEvictionLogLevel::Debug,
-                    )
-                    .await;
-                }
-                operation_result
+                (error, ChannelRebuildReason::RpcFailure)
             }
             Err(_) => {
                 self.record_timeout(op, timeout_duration);
-                if self.health.completed_ops() == drive_completed_before
-                    && host_completed_ops(&self.addr) == host_completed_before
-                {
-                    evict_failed_connection_with_reason(
-                        &self.addr,
-                        ChannelRebuildReason::OperationTimeout,
-                        ConnectionEvictionLogLevel::Debug,
-                    )
-                    .await;
-                }
-                Err(DiskError::Timeout)
+                (DiskError::Timeout, ChannelRebuildReason::OperationTimeout)
             }
+        };
+        if self.host_completed_ops() == host_completed_before {
+            evict_failed_connection_with_reason(&self.addr, rebuild_reason, ConnectionEvictionLogLevel::Debug).await;
         }
+        Err(error)
     }
 
     fn record_timeout(&self, op: &'static str, timeout_duration: Duration) {
@@ -2927,48 +2868,41 @@ impl RemoteDisk {
         }
     }
 
-    async fn handle_network_like_error<T>(
-        &self,
-        op: &'static str,
-        timeout_duration: Duration,
-        operation_result: &Result<T>,
-        failure_health_action: FailureHealthAction,
-        drive_stalled: bool,
-        host_stalled: bool,
-    ) {
-        if let Err(err) = operation_result
-            && !err.is_metacache_output_stream_closed()
-            && is_network_like_disk_error(err)
-        {
-            counter!(
-                "rustfs_drive_op_network_error_total",
-                "endpoint" => self.endpoint.to_string(),
-                "op" => op.to_string()
-            )
-            .increment(1);
-            if let Some(suppressed) = self.network_error_logs.claim() {
-                warn!(
-                    event = EVENT_REMOTE_DISK_RPC,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-                    endpoint = %self.endpoint,
-                    addr = %self.addr,
-                    op,
-                    timeout_ms = timeout_duration.as_millis(),
-                    suppressed,
-                    state = "network_like_error",
-                    "Remote disk operation returned network-like error"
-                );
-            }
-            if failure_health_action == FailureHealthAction::MarkFailure && drive_stalled {
-                self.mark_faulty_with_eviction("operation_network_error", host_stalled).await;
-            }
+    fn record_network_like_error(&self, op: &'static str, timeout_duration: Duration, error: &Error) -> bool {
+        if error.is_metacache_output_stream_closed() || !is_network_like_disk_error(error) {
+            return false;
         }
+        counter!(
+            "rustfs_drive_op_network_error_total",
+            "endpoint" => self.endpoint.to_string(),
+            "op" => op.to_string()
+        )
+        .increment(1);
+        if let Some(suppressed) = self.network_error_logs.claim() {
+            warn!(
+                event = EVENT_REMOTE_DISK_RPC,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+                state = "network_like_error",
+                endpoint = %self.endpoint,
+                addr = %self.addr,
+                op,
+                timeout_ms = timeout_duration.as_millis(),
+                suppressed,
+                "Remote disk operation returned network-like error"
+            );
+        }
+        true
     }
 
-    fn mark_faulty(&self, reason: &'static str) -> bool {
+    fn mark_faulty(&self, reason: &'static str, drive_completed_before: u64) -> bool {
         let previous_state = self.runtime_state();
-        let transitioned_to_offline = self.mark_suspect_or_offline(reason);
+        let Some(transitioned_to_offline) =
+            self.health
+                .mark_failure_unless_progressed(&self.endpoint, reason, drive_completed_before)
+        else {
+            return false;
+        };
         let state = self.runtime_state();
 
         if state != previous_state {
@@ -3007,8 +2941,13 @@ impl RemoteDisk {
         state != previous_state
     }
 
-    async fn mark_faulty_with_eviction(&self, reason: &'static str, evict_connection: bool) {
-        if self.mark_faulty(reason) && evict_connection {
+    async fn mark_faulty_and_evict_if_stalled(
+        &self,
+        reason: &'static str,
+        drive_completed_before: u64,
+        host_completed_before: u64,
+    ) {
+        if self.mark_faulty(reason, drive_completed_before) && self.host_completed_ops() == host_completed_before {
             counter!(
                 "rustfs_drive_connection_evict_total",
                 "endpoint" => self.endpoint.to_string(),
@@ -13905,6 +13844,65 @@ mod tests {
         remote_disk.cancel_token.cancel();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn sibling_remote_drive_progress_preserves_channel_but_faults_stalled_drive() {
+        let addr = "http://sibling-drive-progress:9000";
+        let stalled = remote_disk_for_addr(addr).await;
+        let mut sibling_endpoint = stalled.endpoint.clone();
+        sibling_endpoint.url.set_path("/data/rustfs1");
+        let sibling = RemoteDisk::new(
+            &sibling_endpoint,
+            &DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+            Arc::new(TcpHttpInternodeDataTransport),
+        )
+        .await
+        .expect("construct sibling drive on the same peer");
+
+        let channel = TonicEndpoint::from_static(addr).connect_lazy();
+        runtime_sources::cache_test_node_channel(addr.to_owned(), channel).await;
+        let (started, wait_for_start) = tokio::sync::oneshot::channel();
+        let (result, ()) = tokio::join!(
+            stalled.execute_with_timeout(
+                || async {
+                    started.send(()).expect("signal starting disk operation");
+                    std::future::pending::<Result<()>>().await
+                },
+                Duration::from_secs(1),
+            ),
+            async {
+                wait_for_start.await.expect("stalled operation began");
+                sibling
+                    .execute_with_timeout(|| async { Ok(()) }, Duration::ZERO)
+                    .await
+                    .expect("sibling operation completed");
+            },
+        );
+
+        assert_eq!(result, Err(DiskError::Timeout));
+        assert_eq!(stalled.runtime_state(), RuntimeDriveHealthState::Suspect);
+        assert_eq!(sibling.runtime_state(), RuntimeDriveHealthState::Online);
+        assert!(runtime_sources::test_node_channel_is_cached(addr).await);
+        evict_failed_connection_with_reason(addr, ChannelRebuildReason::RpcFailure, ConnectionEvictionLogLevel::Debug).await;
+    }
+
+    #[tokio::test]
+    async fn peer_batch_response_does_not_recover_representative_drive() {
+        let drive = remote_disk_for_addr("http://peer-batch-drive-health:9000").await;
+        drive.health.mark_failure(&drive.endpoint, "test_disk_timeout");
+        let peer_before = drive.host_completed_ops();
+
+        drive
+            .execute_peer_batch_with_timeout("rename_data_batch", || async { Ok(()) }, Duration::from_secs(1))
+            .await
+            .expect("peer returned batch response headers");
+
+        assert_ne!(drive.host_completed_ops(), peer_before);
+        assert_eq!(drive.runtime_state(), RuntimeDriveHealthState::Suspect);
+    }
+
     #[tokio::test]
     async fn test_execute_with_timeout_evicts_cached_connection() {
         let addr = "http://127.0.0.1:59991".to_string();
@@ -15088,104 +15086,23 @@ mod tests {
 
     #[test]
     fn host_timeout_fast_fail_requires_two_distinct_disks_and_clears_on_success() {
-        let addr = "http://127.0.0.1:19390";
-        clear_host_timeout_degradation(addr);
+        let host = HostRpcHealth::default();
+        let first = Endpoint::try_from("http://127.0.0.1:19390/data1").expect("first disk endpoint");
+        let second = Endpoint::try_from("http://127.0.0.1:19390/data2").expect("second disk endpoint");
+        let before = host.completed_ops();
+        host.record_disk_timeout(&first, before);
+        host.record_disk_timeout(&first, before);
+        assert!(!host.should_bypass(true), "a single timed-out drive does not degrade its host");
 
-        // Single disk timing out once (or repeatedly) must NOT engage host-level fast-fail.
-        record_host_disk_timeout(addr, "http://127.0.0.1:19390/data1");
-        record_host_disk_timeout(addr, "http://127.0.0.1:19390/data1");
-        assert!(
-            !host_timeout_fast_fail_should_bypass(addr),
-            "single timed-out disk must not trip host-level fast-fail"
-        );
+        host.record_disk_timeout(&second, before);
+        assert!(host.should_bypass(false), "two distinct drives degrade the host");
+        assert!(host.should_bypass(true), "the host immediately bypasses sibling operations");
 
-        // Second distinct disk on the same host timing out engages host-level fast-fail
-        // immediately until the periodic re-probe interval elapses.
-        record_host_disk_timeout(addr, "http://127.0.0.1:19390/data2");
-        assert!(is_host_timeout_degraded(addr));
-        assert!(
-            host_timeout_fast_fail_should_bypass(addr),
-            "sibling requests during degradation window must fast-fail immediately"
-        );
-
-        // Any single successful RPC on the host clears degradation immediately.
-        clear_host_timeout_degradation(addr);
-        assert!(!is_host_timeout_degraded(addr));
-        assert!(
-            !host_timeout_fast_fail_should_bypass(addr),
-            "host degradation must clear immediately after a successful RPC"
-        );
-    }
-
-    #[tokio::test]
-    async fn sibling_drive_progress_preserves_host_channel_without_suppressing_stalled_drive_fault() {
-        async fn make_drive(port: u16, disk_idx: i32) -> RemoteDisk {
-            let url = url::Url::parse(&format!("http://127.0.0.1:{port}/data{disk_idx}")).expect("endpoint url");
-            let endpoint = Endpoint {
-                url,
-                is_local: false,
-                pool_idx: 0,
-                set_idx: 0,
-                disk_idx,
-            };
-            RemoteDisk::new(
-                &endpoint,
-                &DiskOption {
-                    cleanup: false,
-                    health_check: false,
-                },
-                Arc::new(TcpHttpInternodeDataTransport),
-            )
-            .await
-            .expect("remote disk handle")
-        }
-
-        let stalled_drive = make_drive(59985, 0).await;
-        let sibling_drive = make_drive(59985, 1).await;
-        let addr = stalled_drive.addr.clone();
-        clear_host_timeout_degradation(&addr);
-
-        let dummy_channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:59985").connect_lazy();
-        rustfs_common::cache_connection(addr.clone(), dummy_channel).await;
-        assert!(rustfs_common::has_cached_connection(&addr).await);
-
-        // Start a slow operation on `stalled_drive` while `sibling_drive` on the same host
-        // completes an RPC before `stalled_drive` times out.
-        let sibling_ref = &sibling_drive;
-        let err = stalled_drive
-            .execute_with_timeout_for_op_and_health_action(
-                "write_all",
-                || async move {
-                    sibling_ref
-                        .execute_with_timeout_for_op_and_health_action(
-                            "read_all",
-                            || async { Ok::<(), Error>(()) },
-                            Duration::from_secs(1),
-                            FailureHealthAction::MarkFailure,
-                        )
-                        .await
-                        .expect("sibling drive RPC succeeds");
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    Ok::<(), Error>(())
-                },
-                Duration::from_millis(20),
-                FailureHealthAction::MarkFailure,
-            )
-            .await
-            .expect_err("stalled drive must time out");
-
-        assert!(matches!(err, DiskError::Timeout));
-        assert_ne!(
-            stalled_drive.runtime_state(),
-            RuntimeDriveHealthState::Online,
-            "sibling drive progress must not suppress mark_faulty on the drive that actually timed out"
-        );
-        assert!(
-            rustfs_common::has_cached_connection(&addr).await,
-            "host-level progress from sibling drive must suppress shared-channel eviction"
-        );
-
-        rustfs_protos::evict_failed_connection(&addr).await;
-        clear_host_timeout_degradation(&addr);
+        host.record_success();
+        host.record_disk_timeout(&first, before);
+        host.record_disk_timeout(&second, before);
+        assert!(!host.should_bypass(true), "stale timeouts cannot reopen a recovered host");
+        host.record_disk_timeout(&first, host.completed_ops());
+        assert!(!host.should_bypass(true), "a fresh timeout must not combine with a stale sibling");
     }
 }

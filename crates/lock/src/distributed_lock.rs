@@ -1841,8 +1841,8 @@ impl DistributedLock {
         );
     }
 
-    fn log_failed_lock_response(&self, request: &LockRequest, idx: usize, error: String) {
-        if request.suppress_contention_logs || !should_warn_lock_failure(&error) {
+    fn log_failed_lock_response(&self, request: &LockRequest, idx: usize, error: &str) {
+        if request.suppress_contention_logs || !should_warn_lock_failure(error) {
             tracing::debug!(
                 resource = %request.resource,
                 owner = %request.owner,
@@ -1887,13 +1887,11 @@ impl DistributedLock {
             // A peer may grant promptly but deliver its response after its local
             // contention budget. Keep this round's owners until a response proves
             // quorum impossible or the caller's remaining budget expires.
-            // On Exclusive contention retries (`attempt > 1`), serialize on the
-            // canonical anchor voter (`clients[0]`) before fanning out to remaining
-            // voters so N-node local-first split-votes do not livelock across rounds
-            // while preserving 1-RTT initial fanout and 2s reader-outlast queue time.
+            // Give the first voter a chance to arbitrate competing writers on retry.
+            // The normal hedge still covers a silent voter.
             let serialize_on_anchor = request.lock_type == LockType::Exclusive && attempt > 1;
             let result = self
-                .acquire_lock_quorum_once_inner(&attempt_request, remaining, serialize_on_anchor)
+                .acquire_lock_quorum_once(&attempt_request, remaining, serialize_on_anchor)
                 .await?;
             if !result.response.success {
                 tracing::trace!(
@@ -1980,12 +1978,7 @@ impl DistributedLock {
     /// Quorum-based lock acquisition: success if at least the required quorum succeeds.
     /// Collects all individual lock_ids from successful clients and creates an aggregate lock_id.
     /// Returns the LockResponse with aggregate lock_id and individual lock mappings.
-    #[cfg_attr(not(test), allow(dead_code))]
-    async fn acquire_lock_quorum_once(&self, request: &LockRequest, quorum_timeout: Duration) -> Result<LockAcquireQuorumResult> {
-        self.acquire_lock_quorum_once_inner(request, quorum_timeout, false).await
-    }
-
-    async fn acquire_lock_quorum_once_inner(
+    async fn acquire_lock_quorum_once(
         &self,
         request: &LockRequest,
         quorum_timeout: Duration,
@@ -2017,7 +2010,6 @@ impl DistributedLock {
         let mut last_failure_kind = None;
         let mut last_hard_failure_kind = None;
         let mut hard_failures = 0usize;
-        let mut anchor_definitive_contention = false;
         let mut retry_at = vec![None; self.clients.len()];
         let mut contention_retries = vec![0usize; self.clients.len()];
         let start = attempt_started;
@@ -2123,11 +2115,20 @@ impl DistributedLock {
                         }
                     } else {
                         let error = resp.error.unwrap_or_else(|| "unknown error".to_string());
+                        self.log_failed_lock_response(request, idx, &error);
                         // Only an authoritative no-grant response is safe to retry under
                         // the same ID. A successful or still-pending voter is never retried.
                         if is_definitive_lock_contention(&error) {
-                            if idx == 0 {
-                                anchor_definitive_contention = true;
+                            // Before a hedge starts, let the anchor arbitrate contention
+                            // without acquiring partial votes at the remaining peers.
+                            if anchor_serialized && idx == 0 && next_client_index == 1 {
+                                return Ok(LockAcquireQuorumResult {
+                                    response: LockResponse::failure(error, resp.wait_time),
+                                    individual_locks: Vec::new(),
+                                    failure_kind: Some(LockAcquireFailureKind::RetryableContention),
+                                    quorum_impossible: false,
+                                    attempt_timed_out: false,
+                                });
                             }
                             contention_retries[idx] = contention_retries[idx].saturating_add(1);
                             let backoff = LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF
@@ -2141,7 +2142,6 @@ impl DistributedLock {
                             hard_failures += 1;
                             last_hard_failure_kind = Some(failure_kind);
                         }
-                        self.log_failed_lock_response(request, idx, error.clone());
                         last_failure = Some(error);
                         last_failure_kind = Some(failure_kind);
                     }
@@ -2280,34 +2280,6 @@ impl DistributedLock {
                     response: resp,
                     individual_locks: std::mem::take(&mut round.grants),
                     failure_kind: None,
-                    quorum_impossible: false,
-                    attempt_timed_out: false,
-                });
-            }
-
-            // When serializing a contended Exclusive retry on the healthy anchor voter
-            // (`clients[0]`), yield immediately only if `clients[0]` rejected due to definitive
-            // lock contention rather than fanning out and split-voting on `clients[1..]`. If
-            // `clients[0]` granted (`!round.grants.is_empty()`), returned a timeout/backoff/breaker
-            // failure (`!anchor_definitive_contention`), failed with an RPC error (`hard_failures > 0`),
-            // or timed out its silent-prefix hedge (`next_client_index > 1`), fall through and fan out
-            // normally so offline, degraded, or hung anchor nodes never block quorum.
-            if anchor_serialized
-                && anchor_definitive_contention
-                && round.grants.is_empty()
-                && hard_failures == 0
-                && next_client_index == 1
-                && round.pending.is_empty()
-            {
-                let mut error = format!("Anchor voter contended: 0/{required_quorum} required");
-                if let Some(last_failure) = last_failure {
-                    error.push_str("; last failure: ");
-                    error.push_str(&last_failure);
-                }
-                return Ok(LockAcquireQuorumResult {
-                    response: LockResponse::failure(error, Duration::ZERO),
-                    individual_locks: Vec::new(),
-                    failure_kind: Some(LockAcquireFailureKind::RetryableContention),
                     quorum_impossible: false,
                     attempt_timed_out: false,
                 });
@@ -3840,6 +3812,61 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn exclusive_retry_skips_unresponsive_anchor_without_skipping_quorum() {
+        for error in [
+            "Remote lock RPC timed out: peer request breaker is open",
+            "Remote lock RPC timed out: transport deadline exceeded",
+        ] {
+            let anchor = Arc::new(SequencedClient::new(
+                vec![AcquirePlan::Failure {
+                    error,
+                    delay: Duration::ZERO,
+                }],
+                Arc::default(),
+            ));
+            let clients = std::iter::once(anchor.clone() as Arc<dyn LockClient>)
+                .chain((0..3).map(|_| Arc::new(SequencedClient::new(Vec::new(), Arc::default())) as Arc<dyn LockClient>))
+                .collect();
+            let lock = DistributedLock::new("test".to_owned(), clients, 3);
+            let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
+                .with_acquire_timeout(Duration::from_secs(2));
+
+            let result = lock
+                .acquire_lock_quorum_once(&request, request.acquire_timeout, true)
+                .await
+                .expect("the three remaining peers can form quorum");
+
+            assert!(result.response.success, "anchor returned {error}: {:?}", result.response.error);
+            assert_eq!(result.individual_locks.len(), 3);
+            assert_eq!(anchor.requested_acquires.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exclusive_retry_avoids_fanout_after_definitive_anchor_contention() {
+        let anchor = Arc::new(SequencedClient::new(
+            vec![AcquirePlan::Failure {
+                error: "Lock acquisition timeout",
+                delay: Duration::ZERO,
+            }],
+            Arc::default(),
+        ));
+        let other = Arc::new(SequencedClient::new(Vec::new(), Arc::default()));
+        let lock = DistributedLock::new("test".to_owned(), vec![anchor, other.clone()], 2);
+        let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
+            .with_acquire_timeout(Duration::from_secs(2));
+
+        let result = lock
+            .acquire_lock_quorum_once(&request, request.acquire_timeout, true)
+            .await
+            .expect("the first voter can report definitive contention");
+
+        assert!(!result.response.success);
+        assert!(matches!(result.failure_kind, Some(LockAcquireFailureKind::RetryableContention)));
+        assert_eq!(other.requested_acquires.load(Ordering::SeqCst), 0);
+    }
+
     fn clients_with_initial_quorum_loss(retries: &[AcquirePlan]) -> Vec<Arc<dyn LockClient>> {
         (0..4)
             .map(|index| {
@@ -4161,7 +4188,7 @@ mod tests {
         let request = LockRequest::new(ObjectKey::new("bucket", "partial-grants"), LockType::Shared, "owner")
             .with_acquire_timeout(Duration::from_secs(1));
         let result = lock
-            .acquire_lock_quorum_once(&request, request.acquire_timeout)
+            .acquire_lock_quorum_once(&request, request.acquire_timeout, false)
             .await
             .expect("partial quorum should return a timeout response");
         assert!(!result.response.success);
@@ -4371,7 +4398,7 @@ mod tests {
             let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
                 .with_acquire_timeout(Duration::from_secs(2));
             let result = lock
-                .acquire_lock_quorum_once(&request, request.acquire_timeout)
+                .acquire_lock_quorum_once(&request, request.acquire_timeout, false)
                 .await
                 .expect("round result");
             assert!(!result.response.success);
@@ -4393,7 +4420,7 @@ mod tests {
             .with_acquire_timeout(Duration::from_secs(2));
         let started = Instant::now();
         let result = lock
-            .acquire_lock_quorum_once(&request, request.acquire_timeout)
+            .acquire_lock_quorum_once(&request, request.acquire_timeout, false)
             .await
             .expect("round result");
         assert!(!result.response.success);
@@ -4430,7 +4457,7 @@ mod tests {
             .with_acquire_timeout(Duration::from_secs(2));
         let started = Instant::now();
         let result = lock
-            .acquire_lock_quorum_once(&request, request.acquire_timeout)
+            .acquire_lock_quorum_once(&request, request.acquire_timeout, false)
             .await
             .expect("round result");
         assert!(!result.response.success);
@@ -4458,7 +4485,7 @@ mod tests {
         let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
             .with_acquire_timeout(Duration::from_secs(1));
         let result = lock
-            .acquire_lock_quorum_once(&request, request.acquire_timeout)
+            .acquire_lock_quorum_once(&request, request.acquire_timeout, false)
             .await
             .expect("round result");
         assert!(!result.response.success);
@@ -4571,9 +4598,11 @@ mod tests {
         );
         let request = LockRequest::new(ObjectKey::new("bucket", "ready-after-deadline"), LockType::Shared, "owner")
             .with_acquire_timeout(Duration::from_secs(5));
-        let mut attempt = Box::pin(tokio::task::unconstrained(
-            lock.acquire_lock_quorum_once(&request, request.acquire_timeout),
-        ));
+        let mut attempt = Box::pin(tokio::task::unconstrained(lock.acquire_lock_quorum_once(
+            &request,
+            request.acquire_timeout,
+            false,
+        )));
         assert!(matches!(poll!(&mut attempt), Poll::Pending));
         tokio::time::timeout(Duration::from_secs(1), async {
             while clients
@@ -5102,156 +5131,5 @@ mod tests {
             "only the below-quorum key's partial grant is released synchronously"
         );
         drop(results);
-    }
-
-    #[tokio::test]
-    async fn exclusive_retry_fans_out_to_remaining_voters_when_anchor_times_out_or_breaker_opens() {
-        #[derive(Debug)]
-        struct FixedResponseClient {
-            calls: Arc<std::sync::atomic::AtomicUsize>,
-            response: LockResponse,
-        }
-
-        #[async_trait::async_trait]
-        impl LockClient for FixedResponseClient {
-            async fn acquire_lock(&self, request: &LockRequest) -> crate::Result<LockResponse> {
-                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if self.response.success {
-                    Ok(LockResponse::success(
-                        LockInfo {
-                            id: request.lock_id.clone(),
-                            resource: request.resource.clone(),
-                            lock_type: request.lock_type,
-                            status: crate::LockStatus::Acquired,
-                            owner: request.owner.clone(),
-                            acquired_at: std::time::SystemTime::now(),
-                            expires_at: std::time::SystemTime::now() + request.ttl,
-                            last_refreshed: std::time::SystemTime::now(),
-                            metadata: request.metadata.clone(),
-                            priority: request.priority,
-                            wait_start_time: None,
-                        },
-                        Duration::ZERO,
-                    ))
-                } else {
-                    Ok(self.response.clone())
-                }
-            }
-
-            async fn release(&self, _lock_id: &LockId) -> crate::Result<bool> {
-                Ok(true)
-            }
-
-            async fn refresh(&self, _lock_id: &LockId) -> crate::Result<bool> {
-                Ok(true)
-            }
-
-            async fn force_release(&self, _lock_id: &LockId) -> crate::Result<bool> {
-                Ok(true)
-            }
-
-            async fn check_status(&self, _lock_id: &LockId) -> crate::Result<Option<LockInfo>> {
-                Ok(None)
-            }
-
-            async fn get_stats(&self) -> crate::Result<LockStats> {
-                Ok(LockStats::default())
-            }
-
-            async fn close(&self) -> crate::Result<()> {
-                Ok(())
-            }
-
-            async fn is_online(&self) -> bool {
-                true
-            }
-
-            async fn is_local(&self) -> bool {
-                false
-            }
-        }
-
-        for anchor_error in [
-            "RPC request backoff active for lock on http://127.0.0.1:9000",
-            "remote lock RPC lock on http://127.0.0.1:9000 timed out after 1s",
-        ] {
-            let c0_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let c1_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let c2_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let c0: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
-                calls: Arc::clone(&c0_calls),
-                response: LockResponse::failure(anchor_error, Duration::ZERO),
-            });
-            let grant_template = LockResponse::success(
-                LockInfo {
-                    id: LockId::new(ObjectKey::new("bucket", "key")),
-                    resource: ObjectKey::new("bucket", "key"),
-                    lock_type: LockType::Exclusive,
-                    status: crate::LockStatus::Acquired,
-                    owner: "owner".to_string(),
-                    acquired_at: std::time::SystemTime::now(),
-                    expires_at: std::time::SystemTime::now() + Duration::from_secs(30),
-                    last_refreshed: std::time::SystemTime::now(),
-                    metadata: Default::default(),
-                    priority: Default::default(),
-                    wait_start_time: None,
-                },
-                Duration::ZERO,
-            );
-            let c1: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
-                calls: Arc::clone(&c1_calls),
-                response: grant_template.clone(),
-            });
-            let c2: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
-                calls: Arc::clone(&c2_calls),
-                response: grant_template,
-            });
-
-            let lock = DistributedLock::new("anchor-breaker-test".to_string(), vec![c0, c1, c2], 2);
-            let request = LockRequest::new(ObjectKey::new("bucket", "key"), LockType::Exclusive, "owner")
-                .with_acquire_timeout(Duration::from_millis(500))
-                .with_ttl(Duration::from_secs(30));
-
-            let outcome = lock
-                .acquire_lock_quorum_once_inner(&request, Duration::from_millis(500), true)
-                .await
-                .expect("quorum attempt must complete");
-            assert!(
-                outcome.response.is_success(),
-                "anchor error `{anchor_error}` must fall through to remaining voters and reach 2/3 quorum"
-            );
-            assert_eq!(c0_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert_eq!(c1_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert_eq!(c2_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        }
-
-        // Conversely, definitive contention on the anchor must still short-circuit without
-        // contacting the remaining voters.
-        let c0_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let c1_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let c0: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
-            calls: Arc::clone(&c0_calls),
-            response: LockResponse::failure("Lock conflict: resource held by other", Duration::ZERO),
-        });
-        let c1: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
-            calls: Arc::clone(&c1_calls),
-            response: LockResponse::failure("unused", Duration::ZERO),
-        });
-        let c2: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            response: LockResponse::failure("unused", Duration::ZERO),
-        });
-        let lock = DistributedLock::new("anchor-contention-test".to_string(), vec![c0, c1, c2], 2);
-        let request = LockRequest::new(ObjectKey::new("bucket", "key"), LockType::Exclusive, "owner")
-            .with_acquire_timeout(Duration::from_millis(500))
-            .with_ttl(Duration::from_secs(30));
-        let outcome = lock
-            .acquire_lock_quorum_once_inner(&request, Duration::from_millis(500), true)
-            .await
-            .expect("contention attempt must complete");
-        assert!(!outcome.response.is_success());
-        assert!(matches!(outcome.failure_kind, Some(LockAcquireFailureKind::RetryableContention)));
-        assert_eq!(c0_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(c1_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

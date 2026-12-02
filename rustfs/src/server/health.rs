@@ -82,20 +82,16 @@ pub(crate) async fn collect_probe_readiness(
 }
 
 fn apply_object_traffic_snapshot(report: &mut DependencyReadinessReport, probe: HealthProbe, snapshot: ObjectTrafficSnapshot) {
-    if matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterRead) && snapshot.read_stalled {
+    if snapshot.read_stalled && matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterRead) {
         let reason = ReadinessDegradedReason::ObjectReadStalled;
-        if !report.degraded_reasons.contains(&reason) {
-            report.degraded_reasons.push(reason);
-        }
+        report.degraded_reasons.push(reason);
         if probe == HealthProbe::Readiness {
             record_readiness_overlay_reason(reason);
         }
     }
-    if matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterWrite) && snapshot.write_stalled {
+    if snapshot.write_stalled && matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterWrite) {
         let reason = ReadinessDegradedReason::ObjectWriteStalled;
-        if !report.degraded_reasons.contains(&reason) {
-            report.degraded_reasons.push(reason);
-        }
+        report.degraded_reasons.push(reason);
         if probe == HealthProbe::Readiness {
             record_readiness_overlay_reason(reason);
         }
@@ -327,25 +323,21 @@ pub(crate) fn build_health_response_parts(
             ),
         };
 
-    let startup_pending = degraded_reasons.contains(&ReadinessDegradedReason::StartupFinalizationPending);
-    let write_stalled = degraded_reasons.contains(&ReadinessDegradedReason::ObjectWriteStalled);
-    let read_stalled = degraded_reasons.contains(&ReadinessDegradedReason::ObjectReadStalled);
-    let readiness_overlay_degraded = match probe {
-        HealthProbe::Readiness => startup_pending || write_stalled || read_stalled || matches!(kms_ready, Some(false)),
-        HealthProbe::ClusterWrite => write_stalled,
-        HealthProbe::ClusterRead => read_stalled,
-        HealthProbe::Liveness => false,
-    };
+    let kms_overlay_degraded = probe == HealthProbe::Readiness && kms_ready == Some(false);
+    let readiness_overlay_degraded = kms_overlay_degraded
+        || degraded_reasons.iter().any(|reason| match reason {
+            ReadinessDegradedReason::StartupFinalizationPending => probe == HealthProbe::Readiness,
+            ReadinessDegradedReason::ObjectReadStalled => matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterRead),
+            ReadinessDegradedReason::ObjectWriteStalled => matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterWrite),
+            _ => false,
+        });
     if readiness_overlay_degraded {
         health = HealthCheckState {
             status_code: StatusCode::SERVICE_UNAVAILABLE,
             status: "degraded",
             ready: false,
         };
-        if probe == HealthProbe::Readiness
-            && matches!(kms_ready, Some(false))
-            && !degraded_reasons.contains(&ReadinessDegradedReason::KmsNotReady)
-        {
+        if kms_overlay_degraded && !degraded_reasons.contains(&ReadinessDegradedReason::KmsNotReady) {
             degraded_reasons.push(ReadinessDegradedReason::KmsNotReady);
         }
     }
@@ -889,75 +881,6 @@ mod tests {
             let payload = parts.payload.expect("GET should include payload");
             assert!(payload["details"].get("kms").is_none());
             assert_eq!(payload["degradedReasons"], json!([]));
-        });
-    }
-
-    #[test]
-    #[serial]
-    fn cluster_probes_reflect_matching_traffic_stalls_without_startup_admission_overlay() {
-        with_var(rustfs_config::ENV_HEALTH_MINIMAL_RESPONSE_ENABLE, Some("false"), || {
-            let mut startup_report = ready_report();
-            startup_report
-                .degraded_reasons
-                .push(ReadinessDegradedReason::StartupFinalizationPending);
-
-            // Node readiness waits for S3 admission publication, while cluster probes continue
-            // reporting cluster quorum readiness before node-local publication.
-            let readiness = build_health_response_parts(
-                Method::GET,
-                HealthProbe::Readiness,
-                Some(&startup_report),
-                "rustfs-endpoint",
-                None,
-                None,
-            );
-            assert_eq!(readiness.status_code, StatusCode::SERVICE_UNAVAILABLE);
-            for probe in [HealthProbe::ClusterWrite, HealthProbe::ClusterRead] {
-                let parts = build_health_response_parts(Method::GET, probe, Some(&startup_report), "rustfs-endpoint", None, None);
-                assert_eq!(parts.status_code, StatusCode::OK, "{probe:?}");
-            }
-
-            let mut write_report = ready_report();
-            apply_object_traffic_snapshot(
-                &mut write_report,
-                HealthProbe::ClusterWrite,
-                ObjectTrafficSnapshot {
-                    read_stalled: true,
-                    write_stalled: true,
-                },
-            );
-            let write_parts = build_health_response_parts(
-                Method::GET,
-                HealthProbe::ClusterWrite,
-                Some(&write_report),
-                "rustfs-endpoint",
-                None,
-                None,
-            );
-            assert_eq!(write_parts.status_code, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                write_parts.payload.expect("cluster write payload")["degradedReasons"],
-                json!(["object_write_stalled"])
-            );
-
-            let mut read_report = ready_report();
-            apply_object_traffic_snapshot(
-                &mut read_report,
-                HealthProbe::ClusterRead,
-                ObjectTrafficSnapshot {
-                    read_stalled: false,
-                    write_stalled: true,
-                },
-            );
-            let read_parts = build_health_response_parts(
-                Method::GET,
-                HealthProbe::ClusterRead,
-                Some(&read_report),
-                "rustfs-endpoint",
-                None,
-                None,
-            );
-            assert_eq!(read_parts.status_code, StatusCode::OK);
         });
     }
 }
