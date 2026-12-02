@@ -18,15 +18,13 @@ name: S3-over-RDMA compile
 # Pull requests and pushes to main share one path list; workflow_dispatch
 # runs the same job with no path filter. Unrelated changes do not start a runner.
 #
-# GitHub-hosted runners have no NIXL or UCX install. The workspace `nixl-sys`
-# pin compiles wrapper.h with bindgen and, when libnixl.so is absent, falls
-# back to its dlopen stub (stubs.cpp). This job does not set NIXL_PREFIX or
-# NIXL_NO_STUBS_FALLBACK, so that stub is the CI build. The Rust paths in
-# rustfs and rustfs-nixl still compile against the nixl-sys API. A production
-# build points NIXL_PREFIX at the libraries and sets NIXL_NO_STUBS_FALLBACK=1
-# (docs/operations/nixl-s3-over-rdma.md). bindgen needs g++ and libclang;
-# the setup action installs a C toolchain, and the step below adds libclang
-# only when the runner image lacks it.
+# The job runs on the self-hosted `rdma` label, the same bare-label form as
+# `smoke-testing` and `sm-standard-4`. nixl-sys links libnixl when that
+# runner has it installed (NIXL_PREFIX, default /opt/nvidia/nvda_nixl, or
+# pkg-config). When the libraries are absent it compiles wrapper.h plus the
+# dlopen stub. This job does not set NIXL_NO_STUBS_FALLBACK. bindgen needs
+# g++ and libclang; the setup action installs a C toolchain, and the step
+# below adds libclang only when the image lacks it.
 #
 # Host-memory unit tests and the cuObject SDK lane stay in
 # rdma-feature-check.yml (pull requests, weekly schedule, manual dispatch).
@@ -97,13 +95,10 @@ env:
 jobs:
   nixl-build:
     name: cargo check and test compile (nixl)
-    # Runner label. ubuntu-latest matches the other hosted Rust lanes and
-    # compiles the nixl feature without NIXL/UCX installed (nixl-sys stub).
-    # To use a self-hosted RDMA/NIXL runner, replace this label, declare the
-    # new label in .github/actionlint.yaml, and give the job its own
-    # cache-shared-key. Do not reuse ci-e2e-distributed-hosted: that key is
-    # written on ubuntu-latest.
-    runs-on: ubuntu-latest
+    # Hardware: the RDMA/NIXL runner. Hosted ubuntu-latest has no NIXL/UCX
+    # libraries. The label matches smoke-testing and sm-standard-4 (bare
+    # label, not a [self-hosted, ...] list).
+    runs-on: rdma
     timeout-minutes: 60
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -117,8 +112,10 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-e2e-distributed-hosted
-          cache-save-if: 'false'
+          # Own key: rust-cache does not include the runner label, and
+          # ci-e2e-distributed-hosted is written on ubuntu-latest.
+          cache-shared-key: ci-nixl-rdma
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           install-build-packaging-tools: 'false'
 
       - name: Install only missing native build tools

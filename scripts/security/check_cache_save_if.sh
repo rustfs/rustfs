@@ -91,7 +91,6 @@ shared_cache_workflows=(
     .github/workflows/minio-interop.yml
     .github/workflows/oidc-keycloak.yml
     .github/workflows/on-demand-migration-interop.yml
-    .github/workflows/rdma-build.yml
     .github/workflows/rdma-feature-check.yml
 )
 
