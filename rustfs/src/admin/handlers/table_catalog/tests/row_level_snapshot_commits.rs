@@ -136,6 +136,10 @@ fn branch(name: &str, id: i64) -> Value {
     json!({"action": "set-snapshot-ref", "ref-name": name, "type": "branch", "snapshot-id": id})
 }
 
+fn tag(name: &str, id: i64) -> Value {
+    json!({"action": "set-snapshot-ref", "ref-name": name, "type": "tag", "snapshot-id": id})
+}
+
 #[tokio::test]
 async fn append_and_noop_snapshots_preserve_all_parent_files() {
     let table = Table::populated().await;
@@ -244,15 +248,77 @@ async fn root_snapshots_preserve_existing_branch_history() {
         json!([snapshot("delete", 11, 2, None, &list), branch("main", 11)]),
         json!([snapshot("replace", 11, 2, None, &list), branch("main", 11)]),
         json!([root, branch("audit", 11)]),
-        json!([root, {"action": "set-snapshot-ref", "ref-name": "tag", "snapshot-id": 11, "type": "tag"}]),
+        json!([root, tag("tag", 11)]),
         json!([root]),
         json!([{"action": "remove-snapshot-ref", "ref-name": "audit"}, root, branch("audit", 11)]),
         json!([{"action": "remove-snapshots", "snapshot-ids": [10]}, root, branch("main", 11)]),
+        json!([root, branch("new", 11), tag("audit", 11)]),
         json!([root, branch("new", 11), branch("main", 11)]),
         json!([root, branch("new", 11), child, branch("main", 12)]),
     ] {
         table.reject(updates, message).await;
     }
+}
+
+#[tokio::test]
+async fn tags_can_reference_a_root_and_its_descendant_in_the_branch_commit() {
+    let table = Table::populated().await;
+    let list = table.list("empty", &[]).await;
+    let committed = table
+        .commit(json!({"updates": [
+            snapshot("overwrite", 11, 2, None, &list),
+            tag("initial", 11),
+            snapshot("append", 12, 3, Some(11), &list),
+            branch("feature", 12),
+            tag("release", 12),
+            tag("previous", 10),
+        ]}))
+        .await
+        .unwrap();
+    let refs = &committed.metadata["refs"];
+    for (name, kind, id) in [
+        ("initial", "tag", 11),
+        ("release", "tag", 12),
+        ("feature", "branch", 12),
+        ("previous", "tag", 10),
+        ("main", "branch", 10),
+        ("audit", "branch", 10),
+    ] {
+        assert_eq!(refs[name]["type"], kind);
+        assert_eq!(refs[name]["snapshot-id"], id);
+    }
+    assert_eq!(committed.metadata["current-snapshot-id"], 10);
+}
+
+#[tokio::test]
+async fn a_tagged_root_requires_a_branch_for_its_own_history() {
+    let table = Table::empty().await;
+    let list = table.list("empty", &[]).await;
+    let root = snapshot("delete", 10, 1, None, &list);
+    let message = "row-level snapshot operation requires a parent snapshot";
+    for updates in [
+        json!([root, tag("release", 10)]),
+        json!([
+            root,
+            branch("temporary", 10),
+            tag("release", 10),
+            {"action": "remove-snapshot-ref", "ref-name": "temporary"}
+        ]),
+        json!([
+            root,
+            tag("release", 10),
+            snapshot("overwrite", 11, 2, None, &list),
+            branch("main", 11)
+        ]),
+    ] {
+        table.reject(updates, message).await;
+    }
+    let committed = table
+        .commit(json!({"updates": [root, branch("main", 10), tag("release", 10)]}))
+        .await
+        .unwrap();
+    assert_eq!(committed.metadata["current-snapshot-id"], 10);
+    assert_eq!(committed.metadata["refs"]["release"]["snapshot-id"], 10);
 }
 
 #[tokio::test]
@@ -346,9 +412,7 @@ async fn empty_inline_manifests_are_valid_only_on_v1_tables() {
     assert_eq!(committed.metadata["current-snapshot-id"], 10);
     assert_eq!(committed.metadata["snapshots"][0]["manifests"], json!([]));
     update["snapshot"]["sequence-number"] = 1.into();
-    let error = table
-        .commit(json!({"updates": [update, branch("main", 10)]}))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+    table
+        .reject(json!([update, branch("main", 10)]), "Iceberg v2 snapshots require manifest-list")
+        .await;
 }

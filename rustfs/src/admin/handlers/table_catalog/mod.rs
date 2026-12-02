@@ -5253,7 +5253,7 @@ struct RowLevelSnapshotRoots<'a> {
     root_by_snapshot: BTreeMap<i64, i64>,
     // Existing refs have no root from this commit until explicitly moved.
     root_by_ref: BTreeMap<&'a str, Option<i64>>,
-    roots_requiring_ref: BTreeSet<i64>,
+    roots_requiring_branch: BTreeSet<i64>,
     has_history: bool,
 }
 
@@ -5274,7 +5274,7 @@ impl<'a> RowLevelSnapshotRoots<'a> {
                     .is_some_and(|snapshots| !snapshots.is_empty()),
             root_by_ref,
             root_by_snapshot: BTreeMap::new(),
-            roots_requiring_ref: BTreeSet::new(),
+            roots_requiring_branch: BTreeSet::new(),
         }
     }
 
@@ -5287,7 +5287,7 @@ impl<'a> RowLevelSnapshotRoots<'a> {
         } else if matches!(snapshot["summary"]["operation"].as_str(), Some("overwrite" | "delete")) {
             self.root_by_snapshot.insert(id, id);
             if self.has_history {
-                self.roots_requiring_ref.insert(id);
+                self.roots_requiring_branch.insert(id);
             }
         }
         self.has_history = true;
@@ -5302,12 +5302,43 @@ impl<'a> RowLevelSnapshotRoots<'a> {
             .ok_or_else(|| s3_error!(InvalidRequest, "set-snapshot-ref requires snapshot-id"))?;
         let root = self.root_by_snapshot.get(&id).copied();
         if let Some(root_id) = root {
-            if update["type"] != "branch" || self.root_by_ref.get(name).is_some_and(|previous| *previous != root) {
+            if !matches!(update["type"].as_str(), Some("branch" | "tag"))
+                || self.root_by_ref.get(name).is_some_and(|previous| *previous != root)
+            {
                 return Err(s3_error!(InvalidRequest, "row-level snapshot operation requires a parent snapshot"));
             }
-            self.roots_requiring_ref.remove(&root_id);
+            if update["type"] == "branch" {
+                self.roots_requiring_branch.remove(&root_id);
+            }
         }
         self.root_by_ref.insert(name, root);
+        Ok(())
+    }
+
+    fn validate_publication(mut self, next_metadata: &serde_json::Value) -> S3Result<()> {
+        // Tags can precede their branch in the update list. Use the committed refs so a
+        // temporary branch removed later in the transaction cannot publish a tagged root.
+        let mut branch_roots = BTreeSet::new();
+        if !self.root_by_snapshot.is_empty()
+            && let Some(refs) = next_metadata["refs"].as_object()
+        {
+            for reference in refs.values() {
+                let Some(root) = reference["snapshot-id"]
+                    .as_i64()
+                    .and_then(|id| self.root_by_snapshot.get(&id))
+                else {
+                    continue;
+                };
+                match reference["type"].as_str() {
+                    Some("tag") => self.roots_requiring_branch.insert(*root),
+                    Some("branch") => branch_roots.insert(*root),
+                    _ => continue,
+                };
+            }
+        }
+        if !self.roots_requiring_branch.is_subset(&branch_roots) {
+            return Err(s3_error!(InvalidRequest, "row-level snapshot operation requires a parent snapshot"));
+        }
         Ok(())
     }
 }
@@ -5317,6 +5348,7 @@ async fn validate_table_snapshot_commit_conflicts<B>(
     bucket: &str,
     entry: &crate::table_catalog::TableEntry,
     current_metadata: &serde_json::Value,
+    next_metadata: &serde_json::Value,
     updates: &[serde_json::Value],
 ) -> S3Result<()>
 where
@@ -5343,10 +5375,7 @@ where
             _ => {}
         }
     }
-    if !roots.roots_requiring_ref.is_empty() {
-        return Err(s3_error!(InvalidRequest, "row-level snapshot operation requires a parent snapshot"));
-    }
-    Ok(())
+    roots.validate_publication(next_metadata)
 }
 
 async fn validate_snapshot_file_conflicts<B>(
@@ -7225,7 +7254,15 @@ where
         crate::table_catalog::TableCatalogStoreError::Invalid(message) => s3_error!(InvalidRequest, "{}", message),
         err => catalog_store_error(err),
     })?;
-    validate_table_snapshot_commit_conflicts(metadata_backend, bucket, &current, &expected_metadata, &request.updates).await?;
+    validate_table_snapshot_commit_conflicts(
+        metadata_backend,
+        bucket,
+        &current,
+        &expected_metadata,
+        &next_metadata,
+        &request.updates,
+    )
+    .await?;
     validate_metadata_matches_current_metadata(&expected_metadata, &next_metadata)?;
     let (commit_id, metadata_file_token) = standard_commit_ids(request.commit_id.or_else(|| request.idempotency_key.clone()));
     let next_generation = current.generation.saturating_add(1);
@@ -7588,7 +7625,15 @@ where
             crate::table_catalog::TableCatalogStoreError::Invalid(message) => s3_error!(InvalidRequest, "{}", message),
             err => catalog_store_error(err),
         })?;
-        validate_table_snapshot_commit_conflicts(metadata_backend, bucket, current, &previous_metadata, &request.updates).await?;
+        validate_table_snapshot_commit_conflicts(
+            metadata_backend,
+            bucket,
+            current,
+            &previous_metadata,
+            &target_metadata,
+            &request.updates,
+        )
+        .await?;
         Some(graph)
     } else {
         None
