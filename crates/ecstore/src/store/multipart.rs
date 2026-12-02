@@ -1401,14 +1401,13 @@ impl ECStore {
                 .await;
             return enqueue_transition_after_write(self.as_ref(), result, LcEventSrc::S3CompleteMultipartUpload, opts).await;
         }
-        let conditional_store = (opts.http_preconditions.is_some()
-            && !opts.data_movement
-            && !opts.replication_request
-            && !opts.no_lock
-            && !opts.skip_decommissioned
-            && !opts.skip_rebalancing)
+        let multipool_store = (!opts.skip_decommissioned
+            && !opts.skip_rebalancing
+            && !opts.restore_copyback
+            && !opts.is_inbound_multipart_replica()
+            && self.uses_multipool_put_commit(bucket, object, opts).await?)
             .then_some(self.as_ref());
-        if conditional_store.is_none()
+        if multipool_store.is_none()
             && opts.http_preconditions.is_some()
             && !opts.data_movement
             && let Some(err) = self.check_write_precondition(bucket, object, opts).await
@@ -1420,7 +1419,7 @@ impl ECStore {
             Box::pin(
                 self.pools[pool_idx]
                     .get_disks_by_key(object)
-                    .complete_multipart_upload_with_store(bucket, object, upload_id, parts, opts, conditional_store),
+                    .complete_multipart_upload_with_store(bucket, object, upload_id, parts, opts, multipool_store),
             )
         };
         let result = match self.multipart_upload_pool_idx(bucket, object, upload_id, opts).await {

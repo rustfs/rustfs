@@ -1757,6 +1757,10 @@ impl ObjectOptions {
             .unwrap_or(ReplicationStatusType::Empty)
     }
 
+    pub(crate) fn is_inbound_multipart_replica(&self) -> bool {
+        self.replication_request || self.delete_marker_replication_status() == ReplicationStatusType::Replica
+    }
+
     pub fn put_replication_state(&self) -> ReplicationState {
         if self
             .delete_replication

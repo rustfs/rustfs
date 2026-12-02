@@ -33,22 +33,22 @@ use super::super::{
     Arc, Bytes, CompletePart, Cursor, DATA_MOVEMENT_MULTIPART_PREFIX, DiskError, DiskStore, EVENT_SET_DISK_MULTIPART, Error,
     FileInfo, FileMeta, GLOBAL_MIN_PART_SIZE, HashAlgorithm, HashMap, HashReader, HashSet, HealChannelPriority, Instant,
     LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_SET_DISK, ListMultipartsInfo, ListPartsInfo, MAX_PARTS_COUNT,
-    MULTIPART_WRITE_QUORUM_RENAME_PART, MULTIPART_WRITE_QUORUM_UPLOAD_METADATA, MULTIPART_WRITE_QUORUM_WRITER_SETUP,
-    MultipartInfo, MultipartUploadResult, MultipartWriteQuorumContext, NamespaceLockFence, OBJECT_OP_IGNORED_ERRS, ObjectInfo,
-    ObjectLockDiagGuard, ObjectOptions, ObjectPartInfo, OffsetDateTime, PartInfo, PutObjReader, RUSTFS_META_MULTIPART_BUCKET,
-    RUSTFS_META_TMP_BUCKET, RUSTFS_MULTIPART_BUCKET_KEY, RUSTFS_MULTIPART_OBJECT_KEY, Result, SLASH_SEPARATOR,
-    SUFFIX_ACTUAL_OBJECT_SIZE_CAP, SUFFIX_ACTUAL_SIZE, SUFFIX_BUCKET_INCARNATION_ID, SUFFIX_COMPRESSION_SIZE,
-    SUFFIX_REPLICATION_SSEC_CRC, SUFFIX_RESTORE_COPYBACK, SUFFIX_RESTORE_OPERATION_ID, SUFFIX_RESTORE_WORKER_LOCK, SetDisks,
-    SmallWritePath, StorageError, Uuid, WriteLayout, check_object_lock_for_deletion_with_state,
-    classify_multipart_part_write_path, coding, complete_multipart_part_error, complete_multipart_part_error_result,
-    complete_part_checksum, contains_key_str, create_bitrot_writer_with_orig_volume, debug, disk, error,
-    file_info_is_valid_for_metadata, get_complete_multipart_md5, get_header_map, get_str, insert_str, is_err_object_not_found,
-    is_err_version_not_found, is_min_allowed_part_size, log_multipart_write_quorum_failure, multipart_part_logical_size,
-    parts_after_marker, path_join_buf, prepare_complete_multipart_parts, record_compression_total_memory,
-    record_multipart_write_quorum_failure, reduce_read_quorum_errs, reduce_write_quorum_errs, remove_header_map,
-    replication_write_may_pass_worm_gate_with_inbound_metadata, resolve_write_layout, restore_commit_operation_id_from_metadata,
-    restore_operation_id_from_metadata, should_persist_encryption_original_size, strip_internal_multipart_metadata,
-    to_object_err, warn,
+    MULTIPART_GENERATED_VERSION_SUFFIX, MULTIPART_WRITE_QUORUM_RENAME_PART, MULTIPART_WRITE_QUORUM_UPLOAD_METADATA,
+    MULTIPART_WRITE_QUORUM_WRITER_SETUP, MultipartInfo, MultipartUploadResult, MultipartWriteQuorumContext, NamespaceLockFence,
+    OBJECT_OP_IGNORED_ERRS, ObjectInfo, ObjectLockDiagGuard, ObjectOptions, ObjectPartInfo, OffsetDateTime, PartInfo,
+    PutObjReader, RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET, RUSTFS_MULTIPART_BUCKET_KEY, RUSTFS_MULTIPART_OBJECT_KEY,
+    Result, SLASH_SEPARATOR, SUFFIX_ACTUAL_OBJECT_SIZE_CAP, SUFFIX_ACTUAL_SIZE, SUFFIX_BUCKET_INCARNATION_ID,
+    SUFFIX_COMPRESSION_SIZE, SUFFIX_REPLICATION_SSEC_CRC, SUFFIX_RESTORE_COPYBACK, SUFFIX_RESTORE_OPERATION_ID,
+    SUFFIX_RESTORE_WORKER_LOCK, SetDisks, SmallWritePath, StorageError, Uuid, WriteLayout,
+    check_object_lock_for_deletion_with_state, classify_multipart_part_write_path, coding, complete_multipart_part_error,
+    complete_multipart_part_error_result, complete_part_checksum, contains_key_str, create_bitrot_writer_with_orig_volume, debug,
+    disk, error, file_info_is_valid_for_metadata, get_complete_multipart_md5, get_header_map, get_str, insert_str,
+    is_err_object_not_found, is_err_version_not_found, is_min_allowed_part_size, log_multipart_write_quorum_failure,
+    multipart_part_logical_size, parts_after_marker, path_join_buf, prepare_complete_multipart_parts,
+    record_compression_total_memory, record_multipart_write_quorum_failure, reduce_read_quorum_errs, reduce_write_quorum_errs,
+    remove_header_map, replication_write_may_pass_worm_gate_with_inbound_metadata, resolve_write_layout,
+    restore_commit_operation_id_from_metadata, restore_operation_id_from_metadata, should_persist_encryption_original_size,
+    strip_internal_multipart_metadata, to_object_err, warn,
 };
 use super::bitrot_self_verify::{
     BitrotSelfVerifyTarget, WrittenBitrotShards, drop_failed_writer_disks, verify_written_bitrot_shards,
@@ -62,6 +62,7 @@ use super::object::{
 use crate::api::config::storageclass;
 use crate::bucket::metadata_sys::ObjectLockConfigState;
 use crate::bucket::quota::reservation;
+#[cfg(test)]
 use crate::bucket::replication::ReplicationStatusType;
 use crate::crash_inject::{self, CrashPoint};
 #[cfg(test)]
@@ -4279,18 +4280,19 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             }
         }
 
-        fi.version_id = if let Some(vid) = &opts.version_id {
-            Some(Uuid::parse_str(vid)?)
-        } else {
-            None
-        };
-
-        if opts.versioned && opts.version_id.is_none() {
-            fi.version_id = Some(Uuid::new_v4());
-        }
-
         let data_dir = Uuid::new_v4();
         fi.data_dir = Some(data_dir);
+        rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, MULTIPART_GENERATED_VERSION_SUFFIX);
+        fi.version_id = match &opts.version_id {
+            Some(id) => Some(Uuid::parse_str(id)?),
+            None if opts.versioned => {
+                let id = Uuid::new_v4();
+                insert_str(&mut user_defined, MULTIPART_GENERATED_VERSION_SUFFIX, format!("{data_dir}/{id}"));
+                Some(id)
+            }
+            None => None,
+        };
+
         if crate::object_api::legacy_encrypted_range_seek_enabled()
             && !opts.no_lock
             && should_persist_encryption_original_size(&user_defined)
@@ -4494,7 +4496,7 @@ impl SetDisks {
         upload_id: &str,
         uploaded_parts: Vec<CompletePart>,
         opts: &ObjectOptions,
-        conditional_store: Option<&crate::store::ECStore>,
+        multipool_store: Option<&crate::store::ECStore>,
     ) -> Result<ObjectInfo> {
         crate::hp_guard!("SetDisks::complete_multipart_upload");
         let write_context = WriteCommitContext::from_options(opts, bucket, object, false)?;
@@ -4527,21 +4529,27 @@ impl SetDisks {
             opts
         };
 
-        let target_covered = if let Some(store) = conditional_store.or(opts.decommission_capacity_admission.as_deref()) {
+        // Conditional publication requires namespace locking. Ordinary writes retain
+        // the selected set's namespace when deployment-wide locking is disabled.
+        let multipool_locks =
+            multipool_store.filter(|_| opts.http_preconditions.is_some() || !self.ctx.lock_manager().is_disabled());
+        let target_covered = if let Some(store) = multipool_locks.or(opts.decommission_capacity_admission.as_deref()) {
             #[cfg(test)]
             {
                 crate::core::pools::notify_decommission_external_object_commit_phase_started(store.id);
                 crate::core::pools::wait_for_decommission_external_object_commit_phase_release(store.id).await;
             }
-            if conditional_store.is_some() {
+            if multipool_locks.is_some() {
                 #[cfg(test)]
-                pause_multipart_commit(bucket, object, MultipartCommitPause::BeforeConditionalNamespace).await;
+                if opts.http_preconditions.is_some() {
+                    pause_multipart_commit(bucket, object, MultipartCommitPause::BeforeConditionalNamespace).await;
+                }
                 store_object_guards = Some(
                     Box::pin(store.acquire_physical_object_write_locks(
                         "complete_multipart_upload_commit",
                         bucket,
                         object,
-                        Vec::new(),
+                        write_context.borrowed_write_guards(bucket, object),
                     ))
                     .await?
                     .into(),
@@ -4563,8 +4571,11 @@ impl SetDisks {
                     .await?,
             );
         }
-        let current = match conditional_store {
-            Some(store) => Box::pin(store.read_current_for_put(bucket, object, opts)).await?,
+        let conditional_current = match multipool_store {
+            Some(store) if opts.http_preconditions.is_some() => {
+                Box::pin(store.read_current_for_put(bucket, object, opts)).await?
+            }
+            Some(_) => None,
             None => {
                 if opts.http_preconditions.is_some()
                     && let Some(err) = self.check_write_precondition(bucket, object, opts).await
@@ -4715,6 +4726,13 @@ impl SetDisks {
             ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
         }
         let source_condition = capture_source_condition(bucket, object, &upload_id_path, &fi, Uuid::new_v4())?;
+        // A marker copied from a prior object cannot establish how this upload's version was assigned.
+        let generated_version = get_consistent_str(&fi.metadata, MULTIPART_GENERATED_VERSION_SUFFIX).and_then(|marker| {
+            source_condition
+                .lineage
+                .original_version_id
+                .filter(|id| marker == format!("{}/{id}", source_condition.lineage.original_data_dir))
+        });
         let preserved_encrypted_etag = preserves_staged_encrypted_etag_proof(&fi, opts, expected_restore_operation_id);
         let upload_data_dir = source_condition.lineage.original_data_dir.to_string();
         // The source generation remains in the captured precondition. Its
@@ -4740,9 +4758,7 @@ impl SetDisks {
             // and heterogeneous replication clients can send an authorized
             // REPLICA status on Complete without repeating the source-request
             // marker, so either authenticated parser result is sufficient.
-            let authorized_inbound_replica =
-                opts.replication_request || opts.delete_marker_replication_status() == ReplicationStatusType::Replica;
-            if !authorized_inbound_replica {
+            if !opts.is_inbound_multipart_replica() {
                 fi.metadata
                     .retain(|key, _| !key.eq_ignore_ascii_case(metadata_keys::REPLICATION_STATUS));
                 for suffix in [
@@ -4805,8 +4821,8 @@ impl SetDisks {
         // source's null version, so its completion keeps the null version,
         // exactly like the single-PUT path (rustfs/rustfs#8747). Any other
         // completion in a versioned bucket gets a concrete version.
-        let replicated_null_version = fi.version_id.is_none_or(|version_id| version_id.is_nil())
-            && (opts.replication_request || opts.delete_marker_replication_status() == ReplicationStatusType::Replica);
+        let replicated_null_version =
+            fi.version_id.is_none_or(|version_id| version_id.is_nil()) && opts.is_inbound_multipart_replica();
         if opts.restore_copyback {
             require_multipart_restore_target(opts, fi.version_id)?;
         } else if opts.versioned && replicated_null_version {
@@ -4826,9 +4842,19 @@ impl SetDisks {
         } else {
             fi.version_id = None;
         }
-        let predecessors = match conditional_store {
+        let predecessors = match multipool_store {
             Some(store) => {
-                let replaced = Some(fi.version_id.unwrap_or_default());
+                let current = if opts.http_preconditions.is_some() {
+                    conditional_current
+                } else {
+                    // An unconditional replay returns before it needs the current head.
+                    Box::pin(store.read_current_for_put(bucket, object, opts)).await?
+                };
+                // A version already visible under this UUID is an overwrite, even
+                // if Create generated it. Legacy uploads can also name a historical version.
+                let target = fi.version_id.unwrap_or_default();
+                let matches_head = current.as_ref().is_some_and(|info| info.version_id == Some(target));
+                let replaced = (matches_head || Some(target) != generated_version).then_some(target);
                 Some(Box::pin(store.resolve_put_predecessors(bucket, object, opts, current, replaced)).await?)
             }
             None => None,
@@ -5351,51 +5377,48 @@ impl SetDisks {
         // other read failures must leave the upload retryable rather than
         // committing inbound metadata without the LWW check.
         //
-        // The same read enforces the commit-time WORM gate on the staged
-        // `fi.version_id`, which the completion request does not name. An
-        // ordinary upload stages a fresh UUID and finds no version here;
-        // `opts.restore_copyback` and `opts.data_movement` run their stricter
-        // checks below.
+        // Create can name the version to replace without repeating it at Complete.
+        // Reuse the locked cross-pool predecessor when available. Replication
+        // judges the destination set's version and metadata together.
         let snapshot_state = opts.object_lock_config_snapshot.as_deref().map(|snapshot| snapshot.state());
         let need_worm_lookup = !opts.data_movement
             && !opts.restore_copyback
             && !crate::bucket::utils::is_meta_bucketname(bucket)
             && snapshot_state.is_some_and(|state| !matches!(state, ObjectLockConfigState::ConfirmedAbsent));
         let replication_lww_applicable = crate::set_disk::ops::object::replication_lww_applicable(opts);
-        if need_worm_lookup
-            && let Some(predecessors) = &predecessors
-            && let Some(existing) = predecessors.replaced().filter(|info| !info.delete_marker)
-            && let Some(state) = snapshot_state
-            && check_object_lock_for_deletion_with_state(state, existing, false)?.is_some()
-        {
-            return Err(StorageError::PrefixAccessDenied(bucket.to_string(), object.to_string()));
-        }
         let target_version_id = fi.version_id.or_else(|| need_worm_lookup.then(Uuid::nil));
         if (need_worm_lookup || replication_lww_applicable)
             && let Some(version_id) = target_version_id
         {
-            match self
-                .get_object_info(
-                    bucket,
-                    object,
-                    &ObjectOptions {
-                        version_id: Some(version_id.to_string()),
-                        no_lock: true,
-                        metadata_cache_safe: false,
-                        versioned: opts.versioned,
-                        version_suspended: opts.version_suspended,
-                        ..Default::default()
-                    },
-                )
-                .await
-            {
-                Ok(existing) => {
+            let local;
+            let existing = match &predecessors {
+                Some(predecessors) => Ok(predecessors.replaced().filter(|info| !info.delete_marker)),
+                None => {
+                    local = self
+                        .get_object_info(
+                            bucket,
+                            object,
+                            &ObjectOptions {
+                                version_id: Some(version_id.to_string()),
+                                no_lock: true,
+                                metadata_cache_safe: false,
+                                versioned: opts.versioned,
+                                version_suspended: opts.version_suspended,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    local.as_ref().map(Some).map_err(Clone::clone)
+                }
+            };
+            match existing {
+                Ok(Some(existing)) => {
                     if !opts.data_movement && !opts.restore_copyback && !crate::bucket::utils::is_meta_bucketname(bucket) {
                         let effective_state = snapshot_state.unwrap_or(&ObjectLockConfigState::ConfirmedAbsent);
-                        if check_object_lock_for_deletion_with_state(effective_state, &existing, false)?.is_some() {
+                        if check_object_lock_for_deletion_with_state(effective_state, existing, false)?.is_some() {
                             if !replication_write_may_pass_worm_gate_with_inbound_metadata(
                                 effective_state,
-                                &existing,
+                                existing,
                                 opts,
                                 &fi.metadata,
                             )? {
@@ -5514,10 +5537,11 @@ impl SetDisks {
                         }
                     }
                     if replication_lww_applicable {
-                        let stored = crate::set_disk::ops::object::stored_replication_category_metadata(&existing);
+                        let stored = crate::set_disk::ops::object::stored_replication_category_metadata(existing);
                         crate::set_disk::ops::object::merge_replication_metadata_lww(&mut fi.metadata, &stored, opts);
                     }
                 }
+                Ok(None) => {}
                 // A null delete marker has no protected payload to replace.
                 Err(StorageError::MethodNotAllowed) if version_id.is_nil() => {}
                 // Version absent: a fresh version id or the first replication
@@ -5725,7 +5749,7 @@ impl SetDisks {
         // Recheck decommission capacity only after those locks, and retain the
         // guard through the durable rename below.
         if decommission_capacity_guard.is_none()
-            && let Some(store) = conditional_store.or(opts.decommission_capacity_admission.as_deref())
+            && let Some(store) = multipool_store.or(opts.decommission_capacity_admission.as_deref())
         {
             decommission_capacity_guard = Some(
                 store
@@ -5837,7 +5861,7 @@ impl SetDisks {
         let commit_object_lock_guard = object_lock_guard.take().map(Arc::new);
         let commit_object_lock_config_snapshot = opts.object_lock_config_snapshot.clone();
         let commit_store_object_guards = store_object_guards;
-        let conditional_publication = conditional_store.is_some();
+        let multipool_publication = multipool_locks.is_some();
         let commit_decommission_capacity_guard = decommission_capacity_guard.take().map(Arc::new);
         // CompleteMultipartUpload is an S3 publication boundary: after a
         // successful response, the object must be immediately readable and
@@ -6095,7 +6119,7 @@ impl SetDisks {
                 .await;
 
             drop(_object_lock_guard.take()); // release the object lock before multipart cleanup IO.
-            if conditional_publication {
+            if multipool_publication {
                 drop(_store_object_guards.take());
             }
 

@@ -5265,7 +5265,7 @@ impl ECStore {
         }))
     }
 
-    async fn uses_multipool_put_commit(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<bool> {
+    pub(super) async fn uses_multipool_put_commit(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<bool> {
         if self.single_pool()
             || opts.data_movement
             || opts.replication_request
