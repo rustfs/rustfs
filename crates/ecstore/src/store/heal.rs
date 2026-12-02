@@ -633,18 +633,8 @@ impl ECStore {
             return Ok(false);
         }
         let set = pool.get_disks_for_heal_object(object, &opts)?;
-        if !self.single_pool() {
-            // Capacity admission checks eligibility. Release it before the set probe's
-            // namespace/transaction locks, which protect its physical absence checks.
-            let probe = self
-                .acquire_external_decommission_capacity_fence(
-                    &[pool_index],
-                    crate::core::pools::DecommissionCapacityAdmission::Heal,
-                )
-                .await?;
-            drop(probe);
-        }
-        let absent = set.probe_mrf_unversioned_absence(bucket, object).await?;
+        let capacity_store = (!self.single_pool()).then_some(self);
+        let absent = set.probe_mrf_unversioned_absence(bucket, object, capacity_store).await?;
         self.validate_bucket_incarnation_fence(&bucket_guard, bucket)?;
         Ok(absent)
     }

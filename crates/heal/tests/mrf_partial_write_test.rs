@@ -741,7 +741,7 @@ async fn degraded_deleted_partial_write_is_discharged_by_an_absence_proof_inner(
 fn held_unversioned_partial_write_is_discharged_automatically_after_delete() {
     const STACK_SIZE: usize = 8 * 1024 * 1024;
     std::thread::Builder::new()
-        .name("mrf-held-partial-write".to_owned())
+        .name("mrf-held-absence".to_owned())
         .stack_size(STACK_SIZE)
         .spawn(|| {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -749,12 +749,12 @@ fn held_unversioned_partial_write_is_discharged_automatically_after_delete() {
                 .thread_stack_size(STACK_SIZE)
                 .enable_all()
                 .build()
-                .expect("held partial-write runtime should build");
+                .expect("held absence runtime should build");
             runtime.block_on(held_unversioned_partial_write_is_discharged_automatically_after_delete_inner());
         })
-        .expect("held partial-write test thread should spawn")
+        .expect("spawn held absence test thread")
         .join()
-        .expect("held partial-write test thread should finish");
+        .expect("held absence test thread should finish");
 }
 
 async fn held_unversioned_partial_write_is_discharged_automatically_after_delete_inner() {
