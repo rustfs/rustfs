@@ -1282,7 +1282,7 @@ impl ConcurrencyManager {
 
         match state {
             AdmissionState::Disabled => admission.with_reason("disk read permits disabled"),
-            AdmissionState::Saturated => admission.with_reason("all disk read permits are in use"),
+            AdmissionState::Saturated => admission.with_reason("all primary disk-backed GET permits are in use"),
             _ => admission,
         }
     }
