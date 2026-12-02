@@ -9548,6 +9548,7 @@ mod tests {
                 let server = tokio::spawn(async move {
                     let mut connections = tokio::task::JoinSet::new();
                     loop {
+                        // A retried bulk read can use a different physical channel.
                         let Ok((socket, peer)) = listener.accept().await else {
                             break;
                         };

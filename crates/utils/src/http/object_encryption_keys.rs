@@ -104,6 +104,7 @@ pub fn etag_can_be_listed(metadata: &HashMap<String, String>) -> bool {
     !requires_proof
         || protected_format_seen
         || (s3_format_seen
+            // The reader attributes managed SSE using the canonical key in persisted metadata.
             && metadata
                 .get("x-amz-server-side-encryption")
                 .is_some_and(|value| value == "AES256")
@@ -391,6 +392,10 @@ mod tests {
         assert!(!etag_can_be_listed(&metadata));
         metadata.remove(SSEC_ALGORITHM_HEADER);
         metadata.insert("x-amz-server-side-encryption".to_owned(), "aws:kms".to_owned());
+        assert!(!etag_can_be_listed(&metadata));
+        metadata.remove("x-amz-server-side-encryption");
+        metadata.insert("X-Amz-Server-Side-Encryption".to_owned(), "AES256".to_owned());
+        assert!(stored_managed_encryption_key(&metadata).is_none());
         assert!(!etag_can_be_listed(&metadata));
     }
 
