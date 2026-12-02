@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::runtime_capabilities::runtime_observability_snapshot;
+use crate::runtime_sources::AppContext;
 use crate::server::snapshot_dependency_readiness_report;
 use crate::shared_types::{DependencyReadiness, DependencyReadinessReport, ReadinessDegradedReason};
 use crate::storage_api::cluster::EndpointServerPools;
@@ -24,7 +25,7 @@ use crate::storage_api::cluster::control_plane::{
 };
 use crate::workload_admission::workload_admission_registry_snapshot;
 use rustfs_concurrency::{AdmissionState, WorkloadAdmissionRegistrySnapshot};
-use rustfs_io_metrics::internode_metrics::{InternodeMetricsSnapshot, global_internode_metrics};
+use rustfs_io_metrics::internode_metrics::InternodeMetricsSnapshot;
 use rustfs_scanner_metrics::metrics::{ScannerMetricsReport, global_metrics};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +103,17 @@ impl From<&ScannerMetricsReport> for ClusterUsageFreshnessSnapshot {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClusterListingDiagnosticsSnapshot {
+    pub local_budget_has_capacity: Option<bool>,
     pub internode_stall_timeouts_total: u64,
+}
+
+impl From<InternodeMetricsSnapshot> for ClusterListingDiagnosticsSnapshot {
+    fn from(snapshot: InternodeMetricsSnapshot) -> Self {
+        Self {
+            internode_stall_timeouts_total: snapshot.operation_stall_timeouts_total,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,14 +143,6 @@ impl Default for ClusterPoolMetaWriteGateSnapshot {
             reason: None,
             phase: None,
             since_unix_secs: None,
-        }
-    }
-}
-
-impl From<InternodeMetricsSnapshot> for ClusterListingDiagnosticsSnapshot {
-    fn from(snapshot: InternodeMetricsSnapshot) -> Self {
-        Self {
-            internode_stall_timeouts_total: snapshot.operation_stall_timeouts_total,
         }
     }
 }
@@ -200,11 +203,14 @@ pub fn cluster_read_only_snapshot_from_control_plane(
     }
 }
 
-pub async fn collect_cluster_read_only_snapshot(endpoint_pools: &EndpointServerPools) -> Option<ClusterReadOnlySnapshot> {
+pub(crate) async fn collect_cluster_read_only_snapshot(context: &AppContext) -> Option<ClusterReadOnlySnapshot> {
+    let endpoint_pools = context.endpoints().handle()?;
+    let store = context.object_store();
     let runtime_status = ClusterRuntimeStatusSnapshot::from_readiness_report(snapshot_dependency_readiness_report().await);
-    let mut snapshot = cluster_read_only_snapshot_from_endpoint_pools(endpoint_pools, runtime_status);
+    let mut snapshot = cluster_read_only_snapshot_from_endpoint_pools(&endpoint_pools, runtime_status);
     snapshot.usage_freshness = current_usage_freshness_snapshot().await;
-    snapshot.listing_diagnostics = current_listing_diagnostics_snapshot();
+    snapshot.listing_diagnostics = context.internode_metrics().handle().snapshot().into();
+    snapshot.listing_diagnostics.local_budget_has_capacity = store.list_read_budget_has_capacity();
     snapshot.pool_meta_write_gate = current_pool_meta_write_gate_snapshot().await;
     Some(snapshot)
 }
@@ -215,11 +221,6 @@ async fn current_usage_freshness_snapshot() -> ClusterUsageFreshnessSnapshot {
         None => global_metrics().report().await,
     };
     ClusterUsageFreshnessSnapshot::from(&report)
-}
-
-fn current_listing_diagnostics_snapshot() -> ClusterListingDiagnosticsSnapshot {
-    let metrics = crate::runtime_sources::current_internode_metrics().unwrap_or_else(|| global_internode_metrics().clone());
-    ClusterListingDiagnosticsSnapshot::from(metrics.snapshot())
 }
 
 async fn current_pool_meta_write_gate_snapshot() -> ClusterPoolMetaWriteGateSnapshot {

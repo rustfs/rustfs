@@ -16,7 +16,7 @@ path = "src/lib.rs"
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
 bytes = "1.12.2"
-http = "1.5.0"
+http = "1.6.0"
 jiff = { version = "1.0.2", features = ["serde"] }
 libfuzzer-sys = "0.4"
 quick-xml = { version = "0.42.0", features = ["serialize", "serde-types", "encoding"] }
@@ -49,6 +49,70 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# `cargo-fuzz build` compiles in release mode with `--config profile.release.debug="line-tables-only"`.
+# Keep third-party dependencies (DataFusion, Arrow, Parquet, AWS SDK) at opt-level 1 without DWARF
+# debuginfo so instrumented builds stay within the runner memory and artifact budgets, while
+# preserving full optimization and line tables for the fuzz crate and RustFS workspace crates.
+[profile.release]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package."*"]
+opt-level = 1
+debug = false
+
+[profile.release.package.rustfs-ecstore]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-filemeta]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-kms]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-lifecycle]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-notify]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-policy]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-rio]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-s3select-api]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-s3select-query]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-security-governance]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-signer]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-sse]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-utils]
+opt-level = 3
+debug = "line-tables-only"
 
 [[bin]]
 name = "bucket_validation"

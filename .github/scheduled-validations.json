@@ -297,6 +297,29 @@
       "alert_contract": "scheduled-validation"
     },
     {
+      "workflow": ".github/workflows/rdma-build.yml",
+      "name": "S3-over-RDMA compile",
+      "roles": [
+        "pr",
+        "manual"
+      ],
+      "events": [
+        "pull_request",
+        "push",
+        "workflow_dispatch"
+      ],
+      "cadence": "event",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "none",
+      "result_owner": "rdma-build.yml",
+      "disposition": "retained independent entry",
+      "monitor_reason": "Event-driven or operator-requested work has no periodic freshness obligation.",
+      "origin": "added"
+    },
+    {
       "workflow": ".github/workflows/rdma-feature-check.yml",
       "name": "S3-over-RDMA feature check",
       "roles": [

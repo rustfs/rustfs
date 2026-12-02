@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(target_os = "linux")]
+use super::capacity_manager::get_use_mount_usage;
 use super::capacity_manager::{
     CapacityUpdate, DiskCapacityUpdate, HybridCapacityManager, get_enable_dynamic_timeout, get_follow_symlinks,
     get_max_files_threshold, get_max_timeout, get_min_timeout, get_sample_rate, get_stat_timeout,
@@ -23,6 +25,8 @@ use rustfs_io_metrics::capacity_metrics::{
     record_capacity_dynamic_timeout, record_capacity_scan_disk, record_capacity_scan_mode, record_capacity_scan_sampling,
     record_capacity_timeout_fallback,
 };
+#[cfg(target_os = "linux")]
+use rustfs_utils::os::MountUsageSnapshot;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path};
@@ -198,10 +202,10 @@ fn is_tmp_trash_metadata_not_found(scan_root: &Path, entry_path: &Path, error_ki
         && components.all(|component| matches!(component, Component::Normal(_)))
 }
 
-async fn scan_disk_used_capacity(disk: CapacityDiskRef) -> DiskScanOutcome {
+async fn scan_disk_used_capacity(disk: CapacityDiskRef, limits: ScanLimits) -> DiskScanOutcome {
     let disk_label = disk_metric_label(&disk);
     let start = Instant::now();
-    let result = get_dir_size_async(Path::new(&disk.drive_path)).await;
+    let result = get_dir_size_async(Path::new(&disk.drive_path), limits).await;
     let disk = CapacityScopeDisk {
         endpoint: disk.endpoint,
         drive_path: disk.drive_path,
@@ -232,7 +236,14 @@ async fn calculate_data_dir_used_capacity_report(
     let mut per_disk = Vec::with_capacity(disks.len());
 
     let concurrency_limit = disks.len().clamp(1, MAX_CAPACITY_SCAN_CONCURRENCY);
-    let mut scans = stream::iter(disks.iter().cloned().map(scan_disk_used_capacity)).buffer_unordered(concurrency_limit);
+    let limits = ScanLimits::from_env();
+    let mut scans = stream::iter(
+        disks
+            .iter()
+            .cloned()
+            .map(|disk| scan_disk_used_capacity(disk, limits.clone())),
+    )
+    .buffer_unordered(concurrency_limit);
 
     while let Some(outcome) = scans.next().await {
         match outcome.result {
@@ -351,38 +362,43 @@ pub(crate) async fn select_scheduled_capacity_refresh(
     // entries so the dirty gauge reflects local pending work (backlog#1020).
     let local_set: HashSet<CapacityScopeDisk> = disks.iter().map(disk_scope_key).collect();
     capacity_manager.retain_dirty_disks_within(&local_set).await;
+    if disks.is_empty() {
+        return ScheduledCapacityRefresh::Idle;
+    }
 
+    let full_scan = || ScheduledCapacityRefresh::Scan {
+        disks: disks.to_vec(),
+        dirty_subset: false,
+    };
+    let cached_topology_matches = capacity_manager.disk_cache_matches(&local_set).await;
+    if cached_topology_matches == Some(false) {
+        return full_scan();
+    }
     let dirty_disks = capacity_manager.get_dirty_disks().await;
     if dirty_disks.is_empty() {
-        return if disks.is_empty() || capacity_manager.get_capacity().await.is_some() {
+        return if capacity_manager.get_capacity().await.is_some() {
             ScheduledCapacityRefresh::Idle
         } else {
-            ScheduledCapacityRefresh::Scan {
-                disks: disks.to_vec(),
-                dirty_subset: false,
-            }
+            full_scan()
         };
     }
 
-    if !capacity_manager.can_refresh_dirty_subset().await {
-        return ScheduledCapacityRefresh::Scan {
-            disks: disks.to_vec(),
-            dirty_subset: false,
-        };
+    if cached_topology_matches.is_none() {
+        return full_scan();
     }
 
-    let dirty_set: HashSet<CapacityScopeDisk> = dirty_disks.into_iter().collect();
+    let dirty_set: HashSet<_> = dirty_disks
+        .iter()
+        .map(|disk| (disk.endpoint.as_str(), disk.drive_path.as_str()))
+        .collect();
     let selected: Vec<_> = disks
         .iter()
-        .filter(|disk| dirty_set.contains(&disk_scope_key(disk)))
+        .filter(|disk| dirty_set.contains(&(disk.endpoint.as_str(), disk.drive_path.as_str())))
         .cloned()
         .collect();
 
     if selected.is_empty() || selected.len() >= disks.len() {
-        ScheduledCapacityRefresh::Scan {
-            disks: disks.to_vec(),
-            dirty_subset: false,
-        }
+        full_scan()
     } else {
         ScheduledCapacityRefresh::Scan {
             disks: selected,
@@ -404,9 +420,13 @@ pub async fn select_capacity_refresh_disks(
 }
 
 #[hotpath::measure]
-pub async fn refresh_capacity_with_scope(disks: Vec<CapacityDiskRef>, dirty_subset: bool) -> Result<CapacityUpdate, String> {
+pub async fn refresh_capacity_with_scope(
+    disks: impl AsRef<[CapacityDiskRef]>,
+    dirty_subset: bool,
+) -> Result<CapacityUpdate, String> {
+    let disks = disks.as_ref();
     let scan_started_at = Instant::now();
-    let report = calculate_data_dir_used_capacity_report(&disks)
+    let report = calculate_data_dir_used_capacity_report(disks)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -421,8 +441,8 @@ pub async fn refresh_capacity_with_scope(disks: Vec<CapacityDiskRef>, dirty_subs
 
 /// Scan the provided local disk roots and return a summarized used-capacity result.
 ///
-/// This is primarily intended for benchmarks and operational tooling that need to exercise
-/// the same scan path as admin capacity queries without going through the full admin stack.
+/// This is intended for benchmarks and operational tooling that need the same scan path
+/// as background capacity refreshes. Direct filesystem readings do not count files.
 pub async fn scan_used_capacity_disks(
     disks: &[CapacityDiskRef],
 ) -> Result<CapacityScanSummary, Box<dyn std::error::Error + Send + Sync>> {
@@ -551,6 +571,8 @@ struct ScanLimits {
     sample_rate: usize,
     enable_dynamic_timeout: bool,
     follow_symlinks: bool,
+    #[cfg(target_os = "linux")]
+    mount_usage: Option<Arc<MountUsageSnapshot>>,
 }
 
 impl ScanLimits {
@@ -572,6 +594,7 @@ impl ScanLimits {
             sample_rate
         };
 
+        let follow_symlinks = get_follow_symlinks();
         Self {
             max_files_threshold: get_max_files_threshold(),
             base_timeout: get_stat_timeout(),
@@ -579,15 +602,15 @@ impl ScanLimits {
             max_timeout: get_max_timeout(),
             sample_rate: effective_sample_rate,
             enable_dynamic_timeout: get_enable_dynamic_timeout(),
-            follow_symlinks: get_follow_symlinks(),
+            follow_symlinks,
+            #[cfg(target_os = "linux")]
+            mount_usage: (get_use_mount_usage() && !follow_symlinks).then(|| Arc::new(MountUsageSnapshot::default())),
         }
     }
 }
 
-/// Filesystem-level used bytes for `path`, only when `path` is a dedicated
-/// mount point. On a shared filesystem (several logical disks per filesystem,
-/// common in dev deployments) statvfs counts unrelated data and would badly
-/// overcount, so `None` is returned and callers keep scan-based estimates.
+/// Filesystem usage at a device boundary. This check cannot establish sole
+/// ownership or distinguish a whole filesystem from a cross-device bind mount.
 fn mount_point_used_bytes(path: &Path) -> Option<u64> {
     let parent = path.parent()?;
     let dedicated = !rustfs_utils::os::same_disk(path.to_str()?, parent.to_str()?).ok()?;
@@ -624,7 +647,7 @@ fn combine_timeout_estimates(seen_estimate: Option<u64>, disk_used: Option<u64>,
 /// then propagates the original error, as before.
 #[allow(clippy::too_many_arguments)]
 fn timeout_fallback_estimate(
-    path: &Path,
+    fallback_mount_path: Option<&Path>,
     reason: &'static str,
     exact_prefix_bytes: u64,
     overflow_sampled_bytes: u64,
@@ -639,7 +662,7 @@ fn timeout_fallback_estimate(
         let estimated_overflow = estimate_overflow_bytes(overflow_sampled_bytes, overflow_count as u64, sampled_count as u64);
         exact_prefix_bytes.saturating_add(estimated_overflow)
     });
-    let disk_used = mount_point_used_bytes(path);
+    let disk_used = fallback_mount_path.and_then(mount_point_used_bytes);
     let used_bytes = combine_timeout_estimates(seen_estimate, disk_used, exact_prefix_bytes)?;
 
     info!(
@@ -699,9 +722,8 @@ impl Drop for ScanCancellationGuard {
     }
 }
 
-async fn get_dir_size_async(path: &Path) -> Result<CapacityScanResult, std::io::Error> {
+async fn get_dir_size_async(path: &Path, limits: ScanLimits) -> Result<CapacityScanResult, std::io::Error> {
     let path = path.to_path_buf();
-    let limits = ScanLimits::from_env();
     let budget = outer_scan_budget(&limits);
 
     // The blocking thread cannot be killed; on ceiling expiry the caller (and
@@ -734,6 +756,13 @@ async fn get_dir_size_async(path: &Path) -> Result<CapacityScanResult, std::io::
 }
 
 fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -> Result<CapacityScanResult, std::io::Error> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "capacity scan cancelled before starting",
+        ));
+    }
+
     let ScanLimits {
         max_files_threshold,
         base_timeout,
@@ -742,13 +771,28 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
         sample_rate: effective_sample_rate,
         enable_dynamic_timeout,
         follow_symlinks,
+        ..
     } = *limits;
     {
-        if !path.exists() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("Directory not found: {:?}", path),
-            ));
+        #[cfg(target_os = "linux")]
+        if let Some(mount_usage) = &limits.mount_usage {
+            let start_time = Instant::now();
+            let used_bytes = mount_usage.used_bytes(path);
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "capacity scan cancelled while reading mount usage",
+                ));
+            }
+            if let Some(used_bytes) = used_bytes {
+                record_capacity_scan_mode("mount_usage");
+                return Ok(CapacityScanResult {
+                    used_bytes,
+                    is_estimated: true,
+                    scan_duration: start_time.elapsed(),
+                    ..Default::default()
+                });
+            }
         }
 
         // Resolve the scan root before walking. A drive_path that is itself a
@@ -761,7 +805,13 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
             .map_err(|err| std::io::Error::new(err.kind(), format!("failed to resolve scan root {path:?}: {err}")))?;
         let path = resolved_root.as_path();
 
+        // Opt-in scans that rejected a mount must not count its whole filesystem on timeout.
+        #[cfg(target_os = "linux")]
+        let fallback_mount_path = limits.mount_usage.is_none().then_some(path);
+        #[cfg(not(target_os = "linux"))]
+        let fallback_mount_path = Some(path);
         let start_time = Instant::now();
+
         let mut exact_prefix_bytes = 0u64;
         let mut overflow_sampled_bytes = 0u64;
         let mut file_count = 0usize;
@@ -816,7 +866,7 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
                     Ok(half_elapsed) => half_elapsed,
                     Err(e) => {
                         if let Some(result) = timeout_fallback_estimate(
-                            path,
+                            fallback_mount_path,
                             "timeout",
                             exact_prefix_bytes,
                             overflow_sampled_bytes,
@@ -989,7 +1039,7 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
 
             if let Err(e) = progress_monitor.update_and_check_timeout(file_count, avg_size) {
                 if let Some(result) = timeout_fallback_estimate(
-                    path,
+                    fallback_mount_path,
                     "final_timeout",
                     exact_prefix_bytes,
                     overflow_sampled_bytes,
@@ -1220,6 +1270,8 @@ mod tests {
             sample_rate: 3,
             enable_dynamic_timeout: false,
             follow_symlinks: false,
+            #[cfg(target_os = "linux")]
+            mount_usage: None,
         };
 
         let result =
@@ -1236,7 +1288,7 @@ mod tests {
     #[test]
     fn test_timeout_fallback_is_marked_for_scheduler_backoff() {
         let temp_dir = tempfile::TempDir::new().expect("capacity scan tempdir should be created");
-        let result = timeout_fallback_estimate(temp_dir.path(), "timeout", 10, 5, 2, 1, 1, false, Instant::now())
+        let result = timeout_fallback_estimate(Some(temp_dir.path()), "timeout", 10, 5, 2, 1, 1, false, Instant::now())
             .expect("sampled timeout should produce a fallback estimate");
 
         assert!(result.timed_out);
@@ -1248,7 +1300,7 @@ mod tests {
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().unwrap();
-        let size = get_dir_size_async(temp_dir.path()).await.unwrap();
+        let size = get_dir_size_async(temp_dir.path(), ScanLimits::from_env()).await.unwrap();
         assert_eq!(size.used_bytes, 0);
         assert_eq!(size.file_count, 0);
     }
@@ -1265,7 +1317,7 @@ mod tests {
         file.write_all(b"Hello, World!").unwrap();
         drop(file);
 
-        let size = get_dir_size_async(temp_dir.path()).await.unwrap();
+        let size = get_dir_size_async(temp_dir.path(), ScanLimits::from_env()).await.unwrap();
         assert_eq!(size.used_bytes, 13);
         assert_eq!(size.file_count, 1);
     }
@@ -1284,7 +1336,7 @@ mod tests {
             file.write_all(b"test").unwrap();
         }
 
-        let size = get_dir_size_async(temp_dir.path()).await.unwrap();
+        let size = get_dir_size_async(temp_dir.path(), ScanLimits::from_env()).await.unwrap();
         assert_eq!(size.used_bytes, 40);
         assert_eq!(size.file_count, 10);
     }
@@ -1309,14 +1361,14 @@ mod tests {
         f2.write_all(b"content2").unwrap();
         drop(f2);
 
-        let size = get_dir_size_async(temp_dir.path()).await.unwrap();
+        let size = get_dir_size_async(temp_dir.path(), ScanLimits::from_env()).await.unwrap();
         assert_eq!(size.used_bytes, 16);
         assert_eq!(size.file_count, 2);
     }
 
     #[tokio::test]
     async fn test_get_dir_size_async_nonexistent_directory() {
-        let result = get_dir_size_async(Path::new("/nonexistent/path")).await;
+        let result = get_dir_size_async(Path::new("/nonexistent/path"), ScanLimits::from_env()).await;
         assert!(result.is_err());
     }
 
@@ -1424,12 +1476,45 @@ mod tests {
         assert_eq!(combine_timeout_estimates(None, None, 40), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn test_mount_point_used_bytes_rejects_shared_filesystem_path() {
-        // A tempdir lives on the same filesystem as its parent, so statvfs
-        // must not be trusted as a per-disk proxy there.
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        assert_eq!(mount_point_used_bytes(temp_dir.path()), None);
+    fn test_mount_usage_keeps_directory_scan_on_shared_filesystem() {
+        let temp_dir = tempfile::TempDir::new().expect("create shared-filesystem scan root");
+        std::fs::write(temp_dir.path().join("object"), b"object bytes").expect("write object fixture");
+        let limits = ScanLimits {
+            mount_usage: Some(Arc::new(MountUsageSnapshot::default())),
+            ..tight_limits(Duration::from_secs(60))
+        };
+        let scan = scan_dir_blocking(temp_dir.path(), &limits, &AtomicBool::new(false)).expect("scan shared directory");
+        assert_eq!(scan.used_bytes, 12);
+        assert_eq!(scan.file_count, 1);
+        assert!(!scan.is_estimated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_mount_usage_completes_without_walk_budget() {
+        // Docker and normal Linux hosts mount /dev/shm as a separate tmpfs.
+        let path = Path::new("/dev/shm");
+        let mount_usage = Arc::new(MountUsageSnapshot::default());
+        if mount_usage.used_bytes(path).is_none() {
+            return;
+        }
+        let limits = ScanLimits {
+            mount_usage: Some(mount_usage),
+            ..tight_limits(Duration::ZERO)
+        };
+        let temp_dir = tempfile::TempDir::new().expect("create symlink fixture directory");
+        let drive_link = temp_dir.path().join("drive");
+        std::os::unix::fs::symlink(path, &drive_link).expect("link to mount root");
+        for root in [path, drive_link.as_path()] {
+            let scan = scan_dir_blocking(root, &limits, &AtomicBool::new(false)).expect("read usage at a mount root");
+            assert!(scan.is_estimated);
+            assert!(!scan.timed_out);
+            assert!(!scan.metadata_incomplete);
+            assert_eq!(scan.file_count, 0);
+            assert_eq!(scan.metadata_reads, 0);
+        }
     }
 
     #[test]
@@ -1452,6 +1537,8 @@ mod tests {
             sample_rate: 1,
             enable_dynamic_timeout: false,
             follow_symlinks: false,
+            #[cfg(target_os = "linux")]
+            mount_usage: None,
         }
     }
 
@@ -1851,6 +1938,35 @@ mod tests {
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].endpoint, "disk-2");
         assert_eq!(selected[0].drive_path, "/tmp/disk-2");
+
+        let replacement = vec![
+            disks[0].clone(),
+            CapacityDiskRef {
+                endpoint: "disk-3".into(),
+                drive_path: "/tmp/disk-3".into(),
+            },
+        ];
+        // Replacing a disk changes membership even when the disk count stays
+        // the same and the only dirty mark belonged to the removed disk.
+        assert_eq!(
+            select_scheduled_capacity_refresh(manager.as_ref(), &replacement).await,
+            ScheduledCapacityRefresh::Scan {
+                disks: replacement.clone(),
+                dirty_subset: false,
+            }
+        );
+        manager
+            .mark_dirty_scope(&CapacityScope {
+                disks: vec![disk_scope_key(&replacement[1])],
+            })
+            .await;
+        assert_eq!(
+            select_scheduled_capacity_refresh(manager.as_ref(), &replacement).await,
+            ScheduledCapacityRefresh::Scan {
+                disks: replacement,
+                dirty_subset: false,
+            }
+        );
     }
 
     #[cfg(unix)]
@@ -1869,7 +1985,7 @@ mod tests {
         symlink(&target_path, scan_dir.path().join("external-link")).unwrap();
 
         let size = temp_env::async_with_vars([(ENV_CAPACITY_FOLLOW_SYMLINKS, Some("false"))], async {
-            get_dir_size_async(scan_dir.path()).await
+            get_dir_size_async(scan_dir.path(), ScanLimits::from_env()).await
         })
         .await
         .unwrap();
@@ -1894,7 +2010,7 @@ mod tests {
         symlink(&target_path, scan_dir.path().join("external-link")).unwrap();
 
         let size = temp_env::async_with_vars([(ENV_CAPACITY_FOLLOW_SYMLINKS, Some("true"))], async {
-            get_dir_size_async(scan_dir.path()).await
+            get_dir_size_async(scan_dir.path(), ScanLimits::from_env()).await
         })
         .await
         .unwrap();
