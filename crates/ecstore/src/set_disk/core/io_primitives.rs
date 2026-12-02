@@ -833,11 +833,13 @@ impl BitrotReaderSetup {
         disks: &[Option<DiskStore>],
         bucket: &str,
         object: &str,
-        first_stripe: usize,
+        stripes: std::ops::Range<usize>,
     ) -> std::io::Result<()> {
         use crate::io_support::shard_integrity::{PartProofReader, ShardVerifier};
         let Some(expected) = expected else { return Ok(()) };
-        let proof = PartProofReader::new(expected.clone(), files, disks, bucket, object)?;
+        let first_stripe = stripes.start;
+        let end_stripe = u32::try_from(stripes.end).map_err(std::io::Error::other)?;
+        let proof = PartProofReader::new(expected.clone(), files, disks, bucket, object, Some(end_stripe))?;
         for (index, reader) in self.readers.iter_mut().enumerate() {
             if let Some(reader) = reader {
                 let advanced = self.deferred_stripe_handles[index]
@@ -8380,6 +8382,7 @@ pub(crate) mod disk_call_counters {
     pub const KIND_METADATA_SLOWTAIL_FAULT: &str = "metadata_slowtail_fault";
     pub const KIND_INLINE_SHARD_OPEN: &str = "inline_shard_open";
     pub const KIND_DISK_SHARD_OPEN: &str = "disk_shard_open";
+    pub const KIND_PROOF_STREAM_OPEN: &str = "proof_stream_open";
     /// Body verification, direct shard assembly, and erasure decoder entry points.
     pub const KIND_BODY_DECODE: &str = "body_decode";
 
@@ -8451,6 +8454,10 @@ pub(crate) mod disk_call_counters {
         for object in objects {
             *reg.counts.entry((object, kind.to_owned(), 0)).or_insert(0) += 1;
         }
+    }
+
+    pub(crate) fn record_proof_stream_open(path: &str, replica: usize) {
+        record(path, KIND_PROOF_STREAM_OPEN, replica);
     }
 
     /// RAII scope that observes call counts for a single `object`. Counts recorded

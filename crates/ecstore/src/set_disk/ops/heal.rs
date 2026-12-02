@@ -1813,7 +1813,14 @@ impl SetDisks {
                                         .integrity
                                         .as_ref()
                                         .map(|part| {
-                                            PartProofReader::new(part.clone(), &parts_metadata, &latest_disks, bucket, object)
+                                            PartProofReader::new(
+                                                part.clone(),
+                                                &parts_metadata,
+                                                &latest_disks,
+                                                bucket,
+                                                object,
+                                                None,
+                                            )
                                         })
                                         .transpose()?;
                                     // Cover the complete encoded shard, including a logical
@@ -11954,7 +11961,12 @@ mod shard_identity_tests {
                     ..options.clone()
                 };
                 let range_start = size / 5 + 17;
-                let range_end = size / 2 + 99;
+                let block_size = target_meta[0].erasure.block_size;
+                let range_end = if size > 2 * block_size {
+                    2 * block_size - 1
+                } else {
+                    size / 2 + 99
+                };
                 for (range, expected_body, options) in [
                     (None, expected.as_slice(), &options),
                     (
