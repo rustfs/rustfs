@@ -1095,10 +1095,6 @@ impl Erasure {
     }
 
     fn encode_data_owned_block_inner(&self, data: Vec<u8>) -> io::Result<EncodedBlock> {
-        self.encode_data_owned_mut_block(data).map(MutableEncodedBlock::freeze)
-    }
-
-    fn encode_data_owned_mut_block(&self, data: Vec<u8>) -> io::Result<MutableEncodedBlock> {
         let data_len = data.len();
         // Try zero-copy: Vec<u8> -> Bytes -> BytesMut (succeeds when refcount == 1)
         let data_buffer = match Bytes::from(data).try_into_mut() {
@@ -1110,7 +1106,7 @@ impl Erasure {
                 data_buffer
             }
         };
-        self.encode_buffer_mut(data_buffer, data_len)
+        self.encode_buffer(data_buffer, data_len)
     }
 
     /// Encode data from an owned `BytesMut` buffer, avoiding the initial copy
