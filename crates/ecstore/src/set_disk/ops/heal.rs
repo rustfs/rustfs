@@ -12048,6 +12048,97 @@ mod shard_identity_tests {
     }
 
     #[tokio::test]
+    async fn shard_integrity_aligned_range_reads_before_truncated_suffix() {
+        let (dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity_isolated(6, 0, 3).await;
+        let bucket = "protected-range-boundary";
+        let object = "truncated-suffix";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let mut expected = vec![0; 3 * 1024 * 1024 + 17];
+        for (index, block) in expected.chunks_mut(4096).enumerate() {
+            block.fill(u8::try_from(index % 251).expect("fixture byte"));
+        }
+        let options = ObjectOptions {
+            shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Protected),
+            no_lock: true,
+            versioned: true,
+            suppress_read_repair: true,
+            ..Default::default()
+        };
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(expected.clone()), &options)
+            .await
+            .expect("write protected fixture");
+
+        let mut read_range = None;
+        for (disk, dir) in disks.iter().zip(&dirs) {
+            let info = disk
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("read committed version");
+            let part = info.parts[0].integrity.as_ref().expect("independent commitment");
+            assert!(part.stripes > 2);
+            let codec = crate::erasure::coding::Erasure::try_new_with_options(
+                info.erasure.data_blocks,
+                info.erasure.parity_blocks,
+                info.erasure.block_size,
+                info.uses_legacy_checksum,
+            )
+            .expect("committed layout");
+            let range = codec.block_size + 7..2 * codec.block_size;
+            let hash_size = info.erasure.get_checksum_info(1).algorithm.size();
+            let valid_len = u64::try_from(2 * (codec.shard_size() + hash_size)).expect("test shard length");
+            let path = dir
+                .path()
+                .join(bucket)
+                .join(object)
+                .join(info.data_dir.expect("external part").to_string())
+                .join("part.1");
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .await
+                .expect("open committed shard")
+                .set_len(valid_len)
+                .await
+                .expect("remove only the unrequested suffix");
+            read_range = Some(range);
+        }
+        let range = read_range.expect("fixture has disks");
+        let mut reader = set
+            .get_object_reader(
+                bucket,
+                object,
+                Some(HTTPRangeSpec {
+                    start: i64::try_from(range.start).expect("fixture range start"),
+                    end: i64::try_from(range.end - 1).expect("fixture range end"),
+                    is_suffix_length: false,
+                }),
+                Default::default(),
+                &options,
+            )
+            .await
+            .expect("aligned protected Range must ignore the truncated suffix");
+        let mut body = Vec::new();
+        reader
+            .stream
+            .read_to_end(&mut body)
+            .await
+            .expect("read the verified aligned range");
+        assert_eq!(body, expected[range]);
+
+        if let Ok(mut full) = set
+            .get_object_reader(bucket, object, None, Default::default(), &options)
+            .await
+        {
+            assert!(
+                full.stream.read_to_end(&mut Vec::new()).await.is_err(),
+                "a full GET must reject the truncated object"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn shard_integrity_inline_donor_repair_and_late_external_get() {
         let (dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity_isolated(4, 0, 2).await;
         let bucket = "bound-inline-and-late";
