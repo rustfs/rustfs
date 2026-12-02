@@ -2573,6 +2573,9 @@ impl DefaultObjectUsecase {
             let table_data_plane_publication_guards = origin.table_data_plane_publication_guards();
             // Keep the large commit future off the request stack when propagating task-local context.
             Box::pin(async move {
+                // The response and usage delta describe this commit, even if the
+                // bucket's versioning configuration changes after publication.
+                let put_versioned = opts.versioned;
                 let _table_publication_guard = table_publication_guard;
                 let _managed_lifecycle_guard = managed_lifecycle_guard;
                 let _table_data_plane_publication_guards = table_data_plane_publication_guards;
@@ -2667,12 +2670,6 @@ impl DefaultObjectUsecase {
                     cache_invalidate_stage_start,
                 );
 
-                let versioning_lookup_stage_start = put_stage_metrics_enabled.then(Instant::now);
-                let put_versioned = BucketVersioningSys::prefix_enabled(&bucket, &key).await;
-                rustfs_io_metrics::record_put_object_stage_duration_from(
-                    "app_post_store_versioning_lookup",
-                    versioning_lookup_stage_start,
-                );
                 let quota_size_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 let committed_size = quota_accounting_object_size(&obj_info, quota_enabled)?;
                 rustfs_io_metrics::record_put_object_stage_duration_from("app_post_store_quota_size", quota_size_stage_start);
@@ -3538,6 +3535,132 @@ mod tests {
         let recovered = object_traffic_health.snapshot();
         assert!(!recovered.read_stalled);
         assert!(!recovered.write_stalled);
+    }
+
+    async fn assert_put_preserves_committed_versioning(initially_enabled: bool) {
+        use crate::app::bucket_usecase::DefaultBucketUsecase;
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::app::storage_api::test::data_usage::{get_bucket_usage_memory, seed_bucket_usage_memory_for_test};
+        use rustfs_gateway_types::persistence::PersistedVersioningConfiguration;
+        use tokio::io::AsyncReadExt;
+
+        let (store, context) = real_store_test_context().await;
+        let bucket = format!("put-versioning-{}", Uuid::new_v4());
+        let object = "object.bin";
+        store
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create versioning test bucket");
+        let bucket_usecase = DefaultBucketUsecase::with_context(Some(Arc::clone(&context)));
+        let initial_status = if initially_enabled { "Enabled" } else { "Suspended" };
+        bucket_usecase
+            .execute_put_bucket_versioning(
+                method_only_put_envelope(),
+                &bucket,
+                Ok(PersistedVersioningConfiguration {
+                    status: Some(initial_status.to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("set initial bucket versioning");
+        seed_bucket_usage_memory_for_test(&bucket, 0).await;
+        let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
+        let old_body = Bytes::from_static(b"0123456789");
+        let old = put_method_only(&usecase, put_bytes(bucket.clone(), object, old_body.clone()))
+            .await
+            .expect("write the original object");
+        assert_eq!(old.version_id.is_some(), initially_enabled, "initial versioning state must reach the PUT");
+        assert_eq!(get_bucket_usage_memory(&bucket).await, Some(10));
+
+        let entered = Arc::new(tokio::sync::Barrier::new(2));
+        let resume = Arc::new(tokio::sync::Barrier::new(2));
+        install_put_post_store_test_hook(bucket.clone(), Arc::clone(&entered), Arc::clone(&resume));
+        let input = put_bytes(bucket.clone(), object, Bytes::from_static(b"01234567890123456789"));
+        let put = tokio::spawn(async move { put_method_only(&usecase, input).await });
+        tokio::time::timeout(Duration::from_secs(10), entered.wait())
+            .await
+            .expect("PUT must pause after committing its object");
+        let committed = store
+            .get_object_info(&bucket, object, &ObjectOptions::default())
+            .await
+            .expect("the paused PUT must already be readable");
+        assert_eq!(committed.size, 20);
+        let changed_status = if initially_enabled { "Suspended" } else { "Enabled" };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            bucket_usecase.execute_put_bucket_versioning(
+                method_only_put_envelope(),
+                &bucket,
+                Ok(PersistedVersioningConfiguration {
+                    status: Some(changed_status.to_owned()),
+                    ..Default::default()
+                }),
+            ),
+        )
+        .await
+        .expect("versioning update must finish while the PUT is paused")
+        .expect("change versioning after the object commit");
+        tokio::time::timeout(Duration::from_secs(10), resume.wait())
+            .await
+            .expect("resume PUT post-commit processing");
+        let response = tokio::time::timeout(Duration::from_secs(10), put)
+            .await
+            .expect("PUT must finish after resuming")
+            .expect("PUT task must join")
+            .expect("PUT must succeed");
+
+        if initially_enabled {
+            let committed_version = committed.version_id.expect("enabled PUT must create a UUID version");
+            assert!(!committed_version.is_nil());
+            assert_eq!(response.version_id, Some(committed_version.to_string()));
+            let mut previous = store
+                .get_object_reader(
+                    &bucket,
+                    object,
+                    None,
+                    HeaderMap::new(),
+                    &ObjectOptions {
+                        version_id: old.version_id,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("the previous UUID version must remain readable");
+            let mut bytes = Vec::new();
+            previous
+                .stream
+                .read_to_end(&mut bytes)
+                .await
+                .expect("read the previous version");
+            assert_eq!(bytes, old_body);
+        } else {
+            assert!(committed.version_id.is_none_or(|version| version.is_nil()));
+            assert_eq!(response.version_id, None, "suspended PUT keeps its original null-version response");
+        }
+        assert_eq!(
+            get_bucket_usage_memory(&bucket).await,
+            Some(if initially_enabled { 30 } else { 20 }),
+            "usage must follow the committed write's versioning state"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn put_keeps_committed_version_after_bucket_versioning_is_suspended() {
+        assert_put_preserves_committed_versioning(true).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn put_keeps_committed_null_version_after_bucket_versioning_is_enabled() {
+        assert_put_preserves_committed_versioning(false).await;
     }
 
     #[tokio::test]
