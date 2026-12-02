@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 from pathlib import Path
+from textwrap import dedent
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -529,10 +530,6 @@ SCHEDULED_ALERT_CHECKOUT_OVERRIDES = {
 }
 
 
-def words(value: str) -> set[str]:
-    return {item.strip() for item in value.split(",") if item.strip()}
-
-
 def rust_code_only(source: str) -> str:
     """Blank Rust comments and literals while preserving byte positions."""
     def quoted_end(quote_index: int, delimiter: str) -> int:
@@ -926,6 +923,8 @@ def check_ilm_build_budget(root: Path) -> list[str]:
 
 
 def check_fuzz_targets(root: Path) -> list[str]:
+    from ci_gate import workflow_document
+
     manifest = tomllib.loads((root / "fuzz/Cargo.toml").read_text())
     expected = {item["name"] for item in manifest.get("bin", []) if "name" in item}
     errors: list[str] = []
@@ -938,42 +937,59 @@ def check_fuzz_targets(root: Path) -> list[str]:
     if runner_targets != expected:
         errors.append(f"scripts/fuzz/run.sh targets {sorted(runner_targets)} != manifest {sorted(expected)}")
 
-    workflow = (root / ".github/workflows/fuzz.yml").read_text()
+    workflow_path = ".github/workflows/fuzz.yml"
     selector_path = root / "scripts/fuzz/select_targets.py"
     selector_text = selector_path.read_text() if selector_path.is_file() else ""
 
-    if "workflow_call:" in workflow:
-        if re.search(r"^  pull_request:", workflow, re.MULTILINE):
-            errors.append(".github/workflows/fuzz.yml must not keep a duplicate pull_request trigger alongside workflow_call")
-        matrices = [words(value) for value in re.findall(r"^\s*target:\s*\[([^]]+)]", workflow, re.MULTILINE)]
-        if len(matrices) != 1:
-            errors.append(f".github/workflows/fuzz.yml: expected nightly full target matrix, found {len(matrices)}")
-        elif matrices[0] != expected:
-            errors.append(f".github/workflows/fuzz.yml nightly matrix {sorted(matrices[0])} != manifest {sorted(expected)}")
-        if "target: ${{ fromJSON(needs.select-targets.outputs.targets_json) }}" not in workflow:
-            errors.append(".github/workflows/fuzz.yml: smoke job must consume selected targets_json matrix")
-        if not selector_text:
-            errors.append("scripts/fuzz/select_targets.py: missing trusted fuzz target selector")
-        else:
-            sel_match = re.search(r"ALL_TARGETS\s*=\s*\(([^)]+)\)", selector_text, re.DOTALL)
-            sel_targets = set(re.findall(r'"([a-z0-9_]+)"', sel_match.group(1))) if sel_match else set()
-            if sel_targets != expected:
-                errors.append(f"scripts/fuzz/select_targets.py ALL_TARGETS {sorted(sel_targets)} != manifest {sorted(expected)}")
-    else:
-        matrices = [words(value) for value in re.findall(r"^\s*target:\s*\[([^]]+)]", workflow, re.MULTILINE)]
-        if len(matrices) != 2:
-            errors.append(f".github/workflows/fuzz.yml: expected smoke and nightly target matrices, found {len(matrices)}")
-        for index, matrix in enumerate(matrices, start=1):
-            if matrix != expected:
-                errors.append(f".github/workflows/fuzz.yml matrix {index} {sorted(matrix)} != manifest {sorted(expected)}")
+    try:
+        workflow = workflow_document((root / workflow_path).read_text())
+        triggers = workflow["on"]
+        jobs = workflow["jobs"]
+        if "workflow_call" not in triggers or "pull_request" in triggers:
+            errors.append(f"{workflow_path}: require workflow_call without a duplicate pull_request trigger")
 
-    runtime_targets = re.findall(r"^\s*FUZZ_TARGET:\s*(\S.*?)\s*$", workflow, re.MULTILINE)
-    matrix_runtime_targets = [value for value in runtime_targets if value == "${{ matrix.target }}"]
-    non_selector_runtime_targets = [
-        value for value in runtime_targets if value != "${{ needs.select-targets.outputs.targets_csv }}"
-    ]
-    if non_selector_runtime_targets != ["${{ matrix.target }}", "${{ matrix.target }}"] or len(matrix_runtime_targets) != 2:
-        errors.append(".github/workflows/fuzz.yml: smoke and nightly jobs must pass matrix.target to FUZZ_TARGET")
+        build = jobs["fuzz-build"]
+        smoke = jobs["pr-fuzz-smoke"]
+        nightly = jobs["nightly-fuzz-corpus"]
+        if build["strategy"]["matrix"] != "${{ fromJSON(needs.select-targets.outputs.build_matrix) }}":
+            errors.append(f"{workflow_path}: fuzz-build must consume the selected build matrix")
+        if smoke["strategy"]["matrix"]["target"] != "${{ fromJSON(needs.select-targets.outputs.targets_json) }}":
+            errors.append(f"{workflow_path}: pr-fuzz-smoke must consume the selected target matrix")
+        nightly_targets = nightly["strategy"]["matrix"]["target"]
+        if not isinstance(nightly_targets, list) or sorted(nightly_targets) != sorted(expected):
+            errors.append(f"{workflow_path}: nightly matrix {nightly_targets!r} must match manifest {sorted(expected)}")
+
+        runner = ["./scripts/fuzz/run.sh"]
+        for job_id, command, target in (
+            ("fuzz-build", ["BUILD_ONLY=1", *runner], "matrix.targets_csv"),
+            ("pr-fuzz-smoke", runner, "matrix.target"),
+            ("nightly-fuzz-corpus", runner, "matrix.target"),
+        ):
+            bindings = [
+                step.get("env", {}).get("FUZZ_TARGET")
+                for step in jobs[job_id]["steps"]
+                if shell_command_contract(step.get("run", "")) == command
+            ]
+            if bindings != [f"${{{{ {target} }}}}"]:
+                errors.append(f"{workflow_path}: {job_id} must pass {target} to FUZZ_TARGET on its fuzz runner step")
+
+        staged_lists = [
+            match.split()
+            for step in build["steps"]
+            for match in re.findall(r"^\s*for target in ([^;]+); do", step.get("run", ""), re.MULTILINE)
+        ]
+        if len(staged_lists) != 1 or sorted(staged_lists[0]) != sorted(expected):
+            errors.append(f"{workflow_path}: staged binaries {staged_lists!r} must match manifest {sorted(expected)}")
+    except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
+        return [*errors, f"{workflow_path}: invalid fuzz workflow contract: {error}"]
+
+    if not selector_text:
+        errors.append("scripts/fuzz/select_targets.py: missing trusted fuzz target selector")
+    else:
+        sel_match = re.search(r"ALL_TARGETS\s*=\s*\(([^)]+)\)", selector_text, re.DOTALL)
+        sel_targets = set(re.findall(r'"([a-z0-9_]+)"', sel_match.group(1))) if sel_match else set()
+        if sel_targets != expected:
+            errors.append(f"scripts/fuzz/select_targets.py ALL_TARGETS {sorted(sel_targets)} != manifest {sorted(expected)}")
 
     dependency_paths = {
         f"{path.removeprefix('../')}/**"
@@ -982,19 +998,13 @@ def check_fuzz_targets(root: Path) -> list[str]:
         and isinstance(path := dependency.get("path"), str)
         and path.startswith("../crates/")
     }
-    path_coverage_source = selector_text if selector_text else workflow
-    missing_paths = sorted(path for path in dependency_paths if f'"{path}"' not in path_coverage_source)
+    missing_paths = sorted(path for path in dependency_paths if f'"{path}"' not in selector_text)
     if missing_paths:
         errors.append(f"fuzz path coverage missing direct dependency paths: {', '.join(missing_paths)}")
 
-    staged_matches = re.findall(r"^\s*for target in ([^;]+); do", workflow, re.MULTILINE)
-    staged = set(staged_matches[0].split()) if staged_matches else set()
-    if staged != expected:
-        errors.append(f".github/workflows/fuzz.yml staged binaries {sorted(staged)} != manifest {sorted(expected)}")
-
     mutants_config = root / ".config/security-rejection-mutants.toml"
     mutants_script = root / "scripts/security/check_rejection_mutants.py"
-    if "rejection-mutants:" in workflow:
+    if "rejection-mutants" in jobs:
         if not mutants_config.is_file():
             errors.append(".config/security-rejection-mutants.toml: missing rejection-mutant registry")
         if not mutants_script.is_file():
@@ -6334,44 +6344,77 @@ class SelfTests(unittest.TestCase):
             )
             self.assertEqual(len(check_e2e_modules(root)), 1)
 
-    def test_fuzz_runtime_uses_matrix_target(self) -> None:
+    def test_fuzz_jobs_use_their_own_matrix_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "fuzz").mkdir()
             (root / "scripts/fuzz").mkdir(parents=True)
             (root / ".github/workflows").mkdir(parents=True)
             (root / "fuzz/Cargo.toml").write_text(
-                'dep = { path = "../crates/dep" }\n[[bin]]\nname = "one"\n'
-            )
-            (root / "scripts/fuzz/run.sh").write_text('targets="one"\n')
-            (root / ".github/workflows/fuzz.yml").write_text(
-                'paths:\n  - "crates/dep/**"\n'
-                "target: [one]\nFUZZ_TARGET: fixed\n"
-                "target: [one]\nFUZZ_TARGET: ${{ matrix.target }}\n"
-                "for target in one; do\n"
-                "  fuzz/prebuilt/${{ env.CARGO_BUILD_TARGET }}/release/one\n"
-            )
-            self.assertEqual(len(check_fuzz_targets(root)), 1)
-
-            # Dropping a target from the nightly matrix or staging loop must fail.
-            (root / "fuzz/Cargo.toml").write_text(
-                'dep = { path = "../crates/dep" }\n[[bin]]\nname = "one"\n[[bin]]\nname = "two"\n'
+                '[dependencies]\ndep = { path = "../crates/dep" }\n'
+                '[[bin]]\nname = "one"\n[[bin]]\nname = "two"\n'
             )
             (root / "scripts/fuzz/run.sh").write_text('targets="one two"\n')
             (root / "scripts/fuzz/select_targets.py").write_text(
                 'ALL_TARGETS = ("one", "two")\nTARGET_PATH_RULES = {"one": ("crates/dep/**",)}\n'
             )
-            (root / ".github/workflows/fuzz.yml").write_text(
-                "on:\n  workflow_call:\n"
-                "    target: ${{ fromJSON(needs.select-targets.outputs.targets_json) }}\n"
-                "    FUZZ_TARGET: ${{ matrix.target }}\n"
-                "    target: [one]\n"
-                "    FUZZ_TARGET: ${{ matrix.target }}\n"
-                "    for target in one; do\n"
-            )
+            workflow_path = root / ".github/workflows/fuzz.yml"
+            workflow = dedent("""\
+                on:
+                  workflow_call:
+                jobs:
+                  fuzz-build:
+                    strategy:
+                      matrix: ${{ fromJSON(needs.select-targets.outputs.build_matrix) }}
+                    steps:
+                      - env:
+                          FUZZ_TARGET: ${{ matrix.targets_csv }}
+                        run: BUILD_ONLY=1 ./scripts/fuzz/run.sh
+                      - run: |
+                          for target in one two; do
+                            echo "$target"
+                          done
+                  pr-fuzz-smoke:
+                    strategy:
+                      matrix:
+                        target: ${{ fromJSON(needs.select-targets.outputs.targets_json) }}
+                    steps:
+                      - env:
+                          FUZZ_TARGET: ${{ matrix.target }}
+                        run: ./scripts/fuzz/run.sh
+                  nightly-fuzz-corpus:
+                    strategy:
+                      matrix:
+                        target: [one, two]
+                    steps:
+                      - env:
+                          FUZZ_TARGET: ${{ matrix.target }}
+                        run: ./scripts/fuzz/run.sh
+                """)
+            workflow_path.write_text(workflow)
+            self.assertEqual(check_fuzz_targets(root), [])
+
+            # Swapping build and smoke bindings preserves the workflow-wide counts.
+            swapped = workflow.replace("matrix.target }}", "matrix.swapped }}", 1)
+            swapped = swapped.replace("matrix.targets_csv }}", "matrix.target }}", 1)
+            swapped = swapped.replace("matrix.swapped }}", "matrix.targets_csv }}", 1)
+            workflow_path.write_text(swapped)
             errors = check_fuzz_targets(root)
-            self.assertTrue(any("nightly matrix" in err for err in errors), errors)
-            self.assertTrue(any("staged binaries" in err for err in errors), errors)
+            self.assertEqual(len(errors), 2, errors)
+            self.assertIn("fuzz-build must pass matrix.targets_csv", errors[0])
+            self.assertIn("pr-fuzz-smoke must pass matrix.target", errors[1])
+
+            nightly_miswired = workflow.rsplit("matrix.target }}", 1)
+            workflow_path.write_text("matrix.targets_csv }}".join(nightly_miswired))
+            errors = check_fuzz_targets(root)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("nightly-fuzz-corpus must pass matrix.target", errors[0])
+
+            workflow_path.write_text(workflow.replace("[one, two]", "[one]").replace("for target in one two;", "for target in one;"))
+            errors = check_fuzz_targets(root)
+            self.assertEqual(len(errors), 2, errors)
+            self.assertIn("nightly matrix", errors[0])
+            self.assertIn("staged binaries", errors[1])
 
     def test_s3_runner_rejects_unbounded_failure_locals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
