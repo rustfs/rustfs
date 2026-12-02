@@ -179,6 +179,7 @@ fn readiness_pending_dependency(stage: rustfs_common::SystemStage) -> &'static s
 
 fn service_not_ready_response(stage: rustfs_common::SystemStage) -> Response<BoxBody> {
     let pending = readiness_pending_dependency(stage);
+    rustfs_io_metrics::s3_http_metrics::record_s3_http_503_response("ServiceUnavailable", "readiness_pending");
     let body: BoxBody = Full::new(Bytes::from(format!("Service not ready: waiting for {pending}")))
         .map_err(|never| match never {})
         .boxed_unsync();
@@ -197,6 +198,10 @@ fn service_not_ready_response(stage: rustfs_common::SystemStage) -> Response<Box
     response
         .headers_mut()
         .insert(READINESS_PENDING_HEADER, HeaderValue::from_static(pending));
+    response.headers_mut().insert(
+        http::HeaderName::from_static("x-rustfs-503-subcause"),
+        HeaderValue::from_static("readiness_pending"),
+    );
     response
 }
 
@@ -2539,7 +2544,10 @@ mod tests {
 
     #[tokio::test]
     async fn service_not_ready_response_preserves_observable_contract() {
-        let response = service_not_ready_response(rustfs_common::SystemStage::Booting);
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let response =
+            metrics::with_local_recorder(&recorder, || service_not_ready_response(rustfs_common::SystemStage::Booting));
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
@@ -2569,6 +2577,33 @@ mod tests {
                 .get(READINESS_PENDING_HEADER)
                 .and_then(|value| value.to_str().ok()),
             Some("storage_quorum")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-rustfs-503-subcause")
+                .and_then(|value| value.to_str().ok()),
+            Some("readiness_pending")
+        );
+        let counted = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find_map(|(composite, _, _, value)| {
+                (composite.key().name() == "rustfs_s3_503_responses_total"
+                    && composite
+                        .key()
+                        .labels()
+                        .any(|label| label.key() == "code" && label.value() == "ServiceUnavailable")
+                    && composite
+                        .key()
+                        .labels()
+                        .any(|label| label.key() == "subcause" && label.value() == "readiness_pending"))
+                .then_some(value)
+            });
+        assert!(
+            matches!(counted, Some(DebugValue::Counter(1))),
+            "service_not_ready_response must increment rustfs_s3_503_responses_total once"
         );
         let body = match response.into_body().collect().await {
             Ok(body) => body.to_bytes(),

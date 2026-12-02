@@ -71,15 +71,15 @@ const _: () = assert!(DEFAULT_INTERNODE_RPC_TCP_NODELAY);
 /// unary responses such as `ReadMultiple` and `BatchReadVersion`. Set to 0 to use the
 /// `tonic`/`hyper` default. Defaults to 1MiB.
 pub const ENV_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE: &str = "RUSTFS_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE";
-pub const DEFAULT_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE: u32 = 1024 * 1024;
+pub const DEFAULT_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
 
 /// HTTP/2 initial connection window size (bytes) for internode gRPC client channels.
 ///
 /// Should be >= the stream window so multiple concurrent streams are not starved by the
 /// connection-level flow-control window. Set to 0 to fall back to the library default.
-/// Defaults to 2MiB.
+/// Defaults to 16MiB.
 pub const ENV_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE: &str = "RUSTFS_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE";
-pub const DEFAULT_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
+pub const DEFAULT_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
 
 // Compile-time invariant: the connection-level window must be >= the per-stream window, or
 // concurrent streams would be starved by the connection-level flow-control budget.
@@ -284,23 +284,23 @@ pub const DEFAULT_INTERNODE_IDEMPOTENT_READ_RETRIES: usize = 1;
 
 /// Enable control/bulk internode gRPC channel isolation.
 ///
-/// Defaults to `false`: this touches lock-RPC transport routing (consistency-sensitive), so it
-/// is opt-in and validated against a baseline before rollout. When `false`, bulk RPCs reuse the
-/// control channel exactly as before, so the switch is a single-env rollback.
+/// Defaults to `true` so bulk `ReadAll`/`WriteAll`/`ReadMultiple`/`BatchReadVersion` transfers
+/// use dedicated bulk HTTP/2 channels instead of head-of-line blocking latency-sensitive
+/// `Lock`/`UnLock`/`Refresh`/`DiskInfo` control RPCs under high concurrency. Set
+/// `RUSTFS_INTERNODE_CHANNEL_ISOLATION=false` for single-env rollback to legacy shared-channel behavior.
 pub const ENV_INTERNODE_CHANNEL_ISOLATION: &str = "RUSTFS_INTERNODE_CHANNEL_ISOLATION";
-pub const DEFAULT_INTERNODE_CHANNEL_ISOLATION: bool = false;
+pub const DEFAULT_INTERNODE_CHANNEL_ISOLATION: bool = true;
 
-// Compile-time invariant: isolation is opt-in so the default build behaves exactly as before P1.
-const _: () = assert!(!DEFAULT_INTERNODE_CHANNEL_ISOLATION);
+// Compile-time invariant: channel isolation defaults on so bulk data RPCs cannot starve lock/quorum RPCs.
+const _: () = assert!(DEFAULT_INTERNODE_CHANNEL_ISOLATION);
 
 /// Number of bulk channels maintained per peer when channel isolation is enabled.
 ///
 /// A tonic `Channel` is a single TCP/HTTP2 connection; multiple bulk channels are round-robined
-/// to relieve the single-connection throughput ceiling for large transfers. Kept small (default
-/// 2) to avoid a connection storm; clamped to at least 1. Set to 1 to isolate bulk onto a single
-/// dedicated connection (still separate from control).
+/// to relieve the single-connection throughput ceiling for large transfers. Defaults to 4 (matching
+/// typical 4-drive-per-node stripes); clamped to at least 1.
 pub const ENV_INTERNODE_BULK_CHANNELS: &str = "RUSTFS_INTERNODE_BULK_CHANNELS";
-pub const DEFAULT_INTERNODE_BULK_CHANNELS: usize = 2;
+pub const DEFAULT_INTERNODE_BULK_CHANNELS: usize = 4;
 
 /// Optional receive-window overrides for isolated bulk channels. When unset, inherit the
 /// corresponding `RUSTFS_INTERNODE_RPC_HTTP2_*` setting. Zero selects the library default.
@@ -310,7 +310,7 @@ pub const ENV_INTERNODE_BULK_HTTP2_CONN_WINDOW_SIZE: &str = "RUSTFS_INTERNODE_BU
 /// Transport admission and pending-buffer limits for isolated bulk channels. These limits
 /// apply to the tonic service; complete unary bodies are observed separately by RPC metrics.
 pub const ENV_INTERNODE_BULK_CONCURRENCY_LIMIT: &str = "RUSTFS_INTERNODE_BULK_CONCURRENCY_LIMIT";
-pub const DEFAULT_INTERNODE_BULK_CONCURRENCY_LIMIT: usize = 64;
+pub const DEFAULT_INTERNODE_BULK_CONCURRENCY_LIMIT: usize = 128;
 pub const ENV_INTERNODE_BULK_BUFFER_SIZE: &str = "RUSTFS_INTERNODE_BULK_BUFFER_SIZE";
 pub const DEFAULT_INTERNODE_BULK_BUFFER_SIZE: usize = 1024;
 
@@ -501,8 +501,8 @@ mod tests {
 
     #[test]
     fn internode_rpc_channel_tuning_defaults() {
-        assert_eq!(DEFAULT_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE, 1024 * 1024);
-        assert_eq!(DEFAULT_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE, 2 * 1024 * 1024);
+        assert_eq!(DEFAULT_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE, 4 * 1024 * 1024);
+        assert_eq!(DEFAULT_INTERNODE_RPC_HTTP2_CONN_WINDOW_SIZE, 16 * 1024 * 1024);
         // The nodelay-on and connection-window >= stream-window invariants are enforced at
         // compile time next to the constant definitions.
     }
@@ -525,8 +525,8 @@ mod tests {
 
     #[test]
     fn internode_channel_isolation_defaults_and_env_names() {
-        // The isolation-off default is asserted at compile time next to the constant definition.
-        assert_eq!(DEFAULT_INTERNODE_BULK_CHANNELS, 2);
+        // The isolation-on default is asserted at compile time next to the constant definition.
+        assert_eq!(DEFAULT_INTERNODE_BULK_CHANNELS, 4);
         assert_eq!(DEFAULT_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT, 0);
         assert_eq!(DEFAULT_INTERNODE_BULK_BODY_WAIT_TIMEOUT_MS, 1_000);
         assert_eq!(ENV_INTERNODE_CHANNEL_ISOLATION, "RUSTFS_INTERNODE_CHANNEL_ISOLATION");

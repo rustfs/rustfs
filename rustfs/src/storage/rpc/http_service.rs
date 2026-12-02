@@ -315,27 +315,52 @@ macro_rules! log_internode_rpc_response_failure {
 }
 
 macro_rules! log_internode_put_file_stage_failure {
-    ($stage:expr, $query:expr, $err:expr) => {
-        error!(
-            event = EVENT_RPC_REQUEST_FAILED,
-            component = LOG_COMPONENT_INTERNODE_RPC,
-            subsystem = LOG_SUBSYSTEM_FILE_TRANSFER,
-            operation = INTERNODE_OPERATION_PUT_FILE_STREAM,
-            result = "failed",
-            status_code = StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-            rpc_path = PUT_FILE_STREAM_PATH,
-            method = %Method::PUT,
-            reason = "put_file_stage_failed",
-            stage = $stage,
-            disk = %$query.disk,
-            volume = %$query.volume,
-            path = %$query.path,
-            append = $query.append,
-            size = $query.size,
-            error = %$err,
-            "internode rpc request failed"
-        );
-    };
+    ($stage:expr, $query:expr, $err:expr) => {{
+        let err_ref: &(dyn std::error::Error + 'static) = $err;
+        let status = classify_put_file_stage_status($stage, err_ref);
+        if status == StatusCode::BAD_REQUEST {
+            tracing::debug!(
+                event = EVENT_RPC_REQUEST_FAILED,
+                component = LOG_COMPONENT_INTERNODE_RPC,
+                subsystem = LOG_SUBSYSTEM_FILE_TRANSFER,
+                operation = INTERNODE_OPERATION_PUT_FILE_STREAM,
+                result = "aborted_by_sender",
+                status_code = status.as_u16(),
+                rpc_path = PUT_FILE_STREAM_PATH,
+                method = %Method::PUT,
+                reason = "put_file_body_aborted",
+                stage = $stage,
+                disk = %$query.disk,
+                volume = %$query.volume,
+                path = %$query.path,
+                append = $query.append,
+                size = $query.size,
+                error = %err_ref,
+                "internode put_file stream aborted by sender"
+            );
+        } else {
+            error!(
+                event = EVENT_RPC_REQUEST_FAILED,
+                component = LOG_COMPONENT_INTERNODE_RPC,
+                subsystem = LOG_SUBSYSTEM_FILE_TRANSFER,
+                operation = INTERNODE_OPERATION_PUT_FILE_STREAM,
+                result = "failed",
+                status_code = status.as_u16(),
+                rpc_path = PUT_FILE_STREAM_PATH,
+                method = %Method::PUT,
+                reason = "put_file_stage_failed",
+                stage = $stage,
+                disk = %$query.disk,
+                volume = %$query.volume,
+                path = %$query.path,
+                append = $query.append,
+                size = $query.size,
+                error = %err_ref,
+                "internode rpc request failed"
+            );
+        }
+        status
+    }};
 }
 
 /// Answers the internode rpc paths itself and hands every other request to
@@ -2110,7 +2135,7 @@ where
                         cleanup.downcast_ref::<DiskError>(),
                         Some(DiskError::FileNotFound | DiskError::VolumeNotFound)
                     ) {
-                        log_internode_put_file_stage_failure!("cleanup_staging", query, cleanup);
+                        let _ = log_internode_put_file_stage_failure!("cleanup_staging", query, cleanup.as_ref());
                     }
                     return Err((stage, primary));
                 }
@@ -2223,8 +2248,8 @@ async fn handle_put_file(req: Request<Incoming>, require_auth: bool) -> Response
             Ok(copied) => copied,
             Err((stage, e)) => {
                 let message = put_file_stage_error_message(stage, &query, e.as_ref());
-                log_internode_put_file_stage_failure!(stage, query, e);
-                return response_with_status(StatusCode::INTERNAL_SERVER_ERROR, message);
+                let status = log_internode_put_file_stage_failure!(stage, query, e.as_ref());
+                return response_with_status(status, message);
             }
         };
         record_put_file_metrics(copied);
@@ -2239,8 +2264,8 @@ async fn handle_put_file(req: Request<Incoming>, require_auth: bool) -> Response
             Ok(file) => file,
             Err(e) => {
                 let message = put_file_stage_error_message("append", &query, &e);
-                log_internode_put_file_stage_failure!("append", query, e);
-                return response_with_status(StatusCode::INTERNAL_SERVER_ERROR, message);
+                let status = log_internode_put_file_stage_failure!("append", query, &e);
+                return response_with_status(status, message);
             }
         }
     } else {
@@ -2248,8 +2273,8 @@ async fn handle_put_file(req: Request<Incoming>, require_auth: bool) -> Response
             Ok(file) => file,
             Err(e) => {
                 let message = put_file_stage_error_message("create", &query, &e);
-                log_internode_put_file_stage_failure!("create", query, e);
-                return response_with_status(StatusCode::INTERNAL_SERVER_ERROR, message);
+                let status = log_internode_put_file_stage_failure!("create", query, &e);
+                return response_with_status(status, message);
             }
         }
     };
@@ -2260,8 +2285,8 @@ async fn handle_put_file(req: Request<Incoming>, require_auth: bool) -> Response
             Ok(copied) => copied,
             Err(e) => {
                 let message = put_file_stage_error_message("write_body", &query, &e);
-                log_internode_put_file_stage_failure!("write_body", query, e);
-                return response_with_status(StatusCode::INTERNAL_SERVER_ERROR, message);
+                let status = log_internode_put_file_stage_failure!("write_body", query, &e);
+                return response_with_status(status, message);
             }
         };
 
@@ -2273,14 +2298,14 @@ async fn handle_put_file(req: Request<Incoming>, require_auth: bool) -> Response
             format!("body size mismatch: expected {} bytes, received {copied}", query.size),
         );
         let message = put_file_stage_error_message("verify_size", &query, &err);
-        log_internode_put_file_stage_failure!("verify_size", query, err);
-        return response_with_status(StatusCode::INTERNAL_SERVER_ERROR, message);
+        let status = log_internode_put_file_stage_failure!("verify_size", query, &err);
+        return response_with_status(status, message);
     }
 
     if let Err(e) = file.flush().await {
         let message = put_file_stage_error_message("flush", &query, &e);
-        log_internode_put_file_stage_failure!("flush", query, e);
-        return response_with_status(StatusCode::INTERNAL_SERVER_ERROR, message);
+        let status = log_internode_put_file_stage_failure!("flush", query, &e);
+        return response_with_status(status, message);
     }
 
     empty_ok()
@@ -2503,6 +2528,49 @@ fn internode_rpc_subsystem(operation: Option<&'static str>) -> &'static str {
 /// a byte-count mismatch means the body was truncated and must not be acknowledged.
 fn put_body_size_mismatch(query: &PutFileQuery, copied: u64) -> bool {
     !query.append && query.size > 0 && copied != u64::try_from(query.size).unwrap_or(u64::MAX)
+}
+
+fn classify_put_file_stage_status(stage: &str, err: &(dyn std::error::Error + 'static)) -> StatusCode {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(cause) = current {
+        if let Some(disk_err) = cause.downcast_ref::<DiskError>()
+            && matches!(
+                disk_err,
+                DiskError::Timeout
+                    | DiskError::FaultyDisk
+                    | DiskError::FaultyRemoteDisk
+                    | DiskError::DiskNotFound
+                    | DiskError::DiskFull
+                    | DiskError::TooManyOpenFiles
+                    | DiskError::DiskOngoingReq
+            )
+        {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        if matches!(stage, "write_body" | "verify_size") {
+            if let Some(io_err) = cause.downcast_ref::<io::Error>()
+                && matches!(
+                    io_err.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionAborted
+                )
+            {
+                return StatusCode::BAD_REQUEST;
+            }
+            if let Some(hyper_err) = cause.downcast_ref::<hyper::Error>()
+                && (hyper_err.is_body_write_aborted()
+                    || hyper_err.is_incomplete_message()
+                    || hyper_err.is_closed()
+                    || hyper_err.is_canceled())
+            {
+                return StatusCode::BAD_REQUEST;
+            }
+        }
+        current = cause.source();
+    }
+    StatusCode::INTERNAL_SERVER_ERROR
 }
 
 fn put_file_stage_error_message(stage: &str, query: &PutFileQuery, err: &dyn std::fmt::Display) -> String {
