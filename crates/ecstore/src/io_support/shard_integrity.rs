@@ -722,69 +722,74 @@ impl PartProofReader {
         if self.sources.is_empty() {
             return Err(corrupt());
         }
-        let read = |index: usize, mut window: Option<ProofWindow>| async move {
+        let read = |index: usize, window: Option<ProofWindow>| async move {
             let (disk, path) = &self.sources[index];
             tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let open = async |end: u32, bytes: &mut [u8]| {
+                    let count = usize::try_from(end - stripe).map_err(|_| corrupt())?;
+                    let length = size.checked_mul(count).ok_or_else(corrupt)?;
+                    #[cfg(test)]
+                    crate::set_disk::disk_call_counters::record_proof_stream_open(path, index);
+                    let reader = disk
+                        .read_file_stream(&self.volume, path, offset, length)
+                        .await
+                        .map_err(crate::disk::error::terminal_read_error_to_io)?;
+                    let mut reader = if count > 1 && disk.is_local() {
+                        Box::new(tokio::io::BufReader::with_capacity(length, reader)) as FileReader
+                    } else {
+                        reader
+                    };
+                    reader.read_exact(bytes).await?;
+                    io::Result::Ok(reader)
+                };
                 let mut bytes = vec![0; size];
-                let mut end = window.as_ref().map_or(end, |window| window.end);
-                let mut retry_exact = window.is_some() || end > stripe + 1;
-                let reader = loop {
-                    let result = async {
-                        let mut reader = if let Some(window) = window.take() {
-                            window.reader
-                        } else {
-                            let count = usize::try_from(end - stripe).map_err(|_| corrupt())?;
-                            let length = size.checked_mul(count).ok_or_else(corrupt)?;
-                            #[cfg(test)]
-                            crate::set_disk::disk_call_counters::record_proof_stream_open(path, index);
-                            let reader = disk
-                                .read_file_stream(&self.volume, path, offset, length)
-                                .await
-                                .map_err(io::Error::other)?;
-                            if count > 1 && disk.is_local() {
-                                Box::new(tokio::io::BufReader::with_capacity(length, reader)) as FileReader
-                            } else {
-                                reader
-                            }
-                        };
-                        reader.read_exact(&mut bytes).await?;
-                        io::Result::Ok(reader)
+                let next = stripe + 1;
+                let continued = window.is_some();
+                let (end, result) = if let Some(mut window) = window {
+                    let result = window.reader.read_exact(&mut bytes).await.map(|_| window.reader);
+                    (window.end, result)
+                } else {
+                    (end, open(end, &mut bytes).await)
+                };
+                let (end, reader) = match result {
+                    Ok(reader) => (end, reader),
+                    // A truncated window or broken continuation can leave the
+                    // current record readable through a fresh exact request.
+                    Err(error)
+                        if (continued || end > next)
+                            && !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
+                    {
+                        (next, open(next, &mut bytes).await?)
                     }
-                    .await;
-                    match result {
-                        Ok(reader) => break reader,
-                        // A truncated suffix must not hide an intact requested record.
-                        Err(_) if retry_exact => {
-                            retry_exact = false;
-                            end = stripe + 1;
-                        }
-                        Err(error) => return Err(error),
-                    }
+                    Err(error) => return Err(error),
                 };
                 self.part.verify_record(stripe, &bytes).map_err(|_| corrupt())?;
-                let next = stripe + 1;
                 let window = (next < end).then_some(ProofWindow { next, end, reader });
                 io::Result::Ok((index, Bytes::from(bytes), window))
             })
             .await
+            .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?
         };
-        let mut pending = FuturesUnordered::new();
-        pending.push(read(preferred, window));
-        tokio::select! {
-            result = pending.next() => {
-                if let Some(Ok(Ok(record))) = result {
-                    return Ok(record);
+        let primary = read(preferred, window);
+        tokio::pin!(primary);
+        let mut primary_pending = match tokio::time::timeout(std::time::Duration::from_millis(50), primary.as_mut()).await {
+            Ok(Ok(record)) => return Ok(record),
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        let mut replicas: FuturesUnordered<_> = (0..self.sources.len())
+            .filter(|&index| index != preferred)
+            .map(|index| read(index, None))
+            .collect();
+        while primary_pending || !replicas.is_empty() {
+            let result = tokio::select! {
+                result = &mut primary, if primary_pending => {
+                    primary_pending = false;
+                    result
                 }
-            }
-            () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
-        }
-        pending.extend(
-            (0..self.sources.len())
-                .filter(|&index| index != preferred)
-                .map(|index| read(index, None)),
-        );
-        while let Some(result) = pending.next().await {
-            if let Ok(Ok(record)) = result {
+                Some(result) = replicas.next() => result,
+            };
+            if let Ok(record) = result {
                 return Ok(record);
             }
         }
@@ -1298,6 +1303,54 @@ mod tests {
         assert!(proof.cached.lock().await.window.is_none(), "the range ends inside the part");
         assert!(proof.record(19).await.is_err(), "the request must not fetch a stripe outside its range");
         assert_eq!(calls.total(disk_call_counters::KIND_PROOF_STREAM_OPEN), 2, "17 stripes need two streams");
+        drop(calls);
+
+        let (mut stalled_writer, stalled_reader) = tokio::io::duplex(64);
+        let hedged = PartProofReader {
+            part: part.clone(),
+            sources: sources.clone(),
+            volume: volume.to_owned(),
+            inline: None,
+            read_end: None,
+            cached: Mutex::new(ProofCache {
+                window: Some(ProofWindow {
+                    next: 2,
+                    end: 18,
+                    reader: Box::new(stalled_reader),
+                }),
+                ..Default::default()
+            }),
+        };
+        hedged
+            .verify(2, 0, b"abcdefgh")
+            .await
+            .expect("a healthy replica must replace a stalled continuation");
+        assert_eq!(hedged.cached.lock().await.preferred, 1);
+        assert_eq!(
+            stalled_writer
+                .write_u8(0)
+                .await
+                .expect_err("the losing continuation must be dropped")
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        let missing_path = "missing-part.integrity";
+        let missing = PartProofReader {
+            part: part.clone(),
+            sources: vec![(sources[0].0.clone(), missing_path.to_owned())],
+            volume: volume.to_owned(),
+            inline: None,
+            read_end: None,
+            cached: Mutex::new(ProofCache::default()),
+        };
+        let calls = disk_call_counters::observe(missing_path);
+        assert!(missing.record(2).await.is_err(), "a missing sidecar cannot authenticate the record");
+        assert_eq!(
+            calls.total(disk_call_counters::KIND_PROOF_STREAM_OPEN),
+            1,
+            "a shorter read cannot open a missing file"
+        );
         drop(calls);
 
         let short_end = part.record_offset(4).expect("end of shortened index");
