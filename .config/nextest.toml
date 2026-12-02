@@ -215,10 +215,11 @@ setup = 'lifecycle-large-stack'
 filter = 'package(rustfs) & (test(=app::object::get::tests::conditional_get_304_uses_metadata_without_decoding_damaged_data) | test(=app::delete_objects_stat_gating_test::batch_delete_can_purge_an_explicit_delete_marker_version))'
 setup = 'ecstore-large-stack'
 
-# These gateway fixtures overflowed the default Linux test-thread stack
-# (SIGABRT: "has overflowed its stack") on workspace run 46896004124.
+# This object-lock fixture still runs on the default Linux test thread and
+# overflowed it (SIGABRT: "has overflowed its stack") on workspace run 46896004124.
+# The snowball and typed-admin fixtures from that run now start their own 8 MiB threads.
 [[profile.default.scripts]]
-filter = 'package(rustfs) & test(/^(server::gateway_stack::object_lock_tests::object_lock_round_trips_the_default_retention|server::gateway_stack::snowball_tests::snowball_extract_preserves_sha256_failure_after_sniffing|server::gateway_stack::tests::control_plane::typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned_object_lambda)$/)'
+filter = 'package(rustfs) & test(=server::gateway_stack::object_lock_tests::object_lock_round_trips_the_default_retention)'
 setup = 'ecstore-large-stack'
 
 # These heal fixtures compose deep real-store recovery futures that can
@@ -612,10 +613,11 @@ setup = 'lifecycle-large-stack'
 filter = 'package(rustfs) & (test(=app::object::get::tests::conditional_get_304_uses_metadata_without_decoding_damaged_data) | test(=app::delete_objects_stat_gating_test::batch_delete_can_purge_an_explicit_delete_marker_version))'
 setup = 'ecstore-large-stack'
 
-# These gateway fixtures overflowed the default Linux test-thread stack
-# (SIGABRT: "has overflowed its stack") on workspace run 46896004124.
+# This object-lock fixture still runs on the default Linux test thread and
+# overflowed it (SIGABRT: "has overflowed its stack") on workspace run 46896004124.
+# The snowball and typed-admin fixtures from that run now start their own 8 MiB threads.
 [[profile.ci.scripts]]
-filter = 'package(rustfs) & test(/^(server::gateway_stack::object_lock_tests::object_lock_round_trips_the_default_retention|server::gateway_stack::snowball_tests::snowball_extract_preserves_sha256_failure_after_sniffing|server::gateway_stack::tests::control_plane::typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned_object_lambda)$/)'
+filter = 'package(rustfs) & test(=server::gateway_stack::object_lock_tests::object_lock_round_trips_the_default_retention)'
 setup = 'ecstore-large-stack'
 
 # These heal fixtures compose deep real-store recovery futures that can
