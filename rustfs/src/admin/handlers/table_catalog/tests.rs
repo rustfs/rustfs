@@ -13743,7 +13743,7 @@ async fn issue_9632_noop_delete_commits_succeed_and_preserve_live_files() {
 }
 
 #[tokio::test]
-async fn publishing_a_new_root_delete_preserves_existing_branch_heads() {
+async fn publishing_new_snapshot_histories_preserves_existing_branch_heads() {
     let backend = TestTableCatalogObjectBackend::content_addressed();
     let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
     let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
@@ -13768,24 +13768,68 @@ async fn publishing_a_new_root_delete_preserves_existing_branch_heads() {
         .await
     };
     let publish = |branch: &str, id: i64| serde_json::json!({"action": "set-snapshot-ref", "ref-name": branch, "type": "branch", "snapshot-id": id});
+    let tag = |name: &str, id: i64| serde_json::json!({"action": "set-snapshot-ref", "ref-name": name, "type": "tag", "snapshot-id": id});
     let append = serde_json::json!({"action": "add-snapshot", "snapshot": {
         "snapshot-id": 10, "sequence-number": 1, "timestamp-ms": 1000,
         "manifest-list": list, "summary": {"operation": "append"}
     }});
-    let populated = commit(vec![append, publish("main", 10), publish("audit", 10)]).await.unwrap();
-    let root_delete = serde_json::json!({"action": "add-snapshot", "snapshot": {
-        "snapshot-id": 11, "sequence-number": 2, "timestamp-ms": 2000,
-        "manifest-list": empty_list, "summary": {"operation": "delete"}
+    let populated = commit(vec![append, publish("main", 10), publish("audit", 10), tag("release", 10)])
+        .await
+        .unwrap();
+    let root = |operation: &str| {
+        serde_json::json!({"action": "add-snapshot", "snapshot": {
+            "snapshot-id": 11, "sequence-number": 2, "timestamp-ms": 2000,
+            "manifest-list": empty_list, "summary": {"operation": operation}
+        }})
+    };
+    let child_list = format!("{location}/metadata/snap-12.avro");
+    seed_test_manifest_list(&backend, "warehouse", &child_list, &[], 3, 12).await;
+    let child = serde_json::json!({"action": "add-snapshot", "snapshot": {
+        "snapshot-id": 12, "parent-snapshot-id": 11, "sequence-number": 3, "timestamp-ms": 3000,
+        "manifest-list": child_list, "summary": {"operation": "append"}
     }});
-    for branch in ["main", "audit"] {
-        let error = commit(vec![root_delete.clone(), publish(branch, 11)]).await.unwrap_err();
-        assert_eq!(
-            error.message(),
-            Some("new delete snapshot on an existing branch requires a parent snapshot"),
-            "{branch}: {error:?}"
-        );
+    let third_list = format!("{location}/metadata/snap-13.avro");
+    seed_test_manifest_list(&backend, "warehouse", &third_list, &[], 4, 13).await;
+    let third_root = serde_json::json!({"action": "add-snapshot", "snapshot": {
+        "snapshot-id": 13, "sequence-number": 4, "timestamp-ms": 4000,
+        "manifest-list": third_list, "summary": {"operation": "delete"}
+    }});
+    let mut grandchild = third_root.clone();
+    grandchild["snapshot"]["parent-snapshot-id"] = serde_json::json!(12);
+    let reject = async |updates| {
+        let error = commit(updates).await.unwrap_err();
         assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(error.message(), Some("cannot publish a new snapshot history over an existing branch"));
+    };
+    for branch in ["main", "audit"] {
+        for operation in ["append", "overwrite", "replace", "delete"] {
+            reject(vec![root(operation), publish(branch, 11)]).await;
+            reject(vec![root(operation), child.clone(), publish(branch, 12)]).await;
+        }
     }
+    reject(vec![root("delete"), publish("release", 11)]).await;
+    reject(vec![root("overwrite"), tag("audit", 11)]).await;
+    reject(vec![
+        root("overwrite"),
+        publish("new-branch", 11),
+        child.clone(),
+        grandchild,
+        publish("audit", 13),
+    ])
+    .await;
+    reject(vec![
+        root("append"),
+        publish("new-branch", 11),
+        third_root.clone(),
+        publish("new-branch", 13),
+    ])
+    .await;
+    reject(vec![
+        serde_json::json!({"action": "remove-snapshots", "snapshot-ids": [10]}),
+        root("append"),
+        publish("main", 11),
+    ])
+    .await;
     let entry = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
     assert_eq!(entry.version_token, populated.version_token);
     assert_eq!(
@@ -13802,18 +13846,22 @@ async fn publishing_a_new_root_delete_preserves_existing_branch_heads() {
         .unwrap();
     assert!(live.data_files.contains_key(&data_file));
 
-    let staged = commit(vec![root_delete]).await.unwrap();
-    assert_eq!(staged.metadata["current-snapshot-id"], 10);
-    let branch_list = format!("{location}/metadata/snap-12.avro");
-    seed_test_manifest_list(&backend, "warehouse", &branch_list, &[], 3, 12).await;
-    let root_on_new_branch = serde_json::json!({"action": "add-snapshot", "snapshot": {
-        "snapshot-id": 12, "sequence-number": 3, "timestamp-ms": 3000,
-        "manifest-list": branch_list, "summary": {"operation": "delete"}
-    }});
-    let branched = commit(vec![root_on_new_branch, publish("new-branch", 12)]).await.unwrap();
+    let branched = commit(vec![
+        root("overwrite"),
+        tag("release-next", 11),
+        publish("new-branch", 11),
+        child,
+        publish("new-branch", 12),
+    ])
+    .await
+    .unwrap();
     assert_eq!(branched.metadata["refs"]["new-branch"]["snapshot-id"], 12);
-    let moved = commit(vec![publish("audit", 11)]).await.unwrap();
-    assert_eq!(moved.metadata["refs"]["audit"]["snapshot-id"], 11);
+    assert_eq!(branched.metadata["current-snapshot-id"], 10);
+
+    let staged = commit(vec![third_root]).await.unwrap();
+    assert_eq!(staged.metadata["current-snapshot-id"], 10);
+    let moved = commit(vec![publish("audit", 13)]).await.unwrap();
+    assert_eq!(moved.metadata["refs"]["audit"]["snapshot-id"], 13);
     assert_eq!(moved.metadata["current-snapshot-id"], 10);
 }
 
@@ -15825,17 +15873,22 @@ fn root_delete_publication_respects_an_implicit_main_branch() {
         ]
     });
     let publish = serde_json::json!({"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 11, "type": "branch"});
-    let added = BTreeSet::from([11]);
+    let mut roots = SnapshotCommitRoots::new(&metadata);
+    roots.add(11, None);
     let requirement = serde_json::json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 10});
     validate_table_commit_requirements(&metadata, &[requirement]).unwrap();
-    let error = apply_set_snapshot_ref_update(&mut metadata, &publish, &added, 100).unwrap_err();
+    let error = apply_set_snapshot_ref_update(&mut metadata, &publish, &mut roots, 100).unwrap_err();
     assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
     assert_eq!(metadata["current-snapshot-id"], 10);
 
-    apply_remove_snapshot_ref_update(&mut metadata, &serde_json::json!({"action": "remove-snapshot-ref", "ref-name": "main"}))
-        .unwrap();
+    apply_remove_snapshot_ref_update(
+        &mut metadata,
+        &serde_json::json!({"action": "remove-snapshot-ref", "ref-name": "main"}),
+        &mut roots,
+    )
+    .unwrap();
     assert_eq!(metadata["current-snapshot-id"], -1);
-    apply_set_snapshot_ref_update(&mut metadata, &publish, &added, 100).unwrap();
+    apply_set_snapshot_ref_update(&mut metadata, &publish, &mut roots, 100).unwrap();
     assert_eq!(metadata["current-snapshot-id"], 11);
 }
 

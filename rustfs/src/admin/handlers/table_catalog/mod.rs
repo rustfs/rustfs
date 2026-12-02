@@ -4382,7 +4382,7 @@ fn apply_table_updates_at(
     let mut last_added_schema_id = None;
     let mut last_added_spec_id = None;
     let mut last_added_sort_order_id = None;
-    let mut added_snapshot_ids = BTreeSet::new();
+    let mut snapshot_roots = SnapshotCommitRoots::new(&metadata);
 
     for update in updates {
         let action = update
@@ -4416,13 +4416,14 @@ fn apply_table_updates_at(
                 apply_set_default_sort_order_update(&mut metadata, update, last_added_sort_order_id)?;
             }
             "add-snapshot" => {
-                added_snapshot_ids.insert(apply_add_snapshot_update(&mut metadata, update)?);
+                let id = apply_add_snapshot_update(&mut metadata, update)?;
+                snapshot_roots.add(id, update["snapshot"]["parent-snapshot-id"].as_i64());
             }
             "set-snapshot-ref" => {
-                apply_set_snapshot_ref_update(&mut metadata, update, &added_snapshot_ids, commit_timestamp_ms)?;
+                apply_set_snapshot_ref_update(&mut metadata, update, &mut snapshot_roots, commit_timestamp_ms)?;
             }
             "remove-snapshots" => apply_remove_snapshots_update(&mut metadata, update)?,
-            "remove-snapshot-ref" => apply_remove_snapshot_ref_update(&mut metadata, update)?,
+            "remove-snapshot-ref" => apply_remove_snapshot_ref_update(&mut metadata, update, &mut snapshot_roots)?,
             "set-location" => apply_set_location_update(&mut metadata, update)?,
             "set-properties" => apply_set_properties_update(&mut metadata, update)?,
             "remove-properties" => apply_remove_properties_update(&mut metadata, update)?,
@@ -4463,7 +4464,7 @@ fn apply_table_updates_at(
         }
     }
 
-    prune_intermediate_snapshot_log_entries(&mut metadata, &added_snapshot_ids)?;
+    prune_intermediate_snapshot_log_entries(&mut metadata, &snapshot_roots)?;
 
     if metadata.get("format-version").is_some() {
         crate::table_catalog::synchronize_table_metadata_version_fields(&mut metadata).map_err(catalog_store_error)?;
@@ -4481,8 +4482,8 @@ fn apply_table_updates_at(
     Ok(metadata)
 }
 
-fn prune_intermediate_snapshot_log_entries(metadata: &mut serde_json::Value, added_snapshot_ids: &BTreeSet<i64>) -> S3Result<()> {
-    if added_snapshot_ids.is_empty() {
+fn prune_intermediate_snapshot_log_entries(metadata: &mut serde_json::Value, roots: &SnapshotCommitRoots) -> S3Result<()> {
+    if roots.by_snapshot.is_empty() {
         return Ok(());
     }
     let current_snapshot_id = metadata.get("current-snapshot-id").and_then(serde_json::Value::as_i64);
@@ -4497,7 +4498,7 @@ fn prune_intermediate_snapshot_log_entries(metadata: &mut serde_json::Value, add
         entry
             .get("snapshot-id")
             .and_then(serde_json::Value::as_i64)
-            .is_none_or(|snapshot_id| !added_snapshot_ids.contains(&snapshot_id) || Some(snapshot_id) == current_snapshot_id)
+            .is_none_or(|snapshot_id| !roots.by_snapshot.contains_key(&snapshot_id) || Some(snapshot_id) == current_snapshot_id)
     });
     Ok(())
 }
@@ -5755,10 +5756,60 @@ fn table_commit_object_key(
     Ok(object_key)
 }
 
+struct SnapshotCommitRoots {
+    // None denotes history anchored in metadata from before this commit.
+    by_snapshot: BTreeMap<i64, Option<i64>>,
+    by_branch: BTreeMap<String, Option<i64>>,
+}
+
+impl SnapshotCommitRoots {
+    fn new(metadata: &serde_json::Value) -> Self {
+        let mut by_branch: BTreeMap<_, _> = metadata["refs"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, reference)| reference["type"] == "branch")
+            .map(|(name, _)| (name.clone(), None))
+            .collect();
+        if crate::table_catalog::table_snapshot_ref_id(metadata, "main").is_some() {
+            by_branch.insert("main".to_owned(), None);
+        }
+        Self {
+            by_snapshot: BTreeMap::new(),
+            by_branch,
+        }
+    }
+
+    fn add(&mut self, id: i64, parent: Option<i64>) {
+        let root = match parent {
+            Some(parent) => self.by_snapshot.get(&parent).copied().flatten(),
+            None => Some(id),
+        };
+        self.by_snapshot.insert(id, root);
+    }
+
+    fn set_ref(&mut self, metadata: &serde_json::Value, name: &str, is_branch: bool, id: i64) -> S3Result<()> {
+        let root = self.by_snapshot.get(&id).copied().flatten();
+        let current = self.by_branch.get(name).copied().or_else(|| {
+            // Setting a branch can also replace an existing tag.
+            crate::table_catalog::table_snapshot_ref_id(metadata, name)
+                .filter(|_| is_branch)
+                .map(|id| self.by_snapshot.get(&id).copied().flatten())
+        });
+        if root.is_some() && current.is_some_and(|previous| previous != root) {
+            return Err(s3_error!(InvalidRequest, "cannot publish a new snapshot history over an existing branch"));
+        }
+        if is_branch || current.is_some() {
+            self.by_branch.insert(name.to_owned(), root);
+        }
+        Ok(())
+    }
+}
+
 fn apply_set_snapshot_ref_update(
     metadata: &mut serde_json::Value,
     update: &serde_json::Value,
-    added_snapshot_ids: &BTreeSet<i64>,
+    roots: &mut SnapshotCommitRoots,
     commit_timestamp_ms: i64,
 ) -> S3Result<()> {
     let ref_name = update
@@ -5785,18 +5836,13 @@ fn apply_set_snapshot_ref_update(
                 .find(|snapshot| snapshot.get("snapshot-id").and_then(serde_json::Value::as_i64) == Some(snapshot_id))
         })
         .ok_or_else(|| s3_error!(InvalidRequest, "set-snapshot-ref targets an unknown snapshot"))?;
-    let new_snapshot = added_snapshot_ids.contains(&snapshot_id);
-    if new_snapshot
-        && reference.get("type").and_then(serde_json::Value::as_str) == Some("branch")
-        && snapshot.get("parent-snapshot-id").is_none()
-        && snapshot.pointer("/summary/operation").and_then(serde_json::Value::as_str) == Some("delete")
-        && crate::table_catalog::table_snapshot_ref_id(metadata, ref_name).is_some_and(|head| head != snapshot_id)
-    {
-        return Err(s3_error!(
-            InvalidRequest,
-            "new delete snapshot on an existing branch requires a parent snapshot"
-        ));
-    }
+    let new_snapshot = roots.by_snapshot.contains_key(&snapshot_id);
+    roots.set_ref(
+        metadata,
+        ref_name,
+        reference.get("type").and_then(serde_json::Value::as_str) == Some("branch"),
+        snapshot_id,
+    )?;
     let next_reference = serde_json::Value::Object(reference);
     let unchanged = metadata
         .get("refs")
@@ -5902,13 +5948,19 @@ fn apply_remove_snapshots_update(metadata: &mut serde_json::Value, update: &serd
     Ok(())
 }
 
-fn apply_remove_snapshot_ref_update(metadata: &mut serde_json::Value, update: &serde_json::Value) -> S3Result<()> {
+fn apply_remove_snapshot_ref_update(
+    metadata: &mut serde_json::Value,
+    update: &serde_json::Value,
+    roots: &mut SnapshotCommitRoots,
+) -> S3Result<()> {
     let ref_name = update
         .get("ref-name")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| s3_error!(InvalidRequest, "remove-snapshot-ref requires ref-name"))?;
     let clears_current = ref_name == "main" && crate::table_catalog::table_snapshot_ref_id(metadata, ref_name).is_some();
     ensure_object_field(metadata, "refs")?.remove(ref_name);
+    // Only explicit ref removal permits a new history. Snapshot expiration may also remove a ref from metadata.
+    roots.by_branch.remove(ref_name);
     if clears_current {
         metadata_object_mut(metadata)?.insert("current-snapshot-id".to_string(), serde_json::Value::from(-1));
     }
