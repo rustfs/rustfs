@@ -309,12 +309,11 @@ impl SourceStore {
     async fn persist_abort_certificate(
         &self,
         state: &SourceState,
-        certificate: &MultipartAbortCertificate,
+        round: &MultipartAbortRound,
+        raw: Vec<u8>,
+        digest: [u8; 32],
     ) -> Result<AbortCertificateRef> {
-        self.verify_abort_cohort(certificate)?;
         super::multipart_source_state::invalidate_active_multipart_source_head(&self.source);
-        let raw = encode(certificate)?;
-        let digest = raw_sha(&raw);
         let slot = state
             .abort
             .as_ref()
@@ -337,7 +336,7 @@ impl SourceStore {
         })
         .await?;
         Ok(AbortCertificateRef {
-            round: certificate.round.clone(),
+            round: round.clone(),
             sha256: digest,
             slot,
         })
@@ -522,7 +521,7 @@ impl LocalDisk {
                     return Err(DiskError::ConditionalDeleteConflict);
                 }
                 store.verify_abort_cohort(&certificate)?;
-                let mut state = loaded.state.ok_or(DiskError::ConditionalDeleteConflict)?;
+                let state = loaded.state.as_ref().ok_or(DiskError::ConditionalDeleteConflict)?;
                 let abort = state.abort.as_ref().ok_or(DiskError::ConditionalDeleteConflict)?;
                 if state.phase != MultipartSourcePhase::Aborting
                     || loaded.head.is_some()
@@ -531,17 +530,18 @@ impl LocalDisk {
                 {
                     return Err(DiskError::ConditionalDeleteConflict);
                 }
-                let digest = certificate.digest()?;
+                let raw = encode(&certificate)?;
+                let digest = raw_sha(&raw);
                 if abort.committed.as_ref().is_none_or(|reference| reference.sha256 != digest) {
-                    let reference = store.persist_abort_certificate(&state, &certificate).await?;
+                    let reference = store
+                        .persist_abort_certificate(state, &certificate.round, raw, digest)
+                        .await?;
+                    let mut state = loaded.state.ok_or(DiskError::ConditionalDeleteConflict)?;
                     state.abort.as_mut().ok_or(DiskError::FileCorrupt)?.committed = Some(reference);
                     state.advance(MultipartSourcePhase::Aborting)?;
                     store.persist(&state).await?;
                 } else {
-                    store
-                        .read_abort_certificate(&store.load().await?)
-                        .await?
-                        .ok_or(DiskError::FileCorrupt)?;
+                    store.read_abort_certificate(&loaded).await?.ok_or(DiskError::FileCorrupt)?;
                 }
                 Ok(MultipartSourceResponse::AbortCommitted(
                     store

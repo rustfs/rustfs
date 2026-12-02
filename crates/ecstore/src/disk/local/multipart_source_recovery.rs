@@ -164,35 +164,41 @@ impl LocalDisk {
         }
         let mut negative_certificate = None;
         let mut ready_certificate = None;
-        if let Some(state) = loaded.state.as_ref()
-            && state.phase != MultipartSourcePhase::Aborting
-            && let Some(round) = state.recovery.as_ref()
-        {
-            if state.negative_certificate_sha256.is_some() {
-                negative_certificate = Some(store.read_certificate(round.round, false).await?);
+        let abort_certificate = if fence_probe {
+            None
+        } else {
+            if let Some(state) = loaded.state.as_ref()
+                && state.phase != MultipartSourcePhase::Aborting
+                && let Some(round) = state.recovery.as_ref()
+            {
+                if state.negative_certificate_sha256.is_some() {
+                    negative_certificate = Some(store.read_certificate(round.round, false).await?);
+                }
+                if state.ready_certificate_sha256.is_some() {
+                    ready_certificate = Some(store.read_certificate(round.round, true).await?);
+                }
             }
-            if state.ready_certificate_sha256.is_some() {
-                ready_certificate = Some(store.read_certificate(round.round, true).await?);
-            }
-        }
-        let abort_certificate = store.read_abort_certificate(&loaded).await?;
+            store.read_abort_certificate(&loaded).await?
+        };
+        // The probe compares the source CAS snapshot and separately owned absence
+        // fence. The snapshot binds the head and state, including certificate refs.
+        let state = loaded.state.filter(|_| !fence_probe);
         Ok(MultipartSourceResponse::Inspected(MultipartSourceInspection {
             disk_id: store.disk_id,
             snapshot: loaded.snapshot,
-            original: loaded.original,
-            recovery: loaded.state.as_ref().and_then(|state| state.recovery.clone()),
+            original: if fence_probe { None } else { loaded.original },
+            recovery: state.as_ref().and_then(|state| state.recovery.clone()),
             negative_certificate,
             ready_certificate,
             root_missing: loaded.root_missing,
             absence_fence_sha256: store
                 .inspect_absence_fence(if fence_probe { lineage.as_ref() } else { None }, loaded.root_missing)
                 .await?,
-            abort_round: loaded
-                .state
+            abort_round: state
                 .as_ref()
                 .and_then(|state| state.abort.as_ref().map(|abort| abort.round.clone())),
             abort_certificate,
-            terminal_certificate: loaded.state.map_or_else(Vec::new, |state| state.terminal_certificate),
+            terminal_certificate: state.map_or_else(Vec::new, |state| state.terminal_certificate),
         }))
     }
 

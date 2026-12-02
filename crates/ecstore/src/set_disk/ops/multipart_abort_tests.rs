@@ -440,6 +440,48 @@ mod native_abort_closure_tests {
     }
 
     #[tokio::test]
+    async fn native_abort_commit_rejects_a_prepared_snapshot_from_an_older_round() {
+        let (_dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "native-abort-stale-prepared-proof";
+        let object = "object";
+        let opts = ObjectOptions::default();
+        make_bucket_on_all(&disks, bucket).await;
+        let (upload, _) = stage_upload_with_create_opts(&set, bucket, object, &[0x67; 4096], &opts).await;
+        let path = SetDisks::get_upload_id_dir(bucket, object, &upload);
+        let certificate = prepare_certificate(&disks, &set, &path).await;
+        let expected = certificate.proofs[0].snapshot.clone();
+        let mut newer = certificate.round.clone();
+        newer.generation.epoch += 1;
+        newer.generation.nonce = Uuid::new_v4();
+        newer.round = Uuid::new_v4();
+        operation(
+            &disks[0],
+            &path,
+            MultipartSourceOperation::PrepareAbort {
+                expected: expected.clone(),
+                round: newer.clone(),
+            },
+        )
+        .await;
+
+        let result = disks[0]
+            .recover_multipart_source(MultipartSourceRequest {
+                protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
+                path: path.clone(),
+                operation: MultipartSourceOperation::CommitAbort { expected, certificate },
+            })
+            .await;
+        assert!(matches!(result, Err(DiskError::ConditionalDeleteConflict)));
+        let MultipartSourceResponse::Inspected(inspection) =
+            operation(&disks[0], &path, MultipartSourceOperation::Inspect { lineage: None }).await
+        else {
+            panic!("native Inspect response");
+        };
+        assert_eq!(inspection.abort_round, Some(newer));
+        assert!(inspection.abort_certificate.is_none());
+    }
+
+    #[tokio::test]
     async fn native_abort_partial_certificate_commit_cold_reopen_preserves_full_n_authority() {
         let (dirs, disks, set) = hermetic_set_disks(4).await;
         let bucket = "native-abort-partial-commit";
