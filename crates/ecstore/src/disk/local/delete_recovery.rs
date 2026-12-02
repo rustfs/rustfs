@@ -535,22 +535,30 @@ fn live_write_backup_matches(current: &FileMeta, backup: &FileMeta, transaction:
 /// an uncommitted write, so the set must establish it on every drive before
 /// the backup may be discarded.
 fn superseded_write_backup_matches(current: &FileMeta, backup: &FileMeta, transaction: Uuid) -> Result<bool> {
-    if backup.versions.is_empty() || current.get_data_dirs()?.into_iter().flatten().any(|id| id == transaction) {
+    if backup.versions.is_empty() {
         return Ok(false);
     }
     let mut live = HashMap::with_capacity(current.versions.len());
+    let mut successor_mod_time = None;
     for version in &current.versions {
         let mut info = version.into_fileinfo("", "", true)?;
         let id = info.version_id.unwrap_or_default();
-        let successor_mod_time = (version.header.version_type == rustfs_filemeta::VersionType::Object
-            && is_unprotected_null_object(&info))
-        .then_some(info.mod_time)
-        .flatten();
+        if version.header.version_type == rustfs_filemeta::VersionType::Object {
+            if info.data_dir == Some(transaction) {
+                return Ok(false);
+            }
+            if is_unprotected_null_object(&info) {
+                successor_mod_time = info.mod_time;
+            }
+        }
         rustfs_utils::http::metadata_compat::remove_str(&mut info.metadata, rustfs_utils::http::metadata_compat::SUFFIX_HEALING);
-        if live.insert(id, (generation(info)?, successor_mod_time)).is_some() {
+        if live.insert(id, generation(info)?).is_some() {
             return Err(DiskError::FileCorrupt);
         }
     }
+    let Some(successor_mod_time) = successor_mod_time else {
+        return Ok(false);
+    };
     let mut seen = HashSet::with_capacity(backup.versions.len());
     let mut replaced = false;
     for version in &backup.versions {
@@ -559,7 +567,7 @@ fn superseded_write_backup_matches(current: &FileMeta, backup: &FileMeta, transa
         if !seen.insert(id) {
             return Err(DiskError::FileCorrupt);
         }
-        let Some((live_generation, successor_mod_time)) = live.get(&id) else {
+        let Some(live_generation) = live.get(&id) else {
             return Ok(false);
         };
         // Tiered and locked versions keep owners that an overwrite does not
@@ -571,7 +579,7 @@ fn superseded_write_backup_matches(current: &FileMeta, backup: &FileMeta, transa
         if *live_generation == generation(info)? {
             continue;
         }
-        if !replaceable || !matches!((mod_time, successor_mod_time), (Some(old), Some(new)) if *new > old) {
+        if !replaceable || mod_time.is_none_or(|old| successor_mod_time <= old) {
             return Ok(false);
         }
         replaced = true;
@@ -5117,6 +5125,7 @@ mod tests {
             "locked-successor",
             "tiered-successor",
             "restored-tiered-successor",
+            "referenced-data-dir",
             "missing-version",
             "delete-evidence",
         ] {
@@ -5181,6 +5190,7 @@ mod tests {
                         assert!(!successor.is_remote(), "the restored copy must be readable locally");
                     }
                 }
+                "referenced-data-dir" => successor.data_dir = Some(transaction),
                 _ => {}
             }
             let current_bytes = test_meta(successor);
