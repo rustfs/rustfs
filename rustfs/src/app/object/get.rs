@@ -213,33 +213,22 @@ impl Drop for ColdFillDiskPermitMetric {
 }
 
 struct GetObjectDiskPermit {
-    permit: Option<OwnedSemaphorePermit>,
-    metric: Option<ColdFillDiskPermitMetric>,
+    _permit: OwnedSemaphorePermit,
+    _metric: Option<ColdFillDiskPermitMetric>,
 }
 
 impl GetObjectDiskPermit {
     fn new(permit: OwnedSemaphorePermit) -> Self {
         Self {
-            permit: Some(permit),
-            metric: current_cold_fill_disk_permit_owner().map(ColdFillDiskPermitMetric::new),
+            _permit: permit,
+            _metric: current_cold_fill_disk_permit_owner().map(ColdFillDiskPermitMetric::new),
         }
-    }
-
-    fn release(&mut self) {
-        self.permit.take();
-        self.metric.take();
     }
 }
 
 impl From<OwnedSemaphorePermit> for GetObjectDiskPermit {
     fn from(permit: OwnedSemaphorePermit) -> Self {
         Self::new(permit)
-    }
-}
-
-impl Drop for GetObjectDiskPermit {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -708,8 +697,7 @@ const GET_DISK_READ_MIN_WINDOW_BYTES: usize = 64 * 1024;
 struct DiskReadLease<R> {
     reader: Option<Pin<Box<R>>>,
     permit: Option<GetObjectDiskPermit>,
-    pending: bool,
-    pending_capacity: usize,
+    pending: Option<PendingDiskRead>,
     closed: bool,
     expired: bool,
     abandoned: tokio_util::sync::CancellationToken,
@@ -718,7 +706,11 @@ struct DiskReadLease<R> {
     window_bytes: usize,
     idle_timeout: Duration,
     progress_window: Duration,
-    waker: Option<std::task::Waker>,
+}
+
+struct PendingDiskRead {
+    capacity: usize,
+    waker: std::task::Waker,
 }
 
 impl<R> DiskReadLease<R> {
@@ -771,10 +763,9 @@ impl<R> DiskReadLeaseControl<R> {
             let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             state.closed = true;
             state.abandoned.cancel();
-            state.pending = false;
             state.reader.take();
             state.permit.take();
-            state.waker.take()
+            state.pending.take().map(|read| read.waker)
         };
         if let Some(waker) = waker {
             waker.wake();
@@ -805,8 +796,7 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
         let lease = Arc::new(Mutex::new(DiskReadLease {
             reader: Some(Box::pin(inner)),
             permit: Some(disk_permit),
-            pending: false,
-            pending_capacity: 0,
+            pending: None,
             closed: false,
             expired: false,
             abandoned: tokio_util::sync::CancellationToken::new(),
@@ -815,7 +805,6 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
             window_bytes: 0,
             idle_timeout,
             progress_window: idle_timeout.saturating_mul(2),
-            waker: None,
         }));
         let changed = Arc::new(tokio::sync::Notify::new());
         tokio::spawn(Self::watch(lease.clone(), changed.clone()));
@@ -823,7 +812,7 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
     }
 
     async fn watch(lease: Arc<Mutex<DiskReadLease<R>>>, changed: Arc<tokio::sync::Notify>) {
-        let (reader, permit, pending_capacity, waker, abandoned) = loop {
+        let (reader, permit, pending, abandoned) = loop {
             let next_check = {
                 let mut state = lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if !state.closed {
@@ -831,13 +820,7 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
                 }
                 if state.closed || state.expired {
                     state.closed = true;
-                    break (
-                        state.reader.take(),
-                        state.permit.take(),
-                        state.pending.then_some(state.pending_capacity),
-                        state.waker.take(),
-                        state.abandoned.clone(),
-                    );
+                    break (state.reader.take(), state.permit.take(), state.pending.take(), state.abandoned.clone());
                 }
                 state.next_check_delay(tokio::time::Instant::now())
             };
@@ -846,9 +829,10 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
                 _ = changed.notified() => {},
             }
         };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        let pending_capacity = pending.map(|read| {
+            read.waker.wake();
+            read.capacity
+        });
         if let Some(mut reader) = reader {
             if let Some(capacity) = pending_capacity {
                 // A cancelled response must not release disk admission while a
@@ -889,15 +873,14 @@ impl<R: AsyncRead> AsyncRead for DiskReadPermitReader<R> {
         if state.closed {
             return Poll::Ready(Ok(()));
         }
-        state.waker = Some(cx.waker().clone());
         let filled_before = buf.filled().len();
-        state.pending_capacity = buf.remaining();
+        let capacity = buf.remaining();
         let poll = match state.reader.as_mut() {
             Some(reader) => reader.as_mut().poll_read(cx, buf),
             None => return Poll::Ready(Ok(())),
         };
-        state.pending = poll.is_pending();
         if let Poll::Ready(result) = &poll {
+            state.pending = None;
             let progress = buf.filled().len() - filled_before;
             if result.is_err() || progress == 0 {
                 state.closed = true;
@@ -909,6 +892,14 @@ impl<R: AsyncRead> AsyncRead for DiskReadPermitReader<R> {
                 state.last_progress = tokio::time::Instant::now();
                 state.window_bytes = state.window_bytes.saturating_add(progress);
             }
+        } else if let Some(read) = state.pending.as_mut() {
+            read.capacity = capacity;
+            read.waker.clone_from(cx.waker());
+        } else {
+            state.pending = Some(PendingDiskRead {
+                capacity,
+                waker: cx.waker().clone(),
+            });
         }
         poll
     }
@@ -918,7 +909,7 @@ impl<R> Drop for DiskReadPermitReader<R> {
     fn drop(&mut self) {
         let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.closed = true;
-        if !state.pending {
+        if state.pending.is_none() {
             state.reader.take();
             state.permit.take();
         }
@@ -12525,6 +12516,38 @@ mod tests {
             get_object_stream_size_bucket(4 * 1024 * 1024),
             rustfs_io_metrics::GET_OBJECT_SIZE_BUCKET_GT_1_MIB
         );
+    }
+
+    #[tokio::test]
+    async fn disk_read_permit_reader_does_not_retain_ready_read_waker() {
+        struct ReadyReadWaker(AtomicUsize);
+
+        impl std::task::Wake for ReadyReadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+
+        let waker_owner = Arc::new(ReadyReadWaker(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&waker_owner));
+        let mut context = Context::from_waker(&waker);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&semaphore).try_acquire_owned().expect("disk permit");
+        let mut reader = DiskReadPermitReader::new(std::io::Cursor::new(b"data"), permit.into());
+        let mut byte = [0_u8; 1];
+        let mut read_buf = ReadBuf::new(&mut byte);
+
+        assert!(matches!(
+            Pin::new(&mut reader).poll_read(&mut context, &mut read_buf),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(read_buf.filled(), b"d");
+        assert_eq!(Arc::strong_count(&waker_owner), 2, "a synchronous read has nobody to wake");
+        assert_eq!(semaphore.available_permits(), 0, "more data remains");
+
+        reader.lease_control().abandon();
+        assert_eq!(waker_owner.0.load(AtomicOrdering::Relaxed), 0, "no read was pending");
+        assert_eq!(semaphore.available_permits(), 1, "abandonment returns the permit");
     }
 
     #[tokio::test]
