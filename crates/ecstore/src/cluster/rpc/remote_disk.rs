@@ -2297,7 +2297,10 @@ impl RemoteDisk {
         let handle_id = self.handle_id;
         let recovery_monitor_active = Arc::clone(&self.recovery_monitor_active);
         #[cfg(test)]
-        let recovery_monitor_teardown_hook = Arc::clone(&self.recovery_monitor_teardown_hook);
+        let recovery_test_state = RecoveryMonitorTestState {
+            start_count: Arc::clone(&self.recovery_monitor_start_count),
+            teardown_hook: Arc::clone(&self.recovery_monitor_teardown_hook),
+        };
 
         tokio::spawn(async move {
             Self::monitor_remote_disk_health(
@@ -2308,13 +2311,13 @@ impl RemoteDisk {
                 cancel_token,
                 recovery_monitor_active,
                 #[cfg(test)]
-                recovery_monitor_teardown_hook,
+                recovery_test_state,
             )
             .await;
         });
     }
 
-    /// Monitor remote disk health periodically
+    /// Sample peer reachability and hand disk recovery to the disk-specific probe.
     async fn monitor_remote_disk_health(
         addr: String,
         endpoint: Endpoint,
@@ -2322,50 +2325,16 @@ impl RemoteDisk {
         health: Arc<DiskHealthTracker>,
         cancel_token: CancellationToken,
         recovery_monitor_active: Arc<AtomicBool>,
-        #[cfg(test)] recovery_monitor_teardown_hook: Arc<tokio::sync::Mutex<Option<Arc<RecoveryMonitorTeardownHook>>>>,
+        #[cfg(test)] recovery_test_state: RecoveryMonitorTestState,
     ) {
         let mut interval = time::interval(get_drive_active_check_interval());
-
-        // A TCP handshake detects reachability. Only an RPC response can prove progress
-        // when a process has stopped servicing requests but the kernel still accepts TCP.
-        let initial_probe_ok = Self::perform_connectivity_check(&addr).await.is_ok();
-        if initial_probe_ok {
-            health.record_connectivity_success(&endpoint, "connectivity_probe_success");
-            rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&addr);
-        } else if health.mark_failure(&endpoint, "connectivity_probe_failed") {
-            warn!(
-                event = EVENT_REMOTE_DISK_HEALTH,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-                endpoint = %endpoint,
-                addr,
-                state = "initial_probe_failed",
-                result = "mark_faulty",
-                "Remote disk initial health probe failed"
-            );
-
-            // Start recovery monitoring
-            let health_clone = Arc::clone(&health);
-            let addr_clone = addr.clone();
-            let endpoint_clone = endpoint.clone();
-            let cancel_clone = cancel_token.clone();
-            Self::schedule_recovery_monitor(
-                addr_clone,
-                endpoint_clone,
-                handle_id,
-                health_clone,
-                cancel_clone,
-                Arc::clone(&recovery_monitor_active),
-                #[cfg(test)]
-                RecoveryMonitorTestState {
-                    start_count: Arc::new(AtomicU32::new(0)),
-                    teardown_hook: Arc::clone(&recovery_monitor_teardown_hook),
-                },
-            );
-        }
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut initial_probe = true;
+        let mut next_tcp_probe = time::Instant::now();
 
         loop {
             tokio::select! {
+                biased;
                 _ = cancel_token.cancelled() => {
                     debug!(
                         event = EVENT_REMOTE_DISK_HEALTH,
@@ -2378,65 +2347,53 @@ impl RemoteDisk {
                     );
                     return;
                 }
-                _ = interval.tick() => {
-                    if cancel_token.is_cancelled() {
-                        return;
-                    }
-
-                    // Skip health check if disk is already marked as faulty
-                    if health.is_faulty() {
-                        continue;
-                    }
-
-                    let last_success_nanos = health.last_success.load(Ordering::Relaxed);
-                    let elapsed = Duration::from_nanos(
-                        (std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .expect("operation should succeed")
-                            .as_nanos() as i64 - last_success_nanos) as u64
-                    );
-
-                    if elapsed < SKIP_IF_SUCCESS_BEFORE {
-                        continue;
-                    }
-
-                    // Perform basic connectivity check
-                    if Self::perform_connectivity_check(&addr).await.is_ok() {
-                        health.record_connectivity_success(&endpoint, "connectivity_probe_success");
-                        rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&addr);
-                    } else if health.mark_failure(&endpoint, "connectivity_probe_failed") {
-                        warn!(
-                            event = EVENT_REMOTE_DISK_HEALTH,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-                            endpoint = %endpoint,
-                            addr,
-                            state = "probe_failed",
-                            result = "mark_faulty",
-                            "Remote disk health probe failed"
-                        );
-
-                        // Start recovery monitoring
-                        let health_clone = Arc::clone(&health);
-                        let addr_clone = addr.clone();
-                        let endpoint_clone = endpoint.clone();
-                        let cancel_clone = cancel_token.clone();
-                        Self::schedule_recovery_monitor(
-                            addr_clone,
-                            endpoint_clone,
-                            handle_id,
-                            health_clone,
-                            cancel_clone,
-                            Arc::clone(&recovery_monitor_active),
-                            #[cfg(test)]
-                            RecoveryMonitorTestState {
-                                start_count: Arc::new(AtomicU32::new(0)),
-                                teardown_hook: Arc::clone(&recovery_monitor_teardown_hook),
-                            },
-                        );
-                    }
-                }
+                _ = interval.tick() => {}
             }
+            let initial = std::mem::replace(&mut initial_probe, false);
+            if recovery_monitor_active.load(Ordering::Acquire)
+                || (!initial
+                    && (health.is_faulty()
+                        || time::Instant::now() < next_tcp_probe
+                        || health.time_since_success() < SKIP_IF_SUCCESS_BEFORE))
+            {
+                continue;
+            }
+
+            let completed_before = health.completed_ops();
+            if Self::perform_connectivity_check(&addr).await.is_ok() {
+                // TCP reachability can throttle connectivity probes. A DiskInfo
+                // reply owns the recovery decision and the drive's I/O timestamp.
+                next_tcp_probe = time::Instant::now() + SKIP_IF_SUCCESS_BEFORE;
+                rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&addr);
+                if health.runtime_state() == RuntimeDriveHealthState::Online {
+                    continue;
+                }
+            } else {
+                if health.mark_failure_unless_progressed(&endpoint, "connectivity_probe_failed", completed_before) != Some(true) {
+                    continue;
+                }
+                warn!(
+                    event = EVENT_REMOTE_DISK_HEALTH,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+                    endpoint = %endpoint,
+                    addr,
+                    state = if initial { "initial_probe_failed" } else { "probe_failed" },
+                    result = "mark_faulty",
+                    "Remote disk health probe failed"
+                );
+            }
+
+            Self::schedule_recovery_monitor(
+                addr.clone(),
+                endpoint.clone(),
+                handle_id,
+                Arc::clone(&health),
+                cancel_token.clone(),
+                Arc::clone(&recovery_monitor_active),
+                #[cfg(test)]
+                recovery_test_state.clone(),
+            );
         }
     }
 
@@ -11058,6 +11015,49 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn tcp_reachability_leaves_suspect_drive_to_disk_info_recovery() {
+        runtime_sources::ensure_test_rpc_secret();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind TCP-only peer");
+        let addr = listener.local_addr().expect("listen address");
+        let endpoint = Endpoint::try_from(format!("http://{addr}/data/rustfs0").as_str()).expect("remote endpoint");
+        let disk = RemoteDisk::new(
+            &endpoint,
+            &DiskOption {
+                cleanup: false,
+                health_check: true,
+            },
+            Arc::new(TcpHttpInternodeDataTransport),
+        )
+        .await
+        .expect("remote disk");
+        disk.health.mark_failure(&endpoint, "test_drive_timeout");
+        assert_eq!(disk.runtime_state(), RuntimeDriveHealthState::Suspect);
+        let last_drive_success = disk.health.last_success.load(Ordering::Relaxed);
+        let completed_before = disk.health.completed_ops();
+
+        disk.enable_health_check();
+        let (stream, _) = time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("active monitor makes a TCP connection")
+            .expect("accept TCP connection");
+        let observed = time::timeout(Duration::from_secs(2), async {
+            while disk.runtime_state() == RuntimeDriveHealthState::Suspect
+                && !disk.recovery_monitor_active.load(Ordering::Acquire)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        assert!(observed.is_ok(), "the TCP-only peer must leave recovery to a drive RPC");
+        assert_ne!(disk.runtime_state(), RuntimeDriveHealthState::Online);
+        assert!(disk.recovery_monitor_active.load(Ordering::Acquire));
+        assert_eq!(disk.health.last_success.load(Ordering::Relaxed), last_drive_success);
+        assert_eq!(disk.health.completed_ops(), completed_before);
+        drop(stream);
     }
 
     #[tokio::test]

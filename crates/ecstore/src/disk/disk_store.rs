@@ -1263,14 +1263,12 @@ impl DiskHealthTracker {
 
     /// Log a successful operation
     pub fn log_success(&self) {
-        self.record_success_time(true);
+        self.last_success.store(current_unix_nanos(), Ordering::Relaxed);
+        self.completed_ops.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn record_success_time(&self, drive_progress: bool) {
-        self.last_success.store(current_unix_nanos(), Ordering::Relaxed);
-        if drive_progress {
-            self.completed_ops.fetch_add(1, Ordering::Relaxed);
-        }
+    pub(crate) fn time_since_success(&self) -> Duration {
+        elapsed_since(self.last_success.load(Ordering::Relaxed), current_unix_nanos())
     }
 
     pub fn completed_ops(&self) -> u64 {
@@ -1471,10 +1469,6 @@ impl DiskHealthTracker {
     }
 
     pub fn mark_recovery_success(&self, endpoint: &Endpoint, reason: &'static str) -> bool {
-        self.recover_after_success(endpoint, reason, true)
-    }
-
-    fn recover_after_success(&self, endpoint: &Endpoint, reason: &'static str, drive_progress: bool) -> bool {
         #[cfg(test)]
         if self.test_forced_offline.load(Ordering::Acquire) {
             return false;
@@ -1505,7 +1499,7 @@ impl DiskHealthTracker {
         }
         self.transition_state(endpoint, current, next, reason);
         if became_online {
-            self.record_success_time(drive_progress);
+            self.log_success();
         }
         became_online
     }
@@ -1532,14 +1526,6 @@ impl DiskHealthTracker {
             self.log_success();
         } else {
             self.mark_recovery_success(endpoint, reason);
-        }
-    }
-
-    pub(crate) fn record_connectivity_success(&self, endpoint: &Endpoint, reason: &'static str) {
-        if self.runtime_state() == RuntimeDriveHealthState::Online {
-            self.record_success_time(false);
-        } else {
-            self.recover_after_success(endpoint, reason, false);
         }
     }
 
@@ -2108,10 +2094,7 @@ impl LocalDiskWrapper {
                         continue;
                     }
 
-                    let last_success_nanos = health.last_success.load(Ordering::Relaxed);
-                    let elapsed = elapsed_since(last_success_nanos, current_unix_nanos());
-
-                    if elapsed < SKIP_IF_SUCCESS_BEFORE {
+                    if health.time_since_success() < SKIP_IF_SUCCESS_BEFORE {
                         continue;
                     }
 
@@ -6946,12 +6929,6 @@ mod tests {
         let endpoint = Endpoint::try_from("/tmp/concurrent-progress-disk").expect("endpoint should parse");
         let health = DiskHealthTracker::new();
         let before = health.completed_ops();
-
-        assert!(!health.mark_failure(&endpoint, "operation_timeout"));
-        assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Suspect);
-        health.record_connectivity_success(&endpoint, "connectivity_probe_success");
-        assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Online);
-        assert_eq!(health.completed_ops(), before, "a TCP handshake does not complete drive I/O");
 
         // Sibling operation completes while a queued operation is waiting.
         health.record_operation_success(&endpoint, "operation_success");
