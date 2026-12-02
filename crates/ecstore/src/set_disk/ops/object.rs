@@ -3640,6 +3640,13 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         let (producer_terminal_tx, producer_terminal_rx) = tokio::sync::oneshot::channel();
         let (mut reader, offset, length) =
             get_legacy_object_reader_with_context(&self.ctx, rd, producer_terminal_rx, range, &object_info, opts, &h).await?;
+        if let Some(max_bytes) = caller_sink.as_ref().and_then(crate::object_api::GetObjectSink::max_bytes)
+            && u64::try_from(length).is_ok_and(|needed| needed > max_bytes)
+        {
+            return Err(StorageError::InvalidRangeSpec(format!(
+                "rdma token buffer ({max_bytes} bytes) is smaller than the response ({length} bytes)"
+            )));
+        }
         // Carry the hook probe result so the app layer skips its now-redundant
         // lookup on the streaming miss path (ODC-16).
         reader.body_source = body_source;
@@ -4001,6 +4008,108 @@ mod sink_segment_plan_tests {
         let ranges = plan_sink_segments(0, (10 * BLOCK) as i64, BLOCK, 4, 0);
         let lens: Vec<usize> = ranges.iter().map(|(_, len)| *len as usize / BLOCK).collect();
         assert_eq!(lens, vec![2, 3, 2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod get_object_sink_bounds_tests {
+    use super::hermetic_set_disks_support::hermetic_set_disks_isolated;
+    use super::*;
+
+    #[tokio::test]
+    async fn undersized_get_object_sink_rejects_before_taking_sink_or_writing_bytes() {
+        #[derive(Clone, Default)]
+        struct RecordingSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl tokio::io::AsyncWrite for RecordingSink {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                self.0.lock().expect("sink buffer lock").extend_from_slice(buf);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let (_dirs, disks, set_disks) = hermetic_set_disks_isolated(4).await;
+        let bucket = "sink-max-bytes-check";
+        let object = "large-plain.bin";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let payload = b"rustfs-rdma-sink-bounds-".repeat(40_000);
+        let mut upload = PutObjReader::from_vec(payload.clone());
+        set_disks
+            .put_object(
+                bucket,
+                object,
+                &mut upload,
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("upload fixture object");
+
+        let recorded = RecordingSink::default();
+        let undersized_sink = crate::object_api::GetObjectSink::new(GetObjectSinkWriter::new(Box::new(recorded.clone())))
+            .with_max_bytes((payload.len() - 1) as u64);
+        let opts = ObjectOptions {
+            no_lock: true,
+            get_object_sink: Some(undersized_sink.clone()),
+            ..Default::default()
+        };
+        let error = match set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("undersized sink must be rejected before opening reader"),
+        };
+        assert!(
+            matches!(error, StorageError::InvalidRangeSpec(_)),
+            "expected InvalidRangeSpec, got {error:?}"
+        );
+        assert!(!undersized_sink.is_taken(), "undersized sink must not be taken");
+        assert!(recorded.0.lock().expect("sink buffer lock").is_empty(), "no bytes may be written");
+
+        let exact_recorded = RecordingSink::default();
+        let fitting_sink = crate::object_api::GetObjectSink::new(GetObjectSinkWriter::new(Box::new(exact_recorded.clone())))
+            .with_max_bytes(payload.len() as u64);
+        let fit_opts = ObjectOptions {
+            no_lock: true,
+            get_object_sink: Some(fitting_sink.clone()),
+            ..Default::default()
+        };
+        let mut reader = set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &fit_opts)
+            .await
+            .expect("fitting sink must open reader");
+        assert!(fitting_sink.is_taken(), "fitting sink must be taken by producer");
+        let mut pipe_drain = Vec::new();
+        reader
+            .stream
+            .read_to_end(&mut pipe_drain)
+            .await
+            .expect("wait for producer completion");
+        assert!(pipe_drain.is_empty(), "pipe carries only completion when sink is used");
+        assert_eq!(*exact_recorded.0.lock().expect("sink buffer lock"), payload);
     }
 }
 

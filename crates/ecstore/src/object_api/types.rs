@@ -1134,6 +1134,7 @@ impl std::fmt::Debug for GetObjectSinkSegments {
 struct GetObjectSinkInner {
     writer: Option<GetObjectSinkWriter>,
     segments: Option<GetObjectSinkSegments>,
+    max_bytes: Option<u64>,
     taken: bool,
 }
 
@@ -1152,6 +1153,7 @@ impl GetObjectSink {
             inner: Arc::new(std::sync::Mutex::new(GetObjectSinkInner {
                 writer: Some(writer),
                 segments: None,
+                max_bytes: None,
                 taken: false,
             })),
         }
@@ -1163,9 +1165,22 @@ impl GetObjectSink {
             inner: Arc::new(std::sync::Mutex::new(GetObjectSinkInner {
                 writer: Some(writer),
                 segments: Some(segments),
+                max_bytes: None,
                 taken: false,
             })),
         }
+    }
+
+    /// Bounds the resolved response byte count accepted before the sink is taken.
+    #[must_use]
+    pub fn with_max_bytes(self, max_bytes: u64) -> Self {
+        self.lock().max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Maximum response byte count this sink can hold, when bounded.
+    pub fn max_bytes(&self) -> Option<u64> {
+        self.lock().max_bytes
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, GetObjectSinkInner> {

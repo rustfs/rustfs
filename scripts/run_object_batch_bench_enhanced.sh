@@ -68,6 +68,9 @@ NODE_SSH_IDENTITY_FILE=""
 NODE_SSH_TIMEOUT_SECS=30
 REQUIRE_NODE_TELEMETRY=false
 NODE_TELEMETRY_FAILED=false
+NODE_QUEUE_DEVICES=()
+NODE_QUEUE_TIMEOUT_SECS=60
+REQUIRE_RENAME_RANK_METRICS=false
 AFTER_PROBE=false
 AFTER_PROBE_DIR=""
 STORAGE_QUIESCENCE_CONTAINER=""
@@ -155,6 +158,12 @@ Enhanced options:
                                Optional SSH private key used for node telemetry
   --node-ssh-timeout-secs <n> Bound each remote telemetry command (default 30)
   --require-node-telemetry    Mark a round failed when any node snapshot fails
+  --node-queue-devices <node=dev+dev>
+                               Wait for low queue depth on these Linux devices
+                               across all SSH nodes before each Warp PUT attempt
+  --node-queue-timeout-secs <n> Bound the cluster queue wait (default: 60)
+  --require-rename-rank-metrics Require both rename completion ranks to advance
+                               in the before/after service metrics snapshots
   --storage-quiescence-container <container>
                                Require a quiet storage/writeback window from this container
   --storage-quiescence-docker-context <context>
@@ -283,6 +292,9 @@ parse_args() {
       --node-ssh-identity-file) NODE_SSH_IDENTITY_FILE="$2"; shift 2 ;;
       --node-ssh-timeout-secs) NODE_SSH_TIMEOUT_SECS="$2"; shift 2 ;;
       --require-node-telemetry) REQUIRE_NODE_TELEMETRY=true; shift ;;
+      --node-queue-devices) NODE_QUEUE_DEVICES+=("$2"); shift 2 ;;
+      --node-queue-timeout-secs) NODE_QUEUE_TIMEOUT_SECS="$2"; shift 2 ;;
+      --require-rename-rank-metrics) REQUIRE_RENAME_RANK_METRICS=true; shift ;;
       --storage-quiescence-container) STORAGE_QUIESCENCE_CONTAINER="$2"; shift 2 ;;
       --storage-quiescence-docker-context) STORAGE_QUIESCENCE_DOCKER_CONTEXT="$2"; shift 2 ;;
       --storage-quiescence-consecutive) STORAGE_QUIESCENCE_CONSECUTIVE="$2"; shift 2 ;;
@@ -501,6 +513,20 @@ validate_args() {
       exit 1
     fi
   fi
+  if ((${#NODE_QUEUE_DEVICES[@]})); then
+    if [[ "$TOOL" != warp || "$WARP_MODE" != put || -n "$STORAGE_QUIESCENCE_CONTAINER" ]]; then
+      echo "ERROR: node queue checks require Warp PUT and cannot be combined with Docker quiescence" >&2
+      exit 1
+    fi
+    cluster_queue --validate-only
+  fi
+  if [[ "$REQUIRE_RENAME_RANK_METRICS" == true ]] && {
+    [[ "$TOOL" != warp || "$WARP_MODE" != put ]] ||
+      [[ -z "$SERVICE_METRICS_URL" && -z "$SERVICE_PROMETHEUS_QUERY_URL" ]];
+  }; then
+    echo "ERROR: rename rank checks require Warp PUT and service metrics capture" >&2
+    exit 1
+  fi
   validate_manifest_value "$SERVER_IMAGE_REF" "--server-image-ref"
   validate_manifest_value "$SERVER_IMAGE_DIGEST" "--server-image-digest"
   validate_manifest_value "$SERVER_REVISION" "--server-revision"
@@ -635,12 +661,58 @@ EOF
     echo "node_ssh_timeout_secs=${NODE_SSH_TIMEOUT_SECS}"
     echo "require_node_telemetry=${REQUIRE_NODE_TELEMETRY}"
     echo "after_probe=${AFTER_PROBE}"
+    echo "node_queue_device_mappings=${#NODE_QUEUE_DEVICES[@]}"
+    echo "node_queue_timeout_secs=$NODE_QUEUE_TIMEOUT_SECS"
+    echo "require_rename_rank_metrics=$REQUIRE_RENAME_RANK_METRICS"
     echo "storage_quiescence_container=${STORAGE_QUIESCENCE_CONTAINER:-N/A}"
     echo "storage_quiescence_docker_context=${STORAGE_QUIESCENCE_DOCKER_CONTEXT:-N/A}"
     echo "storage_quiescence_consecutive=${STORAGE_QUIESCENCE_CONSECUTIVE}"
     echo "storage_quiescence_timeout_secs=${STORAGE_QUIESCENCE_TIMEOUT_SECS}"
     echo "storage_quiescence_interval_secs=${STORAGE_QUIESCENCE_INTERVAL_SECS}"
   } >>"$manifest_file"
+}
+
+cluster_queue() {
+  local entry
+  local args=(--timeout-secs "$NODE_QUEUE_TIMEOUT_SECS" --identity-file "$NODE_SSH_IDENTITY_FILE")
+  for entry in "${NODE_SSH_TARGETS[@]}"; do args+=(--target "$entry"); done
+  for entry in "${NODE_QUEUE_DEVICES[@]}"; do args+=(--devices "$entry"); done
+  "$SCRIPT_DIR/wait_cluster_disk_queue.sh" "${args[@]}" "$@"
+}
+
+check_rename_rank_metrics() {
+  local size="$1" round="$2" attempt="$3" phase="$4" token
+  [[ "$REQUIRE_RENAME_RANK_METRICS" == true && "$DRY_RUN" != true ]] || return 0
+  token=$(metric_snapshot_token "$size" "$round" "$attempt")
+  local snapshots=("$SERVICE_METRICS_DIR/${token}_before.prom")
+  if [[ "$phase" == after ]]; then snapshots+=("$SERVICE_METRICS_DIR/${token}_after.prom"); fi
+  if ! LC_ALL=C awk '
+    /^rustfs_s3_put_object_rename_disk_wait_completion_ms_count\{/ {
+      close_at=match($0,/\}[[:space:]]+/)
+      if (!close_at) next
+      series=substr($0,1,close_at)
+      if (series ~ /[{,]position="quorum_first"[,}]/) rank="first"
+      else if (series ~ /[{,]position="quorum_tail"[,}]/) rank="tail"
+      else next
+      split(substr($0,close_at+RLENGTH),fields,/[[:space:]]+/)
+      if (fields[1] !~ /^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$/) { bad=1; next }
+      if (FILENAME==ARGV[1]) {
+        if (series in before) bad=1
+        before[series]=fields[1]+0
+        present[rank]=1
+      } else {
+        if (!(series in before) || seen[series]++ || fields[1]+0 < before[series]) bad=1
+        else if (fields[1]+0 > before[series]) grew[rank]=1
+      }
+    }
+    END {
+      if (ARGC>2) for (series in before) if (!seen[series]) bad=1
+      exit (bad || !present["first"] || !present["tail"] || (ARGC>2 && (!grew["first"] || !grew["tail"])))
+    }
+  ' "${snapshots[@]}"; then
+    echo "ERROR: incomplete rename rank metrics for $size round=$round attempt=$attempt phase=$phase" >&2
+    return 1
+  fi
 }
 
 wait_for_storage_quiescence() {
@@ -1254,7 +1326,7 @@ capture_round_node_telemetry() {
       echo "$size,$TOOL,$round,$attempt,$phase,$node,$host,not_run_dry_run,$snapshot_file" >>"$NODE_SSH_CSV"
       continue
     fi
-    if timeout "$NODE_SSH_TIMEOUT_SECS" ssh "${ssh_args[@]}" "$host" 'set -u
+    if timeout --foreground --kill-after=1s "$NODE_SSH_TIMEOUT_SECS" ssh "${ssh_args[@]}" "$host" 'set -u
       pid="$(pgrep -o -f /usr/local/bin/rustfs || true)"
       echo "captured_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       echo "pid=${pid:-N/A}"
@@ -1412,6 +1484,19 @@ run_one_attempt() {
   capture_round_node_telemetry "$size" "$round" "$attempt" before
 
   if [[ "$TOOL" == "warp" ]]; then
+    if ! check_rename_rank_metrics "$size" "$round" "$attempt" before || {
+      [[ "$DRY_RUN" != true ]] && ((${#NODE_QUEUE_DEVICES[@]})) &&
+        ! cluster_queue >"$OUT_DIR/node_telemetry/queue_${size}_r${round}_a${attempt}.tsv";
+    }; then
+      finished_at_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      : >"$log_file"
+      echo "$size,$TOOL,$round,$attempt,$CONCURRENCY,failed,1,$started_at_utc,$finished_at_utc,N/A,N/A,N/A,N/A,N/A,$log_file,N/A,N/A,N/A,N/A" >> "$ROUND_CSV"
+      echo "failed"
+      return
+    fi
+    if [[ "$DRY_RUN" != true ]] && ((${#NODE_QUEUE_DEVICES[@]})); then
+      started_at_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    fi
     local warp_host bucket
     warp_host="$(normalize_warp_host "$ENDPOINT")"
     bucket="$(bucket_for_size "$size")"
@@ -1431,6 +1516,7 @@ run_one_attempt() {
     if [[ "$AFTER_PROBE" == "true" && "$WARP_MODE" == "put" ]]; then
       cmd+=("--noclear")
     fi
+    if [[ "$ENDPOINT" == https://* ]]; then cmd+=("--tls"); fi
     if [[ "$INSECURE" == "true" ]]; then
       cmd+=("--insecure")
     fi
@@ -1491,6 +1577,10 @@ run_one_attempt() {
   capture_round_node_resources "$size" "$round" "$attempt" after
   capture_round_node_telemetry "$size" "$round" "$attempt" after
   if [[ "$REQUIRE_NODE_TELEMETRY" == "true" && "$NODE_TELEMETRY_FAILED" == "true" ]]; then
+    status="failed"
+    exit_code=1
+  fi
+  if [[ "$status" == ok ]] && ! check_rename_rank_metrics "$size" "$round" "$attempt" after; then
     status="failed"
     exit_code=1
   fi

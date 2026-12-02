@@ -1022,6 +1022,13 @@ impl PreparedGetObjectReader {
         self
     }
 
+    /// Attaches or clears the one-shot body sink before constructing the reader.
+    #[must_use]
+    pub fn with_sink(mut self, sink: Option<crate::object_api::GetObjectSink>) -> Self {
+        self.opts.get_object_sink = sink;
+        self
+    }
+
     /// Constructs the body reader while retaining the metadata snapshot's read
     /// lock, then transfers that lock to the returned stream as usual. The
     /// staged caller already performed the authoritative app-layer cache probe,
