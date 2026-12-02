@@ -44,14 +44,14 @@ use std::cell::Cell;
 use std::future::Future;
 
 tokio::task_local! {
-    static CURRENT_503_SUBCAUSE: Cell<Option<&'static str>>;
+    static CURRENT_503_SUBCAUSE: Cell<Option<(&'static str, &'static str)>>;
 }
 
-/// Runs `future` with a task-local slot that captures the fine-grained subcause of any HTTP 503
-/// rendered by [`handler_error`] so [`crate::server::gateway_stack::GatewayStack::call`] can
-/// emit `x-rustfs-503-subcause` on the outer response without widening the gateway's closed
-/// inner `x-rustfs-error-cause` set.
-pub(in crate::server) async fn scope_503_subcause<F: Future>(future: F) -> (F::Output, Option<&'static str>) {
+/// Runs `future` with a task-local slot that captures the S3 error code label and fine-grained
+/// subcause of any HTTP 503 rendered by [`handler_error`] so
+/// [`crate::server::gateway_stack::GatewayStack::call`] can emit `x-rustfs-503-subcause` and
+/// count the final S3 HTTP 503 response exactly once at the outer edge.
+pub(in crate::server) async fn scope_503_subcause<F: Future>(future: F) -> (F::Output, Option<(&'static str, &'static str)>) {
     CURRENT_503_SUBCAUSE
         .scope(Cell::new(None), async move {
             let out = future.await;
@@ -191,8 +191,8 @@ pub(crate) fn handler_error(error: S3Error) -> HandlerError {
             parts.headers.as_ref(),
             parts.source.as_deref().map(|err| err as &(dyn std::error::Error + 'static)),
         );
-        rustfs_io_metrics::s3_http_metrics::record_s3_http_503_response(s3_code_metric_label(&parts.code), subcause);
-        let _ = CURRENT_503_SUBCAUSE.try_with(|slot| slot.set(Some(subcause)));
+        let code_label = s3_code_metric_label(&parts.code);
+        let _ = CURRENT_503_SUBCAUSE.try_with(|slot| slot.set(Some((code_label, subcause))));
     }
     // A declared code compares equal to the custom code of the same spelling and status.
     let code = ErrorCode::custom(parts.code.as_str().to_owned(), status);

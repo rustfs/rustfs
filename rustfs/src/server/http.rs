@@ -1874,7 +1874,7 @@ macro_rules! external_service_stack {
             .layer(SsecTransportLayer::new(connection_is_tls))
             // CRITICAL: Insert ReadinessGateLayer before business logic
             // This stops requests from hitting IAMAuth or Storage if they are not ready.
-            .layer(ReadinessGateLayer::new(readiness.clone()))
+            .layer(ReadinessGateLayer::new(readiness.clone()).with_s3_metrics(!is_console))
             // Add Keystone authentication middleware
             // This validates X-Auth-Token headers and stores credentials in task-local storage
             // Must be placed AFTER ReadinessGateLayer but BEFORE business logic
@@ -3278,7 +3278,7 @@ fn process_connection(
                 .layer(RequestContextLayer)
                 .layer(EmptyBodyContentLengthCompatLayer)
                 .layer(CatchPanicLayer::new())
-                .layer(ReadinessGateLayer::new(readiness.clone()))
+                .layer(ReadinessGateLayer::new(readiness.clone()).with_s3_metrics(false))
                 .layer(KeystoneAuthLayer::new(keystone_auth.clone()))
                 // Maintain the in-flight request gauge with an RAII guard so it is
                 // decremented exactly once per request (backlog#806-35). Placed just

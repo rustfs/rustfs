@@ -826,6 +826,8 @@ pub struct DiskHealthTracker {
     /// Authoritative atomically published runtime/status pair.
     state_snapshot: AtomicU64,
     transition_lock: std::sync::Mutex<()>,
+    /// Last authenticated peer boot epoch observed while this drive was Online.
+    last_online_boot_epoch: std::sync::Mutex<Option<Uuid>>,
     #[cfg(test)]
     test_forced_offline: AtomicBool,
 }
@@ -1278,9 +1280,30 @@ impl DiskHealthTracker {
             last_capacity_probe_unix_secs: AtomicI64::new(0),
             state_snapshot: AtomicU64::new(pack_health_state(RuntimeDriveHealthState::Online, DISK_HEALTH_OK)),
             transition_lock: std::sync::Mutex::new(()),
+            last_online_boot_epoch: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_forced_offline: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn record_online_boot_epoch(&self, boot_epoch: Option<Uuid>) {
+        let Some(epoch) = boot_epoch else {
+            return;
+        };
+        if self.runtime_state() != RuntimeDriveHealthState::Online {
+            return;
+        }
+        *self
+            .last_online_boot_epoch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(epoch);
+    }
+
+    pub(crate) fn last_online_boot_epoch(&self) -> Option<Uuid> {
+        *self
+            .last_online_boot_epoch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Log a successful operation
@@ -1303,6 +1326,7 @@ impl DiskHealthTracker {
 
     pub(crate) fn metric_epoch_for_reconnect(&self) -> Self {
         let health = Self::new();
+        health.record_online_boot_epoch(self.last_online_boot_epoch());
         // Explicit test faults stay attached to the drive across handle renewal.
         #[cfg(test)]
         if self.test_forced_offline.load(Ordering::Acquire) {

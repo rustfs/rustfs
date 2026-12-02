@@ -1041,11 +1041,13 @@ pub(crate) fn set_peer_authenticated_boot_epoch_for_addr_for_test(addr: &str, bo
         && old_epoch != new_epoch
     {
         super::internode_data_transport::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+        super::remote_locker::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+        super::remote_disk::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ForceBootEpochProbe;
+pub(crate) struct ForceBootEpochProbe;
 
 /// Actively probe a peer's cryptographically authenticated boot epoch via a signed v2 gRPC `Ping`
 /// with a fresh challenge nonce (bypassing any stale v3 replay-scope epoch so a restarted peer can
@@ -1219,6 +1221,8 @@ fn apply_peer_capabilities_response_for_connection_inner(
     }
     if let Some((old_epoch, new_epoch)) = changed_boot_epoch {
         super::internode_data_transport::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+        super::remote_locker::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+        super::remote_disk::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
     }
 }
 

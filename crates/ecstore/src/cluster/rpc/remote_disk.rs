@@ -1474,12 +1474,67 @@ pub(crate) fn is_drive_operation_progress<T>(result: &Result<T>) -> bool {
     }
 }
 
+fn is_boot_epoch_changed_status(status: &tonic::Status) -> bool {
+    status.code() == Code::Unavailable && status.message() == "RPC boot epoch changed"
+}
+
+fn is_boot_epoch_changed_disk_error(err: &DiskError) -> bool {
+    matches!(
+        err,
+        DiskError::Io(io_err)
+            if crate::cluster::rpc::client::embedded_tonic_status(io_err).is_some_and(is_boot_epoch_changed_status)
+    )
+}
+
+fn did_peer_restart_since_online(
+    current_boot_epoch: Option<Uuid>,
+    last_online_boot_epoch: Option<Uuid>,
+    initial_boot_epoch: Option<Uuid>,
+    last_restarted_boot_epoch: Option<Uuid>,
+) -> bool {
+    let Some(epoch) = current_boot_epoch else {
+        return false;
+    };
+    match last_online_boot_epoch {
+        Some(last_online) => last_online != epoch,
+        None => initial_boot_epoch.is_some_and(|init| init != epoch) || last_restarted_boot_epoch == Some(epoch),
+    }
+}
+
+enum RecoveryProbeAttempt {
+    Succeeded(rustfs_protos::proto_gen::node_service::DiskInfoResponse),
+    RetryBootEpochChanged,
+    Failed { error: Error, should_evict: bool },
+}
+
+fn classify_recovery_disk_info_attempt(
+    result: std::result::Result<tonic::Response<rustfs_protos::proto_gen::node_service::DiskInfoResponse>, tonic::Status>,
+    allow_epoch_retry: bool,
+) -> RecoveryProbeAttempt {
+    match result {
+        Ok(response) => RecoveryProbeAttempt::Succeeded(response.into_inner()),
+        Err(status) if allow_epoch_retry && is_boot_epoch_changed_status(&status) => RecoveryProbeAttempt::RetryBootEpochChanged,
+        Err(status) => {
+            let should_evict = !is_boot_epoch_changed_status(&status);
+            RecoveryProbeAttempt::Failed {
+                error: Error::from(status),
+                should_evict,
+            }
+        }
+    }
+}
+
 /// Returns `true` when an RPC outcome proves that the remote peer's gRPC server answered
-/// cleanly (`is_drive_operation_progress` OR a definitive drive-unavailable / unsupported
-/// RPC reply from that peer), rather than a timeout, transport failure, local admission
-/// rejection, or corrupt/unexpected envelope.
+/// cleanly (`is_drive_operation_progress`, an authenticated `boot_epoch` rotation rejection,
+/// OR a definitive drive-unavailable / unsupported RPC reply from that peer), rather than a
+/// timeout, transport failure, local admission rejection, or corrupt/unexpected envelope.
 pub(crate) fn is_host_rpc_progress<T>(result: &Result<T>) -> bool {
     if is_drive_operation_progress(result) {
+        return true;
+    }
+    if let Err(err) = result
+        && is_boot_epoch_changed_disk_error(err)
+    {
         return true;
     }
     matches!(
@@ -1506,19 +1561,60 @@ struct PeerTimeoutInner {
     timed_out_endpoints: std::collections::HashMap<String, tokio::time::Instant>,
     degraded_until: Option<tokio::time::Instant>,
     last_probe_allowed: Option<tokio::time::Instant>,
+    last_restarted_boot_epoch: Option<Uuid>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct PeerHealthState {
     progress_atomic: std::sync::atomic::AtomicU64,
     degraded_flag: AtomicBool,
     inner: std::sync::Mutex<PeerTimeoutInner>,
+    recovery_probe_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for PeerHealthState {
+    fn default() -> Self {
+        let (recovery_probe_tx, _) = tokio::sync::watch::channel(0_u64);
+        Self {
+            progress_atomic: std::sync::atomic::AtomicU64::new(0),
+            degraded_flag: AtomicBool::new(false),
+            inner: std::sync::Mutex::new(PeerTimeoutInner::default()),
+            recovery_probe_tx,
+        }
+    }
 }
 
 impl PeerHealthState {
     #[inline]
     pub(crate) fn dispatch_progress(&self) -> u64 {
         self.progress_atomic.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn notify_recovery_probe(&self) {
+        self.recovery_probe_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_recovery_probe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.recovery_probe_tx.subscribe()
+    }
+
+    pub(crate) fn record_authenticated_restart(&self, new_epoch: Uuid) {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.last_restarted_boot_epoch = Some(new_epoch);
+            inner.timed_out_endpoints.clear();
+            inner.degraded_until = None;
+            inner.last_probe_allowed = None;
+            self.degraded_flag.store(false, Ordering::Release);
+        }
+        self.notify_recovery_probe();
+    }
+
+    pub(crate) fn last_restarted_boot_epoch(&self) -> Option<Uuid> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_restarted_boot_epoch
     }
 
     pub(crate) fn has_progressed_since(&self, progress_before: u64) -> bool {
@@ -1645,6 +1741,34 @@ pub(crate) fn peer_health_for_addr(addr: &str) -> Arc<PeerHealthState> {
     let state = Arc::new(PeerHealthState::default());
     map.insert(addr.to_owned(), Arc::clone(&state));
     state
+}
+
+fn endpoint_matches_audience(endpoint: &str, audience: &str) -> bool {
+    endpoint
+        .parse::<http::Uri>()
+        .ok()
+        .and_then(|uri| {
+            uri.authority()
+                .map(|authority| crate::cluster::rpc::normalize_tonic_rpc_audience(authority.as_str()))
+        })
+        .and_then(std::result::Result::ok)
+        .is_some_and(|normalized| normalized == audience)
+}
+
+pub(crate) fn on_authenticated_peer_boot_epoch_changed(audience: &str, old_epoch: Uuid, new_epoch: Uuid) {
+    if old_epoch == new_epoch {
+        return;
+    }
+    let peers: Vec<Arc<PeerHealthState>> = PEER_HEALTH_REGISTRY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|(addr, _)| endpoint_matches_audience(addr, audience))
+        .map(|(_, state)| Arc::clone(state))
+        .collect();
+    for state in peers {
+        state.record_authenticated_restart(new_epoch);
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2076,6 +2200,8 @@ impl RemoteDisk {
             bulk_body_wait_timeout,
             rename_admission,
         };
+        disk.health
+            .record_online_boot_epoch(crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&disk.addr));
         record_drive_runtime_state(ep, RuntimeDriveHealthState::Online);
 
         // P3-1: move the connect cost off the first RPC by prewarming the control channel in the
@@ -2101,6 +2227,14 @@ impl RemoteDisk {
 
     pub(crate) fn is_faulty(&self) -> bool {
         self.health.is_faulty()
+    }
+
+    pub(crate) fn request_recovery_probe(&self) {
+        if self.runtime_state() == RuntimeDriveHealthState::Online {
+            return;
+        }
+        self.spawn_recovery_monitor_if_needed();
+        self.peer_health.notify_recovery_probe();
     }
 
     #[cfg(test)]
@@ -2562,7 +2696,9 @@ impl RemoteDisk {
     ) {
         let mut interval = time::interval(get_drive_returning_probe_interval());
         let peer_health = peer_health_for_addr(&addr);
+        let mut probe_rx = peer_health.subscribe_recovery_probe();
         let initial_boot_epoch = crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&addr);
+        let mut last_probe_completed: Option<time::Instant> = None;
         debug!(
             event = EVENT_REMOTE_DISK_HEALTH,
             component = LOG_COMPONENT_ECSTORE,
@@ -2587,43 +2723,68 @@ impl RemoteDisk {
                     );
                     return;
                 }
-                _ = interval.tick() => {
-                    if Self::perform_recovery_probe(&addr, &endpoint).await.is_ok() {
-                        peer_health.record_success();
-                        rustfs_io_metrics::internode_metrics::record_peer_reachable(&addr);
-                        let current_boot_epoch = crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&addr);
-                        let peer_restarted = current_boot_epoch.is_some() && current_boot_epoch != initial_boot_epoch;
-                        let became_online = if peer_restarted {
-                            health.mark_peer_restarted_online(&endpoint, "peer_restarted_disk_info_probe_success")
-                        } else {
-                            health.mark_recovery_success(&endpoint, "disk_info_probe_success")
-                        };
-                        debug!(
-                            event = EVENT_REMOTE_DISK_HEALTH,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-                            endpoint = %endpoint,
-                            addr,
-                            peer_restarted,
-                            state = "recovery_probe_succeeded",
-                            "Remote disk recovery probe succeeded"
-                        );
-                        if became_online {
-                            debug!(
-                                event = EVENT_REMOTE_DISK_HEALTH,
-                                component = LOG_COMPONENT_ECSTORE,
-                                subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-                                endpoint = %endpoint,
-                                addr,
-                                state = "recovered",
-                                "Remote disk recovered"
-                            );
-                            return;
-                        }
-                    } else {
-                        health.mark_failure(&endpoint, "disk_info_probe_failed");
+                _ = interval.tick() => {}
+                changed = probe_rx.changed() => {
+                    if changed.is_err() {
+                        return;
                     }
+                    if let Some(last) = last_probe_completed {
+                        let min_gap = Duration::from_millis(50);
+                        let elapsed = last.elapsed();
+                        if elapsed < min_gap {
+                            tokio::select! {
+                                _ = cancel_token.cancelled() => return,
+                                _ = time::sleep(min_gap - elapsed) => {}
+                            }
+                        }
+                    }
+                    let _ = probe_rx.borrow_and_update();
+                    interval.reset();
                 }
+            }
+
+            if Self::perform_recovery_probe(&addr, &endpoint).await.is_ok() {
+                last_probe_completed = Some(time::Instant::now());
+                peer_health.record_success();
+                rustfs_io_metrics::internode_metrics::record_peer_reachable(&addr);
+                let current_boot_epoch = crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&addr);
+                let peer_restarted = did_peer_restart_since_online(
+                    current_boot_epoch,
+                    health.last_online_boot_epoch(),
+                    initial_boot_epoch,
+                    peer_health.last_restarted_boot_epoch(),
+                );
+                let became_online = if peer_restarted {
+                    health.mark_peer_restarted_online(&endpoint, "peer_restarted_disk_info_probe_success")
+                } else {
+                    health.mark_recovery_success(&endpoint, "disk_info_probe_success")
+                };
+                debug!(
+                    event = EVENT_REMOTE_DISK_HEALTH,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+                    endpoint = %endpoint,
+                    addr,
+                    peer_restarted,
+                    state = "recovery_probe_succeeded",
+                    "Remote disk recovery probe succeeded"
+                );
+                if became_online {
+                    health.record_online_boot_epoch(current_boot_epoch);
+                    debug!(
+                        event = EVENT_REMOTE_DISK_HEALTH,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+                        endpoint = %endpoint,
+                        addr,
+                        state = "recovered",
+                        "Remote disk recovered"
+                    );
+                    return;
+                }
+            } else {
+                last_probe_completed = Some(time::Instant::now());
+                health.mark_failure(&endpoint, "disk_info_probe_failed");
             }
         }
     }
@@ -2654,8 +2815,14 @@ impl RemoteDisk {
         };
         self.peer_health.record_success();
         rustfs_io_metrics::internode_metrics::record_peer_reachable(&self.addr);
-        self.health
-            .mark_peer_restarted_online(&self.endpoint, "on_demand_quorum_recovery_probe_success")
+        let became_online = self
+            .health
+            .mark_peer_restarted_online(&self.endpoint, "on_demand_quorum_recovery_probe_success");
+        if became_online {
+            self.health
+                .record_online_boot_epoch(crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&self.addr));
+        }
+        became_online
     }
 
     async fn perform_recovery_probe(addr: &str, endpoint: &Endpoint) -> Result<()> {
@@ -2667,18 +2834,28 @@ impl RemoteDisk {
             })
             .map_err(|err| (Error::other(format!("encode DiskInfoOptions failed: {err}")), false))?;
             let addr = addr.to_string();
+            let disk = endpoint.to_string();
             let mut client = node_service_time_out_client(&addr, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
                 .await
                 .map_err(|err| (Error::RemoteClientUnavailable(err.to_string()), true))?;
-            let request = Request::new(DiskInfoRequest {
-                disk: endpoint.to_string(),
-                opts,
-            });
-            let response = client
-                .disk_info(request)
-                .await
-                .map_err(|err| (Error::from(err), true))?
-                .into_inner();
+            let first = client
+                .disk_info(Request::new(DiskInfoRequest {
+                    disk: disk.clone(),
+                    opts: opts.clone(),
+                }))
+                .await;
+            let response = match classify_recovery_disk_info_attempt(first, true) {
+                RecoveryProbeAttempt::Succeeded(response) => response,
+                RecoveryProbeAttempt::RetryBootEpochChanged => {
+                    let retry = client.disk_info(Request::new(DiskInfoRequest { disk, opts })).await;
+                    match classify_recovery_disk_info_attempt(retry, false) {
+                        RecoveryProbeAttempt::Succeeded(response) => response,
+                        RecoveryProbeAttempt::Failed { error, should_evict } => return Err((error, should_evict)),
+                        RecoveryProbeAttempt::RetryBootEpochChanged => unreachable!(),
+                    }
+                }
+                RecoveryProbeAttempt::Failed { error, should_evict } => return Err((error, should_evict)),
+            };
             if !response.success {
                 return Err((response.error.unwrap_or_default().into(), false));
             }
@@ -2745,6 +2922,8 @@ impl RemoteDisk {
         }
         if operation_result.is_ok() {
             self.health.record_operation_success(&self.endpoint, "operation_success");
+            self.health
+                .record_online_boot_epoch(crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&self.addr));
         } else if is_drive_operation_progress(operation_result) {
             self.health.record_domain_progress();
         }
@@ -2802,6 +2981,12 @@ impl RemoteDisk {
                 .execute_with_timeout_for_op_and_health_action(op, &operation, attempt_timeout, health_action)
                 .await
             {
+                Err(err) if attempt < max_retries && is_boot_epoch_changed_disk_error(&err) => {
+                    attempt += 1;
+                    if self.health.is_faulty() {
+                        return Err(DiskError::FaultyDisk);
+                    }
+                }
                 Err(err) if attempt < max_retries && is_network_like_disk_error(&err) => {
                     if matches!(err, DiskError::Timeout) && self.peer_health.is_degraded() {
                         return Err(err);
@@ -2995,11 +3180,11 @@ impl RemoteDisk {
                 // Server-streaming batch headers prove the peer's gRPC server responded, NOT
                 // that the representative drive `self` has executed its individual disk item yet.
                 self.record_host_only_outcome_progress(&operation_result);
-                let evict = operation_result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| !error.is_metacache_output_stream_closed() && is_network_like_disk_error(error))
-                    && self.health.completed_ops() == drive_completed_before
+                let evict = operation_result.as_ref().err().is_some_and(|error| {
+                    !error.is_metacache_output_stream_closed()
+                        && !is_boot_epoch_changed_disk_error(error)
+                        && is_network_like_disk_error(error)
+                }) && self.health.completed_ops() == drive_completed_before
                     && !self.peer_health.has_progressed_since(host_completed_before);
                 self.handle_network_like_error(
                     op,
@@ -3071,6 +3256,7 @@ impl RemoteDisk {
     ) {
         if let Err(err) = operation_result
             && !err.is_metacache_output_stream_closed()
+            && !is_boot_epoch_changed_disk_error(err)
             && is_network_like_disk_error(err)
         {
             counter!(
@@ -16194,5 +16380,124 @@ mod tests {
             assert!(!is_drive_operation_progress(&res), "{res:?} must NOT count as drive progress");
             assert!(!is_host_rpc_progress(&res), "{res:?} must NOT count as host progress");
         }
+    }
+
+    #[test]
+    fn recovery_probe_retries_once_on_authenticated_boot_epoch_change_without_evicting() {
+        assert!(matches!(
+            classify_recovery_disk_info_attempt(Err(tonic::Status::unavailable("RPC boot epoch changed")), true),
+            RecoveryProbeAttempt::RetryBootEpochChanged
+        ));
+        match classify_recovery_disk_info_attempt(Err(tonic::Status::unavailable("RPC boot epoch changed")), false) {
+            RecoveryProbeAttempt::Failed { should_evict, .. } => {
+                assert!(!should_evict, "authenticated epoch rejection must not evict live channel");
+            }
+            _ => panic!("expected terminal failure after single epoch retry"),
+        }
+        match classify_recovery_disk_info_attempt(
+            Ok(tonic::Response::new(rustfs_protos::proto_gen::node_service::DiskInfoResponse {
+                success: true,
+                ..Default::default()
+            })),
+            false,
+        ) {
+            RecoveryProbeAttempt::Succeeded(response) => assert!(response.success),
+            _ => panic!("expected success"),
+        }
+        match classify_recovery_disk_info_attempt(Err(tonic::Status::unavailable("tcp connect error: connection refused")), true)
+        {
+            RecoveryProbeAttempt::Failed { should_evict, .. } => {
+                assert!(should_evict, "genuine transport unavailability must evict cached channel");
+            }
+            _ => panic!("expected immediate transport failure"),
+        }
+    }
+
+    #[test]
+    fn peer_restart_detection_handles_pre_rotated_replay_epoch_and_preserves_disk_probation() {
+        let e1 = Uuid::from_u128(1);
+        let e2 = Uuid::from_u128(2);
+
+        // Even if another RPC (e.g. UnLock or Ping) rotated PEER_REPLAY_STATES to e2 before
+        // monitor_remote_disk_recovery captured `initial_boot_epoch`, `last_online_boot_epoch == e1`
+        // proves this drive has not yet been online in e2.
+        assert!(did_peer_restart_since_online(Some(e2), Some(e1), Some(e2), Some(e2)));
+
+        // Cold drive that never ran a unary op before crash still detects e1 -> e2 via PeerHealthState.
+        assert!(did_peer_restart_since_online(Some(e2), None, Some(e2), Some(e2)));
+
+        // Once the drive has been Online in e2 (`last_online_boot_epoch == Some(e2)`), a later
+        // single-disk fault within the same boot epoch e2 must NOT bypass Returning probation.
+        assert!(!did_peer_restart_since_online(Some(e2), Some(e2), Some(e2), Some(e2)));
+        assert!(!did_peer_restart_since_online(Some(e1), None, Some(e1), None));
+        assert!(!did_peer_restart_since_online(None, Some(e1), None, None));
+    }
+
+    #[tokio::test]
+    async fn boot_epoch_change_clears_degradation_and_wakes_all_drive_recovery_subscribers() {
+        let peer_a = "http://127.0.0.1:29501";
+        let peer_b = "http://127.0.0.1:29502";
+        let state_a = peer_health_for_addr(peer_a);
+        let state_b = peer_health_for_addr(peer_b);
+        clear_host_timeout_degradation(peer_a);
+        clear_host_timeout_degradation(peer_b);
+
+        record_host_disk_timeout(peer_a, "http://127.0.0.1:29501/d1");
+        record_host_disk_timeout(peer_a, "http://127.0.0.1:29501/d2");
+        record_host_disk_timeout(peer_b, "http://127.0.0.1:29502/d1");
+        record_host_disk_timeout(peer_b, "http://127.0.0.1:29502/d2");
+        assert!(state_a.is_degraded());
+        assert!(state_b.is_degraded());
+
+        let mut receivers: Vec<_> = (0..4).map(|_| state_a.subscribe_recovery_probe()).collect();
+        let audience_a = crate::cluster::rpc::normalize_tonic_rpc_audience("127.0.0.1:29501").expect("valid audience");
+        let new_epoch = Uuid::new_v4();
+        on_authenticated_peer_boot_epoch_changed(&audience_a, Uuid::new_v4(), new_epoch);
+
+        assert!(!state_a.is_degraded(), "restarted peer must clear stale timeout degradation");
+        assert_eq!(state_a.last_restarted_boot_epoch(), Some(new_epoch));
+        assert!(state_b.is_degraded(), "independent peer degradation must remain isolated");
+        for rx in &mut receivers {
+            timeout(Duration::from_millis(50), rx.changed())
+                .await
+                .expect("every drive recovery subscriber must wake without waiting for interval tick")
+                .expect("sender remains alive");
+        }
+        clear_host_timeout_degradation(peer_b);
+    }
+
+    #[tokio::test]
+    async fn boot_epoch_changed_rejection_advances_host_progress_without_marking_drive_suspect() {
+        let ep = Endpoint::try_from("http://127.0.0.1:29503/data1").expect("valid endpoint");
+        let disk = RemoteDisk::new(
+            &ep,
+            &DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+            Arc::new(crate::cluster::rpc::internode_data_transport::TcpHttpInternodeDataTransport),
+        )
+        .await
+        .expect("create remote disk");
+        let host_before = disk.peer_health.dispatch_progress();
+
+        let err = disk
+            .execute_with_timeout_for_op(
+                "write_metadata",
+                || async { Err::<(), Error>(Error::from(tonic::Status::unavailable("RPC boot epoch changed"))) },
+                Duration::from_secs(1),
+            )
+            .await
+            .expect_err("mutating RPC must still surface pre-execution epoch rejection to caller");
+        assert!(is_boot_epoch_changed_disk_error(&err));
+        assert_eq!(
+            disk.runtime_state(),
+            RuntimeDriveHealthState::Online,
+            "authenticated boot-epoch rotation on a live peer must not mark its drive Suspect/Offline"
+        );
+        assert!(
+            disk.peer_health.dispatch_progress() > host_before,
+            "authenticated boot-epoch rotation reply proves host gRPC progress"
+        );
     }
 }

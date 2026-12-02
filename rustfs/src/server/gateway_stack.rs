@@ -385,6 +385,11 @@ impl GatewayStack {
         // `Connection` is an HTTP/1 header; HTTP/2 and HTTP/3 forbid it and end only the stream.
         let http1 = request.version() < http::Version::HTTP_2;
         let is_head = request.method() == http::Method::HEAD;
+        let record_s3_503 = !self.control_plane
+            && request
+                .extensions()
+                .get::<crate::server::legacy_compat::StsQueryRequest>()
+                .is_none();
         let service = match self.object_lambda_fallback.as_ref() {
             Some(fallback) if crate::admin::router::object_lambda_target(request.method(), request.uri()).is_some() => {
                 fallback.clone()
@@ -407,13 +412,15 @@ impl GatewayStack {
             // adapter's connection verdict is kept.
             let (mut response, subcause_503) =
                 crate::server::gateway_handlers::scope_503_subcause(async move { service.call(request).await }).await;
-            if response.status() == http::StatusCode::SERVICE_UNAVAILABLE
-                && let Some(subcause) = subcause_503
-            {
-                response.headers_mut().insert(
-                    http::HeaderName::from_static("x-rustfs-503-subcause"),
-                    http::HeaderValue::from_static(subcause),
-                );
+            if response.status() == http::StatusCode::SERVICE_UNAVAILABLE {
+                let (code_label, subcause) = subcause_503.unwrap_or(("ServiceUnavailable", "iam_auth_unavailable"));
+                response
+                    .headers_mut()
+                    .entry(http::HeaderName::from_static("x-rustfs-503-subcause"))
+                    .or_insert_with(|| http::HeaderValue::from_static(subcause));
+                if record_s3_503 {
+                    rustfs_io_metrics::s3_http_metrics::record_s3_http_503_response(code_label, subcause);
+                }
             }
             if track_plaintext_post_ssec && is_plaintext_ssec_refusal_response(&response) {
                 report_plaintext_ssec();

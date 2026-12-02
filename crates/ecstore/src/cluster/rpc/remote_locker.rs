@@ -164,6 +164,7 @@ struct LockPeerChannelHealth {
     request_backoff: Duration,
     request_probe_generation: Option<u64>,
     next_probe_generation: u64,
+    breaker_epoch: u64,
     request_in_flight: usize,
     late_release_in_flight: usize,
     /// Timed-out RPCs still running in the background for this peer.
@@ -179,9 +180,11 @@ struct TimeoutLogHealth {
 #[derive(Debug, Clone, Copy)]
 struct LockRequestAdmission {
     probe_generation: Option<u64>,
+    admitted_epoch: u64,
 }
 
 impl LockRequestAdmission {
+    #[cfg(test)]
     fn is_probe(self) -> bool {
         self.probe_generation.is_some()
     }
@@ -190,6 +193,37 @@ impl LockRequestAdmission {
 fn lock_peer_channel_health() -> &'static Mutex<HashMap<String, LockPeerChannelHealth>> {
     static HEALTH: OnceLock<Mutex<HashMap<String, LockPeerChannelHealth>>> = OnceLock::new();
     HEALTH.get_or_init(Mutex::default)
+}
+
+fn endpoint_matches_audience(endpoint: &str, audience: &str) -> bool {
+    endpoint
+        .parse::<http::Uri>()
+        .ok()
+        .and_then(|uri| {
+            uri.authority()
+                .map(|authority| crate::cluster::rpc::normalize_tonic_rpc_audience(authority.as_str()))
+        })
+        .and_then(std::result::Result::ok)
+        .is_some_and(|normalized| normalized == audience)
+}
+
+pub(crate) fn on_authenticated_peer_boot_epoch_changed(audience: &str, old_epoch: uuid::Uuid, new_epoch: uuid::Uuid) {
+    if old_epoch == new_epoch {
+        return;
+    }
+    let mut peers = lock_peer_channel_health()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (addr, health) in peers.iter_mut() {
+        if endpoint_matches_audience(addr, audience) {
+            health.consecutive_timeouts = 0;
+            health.request_consecutive_timeouts = 0;
+            health.request_backoff_until = None;
+            health.request_backoff = Duration::ZERO;
+            health.request_probe_generation = None;
+            health.breaker_epoch = health.breaker_epoch.saturating_add(1);
+        }
+    }
 }
 
 fn timeout_log_health() -> &'static Mutex<HashMap<(String, &'static str), TimeoutLogHealth>> {
@@ -595,13 +629,16 @@ impl RemoteClient {
             health.last_success = Some(Instant::now());
             health.consecutive_timeouts = 0;
             if is_request_breaker_operation(op) {
-                let is_probe = admission.is_some_and(LockRequestAdmission::is_probe);
-                if health.request_backoff_until.is_none() || is_probe {
+                let is_active_probe = admission
+                    .and_then(|token| token.probe_generation)
+                    .is_some_and(|generation| health.request_probe_generation == Some(generation));
+                if health.request_backoff_until.is_none() || is_active_probe {
                     health.request_consecutive_timeouts = 0;
                     health.request_backoff_until = None;
                     health.request_backoff = Duration::ZERO;
+                    health.breaker_epoch = health.breaker_epoch.saturating_add(1);
                 }
-                if is_probe && admission.is_some_and(|admission| health.request_probe_generation == admission.probe_generation) {
+                if is_active_probe {
                     health.request_probe_generation = None;
                 }
             }
@@ -634,7 +671,10 @@ impl RemoteClient {
     /// channel liveness and request admission are deliberately separate.
     fn admit_lock_request(&self, op: &'static str) -> Option<LockRequestAdmission> {
         if !is_request_breaker_operation(op) {
-            return Some(LockRequestAdmission { probe_generation: None });
+            return Some(LockRequestAdmission {
+                probe_generation: None,
+                admitted_epoch: 0,
+            });
         }
 
         let now = Instant::now();
@@ -645,7 +685,13 @@ impl RemoteClient {
             }
             let Some(until) = health.request_backoff_until else {
                 health.request_in_flight += 1;
-                return (Some(LockRequestAdmission { probe_generation: None }), "none");
+                return (
+                    Some(LockRequestAdmission {
+                        probe_generation: None,
+                        admitted_epoch: health.breaker_epoch,
+                    }),
+                    "none",
+                );
             };
             if now < until || health.request_probe_generation.is_some() {
                 return (None, "breaker_open");
@@ -657,6 +703,7 @@ impl RemoteClient {
             (
                 Some(LockRequestAdmission {
                     probe_generation: Some(generation),
+                    admitted_epoch: health.breaker_epoch,
                 }),
                 "none",
             )
@@ -693,6 +740,11 @@ impl RemoteClient {
 
         let now = Instant::now();
         with_lock_peer_health(&self.addr, |health| {
+            // Ignore straggler timeouts from RPCs admitted before a newer lock RPC succeeded
+            // (including half-open recovery or authenticated peer restart).
+            if admission.is_some_and(|token| token.admitted_epoch < health.breaker_epoch) {
+                return;
+            }
             // Once request backoff is active (`request_backoff_until.is_some()`), only a timeout
             // from the currently admitted half-open probe generation may escalate or re-arm the
             // backoff window. Straggler timeouts from RPCs admitted before backoff opened
@@ -1995,7 +2047,10 @@ impl LockClient for RemoteClient {
                 return false;
             }
         };
-        let ping_req = Request::new(Self::build_ping_request());
+        let mut ping_req = Request::new(Self::build_ping_request());
+        ping_req
+            .extensions_mut()
+            .insert(crate::cluster::rpc::client::ForceBootEpochProbe);
         match self
             .execute_rpc(
                 "ping",
@@ -2257,9 +2312,21 @@ mod tests {
         });
 
         let probe = client.admit_lock_request("lock").expect("probe should be admitted");
-        client.release_lock_request("lock", Some(LockRequestAdmission { probe_generation: None }));
+        client.release_lock_request(
+            "lock",
+            Some(LockRequestAdmission {
+                probe_generation: None,
+                admitted_epoch: 0,
+            }),
+        );
         assert!(lock_peer_health_for_test(addr).request_probe_generation.is_some());
-        client.record_rpc_success("lock", Some(LockRequestAdmission { probe_generation: None }));
+        client.record_rpc_success(
+            "lock",
+            Some(LockRequestAdmission {
+                probe_generation: None,
+                admitted_epoch: 0,
+            }),
+        );
         assert!(lock_peer_health_for_test(addr).request_probe_generation.is_some());
         client.release_lock_request("lock", Some(probe));
         assert!(lock_peer_health_for_test(addr).request_probe_generation.is_none());
@@ -2329,6 +2396,144 @@ mod tests {
         client.record_request_timeout("lock", Duration::from_millis(100), Some(probe));
         client.release_lock_request("lock", Some(probe));
         assert_eq!(lock_peer_health_for_test(addr).request_backoff, initial_backoff * 2);
+        reset_lock_peer_health_for_test(addr);
+    }
+
+    #[test]
+    fn stale_pre_recovery_stragglers_do_not_reopen_breaker_after_half_open_probe_succeeds() {
+        let addr = "http://breaker-stale-reopen-test:9000";
+        let client = RemoteClient::new(addr.to_string());
+        reset_lock_peer_health_for_test(addr);
+
+        // Admit pre-outage requests while the breaker is still closed.
+        let mut stale_admissions = Vec::new();
+        for _ in 0..LOCK_RPC_REQUEST_BACKOFF_THRESHOLD {
+            stale_admissions.push(
+                client
+                    .admit_lock_request("lock")
+                    .expect("pre-outage request should be admitted"),
+            );
+        }
+
+        // Subsequent timeouts open the breaker.
+        for _ in 0..LOCK_RPC_REQUEST_BACKOFF_THRESHOLD {
+            let failing = client
+                .admit_lock_request("lock")
+                .expect("request before threshold should be admitted");
+            client.record_request_timeout("lock", Duration::from_millis(100), Some(failing));
+            client.release_lock_request("lock", Some(failing));
+        }
+        assert!(
+            lock_peer_health_for_test(addr).request_backoff_until.is_some(),
+            "breaker must be open after threshold timeouts"
+        );
+
+        // Expire the backoff window and recover via a successful half-open probe.
+        with_lock_peer_health(addr, |health| {
+            health.request_backoff_until = Some(Instant::now() - Duration::from_millis(5));
+        });
+        let probe = client
+            .admit_lock_request("lock")
+            .expect("half-open breaker must admit recovery probe");
+        assert!(probe.is_probe());
+        client.record_rpc_success("lock", Some(probe));
+        client.release_lock_request("lock", Some(probe));
+        assert!(
+            lock_peer_health_for_test(addr).request_backoff_until.is_none(),
+            "successful half-open probe must close the breaker"
+        );
+
+        // Late timeouts from the pre-recovery stragglers arrive after the peer has already recovered.
+        for stale in stale_admissions {
+            client.record_request_timeout("lock", Duration::from_millis(100), Some(stale));
+            client.release_lock_request("lock", Some(stale));
+        }
+
+        let health = lock_peer_health_for_test(addr);
+        assert_eq!(
+            health.request_consecutive_timeouts, 0,
+            "stale pre-recovery stragglers must not accumulate consecutive timeouts after recovery"
+        );
+        assert!(
+            health.request_backoff_until.is_none(),
+            "stale pre-recovery stragglers must not re-open the recovered breaker"
+        );
+        reset_lock_peer_health_for_test(addr);
+    }
+
+    #[test]
+    fn stale_probe_success_cannot_close_later_probe_backoff() {
+        let addr = "http://breaker-stale-probe-success-test:9000";
+        let client = RemoteClient::new(addr.to_string());
+        reset_lock_peer_health_for_test(addr);
+        with_lock_peer_health(addr, |health| {
+            health.request_backoff_until = Some(Instant::now() - Duration::from_millis(1));
+        });
+
+        let first = client.admit_lock_request("lock").expect("first probe should be admitted");
+        client.record_request_timeout("lock", Duration::from_millis(100), Some(first));
+        client.release_lock_request("lock", Some(first));
+
+        with_lock_peer_health(addr, |health| {
+            health.request_backoff_until = Some(Instant::now() - Duration::from_millis(1));
+        });
+        let second = client.admit_lock_request("lock").expect("second probe should be admitted");
+        assert_ne!(first.probe_generation, second.probe_generation);
+
+        // A late success carrying the superseded first probe token must not clear backoff while
+        // the second probe generation owns the half-open slot.
+        client.record_rpc_success("lock", Some(first));
+        let health = lock_peer_health_for_test(addr);
+        assert!(
+            health.request_backoff_until.is_some(),
+            "superseded probe token must not close the active backoff window"
+        );
+        assert_eq!(health.request_probe_generation, second.probe_generation);
+
+        client.release_lock_request("lock", Some(second));
+        reset_lock_peer_health_for_test(addr);
+    }
+
+    #[test]
+    fn authenticated_peer_boot_epoch_change_clears_open_lock_breaker() {
+        let addr = "http://127.0.0.1:19987";
+        let client = RemoteClient::new(addr.to_string());
+        reset_lock_peer_health_for_test(addr);
+        let old_epoch = uuid::Uuid::from_u128(0x1111);
+        let new_epoch = uuid::Uuid::from_u128(0x2222);
+        crate::cluster::rpc::client::set_peer_authenticated_boot_epoch_for_addr_for_test(addr, Some(old_epoch));
+
+        let stale_pre_restart = client
+            .admit_lock_request("lock")
+            .expect("initial lock request should be admitted");
+        for _ in 0..LOCK_RPC_REQUEST_BACKOFF_THRESHOLD {
+            let req = client.admit_lock_request("lock").expect("admitted before threshold");
+            client.record_request_timeout("lock", Duration::from_secs(4), Some(req));
+            client.release_lock_request("lock", Some(req));
+        }
+        assert!(client.admit_lock_request("lock").is_none(), "breaker should be open during peer outage");
+
+        // Same-epoch ping does not clear lock request backoff (channel liveness != lock capacity).
+        client.record_rpc_success("ping", None);
+        assert!(
+            client.admit_lock_request("lock").is_none(),
+            "same-epoch ping must keep lock request backoff separate"
+        );
+
+        // Authenticated peer restart transitions boot_epoch -> stale backoff from dead incarnation clears.
+        crate::cluster::rpc::client::set_peer_authenticated_boot_epoch_for_addr_for_test(addr, Some(new_epoch));
+        let post_restart = client
+            .admit_lock_request("lock")
+            .expect("authenticated peer restart must clear stale lock request backoff immediately");
+        assert!(!post_restart.is_probe());
+        client.release_lock_request("lock", Some(post_restart));
+
+        // Even if the pre-restart straggler times out after restart, it must not re-arm timeouts.
+        client.record_request_timeout("lock", Duration::from_secs(4), Some(stale_pre_restart));
+        client.release_lock_request("lock", Some(stale_pre_restart));
+        assert_eq!(lock_peer_health_for_test(addr).request_consecutive_timeouts, 0);
+
+        crate::cluster::rpc::client::clear_peer_replay_state_for_addr(addr).expect("clear test replay state");
         reset_lock_peer_health_for_test(addr);
     }
 
