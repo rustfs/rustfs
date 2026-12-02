@@ -1970,7 +1970,7 @@ async fn vector_bucket_denied_by_generic_and_owned_authorization() {
                         ..Default::default()
                     }),
                     is_owner,
-                    bucket: Some("rustfs-v-reserved-even-without-metadata".to_owned()),
+                    bucket: Some("rustfs-v-0123456789abcdef0123456789abcdef0123456789abcdef".to_owned()),
                     object: Some("indexes/private/object".to_owned()),
                     ..Default::default()
                 });
@@ -1999,4 +1999,32 @@ async fn vector_bucket_denied_by_generic_and_owned_authorization() {
             assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
         }
     }
+
+    let mut legacy_owner = {
+        let mut extensions = Extensions::new();
+        extensions.insert(ReqInfo {
+            cred: Some(Credentials {
+                access_key: "managed-isolation-user".to_owned(),
+                ..Default::default()
+            }),
+            is_owner: true,
+            bucket: Some("rustfs-v-legacy-general".to_owned()),
+            object: None,
+            ..Default::default()
+        });
+        RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method: Method::GET,
+                uri: Uri::from_static("/"),
+                headers: HeaderMap::new(),
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            extensions,
+        )
+    };
+    crate::app::authorize_owned_request(&mut legacy_owner, Action::S3Action(S3Action::ListBucketAction), None)
+        .await
+        .expect("pre-existing non-canonical rustfs-v-* general bucket must remain accessible to owner");
 }
