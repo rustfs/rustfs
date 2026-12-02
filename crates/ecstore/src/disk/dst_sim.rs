@@ -70,6 +70,12 @@ use crate::disk::{
     endpoint::Endpoint,
     error::{DiskError, Error, Result},
     format::FormatV3,
+    multipart_source::{
+        MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartProofKind, MultipartPublicationResult, MultipartSourceOperation,
+        MultipartSourcePhase, MultipartSourceProof, MultipartSourceRequest, MultipartSourceResponse, MultipartSourceSnapshot,
+        MultipartUndoCapability, ProofVerificationContext, PublicationIdentity, SourceConditionV1, capture_source_condition,
+        publication_identity, require_source_condition, strip_transport_condition,
+    },
     part_transaction_path, validate_delete_recovery_options, validate_format_control_path,
 };
 use crate::erasure::coding::{self, bitrot_verify};
@@ -78,6 +84,8 @@ use crate::set_disk::SetDisks;
 use crate::store::init_format::save_format_file;
 
 const DST_DELETE_TX_DIR: &str = ".rustfs.sys/dst-del-tx";
+const DST_MULTIPART_STATE: &str = ".dst-mpu-consumed";
+const DST_MULTIPART_ANCHOR: &str = ".dst-mpu-retirement-anchor";
 const DEFAULT_SIM_CAPACITY_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 fn sim_to_io_err(err: SimErr) -> IoError {
@@ -210,6 +218,22 @@ struct SimDeleteTxRecord {
     backup_xl: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimMultipartAnchor {
+    disk_id: Uuid,
+    physical_slot: usize,
+    publication: PublicationIdentity,
+    original_sha256: [u8; 32],
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimMultipartState {
+    anchor: SimMultipartAnchor,
+    capability_sha256: Option<[u8; 32]>,
+}
+
 /// Deterministic simulated disk implementing production [`DiskAPI`] directly
 /// on top of [`SimDiskIo`].
 #[derive(Clone)]
@@ -226,6 +250,7 @@ pub struct DstSimDisk {
     scanning: Arc<AtomicU32>,
     delete_tx_lock: Arc<tokio::sync::Mutex<()>>,
     cas_lock: Arc<tokio::sync::Mutex<()>>,
+    multipart_publication_lock: Arc<tokio::sync::Mutex<()>>,
     configured_capacity: Arc<RwLock<Option<u64>>>,
     multipart_proof_authority: Arc<RwLock<Option<crate::disk::multipart_source::ProofVerificationContext>>>,
 }
@@ -281,6 +306,7 @@ impl DstSimDisk {
             scanning: Arc::new(AtomicU32::new(0)),
             delete_tx_lock: Arc::new(tokio::sync::Mutex::new(())),
             cas_lock: Arc::new(tokio::sync::Mutex::new(())),
+            multipart_publication_lock: Arc::new(tokio::sync::Mutex::new(())),
             configured_capacity: Arc::new(RwLock::new(None)),
             multipart_proof_authority: Arc::new(RwLock::new(None)),
         }
@@ -297,6 +323,12 @@ impl DstSimDisk {
 
     pub fn sim(&self) -> &SimDiskIo {
         &self.sim
+    }
+
+    /// Returns the simulator-only retirement witness path for fault injection.
+    pub fn multipart_retirement_anchor_path(volume: &str, object: &str, data_dir: Uuid) -> Result<String> {
+        let target_dir = join_vol_path(volume, object)?;
+        Ok(format!("{target_dir}/{data_dir}/{DST_MULTIPART_ANCHOR}"))
     }
 
     pub fn crash_registry(&self) -> &CrashRegistry {
@@ -429,6 +461,241 @@ impl DstSimDisk {
         self.sim.rename(&tmp_path, rel_path).await.map_err(map_sim_err)?;
         self.fsync_parent_chain(parent).await?;
         Ok(())
+    }
+
+    fn multipart_authority(&self) -> Result<ProofVerificationContext> {
+        self.multipart_proof_authority
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(DiskError::UnsupportedDisk)
+    }
+
+    async fn sync_multipart_source_absence(&self, mut path: &str) -> Result<()> {
+        while let Some((parent, _)) = path.rsplit_once('/') {
+            match self.sim.stat(parent).await {
+                Ok(contents) if contents.is_dir => return self.fsync_parent_chain(parent).await,
+                Ok(_) => return Err(DiskError::ConditionalDeleteConflict),
+                Err(SimErr::NotFound(_)) => path = parent,
+                Err(error) => return Err(map_sim_err(error)),
+            }
+        }
+        self.fsync_parent_chain("").await
+    }
+
+    async fn prepare_multipart_anchor(
+        &self,
+        source_dir: &str,
+        src_path: &str,
+        target: (&str, &str),
+        fi: &FileInfo,
+        publication: PublicationIdentity,
+    ) -> Result<SimMultipartAnchor> {
+        self.multipart_authority()?;
+        let condition = require_source_condition(fi)?;
+        if publication.lineage.path != src_path
+            || (publication.lineage.bucket.as_str(), publication.lineage.object.as_str()) != target
+            || condition.attach(&mut fi.clone())? != publication
+            || publication.lineage.geometry.distribution.get(self.disk_idx) != Some(&fi.erasure.index)
+        {
+            return Err(DiskError::ConditionalDeleteConflict);
+        }
+        match self.sim.stat(&format!("{source_dir}/{DST_MULTIPART_STATE}")).await {
+            Err(SimErr::NotFound(_)) => {}
+            Err(error) => return Err(map_sim_err(error)),
+            Ok(_) => return Err(DiskError::ConditionalDeleteConflict),
+        }
+        let original = self
+            .sim
+            .read_file(&format!("{source_dir}/{STORAGE_FORMAT_FILE}"))
+            .await
+            .map_err(map_sim_err)?;
+        let original_fi = get_file_info(
+            &original,
+            RUSTFS_META_MULTIPART_BUCKET,
+            src_path,
+            &publication.lineage.original_version_id.unwrap_or_default().to_string(),
+            FileInfoOpts {
+                data: false,
+                include_free_versions: false,
+                include_part_checksums: true,
+            },
+        )?;
+        if capture_source_condition(target.0, target.1, src_path, &original_fi, publication.attempt)? != condition
+            || publication.lineage.geometry.distribution.get(self.disk_idx) != Some(&original_fi.erasure.index)
+        {
+            return Err(DiskError::ConditionalDeleteConflict);
+        }
+        Ok(SimMultipartAnchor {
+            disk_id: self.get_disk_id().await?.ok_or(DiskError::InconsistentDisk)?,
+            physical_slot: self.disk_idx,
+            publication,
+            original_sha256: Sha256::digest(original).into(),
+        })
+    }
+
+    fn multipart_snapshot(
+        anchor: &SimMultipartAnchor,
+        revision: u64,
+        phase: MultipartSourcePhase,
+        record: &[u8],
+        target: &[u8],
+        capability_sha256: Option<[u8; 32]>,
+    ) -> MultipartSourceSnapshot {
+        let state_sha256: [u8; 32] = Sha256::digest(record).into();
+        let mut inventory = Sha256::new();
+        inventory.update(state_sha256);
+        inventory.update(Sha256::digest(target));
+        MultipartSourceSnapshot {
+            disk_id: anchor.disk_id,
+            physical_slot: anchor.physical_slot,
+            lineage: anchor.publication.lineage.clone(),
+            generation: anchor.publication.source_generation,
+            revision,
+            phase,
+            state_sha256,
+            head_sha256: None,
+            inventory_sha256: inventory.finalize().into(),
+            capability_sha256,
+            publication: Some(anchor.publication.clone()),
+        }
+    }
+
+    async fn publish_multipart_witness(
+        &self,
+        source_dir: &str,
+        target_dir: &str,
+        anchor: SimMultipartAnchor,
+        target: &[u8],
+    ) -> Result<MultipartPublicationResult> {
+        let authority = self.multipart_authority()?;
+        let anchor_path = format!("{target_dir}/{}/{DST_MULTIPART_ANCHOR}", anchor.publication.final_data_dir);
+        let anchor_bytes = rmp_serde::to_vec_named(&anchor).map_err(Error::other)?;
+        self.write_durable_file(&anchor_path, Bytes::from(anchor_bytes)).await?;
+
+        let undo_capability = MultipartUndoCapability::new();
+        let state = SimMultipartState {
+            anchor,
+            capability_sha256: Some(undo_capability.digest()),
+        };
+        let record = rmp_serde::to_vec_named(&state).map_err(Error::other)?;
+        // The fsync of the source directory also persists removal of its old
+        // xl.meta name, which was renamed to the destination during commit.
+        self.write_durable_file(&format!("{source_dir}/{DST_MULTIPART_STATE}"), Bytes::copy_from_slice(&record))
+            .await?;
+        let snapshot = Self::multipart_snapshot(
+            &state.anchor,
+            1,
+            MultipartSourcePhase::ConsumedUnsealed,
+            &record,
+            target,
+            state.capability_sha256,
+        );
+        let publication = state.anchor.publication;
+        let proof = MultipartSourceProof::issue(&authority, MultipartProofKind::Published, publication.attempt, None, snapshot)?;
+        Ok(MultipartPublicationResult {
+            publication,
+            proof,
+            undo_capability,
+        })
+    }
+
+    async fn confirm_multipart_witness(
+        &self,
+        path: &str,
+        publication: &PublicationIdentity,
+        challenge: Uuid,
+    ) -> Result<MultipartSourceProof> {
+        self.ensure_online()?;
+        publication.lineage.validate()?;
+        if publication.lineage.path != path || challenge.is_nil() {
+            return Err(DiskError::ConditionalDeleteConflict);
+        }
+        let _guard = self.multipart_publication_lock.lock().await;
+        let authority = self.multipart_authority()?;
+        let lineage = &publication.lineage;
+        let source_dir = join_vol_path(RUSTFS_META_MULTIPART_BUCKET, path)?;
+        let target_dir = join_vol_path(&lineage.bucket, &lineage.object)?;
+        let target_meta = format!("{target_dir}/{STORAGE_FORMAT_FILE}");
+        let anchor_path = format!("{target_dir}/{}/{DST_MULTIPART_ANCHOR}", publication.final_data_dir);
+        let anchor_raw = self.sim.read_file(&anchor_path).await.map_err(map_sim_err)?;
+        let anchor: SimMultipartAnchor = rmp_serde::from_slice(&anchor_raw).map_err(Error::other)?;
+        if Some(anchor.disk_id) != self.get_disk_id().await?
+            || anchor.physical_slot != self.disk_idx
+            || anchor.publication != *publication
+        {
+            return Err(DiskError::ConditionalDeleteConflict);
+        }
+
+        let target = self.sim.read_file(&target_meta).await.map_err(map_sim_err)?;
+        let fi = get_file_info(
+            &target,
+            &lineage.bucket,
+            &lineage.object,
+            &publication.version_id.unwrap_or_default().to_string(),
+            FileInfoOpts {
+                data: false,
+                include_free_versions: false,
+                include_part_checksums: true,
+            },
+        )?;
+        let condition = SourceConditionV1 {
+            lineage: lineage.clone(),
+            generation: publication.source_generation,
+            attempt: publication.attempt,
+        };
+        let geometry = &lineage.geometry;
+        if publication_identity(&fi)?.as_ref() != Some(publication)
+            || condition.attach(&mut fi.clone())? != *publication
+            || geometry.distribution.get(self.disk_idx) != Some(&fi.erasure.index)
+            || fi.erasure.distribution != geometry.distribution
+            || fi.erasure.data_blocks != geometry.data_blocks
+            || fi.erasure.parity_blocks != geometry.parity_blocks
+            || fi.erasure.block_size != geometry.block_size
+        {
+            return Err(DiskError::ConditionalDeleteConflict);
+        }
+        if !fi.inline_data() && fi.size > 0 {
+            let verified = self.verify_file(&lineage.bucket, &lineage.object, &fi).await?;
+            if verified.results.iter().any(|result| *result != CHECK_PART_SUCCESS) {
+                return Err(DiskError::FileCorrupt);
+            }
+        }
+        self.sim.fsync_file(&target_meta).await.map_err(map_sim_err)?;
+        self.fsync_parent_chain(&target_dir).await?;
+
+        let (kind, snapshot) = match self.sim.stat(&source_dir).await {
+            Err(SimErr::NotFound(_)) => {
+                self.sync_multipart_source_absence(&source_dir).await?;
+                (
+                    MultipartProofKind::RootMissingTerminal,
+                    Self::multipart_snapshot(&anchor, 0, MultipartSourcePhase::RootMissing, &anchor_raw, &target, None),
+                )
+            }
+            Err(error) => return Err(map_sim_err(error)),
+            Ok(_) => {
+                match self.sim.stat(&format!("{source_dir}/{STORAGE_FORMAT_FILE}")).await {
+                    Err(SimErr::NotFound(_)) => {}
+                    Err(error) => return Err(map_sim_err(error)),
+                    Ok(_) => return Err(DiskError::ConditionalDeleteConflict),
+                }
+                let state_path = format!("{source_dir}/{DST_MULTIPART_STATE}");
+                let mut raw = self.sim.read_file(&state_path).await.map_err(map_sim_err)?;
+                let mut state: SimMultipartState = rmp_serde::from_slice(&raw).map_err(Error::other)?;
+                if state.anchor != anchor {
+                    return Err(DiskError::ConditionalDeleteConflict);
+                }
+                if state.capability_sha256.take().is_some() {
+                    raw = Bytes::from(rmp_serde::to_vec_named(&state).map_err(Error::other)?);
+                    self.write_durable_file(&state_path, raw.clone()).await?;
+                }
+                (
+                    MultipartProofKind::TerminalTarget,
+                    Self::multipart_snapshot(&anchor, 2, MultipartSourcePhase::LocalTerminalSeal, &raw, &target, None),
+                )
+            }
+        };
+        MultipartSourceProof::issue(&authority, kind, challenge, None, snapshot)
     }
 
     fn load_filemeta_preserving_inline(raw: &[u8]) -> Result<FileMeta> {
@@ -1428,7 +1695,7 @@ impl DiskAPI for DstSimDisk {
         &self,
         src_volume: &str,
         src_path: &str,
-        file_info: FileInfo,
+        mut file_info: FileInfo,
         dst_volume: &str,
         dst_path: &str,
     ) -> Result<RenameDataResp> {
@@ -1441,6 +1708,23 @@ impl DiskAPI for DstSimDisk {
         let dst_meta = format!("{dst_dir}/{STORAGE_FORMAT_FILE}");
         let bkp_meta = format!("{src_dir}/{STORAGE_FORMAT_FILE_BACKUP}");
         let src_meta = format!("{src_dir}/{STORAGE_FORMAT_FILE}");
+
+        let multipart = src_volume == RUSTFS_META_MULTIPART_BUCKET;
+        let _multipart_guard = if multipart {
+            Some(self.multipart_publication_lock.lock().await)
+        } else {
+            None
+        };
+        let publication = if multipart { publication_identity(&file_info)? } else { None };
+        let multipart_anchor = if let Some(publication) = publication {
+            let anchor = self
+                .prepare_multipart_anchor(&src_dir, src_path, (dst_volume, dst_path), &file_info, publication)
+                .await?;
+            strip_transport_condition(&mut file_info.metadata);
+            Some(anchor)
+        } else {
+            None
+        };
 
         let existing_raw = match self.sim.read_file(&dst_meta).await {
             Ok(b) => Some(b),
@@ -1484,20 +1768,15 @@ impl DiskAPI for DstSimDisk {
         self.sim.create_dir_all(&src_dir).await.map_err(map_sim_err)?;
         self.sim.create_dir_all(&dst_dir).await.map_err(map_sim_err)?;
 
-        let multipart_pub_identity = if src_volume == RUSTFS_META_MULTIPART_BUCKET {
-            crate::disk::multipart_source::publication_identity(&file_info)?
-        } else {
-            None
-        };
         let has_external_parts =
             !file_info.inline_data() && file_info.data.as_ref().is_none_or(|d| d.is_empty()) && file_info.size > 0;
         if has_external_parts
             && let Some(data_dir) = file_info.data_dir
             && !data_dir.is_nil()
         {
-            let src_data_dir = multipart_pub_identity
+            let src_data_dir = multipart_anchor
                 .as_ref()
-                .map(|p| p.lineage.original_data_dir)
+                .map(|anchor| anchor.publication.lineage.original_data_dir)
                 .unwrap_or(data_dir);
             let src_data = format!("{src_dir}/{src_data_dir}");
             let dst_data = format!("{dst_dir}/{data_dir}");
@@ -1533,7 +1812,10 @@ impl DiskAPI for DstSimDisk {
 
         self.check_crash_point(CrashPoint::RenameAfterBackupBeforeMetaCommit, dst_volume, dst_path)?;
 
-        self.sim.write_file(&src_meta, new_meta_bytes).await.map_err(map_sim_err)?;
+        self.sim
+            .write_file(&src_meta, new_meta_bytes.clone())
+            .await
+            .map_err(map_sim_err)?;
         self.sim.fsync_file(&src_meta).await.map_err(map_sim_err)?;
         self.sim.rename(&src_meta, &dst_meta).await.map_err(map_sim_err)?;
 
@@ -1545,50 +1827,12 @@ impl DiskAPI for DstSimDisk {
             let _ = self.sim.remove_dir_all(&src_dir).await;
         }
 
-        let multipart_source = if src_volume == RUSTFS_META_MULTIPART_BUCKET {
-            let publication = crate::disk::multipart_source::publication_identity(&file_info)?;
-            let authority = self
-                .multipart_proof_authority
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            if let (Some(publication), Some(authority)) = (publication, authority) {
-                let disk_id = self
-                    .disk_id
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .ok_or(DiskError::InconsistentDisk)?;
-                let undo_capability = crate::disk::multipart_source::MultipartUndoCapability::new();
-                let snapshot = crate::disk::multipart_source::MultipartSourceSnapshot {
-                    disk_id,
-                    physical_slot: self.disk_idx,
-                    lineage: publication.lineage.clone(),
-                    generation: publication.source_generation,
-                    revision: 1,
-                    phase: crate::disk::multipart_source::MultipartSourcePhase::ConsumedUnsealed,
-                    state_sha256: [0; 32],
-                    head_sha256: None,
-                    inventory_sha256: [0; 32],
-                    capability_sha256: Some(undo_capability.digest()),
-                    publication: Some(publication.clone()),
-                };
-                let proof = crate::disk::multipart_source::MultipartSourceProof::issue(
-                    &authority,
-                    crate::disk::multipart_source::MultipartProofKind::Published,
-                    Uuid::new_v4(),
-                    None,
-                    snapshot,
-                )?;
-                Some(Box::new(crate::disk::multipart_source::MultipartPublicationResult {
-                    publication,
-                    proof,
-                    undo_capability,
-                }))
-            } else {
-                None
-            }
-        } else {
-            None
+        let multipart_source = match multipart_anchor {
+            Some(anchor) => Some(Box::new(
+                self.publish_multipart_witness(&src_dir, &dst_dir, anchor, &new_meta_bytes)
+                    .await?,
+            )),
+            None => None,
         };
 
         Ok(RenameDataResp {
@@ -1599,6 +1843,22 @@ impl DiskAPI for DstSimDisk {
             multipart_source,
             ..Default::default()
         })
+    }
+
+    async fn recover_multipart_source(&self, request: MultipartSourceRequest) -> Result<MultipartSourceResponse> {
+        if request.protocol_version != MULTIPART_SOURCE_PROTOCOL_VERSION {
+            return Err(DiskError::UnsupportedDisk);
+        }
+        match request.operation {
+            MultipartSourceOperation::ConfirmTerminal {
+                expected: None,
+                publication,
+                challenge,
+            } => Ok(MultipartSourceResponse::TerminalConfirmed(
+                self.confirm_multipart_witness(&request.path, &publication, challenge).await?,
+            )),
+            _ => Err(DiskError::UnsupportedDisk),
+        }
     }
 
     async fn list_dir(&self, _origvolume: &str, volume: &str, dir_path: &str, count: i32) -> Result<Vec<String>> {

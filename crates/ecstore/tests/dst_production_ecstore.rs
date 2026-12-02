@@ -379,9 +379,9 @@ async fn dst_prod_test3_alice_power_loss_crash_consistency_old_or_new_never_mixe
         CrashPoint::RenameAfterDataRename,
         CrashPoint::RenameAfterBackupBeforeMetaCommit,
         CrashPoint::RenameAfterMetaCommit,
-        CrashPoint::MetaWriteAfterTmpBeforeRename,
     ];
 
+    let mut acknowledged_overwrites = 0;
     for (seed_idx, &seed) in [0xC2A5_4001_u64, 0xC2A5_4002_u64, 0xC2A5_4003_u64, 0xC2A5_4004_u64]
         .iter()
         .enumerate()
@@ -457,8 +457,13 @@ async fn dst_prod_test3_alice_power_loss_crash_consistency_old_or_new_never_mixe
             }
 
             // Attempt overwrite `v2` (may succeed at quorum if only 1 drive crashed, or fail if >=2 crashed)
-            let _overwrite_outcome = put_bytes(&fixture, bucket, &key, &v2).await;
-            fixture.crash_registry.clear();
+            let overwrite = put_bytes(&fixture, bucket, &key, &v2).await;
+            for slot in 0..affected_drives {
+                assert!(
+                    !fixture.crash_registry.take_if_armed_on_drive(point, &key, "dst-node0", slot),
+                    "seed={seed:#x} key={key}: {point:?} did not fire on drive {slot}"
+                );
+            }
 
             // Simulate simultaneous cluster-wide power outage & ALICE reboot!
             fixture.crash_and_reboot_all();
@@ -475,18 +480,19 @@ async fn dst_prod_test3_alice_power_loss_crash_consistency_old_or_new_never_mixe
                 }
             }
 
-            // INVARIANT 2: Old-or-New-Never-Mixed! Reading `key` must return 100% bit-exact `v1`
-            //              OR 100% bit-exact `v2` — NEVER partial, zeroed, or mixed bytes!
-            let observed = get_bytes(&fixture, bucket, &key)
-                .await
-                .unwrap_or_else(|e| panic!("committed object {key} unreadable after ALICE crash at {point:?}: {e:?}"));
-            assert!(
-                observed == v1 || observed == v2,
-                "atomicity violation after ALICE crash at {point:?} (seed={seed:#x}): payloadlen={} matches neither v1 ({}) nor v2 ({})",
-                observed.len(),
-                v1.len(),
-                v2.len()
-            );
+            let observed = get_bytes(&fixture, bucket, &key).await.unwrap_or_else(|e| {
+                panic!("committed object {key} unreadable after ALICE crash at {point:?} (seed={seed:#x}): {e:?}")
+            });
+            if overwrite.is_ok() {
+                acknowledged_overwrites += 1;
+                assert!(observed == v2, "seed={seed:#x} key={key}: acknowledged overwrite lost after {point:?}");
+            } else {
+                // A fault can interrupt the reply after local publication completed.
+                assert!(
+                    observed == v1 || observed == v2,
+                    "seed={seed:#x} key={key}: torn overwrite after {point:?}: {overwrite:?}"
+                );
+            }
 
             // INVARIANT 3: Production `heal_object` converges all 4 drives back to unanimous health,
             //              and previously untouched anchor objects remain 100% bit-exact!
@@ -513,6 +519,38 @@ async fn dst_prod_test3_alice_power_loss_crash_consistency_old_or_new_never_mixe
             assert_eq!(get_bytes(&fixture, bucket, anchor_large_key).await.unwrap(), anchor_large_v1);
         }
     }
+    assert!(acknowledged_overwrites > 0, "no degraded overwrite received an ACK");
+}
+
+#[tokio::test]
+async fn metadata_write_crash_preserves_published_metadata() {
+    let fixture = make_dst_sim_set_disks(0xC2A5_4005, 4, 2, None).await.unwrap();
+    let bucket = "dst-meta-crash";
+    let key = "metadata.bin";
+    fixture
+        .set_disks
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .unwrap();
+    put_bytes(&fixture, bucket, key, b"committed").await.unwrap();
+    let disk = &fixture.disks[0];
+    let sim = &fixture.sim_disks[0];
+    sim.set_crash_semantics(CrashSemantics::DirtySubsetAndSectorTear);
+    let path = format!("{bucket}/{key}/{STORAGE_FORMAT_FILE}");
+    let original = sim.sim().read_file(&path).await.unwrap();
+    let mut next = disk.read_version("", bucket, key, "", &ReadOptions::default()).await.unwrap();
+    next.metadata.insert("x-amz-meta-probe".into(), "updated".into());
+    let point = CrashPoint::MetaWriteAfterTmpBeforeRename;
+    fixture.crash_registry.arm_on_drive(point, key, "dst-node0", 0);
+    assert!(disk.write_metadata("", bucket, key, next.clone()).await.is_err());
+    assert!(!fixture.crash_registry.take_if_armed_on_drive(point, key, "dst-node0", 0));
+    fixture.crash_and_reboot_all();
+    assert_eq!(sim.sim().read_file(&path).await.unwrap(), original);
+    assert_eq!(get_bytes(&fixture, bucket, key).await.unwrap(), b"committed");
+    disk.write_metadata("", bucket, key, next).await.unwrap();
+    fixture.crash_and_reboot_all();
+    let updated = disk.read_version("", bucket, key, "", &ReadOptions::default()).await.unwrap();
+    assert_eq!(updated.metadata.get("x-amz-meta-probe").map(String::as_str), Some("updated"));
 }
 
 // ============================================================================
@@ -902,6 +940,10 @@ async fn dst_prod_test5_multipart_commit_crash_cutpoints_before_rename_and_befor
     // ------------------------------------------------------------------------
     let mut before_cleanup_hits = 0usize;
     for &seed in &[0x4D50_0101_u64, 0x4D50_0102_u64, 0x4D50_0103_u64, 0x4D50_0104_u64] {
+        let opts = ObjectOptions {
+            versioned: seed % 2 == 0,
+            ..dst_object_options()
+        };
         let fixture = make_dst_sim_set_disks(seed, 4, 2, None)
             .await
             .expect("dst sim SetDisks for multipart pre-cleanup cutpoint");
@@ -959,7 +1001,7 @@ async fn dst_prod_test5_multipart_commit_crash_cutpoints_before_rename_and_befor
         let crashed = fixture
             .set_disks
             .clone()
-            .complete_multipart_upload(bucket, &key, &upload.upload_id, parts, &opts)
+            .complete_multipart_upload(bucket, &key, &upload.upload_id, parts.clone(), &opts)
             .await;
         assert!(
             crashed.is_err(),
@@ -984,6 +1026,21 @@ async fn dst_prod_test5_multipart_commit_crash_cutpoints_before_rename_and_befor
             expected,
             "seed={seed:#x}: committed multipart payload must be bit-exact after pre-cleanup crash"
         );
+
+        // A client that lost the completion response must recover the identity of
+        // the existing commit, including the version ID on a versioned bucket.
+        let published = fixture.set_disks.get_object_info(bucket, &key, &opts).await.unwrap();
+        assert_eq!(published.version_id.is_some(), opts.versioned);
+        let retried = fixture
+            .set_disks
+            .clone()
+            .complete_multipart_upload(bucket, &key, &upload.upload_id, parts, &opts)
+            .await
+            .expect("complete retry after post-commit power loss");
+        assert!(retried.multipart_completion_replayed, "seed={seed:#x}: upload committed again");
+        assert_eq!(retried.version_id, published.version_id);
+        assert_eq!(retried.etag, published.etag);
+        assert_eq!(get_bytes(&fixture, bucket, &key).await.unwrap(), expected);
 
         // Post-crash heal converges cleanly and every drive verifies both parts!
         let (_heal_item, heal_err) = fixture
@@ -1016,10 +1073,91 @@ async fn dst_prod_test5_multipart_commit_crash_cutpoints_before_rename_and_befor
                 vec![CHECK_PART_SUCCESS, CHECK_PART_SUCCESS],
                 "drive {slot} must pass HighwayHash256S verification for both parts"
             );
+            let raw = disk.read_all(bucket, &format!("{key}/{STORAGE_FORMAT_FILE}")).await.unwrap();
+            let versions = FileMeta::load(&raw)
+                .unwrap()
+                .get_all_file_info_versions(bucket, &key, true)
+                .unwrap();
+            assert_eq!(versions.versions.len(), 1, "drive {slot}: duplicate multipart commit");
+            assert_eq!(versions.versions[0].version_id, published.version_id);
         }
     }
     assert_eq!(
         before_cleanup_hits, 4,
         "fault.multipart_crashed_before_cleanup must hit across all 4 seeds"
     );
+}
+
+#[tokio::test]
+async fn multipart_replay_rejects_missing_or_other_disk_anchor() {
+    let fixture = make_dst_sim_set_disks(0x671, 4, 2, None).await.unwrap();
+    let bucket = "dst-mpu-anchor";
+    let key = "published";
+    let opts = dst_object_options();
+    fixture
+        .set_disks
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .unwrap();
+    let upload = fixture.set_disks.new_multipart_upload(bucket, key, &opts).await.unwrap();
+    let expected = deterministic_payload(0x671, key, 128 * 1024);
+    let mut payload = PutObjReader::from_vec(expected.clone());
+    let part = fixture
+        .set_disks
+        .put_object_part(bucket, key, &upload.upload_id, 1, &mut payload, &opts)
+        .await
+        .unwrap();
+    let parts = vec![CompletePart {
+        part_num: 1,
+        etag: part.etag,
+        ..Default::default()
+    }];
+    let complete = || {
+        fixture
+            .set_disks
+            .clone()
+            .complete_multipart_upload(bucket, key, &upload.upload_id, parts.clone(), &opts)
+    };
+    let published = complete().await.unwrap();
+    fixture.crash_and_reboot_all();
+    let replayed = complete().await.expect("all four witnesses are available");
+    assert!(replayed.multipart_completion_replayed);
+    assert_eq!(replayed.etag, published.etag);
+
+    let info = fixture.disks[0]
+        .read_version("", bucket, key, "", &ReadOptions::default())
+        .await
+        .unwrap();
+    let anchor =
+        rustfs_ecstore::api::dst::DstSimDisk::multipart_retirement_anchor_path(bucket, key, info.data_dir.unwrap()).unwrap();
+    let (parent, _) = anchor.rsplit_once('/').unwrap();
+    let disks = &fixture.sim_disks;
+    let own_0 = disks[0].sim().read_file(&anchor).await.unwrap();
+    let own_1 = disks[1].sim().read_file(&anchor).await.unwrap();
+    let foreign = disks[2].sim().read_file(&anchor).await.unwrap();
+    for disk in &disks[..2] {
+        disk.sim().remove_file(&anchor).await.unwrap();
+        disk.sim().fsync_dir(parent).await.unwrap();
+    }
+    fixture.crash_and_reboot_all();
+    assert_eq!(get_bytes(&fixture, bucket, key).await.unwrap(), expected);
+    assert!(matches!(complete().await, Err(EcstoreError::ErasureWriteQuorum)));
+
+    disks[0].sim().write_file(&anchor, foreign).await.unwrap();
+    disks[0].sim().fsync_file(&anchor).await.unwrap();
+    disks[0].sim().fsync_dir(parent).await.unwrap();
+    fixture.crash_and_reboot_all();
+    assert!(matches!(complete().await, Err(EcstoreError::ErasureWriteQuorum)));
+
+    for (disk, own) in disks[..2].iter().zip([own_0, own_1]) {
+        disk.sim().write_file(&anchor, own).await.unwrap();
+        disk.sim().fsync_file(&anchor).await.unwrap();
+        disk.sim().fsync_dir(parent).await.unwrap();
+    }
+    fixture.crash_and_reboot_all();
+    let replayed = complete()
+        .await
+        .expect("each restored witness belongs to its own physical disk");
+    assert!(replayed.multipart_completion_replayed);
+    assert_eq!(replayed.etag, published.etag);
 }
