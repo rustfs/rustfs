@@ -849,8 +849,9 @@ pub(crate) async fn begin(
     // A lockless cache PUT is only taken when the bucket has no quota, so it
     // reserves nothing and needs no metadata-transaction lock.
     let lockless_cache = opts.is_lockless_cache_write() && snapshot_admission.is_none();
-    if lockless_cache || crate::bucket::utils::is_meta_bucketname(bucket) {
-        if !lockless_cache {
+    let meta_bucket = crate::bucket::utils::is_meta_bucketname(bucket);
+    if lockless_cache || meta_bucket || crate::bucket::metadata::is_vector_pagination_session(bucket, object) {
+        if meta_bucket && !lockless_cache {
             let meta_bucket_fast_path_started = rustfs_io_metrics::put_stage_timer();
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_QUOTA_BEGIN_META_BUCKET_FAST_PATH,
@@ -1080,15 +1081,11 @@ fn quota_cache_reason(quota: Option<&crate::bucket::quota::BucketQuota>) -> &'st
 }
 
 pub(crate) async fn replaced_logical_size(set_disks: &SetDisks, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<u64> {
-    if opts.versioned && !opts.version_suspended && opts.version_id.is_none() {
+    let Some(version_id) = opts.replaced_version_id()? else {
         return Ok(0);
-    }
-    let version_id = opts
-        .version_id
-        .clone()
-        .or_else(|| opts.version_suspended.then(|| Uuid::nil().to_string()));
+    };
     let lookup_opts = ObjectOptions {
-        version_id,
+        version_id: Some(version_id.to_string()),
         no_lock: true,
         metadata_cache_safe: false,
         versioned: opts.versioned,

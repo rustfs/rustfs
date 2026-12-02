@@ -601,21 +601,15 @@ impl DefaultMultipartUsecase {
                 if !obj_info.multipart_completion_replayed {
                     if quota_tracking {
                         let committed_size = quota_accounting_object_size(&obj_info, quota_enabled)?;
-                        match prelookup_previous_current_size.or_else(|| {
-                            super::super::object::previous_current_size_from_backfill(obj_info.backfilled_old_current_size)
-                        }) {
-                            Some(previous_current_size) => {
-                                if versioned {
-                                    record_bucket_object_version_write_memory(&bucket, previous_current_size, committed_size)
-                                        .await;
-                                } else {
-                                    record_bucket_object_write_memory(&bucket, previous_current_size, committed_size).await;
-                                }
-                            }
-                            None => {
-                                record_bucket_object_write_unknown_previous_memory(&bucket, committed_size, versioned).await;
-                            }
-                        }
+                        super::super::object::record_committed_usage(
+                            &bucket,
+                            &obj_info,
+                            prelookup_previous_current_size,
+                            obj_info.backfilled_old_current_size,
+                            committed_size,
+                            versioned,
+                        )
+                        .await;
                     }
 
                     enqueue_transition_immediate(

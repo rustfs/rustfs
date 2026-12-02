@@ -1584,11 +1584,12 @@ impl Sets {
         version_id: &str,
         opts: &HealOpts,
         proof: crate::set_disk::AbsenceProofRequest<'_>,
+        capacity_store: Option<&crate::store::ECStore>,
     ) -> Result<(HealResultItem, Option<Error>, Option<crate::set_disk::HealedObjectAbsence>)> {
         let mut absence = None;
         let (item, error) = self
             .get_disks_for_heal_object(object, opts)?
-            .heal_object_with_retirement(bucket, object, version_id, opts, &mut absence, proof)
+            .heal_object_for_store(bucket, object, version_id, opts, &mut absence, proof, capacity_store)
             .await?;
         // A caller-owned lock does not expose its lease to this boundary.
         // Keep cleanup unverified when that lease cannot be checked here.

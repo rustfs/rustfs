@@ -425,7 +425,8 @@ impl MaintenanceDriver {
             .map_err(maintenance_execution_error)?;
         let size =
             u64::try_from(head.get_actual_size().map_err(maintenance_execution_error)?).map_err(maintenance_execution_error)?;
-        if head.data_dir != expected.body_revision || head.etag != expected.etag || size != expected.content_length {
+        let body_revision = head.logical_body_revision();
+        if expected.body_revision.is_none() || head.etag != expected.etag || size != expected.content_length {
             return Err(conflict("SDK candidate object metadata differs from its original receipt"));
         }
         let quota_charge_bytes =
@@ -449,7 +450,7 @@ impl MaintenanceDriver {
                     .await
                     .map_err(maintenance_execution_error)?;
                 let sha = hex_simd::encode_to_string(Sha256::digest(&bytes), hex_simd::AsciiCase::Lower);
-                if info.data_dir != head.data_dir
+                if info.logical_body_revision() != body_revision
                     || info.etag != head.etag
                     || info.mod_time != head.mod_time
                     || u64::try_from(bytes.len()).map_err(maintenance_execution_error)? != end - start
@@ -479,7 +480,7 @@ impl MaintenanceDriver {
             resource: binding.resource.clone(),
             observed_at: OffsetDateTime::now_utc().to_string(),
             expected_object: expected.clone(),
-            body_revision: head.data_dir,
+            body_revision,
             etag: head.etag,
             size,
             quota_charge_bytes,

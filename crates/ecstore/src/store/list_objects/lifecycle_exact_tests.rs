@@ -218,6 +218,33 @@ async fn lifecycle_exact_matches_listing_for_complete_version_groups() {
 }
 
 #[tokio::test]
+async fn put_usage_counts_live_versions_hidden_by_a_current_marker() {
+    let (dirs, store, bucket, _) = fixture(2).await;
+    let key = "masked";
+    let marker = FileInfo {
+        name: key.into(),
+        deleted: true,
+        mod_time: Some(OffsetDateTime::from_unix_timestamp(1_700_000_001).expect("marker timestamp")),
+        ..Default::default()
+    };
+    seed(&dirs[..4], &bucket, key, std::slice::from_ref(&marker)).await;
+    let current = ObjectInfo::from_file_info(&marker, &bucket, key, true);
+    for had_live_version in [false, true] {
+        if had_live_version {
+            seed(&dirs[4..], &bucket, key, &[version(key, Some(Uuid::new_v4()), 1_700_000_000)]).await;
+        }
+        let previous = store
+            .resolve_put_predecessors(&bucket, key, &ObjectOptions::default(), Some(current.clone()), Some(Uuid::nil()))
+            .await
+            .expect("resolve all live versions under the marker");
+        assert_eq!(
+            previous.usage_receipt().expect("version usage"),
+            crate::data_usage::PutUsageReceipt::from_predecessors(had_live_version, Some(&current)).expect("fixture usage")
+        );
+    }
+}
+
+#[tokio::test]
 async fn lifecycle_exact_merges_pools_and_more_than_one_page_of_versions() {
     let (dirs, store, bucket, incarnation) = fixture(2).await;
     configure_versioning(&store, &bucket, "Enabled").await;

@@ -2484,8 +2484,11 @@ impl DefaultObjectUsecase {
                 .get_object_reader(bucket, key, range.clone(), HeaderMap::new(), &opts)
                 .await
                 .map_err(ApiError::from)?;
+            let revision = expected
+                .logical_body_revision()
+                .ok_or(ManagedObjectError::MissingBodyRevision)?;
             context
-                .validate_object(&reader.object_info, key, expected.data_dir, principal)
+                .validate_object(&reader.object_info, key, Some(revision), principal)
                 .await?;
             let full_size = reader.object_info.get_actual_size().map_err(ApiError::from)?;
             let selected_size = match range.as_ref() {

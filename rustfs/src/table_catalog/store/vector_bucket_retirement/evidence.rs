@@ -1013,8 +1013,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .as_ref()
                 .ok_or_else(|| evidence_error("terminal retirement target lacks original receipt"))?;
             receipt.validate()?;
-            if vector_maintenance_timestamp(&receipt.completed_at)? < vector_maintenance_timestamp(&dispatch.admitted_at)?
-                || vector_maintenance_timestamp(&dispatch.admitted_at)? < vector_maintenance_timestamp(&auth.created_at)?
+            let ntp_skew_allowance = time::Duration::seconds(60);
+            if vector_maintenance_timestamp(&receipt.completed_at)? + ntp_skew_allowance
+                < vector_maintenance_timestamp(&dispatch.admitted_at)?
+                || vector_maintenance_timestamp(&dispatch.admitted_at)? + ntp_skew_allowance
+                    < vector_maintenance_timestamp(&auth.created_at)?
                 || receipt.accounting.as_ref().is_some_and(|accounting| {
                     accounting
                         .size

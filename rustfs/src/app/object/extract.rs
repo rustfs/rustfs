@@ -742,18 +742,15 @@ async fn complete_extract_member_post_commit(
     let extract_versioned = opts.versioned;
     let post_commit_error = match quota_accounting_object_size(&obj_info, context.quota_enabled) {
         Ok(committed_size) => {
-            match previous_current_size_from_backfill(backfilled_old_current_size) {
-                Some(previous_current_size) => {
-                    if extract_versioned {
-                        record_bucket_object_version_write_memory(&context.bucket, previous_current_size, committed_size).await;
-                    } else {
-                        record_bucket_object_write_memory(&context.bucket, previous_current_size, committed_size).await;
-                    }
-                }
-                None => {
-                    record_bucket_object_write_unknown_previous_memory(&context.bucket, committed_size, extract_versioned).await;
-                }
-            }
+            record_committed_usage(
+                &context.bucket,
+                &obj_info,
+                None,
+                backfilled_old_current_size,
+                committed_size,
+                extract_versioned,
+            )
+            .await;
             None
         }
         Err(err) => Some(err),

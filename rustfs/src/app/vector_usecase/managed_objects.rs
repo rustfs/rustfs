@@ -108,7 +108,7 @@ impl CatalogManagedCandidateReader for ManagedLanceObjects {
         };
         Ok(Some(TableCatalogObject {
             data: bytes.to_vec(),
-            body_revision: info.data_dir.filter(|revision| !revision.is_nil()),
+            body_revision: info.logical_body_revision(),
             etag: info.etag,
             mod_time: info.mod_time,
         }))
@@ -165,7 +165,7 @@ impl ManagedLanceObjects {
                 source: Box::new(source),
             })?;
         Ok(TableCatalogObjectMetadata {
-            body_revision: info.data_dir.filter(|revision| !revision.is_nil()),
+            body_revision: info.logical_body_revision(),
             etag: info.etag,
             mod_time: info.mod_time,
             size,
@@ -634,17 +634,36 @@ impl ManagedDatasetMultipart for ManagedObjectMultipartSession {
             return Err(Self::invalid("multipart part is duplicated or the upload is sealed"));
         }
         state.parts.insert(part_number, None);
+        drop(state);
         // UploadPart keeps the application's native cancellation semantics.
-        let receipt = self
+        let receipt = match self
             .objects
             .usecase
             .managed_upload_part(&self.upload, part_number, size, futures::stream::iter(content.into_iter().map(Ok)))
             .await
-            .map_err(|error| ManagedLanceObjects::error("write Managed Dataset part", self.key.as_str(), error))?;
+        {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let mut state = self.state.lock().await;
+                if matches!(state.parts.get(&part_number), Some(None)) {
+                    state.parts.remove(&part_number);
+                }
+                return Err(ManagedLanceObjects::error("write Managed Dataset part", self.key.as_str(), error));
+            }
+        };
         if receipt.part_num != usize::from(part_number) || receipt.etag.as_ref().is_none_or(String::is_empty) {
+            let mut state = self.state.lock().await;
+            if matches!(state.parts.get(&part_number), Some(None)) {
+                state.parts.remove(&part_number);
+            }
             return Err(Self::invalid("multipart response has no exact part receipt"));
         }
+        let mut state = self.state.lock().await;
+        if state.aborted || state.completing.is_some() {
+            return Err(Self::invalid("multipart upload was sealed while part was in flight"));
+        }
         state.parts.insert(part_number, Some((receipt, size)));
+        drop(state);
         self.objects.check_access(self.objects.context.access())
     }
 
