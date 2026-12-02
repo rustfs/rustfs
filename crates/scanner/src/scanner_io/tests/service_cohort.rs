@@ -147,7 +147,7 @@ async fn service_cohort_production_dispatch_services_waiters_across_sources_case
     clear_dirty_usage_buckets_for_tests();
     let hot = format!("a-hot-{}", Uuid::new_v4().simple());
     let bootstrap = format!("z-bootstrap-{}", Uuid::new_v4().simple());
-    create_cohort_bucket(&store, &hot).await;
+    create_cohort_bucket_objects(&store, &hot, 2).await;
     create_cohort_bucket(&store, &bootstrap).await;
     let cohort = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
     let expected = store
@@ -200,6 +200,15 @@ async fn service_cohort_production_dispatch_services_waiters_across_sources_case
         "ongoing dirty/new bootstrap must not displace the original cohort"
     );
 
+    // Both sources must have a real unfinished traversal before the next write.
+    for set in store.all_set_disks() {
+        let mut partial = DataUsageCache::default();
+        partial
+            .load(set, &path_join_buf(&[&hot, DATA_USAGE_CACHE_NAME]))
+            .await
+            .expect("partial hot prefix");
+        assert!(partial.has_scan_position(), "each hot source must retain a traversal position");
+    }
     // Admission fairness is not completed coverage: once the hot bucket
     // mutates under an active producer usage watch, cycle 5 produces a
     // complete observation while its primary remains uncertified.
@@ -218,8 +227,8 @@ async fn service_cohort_production_dispatch_services_waiters_across_sources_case
         .usage_snapshot_bucket_observations
         .get(&hot)
         .expect("all-source hot observation");
-    assert_eq!(observed.usage.objects_count, 2);
-    assert_eq!(observed.usage.size, 12);
+    assert_eq!(observed.usage.objects_count, 4);
+    assert_eq!(observed.usage.size, 24);
     assert!(observed.usage.usage_certification.is_none());
     for set in store.all_set_disks() {
         let mut cache = DataUsageCache::default();
