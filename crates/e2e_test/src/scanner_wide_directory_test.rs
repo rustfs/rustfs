@@ -56,6 +56,15 @@ async fn admin<T: DeserializeOwned>(env: &RustFSTestEnvironment, resource: &str)
     Ok(response.error_for_status()?.json().await?)
 }
 
+async fn account_bucket(env: &RustFSTestEnvironment, resource: &str) -> TestResult<serde_json::Value> {
+    let account: serde_json::Value = admin(env, resource).await?;
+    account["buckets"]
+        .as_array()
+        .and_then(|buckets| buckets.iter().find(|bucket| bucket["name"] == BUCKET))
+        .cloned()
+        .ok_or_else(|| format!("accountinfo omitted visible bucket {BUCKET}").into())
+}
+
 async fn inventory(client: &Client) -> TestResult<BTreeMap<String, u64>> {
     let mut pages = client.list_objects_v2().bucket(BUCKET).max_keys(37).into_paginator().send();
     let mut sizes = BTreeMap::new();
@@ -135,6 +144,20 @@ async fn certifies_wide_directory_after_mid_scan_process_restart() -> TestResult
                     sleep(Duration::from_millis(200)).await;
                     continue;
                 }
+                // The checkpoint and its display companion commit independently. Wait for
+                // both before terminating the process to exercise the actual first-scan API.
+                let row = account_bucket(&env, "accountinfo?view=snapshot").await?;
+                if row["initial_scan"] != true {
+                    sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                assert!(row.get("objects").is_none() && row.get("size").is_none(), "{row}");
+                let progress = &row["scan_progress"];
+                assert_eq!(progress["sources_observed"], 1);
+                assert_eq!(progress["sources_total"], 1);
+                assert!(progress["updated_at"].as_u64().is_some_and(|ts| ts > 0));
+                assert_eq!(progress["partial"], true);
+                assert_eq!(progress["converged"], false);
                 assert!(!status.disk_io_budget.is_empty(), "scanner never admitted disk I/O");
                 break Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
             }
@@ -143,6 +166,8 @@ async fn certifies_wide_directory_after_mid_scan_process_restart() -> TestResult
     })
     .await
     .map_err(|_| "scanner did not re-enter the bucket after exhausting the fixed runtime budget")??;
+    let ordinary = account_bucket(&env, "accountinfo").await?;
+    assert!(ordinary.get("initial_scan").is_none(), "default account view opted into initial progress");
     let partial: DataUsageInfo = admin(&env, "datausageinfo").await?;
     assert!(
         partial
@@ -192,6 +217,16 @@ async fn certifies_wide_directory_after_mid_scan_process_restart() -> TestResult
             let bytes = expected.values().sum::<u64>();
             assert_eq!((bucket.objects_count, bucket.size), (count, bytes));
             assert_eq!((usage.objects_total_count, usage.objects_total_size), (count, bytes));
+            let completed = account_bucket(&env, "accountinfo?view=snapshot").await?;
+            assert_eq!(completed["initial_scan"], false);
+            assert!(completed.get("scan_progress").is_none());
+            assert_eq!(completed["objects"], count);
+            assert_eq!(completed["size"], bytes);
+            let snapshot: serde_json::Value = admin(&env, "datausageinfo?view=snapshot").await?;
+            assert_eq!(snapshot["snapshot_view"], true);
+            assert_eq!(snapshot["buckets_usage"][BUCKET]["objects_count"], count);
+            assert_eq!(snapshot["buckets_usage"][BUCKET]["size"], bytes);
+            assert!(snapshot["initial_scan_progress"].get(BUCKET).is_none());
             eprintln!(
                 "PIDs {first_pid}/{second_pid}, runtime-limited cycles since restart {}, certificate epoch {} cycle {}, S3 and admin {} objects/{} bytes",
                 status.metrics.partial_cycles_runtime, certificate.epoch, certificate.cycle, count, bytes
