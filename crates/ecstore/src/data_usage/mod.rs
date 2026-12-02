@@ -19,7 +19,9 @@ pub(crate) use admin_bucket_identity::current_admin_bucket_incarnations;
 pub use admin_bucket_identity::verified_account_bucket_usage;
 pub mod local_snapshot;
 mod scan_progress;
+mod snapshot_view;
 pub use scan_progress::load_bucket_scan_progress_for_admin;
+pub use snapshot_view::{AdminUsageSnapshot, load_admin_usage_snapshot};
 
 use crate::storage_api_contracts::{
     bucket::{BucketOperations as _, BucketOptions},
@@ -637,7 +639,7 @@ fn stale_data_usage_persist_reason_for_source(
 /// Store data usage info to backend storage
 #[instrument(skip(store))]
 pub async fn store_data_usage_in_backend(data_usage_info: DataUsageInfo, store: Arc<ECStore>) -> Result<(), Error> {
-    reject_admin_usage_projection(&data_usage_info)?;
+    reject_display_only_usage(&data_usage_info)?;
     if data_usage_info.usage_snapshot_converged == Some(false) {
         return Err(Error::other(
             "nonconverged data usage observations cannot replace the quota-authoritative snapshot",
@@ -667,7 +669,7 @@ async fn save_data_usage_in_backend(
     store: Arc<ECStore>,
     expected_publication_epoch: u64,
 ) -> Result<(), Error> {
-    reject_admin_usage_projection(&data_usage_info)?;
+    reject_display_only_usage(&data_usage_info)?;
     let data =
         serde_json::to_vec(&data_usage_info).map_err(|e| Error::other(format!("Failed to serialize data usage info: {e}")))?;
 
@@ -1282,14 +1284,17 @@ fn parse_usage_snapshot(buf: &[u8]) -> Result<DataUsageInfo, Error> {
             e.column()
         ))
     })?;
-    reject_admin_usage_projection(&info)?;
+    reject_display_only_usage(&info)?;
     for usage in info.buckets_usage.values_mut() {
         usage.normalize_usage_provenance();
     }
     Ok(info)
 }
 
-fn reject_admin_usage_projection(info: &DataUsageInfo) -> Result<(), Error> {
+fn reject_display_only_usage(info: &DataUsageInfo) -> Result<(), Error> {
+    if info.usage_snapshot_certified_buckets.is_some() {
+        return Err(Error::other("completed-bucket sidecar is not a namespace baseline"));
+    }
     if info.usage_snapshot_admin_projection {
         return Err(Error::other("admin usage projections cannot be persisted or used as a storage baseline"));
     }

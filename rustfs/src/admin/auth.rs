@@ -22,7 +22,7 @@ use rustfs_iam::store::Store;
 use rustfs_iam::sys::IamSys;
 use rustfs_policy::policy::{
     Args,
-    action::{Action, AdminAction},
+    action::{Action, AdminAction, S3Action},
 };
 use rustfs_s3_types::{S3Result, s3_error};
 use rustfs_trusted_proxies::ClientInfo;
@@ -465,6 +465,64 @@ async fn authenticate_request_facts_with_context(
 /// allow check.
 pub async fn authorize_admin_envelope(req: &RequestEnvelope, actions: Vec<Action>) -> S3Result<Credentials> {
     authorize_admin_envelope_with_scope(req, actions, AdminResourceScope::bucket_object("", "")).await
+}
+
+pub(crate) const DATA_USAGE_INFO_ACTIONS: [Action; 2] = [
+    Action::AdminAction(AdminAction::DataUsageInfoAdminAction),
+    Action::S3Action(S3Action::ListBucketAction),
+];
+
+pub(crate) struct UsageSnapshotAccess<S: Store> {
+    iam: Arc<IamSys<S>>,
+    cred: Credentials,
+    owner: bool,
+    global: bool,
+}
+
+impl<S: Store> UsageSnapshotAccess<S> {
+    async fn for_iam(req: &AdminRequest, iam: Arc<IamSys<S>>, cred: Credentials, owner: bool) -> S3Result<Self> {
+        let mut access = Self {
+            iam,
+            cred,
+            owner,
+            global: false,
+        };
+        let [admin_usage, list] = DATA_USAGE_INFO_ACTIONS;
+        access.global = access.check(req, admin_usage, "").await.is_ok();
+        if !access.global {
+            access.check(req, list, "").await?;
+        }
+        Ok(access)
+    }
+
+    async fn check(&self, req: &AdminRequest, action: Action, bucket: &str) -> S3Result<()> {
+        validate_admin_action_with_bucket_object_for_iam(
+            self.iam.clone(),
+            req.headers(),
+            &self.cred,
+            self.owner,
+            action,
+            req.envelope(),
+            AdminResourceScope::bucket(bucket),
+        )
+        .await
+    }
+
+    pub(crate) async fn allows(&self, req: &AdminRequest, bucket: &str) -> bool {
+        self.global || self.check(req, DATA_USAGE_INFO_ACTIONS[1], bucket).await.is_ok()
+    }
+}
+
+/// Authenticate the inventory in the same server domain as its storage.
+pub(crate) async fn usage_snapshot_access(
+    req: &AdminRequest,
+) -> S3Result<UsageSnapshotAccess<rustfs_iam::store::object::ObjectStore>> {
+    let input = req
+        .credentials()
+        .ok_or_else(|| s3_error!(InvalidRequest, "get cred failed"))?;
+    let (cred, owner) = authenticate_envelope_credentials_with_context(input, req.envelope()).await?;
+    let iam = ready_iam_handle_from_envelope(Some(req.envelope()))?;
+    UsageSnapshotAccess::for_iam(req, iam, cred, owner).await
 }
 
 /// Full admin gate over RustFS-owned request facts scoped to a bucket/object
@@ -1226,6 +1284,41 @@ mod tests {
 
         let res = gate_for_key(iam_sys_with_policy(KMS_OPERATOR, scoped), "", false).await;
         assert!(res.is_ok(), "an absent key id must keep the pre-resource-scoping verdict");
+    }
+
+    #[tokio::test]
+    async fn usage_snapshot_keeps_cluster_gate_and_checks_list_only_names() {
+        let req = crate::admin::operation::test_support::TestRequest::new(
+            http::Method::GET,
+            "/rustfs/admin/v3/datausageinfo?view=snapshot",
+        )
+        .build();
+        for (allow, resource, expected) in [
+            ("s3:ListBucket", "arn:aws:s3:::public", None),
+            ("s3:ListBucket", "arn:aws:s3:::*", Some(false)),
+            ("admin:DataUsageInfo", "*", Some(true)),
+        ] {
+            let doc = serde_json::json!({
+                "Version":"2012-10-17",
+                "Statement":[
+                    {"Effect":"Allow","Action":[allow],"Resource":[resource]},
+                    {"Effect":"Deny","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::private"]}
+                ]
+            });
+            let cred = Credentials {
+                access_key: "reader".to_owned(),
+                ..Default::default()
+            };
+            let iam = iam_sys_with_policy("reader", &doc.to_string());
+            let result = UsageSnapshotAccess::for_iam(&req, iam, cred, false).await;
+            if let Some(see_private) = expected {
+                let filter = result.expect("global inventory grant");
+                assert!(filter.allows(&req, "public").await);
+                assert_eq!(filter.allows(&req, "private").await, see_private);
+            } else {
+                assert!(matches!(result, Err(err) if err.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied));
+            }
+        }
     }
 
     /// The multi-action loop authorizes as soon as one candidate action passes

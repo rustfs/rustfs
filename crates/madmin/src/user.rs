@@ -415,6 +415,10 @@ pub struct AccountInfo {
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct BucketAccessInfo {
     pub name: String,
+    /// Whether the snapshot view authorizes displaying initial progress for this bucket incarnation.
+    /// Older servers and requests without `view=snapshot` leave this field absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_scan: Option<bool>,
     /// Display-only accepted scan progress, never a replacement for total usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_progress: Option<BucketScanProgress>,
@@ -454,6 +458,14 @@ pub struct BucketScanProgress {
     pub size: Option<u64>,
     pub sources_observed: u64,
     pub sources_total: u64,
+    /// Whether the sample lacks an authoritative complete sweep, when reported by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
+    /// Whether every expected source completed and agreed, when reported by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -781,6 +793,7 @@ mod tests {
         assert!(!obj.contains_key("objects"));
         assert!(!obj.contains_key("object_sizes_histogram"));
         assert!(!obj.contains_key("object_versions_histogram"));
+        assert!(!obj.contains_key("initial_scan"));
         assert!(!obj.contains_key("scan_progress"));
         assert!(!obj.contains_key("usage_value_state"));
         assert!(!obj.contains_key("usage_updated_at"));
@@ -805,6 +818,10 @@ mod tests {
             "stage": "future_stage", "updated_at": 1000, "objects": null, "size": null,
             "sources_observed": 1, "sources_total": 2,
         });
+        wire["initial_scan"] = serde_json::json!(true);
+        wire["scan_progress"]["partial"] = serde_json::json!(true);
+        wire["scan_progress"]["converged"] = serde_json::json!(false);
+        wire["scan_progress"]["blocker"] = serde_json::json!("future_blocker");
         wire["usage_value_state"] = serde_json::json!("future_provenance");
         let bucket: BucketAccessInfo = serde_json::from_value(wire.clone()).expect("SDK accepts future diagnostic labels");
         assert_eq!(serde_json::to_value(bucket).expect("preserve diagnostic labels"), wire);
@@ -1173,6 +1190,7 @@ mod tests {
 
         let bucket_info = BucketAccessInfo {
             name: "test-bucket".to_string(),
+            initial_scan: None,
             scan_progress: None,
             usage_value_state: None,
             usage_updated_at: None,
