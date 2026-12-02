@@ -164,7 +164,8 @@ async fn verified_shard(info: &FileInfo) -> Result<Vec<u8>> {
     }
     let mut reader = BitrotReader::new(Cursor::new(data.clone()), shard_size, HashAlgorithm::HighwayHash256S, false);
     if let Some(integrity) = &info.parts[0].integrity {
-        let proof = PartProofReader::new(integrity.clone(), std::slice::from_ref(info), &[None], RUSTFS_META_BUCKET, OBJECT)?;
+        let proof =
+            PartProofReader::new(integrity.clone(), std::slice::from_ref(info), &[None], RUSTFS_META_BUCKET, OBJECT, None)?;
         reader.set_integrity(ShardVerifier::new(proof, info.erasure.index - 1, 0, None)?)?;
     }
     let mut shard = vec![0; shard_size];
