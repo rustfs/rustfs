@@ -70,6 +70,7 @@ type ObsBackendInfo = <ObsStore as StorageAdminApi>::BackendInfo;
 struct ObsDataUsageInfo {
     last_update: Option<SystemTime>,
     usage_snapshot_complete: bool,
+    usage_snapshot_projected: bool,
     usage_snapshot_converged: bool,
     buckets_count: u64,
     objects_total_count: u64,
@@ -105,10 +106,21 @@ fn usize_to_u64_saturating(value: usize) -> u64 {
 async fn load_obs_data_usage_from_backend(store: Arc<ObsStore>) -> ObsEcstoreResult<ObsDataUsageInfo> {
     let data_usage = obs_load_data_usage_from_backend(store).await?;
     let usage_snapshot_complete = data_usage.is_complete_bucket_usage_snapshot();
+    // Projected values have already passed the admin reader's incarnation
+    // checks. An absent source can still make a partial set sum misleading.
+    let mut live_sets = data_usage
+        .usage_snapshot_set_states
+        .iter()
+        .filter(|state| !state.tombstone)
+        .peekable();
+    let usage_snapshot_projected = data_usage.usage_snapshot_admin_projection
+        && live_sets.peek().is_some()
+        && live_sets.all(|state| state.scanner_epoch.zip(state.scanner_cycle).is_some());
 
     Ok(ObsDataUsageInfo {
         last_update: data_usage.last_update,
         usage_snapshot_complete,
+        usage_snapshot_projected,
         usage_snapshot_converged: data_usage.usage_snapshot_converged == Some(true),
         buckets_count: data_usage.buckets_count,
         objects_total_count: data_usage.objects_total_count,
@@ -153,14 +165,14 @@ async fn load_obs_data_usage_from_backend(store: Arc<ObsStore>) -> ObsEcstoreRes
 
 fn bucket_usage_metric_values(data_usage: Option<&ObsDataUsageInfo>, bucket: &str) -> (Option<u64>, Option<u64>) {
     data_usage
-        .filter(|usage| usage.usage_snapshot_complete)
+        .filter(|usage| usage.usage_snapshot_complete || usage.usage_snapshot_projected)
         .and_then(|usage| usage.buckets_usage.get(bucket))
         .map(|usage| (Some(usage.size), Some(usage.objects_count)))
         .unwrap_or((None, None))
 }
 
 fn data_usage_snapshot_covers_bucket_namespace(data_usage: &ObsDataUsageInfo, buckets: &HashSet<String>) -> bool {
-    data_usage.usage_snapshot_complete
+    (data_usage.usage_snapshot_complete || (data_usage.usage_snapshot_projected && !buckets.is_empty()))
         && u64::try_from(buckets.len()).ok() == Some(data_usage.buckets_count)
         && buckets.len() == data_usage.buckets_usage.len()
         && buckets.iter().all(|bucket| data_usage.buckets_usage.contains_key(bucket))
@@ -582,8 +594,14 @@ pub(crate) async fn collect_cluster_storage_snapshot() -> Option<ClusterStorageS
         })
         .count() as u64;
 
-    let data_usage = match load_obs_data_usage_from_backend(store).await {
+    let data_usage = match load_obs_data_usage_from_backend(store.clone()).await {
         Ok(data_usage) if data_usage.usage_snapshot_complete => Some(data_usage),
+        Ok(data_usage) if data_usage.usage_snapshot_projected && !data_usage.buckets_usage.is_empty() => {
+            let namespace = current_usage_bucket_namespace(&store).await;
+            namespace
+                .filter(|buckets| data_usage_snapshot_covers_bucket_namespace(&data_usage, buckets))
+                .map(|_| data_usage)
+        }
         Ok(_) => None,
         Err(error) => {
             warn!(event = EVENT_METRICS_COLLECTOR_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_COLLECTOR, collector = "cluster_stats", result = "data_usage_load_failed", error = %error, "metrics collector state changed");
@@ -1248,25 +1266,31 @@ pub async fn collect_iam_stats() -> Option<IamStats> {
 
 /// Collect cluster and per-bucket usage metrics from backend usage snapshots.
 ///
-/// This reads persisted usage data via `load_data_usage_from_backend()` and
-/// builds cluster totals plus per-bucket distributions from the returned
-/// histograms. It does not trigger an inline object-data rescan.
+/// The cached admin view supplies measured values. Cluster totals and
+/// distributions require coverage of the current bucket namespace.
 pub async fn collect_cluster_usage_metric_stats() -> Option<(ClusterUsageStats, Vec<BucketUsageStats>)> {
     let store = resolve_obs_object_store_handle()?;
     let data_usage = load_obs_data_usage_from_backend(store.clone()).await.ok()?;
-    let bucket_namespace = store
+    let bucket_namespace = current_usage_bucket_namespace(&store).await?;
+    collect_cluster_usage_metric_stats_from_data_usage(data_usage, &bucket_namespace).await
+}
+
+async fn current_usage_bucket_namespace(store: &ObsStore) -> Option<HashSet<String>> {
+    let buckets = store
         .list_bucket(&BucketOptions {
             cached: true,
             no_metadata: true,
             ..Default::default()
         })
         .await
-        .ok()?
-        .into_iter()
-        .filter(|bucket| !bucket.name.starts_with('.'))
-        .map(|bucket| bucket.name)
-        .collect::<HashSet<_>>();
-    collect_cluster_usage_metric_stats_from_data_usage(data_usage, &bucket_namespace).await
+        .ok()?;
+    Some(
+        buckets
+            .into_iter()
+            .filter(|bucket| !bucket.name.starts_with('.'))
+            .map(|bucket| bucket.name)
+            .collect(),
+    )
 }
 
 /// Collect cluster/bucket usage and configured remote-tier usage from one
@@ -1297,27 +1321,10 @@ pub(crate) async fn collect_supplementary_usage_metric_stats()
     };
 
     let cluster_bucket_usage = match (store, data_usage) {
-        (Some(store), Some(data_usage)) => {
-            let bucket_namespace = store
-                .list_bucket(&BucketOptions {
-                    cached: true,
-                    no_metadata: true,
-                    ..Default::default()
-                })
-                .await
-                .ok()
-                .map(|buckets| {
-                    buckets
-                        .into_iter()
-                        .filter(|bucket| !bucket.name.starts_with('.'))
-                        .map(|bucket| bucket.name)
-                        .collect::<HashSet<_>>()
-                });
-            match bucket_namespace {
-                Some(bucket_namespace) => collect_cluster_usage_metric_stats_from_data_usage(data_usage, &bucket_namespace).await,
-                None => None,
-            }
-        }
+        (Some(store), Some(data_usage)) => match current_usage_bucket_namespace(&store).await {
+            Some(bucket_namespace) => collect_cluster_usage_metric_stats_from_data_usage(data_usage, &bucket_namespace).await,
+            None => None,
+        },
         _ => None,
     };
 
@@ -2007,12 +2014,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cluster_usage_metrics_skip_incomplete_snapshot() {
+    async fn cluster_usage_metrics_skip_unmeasured_snapshot() {
         assert!(
             collect_cluster_usage_metric_stats_from_data_usage(ObsDataUsageInfo::default(), &HashSet::new())
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn usage_metrics_publish_projected_values_with_current_namespace_coverage() {
+        let mut data_usage = ObsDataUsageInfo {
+            last_update: Some(SystemTime::now()),
+            buckets_count: 1,
+            objects_total_count: 3,
+            versions_total_count: 5,
+            delete_markers_total_count: 2,
+            objects_total_size: 42,
+            buckets_usage: HashMap::from([(
+                "busy-bucket".to_string(),
+                ObsBucketUsageInfo {
+                    size: 42,
+                    objects_count: 3,
+                    versions_count: 5,
+                    delete_markers_count: 2,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let namespace = HashSet::from(["busy-bucket".to_string()]);
+        assert!(!data_usage_snapshot_covers_bucket_namespace(&data_usage, &namespace));
+        assert_eq!(bucket_usage_metric_values(Some(&data_usage), "busy-bucket"), (None, None));
+
+        data_usage.usage_snapshot_projected = true;
+        assert_eq!(bucket_usage_metric_values(Some(&data_usage), "busy-bucket"), (Some(42), Some(3)));
+        assert_eq!(bucket_usage_metric_values(Some(&data_usage), "unmeasured"), (None, None));
+        assert!(!data_usage_snapshot_covers_bucket_namespace(
+            &data_usage,
+            &HashSet::from(["replaced-bucket".to_string()])
+        ));
+        assert!(!data_usage_snapshot_covers_bucket_namespace(
+            &data_usage,
+            &HashSet::from(["busy-bucket".to_string(), "unmeasured".to_string()])
+        ));
+
+        let (cluster, buckets) = collect_cluster_usage_metric_stats_from_data_usage(data_usage, &namespace)
+            .await
+            .expect("validated observation covers the live bucket namespace");
+        assert_eq!((cluster.buckets_count, cluster.objects_count, cluster.total_bytes), (1, 3, 42));
+        assert!(!cluster.snapshot_converged);
+        assert_eq!((buckets[0].versions_count, buckets[0].delete_markers_count), (5, 2));
+    }
+
+    #[test]
+    fn projected_usage_cannot_establish_an_empty_namespace() {
+        let data_usage = ObsDataUsageInfo {
+            last_update: Some(SystemTime::now()),
+            usage_snapshot_projected: true,
+            ..Default::default()
+        };
+        assert!(!data_usage_snapshot_covers_bucket_namespace(&data_usage, &HashSet::new()));
     }
 
     #[tokio::test]
