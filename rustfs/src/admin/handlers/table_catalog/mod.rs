@@ -4382,7 +4382,11 @@ fn apply_table_updates_at(
     let mut last_added_schema_id = None;
     let mut last_added_spec_id = None;
     let mut last_added_sort_order_id = None;
-    let mut snapshot_roots = SnapshotCommitRoots::new(&metadata);
+    let mut snapshot_roots = if updates.iter().any(|update| update["action"] == "set-snapshot-ref") {
+        SnapshotCommitRoots::new(&metadata)
+    } else {
+        SnapshotCommitRoots::default()
+    };
 
     for update in updates {
         let action = update
@@ -4417,7 +4421,7 @@ fn apply_table_updates_at(
             }
             "add-snapshot" => {
                 let id = apply_add_snapshot_update(&mut metadata, update)?;
-                snapshot_roots.add(id, update["snapshot"]["parent-snapshot-id"].as_i64());
+                snapshot_roots.add(id, &update["snapshot"]);
             }
             "set-snapshot-ref" => {
                 apply_set_snapshot_ref_update(&mut metadata, update, &mut snapshot_roots, commit_timestamp_ms)?;
@@ -4464,7 +4468,7 @@ fn apply_table_updates_at(
         }
     }
 
-    prune_intermediate_snapshot_log_entries(&mut metadata, &snapshot_roots)?;
+    prune_intermediate_snapshot_log_entries(&mut metadata, &snapshot_roots.added)?;
 
     if metadata.get("format-version").is_some() {
         crate::table_catalog::synchronize_table_metadata_version_fields(&mut metadata).map_err(catalog_store_error)?;
@@ -4482,8 +4486,8 @@ fn apply_table_updates_at(
     Ok(metadata)
 }
 
-fn prune_intermediate_snapshot_log_entries(metadata: &mut serde_json::Value, roots: &SnapshotCommitRoots) -> S3Result<()> {
-    if roots.by_snapshot.is_empty() {
+fn prune_intermediate_snapshot_log_entries(metadata: &mut serde_json::Value, added: &BTreeSet<i64>) -> S3Result<()> {
+    if added.is_empty() {
         return Ok(());
     }
     let current_snapshot_id = metadata.get("current-snapshot-id").and_then(serde_json::Value::as_i64);
@@ -4498,7 +4502,7 @@ fn prune_intermediate_snapshot_log_entries(metadata: &mut serde_json::Value, roo
         entry
             .get("snapshot-id")
             .and_then(serde_json::Value::as_i64)
-            .is_none_or(|snapshot_id| !roots.by_snapshot.contains_key(&snapshot_id) || Some(snapshot_id) == current_snapshot_id)
+            .is_none_or(|snapshot_id| !added.contains(&snapshot_id) || Some(snapshot_id) == current_snapshot_id)
     });
     Ok(())
 }
@@ -5756,51 +5760,103 @@ fn table_commit_object_key(
     Ok(object_key)
 }
 
+#[derive(Clone, Copy, Default)]
+struct SnapshotHistory {
+    root: Option<i64>,
+    // Sequence of the root or the oldest retained snapshot before an expired parent.
+    first_sequence: i64,
+}
+
+impl SnapshotHistory {
+    fn is_separate_from(self, other: Self, added: &BTreeSet<i64>) -> bool {
+        let (root, root_sequence, oldest_retained) = match (self.root, other.root) {
+            (Some(left), Some(right)) => return left != right,
+            (Some(root), None) => (root, self.first_sequence, other.first_sequence),
+            (None, Some(root)) => (root, other.first_sequence, self.first_sequence),
+            (None, None) => return false,
+        };
+        // An expired ancestor predates its retained child. V1 has no sequence numbers.
+        added.contains(&root) || (oldest_retained > 0 && root_sequence >= oldest_retained)
+    }
+}
+
+#[derive(Default)]
 struct SnapshotCommitRoots {
-    // None denotes history anchored in metadata from before this commit.
-    by_snapshot: BTreeMap<i64, Option<i64>>,
-    by_branch: BTreeMap<String, Option<i64>>,
+    by_snapshot: BTreeMap<i64, SnapshotHistory>,
+    by_branch: BTreeMap<String, i64>,
+    added: BTreeSet<i64>,
 }
 
 impl SnapshotCommitRoots {
     fn new(metadata: &serde_json::Value) -> Self {
-        let mut by_branch: BTreeMap<_, _> = metadata["refs"]
+        let mut roots = Self::default();
+        let mut parents: BTreeMap<_, _> = metadata["snapshots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|snapshot| {
+                Some((
+                    snapshot["snapshot-id"].as_i64()?,
+                    (snapshot["parent-snapshot-id"].as_i64(), snapshot["sequence-number"].as_i64().unwrap_or(0)),
+                ))
+            })
+            .collect();
+        // Imported snapshots can appear in any order. Resolve each retained parent link once.
+        let mut path = Vec::new();
+        while let Some((&start, _)) = parents.first_key_value() {
+            let mut id = start;
+            let mut history = SnapshotHistory::default();
+            while let Some((parent, sequence)) = parents.remove(&id) {
+                path.push(id);
+                history.first_sequence = sequence;
+                let Some(parent) = parent else {
+                    history.root = Some(id);
+                    break;
+                };
+                id = parent;
+            }
+            let history = roots.by_snapshot.get(&id).copied().unwrap_or(history);
+            roots.by_snapshot.extend(path.drain(..).map(|id| (id, history)));
+        }
+
+        roots.by_branch = metadata["refs"]
             .as_object()
             .into_iter()
             .flatten()
             .filter(|(_, reference)| reference["type"] == "branch")
-            .map(|(name, _)| (name.clone(), None))
+            .filter_map(|(name, reference)| Some((name.clone(), reference["snapshot-id"].as_i64()?)))
             .collect();
-        if crate::table_catalog::table_snapshot_ref_id(metadata, "main").is_some() {
-            by_branch.insert("main".to_owned(), None);
+        if let Some(id) = crate::table_catalog::table_snapshot_ref_id(metadata, "main") {
+            roots.by_branch.insert("main".to_owned(), id);
         }
-        Self {
-            by_snapshot: BTreeMap::new(),
-            by_branch,
-        }
+        roots
     }
 
-    fn add(&mut self, id: i64, parent: Option<i64>) {
-        let root = match parent {
-            Some(parent) => self.by_snapshot.get(&parent).copied().flatten(),
-            None => Some(id),
+    fn add(&mut self, id: i64, snapshot: &serde_json::Value) {
+        let history = match snapshot["parent-snapshot-id"].as_i64() {
+            Some(parent) => self.by_snapshot.get(&parent).copied().unwrap_or_default(),
+            None => SnapshotHistory {
+                root: Some(id),
+                first_sequence: snapshot["sequence-number"].as_i64().unwrap_or(0),
+            },
         };
-        self.by_snapshot.insert(id, root);
+        self.by_snapshot.insert(id, history);
+        self.added.insert(id);
     }
 
     fn set_ref(&mut self, metadata: &serde_json::Value, name: &str, is_branch: bool, id: i64) -> S3Result<()> {
-        let root = self.by_snapshot.get(&id).copied().flatten();
         let current = self.by_branch.get(name).copied().or_else(|| {
             // Setting a branch can also replace an existing tag.
-            crate::table_catalog::table_snapshot_ref_id(metadata, name)
-                .filter(|_| is_branch)
-                .map(|id| self.by_snapshot.get(&id).copied().flatten())
+            crate::table_catalog::table_snapshot_ref_id(metadata, name).filter(|_| is_branch)
         });
-        if root.is_some() && current.is_some_and(|previous| previous != root) {
+        if let Some(previous) = current
+            && let (Some(target), Some(source)) = (self.by_snapshot.get(&id), self.by_snapshot.get(&previous))
+            && target.is_separate_from(*source, &self.added)
+        {
             return Err(s3_error!(InvalidRequest, "cannot publish a new snapshot history over an existing branch"));
         }
         if is_branch || current.is_some() {
-            self.by_branch.insert(name.to_owned(), root);
+            self.by_branch.insert(name.to_owned(), id);
         }
         Ok(())
     }
@@ -5836,7 +5892,7 @@ fn apply_set_snapshot_ref_update(
                 .find(|snapshot| snapshot.get("snapshot-id").and_then(serde_json::Value::as_i64) == Some(snapshot_id))
         })
         .ok_or_else(|| s3_error!(InvalidRequest, "set-snapshot-ref targets an unknown snapshot"))?;
-    let new_snapshot = roots.by_snapshot.contains_key(&snapshot_id);
+    let new_snapshot = roots.added.contains(&snapshot_id);
     roots.set_ref(
         metadata,
         ref_name,

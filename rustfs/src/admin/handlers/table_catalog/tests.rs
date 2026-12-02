@@ -13830,21 +13830,25 @@ async fn publishing_new_snapshot_histories_preserves_existing_branch_heads() {
         publish("main", 11),
     ])
     .await;
-    let entry = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
-    assert_eq!(entry.version_token, populated.version_token);
-    assert_eq!(
-        table_metadata_location_for_client("warehouse", &entry.metadata_location),
-        populated.metadata_location
-    );
-    let persisted = read_persisted_table_metadata_for_entry(&backend, &entry, &entry.metadata_location, true)
-        .await
-        .unwrap();
-    assert_eq!(persisted["current-snapshot-id"], 10);
-    assert_eq!(persisted["refs"]["audit"]["snapshot-id"], 10);
-    let live = load_snapshot_live_files(&backend, "warehouse", &entry, &persisted, Some(10))
-        .await
-        .unwrap();
-    assert!(live.data_files.contains_key(&data_file));
+    let assert_preserved = async |expected: &RestCommitTableResponse| {
+        let entry = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+        assert_eq!(entry.version_token, expected.version_token);
+        assert_eq!(
+            table_metadata_location_for_client("warehouse", &entry.metadata_location),
+            expected.metadata_location
+        );
+        let persisted = read_persisted_table_metadata_for_entry(&backend, &entry, &entry.metadata_location, true)
+            .await
+            .unwrap();
+        assert_eq!(persisted["current-snapshot-id"], 10);
+        let audit = crate::table_catalog::table_snapshot_ref_id(&persisted, "audit");
+        assert_eq!(audit, Some(10));
+        let live = load_snapshot_live_files(&backend, "warehouse", &entry, &persisted, audit)
+            .await
+            .unwrap();
+        assert!(live.data_files.contains_key(&data_file));
+    };
+    assert_preserved(&populated).await;
 
     let branched = commit(vec![
         root("overwrite"),
@@ -13860,9 +13864,28 @@ async fn publishing_new_snapshot_histories_preserves_existing_branch_heads() {
 
     let staged = commit(vec![third_root]).await.unwrap();
     assert_eq!(staged.metadata["current-snapshot-id"], 10);
-    let moved = commit(vec![publish("audit", 13)]).await.unwrap();
-    assert_eq!(moved.metadata["refs"]["audit"]["snapshot-id"], 13);
-    assert_eq!(moved.metadata["current-snapshot-id"], 10);
+    reject(vec![publish("audit", 13)]).await;
+    reject(vec![publish("main", 12)]).await;
+    let stage_child = |parent: i64, manifest_list: &str| {
+        serde_json::json!({"action": "add-snapshot", "snapshot": {
+            "snapshot-id": 14, "parent-snapshot-id": parent, "sequence-number": 5, "timestamp-ms": 5000,
+            "manifest-list": manifest_list, "summary": {"operation": "delete"}
+        }})
+    };
+    reject(vec![stage_child(13, &third_list), publish("audit", 14)]).await;
+    assert_preserved(&staged).await;
+
+    commit(vec![stage_child(10, &list)]).await.unwrap();
+    let published = commit(vec![publish("audit", 14)]).await.unwrap();
+    assert_eq!(published.metadata["refs"]["audit"]["snapshot-id"], 14);
+    let restored = commit(vec![publish("audit", 10), tag("release", 13)]).await.unwrap();
+    assert_eq!(restored.metadata["refs"]["release"]["snapshot-id"], 13);
+    assert_preserved(&restored).await;
+
+    let reset = serde_json::json!({"action": "remove-snapshot-ref", "ref-name": "audit"});
+    let replaced = commit(vec![reset, publish("audit", 13)]).await.unwrap();
+    assert_eq!(replaced.metadata["refs"]["audit"]["snapshot-id"], 13);
+    assert_eq!(replaced.metadata["current-snapshot-id"], 10);
 }
 
 #[tokio::test]
@@ -14296,7 +14319,7 @@ async fn noop_and_root_overwrite_replace_wap_and_v1_empty_manifests_commits() {
     .await
     .expect("populated 0-change overwrite with status=0 manifest should succeed");
 
-    // WAP stageOnly(): parent = None without set-snapshot-ref on populated table leaves main untouched.
+    // Staging a parentless snapshot leaves the current branch head in place.
     let staged_file = format!("{location}/data/staged-13.parquet");
     let list_13 = format!("{location}/metadata/snap-13.avro");
     seed_test_snapshot_manifest(&backend, "warehouse", &list_13, 13, 4, &[(&staged_file, 0, 1, 13, 4)]).await;
@@ -14321,7 +14344,7 @@ async fn noop_and_root_overwrite_replace_wap_and_v1_empty_manifests_commits() {
         .unwrap(),
     )
     .await
-    .expect("WAP stageOnly root snapshot should commit without moving main");
+    .expect("staging a root snapshot should preserve main");
     assert_eq!(wap_commit.metadata["current-snapshot-id"], 12);
     assert_eq!(wap_commit.metadata["refs"]["main"]["snapshot-id"], 12);
 
@@ -15874,7 +15897,6 @@ fn root_delete_publication_respects_an_implicit_main_branch() {
     });
     let publish = serde_json::json!({"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 11, "type": "branch"});
     let mut roots = SnapshotCommitRoots::new(&metadata);
-    roots.add(11, None);
     let requirement = serde_json::json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 10});
     validate_table_commit_requirements(&metadata, &[requirement]).unwrap();
     let error = apply_set_snapshot_ref_update(&mut metadata, &publish, &mut roots, 100).unwrap_err();
@@ -15890,6 +15912,25 @@ fn root_delete_publication_respects_an_implicit_main_branch() {
     assert_eq!(metadata["current-snapshot-id"], -1);
     apply_set_snapshot_ref_update(&mut metadata, &publish, &mut roots, 100).unwrap();
     assert_eq!(metadata["current-snapshot-id"], 11);
+}
+
+#[test]
+fn expired_parents_preserve_ancestor_moves_and_reject_newer_roots() {
+    // Snapshot 2 has expired. Snapshot 1 can still be an ancestor of 3, but 5 cannot.
+    let metadata = serde_json::json!({
+        "current-snapshot-id": 3,
+        "snapshots": [
+            {"snapshot-id": 4, "parent-snapshot-id": 3, "sequence-number": 4},
+            {"snapshot-id": 3, "parent-snapshot-id": 2, "sequence-number": 3},
+            {"snapshot-id": 5, "sequence-number": 5},
+            {"snapshot-id": 1, "sequence-number": 1}
+        ]
+    });
+    let mut roots = SnapshotCommitRoots::new(&metadata);
+    roots.set_ref(&metadata, "main", true, 4).unwrap();
+    assert!(roots.set_ref(&metadata, "main", true, 5).is_err());
+    roots.set_ref(&metadata, "main", true, 1).unwrap();
+    roots.set_ref(&metadata, "main", true, 4).unwrap();
 }
 
 #[test]
