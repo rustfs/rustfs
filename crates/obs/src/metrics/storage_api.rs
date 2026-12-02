@@ -880,15 +880,21 @@ mod tests {
     }
 }
 
-pub(crate) async fn obs_bucket_quota_limits_for_metrics<'a>(buckets: impl ExactSizeIterator<Item = &'a str> + Send) -> Vec<u64> {
+pub(crate) async fn obs_bucket_quota_limits_for_metrics<'a>(
+    buckets: impl ExactSizeIterator<Item = &'a str> + Send,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<Vec<u64>> {
+    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        return None;
+    }
     if buckets.len() == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let Some(metadata) = get_global_bucket_metadata_sys() else {
-        return vec![0; buckets.len()];
+        return Some(vec![0; buckets.len()]);
     };
     let metadata = metadata.read().await.clone();
-    metadata.quota_limits_for_metrics(buckets).await
+    metadata.quota_limits_for_metrics(buckets, deadline).await
 }
 
 pub(crate) mod metrics {

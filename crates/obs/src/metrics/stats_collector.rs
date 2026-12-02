@@ -656,7 +656,7 @@ pub async fn collect_bucket_stats() -> Option<Vec<BucketStats>> {
         });
     }
 
-    let limits = obs_bucket_quota_limits_for_metrics(stats.iter().map(|bucket| bucket.name.as_str())).await;
+    let limits = obs_bucket_quota_limits_for_metrics(stats.iter().map(|bucket| bucket.name.as_str()), None).await?;
     for (bucket, quota_bytes) in stats.iter_mut().zip(limits) {
         bucket.quota_bytes = quota_bytes;
     }
@@ -1212,7 +1212,7 @@ pub async fn collect_iam_stats() -> Option<IamStats> {
 pub async fn collect_cluster_usage_metric_stats() -> Option<(ClusterUsageStats, Vec<BucketUsageStats>)> {
     let store = resolve_obs_object_store_handle()?;
     let usage = obs_load_data_usage_from_backend(store.clone()).await.ok()?;
-    ClusterUsageObservation::new(store, usage).into_metrics().await
+    ClusterUsageObservation::new(store, usage).into_metrics(None).await
 }
 
 pub(crate) struct ClusterUsageObservation {
@@ -1239,11 +1239,14 @@ impl ClusterUsageObservation {
         covered
     }
 
-    pub(crate) async fn into_metrics(mut self) -> Option<(ClusterUsageStats, Vec<BucketUsageStats>)> {
-        if !self.covers_namespace().await {
+    pub(crate) async fn into_metrics(
+        mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<(ClusterUsageStats, Vec<BucketUsageStats>)> {
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) || !self.covers_namespace().await {
             return None;
         }
-        collect_cluster_usage_metrics_from_snapshot(self.data).await
+        collect_cluster_usage_metrics_from_snapshot(self.data, deadline).await
     }
 }
 
@@ -1349,7 +1352,13 @@ fn tier_usage_snapshot_from_parts(
     })
 }
 
-async fn collect_cluster_usage_metrics_from_snapshot(usage: DataUsageInfo) -> Option<(ClusterUsageStats, Vec<BucketUsageStats>)> {
+async fn collect_cluster_usage_metrics_from_snapshot(
+    usage: DataUsageInfo,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<(ClusterUsageStats, Vec<BucketUsageStats>)> {
+    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        return None;
+    }
     let mut buckets = Vec::with_capacity(usage.buckets_usage.len());
     let mut object_sizes = HashMap::new();
     let mut object_versions = HashMap::new();
@@ -1369,7 +1378,7 @@ async fn collect_cluster_usage_metrics_from_snapshot(usage: DataUsageInfo) -> Op
         });
     }
     buckets.sort_unstable_by(|a, b| a.bucket.cmp(&b.bucket));
-    let limits = obs_bucket_quota_limits_for_metrics(buckets.iter().map(|bucket| bucket.bucket.as_str())).await;
+    let limits = obs_bucket_quota_limits_for_metrics(buckets.iter().map(|bucket| bucket.bucket.as_str()), deadline).await?;
     for (bucket, quota_bytes) in buckets.iter_mut().zip(limits) {
         bucket.quota_bytes = quota_bytes;
     }
@@ -2011,7 +2020,7 @@ mod tests {
             ["busy-bucket", "quiet-bucket", "unmeasured"].into_iter()
         ));
         assert!(!usage_covers_bucket_namespace(&usage, ["busy-bucket"].into_iter()));
-        let (cluster, buckets) = collect_cluster_usage_metrics_from_snapshot(usage)
+        let (cluster, buckets) = collect_cluster_usage_metrics_from_snapshot(usage, None)
             .await
             .expect("representable scanner histograms");
         assert_eq!((cluster.buckets_count, cluster.objects_count, cluster.total_bytes), (2, 3, 42));
@@ -2057,7 +2066,7 @@ mod tests {
             };
             assert!(usage_covers_bucket_namespace(&usage, std::iter::empty()));
             assert!(!usage_covers_bucket_namespace(&usage, ["unmeasured"].into_iter()));
-            let (cluster, buckets) = collect_cluster_usage_metrics_from_snapshot(usage)
+            let (cluster, buckets) = collect_cluster_usage_metrics_from_snapshot(usage, None)
                 .await
                 .expect("complete empty usage snapshot");
             assert_eq!((cluster.buckets_count, cluster.objects_count, cluster.total_bytes), (0, 0, 0));

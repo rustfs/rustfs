@@ -1670,7 +1670,7 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                             }
 
                             let cluster_bucket_usage = match usage {
-                                Some(usage) => usage.into_metrics().await,
+                                Some(usage) => usage.into_metrics(bucket_usage_snapshot.collection_deadline(usage_collection_started)).await,
                                 None => None,
                             };
                             if let Some((cluster_usage, bucket_usage)) = cluster_bucket_usage

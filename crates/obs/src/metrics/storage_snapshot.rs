@@ -119,6 +119,10 @@ impl StorageSnapshotMetrics {
         }
     }
 
+    pub(crate) fn collection_deadline(&self, started: Instant) -> Option<tokio::time::Instant> {
+        started.checked_add(self.max_age).map(tokio::time::Instant::from_std)
+    }
+
     pub(crate) fn collection_expired(&self, started: Instant) -> bool {
         started.elapsed() >= self.max_age
     }
