@@ -50,28 +50,22 @@ pub fn collect_bucket_metrics(buckets: &[BucketStats]) -> Vec<PrometheusMetric> 
         return Vec::new();
     }
 
+    let size_metric = PrometheusMetric::prepare_static_descriptor(&BUCKET_USAGE_BYTES_MD);
+    let objects_metric = PrometheusMetric::prepare_static_descriptor(&BUCKET_OBJECTS_TOTAL_MD);
+    let quota_metric = PrometheusMetric::prepare_static_descriptor(&BUCKET_QUOTA_BYTES_MD);
     let mut metrics = Vec::with_capacity(buckets.len() * 3);
     for bucket in buckets {
         let bucket_label: Cow<'static, str> = Cow::Owned(bucket.name.clone());
 
         if let Some(size_bytes) = bucket.size_bytes {
-            metrics.push(
-                PrometheusMetric::from_descriptor(&BUCKET_USAGE_BYTES_MD, size_bytes as f64)
-                    .with_label("bucket", bucket_label.clone()),
-            );
+            metrics.push(size_metric(size_bytes as f64).with_label("bucket", bucket_label.clone()));
         }
 
         if let Some(objects_count) = bucket.objects_count {
-            metrics.push(
-                PrometheusMetric::from_descriptor(&BUCKET_OBJECTS_TOTAL_MD, objects_count as f64)
-                    .with_label("bucket", bucket_label.clone()),
-            );
+            metrics.push(objects_metric(objects_count as f64).with_label("bucket", bucket_label.clone()));
         }
 
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_QUOTA_BYTES_MD, bucket.quota_bytes as f64)
-                .with_label("bucket", bucket_label),
-        );
+        metrics.push(quota_metric(bucket.quota_bytes as f64).with_label("bucket", bucket_label));
     }
 
     metrics
