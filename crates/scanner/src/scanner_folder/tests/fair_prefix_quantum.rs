@@ -274,8 +274,19 @@ async fn fair_prefix_quantum_name_bytes_bound_each_round_and_its_checkpoint_grow
         max_entry_name_bytes: Some(NAME_BYTES_PER_ROUND),
         ..Default::default()
     };
+    let endpoint = disk_root.to_string_lossy();
+    let checkpoint_bytes = |cache: &DataUsageCache| {
+        let bytes = cache.marshal_msg().expect("encode cache");
+        // Fixed provenance fields store the fixture's absolute disk path. Its length depends on TMPDIR.
+        let copies = bytes
+            .windows(endpoint.len())
+            .filter(|part| *part == endpoint.as_bytes())
+            .count();
+        assert!(copies <= 3, "checkpoint stored the disk endpoint {copies} times");
+        bytes.len() - copies * endpoint.len()
+    };
     let mut indexed = 0;
-    let mut encoded_before = cache.marshal_msg().expect("encode initial cache").len();
+    let mut encoded_before = checkpoint_bytes(&cache);
     for _ in 0..8 {
         let result = scan_one_restart_round(&disk_root, cache, config).await;
         assert!(!result.finished);
@@ -289,7 +300,7 @@ async fn fair_prefix_quantum_name_bytes_bound_each_round_and_its_checkpoint_grow
             .len();
         assert_eq!(committed, indexed + 8, "every charged entry must become durable");
         indexed = committed;
-        let encoded = cache.marshal_msg().expect("encode cache").len();
+        let encoded = checkpoint_bytes(&cache);
         let growth = encoded.saturating_sub(encoded_before);
         assert!(
             growth <= usize::try_from(NAME_BYTES_PER_ROUND).expect("fixture size") * INDEX_BYTES_PER_NAME_BYTE,
