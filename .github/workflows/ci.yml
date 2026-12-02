@@ -404,8 +404,10 @@ jobs:
     needs: [ workspace-lint-and-build, classify-changes ]
     # The archive retains compile-time fixture paths and the large test set
     # requires the same runner image until the hosted-runtime pilot passes.
+    # Full mode runs archive extraction, the 75m workspace suite, the 80m
+    # serial ILM suite, and Vector KMS verification under their own step budgets.
     runs-on: sm-standard-4
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       CI_PACKAGES: ${{ needs.classify-changes.outputs.packages }}
     steps:

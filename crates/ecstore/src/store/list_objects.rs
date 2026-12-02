@@ -1572,6 +1572,18 @@ impl ECStore {
         })
     }
 
+    fn list_read_fanout(&self) -> usize {
+        self.pools.iter().fold(0usize, |total, pool| {
+            total.saturating_add(pool.disk_set.len().saturating_mul(pool.set_drive_count))
+        })
+    }
+
+    /// Whether the local budget can fit one full listing walk at the time of sampling.
+    /// Returns `None` until a listing walk initializes the budget.
+    pub fn list_read_budget_has_capacity(&self) -> Option<bool> {
+        self.ctx.list_read_budget_has_capacity(self.list_read_fanout())
+    }
+
     pub async fn list_path(self: Arc<Self>, o: &ListPathOptions) -> Result<ListPage> {
         // tracing::warn!("list_path opt {:?}", &o);
 
@@ -1625,10 +1637,11 @@ impl ECStore {
         if o.transient {
             o.create = false;
         }
-        let fanout = self.pools.iter().fold(0usize, |total, pool| {
-            total.saturating_add(pool.disk_set.len().saturating_mul(pool.set_drive_count))
-        });
-        o.read_budget = self.ctx.acquire_list_read_budget(fanout).await.map_err(Error::other)?;
+        o.read_budget = self
+            .ctx
+            .acquire_list_read_budget(self.list_read_fanout())
+            .await
+            .map_err(Error::other)?;
 
         let log_context = ListPathLogContext::from_options(&o);
 

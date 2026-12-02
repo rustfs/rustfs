@@ -405,7 +405,16 @@ impl GatewayStack {
             // left unread in a detached task of its own, which takes the body away from
             // `EarlyResponseBodyService`, the drain the HTTP/1-2 shutdown accounting owns. The
             // adapter's connection verdict is kept.
-            let mut response = service.call(request).await;
+            let (mut response, subcause_503) =
+                crate::server::gateway_handlers::scope_503_subcause(async move { service.call(request).await }).await;
+            if response.status() == http::StatusCode::SERVICE_UNAVAILABLE
+                && let Some(subcause) = subcause_503
+            {
+                response.headers_mut().insert(
+                    http::HeaderName::from_static("x-rustfs-503-subcause"),
+                    http::HeaderValue::from_static(subcause),
+                );
+            }
             if track_plaintext_post_ssec && is_plaintext_ssec_refusal_response(&response) {
                 report_plaintext_ssec();
             }

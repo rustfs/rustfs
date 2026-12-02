@@ -740,7 +740,7 @@ fn build_put_object_expiration_header(event: &lifecycle::Event) -> Option<String
     // parser, which rejects `2026-10-02T00:00:00Z` and drops the metadata.
     let expiry_date = format_http_date(&expire_time).ok()?;
     let value = format!("expiry-date=\"{}\", rule-id=\"{}\"", expiry_date, event.rule_id);
-    http::HeaderValue::from_str(&value).is_ok().then_some(value)
+    http::HeaderValue::from_bytes(value.as_bytes()).is_ok().then_some(value)
 }
 
 pub(super) fn internal_object_info_lookup_opts(mut opts: ObjectOptions) -> ObjectOptions {
@@ -2278,7 +2278,7 @@ mod tests {
         }
         event.rule_id = "保留策略".to_owned();
         let header = build_put_object_expiration_header(&event).expect("valid UTF-8 IDs remain supported");
-        assert!(http::HeaderValue::from_str(&header).is_ok());
+        assert!(http::HeaderValue::from_bytes(header.as_bytes()).is_ok());
         assert!(header.contains("保留策略"));
     }
 

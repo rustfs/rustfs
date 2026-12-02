@@ -71,10 +71,9 @@ struct LegacyCheckpoint {
     digest: [u8; 32],
 }
 
-#[tokio::test]
-async fn display_progress_measurement_metadata_keeps_version_one_checkpoint_compatibility() {
+fn checkpoint_info() -> DataUsageCacheInfo {
     let plan = crate::DataUsageScanPlanDigest([1; 32]);
-    let info = DataUsageCacheInfo {
+    DataUsageCacheInfo {
         name: "bucket".into(),
         source: Some(DataUsageCacheSource::new(0, 0)),
         scan_identity: Some(DataUsageScanIdentity {
@@ -92,7 +91,12 @@ async fn display_progress_measurement_metadata_keeps_version_one_checkpoint_comp
         scan_directory_source: Some("disk-a".into()),
         last_update: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10)),
         ..Default::default()
-    };
+    }
+}
+
+#[tokio::test]
+async fn display_progress_measurement_metadata_keeps_version_one_checkpoint_compatibility() {
+    let info = checkpoint_info();
     let [checkpoint, _] = DirectoryCheckpoint::storage_fixture(&info, 4, [2, 3]).await;
     assert_eq!(checkpoint.measured_at, Some(10_000));
     let bytes = rmp_serde::to_vec(&checkpoint).expect("encode additive named checkpoint");
@@ -108,5 +112,70 @@ async fn display_progress_measurement_metadata_keeps_version_one_checkpoint_comp
     assert!(
         recovered.is_bound_to(&info),
         "diagnostic metadata must not change the version-one coverage checksum"
+    );
+    let (listing, compacted) = recovered.scheduling_progress(&info);
+    assert!(listing.is_some(), "valid receipt proves listing progress");
+    let compacted = compacted.expect("valid receipt proves compacted progress");
+    let (display, value, _) = recovered
+        .display_usage(&info)
+        .expect("same validated receipt provides display usage");
+    assert!(compacted.extends(&display) && display.extends(&compacted));
+    assert_eq!(value.objects, 2);
+    let covered = "bucket/obj-000001/nested";
+    assert!(recovered.covers_bound_path(&info, covered));
+    assert!(!recovered.covers_bound_path(&info, "bucket/obj-000002/nested"));
+    assert!(!recovered.covers_bound_path(&info, "bucket-sibling/obj-000001"));
+    let other_incarnation = DataUsageCacheInfo {
+        scan_identity: info.scan_identity.map(|identity| DataUsageScanIdentity {
+            bucket_incarnation: uuid::Uuid::from_u128(2),
+            ..identity
+        }),
+        ..info.clone()
+    };
+    assert!(!recovered.covers_bound_path(&other_incarnation, covered));
+
+    let mut damaged = recovered;
+    damaged.digest[0] ^= 1;
+    assert!(matches!(damaged.scheduling_progress(&info), (None, None)));
+    assert!(!damaged.covers_bound_path(&info, covered));
+    assert!(damaged.display_usage(&info).is_none());
+}
+
+#[tokio::test]
+async fn durable_progress_checks_unordered_paths_and_each_replica() {
+    let mut cache = crate::DataUsageCache {
+        info: checkpoint_info(),
+        ..Default::default()
+    };
+    let [earlier, later] = DirectoryCheckpoint::storage_fixture(&cache.info, 4, [2, 3]).await;
+    let receipt = |parent: &str, endpoint: &str| {
+        let mut receipt = earlier.clone();
+        receipt.parent = parent.to_owned();
+        receipt.endpoint = endpoint.to_owned();
+        receipt.physical.as_mut().expect("fixture source").endpoint = receipt.endpoint.clone();
+        receipt.digest = receipt.checksum(receipt.manifest()).expect("fixture checksum");
+        receipt
+    };
+    let covered = receipt("bucket/obj-000000/child", "disk-a");
+    let uncovered = receipt("bucket/obj-000003/child", "disk-a");
+    let replica = receipt("bucket", "disk-b");
+    cache.info.scan_directory_work = vec![uncovered.clone(), replica.clone(), covered, earlier];
+    let before = cache.durable_scan_progress();
+
+    cache.info.scan_directory_work = vec![uncovered, later, replica];
+    assert!(
+        cache.durable_scan_progress().advanced_from(&before),
+        "the advanced root still covers a removed descendant and retains the other replica"
+    );
+    let unrelated = cache.info.scan_directory_work.remove(0);
+    assert!(
+        !cache.durable_scan_progress().advanced_from(&before),
+        "the root frontier does not cover every sibling directory"
+    );
+    cache.info.scan_directory_work.pop();
+    cache.info.scan_directory_work.push(unrelated);
+    assert!(
+        !cache.durable_scan_progress().advanced_from(&before),
+        "the root on one replica cannot replace the same path on another"
     );
 }

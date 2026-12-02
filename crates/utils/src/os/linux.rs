@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::{DiskInfo, IOStats, fs_type::get_fs_type};
-use rustix::fs::statfs;
-use std::collections::BTreeSet;
+use rustix::fs::{AtFlags, Mode, OFlags, StatFs, StatxAttributes, StatxFlags, fstatfs, open, statfs, statx};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::fs::File;
 use std::io::{self, BufRead, Error, ErrorKind, Read};
@@ -27,27 +27,10 @@ static BAVAIL_GT_BFREE_WARNING_PATHS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceL
 /// Returns total and free bytes available in a directory, e.g. `/`.
 pub fn get_info(p: impl AsRef<Path>) -> std::io::Result<DiskInfo> {
     // Use statfs on Linux to get access to f_type (filesystem magic number)
-    let stat = statfs(p.as_ref())?;
-
-    // Linux statfs:
-    // f_bsize: Optimal transfer block size
-    // f_blocks: Total data blocks in file system
-    // f_frsize: Fragment size (since Linux 2.6) - unit for blocks
-    //
-    // If f_frsize is > 0, it is the unit for f_blocks, f_bfree, f_bavail.
-    // Otherwise f_bsize is used.
-    let bsize = if stat.f_frsize > 0 {
-        stat.f_frsize as u64
-    } else {
-        stat.f_bsize as u64
-    };
-
-    let bfree = stat.f_bfree as u64;
-    let bavail = stat.f_bavail as u64;
-    let blocks = stat.f_blocks as u64;
-    let (total, free, used) = calculate_space_usage(blocks, bfree, bavail, bsize, p.as_ref())?;
-
-    let st = rustix::fs::stat(p.as_ref())?;
+    let path = p.as_ref();
+    let stat = statfs(path)?;
+    let (total, free, used) = statfs_space_usage(&stat, path)?;
+    let st = rustix::fs::stat(path)?;
 
     Ok(DiskInfo {
         total,
@@ -60,6 +43,84 @@ pub fn get_info(p: impl AsRef<Path>) -> std::io::Result<DiskInfo> {
         minor: rustix::fs::minor(st.st_dev) as u64,
         ..Default::default()
     })
+}
+
+fn statfs_space_usage(stat: &StatFs, path: &Path) -> io::Result<(u64, u64, u64)> {
+    // Block counts are in fragment-size units when the kernel provides them.
+    let block_size = if stat.f_frsize > 0 { stat.f_frsize } else { stat.f_bsize };
+    calculate_space_usage(stat.f_blocks, stat.f_bfree, stat.f_bavail, block_size as u64, path)
+}
+
+/// Snapshot of Linux whole-filesystem mount eligibility for one refresh.
+///
+/// The mount table is read lazily when the first candidate mount root is
+/// probed. The caller is responsible for ensuring exclusive use of the filesystem.
+#[derive(Debug, Default)]
+pub struct MountUsageSnapshot(OnceLock<Option<HashMap<u64, (u32, u32)>>>);
+
+impl MountUsageSnapshot {
+    /// Return filesystem-reported used bytes for a directory at an eligible mount root.
+    ///
+    /// Direct accounting is supported for XFS, the ext family, and tmpfs.
+    /// Returns `None` when the mount or its filesystem type is ineligible
+    /// or the kernel cannot identify or read the mounted filesystem.
+    pub fn used_bytes(&self, path: &Path) -> Option<u64> {
+        let directory = open(path, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).ok()?;
+        let stat = statx(&directory, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
+        if !StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::MNT_ID)
+            || !stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT)
+        {
+            return None;
+        }
+        let mounts = self
+            .0
+            .get_or_init(|| {
+                let mountinfo = fs::read("/proc/self/mountinfo").ok()?;
+                eligible_usage_mounts(&String::from_utf8_lossy(&mountinfo))
+            })
+            .as_ref()?;
+        if mounts.get(&stat.stx_mnt_id) != Some(&(stat.stx_dev_major, stat.stx_dev_minor)) {
+            return None;
+        }
+        // Read the same mount that was classified, even if the path was replaced.
+        let stat = fstatfs(directory).ok()?;
+        if !supports_direct_mount_usage(stat.f_type as u64) {
+            return None;
+        }
+        let (_, _, used) = statfs_space_usage(&stat, path).ok()?;
+        Some(used)
+    }
+}
+
+fn supports_direct_mount_usage(fs_type: u64) -> bool {
+    // Distinct mount and device IDs do not establish independent block
+    // accounting on filesystems that share a pool across subvolumes.
+    matches!(get_fs_type(fs_type), "XFS" | "EXT4" | "TMPFS")
+}
+
+fn eligible_usage_mounts(mountinfo: &str) -> Option<HashMap<u64, (u32, u32)>> {
+    let mut devices = HashMap::new();
+    let mut parents = HashSet::new();
+    for line in mountinfo.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let id: u64 = fields.next()?.parse().ok()?;
+        let parent: u64 = fields.next()?.parse().ok()?;
+        let (major, minor) = fields.next()?.split_once(':')?;
+        let device = (major.parse().ok()?, minor.parse().ok()?);
+        let root = fields.next()?;
+        parents.insert(parent);
+        // A second view of the same device may alias accounting for the whole filesystem.
+        devices
+            .entry(device)
+            .and_modify(|mount| *mount = None)
+            .or_insert((root == "/").then_some(id));
+    }
+    Some(
+        devices
+            .into_iter()
+            .filter_map(|(device, id)| id.filter(|id| !parents.contains(id)).map(|id| (id, device)))
+            .collect(),
+    )
 }
 
 fn calculate_space_usage(blocks: u64, bfree: u64, bavail: u64, bsize: u64, path: &Path) -> std::io::Result<(u64, u64, u64)> {
@@ -448,6 +509,31 @@ mod tests {
         let line = "42 31 8:1 / /data/replacement rw,relatime - ext4 /dev/sda1 rw";
 
         assert_eq!(mountinfo_path(line), Some("/data/replacement"));
+    }
+
+    #[test]
+    fn mount_usage_requires_a_unique_whole_filesystem_with_no_child_mounts() {
+        let mountinfo = "\
+1 0 0:1 / / rw - overlay overlay rw\n\
+2 1 0:2 / /data/whole rw - tmpfs tmpfs rw\n\
+3 1 0:3 /subdir /data/bind rw - tmpfs tmpfs rw\n\
+4 1 0:4 / /data/parent rw - tmpfs tmpfs rw\n\
+5 4 0:5 / /data/parent/child rw - tmpfs tmpfs rw\n\
+6 1 0:6 / /data/alias1 rw - tmpfs tmpfs rw\n\
+7 1 0:6 / /data/alias2 rw - tmpfs tmpfs rw";
+        assert_eq!(eligible_usage_mounts(mountinfo), Some(HashMap::from([(2, (0, 2)), (5, (0, 5))])));
+        assert!(eligible_usage_mounts("1 0 no-device /").is_none());
+    }
+
+    #[test]
+    fn mount_usage_uses_only_filesystems_with_independent_block_accounting() {
+        assert!(supports_direct_mount_usage(0x58465342)); // XFS
+        assert!(supports_direct_mount_usage(0xEF53)); // ext family
+        assert!(supports_direct_mount_usage(0x01021994)); // tmpfs
+        assert!(!supports_direct_mount_usage(0x9123683E)); // Btrfs
+        assert!(!supports_direct_mount_usage(0x2FC12FC1)); // ZFS
+        assert!(!supports_direct_mount_usage(0x794C7630)); // OverlayFS
+        assert!(!supports_direct_mount_usage(0x6969)); // NFS
     }
 
     #[test]

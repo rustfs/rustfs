@@ -686,21 +686,34 @@ impl RemoteClient {
         }
     }
 
-    fn record_request_timeout(&self, op: &'static str, deadline: Duration) {
+    fn record_request_timeout(&self, op: &'static str, deadline: Duration, admission: Option<LockRequestAdmission>) {
         if !is_request_breaker_operation(op) {
             return;
         }
 
         let now = Instant::now();
         with_lock_peer_health(&self.addr, |health| {
+            // Once request backoff is active (`request_backoff_until.is_some()`), only a timeout
+            // from the currently admitted half-open probe generation may escalate or re-arm the
+            // backoff window. Straggler timeouts from RPCs admitted before backoff opened
+            // (`probe_generation: None`) or from a superseded probe generation must not compound
+            // backoff even if they arrive after `until` has elapsed.
+            if health.request_backoff_until.is_some() {
+                let is_active_probe = admission
+                    .and_then(|token| token.probe_generation)
+                    .is_some_and(|generation| health.request_probe_generation == Some(generation));
+                if !is_active_probe {
+                    return;
+                }
+            }
             health.request_consecutive_timeouts = health.request_consecutive_timeouts.saturating_add(1);
             if health.request_consecutive_timeouts < LOCK_RPC_REQUEST_BACKOFF_THRESHOLD {
                 return;
             }
 
-            let initial = deadline / 2;
+            let initial = (deadline / 4).clamp(Duration::from_millis(1), Duration::from_millis(500));
             let next = if health.request_backoff.is_zero() {
-                initial.max(Duration::from_millis(1))
+                initial
             } else {
                 health.request_backoff.saturating_mul(2)
             };
@@ -1274,7 +1287,7 @@ impl RemoteClient {
                 let reason = err.to_string();
                 if err.code() == tonic::Code::DeadlineExceeded {
                     rustfs_io_metrics::lock_metrics::record_remote_lock_rpc_timeout(&self.addr, op);
-                    self.record_request_timeout(op, deadline);
+                    self.record_request_timeout(op, deadline, token);
                     let (log_timeout, suppressed_timeouts) = self.timeout_log_decision(op, deadline);
                     if Self::is_scanner_leader_lock(resource_summary) {
                         debug!(
@@ -1324,7 +1337,7 @@ impl RemoteClient {
                 // the offline threshold for no benefit. See issue #4567.
                 let transport_failure = Self::is_transport_failure(&err);
                 if transport_failure {
-                    self.record_request_timeout(op, deadline);
+                    self.record_request_timeout(op, deadline, token);
                 }
                 if Self::is_scanner_leader_lock(resource_summary) {
                     debug!(
@@ -1412,7 +1425,7 @@ impl RemoteClient {
             None => {
                 let reason = format!("RPC timed out after {deadline:?}");
                 rustfs_io_metrics::lock_metrics::record_remote_lock_rpc_timeout(&self.addr, op);
-                self.record_request_timeout(op, deadline);
+                self.record_request_timeout(op, deadline, token);
                 let (log_timeout, suppressed_timeouts) = self.timeout_log_decision(op, deadline);
                 if Self::is_scanner_leader_lock(resource_summary) {
                     debug!(
@@ -1541,7 +1554,7 @@ impl LockClient for RemoteClient {
         let mut client = match self.get_client().await {
             Ok(client) => client,
             Err(err) => {
-                self.record_request_timeout("lock", rpc_timeout);
+                self.record_request_timeout("lock", rpc_timeout, admission.admission);
                 return Err(err);
             }
         };
@@ -2209,7 +2222,7 @@ mod tests {
         reset_lock_peer_health_for_test(addr);
 
         for _ in 0..LOCK_RPC_REQUEST_BACKOFF_THRESHOLD {
-            client.record_request_timeout("lock", Duration::from_millis(100));
+            client.record_request_timeout("lock", Duration::from_millis(100), None);
         }
 
         assert!(
@@ -2263,7 +2276,7 @@ mod tests {
         });
 
         let first = client.admit_lock_request("lock").expect("first probe should be admitted");
-        client.record_request_timeout("lock", Duration::from_millis(10));
+        client.record_request_timeout("lock", Duration::from_millis(10), Some(first));
         with_lock_peer_health(addr, |health| {
             health.request_backoff_until = Some(Instant::now() - Duration::from_millis(1));
             health.request_in_flight = 0;
@@ -2276,6 +2289,46 @@ mod tests {
         client.release_lock_request("lock", Some(first));
         assert_eq!(lock_peer_health_for_test(addr).request_probe_generation, second.probe_generation);
         client.release_lock_request("lock", Some(second));
+        reset_lock_peer_health_for_test(addr);
+    }
+
+    #[test]
+    fn late_pre_backoff_timeout_after_expiry_does_not_escalate_without_failed_probe() {
+        let addr = "http://breaker-late-timeout-test";
+        let client = RemoteClient::new(addr.to_string());
+        reset_lock_peer_health_for_test(addr);
+
+        let pre_backoff = client
+            .admit_lock_request("lock")
+            .expect("normal pre-backoff RPC should be admitted");
+        assert!(!pre_backoff.is_probe());
+
+        for _ in 0..LOCK_RPC_REQUEST_BACKOFF_THRESHOLD {
+            client.record_request_timeout("lock", Duration::from_millis(100), None);
+        }
+        let initial_backoff = lock_peer_health_for_test(addr).request_backoff;
+        assert_eq!(initial_backoff, Duration::from_millis(25));
+
+        // Simulate backoff window expiry while the pre-backoff RPC is still finishing.
+        with_lock_peer_health(addr, |health| {
+            health.request_backoff_until = Some(Instant::now() - Duration::from_millis(5));
+        });
+
+        // A late timeout from a non-probe RPC (`probe_generation: None`) arriving after `until`
+        // must NOT double the backoff or block the upcoming half-open probe.
+        client.record_request_timeout("lock", Duration::from_millis(100), Some(pre_backoff));
+        client.release_lock_request("lock", Some(pre_backoff));
+        assert_eq!(lock_peer_health_for_test(addr).request_backoff, initial_backoff);
+
+        let probe = client
+            .admit_lock_request("lock")
+            .expect("expired backoff must still admit a half-open probe");
+        assert!(probe.is_probe());
+
+        // Only when the active probe itself times out does the backoff escalate.
+        client.record_request_timeout("lock", Duration::from_millis(100), Some(probe));
+        client.release_lock_request("lock", Some(probe));
+        assert_eq!(lock_peer_health_for_test(addr).request_backoff, initial_backoff * 2);
         reset_lock_peer_health_for_test(addr);
     }
 

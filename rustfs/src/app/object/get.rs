@@ -213,33 +213,22 @@ impl Drop for ColdFillDiskPermitMetric {
 }
 
 struct GetObjectDiskPermit {
-    permit: Option<OwnedSemaphorePermit>,
-    metric: Option<ColdFillDiskPermitMetric>,
+    _permit: OwnedSemaphorePermit,
+    _metric: Option<ColdFillDiskPermitMetric>,
 }
 
 impl GetObjectDiskPermit {
     fn new(permit: OwnedSemaphorePermit) -> Self {
         Self {
-            permit: Some(permit),
-            metric: current_cold_fill_disk_permit_owner().map(ColdFillDiskPermitMetric::new),
+            _permit: permit,
+            _metric: current_cold_fill_disk_permit_owner().map(ColdFillDiskPermitMetric::new),
         }
-    }
-
-    fn release(&mut self) {
-        self.permit.take();
-        self.metric.take();
     }
 }
 
 impl From<OwnedSemaphorePermit> for GetObjectDiskPermit {
     fn from(permit: OwnedSemaphorePermit) -> Self {
         Self::new(permit)
-    }
-}
-
-impl Drop for GetObjectDiskPermit {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -392,6 +381,8 @@ struct GetObjectReadSetup {
 struct GetObjectPreparedRead {
     io_planning: GetObjectIoPlanning,
     read_setup: GetObjectReadSetup,
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    rdma_sink: Option<super::cuobject::StagingSinkHandle>,
 }
 
 struct GetObjectStrategyContext {
@@ -706,8 +697,7 @@ const GET_DISK_READ_MIN_WINDOW_BYTES: usize = 64 * 1024;
 struct DiskReadLease<R> {
     reader: Option<Pin<Box<R>>>,
     permit: Option<GetObjectDiskPermit>,
-    pending: bool,
-    pending_capacity: usize,
+    pending: Option<PendingDiskRead>,
     closed: bool,
     expired: bool,
     abandoned: tokio_util::sync::CancellationToken,
@@ -716,7 +706,11 @@ struct DiskReadLease<R> {
     window_bytes: usize,
     idle_timeout: Duration,
     progress_window: Duration,
-    waker: Option<std::task::Waker>,
+}
+
+struct PendingDiskRead {
+    capacity: usize,
+    waker: std::task::Waker,
 }
 
 impl<R> DiskReadLease<R> {
@@ -769,10 +763,9 @@ impl<R> DiskReadLeaseControl<R> {
             let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             state.closed = true;
             state.abandoned.cancel();
-            state.pending = false;
             state.reader.take();
             state.permit.take();
-            state.waker.take()
+            state.pending.take().map(|read| read.waker)
         };
         if let Some(waker) = waker {
             waker.wake();
@@ -803,8 +796,7 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
         let lease = Arc::new(Mutex::new(DiskReadLease {
             reader: Some(Box::pin(inner)),
             permit: Some(disk_permit),
-            pending: false,
-            pending_capacity: 0,
+            pending: None,
             closed: false,
             expired: false,
             abandoned: tokio_util::sync::CancellationToken::new(),
@@ -813,7 +805,6 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
             window_bytes: 0,
             idle_timeout,
             progress_window: idle_timeout.saturating_mul(2),
-            waker: None,
         }));
         let changed = Arc::new(tokio::sync::Notify::new());
         tokio::spawn(Self::watch(lease.clone(), changed.clone()));
@@ -821,7 +812,7 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
     }
 
     async fn watch(lease: Arc<Mutex<DiskReadLease<R>>>, changed: Arc<tokio::sync::Notify>) {
-        let (reader, permit, pending_capacity, waker, abandoned) = loop {
+        let (reader, permit, pending, abandoned) = loop {
             let next_check = {
                 let mut state = lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if !state.closed {
@@ -829,13 +820,7 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
                 }
                 if state.closed || state.expired {
                     state.closed = true;
-                    break (
-                        state.reader.take(),
-                        state.permit.take(),
-                        state.pending.then_some(state.pending_capacity),
-                        state.waker.take(),
-                        state.abandoned.clone(),
-                    );
+                    break (state.reader.take(), state.permit.take(), state.pending.take(), state.abandoned.clone());
                 }
                 state.next_check_delay(tokio::time::Instant::now())
             };
@@ -844,9 +829,10 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
                 _ = changed.notified() => {},
             }
         };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        let pending_capacity = pending.map(|read| {
+            read.waker.wake();
+            read.capacity
+        });
         if let Some(mut reader) = reader {
             if let Some(capacity) = pending_capacity {
                 // A cancelled response must not release disk admission while a
@@ -887,15 +873,14 @@ impl<R: AsyncRead> AsyncRead for DiskReadPermitReader<R> {
         if state.closed {
             return Poll::Ready(Ok(()));
         }
-        state.waker = Some(cx.waker().clone());
         let filled_before = buf.filled().len();
-        state.pending_capacity = buf.remaining();
+        let capacity = buf.remaining();
         let poll = match state.reader.as_mut() {
             Some(reader) => reader.as_mut().poll_read(cx, buf),
             None => return Poll::Ready(Ok(())),
         };
-        state.pending = poll.is_pending();
         if let Poll::Ready(result) = &poll {
+            state.pending = None;
             let progress = buf.filled().len() - filled_before;
             if result.is_err() || progress == 0 {
                 state.closed = true;
@@ -907,6 +892,14 @@ impl<R: AsyncRead> AsyncRead for DiskReadPermitReader<R> {
                 state.last_progress = tokio::time::Instant::now();
                 state.window_bytes = state.window_bytes.saturating_add(progress);
             }
+        } else if let Some(read) = state.pending.as_mut() {
+            read.capacity = capacity;
+            read.waker.clone_from(cx.waker());
+        } else {
+            state.pending = Some(PendingDiskRead {
+                capacity,
+                waker: cx.waker().clone(),
+            });
         }
         poll
     }
@@ -916,7 +909,7 @@ impl<R> Drop for DiskReadPermitReader<R> {
     fn drop(&mut self) {
         let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.closed = true;
-        if !state.pending {
+        if state.pending.is_none() {
             state.reader.take();
             state.permit.take();
         }
@@ -3024,6 +3017,52 @@ impl DefaultObjectUsecase {
         })
     }
 
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    fn ensure_rdma_token_fits_object(
+        rdma_token: Option<&super::cuobject::RdmaToken>,
+        rs: &Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+        info: &ObjectInfo,
+    ) -> S3Result<()> {
+        if let Some(token) = rdma_token
+            && let Some(expected) = get_object_body_cache_plaintext_len(rs, opts, info)
+            && u64::try_from(expected).is_ok_and(|needed| needed > token.buffer_len)
+        {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidRange,
+                format!(
+                    "rdma token buffer ({} bytes) is smaller than the response ({expected} bytes)",
+                    token.buffer_len
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    async fn prepare_rdma_sink_for_object(
+        bucket: &str,
+        key: &str,
+        rdma_token: Option<&super::cuobject::RdmaToken>,
+        rs: &Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+        info: &ObjectInfo,
+    ) -> S3Result<(
+        Option<crate::app::storage_api::object_usecase::StorageGetObjectSink>,
+        Option<super::cuobject::StagingSinkHandle>,
+    )> {
+        let Some(token) = rdma_token else {
+            return Ok((None, None));
+        };
+        Self::ensure_rdma_token_fits_object(Some(token), rs, opts, info)?;
+        if info.is_compressed() || info.is_encrypted() {
+            return Ok((None, None));
+        }
+        let handle = super::cuobject::StagingSinkHandle::new(bucket, key, token).await?;
+        let sink = handle.sink().with_max_bytes(token.buffer_len);
+        Ok((Some(sink), Some(handle)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn prepare_get_object_read_execution(
         &self,
@@ -3046,6 +3085,8 @@ impl DefaultObjectUsecase {
         let read_principal = SseKmsPrincipal::from_request(envelope);
         let cache_adapter = self.object_data_cache();
         let conditional = has_read_preconditions(envelope.headers());
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        let rdma_token = super::cuobject::rdma_token_for_request(envelope.headers());
         if cache_adapter.is_disabled() {
             let io_planning = Self::acquire_get_object_io_planning(
                 manager,
@@ -3072,6 +3113,14 @@ impl DefaultObjectUsecase {
             // entering `into_reader()`, which unwraps the stored DEK inside
             // ecstore without a request principal (rustfs/backlog#2702).
             authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            if conditional {
+                Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
+            }
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let (sink, rdma_sink) =
+                Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info()).await?;
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let prepared = prepared.with_sink(sink);
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
@@ -3097,7 +3146,12 @@ impl DefaultObjectUsecase {
                 read_principal.as_ref(),
             )
             .await?;
-            return Ok(GetObjectPreparedRead { io_planning, read_setup });
+            return Ok(GetObjectPreparedRead {
+                io_planning,
+                read_setup,
+                #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                rdma_sink,
+            });
         }
 
         // Preserve the legacy metadata-fanout bound without making followers
@@ -3129,6 +3183,8 @@ impl DefaultObjectUsecase {
             Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, initial_metadata.object_info())
                 .await?;
         }
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        Self::ensure_rdma_token_fits_object(rdma_token.as_ref(), &rs, opts, initial_metadata.object_info())?;
         let mut prepared = Some(initial_metadata);
         'snapshot: {
             let info = prepared
@@ -3193,6 +3249,8 @@ impl DefaultObjectUsecase {
                 return Ok(GetObjectPreparedRead {
                     io_planning: Self::get_object_io_planning_without_disk(manager),
                     read_setup,
+                    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                    rdma_sink: None,
                 });
             }
             if matches!(legacy_probe, GetObjectBodyCacheHookLookup::Miss) {
@@ -3224,6 +3282,8 @@ impl DefaultObjectUsecase {
                 return Ok(GetObjectPreparedRead {
                     io_planning: Self::get_object_io_planning_without_disk(manager),
                     read_setup,
+                    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                    rdma_sink: None,
                 });
             }
 
@@ -3428,6 +3488,8 @@ impl DefaultObjectUsecase {
                     return Ok(GetObjectPreparedRead {
                         io_planning: Self::get_object_io_planning_without_disk(manager),
                         read_setup,
+                        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                        rdma_sink: None,
                     });
                 }
                 ColdFillCoordinateOutcome::Bypass => {
@@ -3438,10 +3500,20 @@ impl DefaultObjectUsecase {
             }
         }
 
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        let rdma_sink;
         let (mut io_planning, reader) = if let Some(prepared) = prepared.take() {
             let io_planning = metadata_admission
                 .take()
                 .ok_or_else(|| s3_error!(InternalError, "prepared metadata admission is unavailable"))?;
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let prepared = {
+                let (sink, handle) =
+                    Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info())
+                        .await?;
+                rdma_sink = handle;
+                prepared.with_sink(sink)
+            };
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
@@ -3477,6 +3549,17 @@ impl DefaultObjectUsecase {
             .await
             .map_err(map_get_object_reader_error)?;
             authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            if conditional {
+                Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
+            }
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let prepared = {
+                let (sink, handle) =
+                    Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info())
+                        .await?;
+                rdma_sink = handle;
+                prepared.with_sink(sink)
+            };
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
@@ -3515,7 +3598,12 @@ impl DefaultObjectUsecase {
                 read_stage_start.elapsed().as_secs_f64(),
             );
         }
-        Ok(GetObjectPreparedRead { io_planning, read_setup })
+        Ok(GetObjectPreparedRead {
+            io_planning,
+            read_setup,
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            rdma_sink,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4904,19 +4992,6 @@ impl DefaultObjectUsecase {
             opts,
         } = request_context;
         drop(object_metadata_progress);
-        // cuObject S3-over-RDMA: hand the storage layer a sink that writes decoded
-        // bytes straight into registered staging (no pipe, no consumer copy). The
-        // owned handle moves to the body builder after the read is prepared.
-        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
-        let (opts, rdma_sink) = match super::cuobject::rdma_token_for_request(envelope.headers()) {
-            Some(token) => {
-                let handle = super::cuobject::StagingSinkHandle::new(&bucket, &key, &token).await?;
-                let mut opts = opts;
-                opts.get_object_sink = Some(handle.sink());
-                (opts, Some(handle))
-            }
-            None => (opts, None),
-        };
 
         let manager = get_concurrency_manager();
 
@@ -5014,7 +5089,12 @@ impl DefaultObjectUsecase {
                 return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), err).await;
             }
         };
-        let GetObjectPreparedRead { io_planning, read_setup } = prepared_read;
+        let GetObjectPreparedRead {
+            io_planning,
+            read_setup,
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            rdma_sink,
+        } = prepared_read;
         let GetObjectIoPlanning {
             disk_permit,
             permit_wait_duration,
@@ -12436,6 +12516,38 @@ mod tests {
             get_object_stream_size_bucket(4 * 1024 * 1024),
             rustfs_io_metrics::GET_OBJECT_SIZE_BUCKET_GT_1_MIB
         );
+    }
+
+    #[tokio::test]
+    async fn disk_read_permit_reader_does_not_retain_ready_read_waker() {
+        struct ReadyReadWaker(AtomicUsize);
+
+        impl std::task::Wake for ReadyReadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+
+        let waker_owner = Arc::new(ReadyReadWaker(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&waker_owner));
+        let mut context = Context::from_waker(&waker);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&semaphore).try_acquire_owned().expect("disk permit");
+        let mut reader = DiskReadPermitReader::new(std::io::Cursor::new(b"data"), permit.into());
+        let mut byte = [0_u8; 1];
+        let mut read_buf = ReadBuf::new(&mut byte);
+
+        assert!(matches!(
+            Pin::new(&mut reader).poll_read(&mut context, &mut read_buf),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(read_buf.filled(), b"d");
+        assert_eq!(Arc::strong_count(&waker_owner), 2, "a synchronous read has nobody to wake");
+        assert_eq!(semaphore.available_permits(), 0, "more data remains");
+
+        reader.lease_control().abandon();
+        assert_eq!(waker_owner.0.load(AtomicOrdering::Relaxed), 0, "no read was pending");
+        assert_eq!(semaphore.available_permits(), 1, "abandonment returns the permit");
     }
 
     #[tokio::test]

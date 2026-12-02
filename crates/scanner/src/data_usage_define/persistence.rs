@@ -18,7 +18,25 @@ mod scan_load;
 use super::*;
 use bytes::Bytes;
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
+
+/// Compare the stored body exactly without allocating a second copy of the cache.
+pub(super) async fn cache_body_matches(reader: &mut (impl AsyncRead + Unpin), mut expected: &[u8]) -> std::io::Result<bool> {
+    let mut buffer = vec![0; expected.len().clamp(1, 16 * 1024)];
+    loop {
+        // When the expected body ends, read at most one extra byte to verify EOF.
+        let limit = buffer.len().min(expected.len().saturating_add(1));
+        let read = reader.read(&mut buffer[..limit]).await?;
+        if read == 0 {
+            return Ok(expected.is_empty());
+        }
+        let Some(remaining) = expected.strip_prefix(&buffer[..read]) else {
+            return Ok(false);
+        };
+        expected = remaining;
+    }
+}
 
 #[derive(Debug)]
 struct CachePublicationAdmissionUnavailable;
@@ -96,6 +114,12 @@ impl DataUsageCacheLoadAttempt {
 }
 
 impl DataUsageCacheRevisions {
+    pub(crate) async fn refresh_unknown_backup<S: ScannerObjectIO>(&mut self, store: Arc<S>, name: &str) {
+        if self.backup.is_none() {
+            self.backup = DataUsageCache::backup_revision(store, name).await;
+        }
+    }
+
     pub(crate) async fn matches_current_for_resume<S: ScannerObjectIO>(&self, store: Arc<S>, name: &str) -> StorageResult<bool> {
         let main = DataUsageCache::main_revision(store.clone(), name).await?;
         // A baseline decoded from backup always has its revision. An unknown
@@ -179,6 +203,7 @@ impl DataUsageCache {
         read_config_revision(store, &main_path).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn read_revisions<S: ScannerObjectIO>(store: Arc<S>, name: &str) -> StorageResult<DataUsageCacheRevisions> {
         let main = Self::main_revision(store.clone(), name).await?;
         let backup = Self::backup_revision(store, name).await;
@@ -556,15 +581,15 @@ impl DataUsageCache {
         )
     }
 
-    pub(super) async fn retry_save_op<F, Fut>(
+    pub(super) async fn retry_save_op<F, Fut, T>(
         path_type: &'static str,
         timeout_duration: Duration,
         max_retries: u32,
         mut save_op: F,
-    ) -> StorageResult<()>
+    ) -> StorageResult<T>
     where
         F: FnMut() -> Fut,
-        Fut: Future<Output = StorageResult<()>>,
+        Fut: Future<Output = StorageResult<T>>,
     {
         let mut last_err: Option<StorageError> = None;
 
@@ -574,9 +599,9 @@ impl DataUsageCache {
             let duration = attempt_start.elapsed();
 
             match timeout_res {
-                Ok(Ok(())) => {
+                Ok(Ok(value)) => {
                     Self::record_save_attempt(path_type, "success", duration);
-                    return Ok(());
+                    return Ok(value);
                 }
                 Err(e) => {
                     Self::record_save_attempt(path_type, "timeout", duration);
@@ -610,7 +635,7 @@ impl DataUsageCache {
         max_retries: u32,
         revision: Option<DataUsageCacheRevision>,
         expected_epoch: Option<u64>,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<Option<DataUsageCacheRevision>> {
         Self::ensure_cache_save_metrics_registered();
         let path_type = Self::cache_path_type(path);
         let path = path.to_string();
@@ -641,7 +666,7 @@ impl DataUsageCache {
                 counter!(METRIC_CACHE_SAVE_PAYLOAD_BYTES_TOTAL, "cache" => path_type)
                     .increment(u64::try_from(buf_clone.len()).unwrap_or(u64::MAX));
                 if let Some(revision) = revision {
-                    crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
+                    let committed = crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
                         store_clone,
                         &path_clone,
                         buf_clone,
@@ -651,17 +676,19 @@ impl DataUsageCache {
                         None,
                     )
                     .await?;
+                    Ok(DataUsageCacheRevision::from_etag(committed.etag))
                 } else {
                     save_config(store_clone, &path_clone, buf_clone.to_vec()).await?;
+                    Ok(None)
                 }
-                Ok::<(), StorageError>(())
             }
         })
         .await;
         histogram!("rustfs_scanner_cache_persist_attempt_seconds", "path_type" => path_type, "retry_result" => if save_result.is_ok() { "success" } else { "error" })
             .record(persist_started.elapsed().as_secs_f64());
-        let Err(save_err) = save_result else {
-            return Ok(());
+        let save_err = match save_result {
+            Ok(revision) => return Ok(revision),
+            Err(error) => error,
         };
 
         // An epoch-specific admission failure is authoritative: reconciling
@@ -686,15 +713,17 @@ impl DataUsageCache {
                         },
                     )
                     .await?;
-                Ok::<bool, StorageError>(reader.read_all().await?.as_slice() == buf.as_ref())
+                let matches = cache_body_matches(&mut reader, buf).await?;
+                Ok::<_, StorageError>((matches, DataUsageCacheRevision::from_etag(reader.object_info.etag)))
             })
             .await;
-            if matches!(reconcile, Ok(Ok(true))) {
-                Self::record_save_attempt(path_type, "reconciled", Duration::ZERO);
-                return Ok(());
-            }
-            if matches!(reconcile, Ok(Ok(false))) {
-                break;
+            match reconcile {
+                Ok(Ok((true, revision))) => {
+                    Self::record_save_attempt(path_type, "reconciled", Duration::ZERO);
+                    return Ok(revision);
+                }
+                Ok(Ok((false, _))) => break,
+                _ => {}
             }
             if attempt < max_retries {
                 sleep(Duration::from_millis(50_u64 * (u64::from(attempt) + 1))).await;
@@ -705,7 +734,7 @@ impl DataUsageCache {
     }
 
     pub async fn save<S: ScannerObjectIO + ScannerConfigObjectDelete>(&self, store: Arc<S>, name: &str) -> StorageResult<()> {
-        self.save_inner(store, name, None, None).await
+        self.save_inner(store, name, None, None).await.map(drop)
     }
 
     #[cfg(test)]
@@ -715,12 +744,14 @@ impl DataUsageCache {
         name: &str,
         revisions: &DataUsageCacheRevisions,
     ) -> StorageResult<()> {
-        self.save_inner(store, name, Some(revisions), None).await
+        self.save_inner(store, name, Some(revisions), None).await.map(drop)
     }
 
     /// All epoch-fenced cache writes use background disk admission. Incremental
     /// checkpoints pass their scan token; finalization uses a fresh token so a
     /// spent scan budget can still persist progress within the save timeout.
+    /// A successful save without a confirmed primary ETag cannot supply a new
+    /// baseline for another write from the same walk.
     pub(crate) async fn save_with_revisions_for_epoch<S: ScannerObjectIO + ScannerConfigObjectDelete>(
         &self,
         store: Arc<S>,
@@ -728,7 +759,7 @@ impl DataUsageCache {
         revisions: &DataUsageCacheRevisions,
         expected_epoch: u64,
         cancellation: CancellationToken,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<Option<DataUsageCacheRevisions>> {
         crate::storage_api::ecstore_with_background_disk_io(
             cancellation,
             self.save_inner(store, name, Some(revisions), Some(expected_epoch)),
@@ -742,7 +773,7 @@ impl DataUsageCache {
         name: &str,
         revisions: Option<&DataUsageCacheRevisions>,
         expected_epoch: Option<u64>,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<Option<DataUsageCacheRevisions>> {
         let serialize_started = Instant::now();
         let paged = matches!((revisions, expected_epoch), (Some(_), Some(_))) && pages::eligible(self, name);
         let encoded = if paged { Some(pages::encode(self)?) } else { None };
@@ -792,7 +823,7 @@ impl DataUsageCache {
         .ok()
         .flatten();
         let primary_save_started = Instant::now();
-        Self::save_path_with_retry(
+        let main = Self::save_path_with_retry(
             store.clone(),
             &path,
             &primary_buf,
@@ -809,8 +840,13 @@ impl DataUsageCache {
         let backup_path = path_join_buf(&[BUCKET_META_PREFIX, &backup_name]);
         let backup_timeout_duration = Self::backup_cache_save_timeout(timeout_duration, primary_save_started.elapsed());
         let backup_revision = revisions.and_then(|revisions| revisions.backup.clone());
+        let mut committed = main.map(|main| DataUsageCacheRevisions {
+            main,
+            backup: None,
+            damaged_pages: DamagedPages::default(),
+        });
         if revisions.is_some() && backup_revision.is_none() {
-            return Ok(());
+            return Ok(committed);
         }
         let save_backup = async {
             let (backup_buf, retired) = match (&encoded, &backup_revision, expected_epoch) {
@@ -828,7 +864,7 @@ impl DataUsageCache {
                 }
                 _ => (inline, [None, None]),
             };
-            Self::save_path_with_retry(
+            let backup = Self::save_path_with_retry(
                 store.clone(),
                 &backup_path,
                 &backup_buf,
@@ -839,29 +875,36 @@ impl DataUsageCache {
             )
             .await?;
             pages::reclaim_retired(store, &backup_name, retired, expected_epoch).await;
-            Ok::<_, StorageError>(())
+            Ok::<_, StorageError>(backup)
         };
         let backup_result = match timeout(backup_timeout_duration, save_backup).await {
             Ok(result) => result,
             Err(_) => Err(StorageError::other("scanner cache backup save timed out")),
         };
-        if let Err(e) = backup_result {
-            warn!(
-                target: "rustfs::scanner::data_usage",
-                event = EVENT_SCANNER_CACHE_SAVE_STATE,
-                component = LOG_COMPONENT_SCANNER,
-                subsystem = LOG_SUBSYSTEM_CACHE,
-                cache_name = %name,
-                backup_path = %backup_path,
-                state = "backup_save_failed",
-                error = %e,
-                "Scanner cache backup save failed"
-            );
-            if is_cache_publication_admission_unavailable(&e) || is_cache_publication_epoch_changed(&e) {
-                return Err(e);
+        match backup_result {
+            Ok(backup) => {
+                if let Some(committed) = &mut committed {
+                    committed.backup = backup;
+                }
+            }
+            Err(e) => {
+                warn!(
+                    target: "rustfs::scanner::data_usage",
+                    event = EVENT_SCANNER_CACHE_SAVE_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_CACHE,
+                    cache_name = %name,
+                    backup_path = %backup_path,
+                    state = "backup_save_failed",
+                    error = %e,
+                    "Scanner cache backup save failed"
+                );
+                if is_cache_publication_admission_unavailable(&e) || is_cache_publication_epoch_changed(&e) {
+                    return Err(e);
+                }
             }
         }
-        Ok(())
+        Ok(committed)
     }
 }
 

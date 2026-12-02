@@ -22,7 +22,7 @@
 //! or the `?metadata=true` listing (`listing.rs`).
 //! Upstream: both S3 edges. Downstream: the store, `table_list_isolation`.
 
-use super::list_objects::{listed_etag, listed_last_modified, listed_storage_class};
+use super::list_objects::{listed_etag_owned, listed_last_modified, listed_storage_class_owned};
 use super::*;
 use crate::app::storage_api::bucket_usecase::contract::list::ListOperations as _;
 use rustfs_gateway_types::OpaqueString;
@@ -104,16 +104,44 @@ fn list_object_versions_output(
     params: ListObjectVersionsParams,
     encoding_type: Option<gateway_dto::EncodingType>,
 ) -> S3Result<gateway_dto::ListObjectVersionsOutput> {
-    let mut versions = Vec::new();
-    let mut delete_markers = Vec::new();
-    for object in info.objects.iter().filter(|object| !object.name.is_empty()) {
-        let key = dto_values::stored_object_key(&object.name)?;
-        let last_modified = listed_last_modified(object.mod_time);
-        if object.delete_marker {
+    let (version_count, delete_count) = info.objects.iter().fold((0usize, 0usize), |(v, d), object| {
+        if object.name.is_empty() {
+            (v, d)
+        } else if object.delete_marker {
+            (v, d + 1)
+        } else {
+            (v + 1, d)
+        }
+    });
+    let mut versions = Vec::with_capacity(version_count);
+    let mut delete_markers = Vec::with_capacity(delete_count);
+    for object in info.objects {
+        if object.name.is_empty() {
+            continue;
+        }
+        let size = if object.delete_marker {
+            0
+        } else {
+            object.get_actual_size_or_physical()
+        };
+        let ObjectInfo {
+            name,
+            mod_time,
+            etag,
+            storage_class,
+            user_defined,
+            delete_marker,
+            version_id,
+            is_latest,
+            ..
+        } = object;
+        let key = dto_values::stored_object_key_owned(name)?;
+        let last_modified = listed_last_modified(mod_time);
+        if delete_marker {
             delete_markers.push(gateway_dto::DeleteMarkerEntry {
                 key,
-                version_id: listed_version_id(object.version_id),
-                is_latest: object.is_latest,
+                version_id: listed_version_id(version_id),
+                is_latest,
                 last_modified,
                 ..Default::default()
             });
@@ -121,11 +149,11 @@ fn list_object_versions_output(
             versions.push(gateway_dto::ObjectVersion {
                 key,
                 last_modified,
-                size: object.get_actual_size_or_physical(),
-                version_id: listed_version_id(object.version_id),
-                is_latest: object.is_latest,
-                e_tag: listed_etag(object),
-                storage_class: listed_storage_class(object.storage_class.as_deref()),
+                size,
+                version_id: listed_version_id(version_id),
+                is_latest,
+                e_tag: listed_etag_owned(etag, &user_defined),
+                storage_class: listed_storage_class_owned(storage_class),
                 ..Default::default()
             });
         }
