@@ -2850,6 +2850,54 @@ async fn await_conditional_capability_set_probe_gate(bucket: &str) -> Result<()>
     Ok(())
 }
 
+// Keep every version and duplicate receipt for one name under the same guard.
+// Cross-key receipts can complete independently when their on-disk paths are disjoint.
+const BATCH_DELETE_KEYS_PER_GROUP: usize = 16;
+
+#[derive(Default)]
+struct BatchDeleteLockGroup {
+    indices: Vec<usize>,
+    objects: Vec<ObjectToDelete>,
+    guards: Vec<ObjectLockDiagGuard>,
+}
+
+fn attach_batch_delete_lock_fence(opts: &mut ObjectOptions, guards: &[ObjectLockDiagGuard]) {
+    opts.no_lock = true;
+    for signal in guards.iter().filter_map(ObjectLockDiagGuard::lock_lost_signal) {
+        opts.add_namespace_lock_lost_signal(signal);
+    }
+    opts.ensure_namespace_lock_fence();
+}
+
+fn ordinary_delete_lock_groups(objects: &[ObjectToDelete]) -> Option<HashMap<String, usize>> {
+    if objects.len() <= BATCH_DELETE_KEYS_PER_GROUP
+        || objects
+            .iter()
+            .any(|item| item.delete_condition.is_some() || item.expected_identity.is_some())
+    {
+        return None;
+    }
+    let names = sorted_unique_delete_object_names(objects);
+    if names.len() <= BATCH_DELETE_KEYS_PER_GROUP {
+        return None;
+    }
+    let mut groups = HashMap::with_capacity(names.len());
+    for (index, name) in names.into_iter().enumerate() {
+        // Sorting places an ancestor before its descendants. A case-folding
+        // filesystem or an encoded directory object must not bypass this check.
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+            || name.split('/').any(|part| matches!(part, "" | "." | ".."))
+            || name.match_indices('/').any(|(end, _)| groups.contains_key(&name[..end]))
+        {
+            return None;
+        }
+        groups.insert(name.to_owned(), index / BATCH_DELETE_KEYS_PER_GROUP);
+    }
+    Some(groups)
+}
+
 struct BatchDeletePhasePlan<'a> {
     /// Unique input positions in request order.
     indices: &'a [usize],
@@ -3813,12 +3861,7 @@ impl ECStore {
                 "Bulk delete namespace lock acquisition failed for some keys"
             );
         }
-        opts.no_lock = true;
-        for signal in guards.iter().filter_map(ObjectLockDiagGuard::lock_lost_signal) {
-            opts.add_namespace_lock_lost_signal(signal);
-        }
-        opts.ensure_namespace_lock_fence();
-
+        attach_batch_delete_lock_fence(opts, &guards);
         Ok((guards, failures))
     }
 
@@ -6886,23 +6929,104 @@ impl ECStore {
         if current_bucket_incarnation_id.is_some() {
             pause_delete_after_object_lock_snapshot(bucket).await;
         }
+        if self.single_pool()
+            && !opts.no_lock
+            && !is_meta_bucketname(bucket)
+            && let Some(group_for_key) = ordinary_delete_lock_groups(&objects)
+        {
+            return self
+                .delete_independent_object_groups(bucket, objects, opts, group_for_key)
+                .await;
+        }
         self.delete_batch_under_bucket_guards(bucket, objects, opts).await
+    }
+
+    async fn delete_independent_object_groups(
+        &self,
+        bucket: &str,
+        objects: Vec<ObjectToDelete>,
+        opts: ObjectOptions,
+        group_for_key: HashMap<String, usize>,
+    ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
+        // Admit the whole request once so every peer sees the same lock deadline.
+        // Each group then owns just its guards through disk commit and rollback.
+        let mut admission = opts.clone();
+        let (guards, failures) = match self
+            .acquire_delete_objects_write_locks(bucket, &objects, &mut admission)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => return return_batch_delete_lock_error_with_accounting(&objects, error),
+        };
+        let count = objects.len();
+        let mut groups: Vec<BatchDeleteLockGroup> = (0..group_for_key.len().div_ceil(BATCH_DELETE_KEYS_PER_GROUP))
+            .map(|_| BatchDeleteLockGroup::default())
+            .collect();
+        for (index, object) in objects.into_iter().enumerate() {
+            let group = &mut groups[group_for_key[&object.object_name]];
+            group.indices.push(index);
+            group.objects.push(object);
+        }
+        for guard in guards {
+            let (_, name) = guard
+                .write_key
+                .as_ref()
+                .expect("batch acquisition binds every guard to a requested key");
+            groups[group_for_key[name]].guards.push(guard);
+        }
+
+        let work = futures::stream::iter(groups)
+            .map(|group| {
+                let mut options = opts.clone();
+                let failures = &failures;
+                async move {
+                    attach_batch_delete_lock_fence(&mut options, &group.guards);
+                    let result = self
+                        .delete_batch_with_object_guards(bucket, group.objects, options, group.guards, failures)
+                        .await;
+                    (group.indices, result)
+                }
+            })
+            .buffer_unordered(2);
+        futures::pin_mut!(work);
+        let mut deleted = vec![DeletedObject::default(); count];
+        let mut errors = vec![None; count];
+        let mut receipts = vec![None; count];
+        while let Some((indices, (items, outcomes, accounting))) = work.next().await {
+            for (((index, item), outcome), receipt) in indices.into_iter().zip(items).zip(outcomes).zip(accounting) {
+                deleted[index] = item;
+                errors[index] = outcome;
+                receipts[index] = receipt;
+            }
+        }
+        (deleted, errors, receipts)
     }
 
     async fn delete_batch_under_bucket_guards(
         &self,
         bucket: &str,
+        objects: Vec<ObjectToDelete>,
+        mut opts: ObjectOptions,
+    ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
+        let (guards, failures) = match self.acquire_delete_objects_write_locks(bucket, &objects, &mut opts).await {
+            Ok(result) => result,
+            Err(error) => return return_batch_delete_lock_error_with_accounting(&objects, error),
+        };
+        self.delete_batch_with_object_guards(bucket, objects, opts, guards, &failures)
+            .await
+    }
+
+    async fn delete_batch_with_object_guards(
+        &self,
+        bucket: &str,
         mut objects: Vec<ObjectToDelete>,
         mut opts: ObjectOptions,
+        object_lock_guards: Vec<ObjectLockDiagGuard>,
+        object_lock_failures: &HashMap<String, StorageError>,
     ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
         let mut del_objects = vec![DeletedObject::default(); objects.len()];
         let mut del_errs = vec![None; objects.len()];
         let mut accounting = vec![None; objects.len()];
-        let (object_lock_guards, object_lock_failures) =
-            match self.acquire_delete_objects_write_locks(bucket, &objects, &mut opts).await {
-                Ok(result) => result,
-                Err(err) => return return_batch_delete_lock_error_with_accounting(objects.as_slice(), err),
-            };
         // Lock outcomes are per key: a locked-out key fails alone and the rest
         // of the batch proceeds, matching the set layer's per-key lock errors.
         if !object_lock_failures.is_empty() {
@@ -12802,6 +12926,37 @@ mod tests {
                 .any(|entry| entry.version_id == Some(marker_id) && entry.delete_marker)
         );
         assert!(!versions.objects.iter().any(|entry| entry.version_id == old.version_id));
+    }
+
+    #[test]
+    fn batch_delete_lock_groups_keep_versions_together_and_fall_back_for_aliases() {
+        let mut objects: Vec<_> = (0..=BATCH_DELETE_KEYS_PER_GROUP)
+            .map(|i| ObjectToDelete {
+                object_name: format!("dir/key-{i:02}"),
+                ..Default::default()
+            })
+            .collect();
+        assert!(ordinary_delete_lock_groups(&objects[..BATCH_DELETE_KEYS_PER_GROUP]).is_none());
+        let mut another_version = objects[0].clone();
+        another_version.version_id = Some(Uuid::new_v4());
+        objects.push(another_version);
+        let groups = ordinary_delete_lock_groups(&objects).expect("independent keys");
+        assert_eq!(groups.len(), BATCH_DELETE_KEYS_PER_GROUP + 1);
+        assert_eq!(groups[&objects[0].object_name], groups[&objects.last().unwrap().object_name]);
+        assert_ne!(groups[&objects[0].object_name], groups[&objects[BATCH_DELETE_KEYS_PER_GROUP].object_name]);
+
+        for name in ["dir", "dir/KEY-01", "dir//a", "dir/./a", "dir/../a", "dir/café"] {
+            objects.last_mut().unwrap().object_name = name.to_owned();
+            assert!(ordinary_delete_lock_groups(&objects).is_none(), "{name}");
+        }
+        let last = objects.last_mut().unwrap();
+        last.object_name = "independent".to_owned();
+        last.delete_condition = Some(crate::storage_api_contracts::object::DeleteObjectCondition::Exists);
+        assert!(ordinary_delete_lock_groups(&objects).is_none());
+        let last = objects.last_mut().unwrap();
+        last.delete_condition = None;
+        *last = last.clone().with_expected_identity(None, None, false);
+        assert!(ordinary_delete_lock_groups(&objects).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

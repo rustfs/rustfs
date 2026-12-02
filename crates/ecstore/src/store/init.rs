@@ -22162,6 +22162,66 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial(storage_class_env)]
+    async fn bulk_delete_releases_completed_keys_while_an_unrelated_disk_transaction_waits() {
+        let temp = tempfile::tempdir().expect("temporary store");
+        let root = temp.path().canonicalize().expect("canonical disk root");
+        let (_ctx, store, _shutdown) =
+            without_storage_class_env(build_isolated_test_store(&root, "batch-key-lifetime", &[1])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("batch-lock-{}", uuid::Uuid::new_v4());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        for key in ["a-done", "z-held"] {
+            let mut body = PutObjReader::from_vec(b"before delete".to_vec());
+            store
+                .put_object(&bucket, key, &mut body, &ObjectOptions::default())
+                .await
+                .expect("seed object");
+        }
+        let disk = root.join("pool0/set0/disk0").join(&bucket);
+        let held_path = disk.join("z-held");
+        let done_meta = disk.join("a-done/xl.meta");
+        assert!(done_meta.is_file() && held_path.join("xl.meta").is_file());
+        let held = crate::disk::os::acquire_metadata_mutation_lease(&held_path, None).await;
+        let keys: Vec<_> = std::iter::once("a-done".to_owned())
+            .chain((0..32).map(|i| format!("middle-{i:02}")))
+            .chain(std::iter::once("z-held".to_owned()))
+            .collect();
+        let objects = keys
+            .iter()
+            .map(|name| crate::storage_api_contracts::object::ObjectToDelete {
+                object_name: name.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let service = Arc::clone(&store);
+        let name = bucket.clone();
+        let deletion = tokio::spawn(async move { service.delete_objects(&name, objects, ObjectOptions::default()).await });
+        let completed_key = tokio::time::timeout(Duration::from_secs(12), async {
+            while tokio::fs::try_exists(&done_meta).await.expect("observe completed key") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let lock = store.handle_new_ns_lock(&bucket, "a-done").await.expect("completed key lock");
+            lock.get_write_lock_quiet(Duration::from_secs(30))
+                .await
+                .expect("reuse completed key");
+        })
+        .await;
+        assert!(held_path.join("xl.meta").is_file(), "the held object must stay intact");
+        drop(held);
+        let (deleted, errors) = deletion.await.expect("join bulk delete");
+        assert!(errors.iter().all(Option::is_none), "{errors:?}");
+        assert_eq!(
+            deleted.iter().map(|v| &v.object_name).collect::<Vec<_>>(),
+            keys.iter().collect::<Vec<_>>()
+        );
+        assert!(completed_key.is_ok(), "a stalled disk transaction kept an unrelated completed key locked");
+    }
+
     // #6898: a DeleteObjects request dropped between the per-disk commit and the
     // cleanup pass (client disconnect) must not leave metadata-less residue.
     #[tokio::test]
