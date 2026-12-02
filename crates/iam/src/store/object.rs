@@ -26,6 +26,7 @@ use crate::{
     manager::{extract_jwt_claims, extract_jwt_claims_allow_missing_exp, get_default_policies},
     root_credentials,
 };
+use arc_swap::ArcSwap;
 use futures::future::join_all;
 use rustfs_io_metrics::record_system_path_failure;
 use rustfs_policy::{auth::UserIdentity, policy::PolicyDoc};
@@ -255,7 +256,7 @@ pub(crate) fn decrypt_iam_blob(data: &[u8]) -> Result<Vec<u8>> {
 
 #[derive(Clone)]
 pub struct ObjectStore {
-    object_api: Arc<IamStore>,
+    object_api: Arc<ArcSwap<IamStore>>,
 }
 
 struct ObjectGroupEdit {
@@ -309,7 +310,20 @@ impl ObjectStore {
     const BUCKET_NAME: &'static str = ".rustfs.sys";
 
     pub fn new(object_api: Arc<IamStore>) -> Self {
-        Self { object_api }
+        Self {
+            object_api: Arc::new(ArcSwap::from(object_api)),
+        }
+    }
+
+    #[inline]
+    fn api(&self) -> Arc<IamStore> {
+        self.object_api.load_full()
+    }
+
+    /// Atomically rebind this IAM store to a successor `ECStore` generation
+    /// during a live pool topology hot-reload.
+    pub fn rebind_store(&self, object_api: Arc<IamStore>) {
+        self.object_api.store(object_api);
     }
 
     fn decrypt_data_with_source(data: &[u8]) -> Result<DecryptOutcome> {
@@ -484,7 +498,7 @@ impl ObjectStore {
             ..Default::default()
         });
 
-        save_iam_config_with_opts(self.object_api.clone(), path, encrypted, &opts).await
+        save_iam_config_with_opts(self.api(), path, encrypted, &opts).await
     }
 
     fn is_plaintext_json(data: &[u8]) -> bool {
@@ -502,7 +516,7 @@ impl ObjectStore {
         mode: LoadMode,
     ) -> Result<(Vec<u8>, IamObjectInfo)> {
         let path_ref = path.as_ref();
-        let (data, obj) = read_iam_config_with_metadata(self.object_api.clone(), path_ref, &mode.read_opts()).await?;
+        let (data, obj) = read_iam_config_with_metadata(self.api(), path_ref, &mode.read_opts()).await?;
         let outcome = Self::decrypt_data_with_source(&data)?;
         self.maybe_schedule_lazy_rewrite(path_ref, &outcome, &obj);
 
@@ -512,7 +526,7 @@ impl ObjectStore {
     async fn list_iam_config_items(&self, prefix: &str, ctx: CancellationToken, sender: Sender<StringOrErr>) {
         // debug!("list iam config items, prefix: {}", &prefix);
 
-        let store = self.object_api.clone();
+        let store = self.api();
 
         let (tx, mut rx) = mpsc::channel::<ObjectInfoOrErr>(100);
 
@@ -686,7 +700,7 @@ impl ObjectStore {
     /// keeps the bootstrap snapshot load free of namespace locks (rustfs#4304).
     async fn load_iam_config_with<Item: DeserializeOwned>(&self, path: impl AsRef<str> + Send, mode: LoadMode) -> Result<Item> {
         let path_ref = path.as_ref();
-        let (data, obj) = read_iam_config_with_metadata(self.object_api.clone(), path_ref, &mode.read_opts()).await?;
+        let (data, obj) = read_iam_config_with_metadata(self.api(), path_ref, &mode.read_opts()).await?;
 
         let outcome = match Self::decrypt_data_with_source(&data) {
             Ok(v) => v,
@@ -708,8 +722,7 @@ impl ObjectStore {
     }
 
     async fn read_iam_record_with_revision<Item: DeserializeOwned>(&self, path: &str) -> Result<Option<(Item, String)>> {
-        let existing =
-            read_config_preserve_empty_with_metadata_opts(self.object_api.clone(), path, &LoadMode::Locked.read_opts()).await;
+        let existing = read_config_preserve_empty_with_metadata_opts(self.api(), path, &LoadMode::Locked.read_opts()).await;
         match existing.map_err(Error::from) {
             Ok((data, metadata)) => {
                 let record = Self::decode_iam_config_strict(&data)?;
@@ -769,7 +782,7 @@ impl ObjectStore {
             ..Default::default()
         };
         let data = Self::prepare_data_for_storage(&serde_json::to_vec(record)?)?;
-        save_iam_config_with_opts(self.object_api.clone(), &path, data, &opts).await?;
+        save_iam_config_with_opts(self.api(), &path, data, &opts).await?;
         Ok(())
     }
 
@@ -963,7 +976,7 @@ impl ObjectStore {
         // If it doesn't exist, the system bucket or metadata is not ready.
         let probe_path = format!("{}/format.json", *IAM_CONFIG_PREFIX);
 
-        match read_iam_config_no_lock(self.object_api.clone(), &probe_path).await {
+        match read_iam_config_no_lock(self.api(), &probe_path).await {
             Ok(_) => Ok(()),
             Err(IamStorageError::ConfigNotFound) => Err(Error::other(format!(
                 "Storage metadata not ready: probe object '{}' not found (expected IAM config to be initialized)",
@@ -977,7 +990,7 @@ impl ObjectStore {
 #[async_trait::async_trait]
 impl Store for ObjectStore {
     async fn load_bucket_tags(&self, bucket: &str) -> Result<HashMap<String, String>> {
-        Ok(self.object_api.get_bucket_tags_for_policy(bucket).await?)
+        Ok(self.api().get_bucket_tags_for_policy(bucket).await?)
     }
 
     fn has_watcher(&self) -> bool {
@@ -988,8 +1001,7 @@ impl Store for ObjectStore {
     }
     async fn load_iam_config_strict<Item: DeserializeOwned>(&self, path: impl AsRef<str> + Send) -> Result<Item> {
         let (data, _) =
-            read_config_preserve_empty_with_metadata_opts(self.object_api.clone(), path.as_ref(), &LoadMode::Locked.read_opts())
-                .await?;
+            read_config_preserve_empty_with_metadata_opts(self.api(), path.as_ref(), &LoadMode::Locked.read_opts()).await?;
         Self::decode_iam_config_strict(&data)
     }
     /// Saves IAM configuration with a retry mechanism on failure.
@@ -1015,7 +1027,7 @@ impl Store for ObjectStore {
         let path_ref = path.as_ref();
 
         loop {
-            match save_iam_config(self.object_api.clone(), path_ref, data.clone()).await {
+            match save_iam_config(self.api(), path_ref, data.clone()).await {
                 Ok(_) => {
                     debug!("Successfully saved IAM config to {}", path_ref);
                     return Ok(());
@@ -1038,7 +1050,7 @@ impl Store for ObjectStore {
         }
     }
     async fn delete_iam_config(&self, path: impl AsRef<str> + Send) -> Result<()> {
-        delete_iam_config(self.object_api.clone(), path.as_ref()).await?;
+        delete_iam_config(self.api(), path.as_ref()).await?;
         Ok(())
     }
 
@@ -1165,18 +1177,15 @@ impl Store for ObjectStore {
         }
 
         let policy_path = get_mapped_policy_path(name, UserType::Svc, false);
-        let policy_revision = match read_config_preserve_empty_with_metadata_opts(
-            self.object_api.clone(),
-            &policy_path,
-            &LoadMode::Locked.read_opts(),
-        )
-        .await
-        .map_err(Error::from)
-        {
-            Ok((_, metadata)) => metadata.etag.filter(|tag| !tag.is_empty() && tag != "*"),
-            Err(err) if is_err_config_not_found(&err) => None,
-            Err(err) => return Err(err),
-        };
+        let policy_revision =
+            match read_config_preserve_empty_with_metadata_opts(self.api(), &policy_path, &LoadMode::Locked.read_opts())
+                .await
+                .map_err(Error::from)
+            {
+                Ok((_, metadata)) => metadata.etag.filter(|tag| !tag.is_empty() && tag != "*"),
+                Err(err) if is_err_config_not_found(&err) => None,
+                Err(err) => return Err(err),
+            };
 
         // Conditionally delete the identity before touching any mapped policy. Keep `delete_prefix`
         // false so ECStore evaluates `If-Match` against the current identity object revision.
@@ -1189,7 +1198,7 @@ impl Store for ObjectStore {
             ..Default::default()
         };
         match self
-            .object_api
+            .api()
             .delete_object(Self::BUCKET_NAME, &identity_path, identity_opts)
             .await
         {
@@ -1209,11 +1218,7 @@ impl Store for ObjectStore {
                 }),
                 ..Default::default()
             };
-            match self
-                .object_api
-                .delete_object(Self::BUCKET_NAME, &policy_path, policy_opts)
-                .await
-            {
+            match self.api().delete_object(Self::BUCKET_NAME, &policy_path, policy_opts).await {
                 Ok(_)
                 | Err(
                     IamStorageError::PreconditionFailed | IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _),
@@ -1284,7 +1289,7 @@ impl Store for ObjectStore {
         let path = get_group_info_path(name);
         // Take the transaction lock before any object locks. A distinct key lets ordinary
         // config reads, writes and deletes keep taking their own namespace locks.
-        let lock = self.object_api.new_ns_lock(Self::BUCKET_NAME, &format!("{path}.txn")).await?;
+        let lock = self.api().new_ns_lock(Self::BUCKET_NAME, &format!("{path}.txn")).await?;
         let guard = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
             .await
             .map_err(Error::other)?;
@@ -1294,7 +1299,7 @@ impl Store for ObjectStore {
             Err(err) => return Err(err),
         };
         let edit = ObjectGroupEdit {
-            api: self.object_api.clone(),
+            api: self.api(),
             path,
             policy_path: get_mapped_policy_path(name, UserType::Reg, true),
             guard,

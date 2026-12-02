@@ -17,7 +17,13 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const S3_OPS_METRIC: &str = "rustfs_s3_operations_total";
-static S3_OP_COUNTERS: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+static S3_OP_COUNTERS: OnceLock<Box<[S3OpCounter]>> = OnceLock::new();
+
+struct S3OpCounter {
+    total: AtomicU64,
+    #[cfg(not(test))]
+    exported: OnceLock<metrics::Counter>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct S3OperationMetricSnapshot {
@@ -25,12 +31,16 @@ pub struct S3OperationMetricSnapshot {
     pub total: u64,
 }
 
-fn s3_op_counters() -> &'static [AtomicU64] {
+fn s3_op_counters() -> &'static [S3OpCounter] {
     S3_OP_COUNTERS.get_or_init(|| {
-        std::iter::repeat_with(|| AtomicU64::new(0))
-            .take(S3Operation::ALL.len())
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
+        std::iter::repeat_with(|| S3OpCounter {
+            total: AtomicU64::new(0),
+            #[cfg(not(test))]
+            exported: OnceLock::new(),
+        })
+        .take(S3Operation::ALL.len())
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
     })
 }
 
@@ -45,8 +55,14 @@ fn s3_op_counters() -> &'static [AtomicU64] {
 pub fn record_s3_op(op: S3Operation) {
     crate::s3_http_metrics::observe_s3_http_operation(op);
     if let Some(counter) = s3_op_counters().get(op.metric_index()) {
-        counter.fetch_add(1, Ordering::Relaxed);
+        counter.total.fetch_add(1, Ordering::Relaxed);
+        #[cfg(not(test))]
+        counter
+            .exported
+            .get_or_init(|| counter!(S3_OPS_METRIC, "op" => op.as_str()))
+            .increment(1);
     }
+    #[cfg(test)]
     counter!(S3_OPS_METRIC, "op" => op.as_str()).increment(1);
 }
 
@@ -54,7 +70,7 @@ pub fn s3_op_metrics_snapshot() -> Vec<S3OperationMetricSnapshot> {
     S3Operation::ALL
         .iter()
         .filter_map(|op| {
-            let total = s3_op_counters().get(op.metric_index())?.load(Ordering::Relaxed);
+            let total = s3_op_counters().get(op.metric_index())?.total.load(Ordering::Relaxed);
             (total > 0).then_some(S3OperationMetricSnapshot { op: op.as_str(), total })
         })
         .collect()

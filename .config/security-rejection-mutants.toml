@@ -31,7 +31,8 @@ selected_tests = [
 ]
 expected_rejection = "Unsigned x-amz-* headers on presigned requests must fail with S3ErrorCode::AccessDenied"
 timeout_seconds = 120
-compile_timeout_seconds = 1800
+# The two cases share a baseline. Cold rustfs lib test builds can exceed 30 minutes.
+compile_timeout_seconds = 3600
 
 [[cases]]
 id = "presigned_allow_duplicate_signed_headers"
@@ -54,7 +55,7 @@ selected_tests = [
 ]
 expected_rejection = "Duplicate X-Amz-SignedHeaders query parameters must sign nothing and reject unsigned x-amz-* headers with AccessDenied"
 timeout_seconds = 120
-compile_timeout_seconds = 1800
+compile_timeout_seconds = 3600
 
 [[cases]]
 id = "notify_xml_allow_duplicate_queue"

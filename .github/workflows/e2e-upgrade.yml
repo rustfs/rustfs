@@ -55,8 +55,8 @@ jobs:
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
-          cache-shared-key: e2e-upgrade-server-hosted
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-shared-key: ci-e2e-distributed-hosted
+          cache-save-if: "false"
           install-build-packaging-tools: "false"
           install-test-tools: "false"
 
@@ -109,8 +109,8 @@ jobs:
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
-          cache-shared-key: e2e-upgrade-tests-hosted
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-shared-key: ci-e2e-distributed-hosted
+          cache-save-if: "false"
           install-build-packaging-tools: "false"
           install-test-tools: "false"
 

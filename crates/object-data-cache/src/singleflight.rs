@@ -58,12 +58,7 @@ impl ObjectDataCacheSingleflight {
         // dropping the guard so the recorder round-trip never serializes fills.
         let inflight_len = {
             let mut fills = lock_fills(&self.fills);
-            if fills.contains(&key) {
-                None
-            } else {
-                fills.insert(key.clone());
-                Some(fills.len())
-            }
+            if fills.insert(key.clone()) { Some(fills.len()) } else { None }
         };
 
         match inflight_len {

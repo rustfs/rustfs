@@ -539,7 +539,7 @@ impl PriorityHealQueue {
 
         let chosen_index = first_runnable.filter(|index| {
             let item = &items[*index];
-            item.priority == HealPriority::Normal
+            matches!(item.priority, HealPriority::Normal | HealPriority::High)
                 && matches!(item.request.source, HealRequestSource::Mrf | HealRequestSource::Internal)
         });
         let best_effort_priority = best_effort_candidates
@@ -573,7 +573,7 @@ impl PriorityHealQueue {
             self.mrf_normal_dispatches_since_best_effort = 0;
             self.last_best_effort_source = Some(request.source);
         } else if matches!(request.source, HealRequestSource::Mrf | HealRequestSource::Internal)
-            && request.priority == HealPriority::Normal
+            && matches!(request.priority, HealPriority::Normal | HealPriority::High)
         {
             self.mrf_normal_dispatches_since_best_effort = self.mrf_normal_dispatches_since_best_effort.saturating_add(1);
         }

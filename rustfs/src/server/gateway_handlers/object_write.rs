@@ -71,7 +71,7 @@ impl Served for dto::PutObject {
             input.capture_frame_trailers();
         }
         let output = DefaultObjectUsecase::with_context(context)
-            .execute_put_object_owned(envelope, input)
+            .execute_put_object(envelope, input)
             .await?;
         native_output(output)
     }
@@ -193,10 +193,6 @@ fn put_object_retain_until(request: &Req<dto::PutObject>) -> S3Result<Option<tim
         request.input().object_lock_retain_until_date.as_ref(),
         request.context().object_lock_retain_until_offset_seconds(),
     )
-}
-
-pub(super) fn retain_until(value: Option<&Timestamp>) -> S3Result<Option<time::OffsetDateTime>> {
-    retain_until_with_offset(value, None)
 }
 
 pub(super) fn retain_until_with_offset(

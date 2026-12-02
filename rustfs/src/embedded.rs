@@ -322,6 +322,7 @@ impl RustFSServerBuilder {
 impl RustFSServer {
     fn from_started(started: EmbeddedStartedServer, runtime_owner: EmbeddedRuntimeOwner) -> Self {
         Self {
+            server_ctx: started.server_ctx,
             address: started.bound_addr,
             access_key: started.access_key,
             secret_key: started.secret_key,
@@ -331,6 +332,7 @@ impl RustFSServer {
             temp_dir: started.temp_dir,
             runtime_owner: Some(runtime_owner),
             table_rename_recovery: Some(started.table_rename_recovery),
+            vector_maintenance: Some(started.vector_maintenance),
         }
     }
 }
@@ -343,6 +345,7 @@ impl RustFSServer {
 /// Dropping the server performs best-effort synchronous cleanup and may leave
 /// async or process-global subsystems running until process exit.
 pub struct RustFSServer {
+    server_ctx: std::sync::Arc<crate::storage_api::server::http::ServerContextSlot>,
     address: SocketAddr,
     access_key: String,
     secret_key: String,
@@ -352,6 +355,7 @@ pub struct RustFSServer {
     temp_dir: Option<PathBuf>,
     runtime_owner: Option<EmbeddedRuntimeOwner>,
     table_rename_recovery: Option<crate::table_catalog::CatalogBackgroundTask>,
+    vector_maintenance: Option<crate::table_catalog::CatalogBackgroundTask>,
 }
 
 impl RustFSServer {
@@ -392,6 +396,7 @@ impl RustFSServer {
     }
 
     async fn do_shutdown(&mut self) {
+        crate::pool_reload::unregister_runtime(&self.server_ctx);
         let Some(runtime_owner) = self.runtime_owner.take() else {
             return;
         };
@@ -403,6 +408,7 @@ impl RustFSServer {
             &mut self.temp_dir,
             Some(runtime_owner),
             self.table_rename_recovery.take(),
+            self.vector_maintenance.take(),
         )
         .await;
     }
@@ -410,6 +416,7 @@ impl RustFSServer {
 
 impl Drop for RustFSServer {
     fn drop(&mut self) {
+        crate::pool_reload::unregister_runtime(&self.server_ctx);
         let Some(runtime_owner) = self.runtime_owner.take() else {
             return;
         };
@@ -421,6 +428,7 @@ impl Drop for RustFSServer {
             &mut self.temp_dir,
             Some(runtime_owner),
             self.table_rename_recovery.take(),
+            self.vector_maintenance.take(),
         );
     }
 }

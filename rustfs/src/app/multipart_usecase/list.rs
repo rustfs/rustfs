@@ -229,25 +229,30 @@ fn list_multipart_uploads_output(
     result: ListMultipartsInfo,
     encoding_type: Option<gateway_dto::EncodingType>,
 ) -> rustfs_s3_types::S3Result<gateway_dto::ListMultipartUploadsOutput> {
-    let owner = dto_values::owner();
-    let initiator = gateway_dto::Initiator {
-        id: owner.id.clone(),
-        display_name: owner.display_name.clone(),
-    };
-    let uploads = result
-        .uploads
-        .into_iter()
-        .map(|upload| {
-            Ok(gateway_dto::MultipartUpload {
-                key: Some(dto_values::stored_object_key(&upload.object)?),
+    let mut uploads = Vec::with_capacity(result.uploads.len());
+    if !result.uploads.is_empty() {
+        let owner = dto_values::owner();
+        let initiator = gateway_dto::Initiator {
+            id: owner.id.clone(),
+            display_name: owner.display_name.clone(),
+        };
+        for upload in result.uploads {
+            let key = rustfs_gateway_types::ObjectKey::new(upload.object).map_err(|rejection| {
+                rustfs_s3_types::S3Error::with_message(
+                    rustfs_s3_types::S3ErrorCode::InternalError,
+                    format!("a stored object key the gateway cannot represent: {rejection}"),
+                )
+            })?;
+            uploads.push(gateway_dto::MultipartUpload {
+                key: Some(key),
                 upload_id: Some(upload.upload_id),
                 initiated: upload.initiated.map(dto_values::timestamp),
                 owner: Some(owner.clone()),
                 initiator: Some(initiator.clone()),
                 ..Default::default()
-            })
-        })
-        .collect::<rustfs_s3_types::S3Result<_>>()?;
+            });
+        }
+    }
     Ok(gateway_dto::ListMultipartUploadsOutput {
         bucket: dto_values::stored_bucket_name(bucket)?,
         prefix: Some(prefix),

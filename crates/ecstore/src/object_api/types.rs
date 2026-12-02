@@ -1130,6 +1130,7 @@ impl std::fmt::Debug for GetObjectSinkSegments {
 struct GetObjectSinkInner {
     writer: Option<GetObjectSinkWriter>,
     segments: Option<GetObjectSinkSegments>,
+    max_bytes: Option<u64>,
     taken: bool,
 }
 
@@ -1148,6 +1149,7 @@ impl GetObjectSink {
             inner: Arc::new(std::sync::Mutex::new(GetObjectSinkInner {
                 writer: Some(writer),
                 segments: None,
+                max_bytes: None,
                 taken: false,
             })),
         }
@@ -1159,9 +1161,22 @@ impl GetObjectSink {
             inner: Arc::new(std::sync::Mutex::new(GetObjectSinkInner {
                 writer: Some(writer),
                 segments: Some(segments),
+                max_bytes: None,
                 taken: false,
             })),
         }
+    }
+
+    /// Bounds the resolved response byte count accepted before the sink is taken.
+    #[must_use]
+    pub fn with_max_bytes(self, max_bytes: u64) -> Self {
+        self.lock().max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Maximum response byte count this sink can hold, when bounded.
+    pub fn max_bytes(&self) -> Option<u64> {
+        self.lock().max_bytes
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, GetObjectSinkInner> {
@@ -1218,6 +1233,10 @@ impl std::fmt::Debug for GetObjectSink {
 
 #[derive(Default, Clone)]
 pub struct ObjectOptions {
+    /// Exclusive per-operation read resolver. Never persisted or sent over RPC.
+    /// A present resolver failure never falls back to the store resolver.
+    #[doc(hidden)]
+    pub read_encryption_resolver: Option<Arc<dyn ObjectEncryptionResolver>>,
     /// Part copies retain source locks and cannot queue for capped upload staging.
     pub multipart_copy_source_locked: bool,
     #[doc(hidden)]
@@ -1506,6 +1525,7 @@ impl ObjectOptions {
 impl std::fmt::Debug for ObjectOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObjectOptions")
+            .field("read_encryption_resolver", &self.read_encryption_resolver.is_some())
             .field("max_parity", &self.max_parity)
             .field("mod_time", &self.mod_time)
             .field("part_number", &self.part_number)
@@ -2198,8 +2218,20 @@ impl ObjectInfo {
             && self.transitioned_object.tier.is_empty()
     }
 
+    /// The plaintext size of an encrypted object, when it can be known without
+    /// decrypting: recorded in metadata, or implied by a stored layout this
+    /// build reads.
+    ///
+    /// # Errors
+    ///
+    /// When the recorded size is malformed, or the stored sizes cannot belong
+    /// to the layout the metadata names.
     pub fn encryption_original_size(&self) -> std::io::Result<Option<i64>> {
-        rustfs_utils::http::get_object_encryption_original_size(&self.user_defined)
+        if let Some(size) = rustfs_utils::http::get_object_encryption_original_size(&self.user_defined)? {
+            return Ok(Some(size));
+        }
+
+        super::readers::unrecorded_plaintext_size(self)
     }
 
     pub fn decrypted_size(&self) -> std::io::Result<i64> {
@@ -2804,6 +2836,12 @@ fn versions_after_marker(file_infos: &rustfs_filemeta::FileInfoVersions, marker:
 mod tests {
     use super::*;
 
+    // Tests of code only one build variant compiles live in a module of their own.
+    #[cfg(feature = "m-compatible")]
+    mod m_compatible;
+    #[cfg(not(feature = "m-compatible"))]
+    mod native;
+
     #[test]
     fn replication_status_writeback_condition_remains_indirected() {
         fn assert_indirected(_: &Option<Box<ReplicationStatusWritebackCondition>>) {}
@@ -3324,6 +3362,25 @@ mod tests {
         };
 
         assert_eq!(info.get_actual_size().unwrap(), 77);
+    }
+
+    /// Metadata of an SSE object under MinIO's sealed object key, with nothing
+    /// that records a plaintext size.
+    fn minio_sealed_object_metadata(multipart: bool) -> Arc<HashMap<String, String>> {
+        let mut metadata = HashMap::from([
+            (
+                rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_ALGORITHM_HEADER.to_string(),
+                rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_SEAL_ALGORITHM.to_string(),
+            ),
+            (
+                rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER.to_string(),
+                "sealed-object-key".to_string(),
+            ),
+        ]);
+        if multipart {
+            metadata.insert(rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_MULTIPART_HEADER.to_string(), String::new());
+        }
+        Arc::new(metadata)
     }
 
     #[test]

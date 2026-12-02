@@ -126,7 +126,7 @@ where
 }
 
 /// Save background healing information to storage
-#[instrument(skip(storeapi))]
+#[instrument(level = "trace", skip(storeapi))]
 pub async fn save_background_heal_info(storeapi: Arc<ECStore>, info: BackgroundHealInfo) {
     save_background_heal_info_for_epoch(storeapi, info, None).await;
 }

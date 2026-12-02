@@ -27,9 +27,8 @@
 //! Downstream: IAM, the bucket policy system, and the denial auditor.
 
 use super::conditions::{
-    authorization_conditions_with_internal, bucket_policy_needs_existing_object_tag_from_hint,
-    load_bucket_policy_existing_object_tag_hint, maybe_merge_object_tag_conditions, request_authz_facts, request_principal,
-    root_access_key,
+    LoadedBucketPolicy, authorization_conditions_with_internal, bucket_policy_needs_existing_object_tag_from_hint,
+    load_bucket_policy_and_tag_hint, maybe_merge_object_tag_conditions, request_authz_facts, request_principal, root_access_key,
 };
 use super::guards::load_bucket_config_mutation_snapshot;
 use super::table_data_plane::{
@@ -42,7 +41,7 @@ use crate::storage::authorization_actions::versioned_read_action;
 use crate::storage::denial_audit::DenialAuditor;
 use crate::storage::storage_api::ecstore_bucket::utils::is_meta_bucketname;
 use crate::storage::storage_api::runtime_sources_consumer::ServerContextSlot;
-use crate::storage::{PolicySys, StorageError, is_err_bucket_not_found};
+use crate::storage::{ECStore, PolicySys, StorageError, is_err_bucket_not_found};
 use http::HeaderMap;
 use rustfs_iam::error::Error as IamError;
 use rustfs_policy::policy::BucketPolicyArgs;
@@ -272,14 +271,19 @@ pub(crate) fn audit_request_denial<R: AuthorizationRequest + ?Sized>(
 
 /// Authorizes the request based on the action and credentials.
 pub(crate) async fn authorize_request<R: AuthorizationRequest + ?Sized>(req: &mut R, action: Action) -> S3Result<()> {
-    // Restore the `x-amz-meta-*` user metadata the SigV4 presigners hoist into
-    // the query string. This runs after s3s has verified the signature — its own
-    // verifier rejects an `x-amz-*` header outside `SignedHeaders`, which is
-    // exactly what a hoisted parameter becomes — and before policy evaluation and
-    // the handler read request properties, so every operation sees one request
-    // shape (rustfs/rustfs#9142).
-    let query = req.uri().query().map(str::to_owned);
-    crate::auth::hoist_signed_query_params(req.headers_mut(), query.as_deref())?;
+    // Restore allowlisted `x-amz-*` request properties that SigV4 presigners
+    // hoist into the query string. POST uploads authenticate multipart form
+    // fields only, never URL query parameters, so they must never hoist from
+    // the query string (rustfs/rustfs#9142, rustfs/backlog#3143).
+    if !req.is_post_object()
+        && let Some(query) = req
+            .uri()
+            .query()
+            .filter(|q| crate::auth::query_may_carry_hoistable_amz_param(q))
+            .map(str::to_owned)
+    {
+        crate::auth::hoist_signed_query_params(req.headers_mut(), Some(query.as_str()))?;
+    }
     let internal_object_authorization = req.internal_object_authorization();
     authorize_request_core(req, action, None, internal_object_authorization).await
 }
@@ -352,14 +356,106 @@ pub(crate) async fn authorize_request_with_location_constraint<R: AuthorizationR
 
 /// The policy decision shared by every request edge. `internal_object_authorization`
 /// marks an exact-object check inside an already authorized table-catalog operation.
+/// Non-probe callers must have already hoisted allowlisted signed `x-amz-*` query
+/// parameters (via [`authorize_request`] or `prepare_owned_authorization`) before
+/// calling this function so [`can_take_owner_read_fast_path`] inspects the complete
+/// post-hoist header map.
 pub(crate) async fn authorize_request_core<R: AuthorizationRequest + ?Sized>(
     req: &mut R,
     action: Action,
     location_constraint: Option<String>,
     internal_object_authorization: bool,
 ) -> S3Result<()> {
+    if can_take_owner_read_fast_path(req, action, location_constraint.as_deref(), internal_object_authorization)
+        && try_owner_read_fast_path(req).await?
+    {
+        return Ok(());
+    }
     let facts = policy_request_facts(req, action, location_constraint.as_deref())?;
     authorize_request_with_facts(req, &facts, internal_object_authorization).await
+}
+
+/// Checks whether a root/owner object read, multipart, or staged-part action can be decided
+/// from a single bucket metadata snapshot without building full policy facts/conditions (only
+/// when no bucket policy, no table bucket, and no table publication fence requirement exist;
+/// any policy, table bucket, STS credential, probe, or error falls back to full evaluation).
+fn can_take_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(
+    req: &R,
+    action: Action,
+    location_constraint: Option<&str>,
+    internal_object_authorization: bool,
+) -> bool {
+    if internal_object_authorization
+        || location_constraint.is_some()
+        || req.permission_probe()
+        || req.requested_retention().is_some()
+    {
+        return false;
+    }
+    let action_eligible = match action {
+        Action::S3Action(
+            S3Action::GetObjectAction
+            | S3Action::GetObjectVersionAction
+            | S3Action::GetObjectTaggingAction
+            | S3Action::GetObjectVersionTaggingAction
+            | S3Action::GetObjectAclAction
+            | S3Action::GetObjectAttributesAction
+            | S3Action::GetObjectVersionAttributesAction
+            | S3Action::GetObjectRetentionAction
+            | S3Action::GetObjectLegalHoldAction
+            | S3Action::AbortMultipartUploadAction
+            | S3Action::ListMultipartUploadPartsAction,
+        ) => !super::table_data_plane::table_data_plane_content_mutation(action),
+        Action::S3Action(S3Action::PutObjectAction) => {
+            req.staged_multipart_part()
+                && req.requested_object_tags().is_none()
+                && !req.policy_headers().contains_key("x-amz-tagging")
+        }
+        _ => false,
+    };
+    if !action_eligible {
+        return false;
+    }
+    let Some(req_info) = req.req_info() else {
+        return false;
+    };
+    if !req_info.is_owner {
+        return false;
+    }
+    let Some(cred) = req_info.cred.as_ref() else {
+        return false;
+    };
+    if !cred.session_token.is_empty()
+        || cred.is_temp()
+        || cred.is_service_account()
+        || cred
+            .claims
+            .as_ref()
+            .is_some_and(|claims| claims.contains_key(rustfs_iam::sys::PLUGIN_ATTEMPT_CREDENTIAL_CLAIM))
+    {
+        return false;
+    }
+    let bucket = req_info.bucket.as_deref().unwrap_or_default();
+    !bucket.is_empty()
+        && !is_reserved_meta_bucket(bucket)
+        && !bucket.starts_with(crate::storage::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX)
+}
+
+async fn try_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(req: &R) -> S3Result<bool> {
+    let req_info = req.req_info().ok_or_else(missing_req_info_error)?;
+    let Some(cred) = req_info.cred.as_ref() else {
+        return Ok(false);
+    };
+    let bucket = req_info.bucket.as_deref().unwrap_or_default();
+    let store = request_object_store(req)?;
+    let iam_store = request_iam_store(req)?;
+    if iam_store.has_sts_account(&cred.access_key) {
+        return Ok(false);
+    }
+    match store.get_bucket_authz_snapshot(bucket).await {
+        Ok(snapshot) if !snapshot.has_policy && !snapshot.table_bucket_enabled => Ok(true),
+        _ => Ok(false),
+    }
 }
 
 /// Checks whether a caller may learn that the current object is absent. Only called
@@ -407,6 +503,21 @@ pub(super) fn is_reserved_meta_bucket(bucket: &str) -> bool {
         || (bytes.len() >= 10 && bytes[..10].eq_ignore_ascii_case(b".minio.sys"))
 }
 
+async fn is_allowed_by_bucket_policy(
+    store: &ECStore,
+    cached: &mut Option<LoadedBucketPolicy>,
+    args: &BucketPolicyArgs<'_>,
+) -> Result<bool, StorageError> {
+    if cached.is_none() {
+        if !args.bucket.is_empty() {
+            *cached = Some(LoadedBucketPolicy::load(store, args.bucket).await);
+        } else {
+            return PolicySys::try_is_allowed_for_store(store, args).await;
+        }
+    }
+    cached.as_mut().expect("loaded above").is_allowed(store, args).await
+}
+
 async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
     req: &mut R,
     facts: &AuthzFacts,
@@ -440,6 +551,10 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         return Err(denial.deny(req, "reserved_bucket", action));
     }
 
+    if bucket.starts_with(crate::storage::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX) {
+        return Err(denial.deny(req, "managed_bucket_requires_managed_access", action));
+    }
+
     let store = request_object_store(req)?;
 
     if let Some(cred) = &cred {
@@ -454,8 +569,11 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         let needs_tag_from_iam = prepared.needs_existing_object_tag;
 
         let deny_accounts = bucket_policy_deny_accounts(cred);
+        let mut cached_bucket_policy: Option<LoadedBucketPolicy> = None;
         let bucket_tag_hint = if !bucket.is_empty() && !object.is_empty() {
-            Some(load_bucket_policy_existing_object_tag_hint(store.as_ref(), bucket.as_str(), action).await)
+            let (hint, loaded) = load_bucket_policy_and_tag_hint(store.as_ref(), bucket.as_str(), action).await;
+            cached_bucket_policy = Some(loaded);
+            Some(hint)
         } else {
             None
         };
@@ -509,10 +627,16 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         let check_explicit_iam_deny = prepared.combined_policy_for_view().is_some();
 
         let probe_bucket_policy = if req.permission_probe() && !bucket.is_empty() {
-            match store.get_bucket_policy(&bucket).await {
-                Ok((policy, _)) => Some(policy),
-                Err(error) if error == StorageError::ConfigNotFound || is_err_bucket_not_found(&error) => None,
-                Err(_) => return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query is unavailable")),
+            if cached_bucket_policy.is_none() {
+                cached_bucket_policy = Some(LoadedBucketPolicy::load(store.as_ref(), &bucket).await);
+            }
+            match cached_bucket_policy.as_ref().expect("loaded above") {
+                LoadedBucketPolicy::Present(policy) => Some(policy.clone()),
+                LoadedBucketPolicy::Missing => None,
+                LoadedBucketPolicy::Error(Some(error)) if is_err_bucket_not_found(error) => None,
+                LoadedBucketPolicy::Error(_) => {
+                    return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query is unavailable"));
+                }
             }
         } else {
             None
@@ -589,8 +713,9 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         if !bucket_name.is_empty() && !owner_can_bypass_deny {
             // A bucket-policy Deny naming a user also binds their STS sessions and service accounts.
             for &account in &deny_accounts {
-                if !PolicySys::try_is_allowed_for_store(
+                if !is_allowed_by_bucket_policy(
                     store.as_ref(),
+                    &mut cached_bucket_policy,
                     &BucketPolicyArgs {
                         bucket: bucket_name,
                         action,
@@ -702,8 +827,9 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
             }
         }
 
-        let policy_allowed_fallback = PolicySys::try_is_allowed_for_store(
+        let policy_allowed_fallback = is_allowed_by_bucket_policy(
             store.as_ref(),
+            &mut cached_bucket_policy,
             &BucketPolicyArgs {
                 bucket: bucket.as_str(),
                 action,
@@ -742,8 +868,11 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         let mut conditions = authorization_conditions_with_internal(req, &principal, facts, internal_object_authorization)?;
 
         let no_groups: Option<Vec<String>> = None;
+        let mut cached_bucket_policy: Option<LoadedBucketPolicy> = None;
         let bucket_tag_hint = if !bucket.is_empty() && !object.is_empty() {
-            Some(load_bucket_policy_existing_object_tag_hint(store.as_ref(), bucket.as_str(), action).await)
+            let (hint, loaded) = load_bucket_policy_and_tag_hint(store.as_ref(), bucket.as_str(), action).await;
+            cached_bucket_policy = Some(loaded);
+            Some(hint)
         } else {
             None
         };
@@ -785,8 +914,9 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         let bucket_name = bucket.as_str();
 
         if !bucket_name.is_empty()
-            && !PolicySys::try_is_allowed_for_store(
+            && !is_allowed_by_bucket_policy(
                 store.as_ref(),
+                &mut cached_bucket_policy,
                 &BucketPolicyArgs {
                     bucket: bucket_name,
                     action,
@@ -805,8 +935,9 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         }
 
         if action != Action::S3Action(S3Action::ListAllMyBucketsAction) {
-            let policy_allowed = PolicySys::try_is_allowed_for_store(
+            let policy_allowed = is_allowed_by_bucket_policy(
                 store.as_ref(),
+                &mut cached_bucket_policy,
                 &BucketPolicyArgs {
                     bucket: bucket.as_str(),
                     action,
@@ -824,8 +955,9 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
             // Keep this compatibility fallback inside the same public-access gate.
             let policy_allowed = policy_allowed
                 || (action == Action::S3Action(S3Action::ListBucketVersionsAction)
-                    && PolicySys::try_is_allowed_for_store(
+                    && is_allowed_by_bucket_policy(
                         store.as_ref(),
+                        &mut cached_bucket_policy,
                         &BucketPolicyArgs {
                             bucket: bucket.as_str(),
                             action: Action::S3Action(S3Action::ListBucketAction),
@@ -869,4 +1001,134 @@ pub(crate) async fn authorize_staged_multipart_part<R: AuthorizationRequest + ?S
     let result = authorize_request(req, Action::S3Action(S3Action::PutObjectAction)).await;
     req.set_staged_multipart_part(false);
     result
+}
+
+#[cfg(test)]
+mod owner_fast_path_tests {
+    use super::{Action, AuthorizationRequest, S3Action, can_take_owner_read_fast_path};
+    use crate::storage::authorization::tests::fixture::request;
+    use crate::storage::req_info::ReqInfo;
+    use crate::storage::request_markers::{RequestedObjectLockRetention, RequestedObjectTags};
+    use http::{HeaderValue, Method};
+    use rustfs_credentials::Credentials;
+
+    fn owner_req(bucket: &str, query: Option<&str>) -> crate::app::RequestEnvelope {
+        let uri = match query {
+            Some(q) => format!("/{bucket}/key?{q}"),
+            None => format!("/{bucket}/key"),
+        };
+        request(Method::GET)
+            .uri(&uri)
+            .extension(ReqInfo {
+                cred: Some(Credentials {
+                    access_key: "owner-key".to_owned(),
+                    ..Default::default()
+                }),
+                is_owner: true,
+                bucket: Some(bucket.to_owned()),
+                object: Some("key".to_owned()),
+                ..Default::default()
+            })
+            .build()
+    }
+
+    #[test]
+    fn owner_fast_path_admits_query_reads_multipart_and_staged_parts_only_when_safe() {
+        let req_with_query = owner_req("ordinary-bucket", Some("partNumber=1&uploadId=u1"));
+        for action in [
+            S3Action::GetObjectAction,
+            S3Action::GetObjectVersionAction,
+            S3Action::GetObjectTaggingAction,
+            S3Action::GetObjectVersionTaggingAction,
+            S3Action::GetObjectAclAction,
+            S3Action::GetObjectAttributesAction,
+            S3Action::GetObjectVersionAttributesAction,
+            S3Action::GetObjectRetentionAction,
+            S3Action::GetObjectLegalHoldAction,
+            S3Action::AbortMultipartUploadAction,
+            S3Action::ListMultipartUploadPartsAction,
+        ] {
+            assert!(
+                can_take_owner_read_fast_path(&req_with_query, Action::S3Action(action), None, false),
+                "expected fast path for {action:?}"
+            );
+        }
+
+        // Unstaged PutObject requires table-bucket publication fencing on non-lockless buckets.
+        assert!(!can_take_owner_read_fast_path(
+            &req_with_query,
+            Action::S3Action(S3Action::PutObjectAction),
+            None,
+            false
+        ));
+
+        // Staged multipart part PutObject is eligible only when no x-amz-tagging header is present.
+        let mut staged_req = owner_req("ordinary-bucket", Some("partNumber=1&uploadId=u1"));
+        staged_req.set_staged_multipart_part(true);
+        assert!(can_take_owner_read_fast_path(
+            &staged_req,
+            Action::S3Action(S3Action::PutObjectAction),
+            None,
+            false
+        ));
+        staged_req
+            .headers_mut()
+            .insert("x-amz-tagging", HeaderValue::from_static("k=v"));
+        assert!(!can_take_owner_read_fast_path(
+            &staged_req,
+            Action::S3Action(S3Action::PutObjectAction),
+            None,
+            false
+        ));
+
+        let mut tagged_staged_req = owner_req("ordinary-bucket", Some("partNumber=1&uploadId=u1"));
+        tagged_staged_req.set_staged_multipart_part(true);
+        tagged_staged_req.install_requested_object_tags(RequestedObjectTags(vec![("k".to_owned(), "v".to_owned())]));
+        assert!(!can_take_owner_read_fast_path(
+            &tagged_staged_req,
+            Action::S3Action(S3Action::PutObjectAction),
+            None,
+            false
+        ));
+
+        let mut retention_req = owner_req("ordinary-bucket", None);
+        retention_req.install_requested_retention(RequestedObjectLockRetention {
+            mode: Some("GOVERNANCE".to_owned()),
+            retain_until: None,
+        });
+        assert!(!can_take_owner_read_fast_path(
+            &retention_req,
+            Action::S3Action(S3Action::GetObjectAction),
+            None,
+            false
+        ));
+
+        // Reserved and S3 Vectors storage buckets must never take the owner fast path.
+        let vector_bucket = format!("{}b1", crate::storage::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX);
+        for forbidden_bucket in [".rustfs.sys", ".minio.sys", vector_bucket.as_str()] {
+            let mut forbidden = owner_req(forbidden_bucket, Some("partNumber=1&uploadId=u1"));
+            for action in [
+                S3Action::GetObjectAction,
+                S3Action::GetObjectVersionAction,
+                S3Action::GetObjectTaggingAction,
+                S3Action::GetObjectVersionTaggingAction,
+                S3Action::GetObjectAclAction,
+                S3Action::GetObjectAttributesAction,
+                S3Action::GetObjectVersionAttributesAction,
+                S3Action::GetObjectRetentionAction,
+                S3Action::GetObjectLegalHoldAction,
+                S3Action::AbortMultipartUploadAction,
+                S3Action::ListMultipartUploadPartsAction,
+            ] {
+                assert!(!can_take_owner_read_fast_path(&forbidden, Action::S3Action(action), None, false));
+            }
+            forbidden.set_staged_multipart_part(true);
+            assert!(!can_take_owner_read_fast_path(
+                &forbidden,
+                Action::S3Action(S3Action::PutObjectAction),
+                None,
+                false
+            ));
+        }
+    }
 }

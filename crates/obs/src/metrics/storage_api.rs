@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 pub(crate) use rustfs_ecstore::api::bucket::bandwidth::monitor::Monitor as ObsBucketBandwidthMonitor;
+use rustfs_ecstore::api::bucket::lifecycle::tier_last_day_stats::LastDayTierStats as ObsLastDayTierStats;
 pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::get_quota_config as obs_get_quota_config;
 use rustfs_ecstore::api::bucket::replication::{
     BucketReplicationStats as SourceBucketReplicationStats, DurableMrfBucketBacklog, DurableMrfTargetBacklog,
@@ -32,7 +33,8 @@ pub(crate) use rustfs_ecstore::api::data_usage::load_compression_total_from_memo
 pub(crate) use rustfs_ecstore::api::error::Result as ObsEcstoreResult;
 pub(crate) use rustfs_ecstore::api::runtime::{
     bucket_monitor as obs_get_global_bucket_monitor, expiry_state_handle as obs_expiry_state_handle,
-    object_store_handle as obs_resolve_object_store_handle, transition_state_handle as obs_transition_state_handle,
+    global_tier_config_mgr as obs_global_tier_config_mgr, object_store_handle as obs_resolve_object_store_handle,
+    transition_state_handle as obs_transition_state_handle,
 };
 pub(crate) use rustfs_ecstore::api::storage::ECStore as ObsStore;
 use rustfs_storage_api as storage_contracts;
@@ -534,6 +536,54 @@ pub(crate) async fn obs_replication_site_stats_snapshot(current_data_transfer_ra
     }
 }
 
+/// Minimal counter tuple bridged from `ecstore` tier snapshots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ObsTierCounter {
+    pub(crate) total_size: u64,
+    pub(crate) num_objects: u64,
+    pub(crate) num_versions: u64,
+}
+
+/// Snapshot configured remote tiers (`name -> lowercase tier_type`) without
+/// holding the tier config read lock across downstream work.
+pub(crate) async fn obs_configured_remote_tier_types() -> HashMap<String, String> {
+    let tier_config_mgr = obs_global_tier_config_mgr();
+    let guard = tier_config_mgr.read().await;
+    guard
+        .list_tiers()
+        .into_iter()
+        .map(|tier| (tier.name, tier.tier_type.as_lowercase()))
+        .collect()
+}
+
+/// Snapshot this node's rolling 24-hour tier transition counters, aged forward
+/// to the current UTC hour so expired bins drop out even when no new
+/// transitions have committed recently.
+pub(crate) fn obs_local_tier_daily_stats() -> HashMap<String, ObsTierCounter> {
+    let now_ring = ObsLastDayTierStats::default();
+    age_local_tier_daily_stats(obs_transition_state_handle().get_daily_all_tier_stats(), &now_ring)
+}
+
+fn age_local_tier_daily_stats(
+    stats: HashMap<String, ObsLastDayTierStats>,
+    now_ring: &ObsLastDayTierStats,
+) -> HashMap<String, ObsTierCounter> {
+    stats
+        .into_iter()
+        .map(|(tier, ring)| {
+            let total = ring.merge(now_ring.clone()).total();
+            (
+                tier,
+                ObsTierCounter {
+                    total_size: total.total_size,
+                    num_objects: total.num_objects,
+                    num_versions: total.num_versions,
+                },
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,17 +824,72 @@ mod tests {
         assert_eq!(snapshot.durable_mrf_backlog_count, 0);
         assert_eq!(snapshot.durable_mrf_backlog_bytes, 0);
     }
+
+    #[test]
+    fn age_local_tier_daily_stats_expires_bins_older_than_24_hours() {
+        use rustfs_ecstore::api::bucket::lifecycle::tier_last_day_stats::TierDailyStatsWire;
+
+        let now_unix = 1_700_100_000_i64;
+        let empty_bins = ObsLastDayTierStats::default().to_wire().bins;
+        let now_ring = ObsLastDayTierStats::from_wire(TierDailyStatsWire {
+            bins: empty_bins.clone(),
+            updated_at_unix_secs: now_unix,
+        })
+        .expect("current reference ring should decode");
+
+        let mut stale_bins = empty_bins.clone();
+        stale_bins[0].total_size = 4096;
+        stale_bins[0].num_versions = 3;
+        stale_bins[0].num_objects = 2;
+        let stale_ring = ObsLastDayTierStats::from_wire(TierDailyStatsWire {
+            bins: stale_bins,
+            updated_at_unix_secs: now_unix - 25 * 3600,
+        })
+        .expect("stale ring should decode");
+
+        let fresh_updated = now_unix - 2 * 3600;
+        let fresh_hour = usize::try_from((fresh_updated / 3600).rem_euclid(24)).expect("hour fits in usize");
+        let mut fresh_bins = empty_bins;
+        fresh_bins[fresh_hour].total_size = 2048;
+        fresh_bins[fresh_hour].num_versions = 2;
+        fresh_bins[fresh_hour].num_objects = 1;
+        let fresh_ring = ObsLastDayTierStats::from_wire(TierDailyStatsWire {
+            bins: fresh_bins,
+            updated_at_unix_secs: fresh_updated,
+        })
+        .expect("fresh ring should decode");
+
+        let aged = age_local_tier_daily_stats(
+            HashMap::from([("STALE".to_string(), stale_ring), ("FRESH".to_string(), fresh_ring)]),
+            &now_ring,
+        );
+
+        assert_eq!(
+            aged.get("STALE"),
+            Some(&ObsTierCounter::default()),
+            "bins older than 24h must age to zero"
+        );
+        assert_eq!(
+            aged.get("FRESH"),
+            Some(&ObsTierCounter {
+                total_size: 2048,
+                num_objects: 1,
+                num_versions: 2,
+            }),
+            "recent bins still inside the 24h window must be preserved"
+        );
+    }
 }
 
 pub(crate) mod metrics {
     pub(crate) use super::storage_contracts::{BucketOperations, BucketOptions, StorageAdminApi};
 
     pub(crate) use super::{
-        ObsBucketBandwidthMonitor, ObsBucketReplicationStatsSnapshot, ObsEcstoreResult, ObsStore,
-        obs_bucket_replication_stats_snapshot, obs_expiry_state_handle, obs_get_global_bucket_monitor, obs_get_quota_config,
-        obs_get_total_usable_capacity, obs_get_total_usable_capacity_free, obs_is_disk_compression_enabled,
-        obs_load_compression_total_from_memory, obs_load_data_usage_from_backend, obs_on_demand_migration_backfill_snapshot,
-        obs_on_demand_migration_snapshot, obs_replication_site_stats_snapshot, obs_resolve_object_store_handle,
-        obs_transition_state_handle,
+        ObsBucketBandwidthMonitor, ObsBucketReplicationStatsSnapshot, ObsEcstoreResult, ObsStore, ObsTierCounter,
+        obs_bucket_replication_stats_snapshot, obs_configured_remote_tier_types, obs_expiry_state_handle,
+        obs_get_global_bucket_monitor, obs_get_quota_config, obs_get_total_usable_capacity, obs_get_total_usable_capacity_free,
+        obs_is_disk_compression_enabled, obs_load_compression_total_from_memory, obs_load_data_usage_from_backend,
+        obs_local_tier_daily_stats, obs_on_demand_migration_backfill_snapshot, obs_on_demand_migration_snapshot,
+        obs_replication_site_stats_snapshot, obs_resolve_object_store_handle, obs_transition_state_handle,
     };
 }

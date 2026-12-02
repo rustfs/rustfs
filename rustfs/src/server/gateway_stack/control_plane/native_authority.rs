@@ -99,6 +99,16 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         | ops::get_v4_heal_mrf_cluster_responsibilities::NAME
         | ops::get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::NAME
         | ops::post_v4_heal_mrf_cluster_responsibilities_actions::NAME => (AdminAction::HealAdminAction, ResourceShape::Service),
+        ops::get_v3_pools_maintenance_status::NAME => match request.action {
+            "admin:ServerInfo" => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
+            "admin:Decommission" => (AdminAction::DecommissionAdminAction, ResourceShape::Service),
+            _ => return Err(s3_error!(AccessDenied, "unexpected pool maintenance status action")),
+        },
+        ops::post_v3_pools_config_check::NAME
+        | ops::post_v3_pools_maintenance_enter::NAME
+        | ops::post_v3_pools_maintenance_exit::NAME
+        | ops::post_v3_pools_preflight::NAME
+        | ops::post_v3_pools_reload::NAME => (AdminAction::DecommissionAdminAction, ResourceShape::Service),
         _ => return Err(s3_error!(InternalError, "unregistered native admin operation")),
     };
     let action = Action::AdminAction(action);
@@ -213,6 +223,31 @@ mod tests {
                 ops::put_v3_site_replication_remove_v2::AUTH,
                 AdminAction::SiteReplicationRemoveAction,
             ),
+            (
+                ops::post_v3_pools_config_check::NAME,
+                ops::post_v3_pools_config_check::AUTH,
+                AdminAction::DecommissionAdminAction,
+            ),
+            (
+                ops::post_v3_pools_maintenance_enter::NAME,
+                ops::post_v3_pools_maintenance_enter::AUTH,
+                AdminAction::DecommissionAdminAction,
+            ),
+            (
+                ops::post_v3_pools_maintenance_exit::NAME,
+                ops::post_v3_pools_maintenance_exit::AUTH,
+                AdminAction::DecommissionAdminAction,
+            ),
+            (
+                ops::post_v3_pools_preflight::NAME,
+                ops::post_v3_pools_preflight::AUTH,
+                AdminAction::DecommissionAdminAction,
+            ),
+            (
+                ops::post_v3_pools_reload::NAME,
+                ops::post_v3_pools_reload::AUTH,
+                AdminAction::DecommissionAdminAction,
+            ),
         ] {
             let mut req = route(operation, auth, None);
             assert_eq!(
@@ -228,6 +263,32 @@ mod tests {
             req.subject = Some(&Subject::Caller);
             assert_eq!(permission(&req).unwrap_err().code(), &S3ErrorCode::AccessDenied);
         }
+
+        for (wire, expected) in [
+            ("admin:ServerInfo", AdminAction::ServerInfoAdminAction),
+            ("admin:Decommission", AdminAction::DecommissionAdminAction),
+        ] {
+            let mut req = route(
+                ops::get_v3_pools_maintenance_status::NAME,
+                AuthRequirement::new(wire, ResourceShape::Service),
+                None,
+            );
+            assert_eq!(
+                permission(&req).unwrap(),
+                Permission::Admin {
+                    action: Action::AdminAction(expected),
+                    bucket: None,
+                }
+            );
+            req.subject = Some(&Subject::Caller);
+            assert_eq!(permission(&req).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        }
+        let wrong_maint = route(
+            ops::get_v3_pools_maintenance_status::NAME,
+            AuthRequirement::new("admin:Heal", ResourceShape::Service),
+            None,
+        );
+        assert_eq!(permission(&wrong_maint).unwrap_err().code(), &S3ErrorCode::AccessDenied);
 
         let mut permissions = route(ops::post_v4_account_permissions::NAME, ops::post_v4_account_permissions::AUTH, None);
         assert_eq!(permission(&permissions).unwrap_err().code(), &S3ErrorCode::AccessDenied);

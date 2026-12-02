@@ -301,6 +301,17 @@ fn rename_tail_heal_suppressed_for_e2e(bucket: &str, object: Option<&str>) -> bo
 }
 
 impl SetDisks {
+    #[cfg(feature = "dst")]
+    pub fn invalidate_metadata_cache_for_dst(&self) {
+        self.get_object_metadata_cache.invalidate_all();
+        for g in self.get_object_metadata_cache_generations.iter() {
+            g.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Ok(mut hc) = self.disk_health_cache.try_write() {
+            hc.clear();
+        }
+    }
+
     pub(super) async fn require_current_restore_operation_id(
         &self,
         bucket: &str,
@@ -726,14 +737,14 @@ const DISK_ONLINE_TIMEOUT: Duration = Duration::from_secs(1);
 #[allow(dead_code, reason = "asserted by this file's tests (backlog#1823)")]
 const DISK_HEALTH_CACHE_TTL: Duration = Duration::from_millis(750);
 const GET_OBJECT_METADATA_CACHE_TTL: Duration = Duration::from_secs(2); // Increased from 250ms to 2s
-const DEFAULT_GET_OBJECT_METADATA_CACHE_MAX_ENTRIES: usize = 4096; // Increased from 1024 to 4096
+const DEFAULT_GET_OBJECT_METADATA_CACHE_MAX_ENTRIES: usize = 32768; // Increased from 4096 to 32768
 const ENV_RUSTFS_GET_OBJECT_METADATA_CACHE_MAX_ENTRIES: &str = "RUSTFS_GET_OBJECT_METADATA_CACHE_MAX_ENTRIES";
 #[cfg(any(test, feature = "e2e-test-hooks"))]
 const ENV_RUSTFS_EXPERIMENTAL_GET_OBJECT_METADATA_CACHE_DISTRIBUTED_PROOF_ENABLE: &str =
     "RUSTFS_EXPERIMENTAL_GET_OBJECT_METADATA_CACHE_DISTRIBUTED_PROOF_ENABLE";
 #[cfg(any(test, feature = "e2e-test-hooks"))]
 const DEFAULT_RUSTFS_EXPERIMENTAL_GET_OBJECT_METADATA_CACHE_DISTRIBUTED_PROOF_ENABLE: bool = false;
-const GET_OBJECT_METADATA_CACHE_FENCE_SHARDS: u16 = 4096;
+const GET_OBJECT_METADATA_CACHE_FENCE_SHARDS: u16 = 16384;
 
 // --- Codec Streaming Configuration ---
 
@@ -995,6 +1006,29 @@ enum LateMetadataFanout {
 
 type OwnedGetObjectFileInfoParts = (FileInfo, Vec<FileInfo>, Vec<Option<DiskStore>>, Option<LateMetadataFanout>);
 
+pub(in crate::set_disk) enum ReadFileInfoOwner {
+    Direct(Box<FileInfo>),
+    Published(Arc<GetObjectMetadataCacheEntry>),
+}
+
+impl std::ops::Deref for ReadFileInfoOwner {
+    type Target = FileInfo;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Direct(fi) => fi,
+            Self::Published(entry) => &entry.fi,
+        }
+    }
+}
+
+type ShuffledGetObjectFileInfoParts = (
+    ReadFileInfoOwner,
+    Arc<Vec<FileInfo>>,
+    Arc<Vec<Option<DiskStore>>>,
+    Option<LateMetadataFanout>,
+);
+
 impl GetObjectFileInfo {
     fn owned(fi: FileInfo, parts_metadata: Vec<FileInfo>, online_disks: Vec<Option<DiskStore>>) -> Self {
         Self {
@@ -1085,6 +1119,24 @@ impl GetObjectFileInfo {
         self.as_parts().2
     }
 
+    fn shuffled_non_inline(&self) -> Option<(&[FileInfo], &[Option<DiskStore>])> {
+        let entry = match (&self.owned, &self.shared) {
+            (
+                Some(OwnedGetObjectFileInfo {
+                    payload: OwnedGetObjectFileInfoPayload::Published(entry),
+                    ..
+                }),
+                None,
+            ) => Some(entry),
+            (None, Some(entry)) => Some(entry),
+            _ => None,
+        }?;
+        entry
+            .shuffled_non_inline
+            .as_ref()
+            .map(|(files, disks)| (files.as_slice(), disks.as_slice()))
+    }
+
     fn has_late_metadata_fanout(&self) -> bool {
         self.late_metadata_fanout.is_some()
     }
@@ -1137,6 +1189,44 @@ impl GetObjectFileInfo {
             OwnedGetObjectFileInfoPayload::Published(entry) => {
                 let entry = Arc::unwrap_or_clone(entry);
                 (entry.fi, entry.parts_metadata, entry.online_disks, late_metadata_fanout)
+            }
+        }
+    }
+
+    fn into_shuffled_read_parts(self) -> ShuffledGetObjectFileInfoParts {
+        let (payload, late_metadata_fanout) = self.into_payload();
+        match payload {
+            OwnedGetObjectFileInfoPayload::Direct {
+                fi,
+                parts_metadata,
+                online_disks,
+            } => {
+                let (disks, files) = SetDisks::shuffle_disks_and_parts_metadata_by_index_owned(online_disks, parts_metadata, &fi);
+                (
+                    ReadFileInfoOwner::Direct(Box::new(fi)),
+                    Arc::new(files),
+                    Arc::new(disks),
+                    late_metadata_fanout,
+                )
+            }
+            OwnedGetObjectFileInfoPayload::Published(entry) => {
+                if let Some((ref files, ref disks)) = entry.shuffled_non_inline {
+                    let files = Arc::clone(files);
+                    let disks = Arc::clone(disks);
+                    return (ReadFileInfoOwner::Published(entry), files, disks, late_metadata_fanout);
+                }
+                let entry = Arc::unwrap_or_clone(entry);
+                let (disks, files) = SetDisks::shuffle_disks_and_parts_metadata_by_index_owned(
+                    entry.online_disks,
+                    entry.parts_metadata,
+                    &entry.fi,
+                );
+                (
+                    ReadFileInfoOwner::Direct(Box::new(entry.fi)),
+                    Arc::new(files),
+                    Arc::new(disks),
+                    late_metadata_fanout,
+                )
             }
         }
     }
@@ -1521,6 +1611,7 @@ mod prepared_get_object_metadata_tests {
             parts_metadata: vec![fi.clone()],
             fi,
             online_disks: vec![None],
+            shuffled_non_inline: None,
             read_quorum: 0,
             verified_inline_body: None,
             distributed_fence_proof: None,
@@ -2816,6 +2907,71 @@ mod prepared_get_object_metadata_tests {
 
         assert_eq!(restored, payload);
     }
+
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn prepared_get_object_reader_metadata_reuses_quorum_selected_cache_and_verified_inline_body() {
+        use crate::storage_api_contracts::object::ObjectOperations;
+        let (_dirs, set_disks) = make_local_set_disks(4, 2).await;
+        let bucket = "prepared-reader-quorum-cache-inline";
+        let object = "inline-4k.bin";
+        let payload = vec![b'k'; 4096];
+        let write_opts = ObjectOptions {
+            no_lock: true,
+            ..Default::default()
+        };
+
+        set_disks
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket should be created");
+        let mut put_reader = PutObjReader::from_vec(payload.clone());
+        set_disks
+            .put_object(bucket, object, &mut put_reader, &write_opts)
+            .await
+            .expect("inline object should be written");
+
+        let read_opts = ObjectOptions {
+            no_lock: true,
+            metadata_cache_safe: true,
+            ..Default::default()
+        };
+        // Prime GET_OBJECT_METADATA_CACHE via HEAD (`get_object_info`), which publishes a
+        // QuorumSelected entry with `verified_inline_body`.
+        let head_info = set_disks
+            .get_object_info(bucket, object, &read_opts)
+            .await
+            .expect("HEAD should succeed and populate QuorumSelected cache entry");
+        assert_eq!(head_info.size, payload.len() as i64);
+
+        let calls = disk_call_counters::observe(object);
+        let metadata = set_disks
+            .prepare_get_object_reader_metadata(bucket, object, &None, &read_opts)
+            .await
+            .expect("prepared reader metadata should hit QuorumSelected cache");
+        assert_eq!(
+            calls.total(disk_call_counters::KIND_READ_VERSION),
+            0,
+            "prepared GET reader metadata must reuse QuorumSelected cache entry from HEAD without re-reading xl.meta"
+        );
+
+        let mut reader = set_disks
+            .get_object_reader_with_prepared_metadata(bucket, object, None, HeaderMap::new(), &read_opts, metadata)
+            .await
+            .expect("prepared inline reader should open");
+        assert_eq!(
+            calls.total(disk_call_counters::KIND_BODY_DECODE),
+            0,
+            "prepared inline reader must reuse verified_inline_body without re-running erasure decode"
+        );
+        let mut restored = Vec::new();
+        reader
+            .stream
+            .read_to_end(&mut restored)
+            .await
+            .expect("prepared inline body should stream");
+        assert_eq!(restored, payload);
+    }
 }
 
 impl SetDisks {
@@ -2842,6 +2998,25 @@ impl SetDisks {
     ) -> Result<PreparedGetObjectMetadata> {
         let snapshot = self
             .get_object_fileinfo_for_object_read(bucket, object, opts, true, false)
+            .await?;
+        let object_info = build_get_object_info(snapshot.fi(), bucket, object, opts.versioned || opts.version_suspended);
+        Ok(PreparedGetObjectMetadata {
+            snapshot,
+            object_info: Some(object_info),
+        })
+    }
+
+    pub(crate) async fn prepare_get_object_reader_metadata(
+        &self,
+        bucket: &str,
+        object: &str,
+        range: &Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+    ) -> Result<PreparedGetObjectMetadata> {
+        let allow_early_stop = (!opts.no_lock || opts.metadata_cache_safe)
+            && ops::object::data_read_metadata_early_stop_request_shape_allowed(range, opts);
+        let snapshot = self
+            .get_object_fileinfo_for_get_object_reader(bucket, object, opts, true, allow_early_stop)
             .await?;
         let object_info = build_get_object_info(snapshot.fi(), bucket, object, opts.versioned || opts.version_suspended);
         Ok(PreparedGetObjectMetadata {
@@ -4259,7 +4434,8 @@ fn record_lock_acquire(bucket: &str, object: &str, lock_type: &str) -> String {
         return lock_id;
     }
 
-    let request_id = format!("get-{}-{}", bucket, object);
+    let request_id =
+        crate::cluster::rpc::context_propagation::current_request_id_or_fallback(|| format!("get-{}-{}", bucket, object));
     let resource = format!("{}/{}", bucket, object);
 
     // Log with structured fields for analysis
@@ -4281,7 +4457,8 @@ fn record_lock_release(bucket: &str, object: &str, lock_id: &str, lock_type: &st
         return;
     }
 
-    let request_id = format!("get-{}-{}", bucket, object);
+    let request_id =
+        crate::cluster::rpc::context_propagation::current_request_id_or_fallback(|| format!("get-{}-{}", bucket, object));
 
     debug!(
         request_id = %request_id,
@@ -4353,6 +4530,28 @@ pub(super) struct WriteLayout {
 }
 
 impl WriteLayout {
+    fn with_degraded_put_parity(self, disks: &[Option<DiskStore>]) -> Self {
+        let drive_count = self.data_drives + self.parity_drives;
+        debug_assert_eq!(disks.len(), drive_count);
+        let parity_budget = drive_count / 2 - self.parity_drives;
+        if self.parity_drives == 0 || parity_budget == 0 {
+            return self;
+        }
+
+        let extra_parity = disks
+            .iter()
+            .filter(|slot| slot.as_ref().is_none_or(|disk| disk.is_faulty()))
+            .take(parity_budget)
+            .count();
+        // More parity never increases the layout quorum, including the tie
+        // at an even split. Keep the baseline PUT commit floor.
+        Self {
+            data_drives: self.data_drives - extra_parity,
+            parity_drives: self.parity_drives + extra_parity,
+            ..self
+        }
+    }
+
     fn from_parity(drive_count: usize, parity_drives: usize) -> Result<Self> {
         let max_parity = drive_count / 2;
         if parity_drives > max_parity {
@@ -4361,19 +4560,15 @@ impl WriteLayout {
             )));
         }
 
-        let data_drives = drive_count
-            .checked_sub(parity_drives)
-            .filter(|&data_drives| data_drives > 0 && parity_drives <= data_drives)
-            .ok_or_else(|| Error::other(format!("invalid write layout with {drive_count} drives and parity {parity_drives}")))?;
-        let write_quorum = data_drives
-            .checked_add(usize::from(data_drives == parity_drives))
-            .filter(|&write_quorum| write_quorum <= drive_count)
-            .ok_or_else(|| Error::other(format!("invalid write quorum for {drive_count} drives and parity {parity_drives}")))?;
+        if drive_count == 0 {
+            return Err(Error::other("invalid write layout with 0 drives and parity 0"));
+        }
 
+        let data_drives = drive_count - parity_drives;
         Ok(Self {
             data_drives,
             parity_drives,
-            write_quorum,
+            write_quorum: data_drives + usize::from(data_drives == parity_drives),
         })
     }
 }
@@ -4410,6 +4605,23 @@ mod write_layout_tests {
     use arc_swap::ArcSwap;
     use rustfs_config::server_config::KVS;
     use std::sync::Arc;
+
+    #[test]
+    fn degraded_put_parity_caps_odd_and_even_sets_at_the_baseline_commit_floor() {
+        for (drive_count, baseline, data, parity, quorum) in
+            [(11, 4, 6, 5, 7), (12, 4, 6, 6, 8), (12, 6, 6, 6, 7), (12, 0, 12, 0, 12)]
+        {
+            let layout = WriteLayout::from_parity(drive_count, baseline).expect("baseline layout should resolve");
+            assert_eq!(
+                layout.with_degraded_put_parity(&vec![None; drive_count]),
+                WriteLayout {
+                    data_drives: data,
+                    parity_drives: parity,
+                    write_quorum: quorum,
+                }
+            );
+        }
+    }
 
     #[test]
     fn automatic_standard_layout_is_resolved_per_pool() {
@@ -4617,7 +4829,10 @@ pub struct SetDisks {
     /// Hermetic sets may retain shared services while owning isolated proof scopes.
     #[cfg(test)]
     multipart_proof_authority_override: Arc<std::sync::RwLock<Option<crate::disk::multipart_source::ProofVerificationContext>>>,
-    #[cfg(test)]
+    /// Optional per-set storage class override used during live topology
+    /// hot-reload staging (so the candidate generation validates/writes metadata
+    /// against its own pool layout while the previous generation serves traffic)
+    /// and in hermetic unit tests.
     storage_class_config_override: Arc<std::sync::RwLock<Option<Arc<storageclass::Config>>>>,
     #[cfg(test)]
     rename_tail_heal_capture: Arc<
@@ -5029,6 +5244,8 @@ enum GetObjectMetadataCacheCapability {
     ConditionOnly,
 }
 
+type ShuffledNonInlineMetadata = (Arc<Vec<FileInfo>>, Arc<Vec<Option<DiskStore>>>);
+
 #[derive(Clone, Debug)]
 struct GetObjectMetadataCacheEntry {
     #[allow(dead_code)] // Kept for debugging; moka handles TTL internally
@@ -5036,6 +5253,7 @@ struct GetObjectMetadataCacheEntry {
     fi: FileInfo,
     parts_metadata: Vec<FileInfo>,
     online_disks: Vec<Option<DiskStore>>,
+    shuffled_non_inline: Option<ShuffledNonInlineMetadata>,
     read_quorum: usize,
     capability: GetObjectMetadataCacheCapability,
     verified_inline_body: Option<Bytes>,
@@ -5259,11 +5477,10 @@ impl SetDisks {
     }
 
     fn storage_class_config_snapshot(&self) -> Arc<storageclass::Config> {
-        #[cfg(test)]
         if let Some(config) = self
             .storage_class_config_override
             .read()
-            .expect("test storage class override lock should not be poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
         {
             return config.clone();
@@ -5272,12 +5489,20 @@ impl SetDisks {
         runtime_sources::storage_class_config_snapshot()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_test_storage_class_config(&self, config: storageclass::Config) {
+    /// Pin or clear an explicit storage class snapshot on this erasure set.
+    /// Used during zero-downtime topology hot-reload so candidate sets write
+    /// pool metadata against the target pool layout and retiring sets keep
+    /// serving in-flight requests against the previous layout.
+    pub(crate) fn set_storage_class_config_override(&self, config: Option<Arc<storageclass::Config>>) {
         *self
             .storage_class_config_override
             .write()
-            .expect("test storage class override lock should not be poisoned") = Some(Arc::new(config));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_storage_class_config(&self, config: storageclass::Config) {
+        self.set_storage_class_config_override(Some(Arc::new(config)));
     }
 
     fn get_object_metadata_cache_hash(&self, bucket: &str, object: &str) -> u64 {
@@ -5574,7 +5799,6 @@ impl SetDisks {
             orphan_purge_backoff: Arc::new(std::sync::Mutex::new(HashMap::new())),
             #[cfg(test)]
             multipart_proof_authority_override: Arc::new(std::sync::RwLock::new(None)),
-            #[cfg(test)]
             storage_class_config_override: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(test)]
             rename_tail_heal_capture: Arc::new(std::sync::Mutex::new(None)),
@@ -7247,7 +7471,7 @@ impl SetDisks {
     /// delete-marker shape or remote-tier identity. The caller holds the
     /// source and target object locks; a write quorum is required before the
     /// source cleanup may remove the original record.
-    #[tracing::instrument(skip(self, fi, opts))]
+    #[tracing::instrument(level = "trace", skip(self, fi, opts))]
     pub(crate) async fn decommission_tier_free_version(
         &self,
         bucket: &str,
@@ -7331,7 +7555,7 @@ impl SetDisks {
         Ok(equivalent >= self.default_write_quorum())
     }
 
-    #[tracing::instrument(skip(self, fi, opts))]
+    #[tracing::instrument(level = "trace", skip(self, fi, opts))]
     pub(crate) async fn decommission_tiered_object(
         &self,
         bucket: &str,

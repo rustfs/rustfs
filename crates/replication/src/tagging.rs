@@ -25,14 +25,18 @@ impl ReplicationTagFilter {
 }
 
 pub fn decode_tags_to_map(tags: &str) -> HashMap<String, String> {
-    let mut list = HashMap::new();
+    if tags.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut list = HashMap::with_capacity(tags.bytes().filter(|&b| b == b'&').count() + 1);
 
     for (k, v) in form_urlencoded::parse(tags.as_bytes()) {
         if k.is_empty() {
             continue;
         }
 
-        list.insert(k.to_string(), v.to_string());
+        list.insert(k.into_owned(), v.into_owned());
     }
 
     list

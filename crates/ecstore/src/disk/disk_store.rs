@@ -36,8 +36,6 @@ use rustfs_io_metrics::walk_metrics::LocalWalkGuard;
 use rustfs_madmin::{info_commands::DiskMetrics, metrics::TimedAction};
 #[cfg(not(test))]
 use std::sync::OnceLock;
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
 use std::{
     collections::HashMap,
     io,
@@ -45,7 +43,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, LazyLock, RwLock as StdRwLock,
-        atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -66,6 +64,8 @@ pub async fn wait_for_multipart_index_bootstrap(disk: &crate::disk::DiskStore) -
             Ok(())
         }
         crate::disk::Disk::Remote(_) => Err(DiskError::MethodNotAllowed),
+        #[cfg(feature = "dst")]
+        crate::disk::Disk::Sim(_) => Ok(()),
     }
 }
 
@@ -1472,6 +1472,23 @@ impl DiskHealthTracker {
         became_online
     }
 
+    /// Promote an offline/returning/suspect drive directly to `Online` once an authenticated peer
+    /// restart (`boot_epoch` change) or quorum-critical recovery probe succeeds, avoiding a multi-second
+    /// `Returning` stall during rolling upgrades and rollbacks.
+    pub fn mark_peer_restarted_online(&self, endpoint: &Endpoint, reason: &'static str) -> bool {
+        #[cfg(test)]
+        if self.test_forced_offline.load(Ordering::Acquire) {
+            return false;
+        }
+        let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = self.runtime_state();
+        self.consecutive_failures.store(0, Ordering::Release);
+        self.consecutive_successes.store(0, Ordering::Release);
+        self.transition_state(endpoint, current, RuntimeDriveHealthState::Online, reason);
+        self.log_success();
+        true
+    }
+
     pub fn record_operation_success(&self, endpoint: &Endpoint, reason: &'static str) {
         if self.runtime_state() == RuntimeDriveHealthState::Online {
             self.log_success();
@@ -1629,6 +1646,8 @@ pub struct LocalDiskWrapper {
     physical_admission: Arc<crate::disk::io_admission::PhysicalDiskBinding>,
     /// Whether health checking is enabled
     health_check: bool,
+    /// Ensures `enable_health_check` spawns at most one active monitor per wrapper epoch
+    health_monitor_started: Arc<AtomicBool>,
     /// Cancellation token for monitoring tasks
     cancel_token: CancellationToken,
     /// Retirement belongs to this wrapper instance, not its monitoring policy.
@@ -1785,6 +1804,7 @@ impl LocalDiskWrapper {
             io_admission,
             physical_admission: Arc::new(crate::disk::io_admission::PhysicalDiskBinding::default()),
             health_check: health_check && env_health_check,
+            health_monitor_started: Arc::new(AtomicBool::new(false)),
             cancel_token: CancellationToken::new(),
             retired: CancellationToken::new(),
             disk_id: Arc::new(RwLock::new(None)),
@@ -1902,6 +1922,15 @@ impl LocalDiskWrapper {
         self.health.runtime_state()
     }
 
+    pub(crate) fn is_faulty(&self) -> bool {
+        self.health.is_faulty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_recovery_success_for_test(&self) -> bool {
+        self.health.mark_recovery_success(&self.disk.endpoint(), "test_probe")
+    }
+
     pub fn offline_duration_secs(&self) -> Option<u64> {
         self.health.offline_duration().map(|duration| duration.as_secs())
     }
@@ -1958,7 +1987,7 @@ impl LocalDiskWrapper {
     /// Enable health monitoring after disk creation.
     /// Used to defer health checks until after startup format loading completes.
     pub fn enable_health_check(&self) {
-        if !self.health_check {
+        if !self.health_check || self.health_monitor_started.swap(true, Ordering::AcqRel) {
             return;
         }
         let health = Arc::clone(&self.health);
@@ -2465,7 +2494,27 @@ impl LocalDiskWrapper {
     }
 
     pub(crate) fn has_clean_active_multipart_source(&self, upload_or_part_path: &str, part_path: bool) -> bool {
-        self.disk.has_clean_active_multipart_source(upload_or_part_path, part_path)
+        !self.health.is_faulty()
+            && !self.retired.is_cancelled()
+            && self.disk.has_clean_active_multipart_source(upload_or_part_path, part_path)
+    }
+
+    pub(crate) fn check_active_multipart_source_matching_and_clean_part(
+        &self,
+        upload_path: &str,
+        expected_data_dir: Option<uuid::Uuid>,
+        expected_mod_time: Option<::time::OffsetDateTime>,
+        part_number: usize,
+    ) -> (bool, bool) {
+        if self.health.is_faulty() || self.retired.is_cancelled() {
+            return (false, false);
+        }
+        self.disk.check_active_multipart_source_matching_and_clean_part(
+            upload_path,
+            expected_data_dir,
+            expected_mod_time,
+            part_number,
+        )
     }
 
     pub(crate) async fn try_publish_prepared_delete_local(
@@ -2976,7 +3025,7 @@ impl DiskAPI for LocalDiskWrapper {
     async fn is_online(&self) -> bool {
         // A matching format does not make a handle usable while its I/O gate is faulty.
         // Reconnect must renew it even if its old recovery monitor has stopped.
-        if self.health.is_faulty() {
+        if self.is_faulty() {
             return false;
         }
         let Ok(Some(disk_id)) = self.get_disk_id().await else {

@@ -410,6 +410,54 @@ impl DeleteRecoveryHints {
             .started
             .insert(store)
     }
+
+    /// Remap positional `(pool, set)` delete recovery hints across a committed
+    /// topology hot-reload (`old_pool_idx -> new_pool_idx`), pruning removed
+    /// pools, resetting worker start registration so the successor generation
+    /// spawns its recovery task, and scheduling a rescan for added pools.
+    pub(crate) fn reset_on_topology_reload(&self, old_to_new_pool: &HashMap<usize, usize>) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.started.clear();
+        state.rescan = Some(Uuid::new_v4());
+
+        let old_drive_returns = std::mem::take(&mut state.drive_returns);
+        for ((old_pool, set), gen_id) in old_drive_returns {
+            if let Some(&new_pool) = old_to_new_pool.get(&old_pool) {
+                state.drive_returns.insert((new_pool, set), gen_id);
+            }
+        }
+
+        let old_evicted = std::mem::take(&mut state.evicted_retries);
+        for (old_key, retry) in old_evicted {
+            if let Some(&new_pool) = old_to_new_pool.get(&old_key.pool) {
+                let mut remapped = (*old_key).clone();
+                remapped.pool = new_pool;
+                state.evicted_retries.insert(Arc::new(remapped), retry);
+            }
+        }
+
+        let old_pending = std::mem::take(&mut state.pending);
+        let old_order = std::mem::take(&mut state.order);
+        let mut key_map: HashMap<Arc<DeleteRecoveryKey>, Arc<DeleteRecoveryKey>> = HashMap::with_capacity(old_pending.len());
+        for (old_key, entry) in old_pending {
+            if let Some(&new_pool) = old_to_new_pool.get(&old_key.pool) {
+                let new_key = if new_pool == old_key.pool {
+                    old_key.clone()
+                } else {
+                    let mut remapped = (*old_key).clone();
+                    remapped.pool = new_pool;
+                    Arc::new(remapped)
+                };
+                key_map.insert(old_key, new_key.clone());
+                state.pending.insert(new_key, entry);
+            }
+        }
+        for (old_key, slot) in old_order {
+            if let Some(new_key) = key_map.get(&old_key) {
+                state.order.push_back((new_key.clone(), slot));
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -660,6 +708,8 @@ impl RecoveryPass {
                 let renewed = match scan.source.disk.as_ref() {
                     crate::disk::Disk::Local(local) => local.get_disk().renew_delete_recovery_cursor(&bucket.bucket, cursor),
                     crate::disk::Disk::Remote(_) => false,
+                    #[cfg(feature = "dst")]
+                    crate::disk::Disk::Sim(_) => false,
                 };
                 if !renewed {
                     bucket.cursor = None;

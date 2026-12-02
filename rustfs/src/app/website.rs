@@ -195,7 +195,7 @@ impl WebsiteRequest {
             sse_customer_key: None,
             sse_customer_key_md5: None,
         };
-        Box::pin(self.usecase().execute_get_object_fields(envelope, fields)).await
+        Box::pin(self.usecase().execute_get_object(envelope, fields)).await
     }
 
     /// The redirect location HeadObject reports for `bucket/key`, read unconditionally.

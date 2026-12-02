@@ -95,10 +95,15 @@ pub fn aggregate_bucket_scan_progress(
         if expected.binary_search(&key).is_err() {
             return None;
         }
-        if let Some(previous) = selected.insert(key, sample.clone())
-            && previous != sample
-        {
-            return None;
+        match selected.entry(key) {
+            std::collections::btree_map::Entry::Vacant(vacant) => {
+                vacant.insert(sample);
+            }
+            std::collections::btree_map::Entry::Occupied(occupied) => {
+                if occupied.get() != &sample {
+                    return None;
+                }
+            }
         }
     }
     let updated_at = selected.values().map(|sample| sample.updated_at).min()?;

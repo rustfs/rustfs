@@ -68,7 +68,7 @@ mkdir -p "$ARTIFACT_ROOT"
 # All buildable fuzz bins registered in fuzz/Cargo.toml. Keep in sync with the
 # smoke/nightly matrices in .github/workflows/fuzz.yml. The *_storage_api.rs
 # files are `mod` submodules of their parent targets, not standalone bins.
-targets="archive_extract bucket_validation local_metadata notify_xml path_containment policy_ingress sigv4_request"
+targets="archive_extract bucket_validation fuzz_bitrot_framing fuzz_filemeta_decode fuzz_iam_policy_eval fuzz_kms_envelope fuzz_s3_select_sql fuzz_s3_sigv4_and_xml local_metadata notify_xml path_containment policy_ingress sigv4_request"
 registered_targets="$targets"
 if [ -n "$FUZZ_TARGET" ]; then
     requested=$(printf '%s' "$FUZZ_TARGET" | tr ',' ' ')
@@ -124,14 +124,20 @@ PY
 
 # Phase 1: build (unless skipped)
 if [ "$SKIP_BUILD" != "1" ]; then
-    for target in $targets; do
-        echo "==> cargo +nightly fuzz build $target"
-        if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-            cargo +nightly fuzz build --target-dir "$CARGO_TARGET_DIR" "$target"
-        else
-            cargo +nightly fuzz build "$target"
-        fi
-    done
+    set --
+    if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+        set -- --target-dir "$CARGO_TARGET_DIR"
+    fi
+    if [ "$targets" = "$registered_targets" ]; then
+        # A single Cargo invocation shares the instrumented dependency build across all harnesses.
+        echo "==> cargo +nightly fuzz build (all registered targets)"
+        cargo +nightly fuzz build "$@"
+    else
+        for target in $targets; do
+            echo "==> cargo +nightly fuzz build $target"
+            cargo +nightly fuzz build "$@" "$target"
+        done
+    fi
 fi
 
 if [ "$BUILD_ONLY" = "1" ]; then
@@ -139,7 +145,11 @@ if [ "$BUILD_ONLY" = "1" ]; then
     exit 0
 fi
 
-toolchain=$(rustc +nightly --version 2>/dev/null || rustc --version 2>/dev/null || printf 'unknown')
+if [ "$USE_PREBUILT_BINARY" = "1" ]; then
+    toolchain=${FUZZ_BUILD_TOOLCHAIN:-$(RUSTUP_AUTO_INSTALL=0 rustc +nightly --version 2>/dev/null || printf 'prebuilt')}
+else
+    toolchain=$(RUSTUP_AUTO_INSTALL=0 rustc +nightly --version 2>/dev/null || RUSTUP_AUTO_INSTALL=0 rustc --version 2>/dev/null || printf 'unknown')
+fi
 
 # Phase 2: run each target (incremental — no recompilation if already built)
 for target in $targets; do

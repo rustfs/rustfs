@@ -239,9 +239,16 @@ pub(crate) fn list_objects_v2_output(
     fetch_owner: bool,
     encoding_type: Option<gateway_dto::EncodingType>,
 ) -> S3Result<gateway_dto::ListObjectsV2Output> {
-    let (contents, common_prefixes) = page_entries(&info, fetch_owner)?;
+    let ListObjectsV2Info {
+        is_truncated,
+        next_continuation_token,
+        objects,
+        prefixes,
+        ..
+    } = info;
+    let (contents, common_prefixes) = page_entries(objects, prefixes, fetch_owner)?;
     Ok(gateway_dto::ListObjectsV2Output {
-        is_truncated: info.is_truncated,
+        is_truncated,
         key_count: key_count(contents.len() + common_prefixes.len()),
         contents,
         common_prefixes,
@@ -251,8 +258,7 @@ pub(crate) fn list_objects_v2_output(
         max_keys: params.max_keys,
         encoding_type,
         continuation_token: params.response_continuation_token.map(OpaqueString::from),
-        next_continuation_token: info
-            .next_continuation_token
+        next_continuation_token: next_continuation_token
             .map(|cursor| OpaqueString::from(encode_list_objects_v2_continuation_token(&cursor))),
         start_after: params.response_start_after,
         ..Default::default()
@@ -275,9 +281,10 @@ fn list_objects_output(
 ) -> S3Result<gateway_dto::ListObjectsOutput> {
     let cursor = info.next_continuation_token.as_deref().filter(|_| cursor_is_a_key);
     let next_marker = list_objects_next_marker(&info, cursor);
-    let (contents, common_prefixes) = page_entries(&info, false)?;
+    let is_truncated = info.is_truncated;
+    let (contents, common_prefixes) = page_entries(info.objects, info.prefixes, false)?;
     Ok(gateway_dto::ListObjectsOutput {
-        is_truncated: info.is_truncated,
+        is_truncated,
         marker: marker.unwrap_or_default(),
         next_marker,
         contents,
@@ -302,42 +309,50 @@ fn key_count(entries: usize) -> i32 {
 /// The entries of a page as an answer carries them. A keyless entry is the store's placeholder for
 /// a page boundary, never an object.
 fn page_entries(
-    info: &ListObjectsV2Info,
+    objects: Vec<ObjectInfo>,
+    prefixes: Vec<String>,
     fetch_owner: bool,
 ) -> S3Result<(Vec<gateway_dto::Object>, Vec<gateway_dto::CommonPrefix>)> {
-    let contents = info
-        .objects
-        .iter()
-        .filter(|object| !object.name.is_empty())
-        .map(|object| {
-            Ok(gateway_dto::Object {
-                key: dto_values::stored_object_key(&object.name)?,
-                last_modified: listed_last_modified(object.mod_time),
-                // Compressed legacy objects may retain an unknown (-1) logical-size sentinel; never
-                // expose that internal value.
-                size: object.get_actual_size_or_physical(),
-                e_tag: listed_etag(object),
-                storage_class: listed_storage_class(object.storage_class.as_deref()),
-                owner: fetch_owner.then(dto_values::owner),
-                ..Default::default()
-            })
-        })
-        .collect::<S3Result<_>>()?;
-    let common_prefixes = info
-        .prefixes
-        .iter()
-        .map(|prefix| gateway_dto::CommonPrefix { prefix: prefix.clone() })
+    let mut contents = Vec::with_capacity(objects.len());
+    for object in objects {
+        if object.name.is_empty() {
+            continue;
+        }
+        // Compressed legacy objects may retain an unknown (-1) logical-size sentinel; never
+        // expose that internal value.
+        let size = object.get_actual_size_or_physical();
+        let ObjectInfo {
+            name,
+            mod_time,
+            etag,
+            storage_class,
+            user_defined,
+            ..
+        } = object;
+        contents.push(gateway_dto::Object {
+            key: dto_values::stored_object_key_owned(name)?,
+            last_modified: listed_last_modified(mod_time),
+            size,
+            e_tag: listed_etag_owned(etag, &user_defined),
+            storage_class: listed_storage_class_owned(storage_class),
+            owner: fetch_owner.then(dto_values::owner),
+            ..Default::default()
+        });
+    }
+    let common_prefixes = prefixes
+        .into_iter()
+        .map(|prefix| gateway_dto::CommonPrefix { prefix })
         .collect();
     Ok((contents, common_prefixes))
 }
 
 /// The entity tag a listing shows: none for an object whose tag is an encryption fingerprint.
-pub(super) fn listed_etag(object: &ObjectInfo) -> Option<rustfs_gateway_types::ETag> {
-    object
-        .etag
-        .as_deref()
-        .filter(|_| rustfs_utils::http::etag_can_be_listed(&object.user_defined))
-        .map(dto_values::stored_etag)
+pub(super) fn listed_etag_owned(
+    etag: Option<String>,
+    user_defined: &HashMap<String, String>,
+) -> Option<rustfs_gateway_types::ETag> {
+    etag.filter(|_| rustfs_utils::http::etag_can_be_listed(user_defined))
+        .map(dto_values::stored_etag_owned)
 }
 
 /// A listing entry's `LastModified`. An entry the store holds without one (an on-demand migration
@@ -348,10 +363,8 @@ pub(super) fn listed_last_modified(mod_time: Option<time::OffsetDateTime>) -> ru
 }
 
 /// A listing entry's `StorageClass`, absent as [`listed_last_modified`] is.
-pub(super) fn listed_storage_class(storage_class: Option<&str>) -> gateway_dto::StorageClass {
-    storage_class
-        .map(|storage_class| gateway_dto::StorageClass::custom(storage_class.to_owned()))
-        .unwrap_or_default()
+pub(super) fn listed_storage_class_owned(storage_class: Option<String>) -> gateway_dto::StorageClass {
+    storage_class.map(gateway_dto::StorageClass::custom).unwrap_or_default()
 }
 
 /// ListObjects' `NextMarker`: on a truncated page, the key the walker stopped at (the cursor the

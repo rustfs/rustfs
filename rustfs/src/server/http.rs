@@ -49,7 +49,7 @@ use crate::storage_api::server::http::tonic_service::make_server;
 use crate::storage_api::server::http::tonic_service::make_server_for_slot;
 use crate::storage_api::server::http::{
     ServerContextSlot, TONIC_RPC_PREFIX, normalize_tonic_rpc_audience, tonic_boot_epoch_challenge,
-    verify_tonic_rpc_signature_with_bootstrap,
+    verify_tonic_rpc_signature_with_bootstrap_and_peer,
 };
 use bytes::Bytes;
 use futures::stream::FuturesUnordered;
@@ -244,6 +244,7 @@ const EVENT_TLS_HANDSHAKE_FAILED: &str = "tls_handshake_failed";
 const EVENT_HTTP_TRANSPORT_CLOSED: &str = "http_transport_closed";
 const EVENT_HTTP_TRANSPORT_FAILED: &str = "http_transport_failed";
 const EVENT_SOCKET_FALLBACK: &str = "socket_fallback";
+const EVENT_SOCKET_OPTION_UNAVAILABLE: &str = "socket_option_unavailable";
 const EVENT_HTTP_BIND_FAILED: &str = "http_bind_failed";
 const EVENT_HTTP_STARTUP_ENDPOINTS: &str = "http_startup_endpoints";
 const EVENT_HTTP_COMPRESSION_STATE: &str = "http_compression_state";
@@ -1501,14 +1502,14 @@ where
 }
 
 /// The error of the S3 service under the middleware.
-type EdgeError = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) type EdgeError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The body of the S3 service under the middleware: whatever the gateway, the native console or a
 /// refusal written in this file answers, behind one type the middleware is written against.
 pub(crate) struct EdgeBody(http_body_util::combinators::UnsyncBoxBody<Bytes, EdgeError>);
 
 impl EdgeBody {
-    fn new<B>(body: B) -> Self
+    pub(super) fn new<B>(body: B) -> Self
     where
         B: http_body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<EdgeError>,
@@ -1567,7 +1568,8 @@ type S3Gateway = GatewayEdgeService;
 
 /// The S3 service mounted under the middleware: the gateway stack with its claimed-route hosts
 /// (`server/stack.rs`).
-type S3EdgeService = S3StackService<S3Gateway, NativeConsoleEdgeService, NativeWebsiteEdgeService>;
+type GatewayS3Service = S3StackService<S3Gateway, NativeConsoleEdgeService, NativeWebsiteEdgeService>;
+type S3EdgeService = super::vector::VectorDispatch<GatewayS3Service>;
 
 /// The gateway stack under the middleware, answering in the middleware's body and error types.
 #[derive(Clone)]
@@ -1679,7 +1681,7 @@ fn assemble_s3_stack(
     config: &config::Config,
     website: Option<crate::app::website::WebsiteHost>,
     assembly: GatewayAssembly,
-) -> Result<S3EdgeService> {
+) -> Result<GatewayS3Service> {
     let server_ctx = Arc::clone(&assembly.server_ctx);
     let native_admin = GatewayEdgeService(GatewayStack::assemble_admin(assembly.clone()).map_err(Error::other)?);
     let router = admin::make_admin_router(config.console_enable, Arc::clone(&server_ctx))?;
@@ -2024,102 +2026,12 @@ async fn start_http_server_inner(
 
         // Common setup for both IPv4 and successful dual-stack IPv6
         let backlog = get_listen_backlog();
-        let keepalive = get_default_tcp_keepalive();
         let recv_buffer_bytes = rustfs_utils::get_env_usize(
             rustfs_config::ENV_HTTP_SOCKET_RECV_BUFFER_BYTES,
             rustfs_config::DEFAULT_HTTP_SOCKET_RECV_BUFFER_BYTES,
         );
 
-        // Helper to configure socket with optimized parameters
-        let configure_socket = |socket: &socket2::Socket| -> Result<()> {
-            if let Err(e) = socket.set_reuse_address(true) {
-                debug!(
-                    event = "socket_option_unavailable",
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    option = "SO_REUSEADDR",
-                    error = %e,
-                    "Socket option is unavailable"
-                );
-            }
-
-            // Set the socket to non-blocking before passing it to Tokio.
-            socket.set_nonblocking(true)?;
-
-            // 1. Disable Nagle algorithm: Critical for 4KB Payload, achieving ultra-low latency
-            if let Err(e) = socket.set_tcp_nodelay(true) {
-                debug!(
-                    event = "socket_option_unavailable",
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    option = "TCP_NODELAY",
-                    error = %e,
-                    "Socket option is unavailable"
-                );
-            }
-
-            // 2. Enable SO_REUSEPORT for better multi-core scalability on supported platforms
-            #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
-            if let Err(e) = socket.set_reuse_port(true) {
-                debug!(
-                    event = "socket_option_unavailable",
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    option = "SO_REUSEPORT",
-                    error = %e,
-                    "Socket option is unavailable"
-                );
-            }
-
-            // 3. Set system-level TCP KeepAlive to protect long connections
-            if let Err(e) = socket.set_tcp_keepalive(&keepalive) {
-                debug!(
-                    event = "socket_option_unavailable",
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    option = "TCP_KEEPALIVE",
-                    error = %e,
-                    "Socket option is unavailable"
-                );
-            }
-
-            // 4. Socket buffers. The receive buffer is left to kernel autotuning
-            // unless RUSTFS_HTTP_SOCKET_RECV_BUFFER_BYTES is set: a fixed SO_RCVBUF
-            // is inherited by every accepted socket and disables autotuning.
-            // A reused autotuned connection can retain a buffer enlarged by a
-            // previous request, so queued multipart bodies still consume kernel
-            // memory. Neither policy makes socket capacity an allocation or
-            // guarantees a fixed per-waiter memory footprint. Keep the existing
-            // send-buffer tuning independent of receive autotuning.
-            // Some constrained local environments reject these socket options with
-            // EPERM/ENOPROTOOPT-style failures; log and continue in that case.
-            if recv_buffer_bytes > 0
-                && let Err(e) = socket.set_recv_buffer_size(recv_buffer_bytes)
-            {
-                debug!(
-                    event = "socket_option_unavailable",
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    option = "SO_RCVBUF",
-                    error = %e,
-                    "Socket option is unavailable"
-                );
-            }
-            if let Err(e) = socket.set_send_buffer_size(4 * rustfs_config::MI_B) {
-                debug!(
-                    event = "socket_option_unavailable",
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    option = "SO_SNDBUF",
-                    error = %e,
-                    "Socket option is unavailable"
-                );
-            }
-
-            Ok(())
-        };
-
-        configure_socket(&socket)?;
+        configure_listener_socket(&socket, recv_buffer_bytes)?;
 
         // Attempt bind; if bind fails for IPv6, try IPv4 fallback once more.
         if let Err(bind_err) = socket.bind(&server_addr.into()) {
@@ -2136,7 +2048,7 @@ async fn start_http_server_inner(
                 let ipv4_addr = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), server_addr.port());
                 server_addr = ipv4_addr;
                 socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-                configure_socket(&socket)?;
+                configure_listener_socket(&socket, recv_buffer_bytes)?;
                 socket.bind(&server_addr.into())?;
                 socket.listen(backlog)?;
             } else {
@@ -2392,6 +2304,21 @@ async fn start_http_server_inner(
             keystone_auth: keystone_provider_in_configuration().map_err(Error::other)?,
         },
     )?;
+    let vector_service = super::vector::assemble(
+        super::vector::VectorAssembly {
+            server_ctx: Arc::clone(&server_ctx),
+            root_access_key: config.access_key.clone(),
+            root_secret_key: config.secret_key.clone(),
+            region: config.region.clone(),
+            body_read_timeout: http_request_body_read_timeout,
+        },
+        crate::vector::lance::ManifestIoLimits {
+            max_manifest_bytes: std::num::NonZeroU64::new(64 * 1024 * 1024).expect("positive manifest read limit"),
+            max_concurrent_reads: std::num::NonZeroUsize::new(4).expect("positive manifest concurrency"),
+        },
+        std::num::NonZeroUsize::new(3).expect("positive Vector write attempt limit"),
+    );
+    let s3_service = super::vector::VectorDispatch::new(s3_service, vector_service);
     #[cfg(feature = "http3")]
     let http3_server = if let Some(server_config) = http3_server_config {
         let h3_s3_service = s3_service.clone();
@@ -2498,6 +2425,16 @@ async fn start_http_server_inner(
             rustfs_config::DEFAULT_H2_MAX_CONCURRENT_STREAMS,
         )
         .max(1);
+        let h2_max_pending_accept_reset_streams = rustfs_utils::get_env_usize(
+            rustfs_config::ENV_H2_MAX_PENDING_ACCEPT_RESET_STREAMS,
+            rustfs_config::DEFAULT_H2_MAX_PENDING_ACCEPT_RESET_STREAMS,
+        )
+        .max(1);
+        let h2_internode_max_pending_accept_reset_streams = rustfs_utils::get_env_usize(
+            rustfs_config::ENV_H2_INTERNODE_MAX_PENDING_ACCEPT_RESET_STREAMS,
+            rustfs_config::DEFAULT_H2_INTERNODE_MAX_PENDING_ACCEPT_RESET_STREAMS,
+        )
+        .max(1);
         let h2_keep_alive_interval =
             rustfs_utils::get_env_u64(rustfs_config::ENV_H2_KEEP_ALIVE_INTERVAL, rustfs_config::DEFAULT_H2_KEEP_ALIVE_INTERVAL);
         let h2_keep_alive_timeout =
@@ -2518,6 +2455,8 @@ async fn start_http_server_inner(
             h2_max_frame_size,
             h2_max_header_list_size,
             h2_max_concurrent_streams,
+            h2_max_pending_accept_reset_streams,
+            h2_internode_max_pending_accept_reset_streams,
             h2_keep_alive_interval_secs = h2_keep_alive_interval,
             h2_keep_alive_timeout_secs = h2_keep_alive_timeout,
             http1_header_read_timeout_secs = http1_header_read_timeout,
@@ -2533,31 +2472,31 @@ async fn start_http_server_inner(
             }
             *tasks.0.control.lock() = test_control;
         }
-        let mut conn_builder = ConnBuilder::new(tasks.clone());
-
-        // Optimize for HTTP/1.1 (S3 small files/management plane)
-        conn_builder
-            .http1()
-            .timer(TokioTimer::new())
-            .keep_alive(true)
-            .header_read_timeout(Duration::from_secs(http1_header_read_timeout))
-            .max_buf_size(http1_max_buf_size)
-            .writev(true);
-
-        // Optimize for HTTP/2 (AI/Data Lake high concurrency synchronization)
-        conn_builder
-            .http2()
-            .timer(TokioTimer::new())
-            .adaptive_window(true)
-            .initial_stream_window_size(h2_stream_window)
-            .initial_connection_window_size(h2_conn_window)
-            .max_frame_size(h2_max_frame_size)
-            .max_concurrent_streams(Some(h2_max_concurrent_streams))
-            .max_header_list_size(h2_max_header_list_size)
-            .keep_alive_interval(Some(Duration::from_secs(h2_keep_alive_interval)))
-            .keep_alive_timeout(Duration::from_secs(h2_keep_alive_timeout));
-
-        let http_server = Arc::new(conn_builder);
+        let h2_params = Http2TransportParams {
+            stream_window: h2_stream_window,
+            conn_window: h2_conn_window,
+            max_frame_size: h2_max_frame_size,
+            max_header_list_size: h2_max_header_list_size,
+            max_concurrent_streams: h2_max_concurrent_streams,
+            keep_alive_interval_secs: h2_keep_alive_interval,
+            keep_alive_timeout_secs: h2_keep_alive_timeout,
+        };
+        let http_server = Arc::new(build_http_conn_builder(
+            tasks.clone(),
+            http1_header_read_timeout,
+            http1_max_buf_size,
+            h2_params,
+            h2_max_pending_accept_reset_streams,
+        ));
+        let internode_http_server = Arc::new(build_http_conn_builder(
+            tasks.clone(),
+            http1_header_read_timeout,
+            http1_max_buf_size,
+            h2_params,
+            h2_internode_max_pending_accept_reset_streams,
+        ));
+        let cluster_peer_ips = ClusterPeerIpMatcher::new(Arc::clone(&server_ctx));
+        cluster_peer_ips.trigger_refresh();
         let graceful = GracefulShutdown::new();
         let tls_handshake_stop = tokio_util::sync::CancellationToken::new();
         debug!(
@@ -2684,38 +2623,12 @@ async fn start_http_server_inner(
             if !matches!(shutdown_rx.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)) {
                 break;
             }
-            #[allow(unused)]
-            let socket_ref = SockRef::from(&socket);
-
-            // ── POST-ACCEPT SOCKET SYSCALLS ──
-            // The listening socket already sets TCP_NODELAY, TCP_KEEPALIVE, and
-            // SO_SNDBUF (SO_RCVBUF stays kernel-autotuned unless
-            // RUSTFS_HTTP_SOCKET_RECV_BUFFER_BYTES is set, see the listener
-            // setup). On Linux/BSD, these are inherited by accepted sockets, so
-            // we skip redundant re-application here.
-            //
-            // Only TCP_QUICKACK (Linux) is kept — it is inherently per-connection
-            // and NOT inherited from the listening socket.
-            //
-            // T03 optimized: syscall count reduced from 5 → 1 (Linux) / 0 (other)
-
-            // Enable TCP QuickAck to reduce latency for small requests (Linux only)
-            #[cfg(target_os = "linux")]
-            if let Err(err) = socket_ref.set_tcp_quickack(true) {
-                debug!(?err, "Failed to set TCP_QUICKACK");
-            }
-
-            // Debug-only: verify listening socket options were inherited
-            #[cfg(debug_assertions)]
-            {
-                debug!(
-                    nodelay = socket_ref.tcp_nodelay().unwrap_or(false),
-                    "TCP_NODELAY inherited from listening socket"
-                );
-            }
+            configure_accepted_socket(&socket);
 
             let connection_ctx = ConnectionContext {
                 http_server: http_server.clone(),
+                internode_http_server: internode_http_server.clone(),
+                cluster_peer_ips: cluster_peer_ips.clone(),
                 task_owner: tasks.clone(),
                 s3_service: s3_service.clone(),
                 compression_config: compression_config.clone(),
@@ -2770,6 +2683,7 @@ async fn start_http_server_inner(
         // already hold a watcher. Retire only that pre-request phase immediately.
         tls_handshake_stop.cancel();
         drop(http_server);
+        drop(internode_http_server);
         #[cfg(feature = "http3")]
         let unverified_h3 = http3_server.is_some();
         #[cfg(not(feature = "http3"))]
@@ -2821,9 +2735,260 @@ async fn start_http_server_inner(
     Ok((ShutdownHandle::new_http12(shutdown_tx, task_handle), local_addr))
 }
 
+#[derive(Clone, Copy)]
+struct Http2TransportParams {
+    stream_window: u32,
+    conn_window: u32,
+    max_frame_size: u32,
+    max_header_list_size: u32,
+    max_concurrent_streams: u32,
+    keep_alive_interval_secs: u64,
+    keep_alive_timeout_secs: u64,
+}
+
+fn build_http_conn_builder<E>(
+    executor: E,
+    http1_header_read_timeout: u64,
+    http1_max_buf_size: usize,
+    h2_params: Http2TransportParams,
+    h2_max_pending_accept_reset_streams: usize,
+) -> ConnBuilder<E> {
+    let mut conn_builder = ConnBuilder::new(executor);
+
+    // Optimize for HTTP/1.1 (S3 small files/management plane)
+    conn_builder
+        .http1()
+        .timer(TokioTimer::new())
+        .keep_alive(true)
+        .header_read_timeout(Duration::from_secs(http1_header_read_timeout))
+        .max_buf_size(http1_max_buf_size)
+        .writev(true);
+
+    // Optimize for HTTP/2 (AI/Data Lake high concurrency synchronization)
+    conn_builder
+        .http2()
+        .timer(TokioTimer::new())
+        .adaptive_window(true)
+        .initial_stream_window_size(h2_params.stream_window)
+        .initial_connection_window_size(h2_params.conn_window)
+        .max_frame_size(h2_params.max_frame_size)
+        .max_concurrent_streams(Some(h2_params.max_concurrent_streams))
+        .max_header_list_size(h2_params.max_header_list_size)
+        .max_pending_accept_reset_streams(Some(h2_max_pending_accept_reset_streams))
+        .keep_alive_interval(Some(Duration::from_secs(h2_params.keep_alive_interval_secs)))
+        .keep_alive_timeout(Duration::from_secs(h2_params.keep_alive_timeout_secs));
+
+    conn_builder
+}
+
+const CLUSTER_PEER_IP_TTL: Duration = Duration::from_secs(30);
+const CLUSTER_PEER_IP_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+const CLUSTER_PEER_IP_FAILURE_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+const CLUSTER_PEER_DNS_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct ClusterPeerIpCache {
+    ips: std::collections::HashSet<IpAddr>,
+    /// Last refresh that established current cluster peer membership. Never advanced when all
+    /// lookups fail, so stale addresses strictly expire at `CLUSTER_PEER_IP_TTL`.
+    last_success: Option<Instant>,
+    /// Last refresh attempt, used to rate-limit retries while DNS is unavailable.
+    last_attempt: Option<Instant>,
+    refresh_in_flight: bool,
+}
+
+struct RefreshFlightGuard {
+    cache: Arc<parking_lot::RwLock<ClusterPeerIpCache>>,
+}
+
+impl Drop for RefreshFlightGuard {
+    fn drop(&mut self) {
+        self.cache.write().refresh_in_flight = false;
+    }
+}
+
+/// Identifies TCP peers belonging to configured cluster endpoints so inter-node HTTP/2
+/// connections can tolerate legitimate quorum/hedge `RST_STREAM` bursts without relaxing
+/// CVE-2023-44487 bounds for external HTTP/2 clients.
+///
+/// Lookups are strictly non-blocking on the connection accept path: DNS resolution runs
+/// concurrently in a bounded background task, never holding a lock across `.await` or stalling
+/// unrelated S3 connections before TLS. When membership cannot be established or expires past
+/// `CLUSTER_PEER_IP_TTL`, connections fail closed to the external HTTP/2 reset limit.
+#[derive(Clone)]
+struct ClusterPeerIpMatcher {
+    server_ctx: Arc<ServerContextSlot>,
+    cache: Arc<parking_lot::RwLock<ClusterPeerIpCache>>,
+    #[cfg(test)]
+    static_ips: Option<Arc<std::collections::HashSet<IpAddr>>>,
+}
+
+impl ClusterPeerIpMatcher {
+    fn new(server_ctx: Arc<ServerContextSlot>) -> Self {
+        Self {
+            server_ctx,
+            cache: Arc::new(parking_lot::RwLock::new(ClusterPeerIpCache::default())),
+            #[cfg(test)]
+            static_ips: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_static_ips(ips: impl IntoIterator<Item = IpAddr>) -> Self {
+        let canonical = ips.into_iter().map(canonical_peer_ip).collect();
+        Self {
+            server_ctx: ServerContextSlot::new(),
+            cache: Arc::new(parking_lot::RwLock::new(ClusterPeerIpCache::default())),
+            static_ips: Some(Arc::new(canonical)),
+        }
+    }
+
+    fn is_cluster_peer(&self, peer_ip: IpAddr) -> bool {
+        self.is_cluster_peer_at(peer_ip, Instant::now())
+    }
+
+    fn is_cluster_peer_at(&self, peer_ip: IpAddr, now: Instant) -> bool {
+        let canonical = canonical_peer_ip(peer_ip);
+        #[cfg(test)]
+        if let Some(static_ips) = &self.static_ips {
+            return static_ips.contains(&canonical);
+        }
+        let (is_fresh, matched, needs_refresh) = {
+            let guard = self.cache.read();
+            let is_fresh = guard
+                .last_success
+                .is_some_and(|ts| now.saturating_duration_since(ts) < CLUSTER_PEER_IP_TTL);
+            let matched = is_fresh && guard.ips.contains(&canonical);
+            let cooldown_elapsed = guard
+                .last_attempt
+                .is_none_or(|ts| now.saturating_duration_since(ts) >= CLUSTER_PEER_IP_FAILURE_RETRY_COOLDOWN);
+            let refresh_due = !is_fresh
+                || guard
+                    .last_success
+                    .is_some_and(|ts| now.saturating_duration_since(ts) >= CLUSTER_PEER_IP_REFRESH_INTERVAL);
+            let needs_refresh = !guard.refresh_in_flight && refresh_due && cooldown_elapsed;
+            (is_fresh, matched, needs_refresh)
+        };
+        if needs_refresh {
+            self.trigger_refresh_at(now);
+            // Re-read once in case pure IP-literal endpoints updated synchronously without DNS.
+            let guard = self.cache.read();
+            let fresh_now = guard
+                .last_success
+                .is_some_and(|ts| now.saturating_duration_since(ts) < CLUSTER_PEER_IP_TTL);
+            return fresh_now && guard.ips.contains(&canonical);
+        }
+        is_fresh && matched
+    }
+
+    fn trigger_refresh(&self) {
+        self.trigger_refresh_at(Instant::now());
+    }
+
+    fn trigger_refresh_at(&self, now: Instant) {
+        let endpoints = self
+            .server_ctx
+            .app_context()
+            .and_then(|ctx| ctx.endpoints().handle())
+            .or_else(storage::get_global_endpoints_opt);
+        let Some(pools) = endpoints else {
+            return;
+        };
+        let (peer_host_ports, _) = pools.peers();
+        let peer_count = peer_host_ports.len();
+        let mut literal_ips = std::collections::HashSet::with_capacity(peer_count);
+        let mut dns_hosts = Vec::new();
+        for host_port in peer_host_ports {
+            if let Ok(addr) = host_port.parse::<SocketAddr>() {
+                literal_ips.insert(canonical_peer_ip(addr.ip()));
+                continue;
+            }
+            let bare_host = host_port
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(host_port.as_str())
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            if let Ok(ip) = bare_host.parse::<IpAddr>() {
+                literal_ips.insert(canonical_peer_ip(ip));
+                continue;
+            }
+            dns_hosts.push(host_port);
+        }
+        if dns_hosts.is_empty() {
+            self.apply_refresh_result(now, peer_count, literal_ips);
+            return;
+        }
+        {
+            let mut guard = self.cache.write();
+            if guard.refresh_in_flight {
+                return;
+            }
+            if guard
+                .last_attempt
+                .is_some_and(|ts| now.saturating_duration_since(ts) < CLUSTER_PEER_IP_FAILURE_RETRY_COOLDOWN)
+            {
+                return;
+            }
+            guard.refresh_in_flight = true;
+            guard.last_attempt = Some(now);
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.cache.write().refresh_in_flight = false;
+            return;
+        };
+        let matcher = self.clone();
+        handle.spawn(async move {
+            let _flight_guard = RefreshFlightGuard {
+                cache: Arc::clone(&matcher.cache),
+            };
+            let lookups = dns_hosts.into_iter().map(|host_port| async move {
+                tokio::time::timeout(CLUSTER_PEER_DNS_TIMEOUT, tokio::net::lookup_host(host_port))
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok)
+                    .map(|addrs| addrs.map(|addr| canonical_peer_ip(addr.ip())).collect::<Vec<_>>())
+            });
+            let results = futures::future::join_all(lookups).await;
+            let mut resolved = literal_ips;
+            for ips in results.into_iter().flatten() {
+                resolved.extend(ips);
+            }
+            matcher.apply_refresh_result(Instant::now(), peer_count, resolved);
+        });
+    }
+
+    fn apply_refresh_result(&self, now: Instant, peer_count: usize, resolved: std::collections::HashSet<IpAddr>) {
+        let mut guard = self.cache.write();
+        guard.refresh_in_flight = false;
+        guard.last_attempt = Some(now);
+        if !resolved.is_empty() || peer_count == 0 {
+            guard.ips = resolved;
+            guard.last_success = Some(now);
+        } else if guard
+            .last_success
+            .is_some_and(|ts| now.saturating_duration_since(ts) >= CLUSTER_PEER_IP_TTL)
+        {
+            // Never renew an expired peer set when every lookup fails; clear stale entries so
+            // removed or reassigned addresses fall back to the external HTTP/2 reset limit.
+            guard.ips.clear();
+            guard.last_success = None;
+        }
+    }
+}
+
+fn canonical_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
 #[derive(Clone)]
 struct ConnectionContext {
     http_server: Arc<ConnBuilder<HttpTaskExecutor>>,
+    internode_http_server: Arc<ConnBuilder<HttpTaskExecutor>>,
+    cluster_peer_ips: ClusterPeerIpMatcher,
     task_owner: HttpTaskExecutor,
     s3_service: S3EdgeService,
     compression_config: HttpCompressionConfig,
@@ -2958,6 +3123,8 @@ fn process_connection(
         let _connection_permit = connection_permit;
         let ConnectionContext {
             http_server,
+            internode_http_server,
+            cluster_peer_ips,
             task_owner,
             s3_service,
             compression_config,
@@ -3005,14 +3172,19 @@ fn process_connection(
         );
         let tier_mutation_control_max_message_size = rustfs_protos::TIER_MUTATION_RPC_MAX_MESSAGE_SIZE;
         let tier_mutation_control_service = InterceptedService::new(
-            TierMutationControlServiceServer::new(storage::tonic_service::make_tier_mutation_control_server())
-                .max_decoding_message_size(tier_mutation_control_max_message_size)
-                .max_encoding_message_size(tier_mutation_control_max_message_size),
+            TierMutationControlServiceServer::new(storage::tonic_service::make_tier_mutation_control_server_for_slot(
+                Arc::clone(&server_ctx),
+            ))
+            .max_decoding_message_size(tier_mutation_control_max_message_size)
+            .max_encoding_message_size(tier_mutation_control_max_message_size),
             check_auth,
         );
         let rpc_service = RpcRequestPathService::new(
             Routes::new(node_service)
-                .add_service(InterceptedService::new(storage::tonic_service::make_scanner_control_server(), check_auth))
+                .add_service(InterceptedService::new(
+                    storage::tonic_service::make_scanner_control_server_for_slot(Arc::clone(&server_ctx)),
+                    check_auth,
+                ))
                 .add_service(heal_control_service)
                 .add_service(tier_mutation_control_service)
                 .prepare(),
@@ -3187,6 +3359,15 @@ fn process_connection(
         };
         let hybrid_service = TowerToHyperService::new(hybrid_service);
 
+        let conn_server = if !is_console
+            && let Some(remote) = remote_addr
+            && cluster_peer_ips.is_cluster_peer(remote.0.ip())
+        {
+            &internode_http_server
+        } else {
+            &http_server
+        };
+
         // Decide whether to handle HTTPS or HTTP connections based on the existence of TLS Acceptor
         if let Some(holder) = tls_acceptor {
             trace!("TLS handshake start");
@@ -3208,7 +3389,7 @@ fn process_connection(
                 Ok(tls_socket) => {
                     trace!("TLS handshake successful");
                     let stream = TokioIo::new(tls_socket);
-                    let conn = http_server.serve_connection(stream, hybrid_service);
+                    let conn = conn_server.serve_connection(stream, hybrid_service);
                     if let Err(err) = graceful.watch(conn).await {
                         handle_connection_error(Some(peer_addr.as_str()), &*err);
                     }
@@ -3241,7 +3422,7 @@ fn process_connection(
             trace!("HTTP connection handling start");
             let peer_addr = socket.peer_addr().ok().map(|addr| addr.to_string());
             let stream = TokioIo::new(socket);
-            let conn = http_server.serve_connection(stream, hybrid_service);
+            let conn = conn_server.serve_connection(stream, hybrid_service);
             if let Err(err) = graceful.watch(conn).await {
                 handle_connection_error(peer_addr.as_deref(), &*err);
             }
@@ -3424,13 +3605,21 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
         .filter(|method| !method.is_empty() && !method.contains('/'))
         .ok_or_else(|| Status::unauthenticated("Invalid RPC request path"))?;
     debug_assert!(!rpc_method.is_empty());
+    let peer_remote_addr = req
+        .extensions()
+        .get::<Option<RemoteAddr>>()
+        .copied()
+        .flatten()
+        .or_else(|| req.extensions().get::<RemoteAddr>().copied());
+    let peer_ip = peer_remote_addr.map(|addr| addr.0.ip());
     let allow_replay_scope_bootstrap = target.uri.path() == "/node_service.NodeService/Ping"
         && tonic_boot_epoch_challenge(req.metadata().as_ref()).is_ok_and(|challenge| challenge.is_some());
-    verify_tonic_rpc_signature_with_bootstrap(
+    verify_tonic_rpc_signature_with_bootstrap_and_peer(
         &audience,
         target.uri.path(),
         req.metadata().as_ref(),
         allow_replay_scope_bootstrap,
+        peer_ip,
     )
     .map_err(|e| {
         let rpc_path = target.uri.path();
@@ -3439,12 +3628,7 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
             .and_then(|path| path.split_once('/'))
             .map(|(service, _)| service)
             .unwrap_or("unknown");
-        let peer_addr = req
-            .extensions()
-            .get::<Option<RemoteAddr>>()
-            .copied()
-            .flatten()
-            .or_else(|| req.extensions().get::<RemoteAddr>().copied())
+        let peer_addr = peer_remote_addr
             .map(|addr| addr.0.to_string())
             .unwrap_or_else(|| "unknown".to_string());
         let failure_reason = storage::tonic_rpc_auth_failure_reason(&e);
@@ -3576,6 +3760,149 @@ fn get_listen_backlog() -> i32 {
 fn get_listen_backlog() -> i32 {
     const DEFAULT_BACKLOG: i32 = 1024;
     DEFAULT_BACKLOG
+}
+
+fn configure_listener_socket(socket: &socket2::Socket, recv_buffer_bytes: usize) -> Result<()> {
+    if let Err(e) = socket.set_reuse_address(true) {
+        debug!(
+            event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+            component = LOG_COMPONENT_SERVER,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            option = "SO_REUSEADDR",
+            error = %e,
+            "Socket option is unavailable"
+        );
+    }
+
+    // Set the socket to non-blocking before passing it to Tokio.
+    socket.set_nonblocking(true)?;
+
+    // 1. Disable Nagle algorithm: Critical for 4KB Payload, achieving ultra-low latency
+    if let Err(e) = socket.set_tcp_nodelay(true) {
+        debug!(
+            event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+            component = LOG_COMPONENT_SERVER,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            option = "TCP_NODELAY",
+            error = %e,
+            "Socket option is unavailable"
+        );
+    }
+
+    // 2. Enable SO_REUSEPORT for better multi-core scalability on supported platforms
+    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+    if let Err(e) = socket.set_reuse_port(true) {
+        debug!(
+            event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+            component = LOG_COMPONENT_SERVER,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            option = "SO_REUSEPORT",
+            error = %e,
+            "Socket option is unavailable"
+        );
+    }
+
+    // 3. Set system-level TCP KeepAlive to protect long connections.
+    // On Apple/XNU platforms, setting TCP_KEEPALIVE on a listening socket triggers a kernel
+    // bug in macOS < 14 (XNU < xnu-10002) where TCPT_KEEP is armed unconditionally without
+    // checking TCPS_HAVEESTABLISHED and drops the listening socket to CLOSED after 60s.
+    // XNU also does not inherit t_keepidle (TCP_KEEPALIVE) onto accepted sockets, so Apple
+    // targets apply keepalive in configure_accepted_socket after accept().
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let keepalive = get_default_tcp_keepalive();
+        if let Err(e) = socket.set_tcp_keepalive(&keepalive) {
+            debug!(
+                event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+                component = LOG_COMPONENT_SERVER,
+                subsystem = LOG_SUBSYSTEM_STARTUP,
+                option = "TCP_KEEPALIVE",
+                error = %e,
+                "Socket option is unavailable"
+            );
+        }
+    }
+
+    // 4. Socket buffers. The receive buffer is left to kernel autotuning
+    // unless RUSTFS_HTTP_SOCKET_RECV_BUFFER_BYTES is set: a fixed SO_RCVBUF
+    // is inherited by every accepted socket and disables autotuning.
+    // A reused autotuned connection can retain a buffer enlarged by a
+    // previous request, so queued multipart bodies still consume kernel
+    // memory. Neither policy makes socket capacity an allocation or
+    // guarantees a fixed per-waiter memory footprint. Keep the existing
+    // send-buffer tuning independent of receive autotuning.
+    // Some constrained local environments reject these socket options with
+    // EPERM/ENOPROTOOPT-style failures; log and continue in that case.
+    if recv_buffer_bytes > 0
+        && let Err(e) = socket.set_recv_buffer_size(recv_buffer_bytes)
+    {
+        debug!(
+            event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+            component = LOG_COMPONENT_SERVER,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            option = "SO_RCVBUF",
+            error = %e,
+            "Socket option is unavailable"
+        );
+    }
+    if let Err(e) = socket.set_send_buffer_size(4 * rustfs_config::MI_B) {
+        debug!(
+            event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+            component = LOG_COMPONENT_SERVER,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            option = "SO_SNDBUF",
+            error = %e,
+            "Socket option is unavailable"
+        );
+    }
+
+    Ok(())
+}
+
+fn configure_accepted_socket(socket: &TcpStream) {
+    #[allow(unused)]
+    let socket_ref = SockRef::from(socket);
+
+    // ── POST-ACCEPT SOCKET SYSCALLS ──
+    // The listening socket already sets TCP_NODELAY and SO_SNDBUF (SO_RCVBUF
+    // stays kernel-autotuned unless RUSTFS_HTTP_SOCKET_RECV_BUFFER_BYTES is
+    // set, see configure_listener_socket), and sets TCP_KEEPALIVE on non-Apple
+    // platforms where accepted sockets inherit it.
+    //
+    // Apple/XNU targets apply TCP_KEEPALIVE here instead: pre-macOS-14 XNU
+    // drops listening sockets to CLOSED when TCP_KEEPALIVE is set before
+    // ESTABLISHED, and XNU never inherits t_keepidle onto accepted sockets.
+    //
+    // Linux also sets TCP_QUICKACK per connection because it is not inherited.
+    #[cfg(target_vendor = "apple")]
+    {
+        let keepalive = get_default_tcp_keepalive();
+        if let Err(err) = socket_ref.set_tcp_keepalive(&keepalive) {
+            debug!(
+                event = EVENT_SOCKET_OPTION_UNAVAILABLE,
+                component = LOG_COMPONENT_SERVER,
+                subsystem = LOG_SUBSYSTEM_TRANSPORT,
+                option = "TCP_KEEPALIVE",
+                error = %err,
+                "Socket option is unavailable"
+            );
+        }
+    }
+
+    // Enable TCP QuickAck to reduce latency for small requests (Linux only)
+    #[cfg(target_os = "linux")]
+    if let Err(err) = socket_ref.set_tcp_quickack(true) {
+        debug!(?err, "Failed to set TCP_QUICKACK");
+    }
+
+    // Debug-only: verify listening socket options were inherited
+    #[cfg(debug_assertions)]
+    {
+        debug!(
+            nodelay = socket_ref.tcp_nodelay().unwrap_or(false),
+            "TCP_NODELAY inherited from listening socket"
+        );
+    }
 }
 
 fn get_default_tcp_keepalive() -> TcpKeepalive {
@@ -3873,6 +4200,430 @@ mod tests {
             drop(stalled_guard);
         })
         .await;
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn production_http_server_serves_ordinary_s3_and_vector_routes() {
+        crate::app::gating_test_env::run_large_stack_test("production-http-s3-and-vector-routes", || async {
+            use aws_sdk_s3::error::ProvideErrorMetadata as _;
+            use aws_sdk_s3::primitives::ByteStream;
+            use aws_sdk_s3vectors::operation::RequestId as _;
+            use aws_sdk_s3vectors::types::{DataType, DistanceMetric, PutInputVector, VectorData};
+            use aws_smithy_types::Document;
+            use std::collections::HashMap;
+
+            const ROOT_AK: &str = "prodhttpvectorroot";
+            const ROOT_SK: &str = "prod-http-vector-root-secret";
+
+            let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+            let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+            let context = Arc::new(crate::runtime_sources::AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
+            let region = context
+                .region()
+                .get()
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| rustfs_config::RUSTFS_REGION.to_owned());
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: ROOT_AK.to_owned(),
+                secret_key: ROOT_SK.to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(Arc::clone(&context)));
+
+            let mut cfg = config::Config::new("127.0.0.1:0", Vec::new());
+            cfg.console_enable = false;
+            cfg.access_key = ROOT_AK.to_owned();
+            cfg.secret_key = ROOT_SK.to_owned();
+            cfg.region = Some(region.clone());
+
+            let readiness = Arc::new(GlobalReadiness::new());
+            readiness.mark_stage(rustfs_common::SystemStage::FullReady);
+            let (mut shutdown, address) = start_http_server(&cfg, readiness, slot)
+                .await
+                .expect("start reconciled production HTTP listener");
+            let endpoint = format!("http://{address}");
+
+            let no_proxy_client = || {
+                aws_smithy_http_client::Builder::new().build_with_connector_fn(|settings, components| {
+                    let mut builder = aws_smithy_http_client::Connector::builder()
+                        .proxy_config(aws_smithy_http_client::proxy::ProxyConfig::disabled());
+                    builder.set_connector_settings(settings.cloned());
+                    builder.set_sleep_impl(components.and_then(|runtime| runtime.sleep_impl()));
+                    builder.build_http()
+                })
+            };
+
+            let s3_cfg = aws_sdk_s3::Config::builder()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3::config::Region::new(region.clone()))
+                .endpoint_url(&endpoint)
+                .force_path_style(true)
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(ROOT_AK, ROOT_SK, None, None, "prod-http-s3"))
+                .http_client(no_proxy_client())
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build();
+            let s3 = aws_sdk_s3::Client::from_conf(s3_cfg);
+
+            let vector_cfg = aws_sdk_s3vectors::Config::builder()
+                .behavior_version(aws_sdk_s3vectors::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3vectors::config::Region::new(region.clone()))
+                .endpoint_url(&endpoint)
+                .credentials_provider(aws_sdk_s3vectors::config::Credentials::new(
+                    ROOT_AK,
+                    ROOT_SK,
+                    None,
+                    None,
+                    "prod-http-s3vectors",
+                ))
+                .http_client(no_proxy_client())
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build();
+            let vectors = aws_sdk_s3vectors::Client::from_conf(vector_cfg);
+
+            let bucket = format!("prod-http-s3-{}", uuid::Uuid::new_v4());
+            let vector_bucket = format!("prod-http-vec-{}", uuid::Uuid::new_v4().simple());
+            let empty_vector_bucket = format!("prod-http-empty-{}", uuid::Uuid::new_v4().simple());
+
+            // (a) Ordinary S3 routes succeed on the reconciled GatewayStack + outer HTTP stack,
+            // including keys shaped like Vector action names and `/tags/...` paths.
+            s3.create_bucket()
+                .bucket(&bucket)
+                .send()
+                .await
+                .expect("CreateBucket over production HTTP stack");
+            let keys = [
+                ("ordinary.txt", b"integrated-s3-payload".as_slice()),
+                ("CreateVectorBucket", b"s3-action-named-key".as_slice()),
+                ("tags/arn:aws:s3vectors:us-east-1::bucket/probe", b"s3-tags-key".as_slice()),
+            ];
+            for (key, payload) in keys {
+                let put = s3
+                    .put_object()
+                    .bucket(&bucket)
+                    .key(key)
+                    .body(ByteStream::from(payload.to_vec()))
+                    .send()
+                    .await
+                    .expect("PutObject over production HTTP stack");
+                assert!(put.e_tag().is_some(), "PutObject must return ETag for {key}");
+                let got = s3
+                    .get_object()
+                    .bucket(&bucket)
+                    .key(key)
+                    .send()
+                    .await
+                    .expect("GetObject over production HTTP stack");
+                let body = got.body.collect().await.expect("collect GetObject body").into_bytes();
+                assert_eq!(body.as_ref(), payload, "GetObject payload mismatch for {key}");
+            }
+
+            // (b) External `s3vectors` routes succeed end-to-end over the production HTTP stack.
+            let expected_bucket_arn = format!("arn:aws:s3vectors:{region}::bucket/{vector_bucket}");
+            let created_vec = vectors
+                .create_vector_bucket()
+                .vector_bucket_name(&vector_bucket)
+                .send()
+                .await
+                .expect("CreateVectorBucket over production HTTP stack");
+            assert_eq!(created_vec.vector_bucket_arn(), Some(expected_bucket_arn.as_str()));
+            assert!(
+                created_vec.request_id().is_some_and(|id| !id.is_empty()),
+                "ExternalRequestContextLayer must stamp x-amz-request-id on Vector responses"
+            );
+
+            let listed_vec = vectors
+                .list_vector_buckets()
+                .prefix(&vector_bucket)
+                .send()
+                .await
+                .expect("ListVectorBuckets over production HTTP stack");
+            assert_eq!(listed_vec.vector_buckets().len(), 1);
+            assert_eq!(listed_vec.vector_buckets()[0].vector_bucket_name(), vector_bucket);
+
+            let full_vec_list = vectors
+                .list_vector_buckets()
+                .send()
+                .await
+                .expect("unfiltered ListVectorBuckets over production HTTP stack");
+            assert!(
+                !full_vec_list
+                    .vector_buckets()
+                    .iter()
+                    .any(|item| item.vector_bucket_name() == bucket),
+                "ordinary S3 bucket must not appear in ListVectorBuckets"
+            );
+
+            vectors
+                .tag_resource()
+                .resource_arn(&expected_bucket_arn)
+                .tags("env", "prod-http")
+                .tags("team", "storage")
+                .send()
+                .await
+                .expect("TagResource on /tags/{resourceArn}");
+            let tags_before = vectors
+                .list_tags_for_resource()
+                .resource_arn(&expected_bucket_arn)
+                .send()
+                .await
+                .expect("ListTagsForResource before UntagResource");
+            assert_eq!(
+                tags_before.tags(),
+                &HashMap::from([
+                    ("env".to_owned(), "prod-http".to_owned()),
+                    ("team".to_owned(), "storage".to_owned()),
+                ])
+            );
+            vectors
+                .untag_resource()
+                .resource_arn(&expected_bucket_arn)
+                .tag_keys("team")
+                .send()
+                .await
+                .expect("UntagResource on /tags/{resourceArn}");
+            let tags_after = vectors
+                .list_tags_for_resource()
+                .resource_arn(&expected_bucket_arn)
+                .send()
+                .await
+                .expect("ListTagsForResource after UntagResource");
+            assert_eq!(tags_after.tags(), &HashMap::from([("env".to_owned(), "prod-http".to_owned())]));
+
+            let created_index = vectors
+                .create_index()
+                .vector_bucket_name(&vector_bucket)
+                .index_name("embeddings")
+                .data_type(DataType::Float32)
+                .dimension(3)
+                .distance_metric(DistanceMetric::Cosine)
+                .send()
+                .await
+                .expect("CreateIndex over production HTTP stack");
+            let index_arn = created_index
+                .index_arn()
+                .expect("CreateIndex must return indexArn")
+                .to_owned();
+            assert_eq!(index_arn, format!("{expected_bucket_arn}/index/embeddings"));
+
+            let topic_meta =
+                |value: &str| Document::Object(HashMap::from([("topic".to_owned(), Document::String(value.to_owned()))]));
+            vectors
+                .put_vectors()
+                .index_arn(&index_arn)
+                .vectors(
+                    PutInputVector::builder()
+                        .key("vec-alpha")
+                        .data(VectorData::Float32(vec![1.0, 0.0, 0.0]))
+                        .metadata(topic_meta("alpha"))
+                        .build()
+                        .expect("build vec-alpha"),
+                )
+                .vectors(
+                    PutInputVector::builder()
+                        .key("vec-beta")
+                        .data(VectorData::Float32(vec![0.0, 1.0, 0.0]))
+                        .metadata(topic_meta("beta"))
+                        .build()
+                        .expect("build vec-beta"),
+                )
+                .send()
+                .await
+                .expect("PutVectors over production HTTP stack");
+
+            let fetched = vectors
+                .get_vectors()
+                .index_arn(&index_arn)
+                .keys("vec-alpha")
+                .return_data(true)
+                .return_metadata(true)
+                .send()
+                .await
+                .expect("GetVectors over production HTTP stack");
+            assert_eq!(fetched.vectors().len(), 1);
+            assert_eq!(fetched.vectors()[0].key(), "vec-alpha");
+            assert_eq!(
+                fetched.vectors()[0]
+                    .data()
+                    .and_then(|d| d.as_float32().ok())
+                    .map(Vec::as_slice),
+                Some([1.0_f32, 0.0, 0.0].as_slice())
+            );
+            assert_eq!(fetched.vectors()[0].metadata(), Some(&topic_meta("alpha")));
+
+            let queried = vectors
+                .query_vectors()
+                .index_arn(&index_arn)
+                .top_k(2)
+                .query_vector(VectorData::Float32(vec![1.0, 0.0, 0.0]))
+                .return_distance(true)
+                .return_metadata(true)
+                .send()
+                .await
+                .expect("QueryVectors over production HTTP stack");
+            assert_eq!(queried.vectors().len(), 2);
+            assert_eq!(queried.vectors()[0].key(), "vec-alpha");
+            assert!(queried.vectors()[0].distance().expect("distance") < 1.0e-5);
+            assert_eq!(queried.vectors()[0].metadata(), Some(&topic_meta("alpha")));
+            assert_eq!(queried.vectors()[1].key(), "vec-beta");
+
+            // Empty Vector bucket lifecycle works immediately without background maintenance.
+            vectors
+                .create_vector_bucket()
+                .vector_bucket_name(&empty_vector_bucket)
+                .send()
+                .await
+                .expect("CreateVectorBucket for empty lifecycle");
+            vectors
+                .delete_vector_bucket()
+                .vector_bucket_name(&empty_vector_bucket)
+                .send()
+                .await
+                .expect("DeleteVectorBucket on empty Vector bucket");
+            let deleted_lookup = vectors
+                .get_vector_bucket()
+                .vector_bucket_name(&empty_vector_bucket)
+                .send()
+                .await
+                .expect_err("deleted empty Vector bucket must return 404 NotFoundException");
+            assert_eq!(deleted_lookup.raw_response().map(|r| r.status().as_u16()), Some(404));
+            assert_eq!(deleted_lookup.code(), Some("NotFoundException"));
+
+            // (c) Bidirectional S3 <-> Vector isolation and presigned `s3vectors` routing.
+            let vector_handle = crate::app::bucket_usecase::DefaultBucketUsecase::with_context(Some(Arc::clone(&context)))
+                .resolve_bucket_handle(
+                    crate::app::storage_api::managed::BucketKind::Vector,
+                    &crate::app::storage_api::managed::AccountNamespaceId::try_new(String::new()).expect("account namespace"),
+                    &region,
+                    &crate::app::storage_api::managed::BucketPublicName::try_new(vector_bucket.clone()).expect("public name"),
+                )
+                .await
+                .expect("resolve persisted Vector bucket handle");
+            let internal_storage_bucket = vector_handle.storage_bucket_id().as_str();
+
+            let s3_buckets = s3.list_buckets().send().await.expect("S3 ListBuckets");
+            assert!(s3_buckets.buckets().iter().any(|b| b.name() == Some(bucket.as_str())));
+            assert!(
+                !s3_buckets
+                    .buckets()
+                    .iter()
+                    .any(|b| b.name() == Some(vector_bucket.as_str()) || b.name() == Some(internal_storage_bucket)),
+                "Vector public and internal storage buckets must be hidden from ordinary S3 ListBuckets"
+            );
+
+            let vec_public_head = s3
+                .head_bucket()
+                .bucket(&vector_bucket)
+                .send()
+                .await
+                .expect_err("ordinary S3 HeadBucket on Vector public name must fail");
+            assert_eq!(vec_public_head.raw_response().map(|r| r.status().as_u16()), Some(404));
+
+            let vec_internal_list = s3
+                .list_objects_v2()
+                .bucket(internal_storage_bucket)
+                .send()
+                .await
+                .expect_err("ordinary S3 ListObjectsV2 on Vector storage bucket must fail");
+            assert_eq!(vec_internal_list.raw_response().map(|r| r.status().as_u16()), Some(403));
+            assert_eq!(vec_internal_list.code(), Some("AccessDenied"));
+
+            let vec_internal_put = s3
+                .put_object()
+                .bucket(internal_storage_bucket)
+                .key("probe.bin")
+                .body(ByteStream::from_static(b"forbidden"))
+                .send()
+                .await
+                .expect_err("ordinary S3 PutObject on Vector storage bucket must fail");
+            assert_eq!(vec_internal_put.raw_response().map(|r| r.status().as_u16()), Some(403));
+            assert_eq!(vec_internal_put.code(), Some("AccessDenied"));
+
+            let raw_http = reqwest::Client::builder().no_proxy().build().expect("no-proxy client");
+            let presigned_vector = raw_http
+                .get(format!(
+                    "{endpoint}/tags/object?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={ROOT_AK}%2F20261128%2F{region}%2Fs3vectors%2Faws4_request&X-Amz-Date=20261128T000000Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=00"
+                ))
+                .send()
+                .await
+                .expect("send presigned s3vectors probe");
+            assert_eq!(presigned_vector.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                presigned_vector
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/json")
+            );
+            assert_eq!(
+                presigned_vector
+                    .headers()
+                    .get("x-amzn-errortype")
+                    .and_then(|v| v.to_str().ok()),
+                Some("AccessDeniedException")
+            );
+            assert!(
+                presigned_vector
+                    .headers()
+                    .get("x-amz-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|id| !id.is_empty())
+            );
+
+            // (d) Cleanup Vector index/vectors, verify post-Vector ordinary S3 health, cleanup S3, and shut down cleanly.
+            vectors
+                .delete_vectors()
+                .index_arn(&index_arn)
+                .keys("vec-alpha")
+                .keys("vec-beta")
+                .send()
+                .await
+                .expect("DeleteVectors over production HTTP stack");
+            vectors
+                .delete_index()
+                .index_arn(&index_arn)
+                .send()
+                .await
+                .expect("DeleteIndex over production HTTP stack");
+
+            for (key, payload) in [
+                ("ordinary.txt", b"integrated-s3-payload".as_slice()),
+                ("tags/arn:aws:s3vectors:us-east-1::bucket/probe", b"s3-tags-key".as_slice()),
+            ] {
+                let after = s3
+                    .get_object()
+                    .bucket(&bucket)
+                    .key(key)
+                    .send()
+                    .await
+                    .expect("GetObject after active Vector operations");
+                let after_bytes = after
+                    .body
+                    .collect()
+                    .await
+                    .expect("collect post-vector GetObject")
+                    .into_bytes();
+                assert_eq!(after_bytes.as_ref(), payload);
+            }
+
+            for (key, _) in keys {
+                s3.delete_object()
+                    .bucket(&bucket)
+                    .key(key)
+                    .send()
+                    .await
+                    .expect("cleanup test object");
+            }
+            s3.delete_bucket().bucket(&bucket).send().await.expect("cleanup test bucket");
+
+            shutdown.signal();
+            tokio::time::timeout(Duration::from_secs(5), shutdown.wait_checked())
+                .await
+                .expect("production HTTP listener shutdown deadline")
+                .expect("production HTTP listener clean join");
+        });
     }
 
     mod native_admin_tests {
@@ -9977,6 +10728,237 @@ mod tests {
             assert!(
                 !rendered.iter().any(|layer| layer.contains(retired)),
                 "retired s3s compat layer `{retired}` must not be mounted on the gateway stack: {rendered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_peer_ip_matcher_canonicalizes_ipv4_mapped_ipv6_and_rejects_external_ips() {
+        let matcher =
+            ClusterPeerIpMatcher::with_static_ips(["10.0.0.5".parse::<IpAddr>().unwrap(), "::1".parse::<IpAddr>().unwrap()]);
+
+        assert!(matcher.is_cluster_peer("10.0.0.5".parse().unwrap()));
+        assert!(matcher.is_cluster_peer("::ffff:10.0.0.5".parse().unwrap()));
+        assert!(matcher.is_cluster_peer("::1".parse().unwrap()));
+        assert!(!matcher.is_cluster_peer("10.0.0.4".parse().unwrap()));
+        assert!(!matcher.is_cluster_peer("::ffff:10.0.0.4".parse().unwrap()));
+        assert!(!matcher.is_cluster_peer("203.0.113.9".parse().unwrap()));
+    }
+
+    #[test]
+    fn cluster_peer_ip_matcher_expires_stale_ips_when_refresh_fails() {
+        let matcher = ClusterPeerIpMatcher::new(ServerContextSlot::new());
+        let peer_ip: IpAddr = "10.0.0.5".parse().unwrap();
+        let t0 = Instant::now();
+        matcher.apply_refresh_result(t0, 4, [peer_ip].into_iter().collect());
+        assert!(matcher.is_cluster_peer_at(peer_ip, t0 + Duration::from_secs(10)));
+
+        // A failed lookup before expiry must NOT restart the TTL.
+        matcher.apply_refresh_result(t0 + Duration::from_secs(20), 4, std::collections::HashSet::new());
+        assert!(matcher.is_cluster_peer_at(peer_ip, t0 + Duration::from_secs(25)));
+
+        // Once the original TTL from `t0` elapses, stale membership must expire and fail closed.
+        let t_expired = t0 + CLUSTER_PEER_IP_TTL + Duration::from_secs(1);
+        assert!(
+            !matcher.is_cluster_peer_at(peer_ip, t_expired),
+            "expired peer IP must fall back to external limit when refresh failed"
+        );
+        matcher.apply_refresh_result(t_expired, 4, std::collections::HashSet::new());
+        assert!(
+            matcher.cache.read().ips.is_empty(),
+            "failed refresh after TTL expiry must clear stale IP set"
+        );
+    }
+
+    #[test]
+    fn cluster_peer_ip_matcher_proceeds_without_blocking_while_refresh_is_in_flight() {
+        let matcher = ClusterPeerIpMatcher::new(ServerContextSlot::new());
+        let peer_ip: IpAddr = "10.0.0.5".parse().unwrap();
+        let t0 = Instant::now();
+        {
+            let mut guard = matcher.cache.write();
+            guard.ips.insert(peer_ip);
+            guard.last_success = Some(t0);
+            guard.last_attempt = Some(t0);
+            guard.refresh_in_flight = true;
+        }
+        // Within TTL, cached membership returns immediately without blocking.
+        assert!(matcher.is_cluster_peer_at(peer_ip, t0 + Duration::from_secs(10)));
+        // Past TTL while refresh is still in flight, connections immediately use external limit.
+        assert!(!matcher.is_cluster_peer_at(peer_ip, t0 + CLUSTER_PEER_IP_TTL + Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn internode_h2_reset_limit_tolerates_peer_reset_burst_while_external_remains_bounded() {
+        async fn drive_pending_accept_resets(limit: usize, resets: usize) -> std::result::Result<http::StatusCode, String> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test listener");
+            let addr = listener.local_addr().expect("local addr");
+            let h2_params = Http2TransportParams {
+                stream_window: rustfs_config::DEFAULT_H2_INITIAL_STREAM_WINDOW_SIZE,
+                conn_window: rustfs_config::DEFAULT_H2_INITIAL_CONN_WINDOW_SIZE,
+                max_frame_size: rustfs_config::DEFAULT_H2_MAX_FRAME_SIZE,
+                max_header_list_size: rustfs_config::DEFAULT_H2_MAX_HEADER_LIST_SIZE,
+                max_concurrent_streams: rustfs_config::DEFAULT_H2_MAX_CONCURRENT_STREAMS,
+                keep_alive_interval_secs: rustfs_config::DEFAULT_H2_KEEP_ALIVE_INTERVAL,
+                keep_alive_timeout_secs: rustfs_config::DEFAULT_H2_KEEP_ALIVE_TIMEOUT,
+            };
+            let builder = build_http_conn_builder(
+                TokioExecutor::new(),
+                rustfs_config::DEFAULT_HTTP1_HEADER_READ_TIMEOUT,
+                rustfs_config::DEFAULT_HTTP1_MAX_BUF_SIZE,
+                h2_params,
+                limit,
+            );
+            let server_task = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.expect("accept client");
+                let service = hyper::service::service_fn(|_req: HttpRequest<Incoming>| async move {
+                    Ok::<_, std::convert::Infallible>(Response::new(http_body_util::Full::new(Bytes::from_static(b"ok"))))
+                });
+                let _ = builder.serve_connection(TokioIo::new(socket), service).await;
+            });
+
+            let stream = TcpStream::connect(addr).await.expect("connect to test server");
+            let (send_request, conn) = h2::client::Builder::new()
+                .max_concurrent_reset_streams(4096)
+                .handshake::<_, Bytes>(stream)
+                .await
+                .expect("h2 handshake");
+            let conn_task = tokio::spawn(conn);
+
+            // Queue >20 HEADERS + immediate RST_STREAM(CANCEL) frames back-to-back before
+            // yielding to the server accept loop so they accumulate as pending-accept resets.
+            for _ in 0..resets {
+                let mut ready = match send_request.clone().ready().await {
+                    Ok(ready) => ready,
+                    Err(err) => {
+                        drop(send_request);
+                        let _ = server_task.await;
+                        let _ = conn_task.await;
+                        return Err(format!("{err:?}"));
+                    }
+                };
+                let req = HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("http://localhost/node_service.NodeService/ReadAll")
+                    .body(())
+                    .unwrap();
+                match ready.send_request(req, true) {
+                    Ok((resp_fut, _)) => drop(resp_fut),
+                    Err(err) => {
+                        drop(send_request);
+                        let _ = server_task.await;
+                        let _ = conn_task.await;
+                        return Err(format!("{err:?}"));
+                    }
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let probe = async {
+                let mut ready = send_request.clone().ready().await.map_err(|err| format!("{err:?}"))?;
+                let req = HttpRequest::builder()
+                    .method(Method::GET)
+                    .uri("http://localhost/probe")
+                    .body(())
+                    .unwrap();
+                let (resp_fut, _) = ready.send_request(req, true).map_err(|err| format!("{err:?}"))?;
+                let resp = resp_fut.await.map_err(|err| format!("{err:?}"))?;
+                Ok::<_, String>(resp.status())
+            }
+            .await;
+
+            drop(send_request);
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn_task).await;
+            server_task.abort();
+            probe
+        }
+
+        let internode_result =
+            drive_pending_accept_resets(rustfs_config::DEFAULT_H2_INTERNODE_MAX_PENDING_ACCEPT_RESET_STREAMS, 64).await;
+        assert_eq!(
+            internode_result,
+            Ok(http::StatusCode::OK),
+            "cluster peer connection must survive >20 pending-accept RST_STREAM bursts"
+        );
+
+        let external_result = drive_pending_accept_resets(rustfs_config::DEFAULT_H2_MAX_PENDING_ACCEPT_RESET_STREAMS, 64).await;
+        assert!(
+            external_result.is_err(),
+            "external connection must still reject >20 pending-accept RST_STREAM bursts with GOAWAY(ENHANCE_YOUR_CALM)"
+        );
+    }
+
+    #[test]
+    fn http_listener_socket_keepalive_policy() {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP)).expect("TCP socket");
+        configure_listener_socket(&socket, 0).expect("configure listener socket");
+
+        #[cfg(target_vendor = "apple")]
+        {
+            assert!(
+                !socket.keepalive().expect("read listener SO_KEEPALIVE"),
+                "Apple listening sockets must not enable TCP keepalive before accept"
+            );
+            assert_ne!(
+                socket.tcp_keepalive_time().expect("read listener TCP_KEEPALIVE"),
+                Duration::from_secs(60),
+                "Apple listening sockets must not set TCP_KEEPALIVE before accept (triggers XNU <14 60s listener drop)"
+            );
+        }
+
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            assert!(
+                socket.keepalive().expect("read listener SO_KEEPALIVE"),
+                "non-Apple listening sockets should keep SO_KEEPALIVE enabled for inheritance"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_accepted_socket_receives_tcp_keepalive() {
+        let raw_listener =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP)).expect("TCP socket");
+        configure_listener_socket(&raw_listener, 0).expect("configure listener socket");
+        let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback address");
+        raw_listener.bind(&bind_addr.into()).expect("bind loopback listener");
+        raw_listener.listen(16).expect("listen loopback listener");
+        let listener = TcpListener::from_std(raw_listener.into()).expect("tokio listener");
+        let addr = listener.local_addr().expect("listener address");
+
+        let connect_task = tokio::spawn(async move { TcpStream::connect(addr).await });
+        let (accepted, _) = listener.accept().await.expect("accept loopback connection");
+        let _client = connect_task
+            .await
+            .expect("connect task join")
+            .expect("connect loopback client");
+
+        configure_accepted_socket(&accepted);
+        let accepted_ref = SockRef::from(&accepted);
+
+        assert!(
+            accepted_ref.keepalive().expect("read accepted SO_KEEPALIVE"),
+            "accepted connection must have SO_KEEPALIVE enabled"
+        );
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            assert_eq!(
+                accepted_ref.tcp_keepalive_time().expect("read accepted TCP_KEEPALIVE"),
+                Duration::from_secs(60),
+                "accepted connection must receive 60s TCP keepalive idle time"
+            );
+            assert_eq!(
+                accepted_ref.tcp_keepalive_interval().expect("read accepted TCP_KEEPINTVL"),
+                Duration::from_secs(5),
+                "accepted connection must receive 5s TCP keepalive interval"
+            );
+            assert_eq!(
+                accepted_ref.tcp_keepalive_retries().expect("read accepted TCP_KEEPCNT"),
+                3,
+                "accepted connection must receive 3 TCP keepalive retries"
             );
         }
     }

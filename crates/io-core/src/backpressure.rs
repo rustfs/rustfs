@@ -17,7 +17,7 @@
 //! This module provides backpressure mechanisms to prevent system overload
 //! and maintain stability under high load conditions.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Backpressure configuration.
@@ -109,18 +109,42 @@ impl BackpressureState {
             BackpressureState::Critical => "critical",
         }
     }
+
+    #[inline]
+    const fn to_u8(self) -> u8 {
+        match self {
+            BackpressureState::Normal => 0,
+            BackpressureState::Warning => 1,
+            BackpressureState::Critical => 2,
+        }
+    }
+
+    #[inline]
+    const fn from_u8(val: u8) -> Self {
+        match val {
+            1 => BackpressureState::Warning,
+            2 => BackpressureState::Critical,
+            _ => BackpressureState::Normal,
+        }
+    }
 }
 
 /// Backpressure monitor.
 pub struct BackpressureMonitor {
     /// Configuration.
     config: BackpressureConfig,
+    /// Precomputed high threshold.
+    high_threshold: usize,
+    /// Precomputed low threshold.
+    low_threshold: usize,
     /// Current concurrent operations.
     current: AtomicUsize,
     /// Total operations processed.
     total_processed: AtomicU64,
     /// Total operations rejected.
     total_rejected: AtomicU64,
+    /// Atomic state representation for lock-free reads and no-op transitions.
+    state_code: AtomicU8,
     /// Current state.
     state: std::sync::Mutex<BackpressureState>,
     /// Last state change time.
@@ -132,11 +156,16 @@ pub struct BackpressureMonitor {
 impl BackpressureMonitor {
     /// Create a new backpressure monitor.
     pub fn new(config: BackpressureConfig) -> Self {
+        let high_threshold = config.high_threshold();
+        let low_threshold = config.low_threshold();
         Self {
             config,
+            high_threshold,
+            low_threshold,
             current: AtomicUsize::new(0),
             total_processed: AtomicU64::new(0),
             total_rejected: AtomicU64::new(0),
+            state_code: AtomicU8::new(BackpressureState::Normal.to_u8()),
             state: std::sync::Mutex::new(BackpressureState::Normal),
             last_state_change: std::sync::Mutex::new(None),
             active: AtomicBool::new(false),
@@ -160,11 +189,7 @@ impl BackpressureMonitor {
 
     /// Get current state.
     pub fn state(&self) -> BackpressureState {
-        if let Ok(state) = self.state.lock() {
-            *state
-        } else {
-            BackpressureState::Normal
-        }
+        BackpressureState::from_u8(self.state_code.load(Ordering::Acquire))
     }
 
     /// Check if backpressure is active.
@@ -182,7 +207,8 @@ impl BackpressureMonitor {
             return true;
         }
 
-        let high_threshold = self.config.high_threshold();
+        let high_threshold = self.high_threshold;
+        let low_threshold = self.low_threshold;
 
         // Use a CAS loop to ensure we never exceed `max_concurrent` under contention.
         loop {
@@ -207,7 +233,7 @@ impl BackpressureMonitor {
                     if current >= high_threshold {
                         self.set_state(BackpressureState::Critical);
                         self.active.store(true, Ordering::Relaxed);
-                    } else if current >= self.config.low_threshold() {
+                    } else if current >= low_threshold {
                         self.set_state(BackpressureState::Warning);
                     }
 
@@ -235,7 +261,7 @@ impl BackpressureMonitor {
                 0
             }
         };
-        let low_threshold = self.config.low_threshold();
+        let low_threshold = self.low_threshold;
 
         // Update state if needed
         if prev <= low_threshold + 1 {
@@ -246,10 +272,15 @@ impl BackpressureMonitor {
 
     /// Set the state.
     fn set_state(&self, new_state: BackpressureState) {
+        let new_code = new_state.to_u8();
+        if self.state_code.load(Ordering::Relaxed) == new_code {
+            return;
+        }
         if let Ok(mut state) = self.state.lock()
             && *state != new_state
         {
             *state = new_state;
+            self.state_code.store(new_code, Ordering::Release);
             if let Ok(mut last) = self.last_state_change.lock() {
                 *last = Some(Instant::now());
             }
@@ -281,7 +312,7 @@ impl BackpressureMonitor {
         }
 
         let current = self.current.load(Ordering::Relaxed);
-        if current < self.config.high_threshold() {
+        if current < self.high_threshold {
             return false;
         }
 

@@ -50,9 +50,14 @@ permissions:
   contents: read
   actions: read
 
+# Release candidates (`workflow_call`), scheduled builds, tags, and R2
+# development-channel publications (`inputs.publish == true`) each run in an
+# isolated group and never cancel in progress. Artifact-only manual dispatches
+# deduplicate per ref and platform list so repeated clicks cancel superseded
+# runs instead of piling up paid Ubicloud, macOS xlarge, and sm-standard-4 jobs.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref || github.run_id }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ (github.event_name == 'workflow_dispatch' && inputs.publish != true && !startsWith(github.ref, 'refs/tags/')) && format('dispatch-{0}-{1}', github.ref, inputs.platforms || 'all') || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && inputs.publish != true && !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always

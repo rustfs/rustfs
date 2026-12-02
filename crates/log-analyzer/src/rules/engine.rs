@@ -56,7 +56,7 @@ fn eval(matcher: &CompiledMatcher, event: &LogEvent) -> bool {
         CompiledMatcher::MessagePrefix(p) => event.message.starts_with(p.as_str()),
         CompiledMatcher::MessageContains(c) => event.message.contains(c.as_str()),
         CompiledMatcher::MessageRegex(re) => re.is_match(&event.message),
-        CompiledMatcher::FieldEquals { name, value } => event.field_display(name).as_deref() == Some(value.as_str()),
+        CompiledMatcher::FieldEquals { name, value } => event.field_display_eq(name, value),
         CompiledMatcher::TargetPrefix(p) => event.target.as_deref().is_some_and(|t| t.starts_with(p.as_str())),
         CompiledMatcher::IsPanic => event.kind == EventKind::Panic,
         CompiledMatcher::MinLevel(level) => event.level.is_some_and(|l| l >= *level),

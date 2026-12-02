@@ -25,19 +25,21 @@
 //! check" row, or a remainder the handler still decides. A backend failure is indeterminate.
 //! An operation the table serves with no row is denied.
 
-use super::stack::OriginalS3Path;
+use super::stack::{OriginalS3Authority, OriginalS3Path};
 use crate::app::{RequestCredentials, RequestEnvelope, RequestHead};
 use crate::auth::{get_session_token, keystone_is_owner};
 use crate::runtime_sources::ServerContextSlot;
 use crate::server::gateway_handlers::{OperationTable, metadata_listing, serves};
-use crate::server::gateway_stack::OwnedKeystoneIdentity;
+use crate::server::gateway_stack::{AuthorizedReadProof, EarlyAuthHandoff, OwnedKeystoneIdentity};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
 use crate::storage_api::server::http::access::access_owned::bucket_core::authorize_delete_bucket;
 use crate::storage_api::server::http::access::access_owned::object_commit::{has_non_empty_request_tags, write_tagging_action};
 use crate::storage_api::server::http::access::access_owned::object_misc::{
     authorize_select_object_content, decide_delete_object,
 };
-use crate::storage_api::server::http::access::access_owned::object_read::authorize_get_object_attributes;
+use crate::storage_api::server::http::access::access_owned::object_read::{
+    authorize_get_object_attributes, capture_odm_read_generation,
+};
 use crate::storage_api::server::http::access::{
     AccessMarkers, AuthorizationRequest, BucketConfigMutationSnapshot, BucketGenerationGuard, CopySourceBucketGenerationGuard,
     DenialAuditor, ObjectTagConditions, OdmReadGenerationGuard, PendingDeleteBucketGenerationGuard, PostObjectPolicyHeaders,
@@ -143,23 +145,103 @@ impl EarlyAuthorizer {
         if let Err(decision) = install_caller(&mut prepared, &self.server_ctx).await {
             return decision;
         }
-        if !matches!(prepared.caller, Caller::Anonymous) && policy_plugin_ready().await {
+        if !matches!(prepared.caller, Caller::Anonymous) && policy_plugin_ready() {
             // An active OPA plugin is an external HTTP webhook evaluated once per check in the
             // handler, after request body/tag validation and without duplicate outbound queries.
+            handoff_early_auth(context, &self.server_ctx, &mut prepared, raw_query.is_empty(), None);
             return Decision::Allow;
         }
+        // Capture the migration source generation before policy evaluation, matching
+        // `authorize_get_object` / `authorize_head_object`, so the early-read proof remains bound
+        // to the bucket incarnation that was actually authorized.
+        let odm_read_generation = match eval {
+            Eval::GetObject | Eval::HeadObject => {
+                Some(capture_odm_read_generation(&self.server_ctx, &prepared.envelope, bucket).await)
+            }
+            _ => None,
+        };
         let mut route = RouteRequest {
             inner: &mut prepared.envelope,
             evaluate_table: true,
         };
-        decision_of(evaluate(&mut route, eval, bucket, key, version.as_deref()).await)
+        let eval_result = evaluate(&mut route, eval, bucket, key, version.as_deref()).await;
+        if eval_result.is_ok() {
+            let read_proof = build_authorized_read_proof(eval, &prepared.envelope, bucket, key, version, odm_read_generation);
+            handoff_early_auth(context, &self.server_ctx, &mut prepared, raw_query.is_empty(), read_proof);
+        }
+        decision_of(eval_result)
     }
 }
 
-async fn policy_plugin_ready() -> bool {
-    rustfs_iam::sys::IamSys::<rustfs_iam::store::object::ObjectStore>::get_policy_plugin_client()
-        .await
-        .is_some()
+fn build_authorized_read_proof(
+    eval: Eval,
+    envelope: &RequestEnvelope,
+    bucket: &str,
+    key: &str,
+    version: Option<String>,
+    odm_read_generation: Option<OdmReadGenerationGuard>,
+) -> Option<AuthorizedReadProof> {
+    // Only reuse early authorization when the wire headers already carried `Host` (HTTP/1.1
+    // and standard HTTP/2); HTTP/2 requests relying on `:authority` -> `Host` synthesis in
+    // `RequestEnvelope::from_gateway` keep full handler re-evaluation.
+    if !envelope.headers().contains_key(http::header::HOST) {
+        return None;
+    }
+    let operation = match eval {
+        Eval::GetObject => dto::GetObject::NAME,
+        Eval::HeadObject if get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() != Some("true") => {
+            dto::HeadObject::NAME
+        }
+        _ => return None,
+    };
+    Some(AuthorizedReadProof {
+        operation,
+        bucket: bucket.to_owned(),
+        key: key.to_owned(),
+        version_id: version,
+        odm_read_generation: odm_read_generation?,
+    })
+}
+
+fn handoff_early_auth(
+    context: &GatewayRequestContext<'_>,
+    server_ctx: &Arc<ServerContextSlot>,
+    prepared: &mut PreparedRequest,
+    unmodified_headers: bool,
+    authorized_read: Option<AuthorizedReadProof>,
+) {
+    let Some(handoff) = context.server_extensions().get::<EarlyAuthHandoff>() else {
+        return;
+    };
+    let access_key = match &prepared.caller {
+        Caller::Anonymous => None,
+        Caller::Signed { access_key } => Some(access_key.clone()),
+        // Keystone requests skip the handoff slot; `admit` validates the host-verified identity directly.
+        Caller::Keystone { .. } => return,
+    };
+    let Some(mut req_info) = prepared.envelope.req_info().cloned() else {
+        return;
+    };
+    req_info.bucket = None;
+    req_info.object = None;
+    req_info.version_id = None;
+    req_info.replication_request_authorized = false;
+    // When `raw_query` is empty, `hoist_signed_query_params` is a no-op so `prepared.envelope`
+    // still holds the exact wire headers built from `header_view.iter_raw()`. Moving it into the
+    // handoff avoids cloning the entire HeaderMap a second time in `RequestEnvelope::from_gateway`.
+    let headers = unmodified_headers.then(|| std::mem::take(prepared.envelope.headers_mut()));
+    handoff.store(
+        Arc::as_ptr(server_ctx) as usize,
+        access_key,
+        prepared.session_token.clone(),
+        req_info,
+        headers,
+        authorized_read,
+    );
+}
+
+fn policy_plugin_ready() -> bool {
+    rustfs_iam::sys::IamSys::<rustfs_iam::store::object::ObjectStore>::is_policy_plugin_ready()
 }
 
 /// Who the gate resolves, classified the way [`super::gateway_handlers::access::admit`] does.
@@ -187,9 +269,15 @@ fn prepare_request(
     raw_query: &str,
     server_ctx: &Arc<ServerContextSlot>,
 ) -> Result<PreparedRequest, Decision> {
-    let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::with_capacity(16);
     for (name, value) in header_view.iter_raw() {
         headers.append(name.clone(), value.clone());
+    }
+    if !headers.contains_key(http::header::HOST)
+        && let Some(authority) = context.server_extensions().get::<OriginalS3Authority>()
+    {
+        let host = http::HeaderValue::from_str(authority.0.as_str()).map_err(|_| Decision::Indeterminate)?;
+        headers.insert(http::header::HOST, host);
     }
     let uri =
         request_uri(context.server_extensions().get::<OriginalS3Path>(), raw_query).map_err(|()| Decision::Indeterminate)?;
@@ -208,7 +296,8 @@ fn prepare_request(
     copy_extension::<NativeTlsTransport>(context, &mut extensions);
     copy_extension::<RequestContext>(context, &mut extensions);
     extensions.insert(Arc::clone(server_ctx));
-    AccessMarkers::new(request.operation, verified_signature(context.auth_scheme())).install(&mut extensions);
+    AccessMarkers::new(request.operation, verified_signature(context.auth_scheme(), &headers, raw_query))
+        .install(&mut extensions);
     let scope = context.verified_scope();
     let head = RequestHead {
         method: Method::GET,
@@ -284,7 +373,7 @@ async fn install_caller(prepared: &mut PreparedRequest, server_ctx: &Arc<ServerC
     Ok(())
 }
 
-fn verified_signature(scheme: AuthSchemeRef) -> VerifiedSignature {
+fn verified_signature(scheme: AuthSchemeRef, headers: &HeaderMap, raw_query: &str) -> VerifiedSignature {
     match scheme {
         AuthSchemeRef::SigV4Header => VerifiedSignature {
             sigv4: true,
@@ -294,6 +383,23 @@ fn verified_signature(scheme: AuthSchemeRef) -> VerifiedSignature {
             sigv4: true,
             presigned: true,
         },
+        AuthSchemeRef::OtherSigned => {
+            let query = (!raw_query.is_empty()).then_some(raw_query);
+            match crate::auth::get_request_auth_type_with_query(headers, query) {
+                crate::auth::AuthType::PresignedV4a => VerifiedSignature {
+                    sigv4: true,
+                    presigned: true,
+                },
+                crate::auth::AuthType::SignedV4a
+                | crate::auth::AuthType::StreamingSignedV4a
+                | crate::auth::AuthType::StreamingSignedTrailerV4a
+                | crate::auth::AuthType::StreamingUnsignedTrailerV4a => VerifiedSignature {
+                    sigv4: true,
+                    presigned: false,
+                },
+                _ => VerifiedSignature::default(),
+            }
+        }
         _ => VerifiedSignature::default(),
     }
 }
@@ -322,67 +428,73 @@ fn arm(route: &mut RouteRequest<'_>, action: Action) {
     route.evaluate_table = !table_data_plane_content_mutation(action);
 }
 
-async fn evaluate(route: &mut RouteRequest<'_>, eval: Eval, bucket: &str, key: &str, version: Option<&str>) -> S3Result<()> {
+fn evaluate<'a>(
+    route: &'a mut RouteRequest<'_>,
+    eval: Eval,
+    bucket: &'a str,
+    key: &'a str,
+    version: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<()>> {
     match eval {
-        Eval::Bucket(action) => {
+        Eval::Bucket(action) => Box::pin(async move {
             let action = Action::S3Action(action);
             arm(route, action);
             authorize_bucket_request(route, bucket, action).await
-        }
-        Eval::DeleteBucket => {
+        }),
+        Eval::DeleteBucket => Box::pin(async move {
             route.evaluate_table = true;
             authorize_delete_bucket(route, bucket).await
-        }
-        Eval::DeleteBucketTagging => {
+        }),
+        Eval::DeleteBucketTagging => Box::pin(async move {
             let action = Action::S3Action(S3Action::PutBucketTaggingAction);
             arm(route, action);
             rustfs_iam::sys::with_bucket_tag_deletion(authorize_bucket_request(route, bucket, action)).await
-        }
-        Eval::Listing(action) => evaluate_listing(route, bucket, action).await,
-        Eval::PutObject => evaluate_put_object(route, bucket, key, version).await,
-        Eval::CreateMultipartUpload => evaluate_create_multipart(route, bucket, key, version).await,
-        Eval::CompleteMultipartUpload => evaluate_complete_multipart(route, bucket, key).await,
-        Eval::DeleteObject => evaluate_delete_object(route, bucket, key, version).await,
-        Eval::RestoreObject => {
+        }),
+        Eval::Listing(action) => Box::pin(evaluate_listing(route, bucket, action)),
+        Eval::PutObject => Box::pin(evaluate_put_object(route, bucket, key, version)),
+        Eval::CreateMultipartUpload => Box::pin(evaluate_create_multipart(route, bucket, key, version)),
+        Eval::CompleteMultipartUpload => Box::pin(evaluate_complete_multipart(route, bucket, key)),
+        Eval::DeleteObject => Box::pin(evaluate_delete_object(route, bucket, key, version)),
+        Eval::RestoreObject => Box::pin(async move {
             let action = Action::S3Action(S3Action::RestoreObjectAction);
             arm(route, action);
             authorize_object_request(route, bucket, key, version, action).await
-        }
-        Eval::HeadObject => evaluate_head_object(route, bucket, key, version).await,
-        Eval::GetObject => authorize_versioned_read(route, bucket, key, version).await,
-        Eval::GetObjectAttributes => {
+        }),
+        Eval::HeadObject => Box::pin(evaluate_head_object(route, bucket, key, version)),
+        Eval::GetObject => Box::pin(authorize_versioned_read(route, bucket, key, version)),
+        Eval::GetObjectAttributes => Box::pin(async move {
             route.evaluate_table = true;
             authorize_get_object_attributes(route, bucket, key, version).await
-        }
-        Eval::SelectObjectContent => {
+        }),
+        Eval::SelectObjectContent => Box::pin(async move {
             route.evaluate_table = true;
             authorize_select_object_content(route, bucket, key).await
-        }
-        Eval::FixedObject(action) => {
+        }),
+        Eval::FixedObject(action) => Box::pin(async move {
             let action = Action::S3Action(action);
             arm(route, action);
             authorize_object_request(route, bucket, key, version, action).await
-        }
-        Eval::Tagging(action) => {
+        }),
+        Eval::Tagging(action) => Box::pin(async move {
             let action = versioned_tagging_action(action, version);
             arm(route, action);
             authorize_object_request(route, bucket, key, version, action).await
-        }
-        Eval::AbortMultipartUpload => {
+        }),
+        Eval::AbortMultipartUpload => Box::pin(async move {
             let action = Action::S3Action(S3Action::AbortMultipartUploadAction);
             arm(route, action);
             authorize_object_request(route, bucket, key, None, action).await
-        }
-        Eval::UploadPart => {
+        }),
+        Eval::UploadPart => Box::pin(async move {
             bind_target(route, bucket, Some(key), None)?;
             route.evaluate_table = true;
             authorize_staged_multipart_part(route).await
-        }
-        Eval::ListParts => {
+        }),
+        Eval::ListParts => Box::pin(async move {
             let action = Action::S3Action(S3Action::ListMultipartUploadPartsAction);
             arm(route, action);
             authorize_object_request(route, bucket, key, None, action).await
-        }
+        }),
     }
 }
 
@@ -657,6 +769,9 @@ impl AuthorizationRequest for RouteRequest<'_> {
     fn policy_headers(&self) -> &HeaderMap {
         AuthorizationRequest::policy_headers(self.inner)
     }
+    fn is_post_object(&self) -> bool {
+        AuthorizationRequest::is_post_object(self.inner)
+    }
     fn install_post_object_policy_headers(&mut self, headers: PostObjectPolicyHeaders) {
         AuthorizationRequest::install_post_object_policy_headers(self.inner, headers);
     }
@@ -914,7 +1029,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[derive(Default)]
-    struct CaptureEarlyEnvelope(std::sync::OnceLock<Uri>);
+    struct CaptureEarlyEnvelope(std::sync::Mutex<Vec<(Uri, http::HeaderValue)>>);
 
     impl Authorizer for CaptureEarlyEnvelope {
         fn authorize_route<'a>(
@@ -939,7 +1054,10 @@ mod tests {
                     .query()
                     .is_none()
             );
-            self.0.set(prepared.envelope.uri().clone()).unwrap();
+            self.0
+                .lock()
+                .unwrap()
+                .push((prepared.envelope.uri().clone(), prepared.envelope.headers()[http::header::HOST].clone()));
             Box::pin(async { Decision::Deny })
         }
 
@@ -976,14 +1094,34 @@ mod tests {
             async move { Ok::<_, Infallible>(service.call_bytes(request).await.map(|_| ())) }
         });
         let target = "/photos//a%20b%2Bc.jpg?versionId=first%2B";
-        let request = http::Request::get(target)
-            .header("host", "localhost")
-            .header("x-original-uri", "/unrelated")
-            .body(bytes::Bytes::new())
-            .unwrap();
-        let response = S3StackService::new(s3).oneshot(request).await.unwrap();
-        assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
-        assert_eq!(probe.0.get(), Some(&target.parse::<Uri>().unwrap()));
+        let service = S3StackService::new(s3);
+        let absolute = format!("https://localhost:9001{target}");
+        for (version, uri, header, expected_host) in [
+            (http::Version::HTTP_11, target, Some("localhost"), "localhost"),
+            (http::Version::HTTP_2, absolute.as_str(), None, "localhost:9001"),
+            (http::Version::HTTP_3, absolute.as_str(), None, "localhost:9001"),
+        ] {
+            let mut request = http::Request::get(uri)
+                .version(version)
+                .header("x-original-uri", "/unrelated");
+            if let Some(host) = header {
+                request = request.header(http::header::HOST, host);
+            }
+            let response = service
+                .clone()
+                .oneshot(request.body(bytes::Bytes::new()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+            let (received, host) = probe
+                .0
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("early authorization received the request");
+            assert_eq!(received, target.parse::<Uri>().unwrap());
+            assert_eq!(host, expected_host);
+        }
     }
 
     #[test]

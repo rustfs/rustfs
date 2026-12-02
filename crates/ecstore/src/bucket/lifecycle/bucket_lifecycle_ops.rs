@@ -1267,7 +1267,8 @@ impl ExpiryState {
 
         while state.tasks_tx.len() < n {
             let (tx, rx) = mpsc::channel(EXPIRY_WORKER_QUEUE_CAPACITY);
-            let api = Arc::downgrade(&api);
+            let instance_ctx = api.ctx.clone();
+            let fallback_api = Arc::downgrade(&api);
             let rx = Arc::new(tokio::sync::Mutex::new(rx));
             let stats = Arc::clone(&state.stats);
             let recovery_notify = Arc::clone(&state.recovery_notify);
@@ -1276,8 +1277,7 @@ impl ExpiryState {
             state.stats.increment_workers();
             tokio::spawn(async move {
                 let mut rx = rx.lock().await;
-                //let mut expiry_state = runtime_sources::expiry_state_handle().read().await;
-                ExpiryState::worker(&mut rx, api, stats, recovery_notify).await;
+                ExpiryState::worker_with_instance_ctx(&mut rx, Some(instance_ctx), fallback_api, stats, recovery_notify).await;
             });
         }
 
@@ -1293,20 +1293,31 @@ impl ExpiryState {
         state.stats.record_scanner_expiry_state();
     }
 
+    #[cfg(test)]
     async fn worker(
         rx: &mut Receiver<Option<ExpiryOpType>>,
-        api: Weak<ECStore>,
+        fallback_api: Weak<ECStore>,
         stats: Arc<ExpiryStats>,
         recovery_notify: Arc<Notify>,
     ) {
-        let Some(initial_api) = api.upgrade() else {
-            return;
-        };
-        let cancel_token = initial_api.ctx.background_cancel_token().unwrap_or_else(|| {
-            static FALLBACK: std::sync::OnceLock<tokio_util::sync::CancellationToken> = std::sync::OnceLock::new();
-            FALLBACK.get_or_init(tokio_util::sync::CancellationToken::new).clone()
-        });
-        drop(initial_api);
+        let instance_ctx = fallback_api.upgrade().map(|s| s.ctx.clone());
+        Self::worker_with_instance_ctx(rx, instance_ctx, fallback_api, stats, recovery_notify).await;
+    }
+
+    async fn worker_with_instance_ctx(
+        rx: &mut Receiver<Option<ExpiryOpType>>,
+        instance_ctx: Option<Arc<crate::runtime::instance::InstanceContext>>,
+        fallback_api: Weak<ECStore>,
+        stats: Arc<ExpiryStats>,
+        recovery_notify: Arc<Notify>,
+    ) {
+        let cancel_token = instance_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.background_cancel_token())
+            .unwrap_or_else(|| {
+                static FALLBACK: std::sync::OnceLock<tokio_util::sync::CancellationToken> = std::sync::OnceLock::new();
+                FALLBACK.get_or_init(tokio_util::sync::CancellationToken::new).clone()
+            });
 
         loop {
             select! {
@@ -1335,7 +1346,11 @@ impl ExpiryState {
                     let v = v.expect("received None after None check");
                     stats.decrement_pending_tasks();
                     let _active_task = ExpiryActiveTask::begin(Arc::clone(&stats));
-                    let Some(api) = api.upgrade() else {
+                    let Some(api) = instance_ctx
+                        .as_ref()
+                        .and_then(|ctx| ctx.live_store())
+                        .or_else(|| fallback_api.upgrade())
+                    else {
                         return;
                     };
                     if v.as_any().is::<ExpiryTask>() {
@@ -2140,7 +2155,11 @@ impl TransitionState {
         Self::counter_value(&self.compensation_running_tasks)
     }
 
-    async fn worker_with_cancel(api: Arc<ECStore>, cancel_token: CancellationToken) {
+    async fn worker_with_cancel(
+        instance_ctx: Arc<crate::runtime::instance::InstanceContext>,
+        fallback_api: Weak<ECStore>,
+        cancel_token: CancellationToken,
+    ) {
         let transition_state = runtime_sources::transition_state_handle();
         loop {
             select! {
@@ -2160,6 +2179,9 @@ impl TransitionState {
                         return;
                     }
                     let task = task.expect("received None after None check");
+                    let Some(api) = instance_ctx.live_store().or_else(|| fallback_api.upgrade()) else {
+                        return;
+                    };
                     if task.as_any().is::<TransitionTask>() {
                         let task = task.as_any().downcast_ref::<TransitionTask>().expect("TransitionTask downcast failed");
 
@@ -2311,11 +2333,12 @@ impl TransitionState {
         let previous_num_workers = workers.len() as i64;
 
         while workers.len() < target {
-            let clone_api = api.clone();
+            let instance_ctx = api.ctx.clone();
+            let fallback_api = Arc::downgrade(&api);
             let cancel = CancellationToken::new();
             let worker_cancel = cancel.clone();
             let handle = runtime.spawn(async move {
-                TransitionState::worker_with_cancel(clone_api, worker_cancel).await;
+                TransitionState::worker_with_cancel(instance_ctx, fallback_api, worker_cancel).await;
             });
             workers.push(TransitionWorker { cancel, handle });
         }
@@ -3022,16 +3045,24 @@ fn spawn_tier_free_version_recovery_once_with_options(
     }
 
     Some(tokio::spawn(async move {
-        let cancel_token = api.ctx.background_cancel_token().unwrap_or_default();
-        let acquire_api = Arc::clone(&api);
+        let instance_ctx = api.ctx.clone();
+        let fallback_api = Arc::downgrade(&api);
+        drop(api);
+        let cancel_token = instance_ctx.background_cancel_token().unwrap_or_default();
+        let acquire_ctx = Arc::clone(&instance_ctx);
+        let acquire_fallback = fallback_api.clone();
         let acquire_lock_name = Arc::<str>::from(leader_lock_name);
         run_tier_free_version_recovery_coordinator(
             cancel_token,
             retry_delay,
             move || {
-                let api = Arc::clone(&acquire_api);
+                let ctx = Arc::clone(&acquire_ctx);
+                let fallback = acquire_fallback.clone();
                 let lock_name = Arc::clone(&acquire_lock_name);
                 async move {
+                    let Some(api) = ctx.live_store().or_else(|| fallback.upgrade()) else {
+                        return Ok(None);
+                    };
                     let lock = api.new_ns_lock(RUSTFS_META_BUCKET, &lock_name).await?;
                     match lock.get_write_lock_quiet(TIER_FREE_VERSION_RECOVERY_LOCK_TIMEOUT).await {
                         Ok(guard) => Ok(Some(guard)),
@@ -3041,15 +3072,24 @@ fn spawn_tier_free_version_recovery_once_with_options(
                 }
             },
             move |leader_cancel| {
-                let api = Arc::clone(&api);
+                let ctx = Arc::clone(&instance_ctx);
+                let fallback = fallback_api.clone();
                 async move {
                     run_tier_free_version_recovery_loop(
                         leader_cancel,
-                        api.ctx.expiry_state(),
+                        ctx.expiry_state(),
                         jitter_tier_free_version_recovery_delay,
                         move |bucket_marker, object_marker, recovery_cancel| {
-                            let api = Arc::clone(&api);
+                            let ctx = Arc::clone(&ctx);
+                            let fallback = fallback.clone();
                             async move {
+                                let Some(api) = ctx.live_store().or_else(|| fallback.upgrade()) else {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::Interrupted,
+                                        "tier free-version recovery store dropped",
+                                    )
+                                    .into());
+                                };
                                 recover_configured_tier_free_versions(api, bucket_marker, object_marker, recovery_cancel).await
                             }
                         },
@@ -3981,7 +4021,8 @@ pub fn schedule_stale_multipart_upload_cleanup_once(api: Arc<ECStore>) {
 pub fn init_background_stale_multipart_upload_cleanup(api: Arc<ECStore>) {
     let cleanup_interval = stale_uploads_cleanup_interval();
     let default_expiry = stale_uploads_expiry();
-    let api = Arc::downgrade(&api);
+    let instance_ctx = api.ctx.clone();
+    let fallback_api = Arc::downgrade(&api);
 
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(cleanup_interval);
@@ -3989,7 +4030,7 @@ pub fn init_background_stale_multipart_upload_cleanup(api: Arc<ECStore>) {
         loop {
             interval.tick().await;
 
-            let Some(api) = Weak::upgrade(&api) else {
+            let Some(api) = instance_ctx.live_store().or_else(|| Weak::upgrade(&fallback_api)) else {
                 return;
             };
 
@@ -14067,7 +14108,9 @@ mod tests {
         let sys = metadata_sys::bucket_metadata_sys_of(&ecstore.ctx).expect("metadata system should be initialized");
         let sys = sys.read().await.clone();
         let mut metadata = (*sys.get(&bucket).await.expect("bucket metadata should exist")).clone();
-        metadata.table_bucket_config_json = br#"{"enabled":true}"#.to_vec();
+        metadata
+            .update_config(crate::bucket::metadata::BUCKET_TABLE_CONFIG, br#"{"enabled":true}"#.to_vec())
+            .expect("table bucket configuration should update its identity");
         sys.persist_and_set(metadata)
             .await
             .expect("table bucket marker should be persisted");
@@ -14309,7 +14352,9 @@ mod tests {
         let sys = metadata_sys::bucket_metadata_sys_of(&ecstore.ctx).expect("metadata system should be initialized");
         let sys = sys.read().await.clone();
         let mut metadata = (*sys.get(&bucket).await.expect("bucket metadata should exist")).clone();
-        metadata.table_bucket_config_json = br#"{"enabled":true}"#.to_vec();
+        metadata
+            .update_config(crate::bucket::metadata::BUCKET_TABLE_CONFIG, br#"{"enabled":true}"#.to_vec())
+            .expect("table bucket configuration should update its identity");
         sys.persist_and_set(metadata)
             .await
             .expect("table bucket marker should be persisted");

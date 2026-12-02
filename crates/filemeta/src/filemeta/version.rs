@@ -1055,7 +1055,11 @@ impl FileMetaVersion {
     }
 
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr = Vec::with_capacity(256);
+        let cap = match self.object.as_ref() {
+            Some(obj) => 16 + obj.estimated_encoded_len(),
+            None => 256,
+        };
+        let mut wr = Vec::with_capacity(cap);
         self.encode_to(&mut wr)?;
         Ok(wr)
     }
@@ -2271,7 +2275,9 @@ impl MetaObjectV1 {
 
         rmp::encode::write_str(wr, "Meta")?;
         rmp::encode::write_map_len(wr, self.meta.len() as u32)?;
-        for (k, v) in &self.meta {
+        let mut sorted_meta: Vec<(&String, &String)> = self.meta.iter().collect();
+        sorted_meta.sort_unstable_by_key(|(a, _)| *a);
+        for (k, v) in sorted_meta {
             rmp::encode::write_str(wr, k)?;
             rmp::encode::write_str(wr, v)?;
         }
@@ -2586,7 +2592,9 @@ impl MetaObjectV1Part {
         if let Some(ref checksums) = self.checksums {
             rmp::encode::write_str(wr, "crc")?;
             rmp::encode::write_map_len(wr, checksums.len() as u32)?;
-            for (k, v) in checksums {
+            let mut sorted_checksums: Vec<(&String, &String)> = checksums.iter().collect();
+            sorted_checksums.sort_unstable_by_key(|(a, _)| *a);
+            for (k, v) in sorted_checksums {
                 rmp::encode::write_str(wr, k)?;
                 rmp::encode::write_str(wr, v)?;
             }
@@ -2658,9 +2666,15 @@ impl MetaObject {
 
     // marshal_msg custom messagepack naming consistent with go
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr = Vec::with_capacity(256);
+        let mut wr = Vec::with_capacity(self.estimated_encoded_len());
         self.encode_to(&mut wr)?;
         Ok(wr)
+    }
+
+    fn estimated_encoded_len(&self) -> usize {
+        256 + self.part_etags.len().saturating_mul(48)
+            + self.meta_sys.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>()
+            + self.meta_user.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>()
     }
 
     /// Compute this object version's header signature, mirroring MinIO's
@@ -2791,25 +2805,29 @@ impl MetaObject {
         let nanos = self.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH).unix_timestamp_nanos();
         rmp::encode::write_sint(wr, nanos as i64)?;
 
-        // MetaSys (write nil when empty)
+        // MetaSys (write nil when empty; sort keys for deterministic xl.meta bytes across heals/restarts)
         rmp::encode::write_str(wr, "MetaSys")?;
         if !include_maps || self.meta_sys.is_empty() {
             rmp::encode::write_nil(wr)?;
         } else {
             rmp::encode::write_map_len(wr, self.meta_sys.len() as u32)?;
-            for (k, v) in &self.meta_sys {
+            let mut sorted_meta_sys: Vec<(&String, &Vec<u8>)> = self.meta_sys.iter().collect();
+            sorted_meta_sys.sort_unstable_by_key(|(a, _)| *a);
+            for (k, v) in sorted_meta_sys {
                 rmp::encode::write_str(wr, k)?;
                 rmp::encode::write_bin(wr, v)?;
             }
         }
 
-        // MetaUsr (write nil when empty)
+        // MetaUsr (write nil when empty; sort keys for deterministic xl.meta bytes across heals/restarts)
         rmp::encode::write_str(wr, "MetaUsr")?;
         if !include_maps || self.meta_user.is_empty() {
             rmp::encode::write_nil(wr)?;
         } else {
             rmp::encode::write_map_len(wr, self.meta_user.len() as u32)?;
-            for (k, v) in &self.meta_user {
+            let mut sorted_meta_user: Vec<(&String, &String)> = self.meta_user.iter().collect();
+            sorted_meta_user.sort_unstable_by_key(|(a, _)| *a);
+            for (k, v) in sorted_meta_user {
                 rmp::encode::write_str(wr, k)?;
                 rmp::encode::write_str(wr, v)?;
             }
@@ -3610,8 +3628,24 @@ impl From<FileInfo> for MetaObject {
             part_indices.push(part.index.unwrap_or_default());
         }
 
-        let mut meta_sys = HashMap::new();
-        let mut meta_user = HashMap::new();
+        let mut internal_count = 0usize;
+        let mut user_count = 0usize;
+        for k in value.metadata.keys() {
+            if is_internal_key(k) {
+                if !is_skip_meta_key(k) {
+                    internal_count += 1;
+                }
+            } else {
+                user_count += 1;
+            }
+        }
+        let extra_sys = usize::from(has_transition_status) * 4
+            + usize::from(!value.transitioned_objname.is_empty()) * 2
+            + usize::from(transition_version.is_some()) * 2
+            + usize::from(!value.transition_tier.is_empty()) * 2
+            + usize::from(value.checksum.is_some()) * 2;
+        let mut meta_sys = HashMap::with_capacity(internal_count + extra_sys);
+        let mut meta_user = HashMap::with_capacity(user_count);
         for (k, v) in value.metadata {
             if is_internal_key(&k) {
                 if is_skip_meta_key(&k) {
@@ -3865,13 +3899,15 @@ impl MetaDeleteMarker {
         let nanos = self.mod_time.unwrap_or(OffsetDateTime::UNIX_EPOCH).unix_timestamp_nanos();
         rmp::encode::write_sint(wr, nanos as i64)?;
 
-        // MetaSys
+        // MetaSys (sort keys for deterministic xl.meta bytes across heals/restarts)
         rmp::encode::write_str(wr, "MetaSys")?;
         if !include_meta_sys || self.meta_sys.is_empty() {
             rmp::encode::write_map_len(wr, 0)?;
         } else {
             rmp::encode::write_map_len(wr, self.meta_sys.len() as u32)?;
-            for (k, v) in &self.meta_sys {
+            let mut sorted_meta_sys: Vec<(&String, &Vec<u8>)> = self.meta_sys.iter().collect();
+            sorted_meta_sys.sort_unstable_by_key(|(a, _)| *a);
+            for (k, v) in sorted_meta_sys {
                 rmp::encode::write_str(wr, k)?;
                 rmp::encode::write_bin(wr, v)?;
             }
@@ -3946,7 +3982,8 @@ impl MetaDeleteMarker {
     }
 
     pub fn marshal_msg(&self) -> Result<Vec<u8>> {
-        let mut wr = Vec::new();
+        let cap = 64 + self.meta_sys.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>();
+        let mut wr = Vec::with_capacity(cap);
         self.encode_to(&mut wr)?;
         Ok(wr)
     }
@@ -7020,6 +7057,82 @@ mod read_xl_meta_sync_equivalence_tests {
             assert_eq!(buf.len(), 4100);
             let e = assert_equivalent("read_more-eof", &buf, 5018).await.unwrap_err();
             assert_eq!(e, Error::Unexpected, "short read surfaces as Unexpected");
+        }
+    }
+
+    #[test]
+    fn xl_meta_encoding_is_deterministic_across_hash_map_orders() {
+        let version_id = Some(Uuid::from_u128(0x11223344_5566_7788_99aa_bbccddeeff00));
+        let mod_time = Some(OffsetDateTime::from_unix_timestamp(1_735_000_000).unwrap());
+
+        let build_obj = |reverse: bool| {
+            let mut meta_sys = HashMap::new();
+            let mut meta_user = HashMap::new();
+            let sys_entries = [
+                ("x-rustfs-internal-a", b"alpha".to_vec()),
+                ("x-rustfs-internal-z", b"omega".to_vec()),
+                ("x-rustfs-internal-m", b"middle".to_vec()),
+                ("x-rustfs-internal-c", b"charlie".to_vec()),
+            ];
+            let usr_entries = [
+                ("content-type", "application/octet-stream"),
+                ("etag", "0123456789abcdef0123456789abcdef"),
+                ("x-amz-meta-z", "last"),
+                ("x-amz-meta-a", "first"),
+            ];
+            if reverse {
+                for (k, v) in sys_entries.iter().rev() {
+                    meta_sys.insert((*k).to_string(), v.clone());
+                }
+                for (k, v) in usr_entries.iter().rev() {
+                    meta_user.insert((*k).to_string(), (*v).to_string());
+                }
+            } else {
+                for (k, v) in sys_entries {
+                    meta_sys.insert(k.to_string(), v);
+                }
+                for (k, v) in usr_entries {
+                    meta_user.insert(k.to_string(), v.to_string());
+                }
+            }
+            MetaObject {
+                version_id,
+                mod_time,
+                size: 262_144,
+                meta_sys,
+                meta_user,
+                ..Default::default()
+            }
+        };
+
+        let first = build_obj(false).marshal_msg().expect("marshal first");
+        for i in 0..32 {
+            let candidate = build_obj(i % 2 == 1).marshal_msg().expect("marshal candidate");
+            assert_eq!(first, candidate, "xl.meta object bytes must be deterministic on iteration {i}");
+        }
+
+        let build_dm = |reverse: bool| {
+            let mut meta_sys = HashMap::new();
+            let entries = [("k3", b"3".to_vec()), ("k1", b"1".to_vec()), ("k2", b"2".to_vec())];
+            if reverse {
+                for (k, v) in entries.iter().rev() {
+                    meta_sys.insert((*k).to_string(), v.clone());
+                }
+            } else {
+                for (k, v) in entries {
+                    meta_sys.insert(k.to_string(), v);
+                }
+            }
+            MetaDeleteMarker {
+                version_id,
+                mod_time,
+                meta_sys,
+            }
+        };
+        let dm_first = build_dm(false).marshal_msg().expect("marshal dm first");
+        for i in 0..32 {
+            let dm_candidate = build_dm(i % 2 == 1).marshal_msg().expect("marshal dm candidate");
+            assert_eq!(dm_first, dm_candidate, "xl.meta delete marker bytes must be deterministic");
         }
     }
 }

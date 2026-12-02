@@ -58,6 +58,7 @@ mod error;
 pub mod local_export;
 pub mod local_restore;
 mod manifest;
+#[cfg(feature = "vault")]
 pub mod vault_restore;
 
 pub use capability::{AtRestProtection, BackupBackendKind, BackupResponsibility};
@@ -82,6 +83,7 @@ pub use manifest::{
     DigestAlgorithm, LocalKdfDescriptor, LocalKeyDerivation, ReservedSlot, VaultExternalReferences, VaultKvRecordReference,
     VaultTransitReference,
 };
+#[cfg(feature = "vault")]
 pub use vault_restore::{
     VaultRestoreAbortReport, VaultRestoreAbortSkip, VaultRestoreAbortSkipReason, VaultRestoreClient, VaultRestoreMismatch,
     VaultRestoreReport, VaultRestoreRequest, VaultRestoreSequence, VaultRestoreStage, VaultRestoreTarget, abort_vault_restore,

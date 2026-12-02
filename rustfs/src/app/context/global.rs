@@ -35,9 +35,10 @@ use super::interfaces::{
 };
 use crate::app::object_data_cache::ObjectDataCacheAdapter;
 use crate::app::object_traffic_health::ObjectTrafficHealth;
+use arc_swap::ArcSwapOption;
 use rustfs_iam::{federation::FederatedIdentityService, oidc::OidcConfigQuery, store::object::ObjectStore, sys::IamSys};
 use rustfs_kms::KmsServiceManager;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// Application-layer context with explicit dependencies.
 #[derive(Clone)]
@@ -76,6 +77,7 @@ pub struct AppContext {
     object_data_cache: Arc<ObjectDataCacheAdapter>,
     object_traffic_health: Arc<ObjectTrafficHealth>,
     table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache,
+    vector_numeric_proof_cache: Arc<crate::vector::lance::LanceNumericProofCache>,
 }
 
 impl AppContext {
@@ -127,6 +129,7 @@ impl AppContext {
             object_data_cache,
             object_traffic_health: Arc::new(ObjectTrafficHealth::from_env()),
             table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache::default(),
+            vector_numeric_proof_cache: Arc::default(),
         }
     }
 
@@ -138,12 +141,30 @@ impl AppContext {
         Self::new(object_store, Arc::new(IamHandle::new(iam)), Arc::new(KmsHandle::new(kms)))
     }
 
+    /// Return a cloned `AppContext` bound to a live hot-reloaded `ECStore`.
+    ///
+    /// Rebinds the IAM object store handle in place so credential and policy
+    /// lookups observe the new pool topology without restarting the server.
+    pub fn with_swapped_store(&self, object_store: Arc<ECStore>) -> Self {
+        let mut next = self.clone();
+        next.region = object_store.clone();
+        next.object_store = object_store.clone();
+        if next.iam.is_ready() {
+            next.iam.handle().rebind_store(object_store);
+        }
+        next
+    }
+
     pub fn object_store(&self) -> Arc<ECStore> {
         self.object_store.clone()
     }
 
     pub(crate) fn object_traffic_health(&self) -> Arc<ObjectTrafficHealth> {
         Arc::clone(&self.object_traffic_health)
+    }
+
+    pub(crate) fn vector_numeric_proof_cache(&self) -> Arc<crate::vector::lance::LanceNumericProofCache> {
+        self.vector_numeric_proof_cache.clone()
     }
 
     pub(crate) fn table_catalog_registration_cache(&self) -> crate::table_catalog::TableCatalogRegistrationCache {
@@ -359,6 +380,7 @@ impl AppContext {
             object_data_cache: ObjectDataCacheAdapter::disabled_arc(),
             object_traffic_health: Arc::new(ObjectTrafficHealth::from_env()),
             table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache::default(),
+            vector_numeric_proof_cache: Arc::default(),
         }
     }
 
@@ -406,7 +428,7 @@ impl AppContext {
     }
 }
 
-static APP_CONTEXT_SINGLETON: OnceLock<Arc<AppContext>> = OnceLock::new();
+static APP_CONTEXT_SINGLETON: ArcSwapOption<AppContext> = ArcSwapOption::const_empty();
 
 /// Initialize global application context once and return the canonical instance.
 pub fn init_global_app_context(context: AppContext) -> Arc<AppContext> {
@@ -420,18 +442,26 @@ pub fn init_global_app_context(context: AppContext) -> Arc<AppContext> {
 /// own [`ServerContextSlot`](super::server_slot::ServerContextSlot); it also
 /// calls this so the *first* server's context becomes the ambient default that
 /// legacy free-function readers resolve. Later servers publish too, but the
-/// `OnceLock` keeps the first — their own slot already carries their context,
-/// so their request path stays isolated regardless.
+/// initial publication keeps the first — their own slot already carries their
+/// context, so their request path stays isolated regardless.
 pub fn publish_global_app_context(context: Arc<AppContext>) -> Arc<AppContext> {
-    let canonical = APP_CONTEXT_SINGLETON.get_or_init(|| context).clone();
-    let resolver_context = canonical.clone();
-    let _ = set_object_store_resolver(Arc::new(move || Some(resolver_context.object_store())));
+    let previous = APP_CONTEXT_SINGLETON.compare_and_swap(&None::<Arc<AppContext>>, Some(Arc::clone(&context)));
+    let canonical = previous.clone().unwrap_or(context);
+    let _ = set_object_store_resolver(Arc::new(|| APP_CONTEXT_SINGLETON.load_full().map(|ctx| ctx.object_store())));
     canonical
+}
+
+/// Atomically replace the process-global application context during a live
+/// zero-downtime topology hot-reload.
+pub fn replace_global_app_context(context: Arc<AppContext>) -> Option<Arc<AppContext>> {
+    let previous = APP_CONTEXT_SINGLETON.swap(Some(context));
+    let _ = set_object_store_resolver(Arc::new(|| APP_CONTEXT_SINGLETON.load_full().map(|ctx| ctx.object_store())));
+    previous
 }
 
 /// Get global application context if it has been initialized.
 pub fn get_global_app_context() -> Option<Arc<AppContext>> {
-    APP_CONTEXT_SINGLETON.get().cloned()
+    APP_CONTEXT_SINGLETON.load_full()
 }
 
 /// Test-only: initialize IAM around the given store, build a

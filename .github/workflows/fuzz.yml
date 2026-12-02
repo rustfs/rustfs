@@ -184,7 +184,7 @@ jobs:
       needs.select-targets.outputs.has_targets == 'true'
     # Self-hosted runner required: nightly libFuzzer builds exceed hosted disk budget.
     runs-on: sm-standard-4
-    # A cold build links seven instrumented binaries, about 13 minutes each.
+    # The full target set shares one instrumented dependency build.
     timeout-minutes: 120
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -211,6 +211,8 @@ jobs:
 
       - name: Build selected fuzz targets
         env:
+          # Keep memory-intensive instrumented rustc processes from crowding out the runner.
+          CARGO_BUILD_JOBS: "2"
           FUZZ_TARGET: ${{ needs.select-targets.outputs.targets_csv }}
         run: BUILD_ONLY=1 ./scripts/fuzz/run.sh
 
@@ -221,9 +223,9 @@ jobs:
           binary_root="fuzz/prebuilt/${CARGO_BUILD_TARGET}/release"
           mkdir -p "${binary_root}"
           # Keep this list in sync with fuzz/Cargo.toml, scripts/fuzz/run.sh,
-          # scripts/fuzz/select_targets.py, and the nightly matrix below (all 7
+          # scripts/fuzz/select_targets.py, and the nightly matrix below (all 13
           # buildable bins). The *_storage_api.rs files are `mod` submodules.
-          for target in archive_extract bucket_validation local_metadata notify_xml path_containment policy_ingress sigv4_request; do
+          for target in archive_extract bucket_validation fuzz_bitrot_framing fuzz_filemeta_decode fuzz_iam_policy_eval fuzz_kms_envelope fuzz_s3_select_sql fuzz_s3_sigv4_and_xml local_metadata notify_xml path_containment policy_ingress sigv4_request; do
             case ",${SELECTED_TARGETS_CSV}," in
               *",${target},"*)
                 install -Dm755 "fuzz/target/${CARGO_BUILD_TARGET}/release/${target}" "${binary_root}/${target}"
@@ -253,8 +255,8 @@ jobs:
         (github.event_name == 'workflow_dispatch' &&
           (github.event.inputs.profile == 'smoke' || github.event.inputs.profile == 'both'))
       )
-    # Runs prebuilt binary on matching self-hosted runner architecture.
-    runs-on: sm-standard-4
+    # Runs only the downloaded prebuilt binary on matching Ubuntu 24.04 x86_64; needs no Cargo cache or self-hosted disk.
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -312,8 +314,8 @@ jobs:
       needs.select-targets.outputs.run_mutants == 'true'
     # Self-hosted runner required: builds rustfs + rustfs-notify test targets.
     runs-on: sm-standard-4
-    # Allow for the baseline and the isolated rebuilds, each with its own compile deadline.
-    timeout-minutes: 150
+    # Allow for three rustfs builds, two notify builds, runner setup and test execution.
+    timeout-minutes: 270
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
     steps:
@@ -352,7 +354,7 @@ jobs:
           retention-days: 7
 
   # ──────────────────────────────────────────────────────────────
-  # Phase 2 (Nightly): Run all 7 targets in parallel via matrix.
+  # Phase 2 (Nightly): Run all 13 targets in parallel via matrix.
   # ──────────────────────────────────────────────────────────────
   nightly-fuzz-corpus:
     name: "Nightly / ${{ matrix.target }}"
@@ -362,13 +364,13 @@ jobs:
       inputs.mode == '' && (github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' &&
         (github.event.inputs.profile == 'nightly' || github.event.inputs.profile == 'both')))
-    # Runs prebuilt binary on matching self-hosted runner architecture.
-    runs-on: sm-standard-4
+    # Runs only the downloaded prebuilt binary on matching Ubuntu 24.04 x86_64; needs no Cargo cache or self-hosted disk.
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        target: [archive_extract, bucket_validation, local_metadata, notify_xml, path_containment, policy_ingress, sigv4_request]
+        target: [archive_extract, bucket_validation, fuzz_bitrot_framing, fuzz_filemeta_decode, fuzz_iam_policy_eval, fuzz_kms_envelope, fuzz_s3_select_sql, fuzz_s3_sigv4_and_xml, local_metadata, notify_xml, path_containment, policy_ingress, sigv4_request]
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu

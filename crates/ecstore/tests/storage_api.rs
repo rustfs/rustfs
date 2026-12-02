@@ -103,3 +103,20 @@ pub(crate) mod local_drive_retirement {
     pub(crate) use super::{DiskAPI, DiskOption, Endpoint, new_disk};
     pub(crate) use rustfs_ecstore::api::disk::Disk;
 }
+
+#[cfg(feature = "dst")]
+pub(crate) mod dst_production_ecstore {
+    pub(crate) use super::storage_contracts::{
+        BucketOperations, CompletePart, HealOperations, MakeBucketOptions, MultipartOperations, ObjectIO, ObjectOperations,
+    };
+    pub(crate) use super::{DiskAPI, Error, ObjectOptions, PutObjReader, STORAGE_FORMAT_FILE};
+    pub(crate) use rustfs_ecstore::api::{
+        disk::ReadOptions,
+        dst::{
+            CHECK_PART_FILE_CORRUPT, CHECK_PART_SUCCESS, CrashPoint, CrashSemantics, DiskIo as SimDiskIoTrait, DstSimSetFixture,
+            HealOpts, HealScanMode, RngSource, SimRng, dst_object_options, load_format_erasure, make_dst_sim_set_disks,
+        },
+        error::{Result as EcstoreResult, is_err_object_not_found},
+        object::BLOCK_SIZE_V2,
+    };
+}

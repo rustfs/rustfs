@@ -264,24 +264,21 @@ impl SetDisks {
     }
 
     pub(super) fn get_upload_id_dir(bucket: &str, object: &str, upload_id: &str) -> String {
-        let upload_uuid = base64_simd::URL_SAFE_NO_PAD
-            .decode_to_vec(upload_id.as_bytes())
-            .and_then(|v| {
-                String::from_utf8(v).map_or_else(
-                    |_| Ok(upload_id.to_owned()),
-                    |v| {
-                        let parts: Vec<_> = v.splitn(2, '.').collect();
-                        if parts.len() == 2 {
-                            Ok(parts[1].to_string())
-                        } else {
-                            Ok(upload_id.to_string())
-                        }
-                    },
-                )
-            })
-            .unwrap_or_default();
+        let decoded = base64_simd::URL_SAFE_NO_PAD.decode_to_vec(upload_id.as_bytes());
+        let upload_uuid = match decoded.as_deref() {
+            Ok(bytes) => match std::str::from_utf8(bytes) {
+                Ok(s) => s.split_once('.').map_or(upload_id, |(_, rhs)| rhs),
+                Err(_) => upload_id,
+            },
+            Err(_) => "",
+        };
 
-        format!("{}/{}", Self::get_multipart_sha_dir(bucket, object), upload_uuid)
+        let sha_dir = Self::get_multipart_sha_dir(bucket, object);
+        let mut out = String::with_capacity(sha_dir.len() + 1 + upload_uuid.len());
+        out.push_str(&sha_dir);
+        out.push('/');
+        out.push_str(upload_uuid);
+        out
     }
 
     pub(super) fn get_multipart_upload_dir(bucket: &str, object: &str, upload_id: &str, data_movement: bool) -> String {
@@ -294,9 +291,10 @@ impl SetDisks {
     }
 
     pub(super) fn get_multipart_sha_dir(bucket: &str, object: &str) -> String {
-        let path = format!("{bucket}/{object}");
         let mut hasher = Sha256::new();
-        hasher.update(path);
+        hasher.update(bucket.as_bytes());
+        hasher.update(b"/");
+        hasher.update(object.as_bytes());
         hex(hasher.finalize())
     }
 

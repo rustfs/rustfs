@@ -16,6 +16,27 @@
 //!
 //! This module provides metrics recording for I/O scheduler operations.
 
+use std::borrow::Cow;
+
+#[inline]
+fn static_or_owned_label(label: &str) -> Cow<'static, str> {
+    match label {
+        "low" => Cow::Borrowed("low"),
+        "medium" => Cow::Borrowed("medium"),
+        "high" => Cow::Borrowed("high"),
+        "normal" => Cow::Borrowed("normal"),
+        "critical" => Cow::Borrowed("critical"),
+        "sequential" => Cow::Borrowed("sequential"),
+        "random" => Cow::Borrowed("random"),
+        "mixed" => Cow::Borrowed("mixed"),
+        "unknown" => Cow::Borrowed("unknown"),
+        "enqueue" => Cow::Borrowed("enqueue"),
+        "dequeue" => Cow::Borrowed("dequeue"),
+        "concurrency" => Cow::Borrowed("concurrency"),
+        other => Cow::Owned(other.to_string()),
+    }
+}
+
 /// Record I/O scheduler decision.
 ///
 /// # Arguments
@@ -29,8 +50,8 @@ pub fn record_io_scheduler_decision(buffer_size: usize, load_level: &str, strate
 
     counter!("rustfs_io_scheduler_decisions").increment(1);
     gauge!("rustfs_io_scheduler_buffer_size").set(buffer_size as f64);
-    counter!("rustfs_io_scheduler_load", "level" => load_level.to_string()).increment(1);
-    counter!("rustfs_io_scheduler_strategy", "type" => strategy.to_string()).increment(1);
+    counter!("rustfs_io_scheduler_load", "level" => static_or_owned_label(load_level)).increment(1);
+    counter!("rustfs_io_scheduler_strategy", "type" => static_or_owned_label(strategy)).increment(1);
     histogram!("rustfs_io_scheduler_buffer_size_histogram").record(buffer_size as f64);
 }
 
@@ -45,7 +66,7 @@ pub fn record_io_priority_decision(priority: &str, size: usize) {
     use metrics::{counter, histogram};
 
     counter!("rustfs_io_priority_decisions").increment(1);
-    counter!("rustfs_io_priority_by_level", "priority" => priority.to_string()).increment(1);
+    counter!("rustfs_io_priority_by_level", "priority" => static_or_owned_label(priority)).increment(1);
     histogram!("rustfs_io_priority_request_size").record(size as f64);
 }
 
@@ -58,7 +79,12 @@ pub fn record_io_priority_decision(priority: &str, size: usize) {
 #[inline(always)]
 pub fn record_load_level_change(from: &str, to: &str) {
     use metrics::counter;
-    counter!("rustfs_io_load_changes", "from" => from.to_string(), "to" => to.to_string()).increment(1);
+    counter!(
+        "rustfs_io_load_changes",
+        "from" => static_or_owned_label(from),
+        "to" => static_or_owned_label(to)
+    )
+    .increment(1);
 }
 
 /// Record bandwidth observation.
@@ -83,7 +109,7 @@ pub fn record_bandwidth_observation(bps: u64) {
 #[inline(always)]
 pub fn record_buffer_size_adjustment(original: usize, adjusted: usize, reason: &str) {
     use metrics::{counter, gauge};
-    counter!("rustfs_io_buffer_adjustments", "reason" => reason.to_string()).increment(1);
+    counter!("rustfs_io_buffer_adjustments", "reason" => static_or_owned_label(reason)).increment(1);
     gauge!("rustfs_io_buffer_original").set(original as f64);
     gauge!("rustfs_io_buffer_adjusted").set(adjusted as f64);
 }
@@ -98,8 +124,14 @@ pub fn record_buffer_size_adjustment(original: usize, adjusted: usize, reason: &
 #[inline(always)]
 pub fn record_queue_operation(operation: &str, priority: &str, queue_size: usize) {
     use metrics::{counter, gauge};
-    counter!("rustfs_io_queue_operations", "operation" => operation.to_string(), "priority" => priority.to_string()).increment(1);
-    gauge!("rustfs_io_queue_size", "priority" => priority.to_string()).set(queue_size as f64);
+    let priority_label = static_or_owned_label(priority);
+    counter!(
+        "rustfs_io_queue_operations",
+        "operation" => static_or_owned_label(operation),
+        "priority" => priority_label.clone()
+    )
+    .increment(1);
+    gauge!("rustfs_io_queue_size", "priority" => priority_label).set(queue_size as f64);
 }
 
 /// Record starvation event.
@@ -110,7 +142,7 @@ pub fn record_queue_operation(operation: &str, priority: &str, queue_size: usize
 #[inline(always)]
 pub fn record_starvation_event(priority: &str) {
     use metrics::counter;
-    counter!("rustfs_io_starvation_events", "priority" => priority.to_string()).increment(1);
+    counter!("rustfs_io_starvation_events", "priority" => static_or_owned_label(priority)).increment(1);
 }
 
 /// I/O scheduler statistics.

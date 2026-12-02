@@ -370,14 +370,13 @@ impl Checksum {
         let mut want_parts = 0;
         let value_string;
 
-        // Handle multipart format (value-parts)
-        if value.contains('-') {
-            let parts: Vec<&str> = value.split('-').collect();
-            if parts.len() != 2 {
+        // Handle multipart format (value-parts) without allocating a split Vec
+        if let Some((part_value, part_count)) = value.split_once('-') {
+            if part_count.contains('-') {
                 return None;
             }
-            value_string = parts[0].to_string();
-            want_parts = parts[1].parse().ok()?;
+            value_string = part_value.to_string();
+            want_parts = part_count.parse().ok()?;
             checksum_type = ChecksumType(checksum_type.0 | ChecksumType::MULTIPART.0);
         } else {
             value_string = value.to_string();
@@ -457,22 +456,23 @@ impl Checksum {
 
     /// Append checksum to byte buffer
     pub fn append_to(&self, mut buffer: Vec<u8>, parts: &[u8]) -> Vec<u8> {
-        // Encode checksum type as varint
-        let mut type_bytes = Vec::new();
-        encode_varint(&mut type_bytes, self.checksum_type.0 as u64);
-        buffer.extend_from_slice(&type_bytes);
+        let raw_len = self.checksum_type.raw_byte_len();
+        let parts_to_append =
+            if self.checksum_type.is(ChecksumType::MULTIPART) && self.checksum_type.is(ChecksumType::INCLUDES_MULTIPART) {
+                parts
+            } else {
+                &[]
+            };
+        buffer.reserve(10 + raw_len + 10 + parts_to_append.len());
 
-        // Remove trailing flag when serializing
-        let crc = self.raw.clone();
-        if self.checksum_type.trailing() {
-            // When serializing, we don't care if it was trailing
-        }
+        // Encode checksum type as varint directly into buffer
+        encode_varint(&mut buffer, self.checksum_type.0 as u64);
 
-        if crc.len() != self.checksum_type.raw_byte_len() {
+        if self.raw.len() != raw_len {
             return buffer;
         }
 
-        buffer.extend_from_slice(&crc);
+        buffer.extend_from_slice(&self.raw);
 
         if self.checksum_type.is(ChecksumType::MULTIPART) {
             let mut checksums = 0;
@@ -481,22 +481,13 @@ impl Checksum {
             }
 
             // Ensure we don't divide by 0
-            let raw_len = self.checksum_type.raw_byte_len();
             if raw_len == 0 || !parts.len().is_multiple_of(raw_len) {
                 checksums = 0;
             } else if !parts.is_empty() {
                 checksums = (parts.len() / raw_len) as i32;
             }
 
-            let parts_to_append = if self.checksum_type.is(ChecksumType::INCLUDES_MULTIPART) {
-                parts
-            } else {
-                &[]
-            };
-
-            let mut checksums_bytes = Vec::new();
-            encode_varint(&mut checksums_bytes, checksums as u64);
-            buffer.extend_from_slice(&checksums_bytes);
+            encode_varint(&mut buffer, checksums as u64);
 
             if !parts_to_append.is_empty() {
                 buffer.extend_from_slice(parts_to_append);
@@ -590,15 +581,18 @@ impl Checksum {
 
 /// Get content checksum from headers
 pub fn get_content_checksum(headers: &HeaderMap) -> Result<Option<Checksum>, std::io::Error> {
+    if headers.is_empty() {
+        return Ok(None);
+    }
+
     // Check for trailing checksums
     if let Some(trailer_header) = headers.get("x-amz-trailer") {
         let mut result = None;
         let trailer_str = trailer_header
             .to_str()
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid header value"))?;
-        let trailing_headers: Vec<&str> = trailer_str.split(',').map(|s| s.trim()).collect();
 
-        for header in trailing_headers {
+        for header in trailer_str.split(',').map(str::trim) {
             let mut duplicates = false;
             for &checksum_type in BASE_CHECKSUM_TYPES {
                 if let Some(key) = checksum_type.key()
@@ -651,12 +645,12 @@ pub fn get_content_checksum(headers: &HeaderMap) -> Result<Option<Checksum>, std
         ));
     }
 
-    let checksum = Checksum::new_with_type(checksum_type, &value);
+    let checksum = Checksum::new_with_type(checksum_type, value);
     if checksum.is_none() && !value.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             crate::errors::ChecksumMismatch {
-                want: value,
+                want: value.to_string(),
                 got: "invalid checksum value".to_string(),
             },
         ));
@@ -664,19 +658,17 @@ pub fn get_content_checksum(headers: &HeaderMap) -> Result<Option<Checksum>, std
     Ok(checksum)
 }
 
-/// Get content checksum type and value directly from headers
-fn get_content_checksum_direct(headers: &HeaderMap) -> (ChecksumType, String) {
+/// Get content checksum type and value directly from headers without allocating an intermediate String
+fn get_content_checksum_direct(headers: &HeaderMap) -> (ChecksumType, &str) {
     let mut checksum_type = ChecksumType::NONE;
 
     if let Some(alg) = headers.get("x-amz-checksum-algorithm").and_then(|v| v.to_str().ok()) {
-        checksum_type = ChecksumType::from_string_with_obj_type(
-            alg,
-            headers.get("x-amz-checksum-type").and_then(|s| s.to_str().ok()).unwrap_or(""),
-        );
+        let obj_type = headers.get("x-amz-checksum-type").and_then(|s| s.to_str().ok()).unwrap_or("");
+        checksum_type = ChecksumType::from_string_with_obj_type(alg, obj_type);
 
-        if headers.get("x-amz-checksum-type").and_then(|v| v.to_str().ok()) == Some("FULL_OBJECT") {
+        if obj_type == "FULL_OBJECT" {
             if !checksum_type.can_merge() {
-                return (ChecksumType::INVALID, String::new());
+                return (ChecksumType::INVALID, "");
             }
             checksum_type = ChecksumType(checksum_type.0 | ChecksumType::FULL_OBJECT.0);
         }
@@ -685,12 +677,12 @@ fn get_content_checksum_direct(headers: &HeaderMap) -> (ChecksumType, String) {
             && let Some(key) = checksum_type.key()
         {
             return if let Some(value) = headers.get(key).and_then(|v| v.to_str().ok()) {
-                (checksum_type, value.to_string())
+                (checksum_type, value)
             } else {
-                (ChecksumType::NONE, String::new())
+                (ChecksumType::NONE, "")
             };
         }
-        return (checksum_type, String::new());
+        return (checksum_type, "");
     }
 
     // Check individual checksum headers
@@ -698,23 +690,19 @@ fn get_content_checksum_direct(headers: &HeaderMap) -> (ChecksumType, String) {
         if let Some(key) = ct.key()
             && let Some(value) = headers.get(key).and_then(|v| v.to_str().ok())
         {
-            // If already set, invalid
-            if checksum_type != ChecksumType::NONE {
-                return (ChecksumType::INVALID, String::new());
-            }
             checksum_type = ct;
 
             if headers.get("x-amz-checksum-type").and_then(|v| v.to_str().ok()) == Some("FULL_OBJECT") {
                 if !checksum_type.can_merge() {
-                    return (ChecksumType::INVALID, String::new());
+                    return (ChecksumType::INVALID, "");
                 }
                 checksum_type = ChecksumType(checksum_type.0 | ChecksumType::FULL_OBJECT.0);
             }
-            return (checksum_type, value.to_string());
+            return (checksum_type, value);
         }
     }
 
-    (checksum_type, String::new())
+    (checksum_type, "")
 }
 
 /// Trait for checksum hashers

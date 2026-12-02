@@ -240,15 +240,42 @@ impl Sets {
         parity_count: usize,
         instance_ctx: Arc<InstanceContext>,
     ) -> Result<Arc<Self>> {
+        Self::new_with_staged_resources(disks, endpoints, fm, pool_idx, parity_count, instance_ctx, None, None, None, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn new_with_staged_resources(
+        disks: Vec<Option<DiskStore>>,
+        endpoints: &PoolEndpoints,
+        fm: &FormatV3,
+        pool_idx: usize,
+        parity_count: usize,
+        instance_ctx: Arc<InstanceContext>,
+        staged_is_dist_erasure: Option<bool>,
+        staged_local_set_drives: Option<&[Vec<Option<DiskStore>>]>,
+        staged_lock_registry: Option<&runtime_sources::LockRegistry>,
+        staged_local_node_name: Option<String>,
+    ) -> Result<Arc<Self>> {
         let set_count = fm.erasure.sets.len();
         let set_drive_count = fm.erasure.sets[0].len();
 
         let mut disk_set = Vec::with_capacity(set_count);
 
-        let pool_lockers = runtime_sources::lock_registry()
-            .as_ref()
-            .map(|registry| registry.clients_for_endpoints(endpoints.endpoints.as_ref()))
-            .unwrap_or_default();
+        let pool_lockers = match staged_lock_registry {
+            Some(registry) => registry.clients_for_endpoints(endpoints.endpoints.as_ref()),
+            None => runtime_sources::lock_registry()
+                .as_ref()
+                .map(|registry| registry.clients_for_endpoints(endpoints.endpoints.as_ref()))
+                .unwrap_or_default(),
+        };
+        let is_dist = match staged_is_dist_erasure {
+            Some(flag) => flag,
+            None => instance_ctx.is_dist_erasure().await,
+        };
+        let resolved_node_name = match staged_local_node_name {
+            Some(name) => name,
+            None => runtime_sources::local_node_name().await,
+        };
 
         for i in 0..set_count {
             let mut set_drive = Vec::with_capacity(set_drive_count);
@@ -265,8 +292,12 @@ impl Sets {
                     continue;
                 };
 
-                if disk.is_local() && instance_ctx.is_dist_erasure().await {
-                    let Some(local_disk) = runtime_sources::local_disk_set_drive(&instance_ctx, pool_idx, i, j).await else {
+                if disk.is_local() && is_dist {
+                    let local_disk_opt = match staged_local_set_drives {
+                        Some(pool_sets) => pool_sets.get(i).and_then(|s| s.get(j)).cloned().flatten(),
+                        None => runtime_sources::local_disk_set_drive(&instance_ctx, pool_idx, i, j).await,
+                    };
+                    let Some(local_disk) = local_disk_opt else {
                         warn!("sets new set_drive {}-{} local_disk is none", i, j);
                         set_drive.push(None);
                         continue;
@@ -306,7 +337,7 @@ impl Sets {
                 .unwrap_or_else(|| pool_lockers.clone());
 
             let set_disks = SetDisks::new_with_instance_ctx(
-                runtime_sources::local_node_name().await,
+                resolved_node_name.clone(),
                 Arc::new(RwLock::new(set_drive)),
                 set_drive_count,
                 parity_count,
@@ -354,6 +385,14 @@ impl Sets {
     #[allow(dead_code)] // Consumed starting Slice 3 (lock-namespace isolation).
     pub(crate) fn instance_ctx(&self) -> &Arc<InstanceContext> {
         &self.ctx
+    }
+
+    /// Signal the background endpoint reconnect monitor to stop immediately
+    /// when a store generation is retired during hot-reload or aborted staging.
+    pub fn stop_endpoint_monitor(&self) {
+        if let Some(exit_signal) = &self.exit_signal {
+            let _ = exit_signal.send(());
+        }
     }
 
     /// Stop endpoint reconnection and wait for any in-flight pass before a test owns disk probes.
@@ -684,6 +723,18 @@ impl Sets {
             .await
     }
 
+    pub(crate) async fn prepare_get_object_reader_metadata_for_range(
+        &self,
+        bucket: &str,
+        object: &str,
+        range: &Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+    ) -> Result<PreparedGetObjectMetadata> {
+        self.get_disks_by_key(object)
+            .prepare_get_object_reader_metadata(bucket, object, range, opts)
+            .await
+    }
+
     pub(crate) async fn get_object_reader_with_prepared_metadata(
         &self,
         bucket: &str,
@@ -730,7 +781,7 @@ impl Sets {
 impl BucketOperations for Sets {
     type Error = Error;
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
         for set in &self.disk_set {
             set.make_bucket(bucket, opts).await?;
@@ -738,7 +789,7 @@ impl BucketOperations for Sets {
 
         Ok(())
     }
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_bucket_info(&self, bucket: &str, opts: &BucketOptions) -> Result<BucketInfo> {
         let mut first_err = None;
         for set in &self.disk_set {
@@ -752,7 +803,7 @@ impl BucketOperations for Sets {
         Err(first_err.unwrap_or_else(|| StorageError::BucketNotFound(bucket.to_string())))
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn list_bucket(&self, opts: &BucketOptions) -> Result<Vec<BucketInfo>> {
         let mut buckets = HashMap::new();
         let mut first_err = None;
@@ -780,7 +831,7 @@ impl BucketOperations for Sets {
         Ok(buckets)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn delete_bucket(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
         for set in &self.disk_set {
             set.delete_bucket(bucket, opts).await?;
@@ -834,7 +885,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn copy_object(
         &self,
         src_bucket: &str,
@@ -912,14 +963,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
         ))
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn delete_object_version(&self, bucket: &str, object: &str, fi: &FileInfo, force_del_marker: bool) -> Result<()> {
         self.get_disks_by_key(object)
             .delete_object_version(bucket, object, fi, force_del_marker)
             .await
     }
 
-    #[tracing::instrument(skip(self, opts))]
+    #[tracing::instrument(level = "trace", skip(self, opts))]
     async fn delete_object(&self, bucket: &str, object: &str, opts: ObjectOptions) -> Result<ObjectInfo> {
         if opts.delete_prefix && !opts.delete_prefix_object {
             self.delete_prefix(bucket, object, &opts).await?;
@@ -929,7 +980,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
         self.get_disks_by_key(object).delete_object(bucket, object, opts).await
     }
 
-    #[tracing::instrument(skip(self, objects, opts))]
+    #[tracing::instrument(level = "trace", skip(self, objects, opts))]
     async fn delete_objects(
         &self,
         bucket: &str,
@@ -940,12 +991,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
         (deleted, errors)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn put_object_metadata(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         self.get_disks_by_key(object).put_object_metadata(bucket, object, opts).await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<String> {
         self.get_disks_by_key(object).get_object_tags(bucket, object, opts).await
     }
@@ -957,22 +1008,22 @@ impl crate::storage_api_contracts::object::ObjectOperations for Sets {
             .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn delete_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         self.get_disks_by_key(object).delete_object_tags(bucket, object, opts).await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn add_partial(&self, bucket: &str, object: &str, version_id: &str) -> Result<()> {
         self.get_disks_by_key(object).add_partial(bucket, object, version_id).await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn transition_object(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<()> {
         self.get_disks_by_key(object).transition_object(bucket, object, opts).await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn restore_transitioned_object(self: Arc<Self>, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<()> {
         self.get_disks_by_key(object)
             .restore_transitioned_object(bucket, object, opts)
@@ -993,7 +1044,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
     type MultipartInfo = MultipartInfo;
     type ListPartsInfo = ListPartsInfo;
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn list_multipart_uploads(
         &self,
         bucket: &str,
@@ -1061,12 +1112,12 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
             delimiter,
         })
     }
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn new_multipart_upload(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<MultipartUploadResult> {
         self.get_disks_by_key(object).new_multipart_upload(bucket, object, opts).await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn copy_object_part(
         &self,
         _src_bucket: &str,
@@ -1084,7 +1135,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
         Err(StorageError::NotImplemented)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn put_object_part(
         &self,
         bucket: &str,
@@ -1099,7 +1150,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
             .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_multipart_info(
         &self,
         bucket: &str,
@@ -1126,14 +1177,14 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for Sets {
             .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn abort_multipart_upload(&self, bucket: &str, object: &str, upload_id: &str, opts: &ObjectOptions) -> Result<()> {
         self.get_disks_by_key(object)
             .abort_multipart_upload(bucket, object, upload_id, opts)
             .await
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn complete_multipart_upload(
         self: Arc<Self>,
         bucket: &str,
@@ -1322,7 +1373,7 @@ impl crate::storage_api_contracts::heal::HealOperations for Sets {
             .heal_object(bucket, object, version_id, opts)
             .await
     }
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     async fn get_pool_and_set(&self, id: &str) -> Result<(Option<usize>, Option<usize>, Option<usize>)> {
         for (set_idx, set) in self.format.erasure.sets.iter().enumerate() {
             for (disk_idx, disk_id) in set.iter().enumerate() {

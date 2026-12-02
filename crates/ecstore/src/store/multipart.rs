@@ -33,12 +33,33 @@ impl crate::storage_api_contracts::multipart::MultipartUploadInspection for ECSt
         let (_, lifecycle_guard) = self
             .guard_multipart_bucket_incarnation(bucket, &ObjectOptions::default())
             .await?;
+        self.ensure_no_multipart_uploads_on_sets(bucket).await?;
+        ensure_multipart_bucket_lifecycle_guard_held(lifecycle_guard.as_ref(), bucket, "")
+    }
+}
+
+impl ECStore {
+    async fn ensure_no_multipart_uploads_on_sets(&self, bucket: &str) -> Result<()> {
         for pool in &self.pools {
             for set in &pool.disk_set {
                 set.ensure_no_multipart_uploads(bucket).await?;
             }
         }
-        ensure_multipart_bucket_lifecycle_guard_held(lifecycle_guard.as_ref(), bucket, "")
+        Ok(())
+    }
+
+    pub(super) async fn ensure_no_multipart_uploads_under_lifecycle(
+        &self,
+        bucket: &str,
+        lifecycle: &rustfs_lock::NamespaceLockGuard,
+    ) -> Result<()> {
+        super::bucket::await_bucket_namespace_operation(
+            Some(lifecycle),
+            bucket,
+            "managed bucket multipart inspection",
+            self.ensure_no_multipart_uploads_on_sets(bucket),
+        )
+        .await
     }
 }
 
@@ -536,7 +557,7 @@ impl ECStore {
             .map_err(|err| map_multipart_namespace_lock_error(bucket, object, "read", err))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_list_object_parts(
         &self,
         bucket: &str,
@@ -579,7 +600,7 @@ impl ECStore {
         Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_list_multipart_uploads(
         &self,
         bucket: &str,
@@ -659,7 +680,7 @@ impl ECStore {
         })
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_new_multipart_upload(
         &self,
         bucket: &str,
@@ -784,7 +805,7 @@ impl ECStore {
         Ok((res, idx, expected_bucket_incarnation_id))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_copy_object_part(
         &self,
@@ -807,7 +828,7 @@ impl ECStore {
         Err(StorageError::NotImplemented)
     }
 
-    #[instrument(skip(self, data))]
+    #[instrument(level = "trace", skip(self, data))]
     #[hotpath::measure(impl_type = "ECStore")]
     pub(super) async fn handle_put_object_part(
         &self,
@@ -969,7 +990,7 @@ impl ECStore {
         Ok(None)
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_get_multipart_info(
         &self,
         bucket: &str,
@@ -1004,7 +1025,7 @@ impl ECStore {
         Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_abort_multipart_upload(
         &self,
         bucket: &str,
@@ -1348,7 +1369,7 @@ impl ECStore {
         crate::set_disk::SetDisks::evaluate_write_precondition(oi, &http_preconditions, bucket, object, opts)
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_complete_multipart_upload(
         self: Arc<Self>,
         bucket: &str,

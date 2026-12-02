@@ -34,7 +34,7 @@ NIGHTLY_JOBS = ("connect-feature-boundaries", "fips-provider", "uring-integratio
 # against this revision's expected job contract. The workflow refuses a plan
 # that does not carry the current marker and falls back to the full matrix, so
 # a base planner predating the contract cannot authorize a narrower selection.
-PLAN_CONTRACT = "11"
+PLAN_CONTRACT = "12"
 # These jobs still exercise the server and its black-box harness when only E2E
 # Rust sources change. Production code, manifests and shared test configuration
 # always select the full matrix. No production package depends on e2e_test.
@@ -159,19 +159,20 @@ def dependency_tables(document: dict):
                 yield from dependency_tables(target)
 
 
-def cargo_graph(root: Path, revision: str) -> tuple[dict[str, str], dict[str, set[str]]]:
+def cargo_graph(root: Path, revision: str) -> tuple[dict[str, str], dict[str, set[str]], set[str]]:
     """Read Cargo inputs without resolving the network or executing candidate code.
 
     All dependency kinds and target predicates are unioned. This intentionally
     over-selects optional/target dependencies instead of guessing active cfgs.
+    Excluded path dependencies inform change propagation but are not build targets.
     """
     workspace = tomllib.loads(git_file(root, revision, "Cargo.toml"))
     files = set(git(root, "ls-tree", "-r", "--name-only", "-z", revision).rstrip("\0").split("\0"))
     manifests = {path for path in files if path.endswith("/Cargo.toml")}
     members = workspace.get("workspace", {}).get("members", [])
-    excluded = workspace.get("workspace", {}).get("exclude", [])
-    selected = {path for path in manifests if any(fnmatch.fnmatchcase(path[:-11], member) for member in members)
-                and not any(fnmatch.fnmatchcase(path[:-11], pattern) for pattern in excluded)}
+    exclude_patterns = workspace.get("workspace", {}).get("exclude", [])
+    excluded = {path for path in manifests if any(fnmatch.fnmatchcase(path[:-11], pattern) for pattern in exclude_patterns)}
+    selected = {path for path in manifests - excluded if any(fnmatch.fnmatchcase(path[:-11], member) for member in members)}
     if "package" in workspace:
         selected.add("Cargo.toml")
     if not selected:
@@ -222,7 +223,7 @@ def cargo_graph(root: Path, revision: str) -> tuple[dict[str, str], dict[str, se
                     dependency_name = dependency.get("package", alias) if isinstance(dependency, dict) else alias
                     if dependency_name in packages:
                         graph[name].add(dependency_name)
-    return packages, graph
+    return packages, graph, {name for manifest, (name, _) in documents.items() if manifest not in excluded}
 
 
 def closure(seeds: set[str], graph: dict[str, set[str]], reverse: bool = False) -> set[str]:
@@ -303,8 +304,9 @@ def select_plan(event: str, base: str, head: str, ref: str, root: Path, action: 
     tree = git(root, "rev-parse", f"{head}^{{tree}}").strip()
     if not SHA.fullmatch(tree):
         raise ValueError("candidate tree cannot be resolved")
-    head_packages, head_graph = cargo_graph(root, head)
-    all_packages = sorted(set(head_packages) - {"e2e_test"})
+    head_packages, head_graph, head_members = cargo_graph(root, head)
+    build_packages = head_members - {"e2e_test"}
+    all_packages = sorted(build_packages)
     if not all_packages:
         raise ValueError("candidate has no workspace validation packages")
     policy_revision = base if event == "pull_request" and SHA.fullmatch(base) else head
@@ -313,7 +315,7 @@ def select_plan(event: str, base: str, head: str, ref: str, root: Path, action: 
     full = event != "pull_request"
     try:
         policy = read_policy(root, policy_revision)
-        base_packages, base_graph = cargo_graph(root, base) if SHA.fullmatch(base) else (head_packages, head_graph)
+        base_packages, base_graph, _ = cargo_graph(root, base) if SHA.fullmatch(base) else (head_packages, head_graph, head_members)
         if event == "pull_request":
             if not SHA.fullmatch(base):
                 raise ValueError("missing base SHA")
@@ -373,15 +375,15 @@ def select_plan(event: str, base: str, head: str, ref: str, root: Path, action: 
             if not inventory["tests"]:
                 raise ValueError("empty core test inventory")
             core.update(test["suite"].split("::", 1)[0] for test in inventory["tests"])
-        if not core <= set(head_packages):
+        if not core <= head_members:
             raise ValueError("core package missing from candidate")
     except (subprocess.CalledProcessError, KeyError, TypeError, ValueError):
         full = True
         mode = "full"
         reasons.append("core inventory cannot be resolved; require the full workspace")
-    selected = (closure(affected, graph, reverse=True) | core) & set(head_packages) - {"e2e_test"}
+    selected = (closure(affected, graph, reverse=True) | core) & build_packages
     if full:
-        selected = set(all_packages)
+        selected = build_packages
     if mode == "docs":
         selected = set()
     connect_inputs = closure(set(policy["connect_packages"]), graph) if policy else set(head_packages)
@@ -641,7 +643,16 @@ def check_lint_lane(jobs: dict) -> list[str]:
 
 def ci_dev_workflows(root: Path) -> tuple[dict[str, dict], dict]:
     """The jobs of every workflow that reads ci-dev, by file name, and cache-warm.yml's jobs."""
-    readers = {name: workflow_document((root / ".github/workflows" / name).read_text())["jobs"] for name in ("ci.yml", "reference-parity.yml")}
+    reader_files = (
+        "ci.yml",
+        "dual-stack-nightly.yml",
+        "e2e-replication-nightly.yml",
+        "fuzz.yml",
+        "gateway-acceptance.yml",
+        "mint.yml",
+        "reference-parity.yml",
+    )
+    readers = {name: workflow_document((root / ".github/workflows" / name).read_text())["jobs"] for name in reader_files}
     return readers, workflow_document((root / ".github/workflows/cache-warm.yml").read_text())["jobs"]
 
 

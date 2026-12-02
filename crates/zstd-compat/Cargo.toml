@@ -9,7 +9,7 @@ repository.workspace = true
 description = "RustFS internal adapter for zstd 0.13 consumers using the fixed codec"
 
 [dependencies]
-zstd_fixed = { package = "zstd", version = "=0.14.4", default-features = false }
+zstd_fixed = { package = "zstd", version = "=0.14.5", default-features = false }
 
 [features]
 default = ["legacy", "arrays", "zdict_builder"]
@@ -31,8 +31,8 @@ zstdmt = ["zstd_fixed/zstdmt"]
 [dev-dependencies]
 # Enables zstd-safe's `seekable` feature for tests/security.rs. The test imports
 # `zstd_safe::seekable` directly so cargo-shear treats this as a used dependency.
-zstd-safe = { version = "8.3.0", features = ["seekable"] }
-toml = "1.2.2"
+zstd-safe = { version = "8.4.0", features = ["seekable"] }
+toml = "1.2.3"
 semver = "1.0.28"
 apache-avro.workspace = true
 arrow-array = "60.2.0"

@@ -343,7 +343,7 @@ impl TableProvider for ParquetSelectTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -361,7 +361,7 @@ impl TableProvider for ParquetSelectTable {
         );
         let config = FileScanConfigBuilder::new(self.object_store_url.clone(), file_source)
             .with_file(self.partitioned_file())
-            .with_projection_indices(projection.cloned())?
+            .with_projection_indices(projection.map(ToOwned::to_owned))?
             .with_limit(scan_limit)
             .with_batch_size(Some(1))
             .build();
