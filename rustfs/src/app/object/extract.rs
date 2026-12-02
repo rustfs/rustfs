@@ -4969,7 +4969,7 @@ mod tests {
             exact_headers
                 .overlay_record(
                     &format!("minio.metadata.{header_name}"),
-                    &"v".repeat(EXTRACT_MAX_EFFECTIVE_PAX_HEADER_BYTES - header_name.len() + 1),
+                    "v".repeat(EXTRACT_MAX_EFFECTIVE_PAX_HEADER_BYTES - header_name.len() + 1),
                 )
                 .is_err()
         );
@@ -4985,7 +4985,7 @@ mod tests {
             exact_user_metadata
                 .overlay_record(
                     &format!("minio.metadata.{user_name}"),
-                    &"u".repeat(EXTRACT_MAX_EFFECTIVE_PAX_USER_METADATA_BYTES - user_name.len() + 1),
+                    "u".repeat(EXTRACT_MAX_EFFECTIVE_PAX_USER_METADATA_BYTES - user_name.len() + 1),
                 )
                 .is_err()
         );
