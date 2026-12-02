@@ -976,15 +976,19 @@ fn vector_system_maintenance_executes_active_dual_gate_history_gc() {
 
         let resource =
             VectorMaintenanceResourceV1::try_new(&identity, initial.head().namespace(), initial.head().name()).unwrap();
-        let expected_head = enrolled.head().unwrap().clone();
         for _ in 0..4 {
+            let current_snapshot = catalog
+                .read_vector_maintenance_resource(&identity, initial.head().namespace(), initial.head().name())
+                .await
+                .unwrap();
+            let expected_head = current_snapshot.head().unwrap().clone();
             sys_executor
                 .prepare(
                     catalog.clone(),
                     VectorMaintenancePreparationAction::PrepareGc {
                         resource: resource.clone(),
                         kind: VectorMaintenanceKind::HistoryGc,
-                        expected_head: Box::new(expected_head.clone()),
+                        expected_head: Box::new(expected_head),
                     },
                     fresh_control(),
                 )

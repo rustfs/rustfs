@@ -1182,12 +1182,14 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         let mut result = vector_committed_history_versions(&entry, &logs)?;
         if let Some(binding) = &snapshot.maintenance {
             self.visit_vector_retirements(&snapshot.resource, binding, |authorization| {
-                result.retain(|version| {
-                    !authorization.targets.iter().any(|target| {
-                        target.object_key == version.metadata().object_key().as_str()
-                            && Some(target.body_revision) == version.metadata().body_revision().map(|body| body.as_uuid())
-                    })
-                });
+                if authorization.delete_intent_ref.is_none() {
+                    result.retain(|version| {
+                        !authorization.targets.iter().any(|target| {
+                            target.object_key == version.metadata().object_key().as_str()
+                                && Some(target.body_revision) == version.metadata().body_revision().map(|body| body.as_uuid())
+                        })
+                    });
+                }
                 Ok(())
             })
             .await?;

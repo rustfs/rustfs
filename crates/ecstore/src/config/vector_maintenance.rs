@@ -25,7 +25,7 @@ pub(super) static DEFAULT_KVS: LazyLock<KVS> = LazyLock::new(|| {
     KVS(vec![
         KV {
             key: ENABLE_KEY.into(),
-            value: "off".into(),
+            value: "on".into(),
             hidden_if_empty: false,
         },
         KV {
@@ -71,14 +71,14 @@ enum Target {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Scalars {
-    #[serde(default = "disabled")]
+    #[serde(default = "default_enable")]
     enable: String,
     #[serde(default)]
     execution_account: String,
 }
 
-fn disabled() -> String {
-    "off".into()
+fn default_enable() -> String {
+    "on".into()
 }
 
 #[derive(Deserialize)]
@@ -139,8 +139,9 @@ fn normalize(values: &KVS) -> Result<KVS> {
     if !matches!(enable.as_str(), "on" | "off") {
         return Err(Error::other("Vector maintenance enable must be on or off"));
     }
-    if (enable == "on" || !account.is_empty())
-        && (!rustfs_policy::auth::is_access_key_valid(&account)
+    if !account.is_empty()
+        && (account == "sys:vector-maintenance"
+            || !rustfs_policy::auth::is_access_key_valid(&account)
             || account.len() > 65_536
             || account.chars().any(char::is_control)
             || rustfs_policy::auth::contains_reserved_chars(&account)

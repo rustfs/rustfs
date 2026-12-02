@@ -3019,7 +3019,7 @@ mod tests {
             r#"{"version":"1","s3vectors_maintenance":null}"#,
             r#"{"version":"1","s3vectors_maintenance":{"enable":true}}"#,
             r#"{"version":"1","s3vectors_maintenance":{"enable":"ON"}}"#,
-            r#"{"version":"1","s3vectors_maintenance":{"enable":"on","execution_account":""}}"#,
+            r#"{"version":"1","s3vectors_maintenance":{"enable":"on","execution_account":"sys:vector-maintenance"}}"#,
             r#"{"version":"1","s3vectors_maintenance":{"enable":"off","comment":"ignored"}}"#,
             r#"{"version":"1","s3vectors_maintenance":{"other":{"enable":"off"}}}"#,
             r#"{"version":"1","s3vectors_maintenance":{"enable":"off","enable":"on","execution_account":"worker"}}"#,
@@ -3047,12 +3047,14 @@ mod tests {
                 .get("execution_account"),
             "worker"
         );
+        let default_on = br#"{"version":"1","s3vectors_maintenance":{"enable":"on","execution_account":""}}"#;
+        assert!(decode_server_config_blob(default_on).is_ok());
         crate::config::init();
         let config = Config::new();
         let defaults = config
             .get_value("s3vectors_maintenance", "_")
             .expect("maintenance defaults must be registered");
-        assert_eq!(defaults.get("enable"), "off");
+        assert_eq!(defaults.get("enable"), "on");
         assert_eq!(defaults.get("execution_account"), "");
     }
 

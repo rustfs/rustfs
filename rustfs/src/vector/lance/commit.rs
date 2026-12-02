@@ -3459,41 +3459,50 @@ pub(super) async fn plan_bounded_compaction_task(
                 })
             })?;
     }
-    let plan = lance::dataset::optimize::plan_compaction(dataset, &options)
-        .await
-        .map_err(maintenance_execution_error)?;
-    let selected_task = plan.compaction_tasks().into_iter().find(|task| {
-        task.task.fragments.len() <= 8
-            && task
-                .task
-                .fragments
-                .iter()
-                .try_fold(0usize, |sum, frag| sum.checked_add(frag.num_rows()?))
-                .is_some_and(|rows| rows <= 65_536)
-            && task
-                .task
-                .fragments
-                .iter()
-                .try_fold(0u64, |sum, frag| {
-                    frag.files
-                        .iter()
-                        .try_fold(sum, |acc, file| acc.checked_add(file.file_size_bytes.get()?.get()))
-                })
-                .is_some_and(|bytes| bytes <= 67_108_864)
-    });
-    if let Some(task) = selected_task {
-        return Ok(Some(task));
-    }
     let unconstrained = lance::dataset::optimize::CompactionOptions {
         max_source_fragments: None,
         max_source_rows: None,
         max_source_bytes: None,
-        ..options
+        ..options.clone()
     };
     let unconstrained_plan = lance::dataset::optimize::plan_compaction(dataset, &unconstrained)
         .await
         .map_err(maintenance_execution_error)?;
-    if plan.num_tasks() > 0 || unconstrained_plan.num_tasks() > 0 {
+    let had_candidate_tasks = unconstrained_plan.num_tasks() > 0;
+    for mut task in unconstrained_plan.compaction_tasks() {
+        let original_len = task.task.fragments.len();
+        let mut keep = 0usize;
+        let mut rows = 0usize;
+        let mut bytes = 0u64;
+        for frag in task.task.fragments.iter().take(8) {
+            let Some(frag_rows) = frag.num_rows() else {
+                break;
+            };
+            let Some(frag_bytes) = frag
+                .files
+                .iter()
+                .try_fold(0u64, |acc, file| acc.checked_add(file.file_size_bytes.get()?.get()))
+            else {
+                break;
+            };
+            let Some(next_rows) = rows.checked_add(frag_rows).filter(|sum| *sum <= 65_536) else {
+                break;
+            };
+            let Some(next_bytes) = bytes.checked_add(frag_bytes).filter(|sum| *sum <= 67_108_864) else {
+                break;
+            };
+            rows = next_rows;
+            bytes = next_bytes;
+            keep += 1;
+        }
+        let makes_progress = keep >= 2 || (keep == 1 && (original_len == 1 || task.task.fragments[0].deletion_file.is_some()));
+        if makes_progress {
+            task.task.fragments.truncate(keep);
+            task.options = options;
+            return Ok(Some(task));
+        }
+    }
+    if had_candidate_tasks {
         return Err(VectorMaintenanceExecutionError::Budget(VectorMaintenanceBudgetError::Unavailable));
     }
     Ok(None)

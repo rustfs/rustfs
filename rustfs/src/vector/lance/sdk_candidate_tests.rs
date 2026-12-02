@@ -288,6 +288,7 @@ async fn sdk_candidate_failure_retains_real_uploaded_closure_without_catalog_pub
     for record in &candidate.references {
         guard.check_held().unwrap();
         let exact = CatalogMetadataRef::try_from(record).unwrap();
+        let head = managed.objects.head(&access, exact.object_key()).await.unwrap();
         let bytes = managed
             .objects
             .get(
@@ -298,7 +299,19 @@ async fn sdk_candidate_failure_retains_real_uploaded_closure_without_catalog_pub
             )
             .await
             .unwrap();
-        assert_eq!(CatalogMetadataRef::from_read(exact.object_key().clone(), &bytes).unwrap(), exact);
+        assert_eq!(bytes.data.len() as u64, exact.content_length());
+        if exact.object_key().as_str().ends_with(".manifest") {
+            assert_eq!(CatalogMetadataRef::from_read(exact.object_key().clone(), &bytes).unwrap(), exact);
+        } else {
+            let expected = super::super::object_store::data_metadata_reference(
+                exact.object_key().clone(),
+                head.size,
+                head.body_revision.expect("bound revision"),
+                head.etag,
+            )
+            .unwrap();
+            assert_eq!(expected, exact);
+        }
     }
     guard.check_held().unwrap();
     drop(guard);

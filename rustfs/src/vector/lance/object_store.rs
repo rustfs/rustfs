@@ -1093,34 +1093,43 @@ fn owned_join_error(source: tokio::task::JoinError) -> LanceManifestError {
     }
 }
 
+pub(super) fn data_metadata_reference(
+    key: CatalogObjectKey,
+    size: u64,
+    revision: uuid::Uuid,
+    etag: Option<String>,
+) -> Result<CatalogMetadataRef, LanceManifestError> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"rustfs.vector.data-metadata-identity.v1\0");
+    digest.update(key.as_str().as_bytes());
+    digest.update([0]);
+    digest.update(size.to_be_bytes());
+    digest.update(revision.as_bytes());
+    if let Some(etag) = &etag {
+        digest.update([1]);
+        digest.update(etag.as_bytes());
+    } else {
+        digest.update([0]);
+    }
+    Ok(CatalogMetadataRef::try_from_identity(
+        key,
+        size,
+        crate::table_catalog::CatalogContentSha256::from_bytes(digest.finalize().into()),
+        crate::table_catalog::CatalogBodyRevision::try_new(revision)?,
+        etag,
+    )?)
+}
+
 impl ManagedObjectStore {
     pub(super) async fn exact_data_reference(&self, key: &CatalogObjectKey) -> Result<CatalogMetadataRef, LanceManifestError> {
-        use sha2::{Digest, Sha256};
         let metadata = self
             .data_reference(&Path::from(key.as_str()))?
             .ok_or(LanceManifestError::ReferenceMismatch {
                 reason: "reference closure contains an unbound object",
             })?;
         let revision = require_revision(metadata.body_revision)?;
-        let mut digest = Sha256::new();
-        digest.update(b"rustfs.vector.data-metadata-identity.v1\0");
-        digest.update(key.as_str().as_bytes());
-        digest.update([0]);
-        digest.update(metadata.size.to_be_bytes());
-        digest.update(revision.as_bytes());
-        if let Some(etag) = &metadata.etag {
-            digest.update([1]);
-            digest.update(etag.as_bytes());
-        } else {
-            digest.update([0]);
-        }
-        Ok(CatalogMetadataRef::try_from_identity(
-            key.clone(),
-            metadata.size,
-            crate::table_catalog::CatalogContentSha256::from_bytes(digest.finalize().into()),
-            crate::table_catalog::CatalogBodyRevision::try_new(revision)?,
-            metadata.etag,
-        )?)
+        data_metadata_reference(key.clone(), metadata.size, revision, metadata.etag)
     }
 
     pub(super) async fn discover_exact_candidate(

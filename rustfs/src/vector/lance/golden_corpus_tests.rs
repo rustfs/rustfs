@@ -56,9 +56,9 @@ use crate::{
         CatalogCommitId, CatalogCommitParts, CatalogExpectedHead, CatalogFormat, CatalogFormatDescriptor, CatalogMetadataRef,
         CatalogName, CatalogObjectKey, CatalogResourceIdentity, Namespace, NamespaceEntry, ObjectTableCatalogStore,
         TableBucketEntry, TableCatalogEntryState, TableCatalogObject, TableCatalogObjectBackend, TableCatalogObjectMetadata,
-        TableCatalogPutPrecondition, TableEntry, VectorBucketBindingV1, VectorEffectiveEncryptionV1, VectorHeadBindingV1,
-        VectorIndexDefinitionV1, VectorMaintenanceBudgets, VectorMaintenanceControl, VectorMaintenanceRuntimeConfig,
-        test_support::TestCatalogObjectBackend,
+        TableCatalogPutPrecondition, TableCatalogStore, TableEntry, VectorBucketBindingV1, VectorEffectiveEncryptionV1,
+        VectorHeadBindingV1, VectorIndexDefinitionV1, VectorMaintenanceBudgets, VectorMaintenanceControl,
+        VectorMaintenanceRuntimeConfig, test_support::TestCatalogObjectBackend,
     },
     vector::filter::ValidatedFilter,
 };
@@ -376,7 +376,7 @@ impl GoldenCorpusFixture {
                 tags: BTreeMap::new(),
             }),
             vector_maintenance_binding: None,
-            version: 2,
+            version: 3,
             table_bucket: bucket_id.clone(),
             namespace: "indexes".into(),
             table: name.as_str().into(),
@@ -414,6 +414,25 @@ impl GoldenCorpusFixture {
         entry.vector_head_binding =
             Some(VectorHeadBindingV1::try_new(&resource, prepared.candidate_metadata(), prepared.format_descriptor()).unwrap());
         store.create_table(entry).await.expect("create vector index table entry");
+        let namespace = Namespace::parse("indexes").expect("valid namespace");
+        let name = CatalogName::parse(GOLDEN_INDEX_NAME).expect("valid index name");
+        let (op_guard, catalog_entry) = store
+            .begin_vector_operation(access.bucket(), &namespace, &name)
+            .await
+            .expect("begin vector operation");
+        let adapter = LanceManifestAdapter::new_guarded(
+            super::LanceOperationContext {
+                catalog: store.clone(),
+                objects: Arc::new(GoldenCatalogManagedObjects(backend.clone())),
+                access: access.clone(),
+                guard: Arc::new(op_guard),
+                definition: catalog_entry.definition().clone(),
+            },
+            name,
+            index.clone(),
+            golden_io_limits(),
+        )
+        .expect("create guarded manifest adapter");
         Self {
             backend,
             store,
@@ -468,17 +487,21 @@ impl GoldenCorpusFixture {
         );
         let namespace = Namespace::parse("indexes").expect("valid namespace");
         let name = CatalogName::parse(GOLDEN_INDEX_NAME).expect("valid index name");
-        let (_op_guard, catalog_entry) = fresh_store
+        let (op_guard, catalog_entry) = fresh_store
             .begin_vector_operation(self.access.bucket(), &namespace, &name)
             .await
             .expect("begin vector operation on cold store");
         let recovered_index =
             LanceManifestAdapter::<TestCatalogObjectBackend>::index_from_catalog(&catalog_entry).expect("recover index spec");
         assert_eq!(recovered_index, self.index);
-        let fresh_adapter = LanceManifestAdapter::new(
-            fresh_store.clone(),
-            Arc::new(GoldenCatalogManagedObjects(fresh_backend.clone())),
-            self.access.clone(),
+        let fresh_adapter = LanceManifestAdapter::new_guarded(
+            super::LanceOperationContext {
+                catalog: fresh_store.clone(),
+                objects: Arc::new(GoldenCatalogManagedObjects(fresh_backend.clone())),
+                access: self.access.clone(),
+                guard: Arc::new(op_guard),
+                definition: catalog_entry.definition().clone(),
+            },
             name,
             recovered_index.clone(),
             golden_io_limits(),
@@ -579,6 +602,7 @@ async fn golden_corpus_writer_pinning_contract_preserves_v2_2_and_feature_invari
             &[
                 record("k-1", [1.0, 0.0, 0.0, 0.0], Some(json!({"tag": "a", "raw_chunk": "alpha"}))),
                 record("k-2", [0.0, 1.0, 0.0, 0.0], Some(json!({"tag": "b"}))),
+                record("k-stay", [0.0, 0.0, 0.0, 1.0], Some(json!({"tag": "keep"}))),
             ],
         )
         .await
@@ -663,7 +687,7 @@ async fn golden_corpus_writer_pinning_contract_preserves_v2_2_and_feature_invari
             }
             if let Some(deletion_file) = &fragment.deletion_file {
                 assert!(deletion_file.base_id.is_none(), "deletion file must not reference external base_id");
-                assert!(deletion_file.num_deleted_rows > 0);
+                assert!(deletion_file.num_deleted_rows.unwrap_or(0) > 0);
             }
         }
     }
@@ -726,6 +750,18 @@ async fn golden_corpus_rolling_upgrade_descriptor_tolerates_future_versions_and_
     additive_payload["future_phase2_capability"] = json!({"writer_fence": 1});
     additive_payload["binding"]["future_binding_extension"] = json!("ignored-by-older-reader");
     additive_payload["metadata"]["future_storage_hint"] = json!(42);
+    let additive_with_ann = CatalogFormatDescriptor::try_new(
+        1,
+        CatalogFormat::Lance,
+        base_descriptor.format_version(),
+        reference.clone(),
+        serde_json::to_vec(&additive_payload).expect("serialize additive descriptor with ann_partitions"),
+    )
+    .expect("construct descriptor");
+    LanceManifestDescriptorV1::decode(&additive_with_ann, &resource, &index)
+        .expect("descriptor with non-null ann_partitions and unknown additive fields must decode");
+
+    additive_payload["ann_partitions"] = Value::Null;
     let additive_descriptor = CatalogFormatDescriptor::try_new(
         1,
         CatalogFormat::Lance,

@@ -33,6 +33,7 @@ use object_store_lance::{ObjectStoreExt, path::Path};
 use prost::Message;
 
 use super::{LanceManifestError, manifest::*, schema};
+use crate::vector::engine::VectorSnapshotOps;
 
 fn dimension() -> NonZeroU32 {
     NonZeroU32::new(3).unwrap()
@@ -6136,7 +6137,6 @@ async fn spilled_external_transaction_commits_cleanly_when_inline_transaction_is
         format::pb,
         io::commit::{CommitHandler, ManifestNamingScheme},
     };
-    use object_store_lance::ObjectStore as _;
 
     let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 3).await;
     let resource = crate::table_catalog::CatalogResourceIdentity::try_new(
@@ -6202,12 +6202,11 @@ async fn spilled_external_transaction_commits_cleanly_when_inline_transaction_is
 #[tokio::test]
 async fn relaxed_validators_accept_btree_and_sq_indices_and_fragment_metadata_while_blocking_external_bases() {
     use lance_table::format::{IndexMetadata, pb};
-    use roaring::RoaringBitmap;
 
     let (manifest, original_bytes) = fixture().await;
     let with_config = replace_manifest_message(&original_bytes, |msg| {
         msg.config.insert("lance.auto_cleanup.interval".into(), "0".into());
-        msg.fragment_tree = Some(vec![1, 2, 3]);
+        msg.fragment_tree = Some(Default::default());
     });
     assert!(validate(with_config).await.is_ok());
 
@@ -6227,21 +6226,28 @@ async fn relaxed_validators_accept_btree_and_sq_indices_and_fragment_metadata_wh
             file_size_bytes: 128,
             ..Default::default()
         }],
-        row_id_sequence: Some(pb::data_fragment::RowIdSequence::InlineRowIds(vec![1, 2, 3])),
+        row_id_sequence: Some(pb::data_fragment::RowIdSequence::InlineRowIds(Bytes::from_static(&[1, 2, 3]))),
         created_at_version_sequence: Some(pb::data_fragment::CreatedAtVersionSequence::InlineCreatedAtVersions(vec![1])),
         last_updated_at_version_sequence: Some(pb::data_fragment::LastUpdatedAtVersionSequence::InlineLastUpdatedAtVersions(
             vec![1],
         )),
         ..Default::default()
     };
-    frag.metadata.insert("custom".into(), vec![0x01]);
+    frag.metadata.insert("custom".into(), "value".into());
     super::files::validate_fragment_protobuf(std::slice::from_ref(&frag)).unwrap();
 
     let spec = index_spec();
-    let mut bitmap = RoaringBitmap::new();
-    bitmap.insert(0);
-    let mut serialized_bitmap = Vec::new();
-    bitmap.serialize_into(&mut serialized_bitmap).unwrap();
+    let mut seed_meta = IndexMetadata::try_from(pb::IndexMetadata {
+        uuid: Some((&uuid::Uuid::from_u128(100)).into()),
+        fields: vec![0],
+        name: "seed".into(),
+        dataset_version: 1,
+        index_version: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    seed_meta.fragment_bitmap.get_or_insert_with(Default::default).insert(0);
+    let serialized_bitmap = pb::IndexMetadata::from(&seed_meta).fragment_bitmap;
 
     let key_id = manifest.schema.field("key").unwrap().id;
     let vec_id = manifest.schema.field("vector").unwrap().id;
@@ -6250,20 +6256,19 @@ async fn relaxed_validators_accept_btree_and_sq_indices_and_fragment_metadata_wh
         metric_type: 1, // Cosine matches index_spec()
         target_partition_size: 8192,
         compression: Some(lance_index::pb::vector_index_details::Compression::Sq(
-            lance_index::pb::ScalarQuantizationDetails { num_bits: 8 },
+            lance_index::pb::vector_index_details::ScalarQuantization { num_bits: 8 },
         )),
         ..Default::default()
     };
     sq_details.runtime_hints.insert("lance.ivf.max_iters".into(), "50".into());
     sq_details.runtime_hints.insert("custom.future_hint".into(), "enabled".into());
 
-    let ann_pb = pb::IndexMetadata {
+    let mut ann_pb = pb::IndexMetadata {
         uuid: Some((&uuid::Uuid::from_u128(101)).into()),
         fields: vec![vec_id],
         name: super::files::ANN_INDEX_NAME.into(),
         dataset_version: 1,
         fragment_bitmap: serialized_bitmap.clone(),
-        index_details: Some(prost_types::Any::from_msg(&sq_details).unwrap()),
         index_version: Some(3),
         files: vec![
             pb::IndexFile {
@@ -6281,13 +6286,16 @@ async fn relaxed_validators_accept_btree_and_sq_indices_and_fragment_metadata_wh
         ],
         ..Default::default()
     };
+    let ann_any = ann_pb.index_details.get_or_insert_with(Default::default);
+    ann_any.type_url = "/lance.index.pb.VectorIndexDetails".into();
+    ann_any.value = sq_details.encode_to_vec();
+
     let mut btree_pb = pb::IndexMetadata {
         uuid: Some((&uuid::Uuid::from_u128(102)).into()),
         fields: vec![key_id],
         name: super::files::KEY_BTREE_INDEX_NAME.into(),
         dataset_version: 1,
         fragment_bitmap: serialized_bitmap,
-        index_details: Some(prost_types::Any::from_msg(&lance_index::pbold::BTreeIndexDetails::default()).unwrap()),
         index_version: Some(0),
         files: vec![
             pb::IndexFile {
@@ -6301,6 +6309,9 @@ async fn relaxed_validators_accept_btree_and_sq_indices_and_fragment_metadata_wh
         ],
         ..Default::default()
     };
+    let btree_any = btree_pb.index_details.get_or_insert_with(Default::default);
+    btree_any.type_url = "/lance.table.BTreeIndexDetails".into();
+    btree_any.value = lance_index::pbold::BTreeIndexDetails::default().encode_to_vec();
     btree_pb.metadata.insert("lance.btree.page_size".into(), "4096".into());
 
     let decoded = super::files::decode_indices(vec![ann_pb, btree_pb]).unwrap();

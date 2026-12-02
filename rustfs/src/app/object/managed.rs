@@ -1046,7 +1046,23 @@ impl DefaultObjectUsecase {
                     sse_customer_key_md5: None,
                     principal: Some(principal),
                 })
-                .await?
+                .await
+                .map_err(|error| {
+                    let kind = match &error.code {
+                        rustfs_s3_types::S3ErrorCode::InvalidArgument | rustfs_s3_types::S3ErrorCode::InvalidRequest => {
+                            EncryptionResolutionErrorKind::InvalidRequest
+                        }
+                        rustfs_s3_types::S3ErrorCode::ServiceUnavailable => EncryptionResolutionErrorKind::ServiceUnavailable,
+                        rustfs_s3_types::S3ErrorCode::Custom(code) if &**code == crate::error::KMS_KEY_NOT_FOUND_ERROR_CODE => {
+                            EncryptionResolutionErrorKind::KeyNotFound
+                        }
+                        rustfs_s3_types::S3ErrorCode::AccessDenied => EncryptionResolutionErrorKind::AccessDenied,
+                        rustfs_s3_types::S3ErrorCode::NotImplemented => EncryptionResolutionErrorKind::NotImplemented,
+                        _ => EncryptionResolutionErrorKind::DecryptionFailed,
+                    };
+                    let resolution = EncryptionResolutionError::new(kind, error.message);
+                    ManagedObjectError::Api(map_get_object_reader_error(StorageError::Io(std::io::Error::other(resolution))))
+                })?
                 .ok_or(ManagedObjectError::EncryptionMismatch)?;
                 let mode = match material.key_kind {
                     rustfs_sse::EncryptionKeyKind::Direct => ReadEncryptionMode::Direct {
