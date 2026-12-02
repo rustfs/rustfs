@@ -261,6 +261,20 @@ async fn root_snapshots_preserve_existing_branch_history() {
 }
 
 #[tokio::test]
+async fn temporary_branch_cannot_publish_a_root_on_a_populated_table() {
+    let message = "row-level snapshot operation requires a parent snapshot";
+    let table = Table::populated().await;
+    let list = table.list("empty", &[]).await;
+    let root = snapshot("overwrite", 11, 2, None, &list);
+    for updates in [
+        json!([root, branch("temporary", 11), {"action": "remove-snapshot-ref", "ref-name": "temporary"}]),
+        json!([root, branch("temporary", 11), branch("temporary", 10)]),
+    ] {
+        table.reject(updates, message).await;
+    }
+}
+
+#[tokio::test]
 async fn tags_can_reference_a_root_and_its_descendant_in_the_branch_commit() {
     let table = Table::populated().await;
     let list = table.list("empty", &[]).await;

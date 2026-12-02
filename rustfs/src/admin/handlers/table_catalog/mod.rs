@@ -5301,15 +5301,11 @@ impl<'a> RowLevelSnapshotRoots<'a> {
             .as_i64()
             .ok_or_else(|| s3_error!(InvalidRequest, "set-snapshot-ref requires snapshot-id"))?;
         let root = self.root_by_snapshot.get(&id).copied();
-        if let Some(root_id) = root {
-            if !matches!(update["type"].as_str(), Some("branch" | "tag"))
-                || self.root_by_ref.get(name).is_some_and(|previous| *previous != root)
-            {
-                return Err(s3_error!(InvalidRequest, "row-level snapshot operation requires a parent snapshot"));
-            }
-            if update["type"] == "branch" {
-                self.roots_requiring_branch.remove(&root_id);
-            }
+        if root.is_some()
+            && (!matches!(update["type"].as_str(), Some("branch" | "tag"))
+                || self.root_by_ref.get(name).is_some_and(|previous| *previous != root))
+        {
+            return Err(s3_error!(InvalidRequest, "row-level snapshot operation requires a parent snapshot"));
         }
         self.root_by_ref.insert(name, root);
         Ok(())
