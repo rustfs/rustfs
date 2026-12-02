@@ -1,0 +1,139 @@
+# Copyright 2024 RustFS Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: S3-over-RDMA compile
+
+# Compile the optional `nixl` feature when NIXL/RDMA sources change.
+# Pull requests and pushes to main share one path list; workflow_dispatch
+# runs the same job with no path filter. Unrelated changes do not start a runner.
+#
+# The job runs on the self-hosted `rdma` label, the same bare-label form as
+# `smoke-testing` and `sm-standard-4`. nixl-sys links libnixl when that
+# runner has it installed (NIXL_PREFIX, default /opt/nvidia/nvda_nixl, or
+# pkg-config). When the libraries are absent it compiles wrapper.h plus the
+# dlopen stub. This job does not set NIXL_NO_STUBS_FALLBACK. bindgen needs
+# g++ and libclang; the setup action installs a C toolchain, and the step
+# below adds libclang only when the image lacks it.
+#
+# Host-memory unit tests and the cuObject SDK lane stay in
+# rdma-feature-check.yml (pull requests, weekly schedule, manual dispatch).
+# Not a required check and not part of the `Test and Lint` aggregate.
+#
+# When adding a nixl-gated module, extend both path lists below. GitHub
+# filters are whole files: shared files are listed because they contain
+# `feature = "nixl"` branches, and crates/config/src/constants/internode.rs
+# also holds unrelated internode constants.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/nixl/**"
+      - "crates/ecstore/src/cluster/rpc/nixl_internode.rs"
+      - "crates/ecstore/src/cluster/rpc/nixl_internode/**"
+      - "crates/config/src/constants/internode.rs"
+      - "rustfs/src/app/multipart_usecase/upload_part.rs"
+      - "rustfs/src/app/object/cuobject.rs"
+      - "rustfs/src/app/object/get.rs"
+      - "rustfs/src/app/object/mod.rs"
+      - "rustfs/src/app/object/put.rs"
+      - "rustfs/src/app/storage_api.rs"
+      - "rustfs/src/startup_server.rs"
+      - "rustfs/src/storage/rpc/http_service.rs"
+      - "rustfs/src/storage/rpc/mod.rs"
+      - "rustfs/src/storage/rpc/nixl*"
+      - "rustfs/src/storage/storage_api.rs"
+      - "Cargo.toml"
+      - "rustfs/Cargo.toml"
+      - ".github/workflows/rdma-build.yml"
+  push:
+    branches: [main]
+    paths:
+      - "crates/nixl/**"
+      - "crates/ecstore/src/cluster/rpc/nixl_internode.rs"
+      - "crates/ecstore/src/cluster/rpc/nixl_internode/**"
+      - "crates/config/src/constants/internode.rs"
+      - "rustfs/src/app/multipart_usecase/upload_part.rs"
+      - "rustfs/src/app/object/cuobject.rs"
+      - "rustfs/src/app/object/get.rs"
+      - "rustfs/src/app/object/mod.rs"
+      - "rustfs/src/app/object/put.rs"
+      - "rustfs/src/app/storage_api.rs"
+      - "rustfs/src/startup_server.rs"
+      - "rustfs/src/storage/rpc/http_service.rs"
+      - "rustfs/src/storage/rpc/mod.rs"
+      - "rustfs/src/storage/rpc/nixl*"
+      - "rustfs/src/storage/storage_api.rs"
+      - "Cargo.toml"
+      - "rustfs/Cargo.toml"
+      - ".github/workflows/rdma-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Cancel a superseded pull-request attempt. Pushes and manual runs finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  nixl-build:
+    name: cargo check and test compile (nixl)
+    # Hardware: the RDMA/NIXL runner. Hosted ubuntu-latest has no NIXL/UCX
+    # libraries. The label matches smoke-testing and sm-standard-4 (bare
+    # label, not a [self-hosted, ...] list).
+    runs-on: rdma
+    timeout-minutes: 60
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust environment
+        uses: ./.github/actions/setup
+        with:
+          rust-version: stable
+          # Own key: rust-cache does not include the runner label, and
+          # ci-e2e-distributed-hosted is written on ubuntu-latest.
+          cache-shared-key: ci-nixl-rdma
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-build-packaging-tools: 'false'
+
+      - name: Install only missing native build tools
+        run: |
+          packages=()
+          command -v g++ >/dev/null || packages+=(g++)
+          ldconfig -p | grep -q 'libclang' || packages+=(libclang-dev)
+          if (( ${#packages[@]} )); then
+            sudo apt-get update
+            sudo apt-get install --no-install-recommends -y "${packages[@]}"
+          fi
+
+      - name: Check the nixl feature build
+        run: cargo check --locked -p rustfs --features nixl
+
+      # Compiles rustfs-nixl unit and integration tests, including client-http.
+      # Does not execute them: the host-memory suite runs in rdma-feature-check.yml.
+      # `cargo test --no-run -p rustfs` is not used; that harness is the workspace
+      # test build and does not fit this runner.
+      - name: Compile rustfs-nixl tests
+        run: cargo test --locked --no-run -p rustfs-nixl --features client-http
