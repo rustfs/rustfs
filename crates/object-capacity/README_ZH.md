@@ -169,34 +169,24 @@ crate 不是“超时就直接失败”的设计：
 
 - `disk_cache_complete == true`
 - 也就是系统已经完成过一次“无部分错误”的全盘刷新
-- 并且成功拿到了每盘缓存
+- 并且每盘缓存覆盖当前本地盘集合
 
-若当前还没有任何聚合缓存，系统会先执行一次全盘刷新来建立初始值。已有聚合缓存后，定时刷新在没有脏盘时会保持 idle，不再重复遍历未变化的磁盘。若 per-disk cache 尚不完整但存在脏盘，系统仍执行全盘刷新，因为此时不能安全合并子集结果。
+首次刷新会建立聚合基线。没有脏盘且原基线仍适用时，定时刷新保持空闲。本地盘成员变化时触发全量刷新，包括盘数相同的替换。存在脏盘但每盘基线不完整时，也执行全量刷新。
 
-全盘刷新达到时间预算后，可以发布估算聚合值，但不会借此建立完整 per-disk 基线。该有界估算会确认扫描开始前的脏标记；扫描过程中记录的新标记仍会保留。这样既不会把估算值当成精确值，也不会让一个旧脏标记永久触发超时循环。
+全盘刷新达到时间预算后，可以发布估算聚合值。拓扑变化后的全量刷新若超时或降级，会丢弃旧的每盘基线，并发布当前可用的聚合值。超时估算会确认扫描开始前的脏标记，扫描过程中记录的新标记仍会保留。
 
 ### 子集刷新后的合并规则
 
 - 全盘刷新成功时，`per_disk` 会完整替换 `disk_cache`。
 - dirty subset 刷新成功时，只更新对应脏盘的缓存条目。
 - 总容量会基于更新后的 `disk_cache` 重新求和，而不是盲信子集扫描返回的局部和。
-- 若 dirty subset 刷新出现 partial errors，则当前轮次失败，并回退到全盘刷新恢复一致性。
+- 若脏盘子集刷新出现部分错误，则本轮失败，保留上次发布的缓存和待处理脏标记。
 
 ## 与 RustFS 主流程的关系
 
-这个 crate 本身只提供容量能力，真正把它接到 RustFS 主流程的是 `rustfs/src/capacity/service.rs`。
+`rustfs/src/capacity/service.rs` 启动后台容量管理器，并在每轮定时刷新时发现当前本地盘。管理器通过 `rustfs_capacity_current_bytes` 发布缓存的容量估算值。管理接口的存储用量取自存储信息 API。
 
-上层使用方式大致如下：
-
-1. 启动时调用 `init_capacity_management_for_local_disks()`。
-2. 它收集所有本地盘，调用 `capacity_manager::start_background_task(...)`。
-3. 管理接口查询 used capacity 时，优先读 `HybridCapacityManager` 缓存。
-4. 缓存足够新时直接返回。
-5. 缓存过旧但还可容忍时，先返回 stale cache，再后台刷新。
-6. 缓存极旧且写入频率高时，前台阻塞刷新。
-7. 若首次实时扫描失败，则退回外部已有的磁盘 used capacity，并写入 `Fallback` 缓存。
-
-`crates/ecstore/src/set_disk.rs` 中则负责在对象写入、heal、data movement 等流程里记录 capacity scope，把“这次写影响了哪些盘”传播给本 crate。
+`crates/ecstore/src/set_disk/mod.rs` 记录容量作用域，以便对象写入、修复和数据迁移标记受影响的磁盘。
 
 ## 公开 API
 
@@ -288,6 +278,7 @@ get_capacity_manager()
 | `RUSTFS_CAPACITY_FAST_UPDATE_THRESHOLD` | `120s` | 缓存超过该年龄后才考虑快速刷新 |
 | `RUSTFS_CAPACITY_MAX_FILES_THRESHOLD` | `200000` | 精确统计文件数阈值 |
 | `RUSTFS_CAPACITY_STAT_TIMEOUT` | `3s` | 基础扫描超时 |
+| `RUSTFS_CAPACITY_USE_MOUNT_USAGE` | `false` | 在 Linux 上直接读取符合条件的独占挂载用量 |
 | `RUSTFS_CAPACITY_SAMPLE_RATE` | `200` | overflow 文件采样间隔 |
 | `RUSTFS_CAPACITY_METRICS_INTERVAL` | `600s` | runtime summary 打点间隔 |
 | `RUSTFS_CAPACITY_FOLLOW_SYMLINKS` | `false` | 是否跟随符号链接 |
@@ -295,6 +286,8 @@ get_capacity_manager()
 | `RUSTFS_CAPACITY_MIN_TIMEOUT` | `2s` | 动态超时下界 |
 | `RUSTFS_CAPACITY_MAX_TIMEOUT` | `15s` | 动态超时上界 |
 | `RUSTFS_CAPACITY_STALL_TIMEOUT` | `20s` | 无进展 stall 判定阈值 |
+
+在 Linux 上设置 `RUSTFS_CAPACITY_USE_MOUNT_USAGE=true`，可直接读取 RustFS 独占的 XFS、ext 系列和 tmpfs 整卷挂载。快速路径依赖内核挂载 ID 和进程挂载表，磁盘根路径是符号链接时会解析到目标。子目录 bind mount、同一设备的多个挂载视图、带子挂载的卷，以及 Btrfs、ZFS 等共享池文件系统走目录扫描。直接读取按已分配块估算容量，可能包含元数据，也可能与文件长度之和不同，无文件计数。此模式下目录扫描超时时，使用已有的文件样本估算。其他平台或启用盘内符号链接跟随时走默认扫描。更改设置后需重启 RustFS。
 
 ### 配置缓存注意事项
 

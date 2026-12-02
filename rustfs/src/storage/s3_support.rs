@@ -794,7 +794,7 @@ pub fn parse_etag(object_etag: &str) -> Result<HeaderValue, S3Error> {
 
     let etag_quoted = format!("\"{}\"", etag_trimmed);
 
-    HeaderValue::from_str(&etag_quoted).map_err(|e| {
+    HeaderValue::from_bytes(etag_quoted.as_bytes()).map_err(|e| {
         warn!(
             "Failed to convert ETag to HeaderValue (ETag: {}): {}. The ETag header will be omitted from the response.",
             etag_quoted, e

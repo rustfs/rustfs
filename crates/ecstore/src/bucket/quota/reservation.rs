@@ -2944,6 +2944,14 @@ mod tests {
             .expect("ledger")
     }
 
+    async fn read_test_ledger_synchronized(job: &ReconcileJob) -> QuotaLedger {
+        let object = ledger_object(&job.bucket);
+        let _guard = lock_v1_ledger(&job.store, &object, "quota_ledger_test_read", get_lock_acquire_timeout())
+            .await
+            .expect("ledger lock");
+        load_ledger_locked(Arc::clone(&job.store), &object).await.expect("ledger")
+    }
+
     async fn drain_reconciliation_scheduler(job: &ReconcileJob) {
         let key = (
             job.store.id,
@@ -3419,7 +3427,7 @@ mod tests {
         pause.reached().await;
         let at_seed = overwrites.load(Ordering::SeqCst);
         assert!(
-            read_test_ledger(&job).await.scan_seed.is_some(),
+            read_test_ledger_synchronized(&job).await.scan_seed.is_some(),
             "the recount seeded over in-flight writes"
         );
         // Admitted after the seed and visible to the walk: counted twice.
@@ -3429,7 +3437,7 @@ mod tests {
         pause.0.release.notify_one();
         drain_reconciliation_scheduler(&job).await;
 
-        let published = read_test_ledger(&job).await;
+        let published = read_test_ledger_synchronized(&job).await;
         let live = 10 + 35 + 1 + 5;
         assert!(published.scan_seed.is_none(), "the overlapping recount published");
         assert_eq!(

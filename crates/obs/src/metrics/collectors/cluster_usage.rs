@@ -119,36 +119,32 @@ pub fn usage_since_last_update_seconds(last_update: Option<SystemTime>, now: Sys
 ///
 /// Returns a vector of Prometheus metrics for bucket usage.
 pub fn collect_bucket_usage_metrics(stats: &[BucketUsageStats]) -> Vec<PrometheusMetric> {
-    let mut metrics = Vec::new();
+    if stats.is_empty() {
+        return Vec::new();
+    }
+
+    let total_bytes = PrometheusMetric::prepare_static_descriptor(&USAGE_BUCKET_TOTAL_BYTES_MD);
+    let objects = PrometheusMetric::prepare_static_descriptor(&USAGE_BUCKET_OBJECTS_TOTAL_MD);
+    let versions = PrometheusMetric::prepare_static_descriptor(&USAGE_BUCKET_VERSIONS_COUNT_MD);
+    let delete_markers = PrometheusMetric::prepare_static_descriptor(&USAGE_BUCKET_DELETE_MARKERS_COUNT_MD);
+    let quota = PrometheusMetric::prepare_static_descriptor(&USAGE_BUCKET_QUOTA_TOTAL_BYTES_MD);
+    let size_distribution = PrometheusMetric::prepare_static_descriptor(&USAGE_BUCKET_OBJECT_SIZE_DISTRIBUTION_MD);
+    let version_distribution = PrometheusMetric::prepare_static_descriptor(&USAGE_BUCKET_OBJECT_VERSION_COUNT_DISTRIBUTION_MD);
+    let mut metrics = Vec::with_capacity(stats.len() * 5);
 
     for stat in stats {
         let bucket_label = stat.bucket.clone();
 
-        metrics.push(
-            PrometheusMetric::from_descriptor(&USAGE_BUCKET_TOTAL_BYTES_MD, stat.total_bytes as f64)
-                .with_label_owned(BUCKET_LABEL, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&USAGE_BUCKET_OBJECTS_TOTAL_MD, stat.objects_count as f64)
-                .with_label_owned(BUCKET_LABEL, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&USAGE_BUCKET_VERSIONS_COUNT_MD, stat.versions_count as f64)
-                .with_label_owned(BUCKET_LABEL, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&USAGE_BUCKET_DELETE_MARKERS_COUNT_MD, stat.delete_markers_count as f64)
-                .with_label_owned(BUCKET_LABEL, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&USAGE_BUCKET_QUOTA_TOTAL_BYTES_MD, stat.quota_bytes as f64)
-                .with_label_owned(BUCKET_LABEL, bucket_label.clone()),
-        );
+        metrics.push(total_bytes(stat.total_bytes as f64).with_label_owned(BUCKET_LABEL, bucket_label.clone()));
+        metrics.push(objects(stat.objects_count as f64).with_label_owned(BUCKET_LABEL, bucket_label.clone()));
+        metrics.push(versions(stat.versions_count as f64).with_label_owned(BUCKET_LABEL, bucket_label.clone()));
+        metrics.push(delete_markers(stat.delete_markers_count as f64).with_label_owned(BUCKET_LABEL, bucket_label.clone()));
+        metrics.push(quota(stat.quota_bytes as f64).with_label_owned(BUCKET_LABEL, bucket_label.clone()));
 
         // Object size distribution per bucket
         for (range, count) in &stat.object_size_distribution {
             metrics.push(
-                PrometheusMetric::from_descriptor(&USAGE_BUCKET_OBJECT_SIZE_DISTRIBUTION_MD, *count as f64)
+                size_distribution(*count as f64)
                     .with_label_owned(RANGE_LABEL, range.clone())
                     .with_label_owned(BUCKET_LABEL, bucket_label.clone()),
             );
@@ -157,7 +153,7 @@ pub fn collect_bucket_usage_metrics(stats: &[BucketUsageStats]) -> Vec<Prometheu
         // Version count distribution per bucket
         for (range, count) in &stat.version_count_distribution {
             metrics.push(
-                PrometheusMetric::from_descriptor(&USAGE_BUCKET_OBJECT_VERSION_COUNT_DISTRIBUTION_MD, *count as f64)
+                version_distribution(*count as f64)
                     .with_label_owned(RANGE_LABEL, range.clone())
                     .with_label_owned(BUCKET_LABEL, bucket_label.clone()),
             );
@@ -225,8 +221,33 @@ mod tests {
         let metrics = collect_bucket_usage_metrics(&stats);
         report_metrics(&metrics);
 
-        // 5 base metrics + 1 size distribution + 1 version distribution = 7
-        assert_eq!(metrics.len(), 7);
+        let expected = [
+            (&*USAGE_BUCKET_TOTAL_BYTES_MD, stats[0].total_bytes, None),
+            (&*USAGE_BUCKET_OBJECTS_TOTAL_MD, stats[0].objects_count, None),
+            (&*USAGE_BUCKET_VERSIONS_COUNT_MD, stats[0].versions_count, None),
+            (&*USAGE_BUCKET_DELETE_MARKERS_COUNT_MD, stats[0].delete_markers_count, None),
+            (&*USAGE_BUCKET_QUOTA_TOTAL_BYTES_MD, stats[0].quota_bytes, None),
+            (&*USAGE_BUCKET_OBJECT_SIZE_DISTRIBUTION_MD, 500, Some("0-1KB")),
+            (&*USAGE_BUCKET_OBJECT_VERSION_COUNT_DISTRIBUTION_MD, 800, Some("1")),
+        ];
+        assert_eq!(metrics.len(), expected.len());
+        for (metric, (descriptor, value, range)) in metrics.iter().zip(expected) {
+            assert!(matches!(metric.name, std::borrow::Cow::Borrowed(_)));
+            assert_eq!(metric.name, descriptor.get_full_metric_name());
+            assert_eq!(metric.help, descriptor.help);
+            assert_eq!(metric.metric_type, descriptor.metric_type);
+            assert_eq!(metric.value, value as f64);
+            assert_eq!(metric.labels.len(), if range.is_some() { 2 } else { 1 });
+            assert!(
+                metric
+                    .labels
+                    .iter()
+                    .any(|(key, value)| *key == BUCKET_LABEL && value == "test-bucket")
+            );
+            if let Some(range) = range {
+                assert!(metric.labels.iter().any(|(key, value)| *key == RANGE_LABEL && value == range));
+            }
+        }
     }
 
     #[test]

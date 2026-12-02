@@ -113,6 +113,7 @@ rustfs-common = { workspace = true }
 rustfs-heal-contracts = { workspace = true }
 rustfs-scanner-metrics = { workspace = true }
 rustfs-config = { workspace = true, features = ["observability"] }
+rustfs-data-usage = { workspace = true }
 # NOTE: This dependency on rustfs-ecstore is a known architectural limitation.
 # The obs crate imports types from ecstore for metrics collection.
 # Breaking this dependency would require defining traits in obs and

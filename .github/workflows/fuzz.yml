@@ -190,7 +190,8 @@ jobs:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
       # Fuzz targets build without the dial9 feature, so tokio_unstable is not needed.
-      RUSTFLAGS: "-C target-feature=-crt-static"
+      # Use lld with bounded linker threads so linking all instrumented harnesses stays within the pod memory budget.
+      RUSTFLAGS: "-C target-feature=-crt-static -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2"
     steps:
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -201,7 +202,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: nightly
-          cache-shared-key: fuzz-nightly-${{ env.CARGO_BUILD_TARGET }}-${{ hashFiles('fuzz/Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/fuzz_targets/**') }}
+          cache-shared-key: fuzz-nightly-${{ env.CARGO_BUILD_TARGET }}-cgu16-${{ hashFiles('fuzz/Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/fuzz_targets/**') }}
           cache-save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'schedule' }}
 
       - name: Install cargo-fuzz
@@ -209,10 +210,15 @@ jobs:
         with:
           tool: cargo-fuzz
 
+      - name: Install lld
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
+
       - name: Build selected fuzz targets
         env:
           # Keep memory-intensive instrumented rustc processes from crowding out the runner.
           CARGO_BUILD_JOBS: "2"
+          # Split monolithic ASan+SanCov LLVM modules across 16 codegen units so huge crates stay within 28 GB RAM.
+          FUZZ_CODEGEN_UNITS: "16"
           FUZZ_TARGET: ${{ needs.select-targets.outputs.targets_csv }}
         run: BUILD_ONLY=1 ./scripts/fuzz/run.sh
 

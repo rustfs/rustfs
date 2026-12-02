@@ -207,13 +207,16 @@ impl ListReadBudget {
         }
     }
 
+    fn weight(&self, fanout: usize) -> usize {
+        // Admit a full walk even when its fanout exceeds the configured budget.
+        fanout.max(1).min(self.capacity)
+    }
+
     async fn acquire(&self, fanout: usize) -> Result<Option<Arc<OwnedSemaphorePermit>>, tokio::sync::AcquireError> {
         if self.capacity == 0 {
             return Ok(None);
         }
-        // A single walk must remain admissible even when the topology exceeds
-        // the configured budget. Tokio accepts at most u32::MAX in one grant.
-        let weight = u32::try_from(fanout.max(1).min(self.capacity)).unwrap_or(u32::MAX);
+        let weight = u32::try_from(self.weight(fanout)).unwrap_or(u32::MAX);
         self.permits
             .clone()
             .acquire_many_owned(weight)
@@ -489,6 +492,12 @@ impl InstanceContext {
             })
             .acquire(fanout)
             .await
+    }
+
+    pub(crate) fn list_read_budget_has_capacity(&self, fanout: usize) -> Option<bool> {
+        self.list_read_budget
+            .get()
+            .map(|budget| budget.permits.available_permits() >= budget.weight(fanout))
     }
 
     /// Build a context bound to a specific lock manager.
@@ -1575,8 +1584,16 @@ mod tests {
 
     #[tokio::test]
     async fn list_read_budget_zero_preserves_unbounded_configuration() {
-        let budget = ListReadBudget::new(0);
-        assert!(budget.acquire(usize::MAX).await.expect("disabled budget").is_none());
+        let ctx = InstanceContext::new();
+        assert_eq!(ctx.list_read_budget_has_capacity(1), None);
+        ctx.list_read_budget.set(ListReadBudget::new(0)).expect("fresh context");
+        assert!(
+            ctx.acquire_list_read_budget(usize::MAX)
+                .await
+                .expect("disabled budget")
+                .is_none()
+        );
+        assert_eq!(ctx.list_read_budget_has_capacity(usize::MAX), Some(true));
     }
 
     #[tokio::test]
@@ -1611,6 +1628,8 @@ mod tests {
         let other = InstanceContext::new();
         other.list_read_budget.set(ListReadBudget::new(4)).expect("fresh context");
         let held = first.acquire_list_read_budget(4).await.expect("first context");
+        assert_eq!(same.list_read_budget_has_capacity(4), Some(false));
+        assert_eq!(other.list_read_budget_has_capacity(4), Some(true));
         let mut waiter = std::pin::pin!(same.acquire_list_read_budget(1));
         assert!(futures::poll!(&mut waiter).is_pending());
         assert!(
@@ -1622,6 +1641,18 @@ mod tests {
         );
         drop(held);
         assert!(waiter.await.expect("shared context resumed").is_some());
+        assert_eq!(same.list_read_budget_has_capacity(4), Some(true));
+    }
+
+    #[tokio::test]
+    async fn list_read_budget_reports_capacity_for_the_requested_fanout() {
+        let ctx = InstanceContext::new();
+        ctx.list_read_budget.set(ListReadBudget::new(64)).expect("fresh context");
+        let held = ctx.acquire_list_read_budget(48).await.expect("first walk");
+        assert_eq!(ctx.list_read_budget_has_capacity(16), Some(true));
+        assert_eq!(ctx.list_read_budget_has_capacity(48), Some(false));
+        drop(held);
+        assert_eq!(ctx.list_read_budget_has_capacity(48), Some(true));
     }
 
     #[test]

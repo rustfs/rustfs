@@ -807,6 +807,17 @@ fn gateway_post_archive_encoding_uses_form_content_fields() {
                 .request("GET", &format!("/{BUCKET}/quoted-utf8"), b"", &[], Some(0))
                 .await;
             assert_eq!(read.headers.get("content-type").map(String::as_str), Some("text/plain; name=\"café\""));
+            let overridden = root
+                .request(
+                    "GET",
+                    &format!("/{BUCKET}/quoted-utf8?response-content-type=text%2Fplain"),
+                    b"",
+                    &[],
+                    Some(0),
+                )
+                .await;
+            assert_eq!(overridden.status, 200, "{}", overridden.body);
+            assert_eq!(overridden.headers.get("content-type").map(String::as_str), Some("text/plain"));
             server.shutdown().await;
         },
     );
