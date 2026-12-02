@@ -126,6 +126,9 @@ fn bucket_scan_progress_response(progress: rustfs_data_usage::BucketScanProgress
         size: progress.size,
         sources_observed: progress.sources_observed,
         sources_total: progress.sources_total,
+        partial: Some(progress.partial),
+        converged: Some(progress.converged),
+        blocker: progress.blocker,
     }
 }
 
@@ -487,6 +490,9 @@ mod tests {
                 size: Some(71),
                 sources_observed: 1,
                 sources_total: 2,
+                partial: true,
+                converged: false,
+                blocker: Some("runtime_budget".to_owned()),
             })),
             ..Default::default()
         };
@@ -527,6 +533,9 @@ mod tests {
                 size,
                 sources_observed,
                 sources_total: 2,
+                partial: stage != BucketScanStage::Completed,
+                converged: stage == BucketScanStage::Completed,
+                blocker: (stage != BucketScanStage::Completed).then(|| "runtime_budget".to_owned()),
             };
             let expected = serde_json::to_value(&progress).expect("domain progress wire contract");
             let response = bucket_scan_progress_response(progress);

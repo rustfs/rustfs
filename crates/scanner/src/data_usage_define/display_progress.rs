@@ -229,6 +229,18 @@ impl DataUsageCache {
             },
             objects: accepted.map(|(objects, _, _)| u64::try_from(objects)).transpose().ok()?,
             size: accepted.map(|(_, size, _)| u64::try_from(size)).transpose().ok()?,
+            blocker: (completed.is_none()).then(|| {
+                self.info
+                    .scan_checkpoint
+                    .as_ref()
+                    .map_or("unknown", |checkpoint| match checkpoint.reason {
+                        super::DataUsageScanCheckpointReason::Runtime => "runtime_budget",
+                        super::DataUsageScanCheckpointReason::Objects => "object_budget",
+                        super::DataUsageScanCheckpointReason::Directories => "directory_budget",
+                        super::DataUsageScanCheckpointReason::Unknown => "unknown",
+                    })
+                    .to_owned()
+            }),
         })
     }
 
@@ -273,6 +285,7 @@ impl DataUsageCache {
         // previous accepted sample and its original time until it has another
         // measured range. This is a whole observation, never an added delta.
         let sample = previous
+            .as_ref()
             .filter(|previous| {
                 sample.objects.is_none()
                     && previous.objects.is_some()
@@ -286,7 +299,29 @@ impl DataUsageCache {
                     && previous.set_layout == sample.set_layout
                     && (previous.scanner_epoch, previous.scanner_cycle) <= (sample.scanner_epoch, sample.scanner_cycle)
             })
+            .cloned()
             .unwrap_or(sample);
+        // Idempotent per durable position: repeated checkpoints at the same
+        // cycle, epoch and accepted values must not churn the shared object.
+        // A later turn in the same cycle still replaces it when the sample
+        // grew, and completion always publishes the final authoritative value.
+        if let Some(previous) = &previous
+            && previous.matches(
+                &sample.bucket,
+                &sample.bucket_incarnation,
+                (sample.pool_index, sample.set_index),
+                movement_generation,
+            )
+            && previous.set_layout == sample.set_layout
+            && previous.scanner_epoch == sample.scanner_epoch
+            && previous.scanner_cycle == sample.scanner_cycle
+            && previous.stage == sample.stage
+            && previous.objects == sample.objects
+            && previous.size == sample.size
+            && previous.blocker == sample.blocker
+        {
+            return None;
+        }
         Some((path, serde_json::to_vec(&sample).ok()?, revision))
     }
 
@@ -300,11 +335,12 @@ impl DataUsageCache {
         };
         // A diagnostic write failure must not invalidate a durable checkpoint.
         // The next admitted checkpoint retries, with no request-path S3 listing.
-        let _ = timeout(
+        let result = timeout(
             Duration::from_secs(2),
             crate::save_config_with_publication_admission_for_epoch(store, &path, data, revision.preconditions(), epoch),
         )
         .await;
+        rustfs_scanner_metrics::metrics::global_metrics().record_scanner_progress_write(matches!(result, Ok(Ok(_))));
     }
 }
 
