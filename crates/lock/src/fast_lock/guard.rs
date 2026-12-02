@@ -77,6 +77,10 @@ impl FastLockGuard {
         &self.key
     }
 
+    pub(crate) fn is_held_on(&self, shard: &Arc<LockShard>) -> bool {
+        !self.released && self.shard.as_ref().is_some_and(|held| Arc::ptr_eq(held, shard))
+    }
+
     /// Get the lock mode (Shared or Exclusive)
     pub fn mode(&self) -> LockMode {
         self.mode

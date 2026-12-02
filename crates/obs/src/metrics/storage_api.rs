@@ -17,7 +17,7 @@ use std::time::Duration;
 
 pub(crate) use rustfs_ecstore::api::bucket::bandwidth::monitor::Monitor as ObsBucketBandwidthMonitor;
 use rustfs_ecstore::api::bucket::lifecycle::tier_last_day_stats::LastDayTierStats as ObsLastDayTierStats;
-pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::get_quota_config as obs_get_quota_config;
+use rustfs_ecstore::api::bucket::metadata_sys::get_global_bucket_metadata_sys;
 use rustfs_ecstore::api::bucket::replication::{
     BucketReplicationStats as SourceBucketReplicationStats, DurableMrfBucketBacklog, DurableMrfTargetBacklog,
     MrfBucketBacklogObservability, RuntimeReplicationTargetBacklog, durable_mrf_backlog_summary_snapshot,
@@ -30,7 +30,6 @@ pub(crate) use rustfs_ecstore::api::capacity::{
 pub(crate) use rustfs_ecstore::api::compression::is_disk_compression_enabled as obs_is_disk_compression_enabled;
 pub(crate) use rustfs_ecstore::api::data_usage::load_admin_data_usage_from_backend_cached as obs_load_data_usage_from_backend;
 pub(crate) use rustfs_ecstore::api::data_usage::load_compression_total_from_memory as obs_load_compression_total_from_memory;
-pub(crate) use rustfs_ecstore::api::error::Result as ObsEcstoreResult;
 pub(crate) use rustfs_ecstore::api::runtime::{
     bucket_monitor as obs_get_global_bucket_monitor, expiry_state_handle as obs_expiry_state_handle,
     global_tier_config_mgr as obs_global_tier_config_mgr, object_store_handle as obs_resolve_object_store_handle,
@@ -881,15 +880,33 @@ mod tests {
     }
 }
 
+pub(crate) async fn obs_bucket_quota_limits_for_metrics<'a>(
+    buckets: impl ExactSizeIterator<Item = &'a str> + Send,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<Vec<u64>> {
+    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        return None;
+    }
+    if buckets.len() == 0 {
+        return Some(Vec::new());
+    }
+    let Some(metadata) = get_global_bucket_metadata_sys() else {
+        return Some(vec![0; buckets.len()]);
+    };
+    let metadata = metadata.read().await.clone();
+    metadata.quota_limits_for_metrics(buckets, deadline).await
+}
+
 pub(crate) mod metrics {
     pub(crate) use super::storage_contracts::{BucketOperations, BucketOptions, StorageAdminApi};
 
     pub(crate) use super::{
-        ObsBucketBandwidthMonitor, ObsBucketReplicationStatsSnapshot, ObsEcstoreResult, ObsStore, ObsTierCounter,
-        obs_bucket_replication_stats_snapshot, obs_configured_remote_tier_types, obs_expiry_state_handle,
-        obs_get_global_bucket_monitor, obs_get_quota_config, obs_get_total_usable_capacity, obs_get_total_usable_capacity_free,
-        obs_is_disk_compression_enabled, obs_load_compression_total_from_memory, obs_load_data_usage_from_backend,
-        obs_local_tier_daily_stats, obs_on_demand_migration_backfill_snapshot, obs_on_demand_migration_snapshot,
-        obs_replication_site_stats_snapshot, obs_resolve_object_store_handle, obs_transition_state_handle,
+        ObsBucketBandwidthMonitor, ObsBucketReplicationStatsSnapshot, ObsStore, ObsTierCounter,
+        obs_bucket_quota_limits_for_metrics, obs_bucket_replication_stats_snapshot, obs_configured_remote_tier_types,
+        obs_expiry_state_handle, obs_get_global_bucket_monitor, obs_get_total_usable_capacity,
+        obs_get_total_usable_capacity_free, obs_is_disk_compression_enabled, obs_load_compression_total_from_memory,
+        obs_load_data_usage_from_backend, obs_local_tier_daily_stats, obs_on_demand_migration_backfill_snapshot,
+        obs_on_demand_migration_snapshot, obs_replication_site_stats_snapshot, obs_resolve_object_store_handle,
+        obs_transition_state_handle,
     };
 }

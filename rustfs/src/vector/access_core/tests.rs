@@ -107,6 +107,33 @@ fn vector_condition_sources_keep_current_tags_separate_from_request_and_effectiv
         assert_eq!(actual["RequestTag/project"], ["new"]);
         assert_eq!(actual["VectorBucketTag/department"], ["research"]);
     }
+
+    let mut encrypted_fixture = ResourceFixture::new();
+    encrypted_fixture.bucket.encryption = VectorEffectiveEncryptionV1::Aes256;
+    let inherited_aes = vector_conditions(
+        HashMap::new(),
+        &request_for(Operation::CreateIndex),
+        &encrypted_fixture.target(Operation::CreateIndex),
+        REGION,
+    )
+    .unwrap();
+    assert_eq!(inherited_aes["sseType"], ["AES256"]);
+    assert!(!inherited_aes.contains_key("kmsKeyArn"));
+
+    let kms_arn = "arn:aws:kms:us-east-1:123456789012:key/bucket-default-key";
+    encrypted_fixture.bucket.encryption = VectorEffectiveEncryptionV1::AwsKms {
+        key_id: kms_arn.into(),
+        kms_key_arn: kms_arn.into(),
+    };
+    let inherited_kms = vector_conditions(
+        HashMap::new(),
+        &request_for(Operation::CreateIndex),
+        &encrypted_fixture.target(Operation::CreateIndex),
+        REGION,
+    )
+    .unwrap();
+    assert_eq!(inherited_kms["sseType"], ["aws:kms"]);
+    assert_eq!(inherited_kms["kmsKeyArn"], [kms_arn]);
 }
 
 #[test]
@@ -148,7 +175,16 @@ async fn vector_bpa_and_bucket_deny_cover_all_21_actions_including_owner_policy_
     let fixture = ResourceFixture::new();
     let groups = None;
     for operation in Operation::ALL {
-        for principal in [json!("*"), json!({"AWS":"*"}), json!({"AWS":["user", "*"]})] {
+        for principal in [
+            json!("*"),
+            json!({"AWS":"*"}),
+            json!({"AWS":["user", "*"]}),
+            json!({"AWS":""}),
+            json!({"AWS":[""]}),
+            json!({"AWS":"?"}),
+            json!({"AWS":"user-*"}),
+            json!({"AWS":["user", "arn:aws:iam::123456789012:user/*"]}),
+        ] {
             let policy: BucketPolicy = serde_json::from_slice(
                 &serde_json::to_vec(&json!({
                     "Version":"2012-10-17", "Statement":[{"Effect":"Allow", "Principal":principal,

@@ -22,7 +22,8 @@ use crate::disk::{
 };
 use crate::error::StorageError;
 use crate::set_disk::SetDisks;
-use futures::future::join_all;
+use crate::storage_api_contracts::namespace::NamespaceLocking as _;
+use futures::future::{join_all, try_join_all};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -599,6 +600,74 @@ fn causal_transaction_order(states: &BTreeMap<Uuid, Vec<DeleteRecoveryInspection
 }
 
 impl SetDisks {
+    /// With the lifecycle fence held by the caller, check the exact set without
+    /// repairing payloads or settling delete transactions.
+    pub(crate) async fn probe_mrf_unversioned_absence(&self, bucket: &str, object: &str) -> crate::error::Result<bool> {
+        let first = {
+            let disks = self.disks.read().await;
+            disks
+                .iter()
+                .flatten()
+                .find(|disk| disk.is_local())
+                .or_else(|| disks.iter().flatten().next())
+                .cloned()
+        };
+        let Some(first) = first else {
+            return Ok(false);
+        };
+        let missing = async |disk: &DiskStore| match disk
+            .read_version("", bucket, object, "", &crate::disk::ReadOptions::default())
+            .await
+        {
+            Err(DiskError::FileNotFound | DiskError::FileVersionNotFound) => Ok(true),
+            Ok(_) => Ok(false),
+            Err(error) => Err(error),
+        };
+        if !missing(&first).await? {
+            return Ok(false);
+        }
+        // Lock order matches delete recovery: lifecycle, raw object, transaction, then inventory validation.
+        let namespace = self.new_ns_lock(bucket, object).await?;
+        let object_guard = namespace.get_read_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
+        let transaction_guard = self.acquire_delete_transaction_lock(bucket, object).await?;
+        let disks = self.get_disks_internal().await;
+        if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
+            return Ok(false);
+        }
+        // The fast rejection is a hint. Read every member under both locks
+        // before accepting a candidate absence.
+        if try_join_all(disks.iter().flatten().map(missing)).await?.contains(&false) {
+            return Ok(false);
+        }
+
+        // A recoverable transaction or legacy backup can restore the object.
+        // Require complete, empty discovery on every disk. No inspection or
+        // settlement is needed for this read-only path.
+        let budget = crate::object_api::DeleteRecoveryWorkBudget::for_disks(disks.len());
+        let transactions = try_join_all(
+            disks
+                .iter()
+                .flatten()
+                .map(|disk| discover_bounded(disk, bucket, object, &budget)),
+        )
+        .await?;
+        if transactions.iter().any(|transactions| !transactions.is_empty()) {
+            return Ok(false);
+        }
+        // Do not hold the registry read guard across RPC or disk I/O. A
+        // topology writer may have replaced a member while the probe ran.
+        let current = self.disks.read().await;
+        Ok(current.len() == disks.len()
+            && current.iter().zip(&disks).all(|(current, probed)| {
+                current
+                    .as_ref()
+                    .zip(probed.as_ref())
+                    .is_some_and(|(current, probed)| Arc::ptr_eq(current, probed))
+            })
+            && !object_guard.is_lock_lost()
+            && !transaction_guard.is_lock_lost())
+    }
+
     /// Publication follows the ordinary metadata quorum. Once a publication is
     /// attempted, response loss must never trigger blind rollback.
     pub(in crate::set_disk) async fn publish_delete_commit(
@@ -2632,6 +2701,9 @@ mod tests {
         for shape in ["live-backup", "foreign", "partial-history", "damaged-data", "causal-cycle"] {
             let bucket = "recover-marker-source-guards";
             let (dirs, store) = isolated_store_over_temp_disks().await;
+            store.pools[0].stop_endpoint_monitor_for_test().await;
+            store.background_cancel_token().expect("fixture background token").cancel();
+            tokio::task::yield_now().await;
             init_bucket_metadata_sys(store.clone(), Vec::new()).await;
             store
                 .make_bucket(
@@ -2652,7 +2724,7 @@ mod tests {
             set.disks.write().await[3] = None;
             let payload = vec![72; 1024 * 1024];
             let source = put(&store, bucket, &payload, true).await.unwrap();
-            store
+            let marker = store
                 .delete_object(
                     bucket,
                     "object",
@@ -2663,6 +2735,17 @@ mod tests {
                 )
                 .await
                 .expect("publish marker while one member lacks the source version");
+            let marker_id = marker.version_id.expect("the delete marker has a version ID");
+            for absent in [source, marker_id] {
+                assert_eq!(
+                    disks[3]
+                        .read_version("", bucket, "object", &absent.to_string(), &ReadOptions::default())
+                        .await
+                        .expect_err("the disconnected member must lack the source and marker"),
+                    DiskError::FileVersionNotFound,
+                    "{shape}: unexpected result reading version {absent}"
+                );
+            }
             set.disks.write().await[3] = Some(disks[3].clone());
             let mut first_info = disks[3]
                 .read_version("", bucket, "object", &first.to_string(), &ReadOptions::default())
@@ -2695,7 +2778,14 @@ mod tests {
                             DeleteOptions::default(),
                         )
                         .await
-                        .unwrap();
+                        .expect("remove the oldest member of the returning disk's history");
+                    assert_eq!(
+                        disks[3]
+                            .read_version("", bucket, "object", &oldest.to_string(), &ReadOptions::default())
+                            .await
+                            .expect_err("the returning disk's history must be incomplete before heal"),
+                        DiskError::FileVersionNotFound
+                    );
                 }
                 "damaged-data" => {
                     // Three metadata sources meet write quorum, but corrupting

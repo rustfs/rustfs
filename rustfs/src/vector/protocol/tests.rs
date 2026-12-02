@@ -886,3 +886,70 @@ fn query_response_preserves_finite_and_absent_distances() {
         );
     }
 }
+
+#[test]
+fn bucket_policy_size_is_validated_in_bytes() {
+    let valid_policy = format!("{{\"s\":\"{}\"}}", "x".repeat(20 * 1024 - 8));
+    assert_eq!(valid_policy.len(), 20 * 1024);
+    assert!(parse("PutVectorBucketPolicy", json!({"vectorBucketName":"test-bucket","policy":valid_policy})).is_ok());
+    for invalid_policy in [String::new(), format!("{{\"s\":\"{}\"}}", "x".repeat(20 * 1024 - 7))] {
+        let error =
+            parse("PutVectorBucketPolicy", json!({"vectorBucketName":"test-bucket","policy":invalid_policy})).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Validation);
+        let body: Value = serde_json::from_slice(&error.body_bytes()).unwrap();
+        assert_eq!(body["fieldList"][0]["path"], "policy");
+    }
+}
+
+#[test]
+fn untag_resource_validates_each_requested_key() {
+    let route = Route::recognize(&Method::DELETE, "/tags/arn%3Aaws%3As3vectors%3Aus-east-1%3A%3Abucket%2Ftest-bucket").unwrap();
+    // The S3 Vectors model bounds each TagKey, but gives TagKeyList no maximum length.
+    let query = (0..51).map(|idx| format!("tagKeys=k{idx}")).collect::<Vec<_>>().join("&");
+    let Request::UntagResource(input) = route.parse(Some(&query), b"", REGION).unwrap() else {
+        panic!("expected UntagResource")
+    };
+    assert_eq!(input.tag_keys.len(), 51);
+    let error = route.parse(Some(&format!("{query}&tagKeys=")), b"", REGION).unwrap_err();
+    let body: Value = serde_json::from_slice(&error.body_bytes()).unwrap();
+    assert_eq!(body["fieldList"][0]["path"], "tagKeys[51]");
+}
+
+#[test]
+fn kms_key_arn_follows_the_service_model() {
+    let prefix = "arn:aws:kms:us-east-1:123456789012:key/";
+    let longest = format!("{prefix}{}", "a".repeat(2048 - prefix.len()));
+    for valid_kms_arn in [
+        "arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "arn:aws-cn:kms:cn-north-1:123456789012:key/mrk-1234567890abcdef",
+        "arn:aws-us-gov:kms:us-gov-west-1:123456789012:key/key_1.2",
+        &longest,
+    ] {
+        assert!(
+            parse(
+                "CreateVectorBucket",
+                json!({
+                    "vectorBucketName":"test-bucket",
+                    "encryptionConfiguration":{"sseType":"aws:kms","kmsKeyArn":valid_kms_arn}
+                })
+            )
+            .is_ok(),
+            "expected valid KMS ARN: {valid_kms_arn}"
+        );
+    }
+
+    for invalid_kms_arn in [
+        "arn:aws:kms:us-east-1:12345:key/1234abcd",
+        "arn:aws:kms:us-east-1:123456789012:alias/example",
+        "arn:aws:kms:us-east-1:123456789012:key/",
+        &format!("{longest}a"),
+    ] {
+        assert_validation(
+            "CreateVectorBucket",
+            json!({
+                "vectorBucketName":"test-bucket",
+                "encryptionConfiguration":{"sseType":"aws:kms","kmsKeyArn":invalid_kms_arn}
+            }),
+        );
+    }
+}

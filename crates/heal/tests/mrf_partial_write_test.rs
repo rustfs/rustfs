@@ -737,6 +737,157 @@ async fn degraded_deleted_partial_write_is_discharged_by_an_absence_proof_inner(
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_unversioned_partial_write_is_discharged_automatically_after_delete() {
+    use rustfs_common::mrf_channel::{MrfDurableRepairAnchor, MrfIntent, MrfKind, MrfScope, try_rearm_mrf_replay_intent};
+    use storage_api::integration::{DeleteOptions, NamespaceLocking as _, lookup_config_for_pools};
+
+    const BUCKET: &str = "held-absence";
+    const OBJECT: &str = "chunks/held-then-deleted";
+    temp_env::async_with_vars(
+        [
+            ("RUSTFS_HEAL_MRF_ENABLE", Some("true")),
+            ("RUSTFS_SHARD_INTEGRITY_WRITE", Some("false")),
+            ("RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE", Some("false")),
+        ],
+        async {
+            let env = TestECStoreEnv::builder().disk_count(9).build().await;
+            env.ecstore
+                .set_storage_class(lookup_config_for_pools(&Default::default(), &[9]).expect("EC:3 for nine drives"));
+            env.make_bucket(BUCKET, false).await;
+            let set = env.ecstore.pools[0].get_disks(0);
+            let manager = manager(&env);
+            mrf_queue::spawn_mrf_consumer(manager.clone());
+            let offline = set.disks.write().await[8].take();
+            assert!(offline.is_some(), "the ninth drive must start connected");
+            let payload = vec![7; 2 * 1024 * 1024];
+            put(&env, BUCKET, OBJECT, &payload, false).await;
+            assert!(snapshot_contains(OBJECT).await, "the degraded PUT must commit a durable obligation");
+            set.disks.write().await[8] = offline;
+            manager.start().await.expect("start the MRF manager");
+            assert!(
+                wait_until(|| async {
+                    mrf_queue::list_legacy_responsibilities(None, 32).await.is_ok_and(|listing| {
+                        listing
+                            .responsibilities
+                            .iter()
+                            .any(|row| row.bucket == BUCKET && row.object == OBJECT && row.status == "held_unverified_legacy")
+                    })
+                })
+                .await,
+                "legacy repair must park the responsibility before the DELETE"
+            );
+
+            let incarnation = env
+                .ecstore
+                .bucket_incarnation_id_from_disk(BUCKET)
+                .await
+                .expect("load the bucket incarnation");
+            let mut intent = MrfIntent {
+                bucket: Arc::from(BUCKET),
+                object: Arc::from(OBJECT),
+                version_id: None,
+                kind: MrfKind::PartialWrite,
+                scope: Some(MrfScope {
+                    pool_index: 0,
+                    set_index: 0,
+                }),
+                lease: None,
+                enqueued_at_ms: 0,
+                attempts: 0,
+                delete_marker_purge: None,
+            };
+            assert_eq!(
+                try_rearm_mrf_replay_intent(&mut intent),
+                rustfs_common::mrf_channel::MrfIngressResult::Enqueued
+            );
+            let mut anchor = MrfDurableRepairAnchor::from_intent(&intent, incarnation).expect("valid exact test anchor");
+            let namespace = set.new_ns_lock(BUCKET, OBJECT).await.expect("object namespace lock");
+            let writer = namespace
+                .get_write_lock(Duration::from_secs(2))
+                .await
+                .expect("hold object write lock");
+            assert!(
+                !tokio::time::timeout(Duration::from_secs(2), env.ecstore.probe_mrf_unversioned_absence(&anchor))
+                    .await
+                    .expect("a present object must finish the probe while the writer owns its namespace")
+                    .expect("check the present object")
+            );
+            drop(writer);
+            assert!(snapshot_contains(OBJECT).await, "a healthy legacy object cannot retire the obligation");
+
+            const PREPARED: &str = "chunks/prepared-delete";
+            put(&env, BUCKET, PREPARED, &payload, false).await;
+            let transaction = uuid::Uuid::new_v4();
+            let disks = set.disks.read().await.clone();
+            for disk in disks.iter().flatten() {
+                disk.delete_version_recoverable(
+                    BUCKET,
+                    PREPARED,
+                    rustfs_filemeta::FileInfo {
+                        name: PREPARED.to_owned(),
+                        ..Default::default()
+                    },
+                    false,
+                    DeleteOptions {
+                        old_data_dir: Some(transaction),
+                        delete_recovery_bucket_incarnation: Some(incarnation),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("prepare the transaction without publishing its commit");
+                assert!(matches!(
+                    disk.read_version("", BUCKET, PREPARED, "", &ReadOptions::default()).await,
+                    Err(DiskError::FileNotFound | DiskError::FileVersionNotFound)
+                ));
+            }
+            let mut prepared = anchor.clone();
+            prepared.object = Arc::from(PREPARED);
+            assert!(
+                !env.ecstore
+                    .probe_mrf_unversioned_absence(&prepared)
+                    .await
+                    .expect("inspect prepared delete"),
+                "recovery evidence must prevent false absence when every live path is missing"
+            );
+
+            env.ecstore
+                .delete_object(BUCKET, OBJECT, ObjectOptions::default())
+                .await
+                .expect("delete the parked object");
+            let offline = set.disks.write().await[8].take();
+            assert!(
+                !matches!(env.ecstore.probe_mrf_unversioned_absence(&anchor).await, Ok(true)),
+                "one unavailable drive prevents exact absence verification"
+            );
+            set.disks.write().await[8] = offline;
+            anchor.bucket_incarnation_id = uuid::Uuid::new_v4();
+            assert!(
+                !matches!(env.ecstore.probe_mrf_unversioned_absence(&anchor).await, Ok(true)),
+                "another bucket incarnation cannot authorize absence"
+            );
+            assert!(
+                wait_until(|| async { !snapshot_contains(OBJECT).await }).await,
+                "a held responsibility with proven absence must clear automatically"
+            );
+            assert_eq!(
+                manager.get_statistics().await.unverified_tasks,
+                1,
+                "absence probes must not enqueue another Deep heal"
+            );
+            assert!(
+                env.ecstore
+                    .get_object_info(BUCKET, OBJECT, &ObjectOptions::default())
+                    .await
+                    .is_err()
+            );
+            manager.stop().await.expect("stop the MRF manager");
+        },
+    )
+    .await;
+}
+
 async fn wait_until<F: FnMut() -> Fut, Fut: Future<Output = bool>>(mut probe: F) -> bool {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {

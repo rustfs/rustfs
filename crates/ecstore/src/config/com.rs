@@ -2008,10 +2008,12 @@ fn sync_rendered_target_section(
 
 fn encode_server_config_blob(cfg: &Config, seed: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut root = seed.and_then(parse_object_seed).unwrap_or_default();
-    root.insert(
-        rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS.into(),
-        super::vector_maintenance::encode(cfg)?,
-    );
+    if !super::vector_maintenance::is_default(cfg) || root.contains_key(rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS) {
+        root.insert(
+            rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS.into(),
+            super::vector_maintenance::encode(cfg)?,
+        );
+    }
 
     if !matches!(root.get("version"), Some(Value::String(v)) if !v.trim().is_empty()) {
         root.insert("version".to_string(), Value::String("33".to_string()));
@@ -3595,6 +3597,7 @@ mod tests {
                 replication_decision: String::new(),
                 checksum: None,
                 multipart_completion_replayed: false,
+                put_usage: None,
                 backfilled_old_current_size: None,
                 ec_block_size: None,
             }
@@ -6165,5 +6168,44 @@ mod tests {
 
         assert!(err.is_quorum_error(), "expected quorum error, got {err:?}");
         assert_eq!(store.heal_calls.load(Ordering::SeqCst), 1, "heal should still be attempted");
+    }
+
+    #[test]
+    fn test_encode_server_config_blob_omits_default_s3vectors_maintenance_and_preserves_explicit() {
+        super::super::init();
+        let default_cfg = Config::new();
+        assert!(
+            default_cfg.0.contains_key(rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS),
+            "Config::new() after config::init() populates default KVS"
+        );
+
+        let blob = encode_server_config_blob(&default_cfg, None).expect("encode default server config");
+        let parsed: serde_json::Map<String, Value> = serde_json::from_slice(&blob).expect("parse encoded config");
+        assert!(
+            !parsed.contains_key(rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS),
+            "unrelated config saves must not inject default s3vectors_maintenance"
+        );
+
+        let mut enabled_cfg = Config::new();
+        let mut kvs = super::super::vector_maintenance::DEFAULT_KVS.clone();
+        kvs.insert(rustfs_config::ENABLE_KEY.into(), "on".into());
+        kvs.insert(rustfs_config::S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT.into(), "vec-maint-user".into());
+        super::super::vector_maintenance::install(&mut enabled_cfg, kvs);
+
+        let enabled_blob = encode_server_config_blob(&enabled_cfg, None).expect("encode enabled vector maintenance");
+        let enabled_parsed: serde_json::Map<String, Value> = serde_json::from_slice(&enabled_blob).expect("parse enabled config");
+        assert_eq!(
+            enabled_parsed[rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS]["enable"],
+            Value::String("on".into())
+        );
+
+        // Resetting back to defaults on an existing seed that already contains s3vectors_maintenance
+        // must overwrite the existing entry back to "off".
+        let reset_blob = encode_server_config_blob(&default_cfg, Some(&enabled_blob)).expect("encode reset config");
+        let reset_parsed: serde_json::Map<String, Value> = serde_json::from_slice(&reset_blob).expect("parse reset config");
+        assert_eq!(
+            reset_parsed[rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS]["enable"],
+            Value::String("off".into())
+        );
     }
 }

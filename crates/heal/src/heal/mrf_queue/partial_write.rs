@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::{
-    HealManager, MrfConsumerConfig, MrfDurableRepairAnchor, MrfIntent, MrfLegacyRiskAcceptanceRequest, MrfQueueKey, queue_key,
-    submit_mrf_heal_request,
+    HealManager, MrfConsumerConfig, MrfDurableRepairAnchor, MrfIntent, MrfKind, MrfLegacyRiskAcceptanceRequest, MrfQueueKey,
+    queue_key, submit_mrf_heal_request,
 };
 use rustfs_common::mrf_channel::{
     MrfDurableAdmissionError, MrfIngressResult, MrfVerifiedRepairDisposition, MrfVerifiedRepairEvent, release_mrf_intent,
@@ -22,7 +22,7 @@ use rustfs_common::mrf_channel::{
 };
 use rustfs_heal_contracts::heal_channel::HealAdmissionResult;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
@@ -34,7 +34,11 @@ const MAX_OPERATOR_REFERENCE_BYTES: usize = 256;
 const LIFECYCLE_CHECKPOINT_RECORD_OVERHEAD_BYTES: usize = 256;
 const MAX_UNVERIFIED_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 const MRF_RETIREMENT_PROOF_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+const MRF_HELD_ABSENCE_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const MRF_IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+const MRF_DISPATCH_IDENTITY_START_BUDGET: Duration = Duration::from_secs(1);
+
+pub(super) type BucketGeneration = (Arc<str>, Uuid);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PartialWriteKey {
@@ -291,7 +295,7 @@ pub(super) struct PartialWrites {
     retry_index: HashSet<PartialWriteKey>,
     identity_probe_order: VecDeque<PartialWriteKey>,
     identity_probe_index: HashSet<PartialWriteKey>,
-    retirement_checks: HashMap<(Arc<str>, Uuid), (Instant, bool)>,
+    retirement_checks: HashMap<BucketGeneration, (Instant, bool)>,
     unresolved_generation_candidate: Option<PartialWriteKey>,
     pub(super) pending_lifecycle_transition: Option<PendingLifecycleTransition>,
     bytes: usize,
@@ -412,67 +416,104 @@ impl PartialWrites {
         self.entries.values().filter_map(|entry| entry.anchor.as_ref())
     }
 
-    pub(super) async fn note_retired_generation_proofs(&mut self, manager: &HealManager) {
-        let mut intents_by_generation: HashMap<(Arc<str>, Uuid), Vec<&MrfIntent>> = HashMap::new();
-        for entry in self.entries.values() {
+    pub(super) fn plan_maintenance(
+        &mut self,
+        probe_retirement: bool,
+        probe_held: bool,
+    ) -> (Option<BucketGeneration>, Option<MrfDurableRepairAnchor>) {
+        let now = Instant::now();
+        let mut due_generation = None;
+        let mut held = None;
+        let mut generations = HashMap::new();
+        for (key, entry) in &mut self.entries {
             if !entry.persisted {
                 continue;
             }
-            let Some(source_incarnation) = entry.source_bucket_incarnation_id else {
+            let Some(source) = entry.source_bucket_incarnation_id else {
                 continue;
             };
-            if !MrfDurableRepairAnchor::is_eligible_for_source(&entry.intent, source_incarnation) {
+            if !MrfDurableRepairAnchor::is_eligible_for_source(&entry.intent, source) {
                 continue;
             }
-            intents_by_generation
-                .entry((entry.intent.bucket.clone(), source_incarnation))
-                .or_default()
-                .push(&entry.intent);
+            let bucket = &entry.intent.bucket;
+            let retirement = match generations.entry((bucket.as_ref(), source)) {
+                Entry::Occupied(previous) => previous.into_mut(),
+                Entry::Vacant(generation) => {
+                    let (next, retired) = *self.retirement_checks.entry((bucket.clone(), source)).or_insert((now, false));
+                    if probe_retirement
+                        && !retired
+                        && next <= now
+                        && due_generation.as_ref().is_none_or(|(_, _, due)| next < *due)
+                    {
+                        due_generation = Some((bucket.clone(), source, next));
+                    }
+                    generation.insert(retired.then(Vec::new))
+                }
+            };
+            if let Some(anchors) = retirement {
+                if let Some(anchor) = MrfDurableRepairAnchor::from_intent(&entry.intent, source) {
+                    // The retirement record also covers responsibilities that
+                    // never reached object-heal admission.
+                    if entry.anchor.as_ref() != Some(&anchor) {
+                        entry.anchor = Some(anchor.clone());
+                    }
+                    anchors.push(anchor);
+                }
+                continue;
+            }
+
+            if probe_held
+                && matches!(entry.state, ResponsibilityState::HeldUnverifiedLegacy { .. })
+                && entry.intent.kind == MrfKind::PartialWrite
+                && entry.intent.scope.is_some()
+                && entry.intent.version_id.is_none_or(|version| version == [0; 16])
+                && !entry.intent.object.ends_with('/')
+                && entry.next_attempt <= now
+                && held.is_none_or(|(_, due)| entry.next_attempt < due)
+            {
+                held = Some((key, entry.next_attempt));
+            }
         }
 
         self.retirement_checks
-            .retain(|generation, _| intents_by_generation.contains_key(generation));
-        let now = Instant::now();
-        for ((bucket, incarnation), intents) in intents_by_generation {
-            let retired = match self.retirement_checks.get(&(bucket.clone(), incarnation)) {
-                Some((_, true)) => true,
-                Some((checked_at, false))
-                    if now.saturating_duration_since(*checked_at) < MRF_RETIREMENT_PROOF_RECHECK_INTERVAL =>
-                {
-                    false
-                }
-                _ => {
-                    let retired = manager
-                        .mrf_bucket_incarnation_retired(bucket.as_ref(), incarnation)
-                        .await
-                        .unwrap_or(false);
-                    self.retirement_checks.insert((bucket.clone(), incarnation), (now, retired));
-                    retired
-                }
-            };
-            if !retired {
-                continue;
-            }
-
-            for intent in intents {
-                let Some(anchor) = MrfDurableRepairAnchor::from_intent(intent, incarnation)
-                    .filter(|anchor| anchor.bucket_incarnation_id == incarnation)
-                else {
-                    continue;
-                };
-                rustfs_common::mrf_channel::note_mrf_verified_repair(MrfVerifiedRepairEvent {
-                    kind: anchor.kind,
-                    bucket: anchor.bucket,
-                    object: anchor.object,
-                    version_id: anchor.version_id,
-                    scope: anchor.scope,
-                    delete_marker_purge: anchor.delete_marker_purge,
-                    lease: Some(anchor.lease),
-                    bucket_incarnation_id: anchor.bucket_incarnation_id,
-                    disposition: MrfVerifiedRepairDisposition::AuthoritativelyAbsent,
-                });
-            }
+            .retain(|(bucket, incarnation), _| generations.contains_key(&(bucket.as_ref(), *incarnation)));
+        for anchor in generations.into_values().flatten().flatten() {
+            publish_mrf_absence(anchor);
         }
+
+        let retirement = due_generation.and_then(|(bucket, source, _)| {
+            let generation = (bucket, source);
+            self.retirement_checks.get_mut(&generation)?.0 = now + MRF_RETIREMENT_PROOF_RECHECK_INTERVAL;
+            Some(generation)
+        });
+        let held_key = held.map(|(key, _)| key.clone());
+        let held = held_key.and_then(|key| {
+            let entry = self.entries.get_mut(&key)?;
+            let anchor = MrfDurableRepairAnchor::from_intent(&entry.intent, key.source_bucket_incarnation_id?)?;
+            entry.next_attempt = now + MRF_HELD_ABSENCE_RECHECK_INTERVAL;
+            entry.anchor = Some(anchor.clone());
+            Some(anchor)
+        });
+        (retirement, held)
+    }
+
+    pub(super) fn note_bucket_retired(&mut self, generation: &BucketGeneration) {
+        if let Some((_, retired)) = self.retirement_checks.get_mut(generation) {
+            *retired = true;
+        }
+    }
+
+    pub(super) fn note_held_absence_proof(&self, anchor: MrfDurableRepairAnchor) -> bool {
+        let key = PartialWriteKey::from_anchor(&anchor);
+        if self.entries.get(&key).is_some_and(|entry| {
+            entry.persisted
+                && matches!(entry.state, ResponsibilityState::HeldUnverifiedLegacy { .. })
+                && entry.anchor.as_ref() == Some(&anchor)
+        }) {
+            publish_mrf_absence(anchor);
+            return true;
+        }
+        false
     }
 
     pub(super) fn park_unverified_legacy(&mut self, anchor: &MrfDurableRepairAnchor) -> bool {
@@ -550,7 +591,7 @@ impl PartialWrites {
 
     pub(super) fn checkpoint_records(
         &self,
-        digest_for: impl Fn(&MrfIntent) -> Option<[u8; 32]>,
+        mut digest_for: impl FnMut(&MrfIntent) -> Option<[u8; 32]>,
     ) -> Vec<ResponsibilityCheckpoint> {
         self.entries
             .values()
@@ -1016,15 +1057,17 @@ impl PartialWrites {
             return lifecycle_changed;
         }
         let in_flight = manager.try_in_flight_durable_mrf_anchors();
-        for key in ready {
-            let Some(entry) = self.entries.get_mut(&key) else {
+        let identity_cutoff = Instant::now() + MRF_DISPATCH_IDENTITY_START_BUDGET;
+        let mut observed_buckets = HashMap::new();
+        for key in &ready {
+            let Some(entry) = self.entries.get_mut(key) else {
                 continue;
             };
-            entry.next_attempt = Instant::now() + config.admission_backoff;
             if entry.attempt_in_flight
                 && let Some(in_flight) = in_flight.as_ref()
             {
                 if entry.anchor.as_ref().is_some_and(|anchor| in_flight.contains(anchor)) {
+                    entry.next_attempt = Instant::now() + config.admission_backoff;
                     continue;
                 }
                 // A terminal attempt without proof remains owned by the journal.
@@ -1032,10 +1075,26 @@ impl PartialWrites {
                 entry.defer_unverified_attempt(Instant::now(), config.admission_backoff);
                 continue;
             }
-            // The bucket can be deleted and recreated while an obligation is
-            // parked, so every dispatch must compare against a fresh identity.
-            if let Ok(Some(anchor)) = manager.durable_mrf_repair_anchor(&entry.intent).await {
-                entry.anchor = Some(anchor.clone());
+            // The observation belongs to this batch. The storage repair
+            // still acquires its own fence for the expected incarnation.
+            let observed = if let Some(purge) = entry.intent.delete_marker_purge.as_ref() {
+                Some(purge.bucket_incarnation_id)
+            } else {
+                let bucket = key.identity.bucket.as_ref();
+                match observed_buckets.entry(bucket) {
+                    Entry::Occupied(observation) => *observation.get(),
+                    Entry::Vacant(observation) => {
+                        if Instant::now() >= identity_cutoff {
+                            // Leave unexamined work due in the rotated retry queue.
+                            continue;
+                        }
+                        let incarnation = manager.mrf_bucket_incarnation_id(bucket).await.ok().flatten();
+                        *observation.insert(incarnation)
+                    }
+                }
+            };
+            if let Some(anchor) = observed.and_then(|incarnation| MrfDurableRepairAnchor::from_intent(&entry.intent, incarnation))
+            {
                 if let Some(source_bucket_incarnation_id) = entry.source_bucket_incarnation_id
                     && source_bucket_incarnation_id != anchor.bucket_incarnation_id
                 {
@@ -1053,6 +1112,7 @@ impl PartialWrites {
                     lifecycle_changed = true;
                     continue;
                 }
+                entry.anchor = Some(anchor.clone());
                 // Proofless legacy results stay owned by the durable journal;
                 // the lifecycle checkpoint determines whether this process
                 // retries or waits for an explicit operator action.
@@ -1199,6 +1259,20 @@ impl PartialWrites {
         self.identity_probe_index.retain(|key| self.entries.contains_key(key));
         true
     }
+}
+
+fn publish_mrf_absence(anchor: MrfDurableRepairAnchor) {
+    rustfs_common::mrf_channel::note_mrf_verified_repair(MrfVerifiedRepairEvent {
+        kind: anchor.kind,
+        bucket: anchor.bucket,
+        object: anchor.object,
+        version_id: anchor.version_id,
+        scope: anchor.scope,
+        delete_marker_purge: anchor.delete_marker_purge,
+        lease: Some(anchor.lease),
+        bucket_incarnation_id: anchor.bucket_incarnation_id,
+        disposition: MrfVerifiedRepairDisposition::AuthoritativelyAbsent,
+    });
 }
 
 fn validate_operator_audit_fields(actor: &str, reason: &str, reference: &str, request_id: Uuid) -> Result<(), &'static str> {
@@ -2680,9 +2754,10 @@ mod tests {
             .admit_with_source_incarnation(item.clone(), Some(incarnation), 1, 8192)
             .expect("retain exact old-generation responsibility");
         partial_writes.mark_persisted();
-        let key = PartialWriteKey::new(&item, Some(incarnation));
-        let anchor = MrfDurableRepairAnchor::from_intent(&item, incarnation).expect("exact retirement anchor");
-        partial_writes.entries.get_mut(&key).expect("durable responsibility").anchor = Some(anchor);
+        assert!(
+            partial_writes.anchors().next().is_none(),
+            "this responsibility has not reached object-heal admission"
+        );
 
         assert!(
             !manager
@@ -2696,7 +2771,7 @@ mod tests {
             .await
             .expect("normal bucket deletion publishes durable retirement evidence");
 
-        partial_writes.note_retired_generation_proofs(manager.as_ref()).await;
+        retirement_tests::check_retirement_once(&mut partial_writes, manager.as_ref()).await;
         let config = MrfConsumerConfig::default();
         let mut runtime = MrfRuntime {
             partial_writes,

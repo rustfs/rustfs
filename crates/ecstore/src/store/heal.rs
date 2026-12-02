@@ -592,6 +592,59 @@ impl ECStore {
         .await
     }
 
+    /// Check whether an unversioned MRF target is absent from its original set.
+    /// A true result requires every configured drive and no pending delete recovery.
+    ///
+    /// # Errors
+    /// Returns an error if storage cannot establish identity, locks, or complete reads.
+    pub async fn probe_mrf_unversioned_absence(
+        &self,
+        anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor,
+    ) -> Result<bool> {
+        use rustfs_common::mrf_channel::MrfKind;
+
+        let (Some(scope), None, MrfKind::PartialWrite) = (anchor.scope, anchor.version_id, anchor.kind) else {
+            return Ok(false);
+        };
+        let bucket = anchor.bucket.as_ref();
+        let object = anchor.object.as_ref();
+        if anchor.bucket_incarnation_id.is_nil()
+            || self.ctx.lock_manager().is_disabled()
+            || super::utils::is_reserved_or_invalid_bucket(bucket, false)
+            || object.ends_with('/')
+        {
+            return Ok(false);
+        }
+        let pool_index = scope.pool_index as usize;
+        let set_index = scope.set_index as usize;
+        let opts = HealOpts {
+            pool: Some(pool_index),
+            set: Some(set_index),
+            ..Default::default()
+        };
+        let bucket_guard = self
+            .acquire_bucket_incarnation_fence(bucket, anchor.bucket_incarnation_id)
+            .await?;
+        let pool = self
+            .pools
+            .get(pool_index)
+            .ok_or_else(|| invalid_heal_pool_index(pool_index, self.pools.len()))?;
+        if self.pool_meta.read().await.is_suspended(pool_index) {
+            return Ok(false);
+        }
+        let set = pool.get_disks_for_heal_object(object, &opts)?;
+        let absent = self
+            .run_external_decommission_capacity_heal(pool_index, bucket, object, opts, |opts| async move {
+                if opts.no_lock {
+                    return Ok(false);
+                }
+                set.probe_mrf_unversioned_absence(bucket, object).await
+            })
+            .await?;
+        self.validate_bucket_incarnation_fence(&bucket_guard, bucket)?;
+        Ok(absent)
+    }
+
     async fn acquire_heal_format_fence(
         &self,
     ) -> Result<(
@@ -1453,24 +1506,10 @@ impl ECStore {
                 Err(err) => vec![Err(err)],
             }
         } else {
-            let mut futures = Vec::with_capacity(heal_pools.len());
-            for pool in heal_pools {
-                let pool_idx = pool.pool_idx;
-                let pool_object = object.clone();
-                let opts = *opts;
-                futures.push(self.run_external_decommission_capacity_heal(
-                    pool_idx,
-                    bucket,
-                    &object,
-                    opts,
-                    move |opts| async move {
-                        #[cfg(test)]
-                        crate::core::pools::notify_decommission_external_heal_operation_started(store_id);
-                        pool.heal_object_with_absence(bucket, &pool_object, version_id, &opts, proof)
-                            .await
-                    },
-                ));
-            }
+            let capacity_store = (!self.single_pool()).then_some(self);
+            let futures = heal_pools
+                .iter()
+                .map(|pool| pool.heal_object_with_absence(bucket, &object, version_id, opts, proof, capacity_store));
             join_all(futures).await
         };
 
@@ -1524,7 +1563,7 @@ impl ECStore {
             version_id
         };
         let (before, error, absence) = pool
-            .heal_object_with_absence(RUSTFS_META_BUCKET, POOL_META_NAME, version, &inspect_opts, proof)
+            .heal_object_with_absence(RUSTFS_META_BUCKET, POOL_META_NAME, version, &inspect_opts, proof, None)
             .await?;
         let target = pool.get_disks_for_heal_object(POOL_META_NAME, opts)?;
         let owns_replica = Arc::ptr_eq(&target, &pool.get_disks_by_key(POOL_META_NAME));
@@ -1543,7 +1582,7 @@ impl ECStore {
             return Ok((before, Some(error), None));
         }
         let (mut after, error, _) = pool
-            .heal_object_with_absence(RUSTFS_META_BUCKET, POOL_META_NAME, version, &inspect_opts, proof)
+            .heal_object_with_absence(RUSTFS_META_BUCKET, POOL_META_NAME, version, &inspect_opts, proof, None)
             .await?;
         after.before = before.before;
         if guard.is_lock_lost() {

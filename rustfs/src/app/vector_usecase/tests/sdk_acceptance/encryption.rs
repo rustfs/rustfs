@@ -2071,3 +2071,90 @@ fn vector_aws_sdk_aes256_uses_production_kms_startup_context() {
         },
     );
 }
+
+#[test]
+#[serial_test::serial]
+fn vector_aws_sdk_aes256_local_master_key_without_external_kms_and_inherited_abac() {
+    let master_key = key_material();
+    temp_env::with_vars([("RUSTFS_SSE_S3_MASTER_KEY", Some(master_key.as_str()))], || {
+        run_large_stack_test("vector-sdk-aes256-local-master-key", || async {
+            let fixture = Fixture::new().await;
+            assert!(fixture.app.kms().handle().get_encryption_service().await.is_none());
+            reset_sse_dek_provider();
+            let _reset = ProviderReset;
+            let server = SdkServer::new(&fixture).await;
+            let result = AssertUnwindSafe(async {
+                let bucket = format!("sdk-local-aes-{}", Uuid::new_v4().simple());
+                let created = server
+                    .client
+                    .create_vector_bucket()
+                    .vector_bucket_name(&bucket)
+                    .encryption_configuration(aes())
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(created.vector_bucket_arn().is_some());
+
+                // Verify inherited bucket encryption populates `s3vectors:sseType = "AES256"` on CreateIndex (#26).
+                fixture
+                    .set_statements(json!([
+                        {"Effect":"Allow","Action":"s3vectors:*","Resource":"*"},
+                        {"Effect":"Deny","Action":"s3vectors:CreateIndex","Resource":"*",
+                         "Condition":{"StringEquals":{"s3vectors:sseType":"AES256"}}}
+                    ]))
+                    .await;
+                sdk_error!(
+                    server
+                        .client
+                        .create_index()
+                        .vector_bucket_name(&bucket)
+                        .index_name("denied.inherited")
+                        .data_type(DataType::Float32)
+                        .dimension(2)
+                        .distance_metric(DistanceMetric::Euclidean)
+                        .send()
+                        .await,
+                    "AccessDeniedException",
+                    403
+                );
+
+                fixture
+                    .set_statements(json!([
+                        {"Effect":"Allow","Action":"s3vectors:*","Resource":"*"},
+                        {"Effect":"Deny","Action":"s3:*","Resource":"*"}
+                    ]))
+                    .await;
+                let index = server
+                    .client
+                    .create_index()
+                    .vector_bucket_name(&bucket)
+                    .index_name("local.aes.index")
+                    .data_type(DataType::Float32)
+                    .dimension(2)
+                    .distance_metric(DistanceMetric::Euclidean)
+                    .send()
+                    .await
+                    .unwrap();
+                let index_arn = index.index_arn().unwrap();
+                put_and_read(&server, index_arn).await;
+                server
+                    .client
+                    .delete_vectors()
+                    .index_arn(index_arn)
+                    .keys("alpha")
+                    .keys("beta")
+                    .send()
+                    .await
+                    .unwrap();
+                server.client.delete_index().index_arn(index_arn).send().await.unwrap();
+            })
+            .catch_unwind()
+            .await;
+            server.finish().await;
+            cleanup_iam(&fixture).await;
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic);
+            }
+        });
+    });
+}

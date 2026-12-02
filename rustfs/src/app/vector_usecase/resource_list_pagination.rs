@@ -5,7 +5,17 @@
 
 use super::*;
 use crate::table_catalog::VectorBucketBindingV1;
+use rustfs_utils::crypto::{HmacSha256, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+#[derive(Serialize)]
+struct ResourceListCursorBody<'a> {
+    version: u8,
+    context: &'a str,
+    after: &'a str,
+    identity: &'a str,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,12 +24,14 @@ pub(super) struct ResourceListCursor {
     context: String,
     pub(super) after: String,
     identity: String,
+    mac: String,
 }
 
 pub(super) struct ResourceListPagination {
     operation: Operation,
     context: String,
     prefix: Option<String>,
+    signing_key: Zeroizing<[u8; 32]>,
 }
 
 fn invalid_token() -> ProtocolError {
@@ -32,6 +44,17 @@ fn hash(value: &impl Serialize) -> Result<String, ProtocolError> {
         .map_err(|_| unavailable())
 }
 
+fn derive_signing_key(master_secret: &[u8], deployment: Uuid) -> Result<Zeroizing<[u8; 32]>, ProtocolError> {
+    if master_secret.is_empty() {
+        return Err(unavailable());
+    }
+    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(master_secret).map_err(|_| unavailable())?;
+    mac.update(b"rustfs.s3vectors.resource-list.key.v1\0");
+    mac.update(deployment.as_bytes());
+    let derived: [u8; 32] = mac.finalize().into_bytes().into();
+    Ok(Zeroizing::new(derived))
+}
+
 impl ResourceListPagination {
     pub(super) fn for_request(
         service: &DefaultVectorUsecase,
@@ -41,6 +64,8 @@ impl ResourceListPagination {
     ) -> Result<Self, ProtocolError> {
         let app = service.server.installed_app_context().ok_or_else(unavailable)?;
         let deployment = app.object_store().id;
+        let root = app.action_credentials().get().ok_or_else(unavailable)?;
+        let master_secret = Zeroizing::new(root.secret_key.into_bytes());
         let prefix = match request {
             Request::ListVectorBuckets(input) => input.prefix.as_deref(),
             Request::ListIndexes(input) => input.prefix.as_deref(),
@@ -49,6 +74,7 @@ impl ResourceListPagination {
         Self::new(
             request.operation(),
             deployment,
+            &master_secret,
             &service.region,
             authorization.verified.pagination_principal()?,
             prefix,
@@ -59,6 +85,7 @@ impl ResourceListPagination {
     fn new(
         operation: Operation,
         deployment: Uuid,
+        master_secret: &[u8],
         region: &str,
         principal: [u8; 32],
         prefix: Option<&str>,
@@ -72,6 +99,7 @@ impl ResourceListPagination {
         {
             return Err(unavailable());
         }
+        let signing_key = derive_signing_key(master_secret, deployment)?;
         let parent = parent
             .map(VectorBucketBindingV1::from_handle)
             .transpose()
@@ -90,7 +118,41 @@ impl ResourceListPagination {
             operation,
             context,
             prefix: prefix.map(str::to_owned),
+            signing_key,
         })
+    }
+
+    fn mac_input(body: &ResourceListCursorBody<'_>) -> Result<Vec<u8>, ProtocolError> {
+        serde_json::to_vec(body).map_err(|_| unavailable())
+    }
+
+    fn compute_mac(&self, body: &ResourceListCursorBody<'_>) -> Result<String, ProtocolError> {
+        let payload = Self::mac_input(body)?;
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(self.signing_key.as_slice()).map_err(|_| unavailable())?;
+        mac.update(b"rustfs.s3vectors.resource-list.mac.v1\0");
+        mac.update(&payload);
+        let tag: [u8; 32] = mac.finalize().into_bytes().into();
+        Ok(base64_simd::URL_SAFE_NO_PAD.encode_to_string(tag))
+    }
+
+    fn verify_mac(&self, cursor: &ResourceListCursor) -> Result<(), ProtocolError> {
+        let tag = base64_simd::URL_SAFE_NO_PAD
+            .decode_to_vec(cursor.mac.as_bytes())
+            .map_err(|_| invalid_token())?;
+        if tag.len() != 32 || base64_simd::URL_SAFE_NO_PAD.encode_to_string(&tag) != cursor.mac {
+            return Err(invalid_token());
+        }
+        let body = ResourceListCursorBody {
+            version: cursor.version,
+            context: &cursor.context,
+            after: &cursor.after,
+            identity: &cursor.identity,
+        };
+        let payload = Self::mac_input(&body).map_err(|_| invalid_token())?;
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(self.signing_key.as_slice()).map_err(|_| invalid_token())?;
+        mac.update(b"rustfs.s3vectors.resource-list.mac.v1\0");
+        mac.update(&payload);
+        mac.verify_slice(&tag).map_err(|_| invalid_token())
     }
 
     fn validate_name(&self, name: &str) -> Result<(), ProtocolError> {
@@ -121,6 +183,7 @@ impl ResourceListPagination {
             return Err(invalid_token());
         }
         let cursor: ResourceListCursor = serde_json::from_slice(&bytes).map_err(|_| invalid_token())?;
+        self.verify_mac(&cursor)?;
         if cursor.version != 1
             || cursor.context != self.context
             || cursor.identity.len() != 64
@@ -164,11 +227,19 @@ impl ResourceListPagination {
 
     pub(super) fn encode(&self, after: &str, bucket: &BucketHandle, table_id: Option<&str>) -> Result<String, ProtocolError> {
         self.validate_name(after).map_err(|_| unavailable())?;
+        let identity = self.identity(bucket, table_id)?;
+        let mac = self.compute_mac(&ResourceListCursorBody {
+            version: 1,
+            context: &self.context,
+            after,
+            identity: &identity,
+        })?;
         let cursor = ResourceListCursor {
             version: 1,
             context: self.context.clone(),
             after: after.to_owned(),
-            identity: self.identity(bucket, table_id)?,
+            identity,
+            mac,
         };
         let bytes = serde_json::to_vec(&cursor).map_err(|_| unavailable())?;
         let token = base64_simd::URL_SAFE_NO_PAD.encode_to_string(bytes);
@@ -184,6 +255,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const TEST_SECRET: &[u8] = b"test-resource-list-secret";
+
     fn bucket(incarnation: u128) -> BucketHandle {
         VectorBucketBindingV1 {
             version: 1,
@@ -198,11 +271,11 @@ mod tests {
     }
 
     fn pagination(operation: Operation, parent: Option<&BucketHandle>) -> ResourceListPagination {
-        ResourceListPagination::new(operation, Uuid::from_u128(1), "us-east-1", [1; 32], None, parent).unwrap()
+        ResourceListPagination::new(operation, Uuid::from_u128(1), TEST_SECRET, "us-east-1", [1; 32], None, parent).unwrap()
     }
 
     #[test]
-    fn resource_list_cursor_rejects_malformed_and_out_of_scope_tokens() {
+    fn resource_list_cursor_rejects_malformed_forged_and_out_of_scope_tokens() {
         let bucket = bucket(2);
         let owner = pagination(Operation::ListVectorBuckets, None);
         let token = owner.encode("page-bucket", &bucket, None).unwrap();
@@ -218,7 +291,11 @@ mod tests {
             json.replace("\"version\":1", "\"version\":1,\"extra\":true"),
             json.replace("page-bucket", "../page-bucket"),
             json.replace("page-bucket", "page.bucket"),
+            json.replace("page-bucket", "forged-bucket"),
+            json.replace(&cursor.identity, &"0".repeat(64)),
             json.replace(&cursor.identity, "abcd"),
+            json.replace(&cursor.mac, &"A".repeat(43)),
+            json.replace(&cursor.mac, &format!("{}=", &cursor.mac[..42])),
         ] {
             malformed.push(base64_simd::URL_SAFE_NO_PAD.encode_to_string(body.as_bytes()));
         }
@@ -226,15 +303,50 @@ mod tests {
             assert_eq!(owner.decode(Some(&token)).err().unwrap().code(), ErrorCode::Validation);
         }
         for changed in [
-            ResourceListPagination::new(Operation::ListVectorBuckets, Uuid::from_u128(3), "us-east-1", [1; 32], None, None)
-                .unwrap(),
-            ResourceListPagination::new(Operation::ListVectorBuckets, Uuid::from_u128(1), "us-west-2", [1; 32], None, None)
-                .unwrap(),
-            ResourceListPagination::new(Operation::ListVectorBuckets, Uuid::from_u128(1), "us-east-1", [2; 32], None, None)
-                .unwrap(),
+            ResourceListPagination::new(
+                Operation::ListVectorBuckets,
+                Uuid::from_u128(3),
+                TEST_SECRET,
+                "us-east-1",
+                [1; 32],
+                None,
+                None,
+            )
+            .unwrap(),
             ResourceListPagination::new(
                 Operation::ListVectorBuckets,
                 Uuid::from_u128(1),
+                b"rotated-root-secret",
+                "us-east-1",
+                [1; 32],
+                None,
+                None,
+            )
+            .unwrap(),
+            ResourceListPagination::new(
+                Operation::ListVectorBuckets,
+                Uuid::from_u128(1),
+                TEST_SECRET,
+                "us-west-2",
+                [1; 32],
+                None,
+                None,
+            )
+            .unwrap(),
+            ResourceListPagination::new(
+                Operation::ListVectorBuckets,
+                Uuid::from_u128(1),
+                TEST_SECRET,
+                "us-east-1",
+                [2; 32],
+                None,
+                None,
+            )
+            .unwrap(),
+            ResourceListPagination::new(
+                Operation::ListVectorBuckets,
+                Uuid::from_u128(1),
+                TEST_SECRET,
                 "us-east-1",
                 [1; 32],
                 Some("page"),
@@ -281,15 +393,29 @@ mod tests {
         let owner = pagination(Operation::ListVectorBuckets, None);
         let name = "a".repeat(63);
         let token = owner.encode(&name, &bucket, None).unwrap();
-        assert_eq!(token.len(), 323);
+        assert!(token.len() <= 512, "token length {} must fit <= 512 budget", token.len());
         assert_eq!(owner.decode(Some(&token)).unwrap().unwrap().after, name);
         assert!(owner.encode(&"a".repeat(64), &bucket, None).is_err());
         assert!(
-            ResourceListPagination::new(Operation::ListVectorBuckets, Uuid::nil(), "us-east-1", [1; 32], None, None).is_err()
+            ResourceListPagination::new(
+                Operation::ListVectorBuckets,
+                Uuid::nil(),
+                TEST_SECRET,
+                "us-east-1",
+                [1; 32],
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            ResourceListPagination::new(Operation::ListVectorBuckets, Uuid::from_u128(1), b"", "us-east-1", [1; 32], None, None,)
+                .is_err()
         );
         let filtered = ResourceListPagination::new(
             Operation::ListVectorBuckets,
             Uuid::from_u128(1),
+            TEST_SECRET,
             "us-east-1",
             [1; 32],
             Some("page"),
@@ -297,10 +423,12 @@ mod tests {
         )
         .unwrap();
         let token = filtered.encode("page-bucket", &bucket, None).unwrap();
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&base64_simd::URL_SAFE_NO_PAD.decode_to_vec(token.as_bytes()).unwrap()).unwrap();
-        value["after"] = json!("another-bucket");
-        let token = base64_simd::URL_SAFE_NO_PAD.encode_to_string(serde_json::to_vec(&value).unwrap());
-        assert_eq!(filtered.decode(Some(&token)).err().unwrap().code(), ErrorCode::Validation);
+        for forged_after in ["another-bucket", "page-forged"] {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&base64_simd::URL_SAFE_NO_PAD.decode_to_vec(token.as_bytes()).unwrap()).unwrap();
+            value["after"] = json!(forged_after);
+            let forged = base64_simd::URL_SAFE_NO_PAD.encode_to_string(serde_json::to_vec(&value).unwrap());
+            assert_eq!(filtered.decode(Some(&forged)).err().unwrap().code(), ErrorCode::Validation);
+        }
     }
 }

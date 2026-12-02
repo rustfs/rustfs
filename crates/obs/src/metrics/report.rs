@@ -144,6 +144,14 @@ impl PrometheusMetric {
         }
     }
 
+    /// Prepare a fixed descriptor once before emitting a family of samples.
+    pub(crate) fn prepare_static_descriptor(descriptor: &'static MetricDescriptor) -> impl Fn(f64) -> Self {
+        let name = intern_string(&NAME_CACHE, &descriptor.get_full_metric_name());
+        let kind = descriptor.metric_type;
+        let help = descriptor.help.as_str();
+        move |value| Self::new(name, kind, help, value)
+    }
+
     #[inline]
     pub fn with_label(mut self, key: &'static str, value: impl Into<Cow<'static, str>>) -> Self {
         self.labels.push((key, value.into()));

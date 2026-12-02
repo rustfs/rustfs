@@ -1012,20 +1012,15 @@ impl DefaultObjectUsecase {
                 let dest_versioned = dst_opts.versioned;
                 if has_bucket_metadata {
                     let committed_size = quota_accounting_object_size(&oi, quota_enabled)?;
-                    match prelookup_previous_current_size
-                        .or_else(|| previous_current_size_from_backfill(backfilled_old_current_size))
-                    {
-                        Some(previous_current_size) => {
-                            if dest_versioned {
-                                record_bucket_object_version_write_memory(&bucket, previous_current_size, committed_size).await;
-                            } else {
-                                record_bucket_object_write_memory(&bucket, previous_current_size, committed_size).await;
-                            }
-                        }
-                        None => {
-                            record_bucket_object_write_unknown_previous_memory(&bucket, committed_size, dest_versioned).await;
-                        }
-                    }
+                    record_committed_usage(
+                        &bucket,
+                        &oi,
+                        prelookup_previous_current_size,
+                        backfilled_old_current_size,
+                        committed_size,
+                        dest_versioned,
+                    )
+                    .await;
                 }
 
                 rustfs_scanner::record_dirty_usage_object_from_producer(
