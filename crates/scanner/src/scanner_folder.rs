@@ -382,12 +382,13 @@ fn scanner_heal_source(scan_mode: HealScanMode) -> ScannerWorkSource {
 fn record_scanner_heal_admission(metrics: &Metrics, scan_mode: HealScanMode, admission: Result<HealAdmissionResult, ()>) -> bool {
     let (work, admitted) = match admission {
         Ok(HealAdmissionResult::Accepted) => (ScannerSourceWorkUpdate::queued(1), true),
-        Ok(HealAdmissionResult::Merged) => (
+        // Duplicate work and remembered terminal outcomes intentionally skip this request.
+        Ok(result @ (HealAdmissionResult::Merged | HealAdmissionResult::Dropped(HealAdmissionDropReason::PolicyDropped))) => (
             ScannerSourceWorkUpdate {
                 skipped: 1,
                 ..Default::default()
             },
-            true,
+            result.is_admitted(),
         ),
         Ok(HealAdmissionResult::Full | HealAdmissionResult::Dropped(_)) | Err(_) => (ScannerSourceWorkUpdate::missed(1), false),
     };

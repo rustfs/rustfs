@@ -1084,7 +1084,16 @@ async fn test_scanner_heal_admission_accounting_maps_deep_scan_to_bitrot() {
     let metrics = Metrics::new();
 
     record_scanner_heal_admission(&metrics, HealScanMode::Deep, Ok(HealAdmissionResult::Accepted));
-    record_scanner_heal_admission(&metrics, HealScanMode::Deep, Ok(HealAdmissionResult::Merged));
+    assert!(record_scanner_heal_admission(
+        &metrics,
+        HealScanMode::Deep,
+        Ok(HealAdmissionResult::Merged)
+    ));
+    assert!(!record_scanner_heal_admission(
+        &metrics,
+        HealScanMode::Deep,
+        Ok(HealAdmissionResult::Dropped(HealAdmissionDropReason::PolicyDropped))
+    ));
     record_scanner_heal_admission(&metrics, HealScanMode::Deep, Ok(HealAdmissionResult::Full));
 
     let report = metrics.report().await;
@@ -1099,9 +1108,9 @@ async fn test_scanner_heal_admission_accounting_maps_deep_scan_to_bitrot() {
         .find(|work| work.source == ScannerWorkSource::Bitrot.as_str())
         .expect("bitrot source work should be visible");
 
-    assert_eq!((bitrot.checked, heal.checked), (3, 0));
+    assert_eq!((bitrot.checked, heal.checked), (4, 0));
     assert_eq!(bitrot.queued, 1);
-    assert_eq!(bitrot.skipped, 1);
+    assert_eq!(bitrot.skipped, 2);
     assert_eq!(bitrot.missed, 1);
     assert_eq!(bitrot.executed, 0);
     assert_eq!(heal.queued + heal.skipped + heal.missed + heal.executed, 0);
