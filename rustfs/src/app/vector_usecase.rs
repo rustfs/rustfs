@@ -20,13 +20,14 @@ use crate::{
         bucket_usecase::DefaultBucketUsecase,
         storage_api::managed::{
             AccountNamespaceId, BucketHandle, BucketIncarnation, BucketIncarnationFenceGuard, BucketKind, BucketMetadata,
-            BucketPublicName,
+            BucketPublicName, StorageBucketId,
         },
     },
     runtime_sources::ServerContextSlot,
+    storage_api::vector::ManagedTableId,
     table_catalog::{
-        CatalogName, CatalogResourceIdentity, EcStoreTableCatalogObjectBackend, Namespace, ObjectTableCatalogStore,
-        TableCatalogStoreError, VectorIndexDefinitionV1,
+        CatalogFormat, CatalogName, CatalogResourceIdentity, EcStoreTableCatalogObjectBackend, Namespace,
+        ObjectTableCatalogStore, TableCatalogStoreError, VectorEffectiveEncryptionV1, VectorIndexDefinitionV1,
     },
     vector::{
         access_core::{BoundVectorRequest, BucketAuthorizationFacts, VectorAccessError, VectorTarget},
@@ -36,9 +37,13 @@ use crate::{
     },
 };
 use admission::VerifiedVectorRequest;
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
 use target::RequestTarget;
 use uuid::Uuid;
+
+pub(crate) fn s3vectors_enabled_from_env() -> bool {
+    rustfs_utils::get_env_bool(rustfs_config::ENV_S3VECTORS_ENABLE, rustfs_config::DEFAULT_S3VECTORS_ENABLE)
+}
 
 type Backend = EcStoreTableCatalogObjectBackend<crate::app::storage_api::bucket_usecase::ECStore>;
 type Catalog = ObjectTableCatalogStore<Backend>;
@@ -92,22 +97,25 @@ impl DefaultVectorUsecase {
     async fn admit(&self, verified: VerifiedVectorRequest) -> Result<AuthorizedVectorRequest, ProtocolError> {
         let operation = verified.request().operation();
         let current = verified.current_envelope().await;
-        let envelope = match &current {
+        let audit_envelope = match &current {
             Ok(envelope) => envelope.fork_for_authorization(),
             Err(_) => verified
                 .revoked_identity_audit_envelope()
                 .map_err(|error| protocol_error_for_operation(operation, error))?,
         };
         let helper = crate::app::storage_api::vector_usecase::OperationHelper::audit_only_named_from_view(
-            &envelope.audit_view(),
+            &audit_envelope.audit_view(),
             operation.name(),
         );
-        if let Err(error) = current {
-            let error = protocol_error_for_operation(operation, error);
-            complete_audit(helper, Some(&error));
-            return Err(error);
-        }
-        match self.admit_inner(verified).await {
+        let envelope = match current {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                let error = protocol_error_for_operation(operation, error);
+                complete_audit(helper, Some(&error));
+                return Err(error);
+            }
+        };
+        match self.admit_inner(verified, &envelope).await {
             Ok(mut authorization) => {
                 authorization.audit = Some(helper);
                 Ok(authorization)
@@ -120,26 +128,162 @@ impl DefaultVectorUsecase {
         }
     }
 
-    async fn admit_inner(&self, verified: VerifiedVectorRequest) -> Result<AuthorizedVectorRequest, ProtocolError> {
+    async fn authorize_missing_bucket(
+        &self,
+        verified: &VerifiedVectorRequest,
+        envelope: &RequestEnvelope,
+        target: &RequestTarget,
+        bucket_name: &str,
+    ) -> Result<(), ProtocolError> {
         let request = verified.request();
+        let handle = BucketHandle::try_from_parts(
+            BucketKind::Vector,
+            AccountNamespaceId::empty(),
+            self.region.clone(),
+            BucketPublicName::try_new(bucket_name.to_owned()).map_err(|_| denied())?,
+            StorageBucketId::try_new("rustfs-v-00000000000000000000000000000000".into()).map_err(|_| unavailable())?,
+            BucketIncarnation::try_new(Uuid::new_v4()).map_err(|_| unavailable())?,
+        )
+        .map_err(|_| denied())?;
+        let facts = BucketAuthorizationFacts {
+            handle,
+            tags: BTreeMap::new(),
+            policy: None,
+            encryption: VectorEffectiveEncryptionV1::Unencrypted,
+        };
+        match target {
+            RequestTarget::Bucket(_) => {
+                verified
+                    .authorize_with_envelope(envelope, request, &VectorTarget::Bucket(&facts))
+                    .await
+            }
+            RequestTarget::NewIndex { index, .. } => {
+                verified
+                    .authorize_with_envelope(
+                        envelope,
+                        request,
+                        &VectorTarget::NewIndex {
+                            bucket: &facts,
+                            index_name: index,
+                        },
+                    )
+                    .await
+            }
+            RequestTarget::Index { index, .. } => {
+                let resource = CatalogResourceIdentity::try_new(
+                    facts.handle.clone(),
+                    ManagedTableId::try_new(Uuid::new_v4().to_string()).map_err(|_| unavailable())?,
+                    CatalogFormat::Lance,
+                )
+                .map_err(|_| unavailable())?;
+                let definition = VectorIndexDefinitionV1 {
+                    version: 1,
+                    effective_encryption: VectorEffectiveEncryptionV1::Unencrypted,
+                    tags: BTreeMap::new(),
+                };
+                verified
+                    .authorize_with_envelope(
+                        envelope,
+                        request,
+                        &VectorTarget::Index {
+                            bucket: &facts,
+                            index_name: index,
+                            resource: &resource,
+                            definition: &definition,
+                        },
+                    )
+                    .await
+            }
+            _ => Err(denied()),
+        }
+    }
+
+    async fn authorize_missing_index(
+        &self,
+        verified: &VerifiedVectorRequest,
+        envelope: &RequestEnvelope,
+        target: &RequestTarget,
+        usecase: &DefaultBucketUsecase,
+        handle: &BucketHandle,
+        index: &CatalogName,
+    ) -> Result<(), ProtocolError> {
+        let request = verified.request();
+        let bucket_name = handle.public_name().as_str();
+        let guard = match usecase.acquire_bucket_handle_guard(handle).await {
+            Ok(guard) => guard,
+            Err(error) => {
+                let mapped = bucket_error(error);
+                if mapped.code() == ErrorCode::NotFound {
+                    return self.authorize_missing_bucket(verified, envelope, target, bucket_name).await;
+                }
+                return Err(mapped);
+            }
+        };
+        let snapshot = match usecase.read_managed_bucket_metadata(handle, &guard).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let mapped = bucket_error(error);
+                if mapped.code() == ErrorCode::NotFound {
+                    return self.authorize_missing_bucket(verified, envelope, target, bucket_name).await;
+                }
+                return Err(mapped);
+            }
+        };
+        let facts = bucket::authorization_facts(handle, &snapshot)?;
+        let resource = CatalogResourceIdentity::try_new(
+            handle.clone(),
+            ManagedTableId::try_new(Uuid::new_v4().to_string()).map_err(|_| unavailable())?,
+            CatalogFormat::Lance,
+        )
+        .map_err(|_| unavailable())?;
+        let definition = VectorIndexDefinitionV1 {
+            version: 1,
+            effective_encryption: facts.encryption.clone(),
+            tags: BTreeMap::new(),
+        };
+        verified
+            .authorize_with_envelope(
+                envelope,
+                request,
+                &VectorTarget::Index {
+                    bucket: &facts,
+                    index_name: index,
+                    resource: &resource,
+                    definition: &definition,
+                },
+            )
+            .await
+    }
+
+    async fn admit_inner(
+        &self,
+        verified: VerifiedVectorRequest,
+        envelope: &RequestEnvelope,
+    ) -> Result<AuthorizedVectorRequest, ProtocolError> {
+        let request = verified.request();
+        let operation = request.operation();
         let target = RequestTarget::resolve(request, &self.region)?;
         let reader = Arc::new(dataset::CandidateReader::default());
         let mut catalog = None;
         let mut resource = None;
         let bucket = match &target {
             RequestTarget::Service => {
-                verified.authorize(request, &VectorTarget::Service).await?;
+                verified
+                    .authorize_with_envelope(envelope, request, &VectorTarget::Service)
+                    .await?;
                 None
             }
             RequestTarget::NewBucket(public_name) => {
-                verified.authorize(request, &VectorTarget::NewBucket { public_name }).await?;
+                verified
+                    .authorize_with_envelope(envelope, request, &VectorTarget::NewBucket { public_name })
+                    .await?;
                 None
             }
             RequestTarget::Bucket(name)
             | RequestTarget::NewIndex { bucket: name, .. }
             | RequestTarget::Index { bucket: name, .. } => {
                 let usecase = self.buckets();
-                let handle = usecase
+                let handle = match usecase
                     .resolve_bucket_handle(
                         BucketKind::Vector,
                         &AccountNamespaceId::try_new(String::new()).map_err(|_| unavailable())?,
@@ -147,22 +291,54 @@ impl DefaultVectorUsecase {
                         &BucketPublicName::try_new(name.clone()).map_err(|_| denied())?,
                     )
                     .await
-                    .map_err(bucket_error)?;
+                {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        let mapped = bucket_error(error);
+                        if mapped.code() == ErrorCode::NotFound {
+                            self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
+                        }
+                        return Err(mapped);
+                    }
+                };
                 match &target {
                     RequestTarget::Index { index, .. } => {
-                        let store = self.catalog(&handle, reader.clone()).await?;
-                        let (operation, entry) = store
-                            .begin_vector_operation(&handle, &index_namespace()?, index)
-                            .await
-                            .map_err(catalog_error)?;
+                        let store = match self.catalog(&handle, reader.clone()).await {
+                            Ok(store) => store,
+                            Err(mapped) => {
+                                if mapped.code() == ErrorCode::NotFound {
+                                    self.authorize_missing_index(&verified, envelope, &target, &usecase, &handle, index)
+                                        .await?;
+                                }
+                                return Err(mapped);
+                            }
+                        };
+                        let (operation, entry) = match store.begin_vector_operation(&handle, &index_namespace()?, index).await {
+                            Ok(opened) => opened,
+                            Err(error) => {
+                                let mapped = catalog_error(error);
+                                if mapped.code() == ErrorCode::NotFound {
+                                    self.authorize_missing_index(&verified, envelope, &target, &usecase, &handle, index)
+                                        .await?;
+                                }
+                                return Err(mapped);
+                            }
+                        };
                         let guard = operation.lifecycle_guard().map_err(catalog_error)?;
-                        let snapshot = usecase
-                            .read_managed_bucket_metadata(&handle, &guard)
-                            .await
-                            .map_err(bucket_error)?;
+                        let snapshot = match usecase.read_managed_bucket_metadata(&handle, &guard).await {
+                            Ok(snapshot) => snapshot,
+                            Err(error) => {
+                                let mapped = bucket_error(error);
+                                if mapped.code() == ErrorCode::NotFound {
+                                    self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
+                                }
+                                return Err(mapped);
+                            }
+                        };
                         let facts = bucket::authorization_facts(&handle, &snapshot)?;
                         verified
-                            .authorize(
+                            .authorize_with_envelope(
+                                envelope,
                                 request,
                                 &VectorTarget::Index {
                                     bucket: &facts,
@@ -177,11 +353,26 @@ impl DefaultVectorUsecase {
                         catalog = Some(store);
                     }
                     RequestTarget::Bucket(_) | RequestTarget::NewIndex { .. } => {
-                        let guard = usecase.acquire_bucket_handle_guard(&handle).await.map_err(bucket_error)?;
-                        let snapshot = usecase
-                            .read_managed_bucket_metadata(&handle, &guard)
-                            .await
-                            .map_err(bucket_error)?;
+                        let guard = match usecase.acquire_bucket_handle_guard(&handle).await {
+                            Ok(guard) => guard,
+                            Err(error) => {
+                                let mapped = bucket_error(error);
+                                if mapped.code() == ErrorCode::NotFound {
+                                    self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
+                                }
+                                return Err(mapped);
+                            }
+                        };
+                        let snapshot = match usecase.read_managed_bucket_metadata(&handle, &guard).await {
+                            Ok(snapshot) => snapshot,
+                            Err(error) => {
+                                let mapped = bucket_error(error);
+                                if mapped.code() == ErrorCode::NotFound {
+                                    self.authorize_missing_bucket(&verified, envelope, &target, name).await?;
+                                }
+                                return Err(mapped);
+                            }
+                        };
                         let facts = bucket::authorization_facts(&handle, &snapshot)?;
                         let target = match &target {
                             RequestTarget::NewIndex { index, .. } => VectorTarget::NewIndex {
@@ -190,7 +381,7 @@ impl DefaultVectorUsecase {
                             },
                             _ => VectorTarget::Bucket(&facts),
                         };
-                        verified.authorize(request, &target).await?;
+                        verified.authorize_with_envelope(envelope, request, &target).await?;
                     }
                     _ => return Err(denied()),
                 }
@@ -203,7 +394,7 @@ impl DefaultVectorUsecase {
             catalog = Some(self.catalog(bucket, reader.clone()).await?);
         }
         let bound = BoundVectorRequest::new(request.clone(), resource.clone());
-        let request_id = VectorRequestId::try_new(Uuid::new_v4()).map_err(service_error)?;
+        let request_id = VectorRequestId::try_new(Uuid::new_v4()).map_err(|error| service_error(operation, error))?;
         Ok(AuthorizedVectorRequest {
             verified,
             target,
@@ -542,29 +733,31 @@ fn protocol_error_for_operation(operation: Operation, error: ProtocolError) -> P
     ProtocolError::new(ErrorCode::Validation, message)
 }
 fn service_error_for_operation(operation: Operation, error: VectorServiceError) -> ProtocolError {
-    if matches!(operation, Operation::CreateIndex | Operation::PutVectors) {
-        let mut source: &(dyn std::error::Error + 'static) = &error;
-        loop {
-            if matches!(
-                source.downcast_ref::<crate::app::storage_api::vector_usecase::StorageError>(),
-                Some(crate::app::storage_api::vector_usecase::StorageError::QuotaExceeded { .. })
-            ) {
-                return ProtocolError::new(ErrorCode::ServiceQuotaExceeded, "Vector storage quota exceeded");
-            }
-            let next = if let Some(error) = source.downcast_ref::<std::io::Error>() {
-                error.get_ref().map(|inner| inner as &(dyn std::error::Error + 'static))
+    let mut source: &(dyn std::error::Error + 'static) = &error;
+    loop {
+        if matches!(
+            source.downcast_ref::<crate::app::storage_api::vector_usecase::StorageError>(),
+            Some(crate::app::storage_api::vector_usecase::StorageError::QuotaExceeded { .. })
+        ) {
+            return if matches!(operation, Operation::CreateIndex | Operation::PutVectors) {
+                ProtocolError::new(ErrorCode::ServiceQuotaExceeded, "Vector storage quota exceeded")
             } else {
-                source.source()
+                unavailable()
             };
-            let Some(next) = next else {
-                break;
-            };
-            source = next;
         }
+        let next = if let Some(error) = source.downcast_ref::<std::io::Error>() {
+            error.get_ref().map(|inner| inner as &(dyn std::error::Error + 'static))
+        } else {
+            source.source()
+        };
+        let Some(next) = next else {
+            break;
+        };
+        source = next;
     }
-    protocol_error_for_operation(operation, service_error(error))
+    protocol_error_for_operation(operation, service_error(operation, error))
 }
-fn service_error(error: VectorServiceError) -> ProtocolError {
+fn service_error(operation: Operation, error: VectorServiceError) -> ProtocolError {
     let mut source: &(dyn std::error::Error + 'static) = &error;
     loop {
         if let Some(error) = source.downcast_ref::<rustfs_s3_types::S3Error>() {
@@ -581,16 +774,39 @@ fn service_error(error: VectorServiceError) -> ProtocolError {
     match error {
         VectorServiceError::Protocol(error) => error,
         VectorServiceError::Catalog(error) => catalog_error(error),
-        VectorServiceError::Input(_) | VectorServiceError::Filter(_) | VectorServiceError::InvalidMetadataShape { .. } => {
-            ProtocolError::validation("vectors", "invalid Vector data or filter")
+        VectorServiceError::Filter(error) => ProtocolError::validation("filter", error.to_string()),
+        VectorServiceError::InvalidMetadataShape { position } => {
+            ProtocolError::validation(format!("vectors[{position}].metadata"), "metadata must be a JSON object")
+        }
+        VectorServiceError::Dataset(crate::vector::lance::DatasetError::DuplicateInputKey { position }) => {
+            ProtocolError::validation(format!("vectors[{position}].key"), "duplicate vector key in request batch")
+        }
+        VectorServiceError::Dataset(crate::vector::lance::DatasetError::InvalidQueryLimit) => {
+            ProtocolError::validation("topK", "query topK exceeds supported bounds")
+        }
+        VectorServiceError::Dataset(crate::vector::lance::DatasetError::InvalidOffset) => {
+            ProtocolError::validation("nextToken", "invalid pagination offset")
+        }
+        VectorServiceError::Pagination(crate::vector::pagination::PaginationError::InvalidToken) => {
+            crate::vector::pagination::PaginationError::invalid_token()
+        }
+        VectorServiceError::Input(error)
+        | VectorServiceError::Dataset(crate::vector::lance::DatasetError::InvalidVector(error)) => {
+            use crate::vector::model::VectorInputError::{
+                DuplicateNonFilterableKey, InvalidNonFilterableKeyCount, InvalidNonFilterableKeyLength,
+            };
+            let path = match (operation, &error) {
+                (Operation::QueryVectors, _) => "queryVector.float32",
+                (
+                    Operation::CreateIndex,
+                    InvalidNonFilterableKeyCount | InvalidNonFilterableKeyLength | DuplicateNonFilterableKey,
+                ) => "metadataConfiguration.nonFilterableMetadataKeys",
+                (Operation::CreateIndex, _) => "dimension",
+                _ => "vectors",
+            };
+            ProtocolError::validation(path, error.to_string())
         }
         VectorServiceError::OperationUnavailable(_) => unavailable(),
-        VectorServiceError::Dataset(
-            crate::vector::lance::DatasetError::InvalidVector(_)
-            | crate::vector::lance::DatasetError::DuplicateInputKey { .. }
-            | crate::vector::lance::DatasetError::InvalidQueryLimit
-            | crate::vector::lance::DatasetError::InvalidOffset,
-        ) => ProtocolError::validation("vectors", "invalid Vector data or query"),
         VectorServiceError::Manifest(crate::vector::lance::LanceManifestError::ExpectedHeadConflict) => {
             ProtocolError::new(ErrorCode::Conflict, "Vector Index changed")
         }

@@ -35,16 +35,36 @@ where
 /// Maps the service classifications established by the Vector protocol boundary.
 /// Unclassified typed refusals retain their original Gateway response.
 pub(crate) fn map_gateway_error(_: &ResponseView<'_>, error: &S3Error) -> Option<ProtocolError> {
-    let (code, message) = match error.code()?.as_str() {
-        "AccessDenied" => (ErrorCode::AccessDenied, "Access denied"),
-        "EntityTooLarge" => return Some(ProtocolError::validation("request", "Request body exceeds 20 MiB")),
-        "RequestTimeout" => (ErrorCode::RequestTimeout, "Request timed out"),
-        "InternalError" => (ErrorCode::InternalServer, "Internal server error"),
-        "ServiceUnavailable" => (ErrorCode::ServiceUnavailable, "Service is unavailable"),
-        "SlowDown" => (ErrorCode::TooManyRequests, "Too many requests"),
-        _ => return None,
-    };
-    Some(ProtocolError::new(code, message))
+    match error.code()?.as_str() {
+        "AccessDenied" | "AccountProblem" | "CredentialsNotSupported" => {
+            Some(ProtocolError::new(ErrorCode::AccessDenied, "Access denied"))
+        }
+        "EntityTooLarge" | "MaxMessageLengthExceeded" => {
+            Some(ProtocolError::validation("request", "Request body exceeds 20 MiB"))
+        }
+        "AuthorizationQueryParametersError" | "MissingSecurityHeader" => {
+            Some(ProtocolError::validation("request", "Invalid authentication parameters"))
+        }
+        "BadDigest" | "InvalidDigest" | "XAmzContentSHA256Mismatch" | "XAmzContentChecksumMismatch" => {
+            Some(ProtocolError::validation("request", "Request payload digest or checksum mismatch"))
+        }
+        "IncompleteBody" | "MissingContentLength" | "InvalidChunkSize" | "UnexpectedContent" => {
+            Some(ProtocolError::validation("request", "Malformed or incomplete request body"))
+        }
+        "InvalidRequest" | "InvalidArgument" | "InvalidURI" | "MalformedPOSTRequest" | "KeyTooLongError" => {
+            Some(ProtocolError::validation("request", "Invalid request format"))
+        }
+        "PreconditionFailed" => Some(ProtocolError::new(ErrorCode::Conflict, "Request precondition failed")),
+        "RequestTimeout" => Some(ProtocolError::new(ErrorCode::RequestTimeout, "Request timed out")),
+        "InternalError" => Some(ProtocolError::new(ErrorCode::InternalServer, "Internal server error")),
+        "ServiceUnavailable" => Some(ProtocolError::new(ErrorCode::ServiceUnavailable, "Service is unavailable")),
+        "SlowDown" => Some(ProtocolError::new(ErrorCode::TooManyRequests, "Too many requests")),
+        // Preserve native Gateway REST-JSON (`x-amzn-errortype: RequestTimeTooSkewed`,
+        // `ExpiredToken`, `InvalidToken`, `SignatureDoesNotMatch`, `InvalidAccessKeyId`,
+        // `NotImplemented`, etc.) so AWS SDK clock-skew correction and STS credential
+        // refresh continue to recognize them.
+        _ => None,
+    }
 }
 
 #[cfg(test)]

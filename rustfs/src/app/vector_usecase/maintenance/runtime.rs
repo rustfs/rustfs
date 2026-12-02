@@ -77,6 +77,14 @@ async fn admitted_runtime(
     let snapshot = app.server_config().get().unwrap_or_default();
     let config = VectorMaintenanceRuntimeConfig::from_server_config(&snapshot)?;
     if !config.enabled {
+        if super::super::s3vectors_enabled_from_env() {
+            tracing::info!(
+                event = EVENT_VECTOR_MAINTENANCE_ADMISSION,
+                component = LOG_COMPONENT,
+                subsystem = LOG_SUBSYSTEM,
+                "S3 Vectors HTTP service is enabled while background s3vectors_maintenance is off; ANN indexing, compaction, session GC, and used-bucket retirement remain inactive"
+            );
+        }
         return Ok(None);
     }
     let (identity, _) = resolve_identity(&app, &config.execution_account)
