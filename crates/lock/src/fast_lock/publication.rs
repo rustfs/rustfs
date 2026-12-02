@@ -14,7 +14,7 @@ use super::{
     types::{LockMode, ObjectKey, ObjectLockRequest},
 };
 
-pub(super) fn applies(key: &ObjectKey) -> bool {
+pub(crate) fn applies(key: &ObjectKey) -> bool {
     key.version.is_none() && key.object.as_ref() == rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH
 }
 

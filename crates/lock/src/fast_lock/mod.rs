@@ -31,7 +31,7 @@ pub mod manager_trait;
 pub mod metrics;
 pub mod object_pool;
 pub mod optimized_notify;
-mod publication;
+pub(crate) mod publication;
 pub mod shard;
 pub mod state;
 pub mod types;

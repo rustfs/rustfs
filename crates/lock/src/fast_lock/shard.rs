@@ -134,6 +134,11 @@ impl LockShard {
 
     /// Acquire lock with fast path optimization
     pub async fn acquire_lock(&self, request: &ObjectLockRequest) -> Result<(), LockResult> {
+        self.acquire_lock_with_contended(request).await.map(|_| ())
+    }
+
+    /// Acquire lock and report whether acquisition waited behind contention.
+    pub(crate) async fn acquire_lock_with_contended(&self, request: &ObjectLockRequest) -> Result<bool, LockResult> {
         if publication::applies(&request.key) {
             return self.acquire_publication(request, Instant::now()).await;
         }
@@ -141,11 +146,12 @@ impl LockShard {
         // Try fast path first without sampling Instant::now()
         if let Some(_state) = self.try_fast_path(request) {
             self.metrics.record_fast_path_success();
-            return Ok(());
+            return Ok(false);
         }
 
         // Slow path with waiting
-        self.acquire_lock_slow_path(request, Instant::now()).await
+        self.acquire_lock_slow_path(request, Instant::now()).await?;
+        Ok(true)
     }
 
     fn publication_ticket(&self, request: &ObjectLockRequest) -> Option<PublicationTicket> {
@@ -157,7 +163,7 @@ impl LockShard {
         PublicationTicket::new(state, request.mode)
     }
 
-    async fn acquire_publication(&self, request: &ObjectLockRequest, started: Instant) -> Result<(), LockResult> {
+    async fn acquire_publication(&self, request: &ObjectLockRequest, started: Instant) -> Result<bool, LockResult> {
         let Some(ticket) = self.publication_ticket(request) else {
             return Err(LockResult::Timeout);
         };
@@ -173,7 +179,7 @@ impl LockShard {
             }
             if ticket.try_acquire(request) {
                 self.metrics.record_slow_path_success();
-                return Ok(());
+                return Ok(!first_attempt);
             }
             first_attempt = false;
             if remaining.is_zero() || timeout(remaining, notified).await.is_err() {
@@ -339,15 +345,33 @@ impl LockShard {
                 let backoff_duration = Duration::from_millis(backoff_ms);
 
                 if backoff_duration < remaining {
-                    match request.mode {
+                    let acquired_after_register = match request.mode {
                         LockMode::Shared => {
                             let _waiter_guard = WaiterCounterGuard::new(state.clone(), LockMode::Shared);
-                            let _ = timeout(backoff_duration, state.optimized_notify.wait_for_read()).await;
+                            timeout(
+                                backoff_duration,
+                                state
+                                    .optimized_notify
+                                    .wait_for_read_unless(|| state.try_acquire_shared_fast(&request.owner, request.lock_timeout)),
+                            )
+                            .await
+                            .unwrap_or(false)
                         }
                         LockMode::Exclusive => {
                             let _waiter_guard = WaiterCounterGuard::new(state.clone(), LockMode::Exclusive);
-                            let _ = timeout(backoff_duration, state.optimized_notify.wait_for_write()).await;
+                            timeout(
+                                backoff_duration,
+                                state.optimized_notify.wait_for_write_unless(|| {
+                                    state.try_acquire_exclusive_fast(&request.owner, request.lock_timeout)
+                                }),
+                            )
+                            .await
+                            .unwrap_or(false)
                         }
+                    };
+                    if acquired_after_register {
+                        self.metrics.record_slow_path_success();
+                        return Ok(());
                     }
                     retry_count += 1;
                     continue;
@@ -358,21 +382,38 @@ impl LockShard {
             // notification wait, but bounded by NOTIFY_WAIT_CAP so a lost/stolen
             // wakeup cannot strand this waiter until the deadline.
             let wait = remaining.min(NOTIFY_WAIT_CAP);
-            let wait_result = match request.mode {
+            let acquired_after_register = match request.mode {
                 LockMode::Shared => {
                     let _waiter_guard = WaiterCounterGuard::new(state.clone(), LockMode::Shared);
-                    timeout(wait, state.optimized_notify.wait_for_read()).await
+                    timeout(
+                        wait,
+                        state
+                            .optimized_notify
+                            .wait_for_read_unless(|| state.try_acquire_shared_fast(&request.owner, request.lock_timeout)),
+                    )
+                    .await
+                    .unwrap_or(false)
                 }
                 LockMode::Exclusive => {
                     let _waiter_guard = WaiterCounterGuard::new(state.clone(), LockMode::Exclusive);
-                    timeout(wait, state.optimized_notify.wait_for_write()).await
+                    timeout(
+                        wait,
+                        state
+                            .optimized_notify
+                            .wait_for_write_unless(|| state.try_acquire_exclusive_fast(&request.owner, request.lock_timeout)),
+                    )
+                    .await
+                    .unwrap_or(false)
                 }
             };
 
+            if acquired_after_register {
+                self.metrics.record_slow_path_success();
+                return Ok(());
+            }
             // A capped-wait elapse is not a real timeout: loop back and re-try the
             // acquisition. The deadline check at the top of the loop is the single
             // source of truth for returning `Timeout`.
-            let _ = wait_result;
             retry_count += 1;
         }
     }
