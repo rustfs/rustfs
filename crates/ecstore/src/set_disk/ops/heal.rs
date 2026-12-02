@@ -4231,11 +4231,17 @@ impl SetDisks {
         };
         readable()
             .filter(|info| {
-                crate::disk::DeleteRecoveryVersionIdentity::from_file_info((*info).clone())
-                    .is_ok_and(|identity| identity == generation)
+                std::ptr::eq(*info, newest)
+                    || (info.mod_time == generation.mod_time
+                        && info.version_id == generation.version_id
+                        && info.data_dir == generation.data_dir
+                        && info.deleted == generation.deleted
+                        && crate::disk::DeleteRecoveryVersionIdentity::from_file_info((*info).clone())
+                            .is_ok_and(|identity| identity == generation))
             })
+            .take(write_quorum)
             .count()
-            >= write_quorum
+            == write_quorum
     }
 
     /// Once a heal has converged the live generation onto every drive, the
