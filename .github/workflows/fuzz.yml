@@ -190,7 +190,8 @@ jobs:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
       # Fuzz targets build without the dial9 feature, so tokio_unstable is not needed.
-      RUSTFLAGS: "-C target-feature=-crt-static"
+      # Use lld so linking all instrumented harnesses stays within the pod memory budget.
+      RUSTFLAGS: "-C target-feature=-crt-static -C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -208,6 +209,9 @@ jobs:
         uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5 # v2
         with:
           tool: cargo-fuzz
+
+      - name: Install lld
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
 
       - name: Build selected fuzz targets
         env:

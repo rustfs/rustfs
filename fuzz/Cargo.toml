@@ -50,6 +50,55 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# `cargo-fuzz build` compiles in release mode with `--config profile.release.debug="line-tables-only"`.
+# Drop DWARF debuginfo from third-party dependencies (DataFusion, Arrow, Parquet, AWS SDK) so the
+# instrumented harnesses stay well within the runner memory and artifact budgets, while preserving
+# line tables for the fuzz crate and the RustFS workspace crates under test.
+[profile.release]
+debug = "line-tables-only"
+
+[profile.release.package."*"]
+debug = false
+
+[profile.release.package.rustfs-ecstore]
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-filemeta]
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-kms]
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-lifecycle]
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-notify]
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-policy]
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-rio]
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-s3select-api]
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-s3select-query]
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-security-governance]
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-signer]
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-sse]
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-utils]
+debug = "line-tables-only"
+
 [[bin]]
 name = "bucket_validation"
 path = "fuzz_targets/bucket_validation.rs"
