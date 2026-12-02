@@ -164,6 +164,10 @@ async fn long_bucket_persists_three_cycles_during_unrelated_remote_puts() -> Tes
     )
     .await?;
     let root = PathBuf::from(&cluster.cluster.temp_dir);
+    for node in 0..cluster.cluster.nodes.len() {
+        let log = format!("{}/node{node}.log", cluster.cluster.temp_dir);
+        cluster.cluster.set_node_capture_log_path(node, log)?;
+    }
     cluster.cluster.start().await?;
     let seed = cluster.client(0)?;
     for bucket in [LONG, OTHER] {
