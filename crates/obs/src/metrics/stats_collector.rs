@@ -34,10 +34,10 @@ use crate::metrics::collectors::{
 use crate::metrics::runtime_sources::{ObsIlmRuntimeSnapshot, bucket_monitor_handle, iam_metrics_snapshot, ilm_runtime_snapshot};
 use crate::metrics::{
     BucketOperations, BucketOptions, ObsBucketReplicationStatsSnapshot, ObsStore, ObsTierCounter, StorageAdminApi,
-    obs_bucket_replication_stats_snapshot, obs_configured_remote_tier_types, obs_get_quota_config, obs_get_total_usable_capacity,
-    obs_get_total_usable_capacity_free, obs_load_compression_total_from_memory, obs_load_data_usage_from_backend,
-    obs_local_tier_daily_stats, obs_on_demand_migration_backfill_snapshot, obs_on_demand_migration_snapshot,
-    obs_replication_site_stats_snapshot, obs_resolve_object_store_handle,
+    obs_bucket_quota_limits_for_metrics, obs_bucket_replication_stats_snapshot, obs_configured_remote_tier_types,
+    obs_get_total_usable_capacity, obs_get_total_usable_capacity_free, obs_load_compression_total_from_memory,
+    obs_load_data_usage_from_backend, obs_local_tier_daily_stats, obs_on_demand_migration_backfill_snapshot,
+    obs_on_demand_migration_snapshot, obs_replication_site_stats_snapshot, obs_resolve_object_store_handle,
 };
 use crate::node_identity::current_local_node_identity;
 use jiff::Timestamp;
@@ -129,14 +129,6 @@ fn obs_total_usable_capacity_free_bytes(storage_info: &ObsStorageInfo) -> u64 {
 
 fn usable_capacity_used_bytes(usable_capacity: u64, free_bytes: u64) -> u64 {
     usable_capacity.saturating_sub(free_bytes)
-}
-
-async fn obs_bucket_quota_limit_bytes(bucket: &str) -> u64 {
-    obs_get_quota_config(bucket)
-        .await
-        .ok()
-        .and_then(|(quota, _)| quota.get_quota_limit())
-        .unwrap_or(0)
 }
 
 fn obs_bucket_replication_bandwidth_stats() -> Option<Vec<ObsBucketReplicationBandwidthStats>> {
@@ -656,17 +648,18 @@ pub async fn collect_bucket_stats() -> Option<Vec<BucketStats>> {
         // Get size and objects_count from data usage info
         let (size_bytes, objects_count) = bucket_usage_metric_values(data_usage.as_ref(), &bucket.name);
 
-        // Get quota from bucket metadata
-        let quota_bytes = obs_bucket_quota_limit_bytes(&bucket.name).await;
-
         stats.push(BucketStats {
             name: bucket.name,
             size_bytes,
             objects_count,
-            quota_bytes,
+            quota_bytes: 0,
         });
     }
 
+    let limits = obs_bucket_quota_limits_for_metrics(stats.iter().map(|bucket| bucket.name.as_str())).await;
+    for (bucket, quota_bytes) in stats.iter_mut().zip(limits) {
+        bucket.quota_bytes = quota_bytes;
+    }
     Some(stats)
 }
 
@@ -1364,19 +1357,22 @@ async fn collect_cluster_usage_metrics_from_snapshot(usage: DataUsageInfo) -> Op
     for (bucket, measured) in usage.buckets_usage {
         add_usage_histogram(&mut object_sizes, &measured.object_size_histogram)?;
         add_usage_histogram(&mut object_versions, &measured.object_versions_histogram)?;
-        let quota_bytes = obs_bucket_quota_limit_bytes(&bucket).await;
         buckets.push(BucketUsageStats {
             bucket,
             total_bytes: measured.size,
             objects_count: measured.objects_count,
             versions_count: measured.versions_count,
             delete_markers_count: measured.delete_markers_count,
-            quota_bytes,
+            quota_bytes: 0,
             object_size_distribution: measured.object_size_histogram.into_iter().collect(),
             version_count_distribution: measured.object_versions_histogram.into_iter().collect(),
         });
     }
     buckets.sort_unstable_by(|a, b| a.bucket.cmp(&b.bucket));
+    let limits = obs_bucket_quota_limits_for_metrics(buckets.iter().map(|bucket| bucket.bucket.as_str())).await;
+    for (bucket, quota_bytes) in buckets.iter_mut().zip(limits) {
+        bucket.quota_bytes = quota_bytes;
+    }
 
     Some((
         ClusterUsageStats {

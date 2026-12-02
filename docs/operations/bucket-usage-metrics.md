@@ -1,6 +1,6 @@
 # Bucket usage metrics
 
-Use these metrics to collect logical bucket usage through the OpenTelemetry pipeline. Cluster totals and supplementary bucket gauges share one cached scanner usage read per cluster tick. The separate bucket collector reads on its own interval. Exporting metrics needs neither object enumeration nor an inline scan.
+Use these metrics to collect logical bucket usage through the OpenTelemetry pipeline. Cluster totals and supplementary bucket gauges share one cached scanner usage read per cluster tick. The separate bucket collector reads on its own interval. Both collectors read cached quota limits in batches and bound concurrent metadata reads for buckets missing from the cache. Exporting metrics needs neither object enumeration nor an inline scan.
 
 ## Export and query
 
