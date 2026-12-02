@@ -23,14 +23,6 @@ The admin projection validates bucket incarnations against storage with at most 
 
 Unsupported or malformed companion entries are ignored without making an otherwise readable primary snapshot unusable. Bucket recreation, source changes and mismatched snapshot identities reject obsolete companions. Old readers continue to consume the compatible primary representation and ignore the additive fields. Rollback does not require deleting scanner state.
 
-## OTLP usage metrics
-
-The bucket usage gauges can include measured values from the cached admin scanner view while it is still converging. A missing bucket measurement is omitted, so a measured zero remains distinguishable from an unknown value. Quota gauges are collected independently.
-
-Cluster usage totals from an observational view require usable scanner generations for the live sources in that view and an exact match between measured and listed buckets. `rustfs_cluster_usage_objects_snapshot_converged` is 0 when the exported snapshot has yet to converge. `rustfs_cluster_usage_objects_since_last_update_seconds` describes the snapshot's publication age. A published snapshot can carry older measurements for individual buckets. When coverage is insufficient, aggregate usage may be absent or a previous sample may still be visible until it expires.
-
-The supplementary OTLP series `rustfs_cluster_usage_buckets_versions_count{bucket=...}` and `rustfs_cluster_usage_buckets_delete_markers_count{bucket=...}` expose scanner counts for versions (including delete markers) and delete markers respectively.
-
 ## Budgets, publication and pending work
 
 A bucket or source quantum limits how long one work item holds service. The parent cycle retains its own limits. Only validated, persisted forward progress earns another turn; a changed checkpoint identifier, repeated entry counters or an in-memory cursor is insufficient. A source that makes no durable progress waits for a later cycle instead of immediately spinning.
