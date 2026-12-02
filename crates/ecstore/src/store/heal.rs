@@ -633,14 +633,8 @@ impl ECStore {
             return Ok(false);
         }
         let set = pool.get_disks_for_heal_object(object, &opts)?;
-        let absent = self
-            .run_external_decommission_capacity_heal(pool_index, bucket, object, opts, |opts| async move {
-                if opts.no_lock {
-                    return Ok(false);
-                }
-                set.probe_mrf_unversioned_absence(bucket, object).await
-            })
-            .await?;
+        let capacity_store = (!self.single_pool()).then_some(self);
+        let absent = set.probe_mrf_unversioned_absence(bucket, object, capacity_store).await?;
         self.validate_bucket_incarnation_fence(&bucket_guard, bucket)?;
         Ok(absent)
     }
