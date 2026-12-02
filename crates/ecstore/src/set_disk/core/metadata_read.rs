@@ -1025,6 +1025,13 @@ impl SetDisks {
         let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::MetadataRead,
         );
+        let fanout_host_progress: Vec<u64> = disks
+            .iter()
+            .map(|disk| match disk.as_deref() {
+                Some(crate::disk::Disk::Remote(remote)) => remote.host_completed_ops(),
+                _ => 0,
+            })
+            .collect();
         let futures = disks.iter().enumerate().map(|(disk_index, disk)| {
             let disk = disk.clone();
             let task_opts = opts;
@@ -1157,7 +1164,7 @@ impl SetDisks {
                     if let Some(Some(disk)) = disks.get(slot.disk_index)
                         && let crate::disk::Disk::Remote(remote) = disk.as_ref()
                     {
-                        remote.record_straggler_timeout();
+                        remote.record_straggler_timeout_if_stalled(fanout_host_progress[slot.disk_index]);
                     }
                     if let Some(observations) = &mut observations {
                         observations.push(MetadataFanoutObservation::from_error(
@@ -1270,6 +1277,13 @@ impl SetDisks {
         let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::MetadataRead,
         );
+        let fanout_host_progress: Vec<u64> = disks
+            .iter()
+            .map(|disk| match disk.as_deref() {
+                Some(crate::disk::Disk::Remote(remote)) => remote.host_completed_ops(),
+                _ => 0,
+            })
+            .collect();
         let spawn_read_version = |join_set: &mut JoinSet<(usize, disk::error::Result<FileInfo>, Duration)>,
                                   task_ids: &mut [Option<tokio::task::Id>],
                                   index: usize,
@@ -1436,7 +1450,7 @@ impl SetDisks {
                                         if let Some(Some(disk)) = disks.get(slot.disk_index)
                                             && let crate::disk::Disk::Remote(remote) = disk.as_ref()
                                         {
-                                            remote.record_straggler_timeout();
+                                            remote.record_straggler_timeout_if_stalled(fanout_host_progress[slot.disk_index]);
                                         }
                                         observations.push(MetadataFanoutObservation::from_error(&DiskError::Timeout, elapsed));
                                         slot.result = Some(Err(DiskError::Timeout));

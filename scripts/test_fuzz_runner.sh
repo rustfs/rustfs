@@ -140,4 +140,25 @@ for invalid_target in nonexistent "path_containment;id"; do
     fi
 done
 
+PATH="$TMP_ROOT/bin:$PATH" \
+FAKE_CARGO_ARGS_FILE="$TMP_ROOT/build-cgu-args" \
+FUZZ_TARGET=path_containment \
+FUZZ_CODEGEN_UNITS=16 \
+BUILD_ONLY=1 \
+    "$REPO_ROOT/scripts/fuzz/run.sh"
+
+grep -Fx '+nightly' "$TMP_ROOT/build-cgu-args"
+grep -Fx 'fuzz' "$TMP_ROOT/build-cgu-args"
+grep -Fx 'build' "$TMP_ROOT/build-cgu-args"
+grep -Fx -- '--codegen-units' "$TMP_ROOT/build-cgu-args"
+grep -Fx '16' "$TMP_ROOT/build-cgu-args"
+grep -Fx 'path_containment' "$TMP_ROOT/build-cgu-args"
+
+for invalid_cgu in 0 016 not-a-number "16;id"; do
+    if FUZZ_TARGET=path_containment FUZZ_CODEGEN_UNITS="$invalid_cgu" BUILD_ONLY=1 "$REPO_ROOT/scripts/fuzz/run.sh" >/dev/null 2>&1; then
+        echo "invalid FUZZ_CODEGEN_UNITS was accepted: $invalid_cgu" >&2
+        exit 1
+    fi
+done
+
 echo "fuzz runner seed manifest tests passed"
