@@ -2493,9 +2493,15 @@ impl DefaultObjectUsecase {
         // replication-config hot update can no longer split the two phases
         // (https://github.com/rustfs/backlog/issues/1320).
         let replication_decision_stage_start = put_stage_metrics_enabled.then(Instant::now);
-        let dsc =
-            must_replicate_object(&bucket, &key, &mt2, "".to_string(), opts.delete_marker_replication_status(), opts.clone())
-                .await;
+        let dsc = must_replicate_object(
+            &bucket,
+            &key,
+            &mt2,
+            "".to_string(),
+            opts.delete_marker_replication_status(),
+            opts.replication_request,
+        )
+        .await;
         rustfs_io_metrics::record_put_object_stage_duration_from("app_replication_decision", replication_decision_stage_start);
 
         if dsc.replicate_any() {
@@ -2526,7 +2532,6 @@ impl DefaultObjectUsecase {
             let request_id = request_id.clone();
             let bucket = bucket.clone();
             let key = key.clone();
-            let put_path = put_path.to_string();
             async move {
                 tokio::select! {
                     _ = store_put_watchdog.cancelled() => {}
@@ -2560,13 +2565,8 @@ impl DefaultObjectUsecase {
         #[cfg(test)]
         let injected_commit_error = injected_put_storage_failure(PutStorageTestStage::Commit);
         let put_commit_future = {
-            let store = Arc::clone(&store);
             let bucket = bucket.clone();
             let key = key.clone();
-            let opts = opts.clone();
-            let cache_adapter = cache_adapter.clone();
-            let request_id = request_id.clone();
-            let put_path = put_path.to_string();
             let put_admission = put_admission;
             let table_publication_guard = origin.take_table_publication_guard();
             let managed_lifecycle_guard = origin.take_managed_lifecycle_guard();

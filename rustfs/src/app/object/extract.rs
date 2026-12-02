@@ -2692,7 +2692,7 @@ impl DefaultObjectUsecase {
                 &opts.user_defined,
                 "".to_string(),
                 opts.delete_marker_replication_status(),
-                opts.clone(),
+                opts.replication_request,
             ))
             .await;
             if replication.replicate_any() {
