@@ -2422,12 +2422,40 @@ pub async fn replicate_delete<S: ReplicationStorage>(dobj: DeletedObjectReplicat
     let _ = replicate_delete_with_outcome(dobj, storage).await;
 }
 
+/// How one delete replication attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteReplicationAttempt {
+    /// Every admitted target finished and the source state was persisted.
+    Completed,
+    /// The attempt did not finish for a reason another path already owns: a
+    /// target failure is recorded in the persisted state for the scanner, and
+    /// a force delete or delete-marker purge journals its own intent.
+    Unfinished,
+    /// A source-side lock or read kept the attempt from running, or from
+    /// persisting its result. Nothing durable records that, so the caller must
+    /// keep the delete for a later attempt.
+    SourceDeferred,
+}
+
+impl DeleteReplicationAttempt {
+    fn from_finished(finished: bool) -> Self {
+        if finished { Self::Completed } else { Self::Unfinished }
+    }
+}
+
 pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
     dobj: DeletedObjectReplicationInfo,
     storage: Arc<S>,
 ) -> bool {
+    replicate_delete_attempt(dobj, storage).await == DeleteReplicationAttempt::Completed
+}
+
+pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
+    dobj: DeletedObjectReplicationInfo,
+    storage: Arc<S>,
+) -> DeleteReplicationAttempt {
     if dobj.delete_object.force_delete {
-        return replicate_force_delete_to_targets(&dobj, storage).await;
+        return DeleteReplicationAttempt::from_finished(replicate_force_delete_to_targets(&dobj, storage).await);
     }
 
     let bucket = dobj.bucket.clone();
@@ -2472,7 +2500,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                 user_agent: "Internal: [Replication]".to_string(),
                 ..Default::default()
             });
-            return false;
+            return DeleteReplicationAttempt::Unfinished;
         }
     };
     let target_arns = dobj.admitted_target_arns();
@@ -2480,7 +2508,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
         // Batch expiry can return an empty state after removing the source.
         // It owes no remote work or local writeback. Persisted target admission
         // must still be honored even when the live configuration is gone.
-        return true;
+        return DeleteReplicationAttempt::Completed;
     }
 
     if dobj.delete_object.delete_marker
@@ -2502,7 +2530,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                     reason = "source_not_delete_marker",
                     "Skipping stale delete-marker replication"
                 );
-                return true;
+                return DeleteReplicationAttempt::Completed;
             }
             Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {
                 debug!(
@@ -2520,7 +2548,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                 // purge-intent replay landing here on purpose). Purge instead
                 // of just skipping; the result decides whether an MRF replay
                 // may acknowledge the entry.
-                return purge_stale_delete_marker_targets(&bucket, &dobj).await;
+                return DeleteReplicationAttempt::from_finished(purge_stale_delete_marker_targets(&bucket, &dobj).await);
             }
             Err(err) => {
                 // A transient source error (lock timeout, IO error) must not
@@ -2529,7 +2557,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                 // target mint one more delete marker (rustfs#6823). Fail the
                 // entry without touching the target; the MRF replay / heal
                 // scanner retries once the source is readable again.
-                debug!(
+                warn!(
                     event = EVENT_REPLICATION_DELETE_SKIPPED,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
@@ -2554,7 +2582,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                     user_agent: "Internal: [Replication]".to_string(),
                     ..Default::default()
                 });
-                return false;
+                return DeleteReplicationAttempt::SourceDeferred;
             }
         }
     }
@@ -2565,7 +2593,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
     {
         Ok(ns_lock) => ns_lock,
         Err(e) => {
-            debug!(
+            warn!(
                 event = EVENT_REPLICATION_DELETE_SKIPPED,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
@@ -2589,14 +2617,14 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                 user_agent: "Internal: [Replication]".to_string(),
                 ..Default::default()
             });
-            return false;
+            return DeleteReplicationAttempt::SourceDeferred;
         }
     };
 
     let _lock_guard = match ns_lock.get_write_lock(ReplicationLockTiming::acquire_timeout()).await {
         Ok(lock_guard) => lock_guard,
         Err(e) => {
-            debug!(
+            warn!(
                 event = EVENT_REPLICATION_DELETE_SKIPPED,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
@@ -2620,7 +2648,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                 user_agent: "Internal: [Replication]".to_string(),
                 ..Default::default()
             });
-            return false;
+            return DeleteReplicationAttempt::SourceDeferred;
         }
     };
 
@@ -2858,7 +2886,12 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
         }
     };
 
-    replicate_delete_outcome(
+    if !state_persisted {
+        // The targets were driven, but the result never reached the source
+        // metadata, so a scanner pass would still see the pre-attempt state.
+        return DeleteReplicationAttempt::SourceDeferred;
+    }
+    DeleteReplicationAttempt::from_finished(replicate_delete_outcome(
         expected_targets,
         rinfos.targets.len(),
         state_persisted,
@@ -2866,7 +2899,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
         // error returns early above instead of replicating unverified.
         true,
         &replication_status,
-    )
+    ))
 }
 
 /// Reads the source version addressed by `delete_marker_version_id` so a
