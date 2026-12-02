@@ -3313,6 +3313,43 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn mrf_unversioned_absence_reuses_multipool_namespace_admission() {
+        let (_temp_dir, store, shutdown) = multi_pool_heal_store().await;
+        let bucket = format!("mrf-absence-{}", Uuid::new_v4().simple());
+        let object = "target.bin";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket in both pools");
+        let target = store.pools[1].get_disks(0);
+        let absent = tokio::time::timeout(
+            Duration::from_secs(10),
+            target.probe_mrf_unversioned_absence(&bucket, object, Some(&store)),
+        )
+        .await
+        .expect("the target namespace must not be acquired twice")
+        .expect("read the empty target set");
+        assert!(absent);
+        target
+            .put_object(
+                &bucket,
+                object,
+                &mut PutObjReader::from_vec(b"live object".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("write a live object in the target set");
+        assert!(
+            !target
+                .probe_mrf_unversioned_absence(&bucket, object, Some(&store))
+                .await
+                .expect("probe the live target")
+        );
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn absence_proof_requires_every_selected_pool() {
         let (_temp_dir, store, shutdown) = multi_pool_heal_store().await;
         let bucket = format!("absence-scope-{}", Uuid::new_v4().simple());
