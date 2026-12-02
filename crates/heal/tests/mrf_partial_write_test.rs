@@ -737,8 +737,27 @@ async fn degraded_deleted_partial_write_is_discharged_by_an_absence_proof_inner(
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn held_unversioned_partial_write_is_discharged_automatically_after_delete() {
+#[test]
+fn held_unversioned_partial_write_is_discharged_automatically_after_delete() {
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("mrf-held-partial-write".to_owned())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(STACK_SIZE)
+                .enable_all()
+                .build()
+                .expect("held partial-write runtime should build");
+            runtime.block_on(held_unversioned_partial_write_is_discharged_automatically_after_delete_inner());
+        })
+        .expect("held partial-write test thread should spawn")
+        .join()
+        .expect("held partial-write test thread should finish");
+}
+
+async fn held_unversioned_partial_write_is_discharged_automatically_after_delete_inner() {
     use rustfs_common::mrf_channel::{MrfDurableRepairAnchor, MrfIntent, MrfKind, MrfScope, try_rearm_mrf_replay_intent};
     use storage_api::integration::{DeleteOptions, NamespaceLocking as _, lookup_config_for_pools};
 
