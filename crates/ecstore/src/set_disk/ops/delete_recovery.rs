@@ -639,7 +639,12 @@ fn causal_transaction_order(states: &BTreeMap<Uuid, Vec<DeleteRecoveryInspection
 impl SetDisks {
     /// With the lifecycle fence held by the caller, check the exact set without
     /// repairing payloads or settling delete transactions.
-    pub(crate) async fn probe_mrf_unversioned_absence(&self, bucket: &str, object: &str) -> crate::error::Result<bool> {
+    pub(crate) async fn probe_mrf_unversioned_absence(
+        &self,
+        bucket: &str,
+        object: &str,
+        capacity_store: Option<&crate::store::ECStore>,
+    ) -> crate::error::Result<bool> {
         let first = {
             let disks = self.disks.read().await;
             disks
@@ -663,9 +668,21 @@ impl SetDisks {
         if !missing(&first).await? {
             return Ok(false);
         }
-        // Lock order matches delete recovery: lifecycle, raw object, transaction, then inventory validation.
+        // Match heal's lock order: lifecycle, raw object, capacity, and transaction.
         let namespace = self.new_ns_lock(bucket, object).await?;
         let object_guard = namespace.get_read_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
+        let capacity_guard = if let Some(store) = capacity_store {
+            Some(
+                store
+                    .acquire_external_decommission_capacity_fence(
+                        &[self.pool_index],
+                        crate::core::pools::DecommissionCapacityAdmission::Heal,
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
         let transaction_guard = self.acquire_delete_transaction_lock(bucket, object).await?;
         let disks = self.get_disks_internal().await;
         if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
@@ -702,6 +719,7 @@ impl SetDisks {
                     .is_some_and(|(current, probed)| Arc::ptr_eq(current, probed))
             })
             && !object_guard.is_lock_lost()
+            && !capacity_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
             && !transaction_guard.is_lock_lost())
     }
 
