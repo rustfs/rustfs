@@ -27,7 +27,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 struct RetirementCall {
     bucket: String,
     incarnation: Uuid,
-    at: Instant,
     object_refs: Vec<usize>,
 }
 
@@ -38,6 +37,7 @@ struct RetirementStorage {
     calls: Mutex<Vec<RetirementCall>>,
     result: AtomicU8,
     delay: Duration,
+    started: tokio::sync::Notify,
 }
 
 impl RetirementStorage {
@@ -47,6 +47,7 @@ impl RetirementStorage {
             calls: Mutex::new(Vec::new()),
             result: AtomicU8::new(0),
             delay,
+            started: tokio::sync::Notify::new(),
         }
     }
     fn calls(&self) -> Vec<RetirementCall> {
@@ -60,9 +61,9 @@ impl HealStorageAPI for RetirementStorage {
         self.calls.lock().expect("retirement calls").push(RetirementCall {
             bucket: bucket.to_string(),
             incarnation: expected,
-            at: Instant::now(),
             object_refs: self.watched.iter().map(Arc::strong_count).collect(),
         });
+        self.started.notify_one();
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
@@ -151,6 +152,19 @@ fn expected_event(entry: &Responsibility, source: Uuid) -> MrfVerifiedRepairEven
     }
 }
 
+pub(super) async fn check_retirement_once(writes: &mut PartialWrites, manager: &HealManager) {
+    if let Some(generation) = writes.plan_maintenance(true, false).0 {
+        if manager
+            .mrf_bucket_incarnation_retired(&generation.0, generation.1)
+            .await
+            .unwrap_or(false)
+        {
+            writes.note_bucket_retired(&generation);
+        }
+        writes.plan_maintenance(false, false);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn retirement_avoids_prepared_object_handles_and_preserves_false_error_true_cache() {
     let bucket = format!("retirement-cost-{}", Uuid::new_v4());
@@ -184,7 +198,7 @@ async fn retirement_avoids_prepared_object_handles_and_preserves_false_error_tru
     let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
     let original = writes.checkpoint_records(super::super::super::intent_digest);
     let started = Instant::now();
-    writes.note_retired_generation_proofs(&manager).await;
+    check_retirement_once(&mut writes, &manager).await;
     assert_eq!(storage.calls().len(), 1);
     assert_eq!(
         storage.calls()[0].object_refs,
@@ -192,26 +206,29 @@ async fn retirement_avoids_prepared_object_handles_and_preserves_false_error_tru
         "the actual retirement storage callback must not see N eagerly owned anchor object handles"
     );
     assert!(take_mrf_verified_repair_events_for(&bucket).is_empty());
-    assert_eq!(writes.retirement_checks[&(Arc::from(bucket.as_str()), source)], (started, false));
+    assert_eq!(
+        writes.retirement_checks[&(Arc::from(bucket.as_str()), source)],
+        (started + MRF_RETIREMENT_PROOF_RECHECK_INTERVAL, false)
+    );
     tokio::time::advance(Duration::from_millis(4999)).await;
-    writes.note_retired_generation_proofs(&manager).await;
+    check_retirement_once(&mut writes, &manager).await;
     assert_eq!(storage.calls().len(), 1, "cached false does not query or refresh its timestamp");
     storage.result.store(2, Ordering::Relaxed);
     tokio::time::advance(Duration::from_millis(1)).await;
     let failed_at = Instant::now();
-    writes.note_retired_generation_proofs(&manager).await;
+    check_retirement_once(&mut writes, &manager).await;
     assert_eq!(storage.calls().len(), 2, "the exact TTL boundary must recheck");
     assert_eq!(
         writes.retirement_checks[&(Arc::from(bucket.as_str()), source)],
-        (failed_at, false),
+        (failed_at + MRF_RETIREMENT_PROOF_RECHECK_INTERVAL, false),
         "I/O error is cached false"
     );
     tokio::time::advance(Duration::from_millis(4999)).await;
-    writes.note_retired_generation_proofs(&manager).await;
+    check_retirement_once(&mut writes, &manager).await;
     assert_eq!(storage.calls().len(), 2);
     storage.result.store(1, Ordering::Relaxed);
     tokio::time::advance(Duration::from_millis(1)).await;
-    writes.note_retired_generation_proofs(&manager).await;
+    check_retirement_once(&mut writes, &manager).await;
     assert_eq!(storage.calls().len(), 3);
     assert!(storage.calls().iter().all(|call| call.object_refs == baseline));
     let expected = writes
@@ -225,7 +242,7 @@ async fn retirement_avoids_prepared_object_handles_and_preserves_false_error_tru
         "proofs preserve exact fields and entry order"
     );
     tokio::time::advance(Duration::from_secs(100)).await;
-    writes.note_retired_generation_proofs(&manager).await;
+    check_retirement_once(&mut writes, &manager).await;
     assert_eq!(storage.calls().len(), 3, "true is sticky while the eligible generation remains");
     assert_eq!(
         take_mrf_verified_repair_events_for(&bucket),
@@ -240,52 +257,39 @@ async fn retirement_avoids_prepared_object_handles_and_preserves_false_error_tru
 }
 
 #[tokio::test(start_paused = true)]
-async fn retirement_keeps_one_preawait_now_and_one_query_per_generation() {
+async fn retirement_selects_the_oldest_due_generation_and_groups_exact_proofs() {
     let bucket = format!("retirement-clock-{}", Uuid::new_v4());
-    let sources = [Uuid::new_v4(), Uuid::new_v4()];
+    let sources = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
     let mut writes = PartialWrites::default();
-    for (index, source) in sources.iter().enumerate() {
+    for (index, source) in sources[..2].iter().enumerate() {
         admit(&mut writes, &bucket, &format!("object-{index}-a"), Some(*source), true);
         admit(&mut writes, &bucket, &format!("object-{index}-b"), Some(*source), true);
     }
-    let storage = Arc::new(RetirementStorage::new(Vec::new(), Duration::from_secs(3)));
-    let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
-    let started = Instant::now();
-    writes.note_retired_generation_proofs(&manager).await;
-    assert_eq!(storage.calls().len(), 2);
+    let first = writes.plan_maintenance(true, false).0.expect("first due generation");
     assert!(
-        writes.retirement_checks.values().all(|value| *value == (started, false)),
-        "every group stores the single time captured before either await"
+        writes.plan_maintenance(false, false).0.is_none(),
+        "a busy worker reserves no other generation"
     );
-    assert_eq!(
-        storage
-            .calls()
-            .iter()
-            .map(|call| (&call.bucket, call.incarnation))
-            .collect::<HashSet<_>>()
-            .len(),
-        2
-    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    admit(&mut writes, &bucket, "new-generation", Some(sources[2]), true);
+    let second = writes.plan_maintenance(true, false).0.expect("next due generation");
+    let third = writes.plan_maintenance(true, false).0.expect("newly seen generation");
+    assert_ne!(first.1, second.1);
+    assert_eq!(third.1, sources[2]);
     assert!(
-        storage.calls()[0].at < storage.calls()[1].at,
-        "the callback really spans different instants"
+        writes.plan_maintenance(true, false).0.is_none(),
+        "every issued lookup observes its cooldown"
     );
-    let next = Instant::now();
-    assert!(next.duration_since(started) >= Duration::from_secs(6));
-    writes.note_retired_generation_proofs(&manager).await;
-    assert_eq!(storage.calls().len(), 4, "both false groups expire from the same pre-await timestamp");
-    assert!(writes.retirement_checks.values().all(|value| *value == (next, false)));
     assert!(take_mrf_verified_repair_events_for(&bucket).is_empty());
-    storage.result.store(1, Ordering::Relaxed);
-    // The preceding callbacks took six seconds, so both false entries expire.
-    writes.note_retired_generation_proofs(&manager).await;
-    assert_eq!(storage.calls().len(), 6);
+    writes.note_bucket_retired(&first);
+    writes.note_bucket_retired(&second);
+    writes.plan_maintenance(false, false);
     let events = take_mrf_verified_repair_events_for(&bucket);
     assert_eq!(events.len(), 4);
-    assert_ne!(events[0].bucket_incarnation_id, events[2].bucket_incarnation_id);
     assert_eq!(events[0].bucket_incarnation_id, events[1].bucket_incarnation_id);
     assert_eq!(events[2].bucket_incarnation_id, events[3].bucket_incarnation_id);
-    for source in sources {
+    assert_ne!(events[0].bucket_incarnation_id, events[2].bucket_incarnation_id);
+    for source in [first.1, second.1] {
         let actual = events
             .iter()
             .filter(|event| event.bucket_incarnation_id == source)
@@ -295,14 +299,15 @@ async fn retirement_keeps_one_preawait_now_and_one_query_per_generation() {
             .entries
             .values()
             .filter(|entry| entry.source_bucket_incarnation_id == Some(source))
-            .map(|entry| expected_event(entry, source))
+            .map(|entry| {
+                assert!(entry.anchor.is_some(), "an undispatched responsibility needs an exact anchor");
+                expected_event(entry, source)
+            })
             .collect::<Vec<_>>();
-        assert_eq!(
-            actual, expected,
-            "each original generation group remains contiguous and keeps its entry order"
-        );
-        assert_eq!(storage.calls().iter().filter(|call| call.incarnation == source).count(), 3);
+        assert_eq!(actual, expected, "each generation keeps the exact current lease and entry order");
     }
+    tokio::time::advance(MRF_RETIREMENT_PROOF_RECHECK_INTERVAL).await;
+    assert_eq!(writes.plan_maintenance(true, false).0, Some(third));
 }
 
 #[tokio::test]
@@ -347,7 +352,7 @@ async fn retirement_cache_membership_uses_only_exact_eligible_persisted_sources(
     }
     let storage = Arc::new(RetirementStorage::new(Vec::new(), Duration::ZERO));
     let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
-    writes.note_retired_generation_proofs(&manager).await;
+    check_retirement_once(&mut writes, &manager).await;
     assert_eq!(writes.retirement_checks.len(), 1);
     assert!(writes.retirement_checks.contains_key(&(Arc::from(bucket.as_str()), valid)));
     assert!(storage.calls().is_empty(), "the only eligible generation uses its sticky true cache");
@@ -356,7 +361,7 @@ async fn retirement_cache_membership_uses_only_exact_eligible_persisted_sources(
         vec![expected_event(&writes.entries[&valid_key], valid)]
     );
     writes.entries.remove(&valid_key);
-    writes.note_retired_generation_proofs(&manager).await;
+    check_retirement_once(&mut writes, &manager).await;
     assert!(
         writes.retirement_checks.is_empty(),
         "None and ineligible entries cannot keep an old cache generation alive"
@@ -366,8 +371,9 @@ async fn retirement_cache_membership_uses_only_exact_eligible_persisted_sources(
         .get_mut(&unpersisted_key)
         .expect("activate persisted source")
         .persisted = true;
-    writes.note_retired_generation_proofs(&manager).await;
+    check_retirement_once(&mut writes, &manager).await;
     assert_eq!(storage.calls().len(), 1, "a newly eligible source needs a real retirement lookup");
+    assert_eq!(storage.calls()[0].bucket, bucket);
     assert_eq!(storage.calls()[0].incarnation, unpersisted);
     assert_eq!(
         writes
@@ -388,12 +394,112 @@ async fn retirement_cancellation_cannot_publish_an_unfinished_retirement() {
     storage.result.store(1, Ordering::Relaxed);
     let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), writes.note_retired_generation_proofs(&manager))
+        tokio::time::timeout(Duration::from_secs(1), check_retirement_once(&mut writes, &manager))
             .await
             .is_err()
     );
     assert_eq!(storage.calls().len(), 1);
-    assert!(writes.retirement_checks.is_empty());
+    assert!(writes.retirement_checks.values().all(|(_, retired)| !retired));
     assert!(take_mrf_verified_repair_events_for(&bucket).is_empty());
     assert_eq!(writes.checkpoint_records(super::super::super::intent_digest), original);
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_absence_probe_rotates_due_keys_and_rejects_a_superseded_lease() {
+    let bucket = format!("held-probe-{}", Uuid::new_v4());
+    let source = Uuid::new_v4();
+    let mut writes = PartialWrites::default();
+    let first = admit(&mut writes, &bucket, "first", Some(source), true);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let second = admit(&mut writes, &bucket, "second", Some(source), true);
+    let uncommitted = admit(&mut writes, &bucket, "uncommitted", Some(source), false);
+    for key in [&first, &second, &uncommitted] {
+        let entry = writes.entries.get_mut(key).expect("retained entry");
+        entry.state = ResponsibilityState::HeldUnverifiedLegacy {
+            bucket_incarnation_id: source,
+            since_ms: 0,
+        };
+    }
+    assert!(writes.plan_maintenance(false, false).1.is_none());
+    let old = writes.plan_maintenance(false, true).1.expect("oldest due hold");
+    assert_eq!(old.object.as_ref(), "first");
+    let next = writes.plan_maintenance(false, true).1.expect("second due hold");
+    assert_eq!(next.object.as_ref(), "second");
+    assert!(writes.plan_maintenance(false, true).1.is_none());
+
+    let mut replacement = writes.entries[&first].intent.clone();
+    replacement.lease = None;
+    writes
+        .admit_with_source_incarnation(replacement, Some(source), 256, usize::MAX)
+        .expect("admit new write");
+    writes.mark_persisted();
+    assert!(
+        !writes.note_held_absence_proof(old),
+        "an older incarnation lease cannot clear a new write"
+    );
+    assert!(writes.note_held_absence_proof(next.clone()));
+    let events = take_mrf_verified_repair_events_for(&bucket);
+    assert_eq!(events.len(), 1);
+    assert!(next.is_proven_by(&events[0]));
+    assert_eq!(writes.depth(), 3, "proof recording precedes durable discharge");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn stalled_retirement_lookup_does_not_delay_durable_admission() {
+    use super::super::super::{MrfDurableSubmission, run_mrf_consumer_with_stop};
+    use tokio::sync::{mpsc, oneshot};
+
+    let _env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("mrf_retirement_ack")
+        .build()
+        .await;
+    let storage = Arc::new(RetirementStorage::new(Vec::new(), Duration::from_secs(60)));
+    let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage.clone(), None));
+    let (_best_effort, hints) = mpsc::channel(1);
+    let (durable, submissions) = mpsc::channel(2);
+    let (_lifecycle, commands) = mpsc::channel(1);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let worker = tokio::spawn(run_mrf_consumer_with_stop(manager, hints, submissions, commands, Some(stop.clone())));
+
+    let source = Uuid::new_v4();
+    let submit = |object| {
+        let (response, receipt) = oneshot::channel();
+        (
+            MrfDurableSubmission {
+                intent: intent(object),
+                source_bucket_incarnation_id: Some(source),
+                response,
+            },
+            receipt,
+        )
+    };
+
+    let (first, first_receipt) = submit("first-ack");
+    durable.send(first).await.expect("enqueue first durable write");
+    tokio::time::timeout(Duration::from_secs(3), first_receipt)
+        .await
+        .expect("first checkpoint receipt deadline")
+        .expect("consumer receipt")
+        .expect("first checkpoint");
+    tokio::time::timeout(Duration::from_secs(3), storage.started.notified())
+        .await
+        .expect("the background retirement lookup must actually start");
+
+    let (second, second_receipt) = submit("second-ack");
+    durable
+        .send(second)
+        .await
+        .expect("enqueue another durable write during the stalled lookup");
+    let second_result = tokio::time::timeout(Duration::from_secs(3), second_receipt).await;
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(3), worker)
+        .await
+        .expect("shutdown must cancel the outstanding read")
+        .expect("consumer joins");
+    second_result
+        .expect("the pending retirement lookup cannot block the checkpoint")
+        .expect("consumer receipt")
+        .expect("second checkpoint");
+    assert_eq!(storage.calls().len(), 1, "one retirement lookup can be in flight");
 }
