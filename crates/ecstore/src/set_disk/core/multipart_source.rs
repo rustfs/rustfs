@@ -312,6 +312,36 @@ pub(in crate::set_disk) struct CleanupSourceMetadata {
     pub errors: Vec<Option<DiskError>>,
     pub certified_original: Option<rustfs_filemeta::FileInfo>,
     pub inspection_error: Option<DiskError>,
+    pub inspection: SourceCleanupInspection,
+}
+
+/// Per-slot observations from one read-only lookup on a fixed disk snapshot.
+pub(in crate::set_disk) struct SourceCleanupInspection {
+    ids: Vec<Option<Uuid>>,
+    slots: Vec<Result<MultipartSourceInspection>>,
+}
+
+impl SourceCleanupInspection {
+    pub fn can_reuse_for_fresh_abort(&self) -> bool {
+        self.slots.iter().all(|slot| {
+            slot.as_ref().is_ok_and(|inspection| {
+                inspection.abort_certificate.is_none()
+                    && inspection.abort_round.is_none()
+                    && inspection.recovery.is_none()
+                    && if inspection.root_missing {
+                        inspection.snapshot.is_none()
+                    } else {
+                        inspection.snapshot.as_ref().is_some_and(|snapshot| {
+                            snapshot.phase == MultipartSourcePhase::Active
+                                && snapshot.generation.epoch == 0
+                                && snapshot.head_sha256.is_some()
+                                && snapshot.capability_sha256.is_none()
+                                && snapshot.publication.is_none()
+                        })
+                    }
+            })
+        })
+    }
 }
 
 /// A successful close is useful only to the guarded cleanup caller. Its owned
@@ -579,6 +609,7 @@ pub(in crate::set_disk) async fn cleanup_source_metadata(
             errors,
             certified_original: None,
             inspection_error,
+            inspection: SourceCleanupInspection { ids, slots: inspections },
         });
     }
     for (slot, original) in originals.iter_mut().enumerate() {
@@ -613,6 +644,7 @@ pub(in crate::set_disk) async fn cleanup_source_metadata(
         errors,
         certified_original,
         inspection_error,
+        inspection: SourceCleanupInspection { ids, slots: inspections },
     })
 }
 
@@ -689,9 +721,23 @@ pub(in crate::set_disk) async fn prepare_source_cleanup(
     require_native: bool,
     authority: &ProofVerificationContext,
 ) -> Result<SourceCleanupAuthority> {
+    prepare_source_cleanup_with_inspection(disks, (bucket, object, path), require_native, authority, None).await
+}
+
+pub(in crate::set_disk) async fn prepare_source_cleanup_with_inspection(
+    disks: &[Option<DiskStore>],
+    scope: (&str, &str, &str),
+    require_native: bool,
+    authority: &ProofVerificationContext,
+    inspection: Option<SourceCleanupInspection>,
+) -> Result<SourceCleanupAuthority> {
+    let (bucket, object, path) = scope;
     bind_multipart_proof_snapshot(disks, authority)?;
     let ids = disk_ids(disks).await;
-    let inspections = cleanup_inspections(disks, path, None).await;
+    let inspections = match inspection {
+        Some(inspection) if inspection.ids == ids => inspection.slots,
+        _ => cleanup_inspections(disks, path, None).await,
+    };
     let has_missing = inspections
         .iter()
         .any(|inspection| inspection.as_ref().is_ok_and(|inspection| inspection.root_missing));

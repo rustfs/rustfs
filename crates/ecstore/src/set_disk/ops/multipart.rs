@@ -81,8 +81,8 @@ use crate::multipart_listing::paginate_multipart_listing;
 #[cfg(test)]
 use crate::object_api::ObjectLockConfigSnapshot;
 use crate::set_disk::core::multipart_source::{
-    SourceCleanupAuthority, SourceRecovery, cleanup_source_metadata, confirm_target, delete_closed_source,
-    prepare_source_cleanup, recover_source, upgrade_legacy_source,
+    SourceCleanupAuthority, SourceCleanupInspection, SourceRecovery, cleanup_source_metadata, confirm_target,
+    delete_closed_source, prepare_source_cleanup, prepare_source_cleanup_with_inspection, recover_source, upgrade_legacy_source,
 };
 use crate::set_disk::mem;
 use crate::set_disk::metadata_sys;
@@ -706,6 +706,7 @@ fn admitted_multipart_size(current: u64, candidate: u64, limit: u64) -> Result<u
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MultipartMetadataQuorum {
     Read,
+    ReadForAbort,
     BindingRead,
     Write,
     Cleanup,
@@ -2107,10 +2108,23 @@ impl SetDisks {
     ) -> Result<(FileInfo, Vec<FileInfo>)> {
         // Slow metadata I/O must not hold the topology registry's read lock.
         let disks = self.get_disks_internal().await;
+        let (original, copies, _) = self
+            .read_multipart_upload_path((bucket, object, upload_id, upload_id_path), quorum_mode, include_recovery, &disks)
+            .await?;
+        Ok((original, copies))
+    }
+
+    async fn read_multipart_upload_path(
+        &self,
+        scope: (&str, &str, &str, &str),
+        quorum_mode: MultipartMetadataQuorum,
+        include_recovery: bool,
+        disks: &[Option<DiskStore>],
+    ) -> Result<(FileInfo, Vec<FileInfo>, Option<SourceCleanupInspection>)> {
+        let (bucket, object, upload_id, upload_id_path) = scope;
 
         let (mut parts_metadata, mut errs) =
-            Self::read_all_fileinfo(&disks, bucket, RUSTFS_META_MULTIPART_BUCKET, upload_id_path, "", false, false, false)
-                .await?;
+            Self::read_all_fileinfo(disks, bucket, RUSTFS_META_MULTIPART_BUCKET, upload_id_path, "", false, false, false).await?;
         for (info, error) in parts_metadata.iter().zip(&mut errs) {
             if error.is_none() {
                 match is_active_source(info) {
@@ -2121,9 +2135,10 @@ impl SetDisks {
             }
         }
         let mut inspection_error = None;
+        let mut fresh_inspection = None;
         if include_recovery {
             let observed = cleanup_source_metadata(
-                &disks,
+                disks,
                 (bucket, object, upload_id_path),
                 parts_metadata,
                 errs,
@@ -2134,7 +2149,10 @@ impl SetDisks {
             errs = observed.errors;
             inspection_error = observed.inspection_error;
             if let Some(original) = observed.certified_original {
-                return Ok((original, parts_metadata));
+                return Ok((original, parts_metadata, None));
+            }
+            if quorum_mode == MultipartMetadataQuorum::ReadForAbort && observed.inspection.can_reuse_for_fresh_abort() {
+                fresh_inspection = Some(observed.inspection);
             }
         }
         let mut recovery_seen = false;
@@ -2226,7 +2244,10 @@ impl SetDisks {
         }
 
         let mut quorum = read_quorum as usize;
-        if !matches!(quorum_mode, MultipartMetadataQuorum::Read | MultipartMetadataQuorum::BindingRead) {
+        if !matches!(
+            quorum_mode,
+            MultipartMetadataQuorum::Read | MultipartMetadataQuorum::ReadForAbort | MultipartMetadataQuorum::BindingRead
+        ) {
             quorum = write_quorum as usize;
 
             if let Some(err) = reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, quorum) {
@@ -2252,11 +2273,11 @@ impl SetDisks {
             return Err(map_error(err));
         }
 
-        let (_, mod_time, etag) = Self::list_online_disks(&disks, &parts_metadata, &errs, quorum);
+        let (_, mod_time, etag) = Self::list_online_disks(disks, &parts_metadata, &errs, quorum);
 
         let fi = Self::pick_valid_fileinfo(&parts_metadata, mod_time, etag, quorum)?;
 
-        Ok((fi, parts_metadata))
+        Ok((fi, parts_metadata, fresh_inspection))
     }
 
     pub(crate) async fn lock_stale_multipart_cleanup(&self, upload_path: &str) -> Result<StaleMultipartCleanupGuard> {
@@ -4448,8 +4469,14 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         // Identify the upload with read quorum; deletion below still requires
         // its full write quorum and the upload's incarnation/lifecycle fences.
         let upload_id_path = Self::validated_multipart_upload_path(bucket, object, upload_id, opts.data_movement)?;
-        let (fi, _) = self
-            .check_multipart_upload_path_exists(bucket, object, upload_id, &upload_id_path, MultipartMetadataQuorum::Read, true)
+        let authorized_disks = self.get_disks_internal().await;
+        let mode = if _upload_guard.is_some() && !self.ctx.lock_manager().is_disabled() {
+            MultipartMetadataQuorum::ReadForAbort
+        } else {
+            MultipartMetadataQuorum::Read
+        };
+        let (fi, _, inspection) = self
+            .read_multipart_upload_path((bucket, object, upload_id, &upload_id_path), mode, true, &authorized_disks)
             .await?;
         ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
         ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
@@ -4460,13 +4487,27 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             authorization.authorize(owner.as_ref())?;
         }
         let disks = self.get_disks_internal().await;
-        let cleanup = prepare_source_cleanup(
+        let require_native = recognized_native_source_controls(&fi)?;
+        let inspection = inspection.filter(|_| {
+            require_native
+                && disks.len() == authorized_disks.len()
+                && disks
+                    .iter()
+                    .zip(&authorized_disks)
+                    .all(|(current, previous)| match (current, previous) {
+                        (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
+                        (None, None) => true,
+                        _ => false,
+                    })
+        });
+        drop(authorized_disks);
+        fence_commit_on_lock_loss(_upload_guard.as_ref(), "abort_multipart_upload_prepare", &upload_id_path)?;
+        let cleanup = prepare_source_cleanup_with_inspection(
             &disks,
-            bucket,
-            object,
-            &upload_id_path,
-            recognized_native_source_controls(&fi)?,
+            (bucket, object, &upload_id_path),
+            require_native,
             &self.multipart_proof_verification_context(),
+            inspection,
         )
         .await?;
         fence_commit_on_lock_loss(_upload_guard.as_ref(), "abort_multipart_upload_commit", &upload_id_path)?;

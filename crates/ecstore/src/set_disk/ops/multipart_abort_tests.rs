@@ -440,6 +440,58 @@ mod native_abort_closure_tests {
     }
 
     #[tokio::test]
+    async fn native_abort_reused_authorization_snapshot_still_requires_disk_cas() {
+        let (_dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "native-abort-authorized-snapshot";
+        let object = "object";
+        let opts = ObjectOptions::default();
+        make_bucket_on_all(&disks, bucket).await;
+        let (upload, _) = stage_upload_with_create_opts(&set, bucket, object, &[0x68; 4096], &opts).await;
+        let path = SetDisks::get_upload_id_dir(bucket, object, &upload);
+        let physical = set.get_disks_internal().await;
+        let (_, _, inspection) = set
+            .read_multipart_upload_path((bucket, object, &upload, &path), MultipartMetadataQuorum::ReadForAbort, true, &physical)
+            .await
+            .expect("read current upload identity");
+        let inspection = inspection.expect("a fresh native upload should retain its lookup evidence");
+        let expected = source_snapshots(&disks[..1], &path).await.remove(0);
+        let round = MultipartAbortRound {
+            lineage: expected.lineage.clone(),
+            generation: SourceGeneration {
+                epoch: expected.generation.epoch + 1,
+                nonce: Uuid::new_v4(),
+            },
+            round: Uuid::new_v4(),
+        };
+        operation(
+            &disks[0],
+            &path,
+            MultipartSourceOperation::PrepareAbort { expected, round: round.clone() },
+        )
+        .await;
+
+        let result = prepare_source_cleanup_with_inspection(
+            &physical,
+            (bucket, object, &path),
+            true,
+            &set.multipart_proof_verification_context(),
+            Some(inspection),
+        )
+        .await;
+        assert!(matches!(result, Err(DiskError::ConditionalDeleteConflict)));
+        let MultipartSourceResponse::Inspected(current) =
+            operation(&disks[0], &path, MultipartSourceOperation::Inspect { lineage: None }).await
+        else {
+            panic!("native Inspect response");
+        };
+        assert_eq!(current.abort_round, Some(round));
+        assert!(current.abort_certificate.is_none());
+        set.abort_multipart_upload(bucket, object, &upload, &opts)
+            .await
+            .expect("a retry uses current evidence instead of the stale lookup");
+    }
+
+    #[tokio::test]
     async fn native_abort_commit_rejects_a_prepared_snapshot_from_an_older_round() {
         let (_dirs, disks, set) = hermetic_set_disks(4).await;
         let bucket = "native-abort-stale-prepared-proof";
