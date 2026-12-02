@@ -67,43 +67,38 @@ async fn binary_manifest_roundtrip() {
     assert_eq!(validated.manifest(), &manifest);
     assert_eq!(validated.exact_file(), &bytes);
     assert_eq!(validated.content_identity().content_length(), bytes.len() as u64);
-    assert!(lance_arrow::json::is_json_field(ArrowSchema::from(&validated.manifest().schema).field(2)));
+    assert_eq!(&validated.manifest().schema, &schema::vector_schema(dimension()).unwrap());
 }
 
 #[tokio::test]
 async fn wrong_schema_rejected() {
     let valid = ArrowSchema::from(&schema::vector_schema(dimension()).unwrap());
-    let wrong_fields = [
-        vec![
-            Field::new("key", DataType::Utf8, true),
-            valid.field(1).clone(),
-            valid.field(2).clone(),
-        ],
-        vec![
-            valid.field(0).clone(),
-            Field::new(
-                "vector",
-                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 4),
-                false,
-            ),
-            valid.field(2).clone(),
-        ],
-        vec![
-            valid.field(0).clone(),
-            Field::new(
-                "vector",
-                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float64, false)), 3),
-                false,
-            ),
-            valid.field(2).clone(),
-        ],
-        vec![
-            valid.field(0).clone(),
-            valid.field(1).clone(),
-            Field::new("metadata", DataType::LargeBinary, true),
-        ],
-        vec![valid.field(1).clone(), valid.field(0).clone(), valid.field(2).clone()],
-    ];
+    let base_fields: Vec<Field> = valid.fields().iter().map(|field| (**field).clone()).collect();
+
+    let mut nullable_key = base_fields.clone();
+    nullable_key[0] = Field::new("key", DataType::Utf8, true);
+
+    let mut wrong_dim = base_fields.clone();
+    wrong_dim[1] = Field::new(
+        "vector",
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 4),
+        false,
+    );
+
+    let mut wrong_elem = base_fields.clone();
+    wrong_elem[1] = Field::new(
+        "vector",
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float64, false)), 3),
+        false,
+    );
+
+    let mut wrong_meta = base_fields.clone();
+    wrong_meta[2] = Field::new(wrong_meta[2].name(), DataType::Int64, true);
+
+    let mut swapped = base_fields.clone();
+    swapped.swap(0, 1);
+
+    let wrong_fields = [nullable_key, wrong_dim, wrong_elem, wrong_meta, swapped];
     for fields in wrong_fields {
         let (mut manifest, _) = fixture().await;
         manifest.schema = Schema::try_from(&ArrowSchema::new(fields)).unwrap();
@@ -594,8 +589,8 @@ fn manifest_binding_rejects_duplicate_unknown_and_mismatched_configuration() {
     assert!(VectorManifestBindingV1::decode(binding, &resource, &index).is_ok());
     let duplicate = binding.replacen("{", "{\"dimension\":3,", 1);
     assert!(VectorManifestBindingV1::decode(&duplicate, &resource, &index).is_err());
-    let unknown = binding.replacen("{", "{\"unexpected\":true,", 1);
-    assert!(VectorManifestBindingV1::decode(&unknown, &resource, &index).is_err());
+    let additive = binding.replacen("{", "{\"unexpected\":true,", 1);
+    assert!(VectorManifestBindingV1::decode(&additive, &resource, &index).is_ok());
     let mut missing: serde_json::Value = serde_json::from_str(binding).unwrap();
     missing.as_object_mut().unwrap().remove("encryption_descriptor_sha256");
     assert!(VectorManifestBindingV1::decode(&missing.to_string(), &resource, &index).is_err());
@@ -663,11 +658,28 @@ async fn descriptor_rejects_missing_optional_fields_and_reference_substitution()
         assert!(LanceManifestDescriptorV1::decode(&changed, &resource, &index).is_err());
     }
     for (field, value) in [
-        ("descriptor_version", serde_json::json!(2)),
         ("library_version", serde_json::json!("15.0.0")),
+        ("library_version", serde_json::json!("16.0.0")),
+        ("unknown_field", serde_json::json!(true)),
+    ] {
+        let mut payload: serde_json::Value = serde_json::from_slice(descriptor.payload()).unwrap();
+        payload[field] = value;
+        let changed = crate::table_catalog::CatalogFormatDescriptor::try_new(
+            1,
+            crate::table_catalog::CatalogFormat::Lance,
+            1,
+            reference.clone(),
+            serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap();
+        assert!(LanceManifestDescriptorV1::decode(&changed, &resource, &index).is_ok(), "{field}");
+    }
+    for (field, value) in [
+        ("descriptor_version", serde_json::json!(2)),
+        ("library_version", serde_json::json!("")),
         ("footer_minor", serde_json::json!(3)),
         ("data_storage_version", serde_json::json!("2.1")),
-        ("unknown_field", serde_json::json!(true)),
+        ("ann_partitions", serde_json::json!(0)),
     ] {
         let mut payload: serde_json::Value = serde_json::from_slice(descriptor.payload()).unwrap();
         payload[field] = value;
@@ -1889,15 +1901,17 @@ fn initialization_payload_rejects_noncanonical_and_invalid_records() {
     let bytes = super::initial::encode_initialization_payload(&index_spec()).unwrap();
     let mut padded = bytes.clone();
     padded.push(b' ');
-    assert!(super::initial::decode_initialization_payload(&padded, &encryption).is_err());
+    assert!(super::initial::decode_initialization_payload(&padded, &encryption).is_ok());
     let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let mut additive = original.clone();
+    additive["extra"] = serde_json::json!(true);
+    assert!(super::initial::decode_initialization_payload(&serde_json::to_vec(&additive).unwrap(), &encryption).is_ok());
     for (field, value) in [
         ("encoding_version", serde_json::json!(2)),
         ("dimension", serde_json::json!(0)),
         ("dimension", serde_json::json!(4097)),
         ("data_type", serde_json::json!("float64")),
         ("non_filterable_metadata_keys", serde_json::json!(["same", "same"])),
-        ("extra", serde_json::json!(true)),
     ] {
         let mut changed = original.clone();
         changed[field] = value;
@@ -4594,11 +4608,34 @@ async fn maintenance_ann_ineligible_snapshots_preserve_catalog_head() {
 #[test]
 fn maintenance_index_paths_reject_external_and_duplicate_layouts() {
     let id = uuid::Uuid::from_u128(1);
-    for name in ["index.idx", "auxiliary.idx"] {
+    for name in [
+        "index.idx",
+        "auxiliary.idx",
+        "page_lookup.lance",
+        "page_data.lance",
+        "part_0_page_data.lance",
+        "quantizer.idx",
+    ] {
         super::files::validate_writable_relative_path(&format!("_indices/{id}/{name}")).unwrap();
     }
-    for name in ["../index.idx", "index.idx/extra", "http://host/index.idx", "unknown.idx"] {
+    super::files::validate_writable_relative_path("data/fragment_0-abc123.lance").unwrap();
+    for name in [
+        "../index.idx",
+        "index.idx/extra",
+        "http://host/index.idx",
+        "bad%name.idx",
+        "..",
+        "",
+    ] {
         assert!(super::files::validate_writable_relative_path(&format!("_indices/{id}/{name}")).is_err());
+    }
+    for bad_data in [
+        "data/.lance",
+        "data/../escape.lance",
+        "data/sub/file.lance",
+        "data/bad.name.lance",
+    ] {
+        assert!(super::files::validate_writable_relative_path(bad_data).is_err());
     }
     assert!(super::files::validate_writable_relative_path("_indices/00000000-0000-0000-0000-000000000000/index.idx").is_err());
 }
@@ -5459,8 +5496,8 @@ async fn d02_unknown_publication_retains_written_head_and_candidates() {
         .await
         .expect("read the original head");
     assert!(
-        !fixture.adapter.handler(None).is_version_not_found_definitive(),
-        "unknown publication must retain the original handler's conservative default"
+        fixture.adapter.handler(None).is_version_not_found_definitive(),
+        "clean Catalog head reads make missing target version definitive while read errors remain unknown"
     );
     let (catalog_key, original_entry) = {
         let state = fixture.backend.state.lock().await;
@@ -5911,9 +5948,366 @@ async fn collect_references_deduplicates_shared_files_and_rejects_competing_revi
             let after = state.read_attempts.get(&(bucket.clone(), key.clone())).copied().unwrap_or(0);
             assert_eq!(
                 after - reads_before[key],
-                1,
-                "shared data file {key} must be streamed and hashed once across all historical manifests"
+                0,
+                "shared data file {key} must not be streamed during metadata-bound reference collection"
             );
         }
     }
+}
+
+#[tokio::test]
+async fn descriptor_inlined_ann_proof_and_snapshot_cache_skip_repeated_heads_and_history_walks() {
+    use crate::table_catalog::*;
+    use std::num::NonZeroUsize;
+
+    let shared_cache = Arc::new(super::LanceNumericProofCache::default());
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 8).await;
+    let adapter = adapter.with_numeric_proof_cache(shared_cache.clone()).unwrap();
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let bucket = resource.storage_bucket_id().to_string();
+    let index = adapter.open_current(&access, &resource).await.unwrap().info().index.clone();
+
+    let records = ann_records(1024, 8);
+    let req = maintenance_request(&fixture, &access, &index, 99_001).await;
+    adapter.put_vectors(&access, req, &records).await.unwrap();
+
+    let req = maintenance_request(&fixture, &access, &index, 99_002).await;
+    let base = adapter.maintenance_base(&access, &req).await.unwrap();
+    let handler = Arc::new(adapter.handler(Some(req)));
+    let built = super::dataset::build_ann(base.dataset.clone(), &index, handler.clone(), &maintenance_control())
+        .await
+        .unwrap()
+        .expect("ANN built for 1024x8");
+    let indexed = adapter.committed_snapshot(built, &handler).unwrap();
+
+    let head = fixture
+        .store
+        .read_catalog_head(
+            access.bucket(),
+            &Namespace::parse("indexes").unwrap(),
+            &CatalogName::parse("service-index").unwrap(),
+        )
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(head.format_descriptor().payload()).unwrap();
+    assert_eq!(payload["numeric_eligible"], serde_json::json!(true));
+    assert!(payload["ann_partitions"].as_u64().unwrap() > 0);
+
+    // Cold cache (brand-new LanceNumericProofCache) still short-circuits ANN proof from descriptor with 0 historical manifest reads.
+    let v1_manifest = format!("{}_versions/", resource.dataset_prefix());
+    let (cold_adapter, cold_access) = reopen_maintenance_adapter(&fixture).await;
+    let cold_snapshot = cold_adapter.open_current(&cold_access, &resource).await.unwrap();
+    let historical_reads_before: usize = {
+        let state = fixture.backend.state.lock().await;
+        state
+            .read_attempts
+            .iter()
+            .filter(|((b, k), _)| {
+                b == &bucket && k.starts_with(&v1_manifest) && k != indexed.info().reference.object_key().as_str()
+            })
+            .map(|(_, count)| *count)
+            .sum()
+    };
+    let cold_matches = cold_snapshot
+        .query_matches(&records[7].data, NonZeroUsize::new(3).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(cold_matches[0].key, records[7].key);
+    assert_eq!(cold_snapshot.ann_completions(), 1);
+    let historical_reads_after: usize = {
+        let state = fixture.backend.state.lock().await;
+        state
+            .read_attempts
+            .iter()
+            .filter(|((b, k), _)| {
+                b == &bucket && k.starts_with(&v1_manifest) && k != indexed.info().reference.object_key().as_str()
+            })
+            .map(|(_, count)| *count)
+            .sum()
+    };
+    assert_eq!(
+        historical_reads_after, historical_reads_before,
+        "descriptor-inlined ANN proof must skip walking historical manifests even on a cold cache"
+    );
+
+    // Repeated open_catalog_entry on unchanged head skips repeating O(F) HEADs and manifest GETs.
+    let (guard1, entry1) = fixture
+        .store
+        .begin_vector_operation(
+            access.bucket(),
+            &Namespace::parse("indexes").unwrap(),
+            &CatalogName::parse("service-index").unwrap(),
+        )
+        .await
+        .unwrap();
+    let op1 = super::LanceOperationContext {
+        catalog: fixture.store.clone(),
+        objects: Arc::new(CatalogManagedObjects(fixture.backend.clone())),
+        access: access.clone(),
+        guard: Arc::new(guard1),
+        definition: entry1.definition().clone(),
+    };
+    let reader1 =
+        super::LanceManifestAdapter::new_guarded(op1, CatalogName::parse("service-index").unwrap(), index.clone(), io_limits())
+            .unwrap()
+            .with_numeric_proof_cache(shared_cache.clone())
+            .unwrap();
+    let _snap1 = reader1.open_catalog_entry(&access, &entry1).await.unwrap();
+
+    let (guard2, entry2) = fixture
+        .store
+        .begin_vector_operation(
+            access.bucket(),
+            &Namespace::parse("indexes").unwrap(),
+            &CatalogName::parse("service-index").unwrap(),
+        )
+        .await
+        .unwrap();
+    let (heads_before, manifest_reads_before) = {
+        let state = fixture.backend.state.lock().await;
+        let m_reads = state
+            .read_attempts
+            .get(&(bucket.clone(), entry2.head().metadata().object_key().as_str().to_owned()))
+            .copied()
+            .unwrap_or(0);
+        (state.metadata_calls, m_reads)
+    };
+    let op2 = super::LanceOperationContext {
+        catalog: fixture.store.clone(),
+        objects: Arc::new(CatalogManagedObjects(fixture.backend.clone())),
+        access: access.clone(),
+        guard: Arc::new(guard2),
+        definition: entry2.definition().clone(),
+    };
+    let reader2 =
+        super::LanceManifestAdapter::new_guarded(op2, CatalogName::parse("service-index").unwrap(), index.clone(), io_limits())
+            .unwrap()
+            .with_numeric_proof_cache(shared_cache)
+            .unwrap();
+    let _snap2 = reader2.open_catalog_entry(&access, &entry2).await.unwrap();
+
+    let (heads_after, manifest_reads_after) = {
+        let state = fixture.backend.state.lock().await;
+        let m_reads = state
+            .read_attempts
+            .get(&(bucket.clone(), entry2.head().metadata().object_key().as_str().to_owned()))
+            .copied()
+            .unwrap_or(0);
+        (state.metadata_calls, m_reads)
+    };
+    assert_eq!(heads_after, heads_before, "cached open_catalog_entry must issue zero dataset HEADs");
+    assert_eq!(
+        manifest_reads_after, manifest_reads_before,
+        "cached open_catalog_entry must issue zero manifest GETs"
+    );
+
+    // Appending an ineligible extreme vector flips numeric_eligible to false and forces exact fallback.
+    let extreme = super::VectorRecord {
+        key: "extreme".into(),
+        data: vec![f32::MAX, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        metadata: None,
+    };
+    let req = maintenance_request(&fixture, &access, &index, 99_003).await;
+    let after_extreme = adapter.put_vectors(&access, req, &[extreme]).await.unwrap();
+    let head_after = fixture
+        .store
+        .read_catalog_head(
+            access.bucket(),
+            &Namespace::parse("indexes").unwrap(),
+            &CatalogName::parse("service-index").unwrap(),
+        )
+        .await
+        .unwrap();
+    let payload_after: serde_json::Value = serde_json::from_slice(head_after.format_descriptor().payload()).unwrap();
+    assert_eq!(payload_after["numeric_eligible"], serde_json::json!(false));
+    let before_completions = after_extreme.ann_completions();
+    let exact_matches = after_extreme
+        .query_matches(&records[7].data, NonZeroUsize::new(3).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(exact_matches[0].key, records[7].key);
+    assert_eq!(after_extreme.ann_completions(), before_completions);
+}
+
+#[tokio::test]
+async fn spilled_external_transaction_commits_cleanly_when_inline_transaction_is_none() {
+    use lance_table::{
+        format::pb,
+        io::commit::{CommitHandler, ManifestNamingScheme},
+    };
+    use object_store_lance::ObjectStore as _;
+
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 3).await;
+    let resource = crate::table_catalog::CatalogResourceIdentity::try_new(
+        access.bucket().clone(),
+        access.table_id().clone(),
+        crate::table_catalog::CatalogFormat::Lance,
+    )
+    .unwrap();
+    let current = adapter.open_current(&access, &resource).await.unwrap();
+    let index = current.info().index.clone();
+    let base_version = current.info().manifest_version;
+
+    // Stage a ReserveFragments transaction only in `_transactions/*.txn` and pass `transaction: None`.
+    let tx_uuid = uuid::Uuid::from_u128(777);
+    let tx_name = format!("{base_version}-{tx_uuid}.txn");
+    let tx_pb = pb::Transaction {
+        read_version: base_version,
+        uuid: tx_uuid.to_string(),
+        operation: Some(pb::transaction::Operation::ReserveFragments(pb::transaction::ReserveFragments {
+            num_fragments: 2,
+        })),
+        ..Default::default()
+    };
+    let tx_path = Path::from(format!("{}_transactions/{tx_name}", resource.dataset_prefix()));
+    let store = current.dataset.object_store(None).await.unwrap();
+    store
+        .inner
+        .put(&tx_path, Bytes::from(tx_pb.encode_to_vec()).into())
+        .await
+        .unwrap();
+
+    let mut next_manifest = current.dataset.manifest().clone();
+    next_manifest.version = base_version + 1;
+    next_manifest.max_fragment_id = Some(next_manifest.max_fragment_id.unwrap_or(0) + 2);
+    next_manifest.transaction_file = Some(tx_name);
+    next_manifest.transaction_section = None;
+
+    let req = maintenance_request(&fixture, &access, &index, 99_101).await;
+    let compaction = adapter.compaction_handler(
+        req,
+        crate::table_catalog::CatalogCommitId::try_new(uuid::Uuid::from_u128(99_102).to_string()).unwrap(),
+        2,
+        maintenance_control(),
+    );
+    let base_path = Path::from(resource.dataset_prefix().trim_end_matches('/'));
+    let location = compaction
+        .commit(
+            &mut next_manifest,
+            None,
+            &base_path,
+            &ObjectStore::memory(),
+            write_manifest_file_to_path,
+            ManifestNamingScheme::V1,
+            None,
+        )
+        .await
+        .expect("CompactionCommitHandler must resolve spilled .txn when inline transaction is None");
+    assert_eq!(location.version, base_version + 1);
+    let reopened = adapter.open_current(&access, &resource).await.unwrap();
+    assert_eq!(reopened.info().manifest_version, base_version + 1);
+}
+
+#[tokio::test]
+async fn relaxed_validators_accept_btree_and_sq_indices_and_fragment_metadata_while_blocking_external_bases() {
+    use lance_table::format::{IndexMetadata, pb};
+    use roaring::RoaringBitmap;
+
+    let (manifest, original_bytes) = fixture().await;
+    let with_config = replace_manifest_message(&original_bytes, |msg| {
+        msg.config.insert("lance.auto_cleanup.interval".into(), "0".into());
+        msg.fragment_tree = Some(vec![1, 2, 3]);
+    });
+    assert!(validate(with_config).await.is_ok());
+
+    let with_aux = replace_manifest_message(&original_bytes, |msg| {
+        msg.version_aux_data = 4;
+    });
+    assert!(matches!(validate(with_aux).await, Err(LanceManifestError::UnsupportedFormat { .. })));
+
+    let mut frag = pb::DataFragment {
+        id: 0,
+        physical_rows: 10,
+        files: vec![pb::DataFile {
+            path: "0.lance".into(),
+            fields: vec![0, 1, 2],
+            file_major_version: 2,
+            file_minor_version: 2,
+            file_size_bytes: 128,
+            ..Default::default()
+        }],
+        row_id_sequence: Some(pb::data_fragment::RowIdSequence::InlineRowIds(vec![1, 2, 3])),
+        created_at_version_sequence: Some(pb::data_fragment::CreatedAtVersionSequence::InlineCreatedAtVersions(vec![1])),
+        last_updated_at_version_sequence: Some(pb::data_fragment::LastUpdatedAtVersionSequence::InlineLastUpdatedAtVersions(
+            vec![1],
+        )),
+        ..Default::default()
+    };
+    frag.metadata.insert("custom".into(), vec![0x01]);
+    super::files::validate_fragment_protobuf(std::slice::from_ref(&frag)).unwrap();
+
+    let spec = index_spec();
+    let mut bitmap = RoaringBitmap::new();
+    bitmap.insert(0);
+    let mut serialized_bitmap = Vec::new();
+    bitmap.serialize_into(&mut serialized_bitmap).unwrap();
+
+    let key_id = manifest.schema.field("key").unwrap().id;
+    let vec_id = manifest.schema.field("vector").unwrap().id;
+
+    let mut sq_details = lance_index::pb::VectorIndexDetails {
+        metric_type: 1, // Cosine matches index_spec()
+        target_partition_size: 8192,
+        compression: Some(lance_index::pb::vector_index_details::Compression::Sq(
+            lance_index::pb::ScalarQuantizationDetails { num_bits: 8 },
+        )),
+        ..Default::default()
+    };
+    sq_details.runtime_hints.insert("lance.ivf.max_iters".into(), "50".into());
+    sq_details.runtime_hints.insert("custom.future_hint".into(), "enabled".into());
+
+    let ann_pb = pb::IndexMetadata {
+        uuid: Some((&uuid::Uuid::from_u128(101)).into()),
+        fields: vec![vec_id],
+        name: super::files::ANN_INDEX_NAME.into(),
+        dataset_version: 1,
+        fragment_bitmap: serialized_bitmap.clone(),
+        index_details: Some(prost_types::Any::from_msg(&sq_details).unwrap()),
+        index_version: Some(3),
+        files: vec![
+            pb::IndexFile {
+                path: "index.idx".into(),
+                size_bytes: 512,
+            },
+            pb::IndexFile {
+                path: "auxiliary.idx".into(),
+                size_bytes: 1024,
+            },
+            pb::IndexFile {
+                path: "quantizer_meta.idx".into(),
+                size_bytes: 64,
+            },
+        ],
+        ..Default::default()
+    };
+    let mut btree_pb = pb::IndexMetadata {
+        uuid: Some((&uuid::Uuid::from_u128(102)).into()),
+        fields: vec![key_id],
+        name: super::files::KEY_BTREE_INDEX_NAME.into(),
+        dataset_version: 1,
+        fragment_bitmap: serialized_bitmap,
+        index_details: Some(prost_types::Any::from_msg(&lance_index::pbold::BTreeIndexDetails::default()).unwrap()),
+        index_version: Some(0),
+        files: vec![
+            pb::IndexFile {
+                path: "page_lookup.lance".into(),
+                size_bytes: 256,
+            },
+            pb::IndexFile {
+                path: "page_data.lance".into(),
+                size_bytes: 4096,
+            },
+        ],
+        ..Default::default()
+    };
+    btree_pb.metadata.insert("lance.btree.page_size".into(), "4096".into());
+
+    let decoded = super::files::decode_indices(vec![ann_pb, btree_pb]).unwrap();
+    super::files::validate_indices(&decoded, &manifest, &spec).unwrap();
+
+    // Missing file table (`files: None`) must still fail closed.
+    let mut missing_files: IndexMetadata = decoded[0].clone();
+    missing_files.files = None;
+    assert!(super::files::validate_indices(&[missing_files], &manifest, &spec).is_err());
 }

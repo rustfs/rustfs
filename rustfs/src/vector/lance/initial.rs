@@ -65,7 +65,6 @@ impl InitialManifestPlan {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct InitializationPayloadV1 {
     encoding_version: u16,
     data_type: String,
@@ -105,17 +104,23 @@ pub(crate) fn decode_initialization_payload(
     let dimension = NonZeroU32::new(payload.dimension).ok_or(LanceManifestError::SchemaMismatch {
         reason: "initial dimension must be positive",
     })?;
+    let non_filterable_metadata_keys = if payload.non_filterable_metadata_keys.is_empty() {
+        std::collections::BTreeSet::new()
+    } else {
+        crate::vector::model::validate_non_filterable_keys(&payload.non_filterable_metadata_keys).map_err(|source| {
+            LanceManifestError::Storage {
+                operation: "validate initial non-filterable keys",
+                source: Box::new(source),
+            }
+        })?
+    };
     let index = VectorIndexManifestSpec {
         schema_version: 1,
         dimension,
         distance_metric: payload.distance_metric,
-        non_filterable_metadata_keys: payload.non_filterable_metadata_keys.into_iter().collect(),
+        non_filterable_metadata_keys,
         encryption_descriptor_sha256: encryption.descriptor_sha256()?,
     };
-    if encode_initialization_payload(&index)? != bytes {
-        return Err(LanceManifestError::ReferenceMismatch {
-            reason: "initialization payload must have its canonical encoding",
-        });
-    }
+    index.validate()?;
     Ok(index)
 }
