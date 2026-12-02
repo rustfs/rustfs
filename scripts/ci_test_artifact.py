@@ -24,6 +24,16 @@ CORE_TESTS = {
     "head_object_consistency_test::head_object_consistency_after_write_and_multipart_and_presigned_head",
     "storage_class_capability_test::tests::historical_label_only_metadata_is_standard_without_hiding_a_real_transition_tier",
 }
+DST_SUITE = "rustfs-ecstore::dst_production_ecstore"
+DST_TESTS = {
+    "dst_prod_test1_quorum_put_get_delete_offline_and_enospc",
+    "dst_prod_test2_physical_bitrot_highwayhash_detect_reconstruct_and_heal",
+    "dst_prod_test3_alice_power_loss_crash_consistency_old_or_new_never_mixed",
+    "metadata_write_crash_preserves_published_metadata",
+    "dst_prod_test4_deterministic_multiseed_concurrent_chaos_and_replay_equivalence",
+    "dst_prod_test5_multipart_commit_crash_cutpoints_before_rename_and_before_cleanup",
+    "multipart_replay_rejects_missing_or_other_disk_anchor",
+}
 
 
 def output(*args):
@@ -151,12 +161,16 @@ def selected_tests(listing):
     return selected
 
 
-def verify_execution(listing, junit, core=False):
+def verify_execution(listing, junit, core=False, dst=False):
     inventory = json.loads(Path(listing).read_text())
     expected = selected_tests(inventory)
     known = {(binary, name) for binary, suite in inventory["rust-suites"].items() for name in suite["testcases"]}
     if core and (len(expected) != len(CORE_TESTS) or {name for _, name in expected} != CORE_TESTS):
         raise ValueError("core contract must select exactly the write/read, denial and restart proofs")
+    if dst:
+        missing = {(DST_SUITE, name) for name in DST_TESTS} - expected
+        if missing:
+            raise ValueError(f"missing production DST tests: {sorted(missing)}")
     report = ET.parse(junit).getroot()
     if report.tag != "testsuites" or report.get("failures") != "0" or report.get("errors") != "0":
         raise ValueError("test report must be a successful nextest run")
@@ -201,7 +215,9 @@ def main():
     child = sub.add_parser("evidence")
     child.add_argument("listing", type=Path)
     child.add_argument("junit", type=Path)
-    child.add_argument("--core", action="store_true")
+    required = child.add_mutually_exclusive_group()
+    required.add_argument("--core", action="store_true")
+    required.add_argument("--dst", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "build":
@@ -221,7 +237,7 @@ def main():
                         "doc": [*selection, "--doc"], "warm": ["--no-run", *selection]}[args.operation]
             subprocess.run(command, cwd=ROOT, check=True)
         else:
-            print(f"Verified {verify_execution(args.listing, args.junit, args.core)} test executions")
+            print(f"Verified {verify_execution(args.listing, args.junit, args.core, args.dst)} test executions")
     except (OSError, ValueError, KeyError, TypeError, ET.ParseError, subprocess.CalledProcessError) as error:
         print(f"verification artifact: {error}", file=sys.stderr)
         return 1

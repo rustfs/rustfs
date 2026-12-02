@@ -244,10 +244,10 @@ class ExecutionEvidenceTests(unittest.TestCase):
         self.listing = listing([("crate-a", "one", False), ("crate-b", "two", False), ("crate-b", "ignored", True)])
         self.report = junit([("crate-a", "one", None), ("crate-b", "two", None)])
 
-    def verify(self, listing_value=None, report=None, *, core=False):
+    def verify(self, listing_value=None, report=None, *, core=False, dst=False):
         self.listing_file.write_text(json.dumps(self.listing if listing_value is None else listing_value))
         ET.ElementTree(self.report if report is None else report).write(self.junit_file)
-        return artifact.verify_execution(self.listing_file, self.junit_file, core=core)
+        return artifact.verify_execution(self.listing_file, self.junit_file, core=core, dst=dst)
 
     def test_exact_selected_set_and_known_ignored_cases(self):
         self.assertEqual(self.verify(), 2)
@@ -320,6 +320,17 @@ class ExecutionEvidenceTests(unittest.TestCase):
             report.set(attribute, "1")
             with self.subTest(attribute=attribute), self.assertRaises(ValueError):
                 self.verify(report=report)
+
+    def test_dst_rejects_a_green_report_with_a_missing_required_test(self):
+        cases = [(artifact.DST_SUITE, name) for name in sorted(artifact.DST_TESTS)]
+        for selected in [cases, cases[:-1]]:
+            inventory = listing([(suite, name, False) for suite, name in selected])
+            report = junit([(suite, name, None) for suite, name in selected])
+            if selected == cases:
+                self.assertEqual(self.verify(inventory, report, dst=True), len(cases))
+            else:
+                with self.assertRaisesRegex(ValueError, "missing production DST tests"):
+                    self.verify(inventory, report, dst=True)
 
     def test_core_requires_exactly_three_selected_proofs(self):
         names = sorted(artifact.CORE_TESTS)

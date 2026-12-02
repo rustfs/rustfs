@@ -382,6 +382,19 @@ jobs:
           } > artifacts/workspace/doctest-diagnostics.txt
           exit "${status}"
 
+      - name: Verify production ECStore crash and recovery
+        if: needs.classify-changes.outputs.mode == 'full'
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          dst=(--locked -p rustfs-ecstore --features dst --test dst_production_ecstore --profile ci)
+          mkdir -p artifacts/workspace/dst
+          cargo nextest list "${dst[@]}" --message-format json > artifacts/workspace/dst/selection.json
+          rm -f target/nextest/ci/junit.xml
+          trap 'if [[ -f target/nextest/ci/junit.xml ]]; then cp target/nextest/ci/junit.xml artifacts/workspace/dst/junit.xml; fi' EXIT
+          cargo nextest run "${dst[@]}" --no-tests fail --retries 0
+          python3 scripts/ci_test_artifact.py evidence --dst artifacts/workspace/dst/selection.json target/nextest/ci/junit.xml
+
       - name: Upload test reports and diagnostics
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
