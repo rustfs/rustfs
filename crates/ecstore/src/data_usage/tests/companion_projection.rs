@@ -79,7 +79,7 @@ fn companion_cannot_backfill_quota_and_projection_is_rejected_at_storage_boundar
     let mut accidental_quota = HashMap::new();
     backfill_degraded_baseline_from_observed(&mut accidental_quota, &snapshot);
     assert!(accidental_quota.is_empty());
-    assert!(reject_admin_usage_projection(&snapshot).is_err());
+    assert!(reject_display_only_usage(&snapshot).is_err());
     let wire = serde_json::to_vec(&snapshot).expect("admin response remains serializable");
     assert!(parse_usage_snapshot(&wire).is_err(), "a serialized response is not a persisted snapshot");
     assert_eq!(
@@ -378,7 +378,7 @@ async fn cached_canonical_admin_usage_rechecks_current_identity_without_peer_inv
     assert!(!second.bucket_sizes.contains_key(bucket));
     assert_eq!(second.usage_snapshot_converged, Some(false));
     assert!(second.usage_snapshot_admin_projection);
-    assert!(reject_admin_usage_projection(&second).is_err());
+    assert!(reject_display_only_usage(&second).is_err());
     assert!(parse_usage_snapshot(&serde_json::to_vec(&second).expect("encode display response")).is_err());
     assert_eq!(
         UsageSnapshot::new(second, false).bucket_usage_certification(bucket, new_identity),

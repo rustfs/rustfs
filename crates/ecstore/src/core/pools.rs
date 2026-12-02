@@ -22577,6 +22577,7 @@ mod tests {
             "buckets/.usage.v2.json",
             "buckets/.usage.v2.json.bkp",
             "buckets/.usage.observed.json",
+            "buckets/.usage.buckets.json",
             "buckets/.usage-progress.json",
             "buckets/photos/.usage-progress.json.bkp",
             "buckets/photos/.usage-progress.json.extra",
@@ -22657,6 +22658,7 @@ mod tests {
         let controls = [
             (RUSTFS_META_BUCKET, "buckets/.usage.v2.json"),
             (RUSTFS_META_BUCKET, "buckets/.usage.observed.json"),
+            (RUSTFS_META_BUCKET, "buckets/.usage.buckets.json"),
             (RUSTFS_META_BUCKET, "buckets/photos/.usage-progress.json.bkp"),
             (RUSTFS_META_BUCKET, "buckets/photos/.usage-cache.bin.extra"),
             (user_bucket, "ordinary-object"),
@@ -22906,6 +22908,7 @@ mod tests {
             "buckets/photos/.usage-cache.bin.bkp.extra",
             "buckets/.usage.v2.json",
             "buckets/.usage.observed.json",
+            "buckets/.usage.buckets.json",
             "buckets/photos/.usage-progress.json.bkp",
         ] {
             let source_set = store.pools[0].get_disks_by_key(object);

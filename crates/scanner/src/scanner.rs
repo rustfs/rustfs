@@ -23,9 +23,9 @@ use self::heal_info::{
     resolve_background_heal_info_for_cycle, save_background_heal_info_for_epoch, scanner_bitrot_start_for_cycle,
 };
 use crate::data_usage_define::{
-    BACKGROUND_HEAL_INFO_PATH, DATA_USAGE_BLOOM_NAME_PATH, DATA_USAGE_OBJ_NAME_PATH, DATA_USAGE_OBSERVED_OBJ_NAME_PATH,
-    DATA_USAGE_RECOVERY_PATH, DataUsageCache, DataUsageCacheRevision, LEGACY_DATA_USAGE_OBJ_NAME_PATH, read_config_revision,
-    read_config_with_revision,
+    BACKGROUND_HEAL_INFO_PATH, DATA_USAGE_BLOOM_NAME_PATH, DATA_USAGE_CERTIFIED_BUCKETS_OBJ_NAME_PATH, DATA_USAGE_OBJ_NAME_PATH,
+    DATA_USAGE_OBSERVED_OBJ_NAME_PATH, DATA_USAGE_RECOVERY_PATH, DataUsageCache, DataUsageCacheRevision,
+    LEGACY_DATA_USAGE_OBJ_NAME_PATH, read_config_revision, read_config_with_revision,
 };
 use crate::runtime_config::{
     ScannerRuntimeConfig, ScannerRuntimeConfigSource, refresh_scanner_runtime_config_from_global, scanner_bitrot_cycle,
@@ -654,7 +654,20 @@ where
 }
 
 fn data_usage_info_is_cold(info: &DataUsageInfo) -> bool {
-    !info.is_complete_bucket_usage_snapshot()
+    if !info.is_complete_bucket_usage_snapshot() {
+        return true;
+    }
+
+    // A complete snapshot from before bucket incarnations were persisted is
+    // readable, but it is not safe to reuse after a cold restart. The admin
+    // projection intentionally drops those values when it cannot bind them
+    // to the current storage identity, so force a scan to recertify them.
+    info.buckets_usage.values().any(|usage| {
+        usage
+            .bucket_incarnation
+            .as_deref()
+            .is_none_or(|incarnation| Uuid::parse_str(incarnation).map_or(true, |id| id.is_nil()))
+    })
 }
 
 pub(super) fn data_usage_info_has_persisted_baseline_identity(info: &DataUsageInfo) -> bool {
@@ -676,11 +689,20 @@ pub(super) fn data_usage_info_has_persisted_baseline_identity(info: &DataUsageIn
 }
 
 pub(super) fn data_usage_info_is_bootstrap_pending(info: &DataUsageInfo) -> bool {
-    let Some(last_update) = info.last_update else {
+    if !matches!(info.usage_snapshot_initial_view_version, None | Some(1))
+        || (info.usage_snapshot_initial_bootstrap && info.usage_snapshot_initial_view_version != Some(1))
+        || info
+            .usage_snapshot_rebuild_generation
+            .as_deref()
+            .is_some_and(|generation| Uuid::parse_str(generation).map_or(true, |id| id.is_nil()))
+        || info
+            .usage_snapshot_noninitial_buckets
+            .iter()
+            .any(|(bucket, incarnation)| bucket.is_empty() || Uuid::parse_str(incarnation).map_or(true, |id| id.is_nil()))
+    {
         return false;
-    };
-
-    info == &scanner_usage_bootstrap_marker(last_update, info.scanner_epoch)
+    }
+    info.has_usage_bootstrap_marker_shape()
 }
 
 pub(super) fn scanner_usage_bootstrap_marker(last_update: std::time::SystemTime, scanner_epoch: Option<u64>) -> DataUsageInfo {
@@ -689,6 +711,7 @@ pub(super) fn scanner_usage_bootstrap_marker(last_update: std::time::SystemTime,
         scanner_epoch,
         usage_snapshot_converged: Some(false),
         usage_snapshot_bootstrap_pending: true,
+        usage_snapshot_rebuild_generation: Some(uuid::Uuid::new_v4().to_string()),
         ..Default::default()
     }
 }
@@ -2108,6 +2131,15 @@ where
     let baseline_publication_epoch = baseline_publication_guard.epoch();
     let usage_persist_baseline_result = read_data_usage_persist_baseline(storeapi.clone()).await;
     let observed_usage_candidate_result = read_config(storeapi.clone(), DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str()).await;
+    let completed_bucket_baseline = match tokio::time::timeout(
+        Duration::from_secs(2),
+        read_config_with_revision(storeapi.clone(), DATA_USAGE_CERTIFIED_BUCKETS_OBJ_NAME_PATH.as_str()),
+    )
+    .await
+    {
+        Ok(Ok((bytes, _revision))) => Ok(bytes.map(Bytes::from)),
+        _ => Err(()),
+    };
     drop(baseline_publication_guard);
     let usage_persist_baseline = match usage_persist_baseline_result {
         Ok(baseline) => baseline,
@@ -2167,6 +2199,7 @@ where
             scan_mode,
             scan_scope: crate::scanner_io::ScannerBucketScanScope::default(),
             persisted_usage_baseline: usage_persist_baseline.data.clone(),
+            completed_bucket_baseline,
             observed_usage_candidate,
             requires_full_scan: scheduling.requires_full_scan,
             service_cohort: scheduling.service_cohort,
@@ -4180,10 +4213,14 @@ enum ScannerCyclePublicationPlan {
     ProgressOnly,
     Observational,
     Authoritative,
+    CertifiedBuckets,
 }
 
 impl ScannerCyclePublicationPlan {
     fn for_result(result: &ScannerCycleResult) -> Self {
+        if result.has_certified_bucket_update() {
+            return Self::CertifiedBuckets;
+        }
         match (result.has_usage_update(), result.status) {
             (false, _) => Self::ProgressOnly,
             (
@@ -4205,7 +4242,7 @@ impl ScannerCyclePublicationPlan {
     }
 
     fn uses_observational_lease(self) -> bool {
-        self != Self::Authoritative
+        !matches!(self, Self::Authoritative | Self::CertifiedBuckets)
     }
 
     async fn await_leases<T, E, F, Fut>(
@@ -4235,6 +4272,7 @@ impl ScannerCyclePublicationPlan {
                 Self::ProgressOnly => "progress_only",
                 Self::Observational => "observational",
                 Self::Authoritative => "authoritative",
+                Self::CertifiedBuckets => "certified_buckets",
             },
             "Scanner is acquiring peer publication proof"
         );
