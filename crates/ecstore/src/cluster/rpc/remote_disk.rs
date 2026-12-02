@@ -68,11 +68,11 @@ use rustfs_protos::proto_gen::node_service::RenamePartRequest;
 use rustfs_protos::proto_gen::node_service::{
     BatchReadVersionRequest, BatchReadVersionResponse, CheckPartsRequest, CompareAndUpdateFileOutcome,
     CompareAndUpdateFileRequest, DeletePathsRequest, DeleteRequest, DeleteVersionRequest, DeleteVersionsRequest,
-    DeleteVersionsResponse, DeleteVolumeRequest, DiskInfoRequest, GuardedDeleteVersionsRequest, ListDirRequest,
-    ListVolumesRequest, MakeVolumeRequest, MakeVolumesRequest, PoolMetaNativeRecoveryRequest as PoolMetaNativeRecoveryRpcRequest,
-    PreparePartTransactionRequest, ReadAllRequest, ReadMetadataRequest, ReadMultipleRequest, ReadMultipleResponse,
-    ReadPartsRequest, ReadVersionRequest, ReadXlRequest, RecoverDeleteTransactionRequest,
-    RecoverMultipartSourceRequest as RecoverMultipartSourceRpcRequest,
+    DeleteVersionsResponse, DeleteVolumeRequest, DiskInfoRequest, Error as NodeRpcError, GuardedDeleteVersionsRequest,
+    ListDirRequest, ListVolumesRequest, MakeVolumeRequest, MakeVolumesRequest,
+    PoolMetaNativeRecoveryRequest as PoolMetaNativeRecoveryRpcRequest, PreparePartTransactionRequest, ReadAllRequest,
+    ReadMetadataRequest, ReadMultipleRequest, ReadMultipleResponse, ReadPartsRequest, ReadVersionRequest, ReadXlRequest,
+    RecoverDeleteTransactionRequest, RecoverMultipartSourceRequest as RecoverMultipartSourceRpcRequest,
     RecoverMultipartSourceResponse as RecoverMultipartSourceRpcResponse, RenameDataBatchItem, RenameDataBatchRequest,
     RenameDataBatchResult, RenameDataRequest, RenameFileRequest, SettlePartTransactionRequest, SnapshotLeaseReleaseRequest,
     SnapshotLeaseRenewRequest, SnapshotLeaseRequest, SnapshotLeaseResponse, StatVolumeRequest, UpdateMetadataRequest,
@@ -1464,8 +1464,8 @@ fn internode_idempotent_read_retries() -> usize {
 static PREWARMED_PEERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-/// Success advances a generation without taking the timeout lock. Only timeouts from the
-/// same generation contribute to host degradation.
+/// A peer reply advances its generation without taking the timeout lock. Only timeouts
+/// from the same generation contribute to host degradation.
 #[derive(Debug, Default)]
 struct HostRpcHealth {
     completed: AtomicU64,
@@ -1505,7 +1505,7 @@ impl HostRpcHealth {
         self.completed.load(Ordering::Relaxed)
     }
 
-    fn record_success(&self) {
+    fn record_reply(&self) {
         self.completed.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1528,7 +1528,12 @@ impl HostRpcHealth {
         state
             .timed_out_endpoints
             .retain(|_, ts| now.saturating_duration_since(*ts) <= HOST_TIMEOUT_CORRELATION_WINDOW);
-        state.timed_out_endpoints.insert(endpoint.to_string(), now);
+        let key = endpoint.url.as_str();
+        if let Some(last_timeout) = state.timed_out_endpoints.get_mut(key) {
+            *last_timeout = now;
+        } else {
+            state.timed_out_endpoints.insert(key.to_owned(), now);
+        }
         if state.timed_out_endpoints.len() >= HOST_TIMEOUT_MIN_DISTINCT_DISKS {
             state.degraded_until = Some(now + HOST_TIMEOUT_DEGRADATION_TTL);
             state.last_probe_allowed.get_or_insert(now);
@@ -2485,6 +2490,18 @@ impl RemoteDisk {
         self.host_rpc_health.completed_ops()
     }
 
+    fn record_peer_reply(&self) {
+        self.host_rpc_health.record_reply();
+        rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
+    }
+
+    // A decoded rejection proves peer liveness. Only a successful operation
+    // can advance the drive's progress or participate in drive recovery.
+    fn rejected_peer_read(&self, error: Option<NodeRpcError>) -> Error {
+        self.record_peer_reply();
+        error.unwrap_or_default().into()
+    }
+
     /// On-demand bounded recovery probe used only when a read is about to fail read quorum due to
     /// `FaultyDisk` remote drives (e.g., drives waiting in `Returning` right after a rolling restart).
     pub(crate) async fn probe_quorum_recovery_if_faulty(&self) -> bool {
@@ -2513,8 +2530,7 @@ impl RemoteDisk {
                 ..Default::default()
             })
             .map_err(|err| (Error::other(format!("encode DiskInfoOptions failed: {err}")), false))?;
-            let addr = addr.to_string();
-            let mut client = node_service_time_out_client(&addr, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
+            let mut client = node_service_time_out_client(addr, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
                 .await
                 .map_err(|err| (Error::RemoteClientUnavailable(err.to_string()), true))?;
             let request = Request::new(DiskInfoRequest {
@@ -2526,6 +2542,8 @@ impl RemoteDisk {
                 .await
                 .map_err(|err| (Error::from(err), true))?
                 .into_inner();
+            host_rpc_health.record_reply();
+            rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(addr);
             if !response.success {
                 return Err((response.error.unwrap_or_default().into(), false));
             }
@@ -2533,10 +2551,7 @@ impl RemoteDisk {
         })
         .await
         {
-            Ok(Ok(())) => {
-                host_rpc_health.record_success();
-                Ok(())
-            }
+            Ok(Ok(())) => Ok(()),
             Ok(Err((err, should_evict))) => {
                 evict_cached_connection = should_evict;
                 Err(err)
@@ -2731,9 +2746,8 @@ impl RemoteDisk {
 
         match timed_result {
             Ok(Ok(value)) => {
-                self.host_rpc_health.record_success();
+                self.record_peer_reply();
                 self.health.record_operation_success(&self.endpoint, "operation_success");
-                rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
                 Ok(value)
             }
             Ok(Err(error)) => {
@@ -2781,8 +2795,7 @@ impl RemoteDisk {
             Ok(Ok(value)) => {
                 // Initial response headers establish peer reachability. Individual results
                 // arrive on the stream and cannot recover the representative drive here.
-                self.host_rpc_health.record_success();
-                rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
+                self.record_peer_reply();
                 return Ok(value);
             }
             Ok(Err(error)) => {
@@ -4656,7 +4669,7 @@ impl DiskAPI for RemoteDisk {
                 let response = client.read_metadata(request).await?.into_inner();
 
                 if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
+                    return Err(self.rejected_peer_read(response.error));
                 }
 
                 Ok(response.data)
@@ -4808,7 +4821,7 @@ impl DiskAPI for RemoteDisk {
                     crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_error(
                         crate::cluster::rpc::runtime_sources::ReadVersionErrorStage::RemoteResponse,
                     );
-                    return Err(response.error.unwrap_or_default().into());
+                    return Err(self.rejected_peer_read(response.error));
                 }
 
                 crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_recv_bytes(
@@ -4953,7 +4966,7 @@ impl DiskAPI for RemoteDisk {
 
                     if !response.success {
                         crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_error();
-                        return Err(response.error.unwrap_or_default().into());
+                        return Err(self.rejected_peer_read(response.error));
                     }
 
                     crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_recv_bytes(
@@ -5897,7 +5910,7 @@ impl DiskAPI for RemoteDisk {
                 };
 
                 if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
+                    return Err(self.rejected_peer_read(response.error));
                 }
 
                 crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_multiple_recv_bytes(
@@ -6087,7 +6100,7 @@ impl DiskAPI for RemoteDisk {
 
                 if !response.success {
                     crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
-                    return Err(response.error.unwrap_or_default().into());
+                    return Err(self.rejected_peer_read(response.error));
                 }
 
                 crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_recv_bytes(response.data.len());
@@ -6114,7 +6127,7 @@ impl DiskAPI for RemoteDisk {
                 let response = client.disk_info(request).await?.into_inner();
 
                 if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
+                    return Err(self.rejected_peer_read(response.error));
                 }
 
                 let disk_info = serde_json::from_str::<DiskInfo>(&response.disk_info)?;
@@ -15084,6 +15097,56 @@ mod tests {
         peer.stop().await;
     }
 
+    #[tokio::test]
+    async fn read_version_miss_proves_peer_progress_without_recovering_the_drive() {
+        runtime_sources::ensure_test_rpc_secret();
+        let path = tempfile::tempdir().expect("create temporary drive");
+        let local = Endpoint::try_from(path.path().to_str().expect("drive path")).expect("local drive endpoint");
+        let drive = crate::disk::new_disk(
+            &local,
+            &DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("create real drive");
+        drive.make_volume("bucket").await.expect("create bucket on the drive");
+        let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new()).await.expect("bind gRPC peer");
+        *peer.peer.verify_disk.lock().expect("read fixture") = Some(drive);
+        let disk = remote_disk_for_addr(&peer.addr).await;
+        let sibling = Endpoint::try_from(format!("{}/another-drive", peer.addr).as_str()).expect("sibling drive endpoint");
+        let host_before = disk.host_completed_ops();
+        disk.health.mark_failure(&disk.endpoint, "test_drive_timeout");
+        assert_eq!(disk.runtime_state(), RuntimeDriveHealthState::Suspect);
+        let drive_before = disk.health.completed_ops();
+        disk.host_rpc_health.record_disk_timeout(&sibling, host_before);
+
+        let error = disk
+            .read_version("bucket", "bucket", "missing", "", &ReadOptions::default())
+            .await
+            .expect_err("the authenticated response preserves the missing-object result");
+        assert_eq!(error, DiskError::FileNotFound);
+        disk.record_straggler_timeout_if_stalled(host_before);
+
+        assert!(
+            !disk.host_rpc_health.should_bypass(false),
+            "an earlier timeout must not degrade a peer that replied"
+        );
+        assert_eq!(
+            disk.host_completed_ops(),
+            host_before + 1,
+            "a complete negative reply proves peer progress once"
+        );
+        assert_eq!(
+            disk.health.completed_ops(),
+            drive_before,
+            "a negative reply does not prove drive recovery"
+        );
+        assert_eq!(disk.runtime_state(), RuntimeDriveHealthState::Suspect);
+        peer.stop().await;
+    }
+
     #[test]
     fn host_timeout_fast_fail_requires_two_distinct_disks_and_clears_on_success() {
         let host = HostRpcHealth::default();
@@ -15098,7 +15161,7 @@ mod tests {
         assert!(host.should_bypass(false), "two distinct drives degrade the host");
         assert!(host.should_bypass(true), "the host immediately bypasses sibling operations");
 
-        host.record_success();
+        host.record_reply();
         host.record_disk_timeout(&first, before);
         host.record_disk_timeout(&second, before);
         assert!(!host.should_bypass(true), "stale timeouts cannot reopen a recovered host");
