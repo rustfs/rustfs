@@ -171,9 +171,19 @@ run_layer_model_self_tests() {
   assert_source_layer 'interface' rustfs/src/vector/protocol/gateway_error_bridge.rs
   assert_source_layer 'infra' rustfs/src/vector/protocol/gateway.rs
   assert_source_layer 'infra' rustfs/src/vector/protocol/dto.rs
+  assert_source_layer 'infra' rustfs/src/vector/engine.rs
+  assert_source_layer 'infra' rustfs/src/vector/service.rs
+  assert_source_layer 'infra' rustfs/src/vector/pagination.rs
+  assert_source_layer 'infra' rustfs/src/vector/lance/mod.rs
   assert_target_layer 'interface' vector::protocol::gateway_error_bridge
   assert_target_layer 'infra' vector::protocol::gateway
   assert_target_layer 'infra' vector::protocol::dto
+  assert_target_layer 'infra' vector::engine
+  assert_target_layer 'infra' vector::service
+  assert_target_layer 'infra' vector::pagination
+  assert_target_layer 'infra' vector::lance
+  assert_dependency_direction 'allowed' "$app_source" "$(classify_target_layer vector::engine)"
+  assert_dependency_direction 'reverse' "$app_source" "$(classify_target_layer vector::protocol::gateway_error_bridge)"
   assert_source_layer 'infra' rustfs/src/protocols/client_helper.rs
   assert_target_layer 'interface' protocols::client
   assert_target_layer 'interface' protocols::client::ProtocolStorageClient
@@ -194,6 +204,9 @@ run_layer_model_self_tests() {
   assert_dedicated_test_file 'yes' rustfs/src/app/lifecycle_transition_api_test/put.rs
   assert_dedicated_test_file 'yes' rustfs/src/app/vector_access_tests.rs
   assert_dedicated_test_file 'yes' rustfs/src/app/vector_usecase/tests.rs
+  assert_dedicated_test_file 'yes' rustfs/src/vector/lance/golden_corpus_tests.rs
+  assert_dedicated_test_file 'yes' rustfs/src/vector/lance/schema_index_tests.rs
+  assert_dedicated_test_file 'yes' rustfs/src/vector/pagination/tests.rs
   assert_dedicated_test_file 'no' rustfs/src/app/lifecycle_transition_api_test_support.rs
   assert_dedicated_test_file 'no' rustfs/src/app/lifecycle_transition_api.rs
   assert_dedicated_test_file 'no' rustfs/src/app/bucket_usecase/cors.rs
