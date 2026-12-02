@@ -23,8 +23,10 @@ use crate::disk::{
 use crate::error::StorageError;
 use crate::set_disk::SetDisks;
 use crate::storage_api_contracts::namespace::NamespaceLocking as _;
-use futures::future::{join_all, try_join_all};
+use futures::future::join_all;
+use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -651,6 +653,18 @@ fn causal_transaction_order(states: &BTreeMap<Uuid, Vec<DeleteRecoveryInspection
     Ok(order)
 }
 
+/// Absence requires every drive to confirm it. A veto can end the read-only
+/// checks while the slower drives are still pending.
+async fn all_drives_confirm_absence(checks: impl IntoIterator<Item = impl Future<Output = Result<bool>>>) -> Result<bool> {
+    let mut pending: FuturesUnordered<_> = checks.into_iter().collect();
+    while let Some(confirmed) = pending.next().await {
+        if !confirmed? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl SetDisks {
     /// With the lifecycle fence held by the caller, check the exact set without
     /// repairing payloads or settling delete transactions.
@@ -703,9 +717,9 @@ impl SetDisks {
         if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
             return Ok(false);
         }
-        // The fast rejection is a hint. Read every member under both locks
-        // before accepting a candidate absence.
-        if try_join_all(disks.iter().flatten().map(missing)).await?.contains(&false) {
+        // The initial unlocked read is a hint. Only the fenced reads can
+        // confirm absence on every member.
+        if !all_drives_confirm_absence(disks.iter().flatten().map(missing)).await? {
             return Ok(false);
         }
 
@@ -713,14 +727,12 @@ impl SetDisks {
         // Require complete, empty discovery on every disk. No inspection or
         // settlement is needed for this read-only path.
         let budget = crate::object_api::DeleteRecoveryWorkBudget::for_disks(disks.len());
-        let transactions = try_join_all(
-            disks
-                .iter()
-                .flatten()
-                .map(|disk| discover_bounded(disk, bucket, object, &budget)),
-        )
-        .await?;
-        if transactions.iter().any(|transactions| !transactions.is_empty()) {
+        if !all_drives_confirm_absence(disks.iter().flatten().map(|disk| {
+            let budget = &budget;
+            async move { Ok(discover_bounded(disk, bucket, object, budget).await?.is_empty()) }
+        }))
+        .await?
+        {
             return Ok(false);
         }
         // Do not hold the registry read guard across RPC or disk I/O. A
@@ -1880,6 +1892,27 @@ mod tests {
     use rustfs_heal_contracts::heal_channel::HealOpts;
     use std::sync::Arc;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn mrf_absence_returns_on_a_veto_and_requires_every_confirmation() {
+        use futures::future::{Either, pending, ready};
+        use std::task::Poll;
+
+        let checks = |verdict| [Either::Left(pending()), Either::Right(ready(verdict))];
+        let vetoed = std::pin::pin!(all_drives_confirm_absence(checks(Ok(false))));
+        assert!(matches!(futures::poll!(vetoed), Poll::Ready(Ok(false))));
+
+        let still_pending = std::pin::pin!(all_drives_confirm_absence(checks(Ok(true))));
+        assert!(matches!(futures::poll!(still_pending), Poll::Pending));
+
+        let unavailable = std::pin::pin!(all_drives_confirm_absence(checks(Err(DiskError::DiskNotFound))));
+        assert!(matches!(futures::poll!(unavailable), Poll::Ready(Err(DiskError::DiskNotFound))));
+        assert!(
+            all_drives_confirm_absence([ready(Ok(true)), ready(Ok(true))])
+                .await
+                .expect("all drives confirmed absence")
+        );
+    }
 
     async fn fixture(bucket: &str) -> (Vec<tempfile::TempDir>, Arc<ECStore>, Vec<DiskStore>) {
         let (dirs, store) = isolated_store_over_temp_disks().await;
