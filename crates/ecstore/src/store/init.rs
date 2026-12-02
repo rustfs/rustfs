@@ -6121,6 +6121,131 @@ mod tests {
 
     #[cfg(feature = "test-util")]
     #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(storage_class_env)]
+    async fn conditional_multipart_matches_the_current_pool_and_rechecks_concurrent_writes() {
+        use crate::set_disk::{MultipartCommitBarrier, MultipartCommitPause};
+        use crate::storage_api_contracts::multipart::CompletePart;
+        use crate::storage_api_contracts::object::HTTPPreconditions;
+
+        async fn stage(store: &crate::store::ECStore, bucket: &str, key: &str, bytes: &[u8]) -> (String, Vec<CompletePart>) {
+            let pool = &store.pools[0];
+            let opts = ObjectOptions::default();
+            let upload = pool
+                .new_multipart_upload(bucket, key, &opts)
+                .await
+                .expect("stage upload in pool 0");
+            let part = pool
+                .put_object_part(bucket, key, &upload.upload_id, 1, &mut PutObjReader::from_vec(bytes.to_vec()), &opts)
+                .await
+                .expect("stage the part");
+            (
+                upload.upload_id,
+                vec![CompletePart {
+                    part_num: 1,
+                    etag: part.etag,
+                    ..Default::default()
+                }],
+            )
+        }
+
+        let if_match = |info: &ObjectInfo| ObjectOptions {
+            http_preconditions: Some(HTTPPreconditions {
+                if_match: Some(info.etag.clone().expect("object ETag")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let dirs = tempfile::tempdir().expect("store directory");
+        let (_ctx, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(dirs.path(), "conditional-mpu-writes", &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("conditional-mpu-{}", uuid::Uuid::new_v4().simple());
+        let key = "object";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let write_peer = async |body: &[u8], mod_time| {
+            store.pools[1]
+                .put_object(
+                    &bucket,
+                    key,
+                    &mut PutObjReader::from_vec(body.to_vec()),
+                    &ObjectOptions {
+                        mod_time: Some(mod_time),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("write on the other pool")
+        };
+        let future_time = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let existing = write_peer(b"old", future_time).await;
+        let (upload, parts) = stage(&store, &bucket, key, b"first completion").await;
+        let first = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &upload, parts, &if_match(&existing))
+            .await
+            .expect("match the object in pool 1 and publish the upload in pool 0");
+        assert!(first.mod_time > existing.mod_time);
+        assert_eq!(
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("current completion")
+                .etag,
+            first.etag
+        );
+
+        let (upload, parts) = stage(&store, &bucket, key, b"retryable completion").await;
+        let paused = MultipartCommitBarrier::install(&bucket, key, MultipartCommitPause::BeforeConditionalNamespace);
+        let complete = tokio::spawn({
+            let (store, bucket, upload, parts, condition) =
+                (store.clone(), bucket.clone(), upload.clone(), parts.clone(), if_match(&first));
+            async move {
+                store
+                    .complete_multipart_upload(&bucket, key, &upload, parts, &condition)
+                    .await
+            }
+        });
+        paused.wait_until_paused().await;
+        let winner = write_peer(b"concurrent write", future_time + time::Duration::seconds(1)).await;
+        drop(paused);
+        assert_eq!(
+            complete
+                .await
+                .expect("completion task")
+                .expect_err("the concurrent write changed the current ETag"),
+            StorageError::PreconditionFailed
+        );
+        assert_eq!(
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("concurrent winner")
+                .etag,
+            winner.etag
+        );
+        let retry = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &upload, parts.clone(), &if_match(&winner))
+            .await
+            .expect("retry the same staged upload with the current ETag");
+        assert!(retry.mod_time > winner.mod_time);
+        let replay = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &upload, parts, &if_match(&retry))
+            .await
+            .expect("a matching condition may replay the published upload");
+        assert!(replay.multipart_completion_replayed);
+        assert_eq!(replay.data_dir, retry.data_dir);
+        assert!(replay.put_usage.is_none());
+        shutdown.cancel();
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
     #[serial_test::serial(storage_class_env)]
     async fn conditional_multipart_must_not_commit_against_an_older_readable_pool() {
         use crate::storage_api_contracts::multipart::CompletePart;

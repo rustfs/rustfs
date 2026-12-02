@@ -36,6 +36,10 @@ impl LocalLock {
         Arc::ptr_eq(&self.manager, &other.manager)
     }
 
+    pub(crate) fn holds_guard(&self, guard: &FastLockGuard) -> bool {
+        matches!(self.manager.as_ref(), GlobalLockManager::Enabled(manager) if guard.is_held_on(manager.get_shard(guard.key())))
+    }
+
     /// Create new local lock
     pub fn new(namespace: String, manager: Arc<GlobalLockManager>) -> Self {
         Self::new_shared(namespace.into(), manager)

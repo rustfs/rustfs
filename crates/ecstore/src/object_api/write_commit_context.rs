@@ -22,15 +22,13 @@ use std::time::Duration;
 ///
 /// Callers cannot fabricate a guard without acquiring its namespace lock.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use rustfs_ecstore::api::object::WriteCommitGuard;
 /// use std::sync::Arc;
 ///
-/// let guard = WriteCommitGuard {
-///     bucket: "bucket".into(),
-///     object: "object".into(),
-///     guards: Arc::new(Vec::new()),
-/// };
+/// fn fabricate(guard: Arc<rustfs_lock::NamespaceLockGuard>) -> WriteCommitGuard {
+///     WriteCommitGuard { bucket: "bucket".into(), object: "object".into(), guard, backend: None }
+/// }
 /// ```
 #[doc(hidden)]
 #[derive(Clone, Debug)]
@@ -38,7 +36,13 @@ pub struct WriteCommitGuard {
     bucket: Arc<str>,
     object: Arc<str>,
     guard: Arc<rustfs_lock::NamespaceLockGuard>,
-    backend: Option<rustfs_lock::namespace::WriteLockBackend>,
+    backend: Option<BorrowedWriteBackend>,
+}
+
+#[derive(Clone, Debug)]
+enum BorrowedWriteBackend {
+    Object(rustfs_lock::namespace::WriteLockBackend),
+    Version,
 }
 
 impl WriteCommitGuard {
@@ -47,10 +51,14 @@ impl WriteCommitGuard {
         lock: &rustfs_lock::NamespaceLockWrapper,
         timeout: Duration,
     ) -> std::result::Result<Self, rustfs_lock::LockError> {
-        let guard = Arc::new(lock.get_write_lock(timeout).await?);
+        let guard = Arc::new(lock.get_write_lock_extending(timeout, &[]).await?);
         let key = lock.resource();
         let mut owner = Self::from_guard(guard, &key.bucket, &key.object);
-        owner.backend = key.version.is_none().then(|| lock.write_backend());
+        owner.backend = Some(if key.version.is_none() {
+            BorrowedWriteBackend::Object(lock.write_backend())
+        } else {
+            BorrowedWriteBackend::Version
+        });
         Ok(owner)
     }
 
@@ -71,6 +79,14 @@ impl WriteCommitGuard {
 
     pub fn is_lock_lost(&self) -> bool {
         self.guard.is_lock_lost() || self.guard.is_released()
+    }
+
+    fn owners_for(guards: &[Self], bucket: &str, object: &str) -> Vec<Arc<rustfs_lock::NamespaceLockGuard>> {
+        guards
+            .iter()
+            .filter(|guard| guard.matches(bucket, object))
+            .map(|guard| Arc::clone(&guard.guard))
+            .collect()
     }
 
     /// Namespace locks key the disk identity of the name (see `new_ns_lock`),
@@ -154,6 +170,13 @@ impl WriteCommitContext {
         matches!(self, Self::Borrowed(_))
     }
 
+    pub(crate) fn borrowed_write_guards(&self, bucket: &str, object: &str) -> Vec<Arc<rustfs_lock::NamespaceLockGuard>> {
+        match self {
+            Self::Borrowed(guards) => WriteCommitGuard::owners_for(guards, bucket, object),
+            _ => Vec::new(),
+        }
+    }
+
     pub(crate) fn is_lock_lost(&self) -> bool {
         matches!(self, Self::Borrowed(guards) if guards.iter().any(WriteCommitGuard::is_lock_lost))
     }
@@ -164,15 +187,48 @@ impl WriteCommitContext {
 }
 
 impl ObjectOptions {
-    pub(crate) fn borrows_fixed_write_lock(&self, bucket: &str, object: &str, lock: &rustfs_lock::NamespaceLockWrapper) -> bool {
+    pub(crate) fn borrowed_write_guards(&self, bucket: &str, object: &str) -> Vec<Arc<rustfs_lock::NamespaceLockGuard>> {
+        match self.write_lock_context.as_ref().map(|context| &context.mode) {
+            Some(WriteLockMode::Borrowed(guards)) => WriteCommitGuard::owners_for(guards, bucket, object),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn borrows_fixed_write_lock(
+        &self,
+        bucket: &str,
+        object: &str,
+        lock: &rustfs_lock::NamespaceLockWrapper,
+    ) -> Result<bool> {
         let Some(WriteLockContext {
             mode: WriteLockMode::Borrowed(guards),
         }) = self.write_lock_context.as_ref()
         else {
-            return false;
+            return Ok(false);
         };
-        let mut matching = guards.iter().filter(|guard| guard.matches(bucket, object)).peekable();
-        matching.peek().is_some() && matching.all(|guard| guard.backend.as_ref().is_some_and(|held| held.matches(lock)))
+        let mut borrowed = false;
+        for guard in guards.iter().filter(|guard| guard.matches(bucket, object)) {
+            if let Some(backend) = &guard.backend {
+                if !matches!(backend, BorrowedWriteBackend::Object(held) if held.matches(lock)) {
+                    return Err(Error::InvalidArgument(
+                        bucket.to_owned(),
+                        object.to_owned(),
+                        "borrowed write guard does not own the fixed object namespace".to_owned(),
+                    ));
+                }
+                if guard.is_lock_lost() {
+                    return Err(Error::NamespaceLockQuorumUnavailable {
+                        mode: "put_object_outer_lock",
+                        bucket: bucket.to_owned(),
+                        object: object.to_owned(),
+                        required: 1,
+                        achieved: 0,
+                    });
+                }
+                borrowed = true;
+            }
+        }
+        Ok(borrowed)
     }
 
     pub fn add_write_commit_guard(&mut self, guard: &WriteCommitGuard) {

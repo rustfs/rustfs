@@ -31,11 +31,37 @@ use std::sync::Arc;
 #[path = "heal_lock_wait_tests.rs"]
 mod heal_lock_wait_tests;
 
+struct ExternalHealCommit {
+    namespace: Option<crate::store::ObjectLockDiagGuard>,
+    capacity: rustfs_lock::NamespaceLockGuard,
+}
+
+impl ExternalHealCommit {
+    fn is_lock_lost(&self) -> bool {
+        self.capacity.is_lock_lost() || self.namespace.as_ref().is_some_and(|owner| owner.is_lock_lost())
+    }
+}
+
+enum ReadRepairWriteGuard {
+    Set(ObjectLockDiagGuard),
+    External(Arc<ExternalHealCommit>),
+}
+
+impl ReadRepairWriteGuard {
+    fn is_lock_lost(&self) -> bool {
+        match self {
+            Self::Set(guard) => guard.is_lock_lost(),
+            Self::External(guard) => guard.is_lock_lost(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ExplicitVersionHeal<'a> {
     opts: &'a HealOpts,
     allow_regeneration: bool,
     preserve_unrepairable: bool,
+    capacity_store: Option<&'a crate::store::ECStore>,
     commit_fence: Option<&'a (dyn Fn() -> bool + Sync)>,
     namespace_owner: Option<&'a Arc<dyn Send + Sync>>,
     retirement: Option<&'a MarkerRetirementContext<'a>>,
@@ -938,6 +964,7 @@ impl SetDisks {
                 opts,
                 allow_regeneration: true,
                 preserve_unrepairable: false,
+                capacity_store: None,
                 commit_fence: None,
                 namespace_owner: None,
                 retirement: None,
@@ -1023,6 +1050,29 @@ impl SetDisks {
         .with_attempt(attempt))
     }
 
+    async fn admit_external_heal_commit(
+        &self,
+        store: &crate::store::ECStore,
+        bucket: &str,
+        object: &str,
+        no_lock: bool,
+    ) -> Result<Arc<ExternalHealCommit>> {
+        let namespace = if no_lock {
+            None
+        } else {
+            #[cfg(test)]
+            crate::core::pools::notify_decommission_external_heal_target_lock_attempted();
+            Some(store.acquire_external_commit_namespace(bucket, object, self).await?)
+        };
+        let capacity = store
+            .acquire_external_decommission_capacity_fence(
+                &[self.pool_index],
+                crate::core::pools::DecommissionCapacityAdmission::Heal,
+            )
+            .await?;
+        Ok(Arc::new(ExternalHealCommit { namespace, capacity }))
+    }
+
     async fn acquire_revalidated_read_repair_commit_lock(
         &self,
         disks: &[Option<DiskStore>],
@@ -1030,14 +1080,24 @@ impl SetDisks {
         object: &str,
         version_id: &str,
         expected_fingerprint: ReadRepairCommitFingerprint,
-    ) -> disk::error::Result<Option<ObjectLockDiagGuard>> {
+        capacity_store: Option<&crate::store::ECStore>,
+    ) -> disk::error::Result<Option<ReadRepairWriteGuard>> {
         #[cfg(test)]
         pause_read_repair(bucket, object, ReadRepairPausePhase::Commit).await;
 
         let write_lock_wait_start = std::time::Instant::now();
-        let guard = self
-            .acquire_heal_object_lock(bucket, object, version_id, HealObjectLockKind::Write, "read_repair_commit")
-            .await?;
+        let guard = if let Some(store) = capacity_store {
+            ReadRepairWriteGuard::External(
+                self.admit_external_heal_commit(store, bucket, object, false)
+                    .await
+                    .map_err(|error| error.narrow_to_disk().unwrap_or_else(DiskError::other))?,
+            )
+        } else {
+            ReadRepairWriteGuard::Set(
+                self.acquire_heal_object_lock(bucket, object, version_id, HealObjectLockKind::Write, "read_repair_commit")
+                    .await?,
+            )
+        };
         let write_lock_wait_ms = u64::try_from(write_lock_wait_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let revalidation_start = std::time::Instant::now();
@@ -1088,6 +1148,7 @@ impl SetDisks {
             opts,
             allow_regeneration: allow_explicit_version_regen,
             preserve_unrepairable,
+            capacity_store,
             commit_fence,
             namespace_owner,
             retirement,
@@ -2060,6 +2121,7 @@ impl SetDisks {
                                     object,
                                     version_id,
                                     expected_fingerprint,
+                                    capacity_store,
                                 )
                                 .await
                             {
@@ -3730,6 +3792,7 @@ impl SetDisks {
                 opts: &opts,
                 allow_regeneration: false,
                 preserve_unrepairable: true,
+                capacity_store: None,
                 commit_fence: Some(can_commit),
                 namespace_owner,
                 retirement: None,
@@ -3768,6 +3831,21 @@ impl SetDisks {
         absence: &mut Option<HealedObjectAbsence>,
         proof: AbsenceProofRequest<'_>,
     ) -> Result<(HealResultItem, Option<Error>)> {
+        self.heal_object_for_store(bucket, object, version_id, opts, absence, proof, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn heal_object_for_store(
+        &self,
+        bucket: &str,
+        object: &str,
+        version_id: &str,
+        opts: &HealOpts,
+        absence: &mut Option<HealedObjectAbsence>,
+        proof: AbsenceProofRequest<'_>,
+        capacity_store: Option<&crate::store::ECStore>,
+    ) -> Result<(HealResultItem, Option<Error>)> {
         *absence = None;
         if opts.read_repair && !opts.no_lock && !opts.dry_run && !opts.remove && !has_suffix(object, SLASH_SEPARATOR) {
             // Read repair may stage under a shared lock (including `.rustfs.sys`
@@ -3775,6 +3853,15 @@ impl SetDisks {
             // peer cannot hold an exclusive write lock across read-repair timeouts
             // and stall foreground bucket reads), without performing destructive
             // cleanup or producing an authoritative absence proof.
+            if let Some(store) = capacity_store {
+                let probe = store
+                    .acquire_external_decommission_capacity_fence(
+                        &[self.pool_index],
+                        crate::core::pools::DecommissionCapacityAdmission::Heal,
+                    )
+                    .await?;
+                drop(probe);
+            }
             let can_commit = || proof.retirement.is_none_or(|context| !context.lifecycle_guard.is_lock_lost());
             let mut read_opts = *opts;
             loop {
@@ -3787,6 +3874,7 @@ impl SetDisks {
                             opts: &read_opts,
                             allow_regeneration: false,
                             preserve_unrepairable: true,
+                            capacity_store,
                             commit_fence: Some(&can_commit),
                             namespace_owner: None,
                             retirement: None,
@@ -3806,7 +3894,22 @@ impl SetDisks {
                 return Ok((result, error.map(Into::into)));
             }
         }
-        let _write_lock_guard = if !opts.no_lock {
+        let external = match capacity_store {
+            Some(store) => {
+                let guard = self.admit_external_heal_commit(store, bucket, object, opts.no_lock).await?;
+                #[cfg(test)]
+                crate::core::pools::notify_decommission_external_heal_operation_started(store.id);
+                Some(guard)
+            }
+            None => None,
+        };
+        let _write_lock_guard = if let Some(external) = &external {
+            external
+                .namespace
+                .as_ref()
+                .and_then(|guard| guard.target_write_guard())
+                .cloned()
+        } else if !opts.no_lock {
             let ns_lock = self
                 .new_ns_lock(bucket, object)
                 .await
@@ -3842,7 +3945,8 @@ impl SetDisks {
                 None
             };
         let locks_lost = || {
-            _write_lock_guard.as_deref().is_some_and(|guard| guard.is_lock_lost())
+            external.as_ref().is_some_and(|guard| guard.is_lock_lost())
+                || _write_lock_guard.as_deref().is_some_and(|guard| guard.is_lock_lost())
                 || transaction_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
         };
         let mut recovery_removed_version = false;
@@ -4004,7 +4108,7 @@ impl SetDisks {
         let commit_fence = || !locks_lost();
         let namespace_owner = _write_lock_guard
             .as_ref()
-            .map(|guard| Arc::new((Arc::clone(guard), transaction_guard.clone())) as Arc<dyn Send + Sync>);
+            .map(|guard| Arc::new((Arc::clone(guard), transaction_guard.clone(), external.clone())) as Arc<dyn Send + Sync>);
         let (result, err) = pin_object_heal_future(|| {
             self.heal_object_with_explicit_version_regen(
                 bucket,
@@ -4014,6 +4118,7 @@ impl SetDisks {
                     opts: &inner_opts,
                     allow_regeneration: true,
                     preserve_unrepairable: false,
+                    capacity_store: None,
                     commit_fence: Some(&commit_fence),
                     namespace_owner: namespace_owner.as_ref(),
                     retirement: proof.retirement,
@@ -4038,6 +4143,7 @@ impl SetDisks {
                                 opts: &inner_opts,
                                 allow_regeneration: true,
                                 preserve_unrepairable: false,
+                                capacity_store: None,
                                 commit_fence: Some(&commit_fence),
                                 namespace_owner: namespace_owner.as_ref(),
                                 retirement: proof.retirement,
@@ -6893,6 +6999,7 @@ mod heal_result_report_tests {
                     opts: &opts,
                     allow_regeneration: true,
                     preserve_unrepairable: false,
+                    capacity_store: None,
                     commit_fence: Some(&can_commit),
                     namespace_owner: None,
                     retirement: None,
@@ -11338,6 +11445,50 @@ mod heal_result_report_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn multipool_read_repair_stages_with_shared_ownership() {
+        let (_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores(None).await;
+        let bucket = "multipool-shared-read-repair";
+        let key = "entry";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let target = store.pools[1].get_disks_by_key(key);
+        let seeded = target
+            .put_object(bucket, key, &mut PutObjReader::from_vec(b"body".to_vec()), &ObjectOptions::default())
+            .await
+            .unwrap();
+        let (_pause, started, release) = ReadRepairPauseScope::install_at(bucket, key, super::ReadRepairPausePhase::Data);
+        let repair = tokio::spawn(async move {
+            store
+                .heal_object_with_proof(
+                    bucket,
+                    key,
+                    "",
+                    &HealOpts {
+                        pool: Some(1),
+                        read_repair: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+            .await
+            .expect("enter read repair under the shared object lock");
+        let visible = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            target.get_object_info(bucket, key, &ObjectOptions::default()),
+        )
+        .await
+        .expect("read while repair is staging")
+        .unwrap();
+        assert_eq!(visible.etag, seeded.etag);
+        release.notify_one();
+        let outcome = repair.await.unwrap().unwrap();
+        assert!(outcome.error.is_none());
+        assert!(outcome.absence.is_none());
     }
 
     #[tokio::test]

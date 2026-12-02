@@ -2673,41 +2673,19 @@ impl DefaultObjectUsecase {
                     "app_post_store_versioning_lookup",
                     versioning_lookup_stage_start,
                 );
-                // Fast in-memory update for immediate quota and admin usage consistency.
-                // The previous current size comes from the prelookup when it ran,
-                // otherwise from the rename_data backfill (rustfs/backlog#1009); the
-                // backfill reproduces the lookup's observation bit for bit (latest
-                // version's ObjectInfo.size — 0 for a delete-marker latest — or
-                // not-found → None).
                 let quota_size_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 let committed_size = quota_accounting_object_size(&obj_info, quota_enabled)?;
                 rustfs_io_metrics::record_put_object_stage_duration_from("app_post_store_quota_size", quota_size_stage_start);
                 let usage_memory_stage_start = put_stage_metrics_enabled.then(Instant::now);
-                match prelookup_previous_current_size.or_else(|| previous_current_size_from_backfill(backfilled_old_current_size))
-                {
-                    Some(previous_current_size) => {
-                        if put_versioned {
-                            record_bucket_object_version_write_memory(&bucket, previous_current_size, committed_size).await;
-                        } else {
-                            record_bucket_object_write_memory(&bucket, previous_current_size, committed_size).await;
-                        }
-                    }
-                    None => {
-                        // Neither source could determine the previous state (peers
-                        // predating the backfill field during a rolling upgrade, or
-                        // sub-quorum metadata divergence). Record the components that
-                        // are correct regardless; the next authoritative scanner
-                        // refresh replaces the in-memory numbers.
-                        debug!(
-                            target: "rustfs::app::object_usecase",
-                            bucket = %bucket,
-                            key = %key,
-                            put_versioned,
-                            "put_object old-size backfill unknown; recording degraded usage delta"
-                        );
-                        record_bucket_object_write_unknown_previous_memory(&bucket, committed_size, put_versioned).await;
-                    }
-                }
+                record_committed_usage(
+                    &bucket,
+                    &obj_info,
+                    prelookup_previous_current_size,
+                    backfilled_old_current_size,
+                    committed_size,
+                    put_versioned,
+                )
+                .await;
                 rustfs_io_metrics::record_put_object_stage_duration_from("app_post_store_usage_memory", usage_memory_stage_start);
 
                 if dsc.replicate_any() {
@@ -2811,11 +2789,30 @@ impl DefaultObjectUsecase {
     }
 }
 
+pub(crate) async fn record_committed_usage(
+    bucket: &str,
+    object: &ObjectInfo,
+    previous_current_size: Option<Option<u64>>,
+    renamed_current_size: Option<OldCurrentSize>,
+    size: u64,
+    versioned: bool,
+) {
+    if let Some(receipt) = object.put_usage {
+        receipt.record(bucket, size).await;
+        return;
+    }
+    match previous_current_size.or_else(|| previous_current_size_from_backfill(renamed_current_size)) {
+        Some(previous) if versioned => record_bucket_object_version_write_memory(bucket, previous, size).await,
+        Some(previous) => record_bucket_object_write_memory(bucket, previous, size).await,
+        None => record_bucket_object_write_unknown_previous_memory(bucket, size, versioned).await,
+    }
+}
+
 /// rustfs/backlog#1009: map the rename_data old-size backfill onto the
 /// `previous_current_size` value the usage-accounting helpers expect. Outer
 /// `None` = unknown (no quorum agreement, or a peer predates the field) — the
 /// caller must fall back to the degraded accounting path.
-pub(crate) fn previous_current_size_from_backfill(backfill: Option<OldCurrentSize>) -> Option<Option<u64>> {
+fn previous_current_size_from_backfill(backfill: Option<OldCurrentSize>) -> Option<Option<u64>> {
     backfill.map(|observation| match observation {
         OldCurrentSize::Present(size) => Some(size.max(0) as u64),
         OldCurrentSize::Absent => None,

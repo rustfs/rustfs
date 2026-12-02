@@ -7971,7 +7971,7 @@ impl SetDisks {
     }
 
     pub(crate) fn evaluate_write_precondition(
-        oi: Result<ObjectInfo>,
+        oi: Result<impl std::borrow::Borrow<ObjectInfo>>,
         http_preconditions: &HTTPPreconditions,
         bucket: &str,
         object: &str,
@@ -7979,6 +7979,7 @@ impl SetDisks {
     ) -> Option<StorageError> {
         match oi {
             Ok(oi) => {
+                let oi = oi.borrow();
                 // Ordinary writes may proceed past a top-level delete marker;
                 // data movement and guarded internal writes must preserve it.
                 if oi.delete_marker {
@@ -7992,8 +7993,8 @@ impl SetDisks {
                         object,
                     );
                 }
-                if should_prevent_write(&oi, http_preconditions.if_none_match_value(), http_preconditions.if_match_value())
-                    && !crate::data_movement::can_replace_stale_data_movement_target(&oi, opts)
+                if should_prevent_write(oi, http_preconditions.if_none_match_value(), http_preconditions.if_match_value())
+                    && !crate::data_movement::can_replace_stale_data_movement_target(oi, opts)
                 {
                     return Some(StorageError::PreconditionFailed);
                 }

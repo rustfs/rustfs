@@ -87,6 +87,36 @@ impl NamespaceLockWrapper {
         self.lock.get_write_lock(self.resource.clone(), &self.owner, timeout).await
     }
 
+    /// Extend a publication's existing same-key grants to this write domain.
+    ///
+    /// Acquire the initial distributed guard with this method and an empty slice
+    /// so that individual grants can be reused. A local guard already covering
+    /// this key, or an overlapping untracked distributed guard, returns an error
+    /// immediately. The caller retains ownership of every guard in `held`.
+    pub async fn get_write_lock_extending(
+        &self,
+        timeout: Duration,
+        held: &[Arc<NamespaceLockGuard>],
+    ) -> crate::error::Result<NamespaceLockGuard> {
+        match &self.lock {
+            NamespaceLock::Distributed(lock) => lock
+                .extend_write_lock(self.resource.clone(), &self.owner, timeout, held)
+                .await
+                .map(NamespaceLockGuard::Standard),
+            NamespaceLock::Local(lock) => {
+                for owner in held {
+                    if let NamespaceLockGuard::Fast(guard) = owner.as_ref()
+                        && guard.key() == &self.resource
+                        && lock.holds_guard(guard)
+                    {
+                        return Err(crate::LockError::already_locked(self.resource.to_string(), guard.owner().as_ref()));
+                    }
+                }
+                self.get_write_lock(timeout).await
+            }
+        }
+    }
+
     /// Acquire write lock with expected contention logs suppressed
     pub async fn get_write_lock_quiet(
         &self,

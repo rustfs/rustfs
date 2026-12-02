@@ -3597,6 +3597,7 @@ mod tests {
                 replication_decision: String::new(),
                 checksum: None,
                 multipart_completion_replayed: false,
+                put_usage: None,
                 backfilled_old_current_size: None,
                 ec_block_size: None,
             }

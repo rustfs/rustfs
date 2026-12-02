@@ -905,6 +905,8 @@ pub enum MultipartCommitPause {
     PutPartAfterRename,
     AbortBeforeDelete,
     AbortAfterDelete,
+    #[cfg(test)]
+    BeforeConditionalNamespace,
     BeforeLockLost,
     BeforeQuotaRename,
     BeforeTransactionEpochVerify,
@@ -4470,7 +4472,6 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         result
     }
 
-    // complete_multipart_upload finished
     #[tracing::instrument(level = "trace", skip(self))]
     async fn complete_multipart_upload(
         self: Arc<Self>,
@@ -4480,6 +4481,21 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         uploaded_parts: Vec<CompletePart>,
         opts: &ObjectOptions,
     ) -> Result<ObjectInfo> {
+        self.complete_multipart_upload_with_store(bucket, object, upload_id, uploaded_parts, opts, None)
+            .await
+    }
+}
+
+impl SetDisks {
+    pub(crate) async fn complete_multipart_upload_with_store(
+        self: Arc<Self>,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        uploaded_parts: Vec<CompletePart>,
+        opts: &ObjectOptions,
+        conditional_store: Option<&crate::store::ECStore>,
+    ) -> Result<ObjectInfo> {
         crate::hp_guard!("SetDisks::complete_multipart_upload");
         let write_context = WriteCommitContext::from_options(opts, bucket, object, false)?;
         self.invalidate_get_object_metadata_cache(bucket, object).await;
@@ -4488,8 +4504,9 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         let range_seek_rollout_enabled =
             crate::object_api::legacy_encrypted_range_seek_enabled() && write_context.acquires_namespace();
         let mut object_lock_guard = None;
-        let mut decommission_object_lock_guard = None;
-        let mut decommission_target_lock_covered = false;
+        let mut store_object_guards: Option<Arc<[crate::store::ObjectLockDiagGuard]>> = None;
+        let has_lost_store_lock =
+            |guards: &[crate::store::ObjectLockDiagGuard]| guards.iter().any(crate::store::ObjectLockDiagGuard::is_lock_lost);
         let mut decommission_capacity_guard = None;
 
         // Lock order: lifecycle -> metadata transaction -> object namespace -> upload.
@@ -4510,44 +4527,53 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             opts
         };
 
-        if opts.http_preconditions.is_some() {
-            if write_context.acquires_namespace() {
-                object_lock_guard = Some(
-                    self.acquire_write_lock_diag("complete_multipart_upload_precondition", bucket, object)
-                        .await?,
-                );
-            }
-
-            if let Some(err) = self.check_write_precondition(bucket, object, opts).await {
-                return Err(err);
-            }
-        }
-
-        if let Some(store) = opts.decommission_capacity_admission.as_ref() {
+        let target_covered = if let Some(store) = conditional_store.or(opts.decommission_capacity_admission.as_deref()) {
             #[cfg(test)]
             {
                 crate::core::pools::notify_decommission_external_object_commit_phase_started(store.id);
                 crate::core::pools::wait_for_decommission_external_object_commit_phase_release(store.id).await;
             }
-            let (object_guard, target_lock_covered, capacity_guard) = store
-                .acquire_external_decommission_commit_guards(
-                    self.pool_index,
-                    bucket,
-                    object,
-                    !write_context.acquires_namespace() || object_lock_guard.is_some(),
-                    DecommissionCapacityAdmission::ExistingMultipart,
-                )
-                .await?;
-            decommission_object_lock_guard = object_guard;
-            decommission_target_lock_covered = target_lock_covered;
-            decommission_capacity_guard = capacity_guard;
-        }
-        if write_context.acquires_namespace() && object_lock_guard.is_none() && !decommission_target_lock_covered {
+            if conditional_store.is_some() {
+                #[cfg(test)]
+                pause_multipart_commit(bucket, object, MultipartCommitPause::BeforeConditionalNamespace).await;
+                store_object_guards = Some(
+                    Box::pin(store.acquire_physical_object_write_locks(
+                        "complete_multipart_upload_commit",
+                        bucket,
+                        object,
+                        Vec::new(),
+                    ))
+                    .await?
+                    .into(),
+                );
+                true
+            } else if write_context.acquires_namespace() {
+                let guard = store.acquire_external_commit_namespace(bucket, object, &self).await?;
+                store_object_guards = Some(Arc::new([guard]));
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if write_context.acquires_namespace() && !target_covered {
             object_lock_guard = Some(
                 self.acquire_write_lock_diag("complete_multipart_upload_commit", bucket, object)
                     .await?,
             );
         }
+        let current = match conditional_store {
+            Some(store) => Box::pin(store.read_current_for_put(bucket, object, opts)).await?,
+            None => {
+                if opts.http_preconditions.is_some()
+                    && let Some(err) = self.check_write_precondition(bucket, object, opts).await
+                {
+                    return Err(err);
+                }
+                None
+            }
+        };
         let mut upload_guard = self
             .acquire_multipart_upload_write_lock("complete_multipart_upload_commit", bucket, object, upload_id, opts)
             .await?;
@@ -4800,6 +4826,13 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         } else {
             fi.version_id = None;
         }
+        let predecessors = match conditional_store {
+            Some(store) => {
+                let replaced = Some(fi.version_id.unwrap_or_default());
+                Some(Box::pin(store.resolve_put_predecessors(bucket, object, opts, current, replaced)).await?)
+            }
+            None => None,
+        };
         let write_quorum = fi.write_quorum(self.default_write_quorum());
         let read_quorum = fi.read_quorum(self.default_read_quorum());
 
@@ -5235,7 +5268,11 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         fi.size = object_size as i64;
         fi.mod_time = opts.mod_time;
         if fi.mod_time.is_none() {
-            fi.mod_time = Some(OffsetDateTime::now_utc());
+            let now = OffsetDateTime::now_utc();
+            fi.mod_time = Some(match &predecessors {
+                Some(predecessors) => predecessors.commit_time(now)?,
+                None => now,
+            });
         }
 
         // etag
@@ -5325,6 +5362,14 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             && !crate::bucket::utils::is_meta_bucketname(bucket)
             && snapshot_state.is_some_and(|state| !matches!(state, ObjectLockConfigState::ConfirmedAbsent));
         let replication_lww_applicable = crate::set_disk::ops::object::replication_lww_applicable(opts);
+        if need_worm_lookup
+            && let Some(predecessors) = &predecessors
+            && let Some(existing) = predecessors.replaced().filter(|info| !info.delete_marker)
+            && let Some(state) = snapshot_state
+            && check_object_lock_for_deletion_with_state(state, existing, false)?.is_some()
+        {
+            return Err(StorageError::PrefixAccessDenied(bucket.to_string(), object.to_string()));
+        }
         let target_version_id = fi.version_id.or_else(|| need_worm_lookup.then(Uuid::nil));
         if (need_worm_lookup || replication_lww_applicable)
             && let Some(version_id) = target_version_id
@@ -5384,9 +5429,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                             #[cfg(test)]
                             pause_multipart_commit(bucket, object, MultipartCommitPause::BeforeLockLost).await;
                             if object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
-                                || decommission_object_lock_guard
-                                    .as_ref()
-                                    .is_some_and(|guard| guard.is_lock_lost())
+                                || store_object_guards.as_deref().is_some_and(has_lost_store_lock)
                             {
                                 return Err(StorageError::NamespaceLockQuorumUnavailable {
                                     mode: "complete_multipart_upload_commit",
@@ -5445,7 +5488,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                             }
 
                             drop(object_lock_guard.take());
-                            drop(decommission_object_lock_guard.take());
+                            drop(store_object_guards.take());
                             drop(decommission_capacity_guard.take());
                             if let Err(err) = self
                                 .delete_all_with_quorum(RUSTFS_META_MULTIPART_BUCKET, &upload_id_path, write_quorum)
@@ -5532,9 +5575,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         #[cfg(test)]
         pause_multipart_commit(bucket, object, MultipartCommitPause::BeforeLockLost).await;
         if object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
-            || decommission_object_lock_guard
-                .as_ref()
-                .is_some_and(|guard| guard.is_lock_lost())
+            || store_object_guards.as_deref().is_some_and(has_lost_store_lock)
         {
             return Err(StorageError::NamespaceLockQuorumUnavailable {
                 mode: "complete_multipart_upload_commit",
@@ -5646,9 +5687,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             }
         }
         if object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
-            || decommission_object_lock_guard
-                .as_ref()
-                .is_some_and(|guard| guard.is_lock_lost())
+            || store_object_guards.as_deref().is_some_and(has_lost_store_lock)
         {
             return Err(StorageError::NamespaceLockQuorumUnavailable {
                 mode: "complete_multipart_upload_commit",
@@ -5686,7 +5725,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         // Recheck decommission capacity only after those locks, and retain the
         // guard through the durable rename below.
         if decommission_capacity_guard.is_none()
-            && let Some(store) = opts.decommission_capacity_admission.as_ref()
+            && let Some(store) = conditional_store.or(opts.decommission_capacity_admission.as_deref())
         {
             decommission_capacity_guard = Some(
                 store
@@ -5723,9 +5762,12 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             copy_publication_controls(&fi.metadata, &mut metadata.metadata)?;
         }
 
+        let put_usage = predecessors.as_deref().map(|previous| previous.usage_receipt()).transpose()?;
         let quota_old_size = if quota_context.is_enforced() {
             if opts.data_movement {
                 quota_new_size
+            } else if let Some(usage) = &put_usage {
+                usage.replaced_size()
             } else {
                 reservation::replaced_logical_size(&self, bucket, object, opts).await?
             }
@@ -5794,7 +5836,8 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         let commit_capacity_scope_token = opts.capacity_scope_token;
         let commit_object_lock_guard = object_lock_guard.take().map(Arc::new);
         let commit_object_lock_config_snapshot = opts.object_lock_config_snapshot.clone();
-        let commit_decommission_object_lock_guard = decommission_object_lock_guard.take().map(Arc::new);
+        let commit_store_object_guards = store_object_guards;
+        let conditional_publication = conditional_store.is_some();
         let commit_decommission_capacity_guard = decommission_capacity_guard.take().map(Arc::new);
         // CompleteMultipartUpload is an S3 publication boundary: after a
         // successful response, the object must be immediately readable and
@@ -5807,7 +5850,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             let write_context = Arc::new(write_context);
             let mut _object_lock_guard = commit_object_lock_guard;
             let _object_lock_config_snapshot = commit_object_lock_config_snapshot;
-            let mut _decommission_object_lock_guard = commit_decommission_object_lock_guard;
+            let mut _store_object_guards = commit_store_object_guards;
             let mut _upload_guard = upload_guard.map(Arc::new);
             let mut _decommission_capacity_guard = commit_decommission_capacity_guard;
             let mut quota_reservation = quota_reservation;
@@ -5837,9 +5880,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 if quota_reservation.is_lock_lost()
                     || write_context.is_lock_lost()
                     || _object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
-                    || _decommission_object_lock_guard
-                        .as_ref()
-                        .is_some_and(|guard| guard.is_lock_lost())
+                    || _store_object_guards.as_deref().is_some_and(has_lost_store_lock)
                     || _upload_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
                     || commit_namespace_lock_fence
                         .as_ref()
@@ -5891,9 +5932,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 if quota_reservation.is_lock_lost()
                     || write_context.is_lock_lost()
                     || _object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
-                    || _decommission_object_lock_guard
-                        .as_ref()
-                        .is_some_and(|guard| guard.is_lock_lost())
+                    || _store_object_guards.as_deref().is_some_and(has_lost_store_lock)
                     || _upload_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
                     || commit_namespace_lock_fence
                         .as_ref()
@@ -5941,7 +5980,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             let multipart_commit_owner = crate::set_disk::core::io_primitives::MultipartLogicalGuards::new((
                 write_context.clone(),
                 _object_lock_guard.clone(),
-                _decommission_object_lock_guard.clone(),
+                _store_object_guards.clone(),
                 _upload_guard.clone(),
                 _decommission_capacity_guard.clone(),
                 commit_namespace_lock_fence.clone(),
@@ -6056,6 +6095,9 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 .await;
 
             drop(_object_lock_guard.take()); // release the object lock before multipart cleanup IO.
+            if conditional_publication {
+                drop(_store_object_guards.take());
+            }
 
             #[cfg(any(test, feature = "test-util"))]
             pause_multipart_commit(&commit_bucket, &commit_object, MultipartCommitPause::AfterObjectPublication).await;
@@ -6119,6 +6161,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
 
             let mut obj_info = ObjectInfo::from_file_info(&fi, &commit_bucket, &commit_object, commit_is_versioned);
             obj_info.backfilled_old_current_size = old_current_size;
+            obj_info.put_usage = put_usage;
             Ok(obj_info)
         };
 

@@ -1081,15 +1081,11 @@ fn quota_cache_reason(quota: Option<&crate::bucket::quota::BucketQuota>) -> &'st
 }
 
 pub(crate) async fn replaced_logical_size(set_disks: &SetDisks, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<u64> {
-    if opts.versioned && !opts.version_suspended && opts.version_id.is_none() {
+    let Some(version_id) = opts.replaced_version_id()? else {
         return Ok(0);
-    }
-    let version_id = opts
-        .version_id
-        .clone()
-        .or_else(|| opts.version_suspended.then(|| Uuid::nil().to_string()));
+    };
     let lookup_opts = ObjectOptions {
-        version_id,
+        version_id: Some(version_id.to_string()),
         no_lock: true,
         metadata_cache_safe: false,
         versioned: opts.versioned,

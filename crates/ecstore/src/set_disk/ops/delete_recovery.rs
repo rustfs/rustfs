@@ -2632,6 +2632,9 @@ mod tests {
         for shape in ["live-backup", "foreign", "partial-history", "damaged-data", "causal-cycle"] {
             let bucket = "recover-marker-source-guards";
             let (dirs, store) = isolated_store_over_temp_disks().await;
+            store.pools[0].stop_endpoint_monitor_for_test().await;
+            store.background_cancel_token().expect("fixture background token").cancel();
+            tokio::task::yield_now().await;
             init_bucket_metadata_sys(store.clone(), Vec::new()).await;
             store
                 .make_bucket(
@@ -2652,7 +2655,7 @@ mod tests {
             set.disks.write().await[3] = None;
             let payload = vec![72; 1024 * 1024];
             let source = put(&store, bucket, &payload, true).await.unwrap();
-            store
+            let marker = store
                 .delete_object(
                     bucket,
                     "object",
@@ -2663,6 +2666,17 @@ mod tests {
                 )
                 .await
                 .expect("publish marker while one member lacks the source version");
+            let marker_id = marker.version_id.expect("the delete marker has a version ID");
+            for absent in [source, marker_id] {
+                assert_eq!(
+                    disks[3]
+                        .read_version("", bucket, "object", &absent.to_string(), &ReadOptions::default())
+                        .await
+                        .expect_err("the disconnected member must lack the source and marker"),
+                    DiskError::FileVersionNotFound,
+                    "{shape}: unexpected result reading version {absent}"
+                );
+            }
             set.disks.write().await[3] = Some(disks[3].clone());
             let mut first_info = disks[3]
                 .read_version("", bucket, "object", &first.to_string(), &ReadOptions::default())
@@ -2695,7 +2709,14 @@ mod tests {
                             DeleteOptions::default(),
                         )
                         .await
-                        .unwrap();
+                        .expect("remove the oldest member of the returning disk's history");
+                    assert_eq!(
+                        disks[3]
+                            .read_version("", bucket, "object", &oldest.to_string(), &ReadOptions::default())
+                            .await
+                            .expect_err("the returning disk's history must be incomplete before heal"),
+                        DiskError::FileVersionNotFound
+                    );
                 }
                 "damaged-data" => {
                     // Three metadata sources meet write quorum, but corrupting

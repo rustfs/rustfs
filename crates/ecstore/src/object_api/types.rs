@@ -1647,6 +1647,14 @@ impl ObjectOptions {
         self.version_id.is_some() || !self.versioned || self.version_suspended
     }
 
+    /// Version slot replaced by a PUT. A fresh named version has no predecessor.
+    pub(crate) fn replaced_version_id(&self) -> crate::error::Result<Option<Uuid>> {
+        if let Some(id) = self.version_id.as_deref() {
+            return Ok(Some(Uuid::parse_str(id)?));
+        }
+        Ok(self.overwrites_existing_version().then(Uuid::nil))
+    }
+
     #[doc(hidden)]
     pub fn add_namespace_lock_lost_signal(&mut self, signal: Arc<rustfs_lock::distributed_lock::LockLostSignal>) {
         #[cfg(test)]
@@ -1887,6 +1895,8 @@ pub struct ObjectInfo {
     /// published by the same upload. Callers must not repeat quota, replication,
     /// lifecycle, or object-created side effects for that response.
     pub multipart_completion_replayed: bool,
+    /// Logical usage observed under the object locks for this PUT.
+    pub put_usage: Option<crate::data_usage::PutUsageReceipt>,
     /// Previous current version's size observed during `rename_data` commit.
     pub backfilled_old_current_size: Option<crate::disk::OldCurrentSize>,
     /// Persisted EC block size of a local version, projected from its erasure
@@ -1937,6 +1947,7 @@ impl Default for ObjectInfo {
             replication_decision: String::new(),
             checksum: None,
             multipart_completion_replayed: false,
+            put_usage: None,
             backfilled_old_current_size: None,
             ec_block_size: None,
         }
@@ -1982,6 +1993,7 @@ impl Clone for ObjectInfo {
             replication_decision: self.replication_decision.clone(),
             checksum: self.checksum.clone(),
             multipart_completion_replayed: self.multipart_completion_replayed,
+            put_usage: self.put_usage,
             backfilled_old_current_size: self.backfilled_old_current_size,
             ec_block_size: self.ec_block_size,
             expires: self.expires,
