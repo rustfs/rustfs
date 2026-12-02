@@ -43,7 +43,7 @@ impl ExternalHealCommit {
 }
 
 enum ReadRepairWriteGuard {
-    Set(ObjectLockDiagGuard),
+    Set(Box<ObjectLockDiagGuard>),
     External(Arc<ExternalHealCommit>),
 }
 
@@ -1093,10 +1093,10 @@ impl SetDisks {
                     .map_err(|error| error.narrow_to_disk().unwrap_or_else(DiskError::other))?,
             )
         } else {
-            ReadRepairWriteGuard::Set(
+            ReadRepairWriteGuard::Set(Box::new(
                 self.acquire_heal_object_lock(bucket, object, version_id, HealObjectLockKind::Write, "read_repair_commit")
                     .await?,
-            )
+            ))
         };
         let write_lock_wait_ms = u64::try_from(write_lock_wait_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
