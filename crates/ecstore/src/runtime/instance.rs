@@ -423,6 +423,8 @@ pub struct InstanceContext {
     /// caller (for example, an S3 client disconnect) cannot stop them between
     /// their on-disk steps. Shutdown waits for them after the HTTP drain.
     detached_mutations: TaskTracker,
+    /// Limits v1 settlements that may outlive a successful object response.
+    pub(crate) v1_quota_settlement_slots: Arc<Semaphore>,
 }
 
 impl InstanceContext {
@@ -562,6 +564,7 @@ impl InstanceContext {
             transition_transaction_recovery_stores: std::sync::Mutex::new(HashSet::new()),
             tier_delete_journal_recovery_wakeup: tokio::sync::Notify::new(),
             detached_mutations: TaskTracker::new(),
+            v1_quota_settlement_slots: Arc::new(Semaphore::new(64)),
         }
     }
 
@@ -589,6 +592,14 @@ impl InstanceContext {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        self.spawn_detached_mutation(mutation).await
+    }
+
+    pub(crate) fn spawn_detached_mutation<F>(&self, mutation: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
         // Capture before spawning: Tokio tasks do not inherit request task-locals.
         #[cfg(feature = "diagnostic-read-version-caller")]
         let mutation = crate::cluster::rpc::runtime_sources::with_captured_read_version_context(
@@ -599,7 +610,7 @@ impl InstanceContext {
         let context = rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context();
         #[cfg(not(feature = "diagnostic-read-version-caller"))]
         let mutation = rustfs_io_metrics::s3_http_metrics::with_s3_http_operation_context(context, mutation);
-        self.detached_mutations.spawn(mutation.in_current_span()).await
+        self.detached_mutations.spawn(mutation.in_current_span())
     }
 
     /// Wait up to `timeout` for every detached mutation to finish. Returns
