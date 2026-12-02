@@ -2877,12 +2877,23 @@ fn ordinary_delete_lock_groups(objects: &[ObjectToDelete]) -> Option<HashMap<Str
     {
         return None;
     }
-    let names = sorted_unique_delete_object_names(objects);
-    if names.len() <= BATCH_DELETE_KEYS_PER_GROUP {
+    let mut counts = std::collections::BTreeMap::new();
+    for object in objects {
+        *counts.entry(object.object_name.as_str()).or_insert(0usize) += 1;
+    }
+    if counts.len() <= BATCH_DELETE_KEYS_PER_GROUP {
         return None;
     }
-    let mut groups = HashMap::with_capacity(names.len());
-    for (index, name) in names.into_iter().enumerate() {
+    // Repeated keys can publish multiple versions. They release their guards
+    // independently of unrelated single-entry transactions, even when adjacent.
+    let mut repeated_slot = 0;
+    let mut single_slot = counts
+        .values()
+        .filter(|&&count| count > 1)
+        .count()
+        .next_multiple_of(BATCH_DELETE_KEYS_PER_GROUP);
+    let mut groups = HashMap::with_capacity(counts.len());
+    for (name, count) in counts {
         // Sorting places an ancestor before its descendants. A case-folding
         // filesystem or an encoded directory object must not bypass this check.
         if !name
@@ -2893,7 +2904,9 @@ fn ordinary_delete_lock_groups(objects: &[ObjectToDelete]) -> Option<HashMap<Str
         {
             return None;
         }
-        groups.insert(name.to_owned(), index / BATCH_DELETE_KEYS_PER_GROUP);
+        let slot = if count > 1 { &mut repeated_slot } else { &mut single_slot };
+        groups.insert(name.to_owned(), *slot / BATCH_DELETE_KEYS_PER_GROUP);
+        *slot += 1;
     }
     Some(groups)
 }
@@ -6959,9 +6972,8 @@ impl ECStore {
             Err(error) => return return_batch_delete_lock_error_with_accounting(&objects, error),
         };
         let count = objects.len();
-        let mut groups: Vec<BatchDeleteLockGroup> = (0..group_for_key.len().div_ceil(BATCH_DELETE_KEYS_PER_GROUP))
-            .map(|_| BatchDeleteLockGroup::default())
-            .collect();
+        let group_count = group_for_key.values().max().map_or(0, |last| last + 1);
+        let mut groups: Vec<BatchDeleteLockGroup> = (0..group_count).map(|_| BatchDeleteLockGroup::default()).collect();
         for (index, object) in objects.into_iter().enumerate() {
             let group = &mut groups[group_for_key[&object.object_name]];
             group.indices.push(index);
@@ -12957,6 +12969,31 @@ mod tests {
         last.delete_condition = None;
         *last = last.clone().with_expected_identity(None, None, false);
         assert!(ordinary_delete_lock_groups(&objects).is_none());
+    }
+
+    #[test]
+    fn batch_delete_releases_repeated_keys_independently_of_single_entry_keys() {
+        let objects: Vec<_> = (0..32)
+            .map(|i| ObjectToDelete {
+                object_name: format!("key-{i:02}"),
+                ..Default::default()
+            })
+            .collect();
+        for hot in [0, 15, 31] {
+            let mut request = objects.clone();
+            request.extend(std::iter::repeat_n(objects[hot].clone(), 15));
+            let groups = ordinary_delete_lock_groups(&request).expect("independent paths");
+            assert_eq!(groups.len(), objects.len());
+            let hot_group = groups[&objects[hot].object_name];
+            assert_eq!(hot_group, 0, "the repeated key must be scheduled first");
+            assert!(
+                objects
+                    .iter()
+                    .enumerate()
+                    .all(|(i, item)| i == hot || groups[&item.object_name] != hot_group),
+                "unrelated disk transactions must not retain the repeated key's lock"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
