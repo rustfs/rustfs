@@ -331,7 +331,8 @@ async fn sdk_fault_receipt_hashes_chunked_data_at_the_bound_revision() {
         .await
         .unwrap();
 
-    let gc = store.exact_data_reference(&key).await.unwrap();
+    let gc = store.gc_data_reference(&key).unwrap();
+    assert!(matches!(store.read_exact(&gc).await, Err(LanceManifestError::ReferenceMismatch { .. })));
     assert!(objects.ranges.lock().unwrap().is_empty());
     let receipt = store.sdk_receipt_data_reference(&key).await.unwrap();
     assert_eq!(receipt.body_revision(), gc.body_revision());

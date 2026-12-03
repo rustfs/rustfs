@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
@@ -20,6 +21,11 @@ WORKER_TEST = "startup_entrypoint::tests::catalog_worker_native_lifecycle"
 RECEIPT_ENV = "RUSTFS_CATALOG_WORKER_RECEIPT"
 LAUNCHER_ENV = "RUSTFS_CATALOG_WORKER_LAUNCHER"
 ARTIFACT_ENV = "RUSTFS_CATALOG_FAULT_ARTIFACT_DIR"
+DEVICE_CASES = {
+    "distributed::catalog_fault_acceptance_test::catalog_empty_directory_recovers_from_quorum",
+    "distributed::catalog_fault_acceptance_test::catalog_stale_directory_cannot_replace_later_head",
+    "distributed::catalog_fault_acceptance_test::catalog_replacement_directory_preserves_acknowledged_data",
+}
 NODE_ENV = {
     RECEIPT_ENV, LAUNCHER_ENV, ARTIFACT_ENV,
     "RUSTFS_VOLUMES", "RUSTFS_ADDRESS", "RUSTFS_ACCESS_KEY", "RUSTFS_SECRET_KEY",
@@ -166,13 +172,7 @@ def verify_manifest(manifest, profile=None, requested=None):
     return record
 
 
-def launch(receipt_path, extra):
-    if extra:
-        raise ValueError("Catalog worker launcher accepts configuration through its environment only")
-    worker_env = {key: value for key, value in os.environ.items() if key not in TEST_BUILD_ENV}
-    unexpected = sorted(key for key in worker_env if (key.startswith("RUSTFS_") and key not in NODE_ENV) or key.startswith(("MINIO_", "OTEL_")))
-    if unexpected:
-        raise ValueError("Unexpected inherited Catalog worker settings: " + ", ".join(unexpected))
+def private_receipt(receipt_path):
     if os.environ.get(RECEIPT_ENV) != str(receipt_path):
         raise ValueError("Catalog worker receipt differs from the parent test invocation")
     if receipt_path.is_symlink() or stat.S_IMODE(receipt_path.stat().st_mode) != 0o600:
@@ -183,6 +183,17 @@ def launch(receipt_path, extra):
     if not isinstance(receipt, dict) or set(receipt) != RECEIPT_KEYS or type(receipt["version"]) is not int or receipt["version"] != 1:
         raise ValueError("Invalid Catalog worker run receipt")
     uuid.UUID(receipt["run_id"])
+    return receipt
+
+
+def launch(receipt_path, extra):
+    if extra:
+        raise ValueError("Catalog worker launcher accepts configuration through its environment only")
+    worker_env = {key: value for key, value in os.environ.items() if key not in TEST_BUILD_ENV}
+    unexpected = sorted(key for key in worker_env if (key.startswith("RUSTFS_") and key not in NODE_ENV) or key.startswith(("MINIO_", "OTEL_")))
+    if unexpected:
+        raise ValueError("Unexpected inherited Catalog worker settings: " + ", ".join(unexpected))
+    receipt = private_receipt(receipt_path)
     manifest = Path(receipt["build_manifest_path"])
     if provenance.file_hash(manifest) != receipt["build_manifest_sha256"]:
         raise ValueError("Catalog worker build manifest changed during the test invocation")
@@ -204,11 +215,14 @@ def launch(receipt_path, extra):
     os.execve(worker, [worker, "--exact", WORKER_TEST, "--nocapture", "--test-threads=1"], worker_env)
 
 
-def run(manifest, profile, requested, command):
+def run(manifest, profile, requested, command, *, device_manifest_sha256=None):
     if not command:
         raise ValueError("run requires a test command after --")
     record = verify_manifest(manifest, profile, requested)
     before_manifest = provenance.file_hash(manifest)
+    device_case = device_manifest_sha256 is not None
+    if device_case and before_manifest != device_manifest_sha256:
+        raise ValueError("Device worker manifest differs from the suite receipt")
     with tempfile.TemporaryDirectory(prefix="catalog-worker-run-") as temporary:
         directory = Path(temporary).resolve()
         directory.chmod(0o700)
@@ -230,11 +244,15 @@ def run(manifest, profile, requested, command):
         if ARTIFACT_ENV in os.environ:
             env[ARTIFACT_ENV] = os.environ[ARTIFACT_ENV]
         env.update({RECEIPT_ENV: str(receipt), LAUNCHER_ENV: str(launcher)})
-        with subprocess.Popen(command, cwd=ROOT, env=env, start_new_session=True) as process:
+        # nextest owns the individual test's process group and timeout.
+        with subprocess.Popen(command, cwd=None if device_case else ROOT, env=env, start_new_session=not device_case) as process:
             try:
                 status = process.wait()
             except BaseException:
-                provenance.terminate_command(process)
+                if device_case:
+                    process.kill()
+                else:
+                    provenance.terminate_command(process)
                 raise
         try:
             if (
@@ -250,9 +268,48 @@ def run(manifest, profile, requested, command):
         return status
 
 
+def nextest_case(command, device_manifest_sha256):
+    """Run one hosted test under its receipt owner. Only the Linux block-device cases need root."""
+    if not command:
+        raise ValueError("ci-case requires a nextest command")
+    binary = Path(command[0]).resolve(strict=True)
+    args = command[1:]
+    if device_manifest_sha256 is None and args in (["--list", "--format", "terse"], ["--list", "--format", "terse", "--ignored"]):
+        os.execv(binary, command)
+    if len(args) != 3 or args[0] != "--exact" or args[2] != "--nocapture":
+        raise ValueError("Expected an exact nextest Catalog case")
+    target = ROOT / "target"
+    if binary.parent != target / "debug/deps" or not re.fullmatch(r"e2e_test-[0-9a-f]+", binary.name):
+        raise ValueError("Expected the prebuilt e2e_test debug binary")
+    manifest = manifest_path(target, "debug")
+    if device_manifest_sha256 is not None:
+        if os.geteuid() != 0 or args[1] not in DEVICE_CASES:
+            raise ValueError("Only privileged device cases can adopt a suite receipt")
+        # The outer run owns the suite-wide manifest lock. Create a private receipt under the device test's UID.
+        return run(manifest, "debug", [], [str(binary), *args], device_manifest_sha256=device_manifest_sha256)
+    if args[1] not in DEVICE_CASES or os.geteuid() == 0:
+        os.execv(binary, command)
+    receipt = private_receipt(Path(os.environ.get(RECEIPT_ENV, "")))
+    if receipt["build_manifest_path"] != str(manifest):
+        raise ValueError("Unexpected Catalog worker manifest for hosted device case")
+    artifacts = Path(os.environ.get(ARTIFACT_ENV, ""))
+    if not artifacts.is_absolute():
+        raise ValueError("Expected an absolute Catalog artifact directory")
+    artifacts.mkdir(parents=True, exist_ok=True)
+    sudo = "/usr/bin/sudo"
+    os.execv(sudo, [
+        sudo, "-n", "--", "/usr/bin/env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME=/root", "NO_PROXY=127.0.0.1,localhost,::1",
+        "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", f"GIT_CONFIG_VALUE_0={ROOT}",
+        f"{ARTIFACT_ENV}={artifacts / 'devices'}", "/usr/bin/python3", str(Path(__file__).resolve()),
+        "ci-case", "--device-manifest-sha256", receipt["build_manifest_sha256"], "--", str(binary), *args,
+    ])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("build", "run", "launch"))
+    parser.add_argument("mode", choices=("build", "run", "launch", "ci-case"))
+    parser.add_argument("--device-manifest-sha256")
     parser.add_argument("--features", default="")
     parser.add_argument("--profile", choices=("debug", "release"), default="debug")
     parser.add_argument("--receipt", type=Path)
@@ -266,6 +323,10 @@ def main():
     try:
         if os.name != "posix":
             raise ValueError("The native Catalog worker requires Unix sockets")
+        if options.mode == "ci-case":
+            return nextest_case(command, options.device_manifest_sha256)
+        if options.device_manifest_sha256 is not None:
+            raise ValueError("--device-manifest-sha256 is reserved for ci-case")
         if options.mode == "launch":
             if options.receipt is None:
                 raise ValueError("launch requires a run receipt")

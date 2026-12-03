@@ -1191,6 +1191,22 @@ fn vector_system_maintenance_executes_active_dual_gate_history_gc() {
                     .into_iter()
                     .filter(|job| *job.job().state() == VectorMaintenanceJobState::Queued)
                 {
+                    let plan_ref = CatalogMetadataRef::try_from(job.job().input().plan_ref().as_ref().unwrap()).unwrap();
+                    let evidence = catalog.retirement_plan_evidence_for_test(&plan_ref).await;
+                    match kind {
+                        VectorMaintenanceKind::HistoryGc => assert!(
+                            evidence
+                                .history_refs()
+                                .iter()
+                                .all(|reference| reference.object_key.ends_with(".manifest")),
+                            "active history batches retire only manifest roots"
+                        ),
+                        VectorMaintenanceKind::OrphanGc => assert!(
+                            evidence.history_refs().is_empty(),
+                            "a new orphan plan must not copy history from prior retirement batches"
+                        ),
+                        _ => unreachable!(),
+                    }
                     let outcome = execute_vector_maintenance_job(
                         catalog.as_ref().clone(),
                         resource.clone(),
