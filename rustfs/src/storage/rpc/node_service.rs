@@ -10083,6 +10083,123 @@ mod tests {
         assert_eq!(read.data, fi.data);
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn target_overwrite_undo_checks_bucket_incarnation_and_both_metadata_digests() {
+        use crate::storage::storage_api::{
+            contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions},
+            ecstore_disk::{DeleteOptions, DiskAPI},
+        };
+        use sha2::{Digest, Sha256};
+
+        let fixture = target_rpc_fixture().await;
+        let store = &fixture.env.ecstore;
+        crate::storage::storage_api::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "target-overwrite-undo";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let retired = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("first incarnation");
+        store
+            .delete_bucket(bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("delete empty bucket");
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("recreate bucket");
+        let current = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("second incarnation");
+        assert_ne!(retired, current);
+
+        let (disk, mut fi, _) = stage_target_rpc(&fixture).await;
+        fi.version_id = None;
+        let mut old = fi.clone();
+        old.mod_time = Some(OffsetDateTime::UNIX_EPOCH);
+        old.data = Some(Bytes::from_static(b"previous-rpc-body"));
+        disk.write_metadata(bucket, bucket, "destination", old)
+            .await
+            .expect("previous object");
+        disk.write_metadata(bucket, bucket, "staged", fi.clone())
+            .await
+            .expect("stage overwrite");
+        let destination = disk.path().join(bucket).join("destination");
+        let metadata = destination.join("xl.meta");
+        let previous = tokio::fs::read(&metadata).await.expect("previous metadata");
+        let disk_ref = disk.endpoint().to_string();
+        let renamed = store
+            .rename_local_data(&disk_ref, (bucket, "staged"), &fi, (bucket, "destination"), None)
+            .await
+            .expect("publish overwrite");
+        let rollback = renamed.rollback_data_dir.expect("the overwrite retains its predecessor");
+        let live = tokio::fs::read(&metadata).await.expect("live metadata");
+        assert_ne!(live, previous);
+        let live_digest: [u8; 32] = Sha256::digest(&live).into();
+        let backup_digest: [u8; 32] = Sha256::digest(&previous).into();
+        let receipt = [live_digest, backup_digest].concat();
+        tokio::fs::write(destination.join(rollback.to_string()).join("xl.meta.overwrite-aborted"), receipt)
+            .await
+            .expect("install producer receipt in the remote slot");
+
+        let service = make_server_for_context(Some(fixture.context.clone()));
+        let request = |incarnation: Uuid| {
+            let opts = DeleteOptions {
+                undo_write: true,
+                old_data_dir: Some(rollback),
+                expected_overwrite: Some(
+                    serde_json::from_value(serde_json::json!({"live": live_digest, "backup": backup_digest}))
+                        .expect("decode the abort proof"),
+                ),
+                ..Default::default()
+            };
+            let mut request = Request::new(DeleteVersionRequest {
+                bucket_incarnation_id: incarnation.as_bytes().to_vec().into(),
+                disk: disk_ref.clone(),
+                volume: bucket.into(),
+                path: "destination".into(),
+                file_info: serde_json::to_string(&fi).expect("file info"),
+                opts: serde_json::to_string(&opts).expect("JSON undo options"),
+                opts_bin: rmp_serde::to_vec_named(&opts).expect("msgpack undo options").into(),
+                ..Default::default()
+            });
+            let body = rustfs_protos::canonical_delete_version_request_body(request.get_ref()).expect("canonical scoped undo");
+            set_tonic_canonical_body_digest(&mut request, &body).expect("body digest");
+            mark_v2_authenticated(&mut request);
+            request
+        };
+        let backup = destination.join(rollback.to_string()).join("xl.meta.bkp");
+        for (incarnation, on_disk, saved) in [
+            (retired, &live, &previous),
+            (current, &previous, &previous),
+            (current, &live, &live),
+        ] {
+            tokio::fs::write(&metadata, on_disk).await.expect("set live image");
+            tokio::fs::write(&backup, saved).await.expect("set backup image");
+            let response = service
+                .delete_version_at_incarnation(request(incarnation))
+                .await
+                .expect("scoped undo response")
+                .into_inner();
+            assert!(!response.success, "stale incarnation or on-disk metadata must reject undo");
+            assert_eq!(&tokio::fs::read(&metadata).await.expect("live metadata is intact"), on_disk);
+            assert_eq!(&tokio::fs::read(&backup).await.expect("backup is retained"), saved);
+        }
+        tokio::fs::write(&backup, &previous).await.expect("restore matching backup");
+        let response = service
+            .delete_version_at_incarnation(request(current))
+            .await
+            .expect("scoped undo response")
+            .into_inner();
+        assert!(response.success, "original live generation with matching receipt: {:?}", response.error);
+        assert_eq!(tokio::fs::read(&metadata).await.expect("restored metadata"), previous);
+    }
+
     #[cfg(not(windows))]
     #[tokio::test]
     async fn target_undo_handler_cancellation_retains_owner_until_backup_restoration() {

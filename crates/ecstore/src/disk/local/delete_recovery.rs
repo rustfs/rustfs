@@ -590,6 +590,14 @@ fn live_write_backup(root: &Path, transaction: Uuid) -> Result<bool> {
     let Some(backup) = regular_metadata_bytes(&rollback.join(STORAGE_FORMAT_FILE_BACKUP))? else {
         return Ok(false);
     };
+    // The failed PUT bound this exact live/backup pair under the same target
+    // metadata lease. Leave it for overwrite heal. Delete evidence checked
+    // above always wins, even if a stale write receipt shares this directory.
+    if regular_bytes(&rollback.join(crate::disk::OVERWRITE_ABORT_RECEIPT))?.is_some_and(|receipt| {
+        receipt.as_slice() == crate::disk::OverwriteRollbackProof::from_metadata(&current, &backup).receipt()
+    }) {
+        return Ok(true);
+    }
     // Corrupt decoded metadata cannot prove that this is a live write backup.
     // Keep it discoverable; filesystem and structural errors above still fail.
     match (|| live_write_backup_matches(&FileMeta::load(&current)?, &FileMeta::load(&backup)?, transaction))() {
