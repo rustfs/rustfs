@@ -1318,6 +1318,7 @@ mod tests {
         let proofs = disk_ids
             .iter()
             .enumerate()
+            .take(round.lineage.geometry.write_quorum())
             .map(|(slot, disk_id)| {
                 let mut snapshot = expected.clone();
                 snapshot.disk_id = *disk_id;
@@ -1438,7 +1439,7 @@ mod tests {
             Vec::new(),
             vec![0xc1],
             rmp_serde::to_vec_named(&unknown_scope).expect("unknown scope field"),
-            rmp_serde::to_vec_named(&operation).expect("incomplete N-proof certificate"),
+            rmp_serde::to_vec_named(&operation).expect("below-quorum certificate"),
             {
                 let mut trailing = request.operation.to_vec();
                 trailing.push(0xc0);
