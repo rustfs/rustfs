@@ -712,7 +712,7 @@ impl ECStore {
         }
         if opts.http_preconditions.is_some()
             && !opts.data_movement
-            && let Some(err) = self.check_write_precondition(bucket, object, &opts, false).await
+            && let Some(err) = self.check_write_precondition(bucket, object, &opts).await
         {
             return Err(err);
         }
@@ -1340,32 +1340,12 @@ impl ECStore {
         Ok(())
     }
 
-    async fn check_write_precondition(
-        &self,
-        bucket: &str,
-        object: &str,
-        opts: &ObjectOptions,
-        require_all_pools: bool,
-    ) -> Option<StorageError> {
+    async fn check_write_precondition(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Option<StorageError> {
         let mut lookup_opts = opts.clone();
         let http_preconditions = lookup_opts.http_preconditions?;
         lookup_opts.http_preconditions = None;
         lookup_opts.no_lock = true;
-        let oi = if require_all_pools {
-            lookup_opts.metadata_cache_safe = false;
-            lookup_opts.metadata_cache_fence_proof = None;
-            lookup_opts.suppress_read_repair = true;
-            // Only completion uses this branch, after validating bucket and object.
-            let encoded_object = encode_dir_object_ref(object);
-            self.get_latest_object_info_for_conditional_write(bucket, encoded_object.as_ref(), &lookup_opts)
-                .await
-                .and_then(|(info, _)| {
-                    lookup_opts.precondition_check(&info)?;
-                    Ok(info)
-                })
-        } else {
-            self.get_object_info_for_delete(bucket, object, &lookup_opts).await
-        };
+        let oi = self.get_object_info_for_delete(bucket, object, &lookup_opts).await;
         crate::set_disk::SetDisks::evaluate_write_precondition(oi, &http_preconditions, bucket, object, opts)
     }
 
@@ -1421,33 +1401,36 @@ impl ECStore {
                 .await;
             return enqueue_transition_after_write(self.as_ref(), result, LcEventSrc::S3CompleteMultipartUpload, opts).await;
         }
-        if opts.http_preconditions.is_some() && !opts.data_movement {
-            // Preserve explicitly scoped internal reads and borrowed-lock callers.
-            let require_all_pools =
-                !opts.replication_request && !opts.no_lock && !opts.skip_decommissioned && !opts.skip_rebalancing;
-            if let Some(err) = self.check_write_precondition(bucket, object, opts, require_all_pools).await {
-                return Err(err);
-            }
+        let multipool_store = (!opts.skip_decommissioned
+            && !opts.skip_rebalancing
+            && !opts.restore_copyback
+            && !opts.is_inbound_multipart_replica()
+            && self.uses_multipool_put_commit(bucket, object, opts).await?)
+            .then_some(self.as_ref());
+        if multipool_store.is_none()
+            && opts.http_preconditions.is_some()
+            && !opts.data_movement
+            && let Some(err) = self.check_write_precondition(bucket, object, opts).await
+        {
+            return Err(err);
         }
 
-        let result = match self.multipart_upload_pool_idx(bucket, object, upload_id, opts).await {
-            Ok(pool_idx) => {
+        let complete = |pool_idx: usize, parts| {
+            Box::pin(
                 self.pools[pool_idx]
-                    .clone()
-                    .complete_multipart_upload(bucket, object, upload_id, uploaded_parts, opts)
-                    .await
-            }
+                    .get_disks_by_key(object)
+                    .complete_multipart_upload_with_store(bucket, object, upload_id, parts, opts, multipool_store),
+            )
+        };
+        let result = match self.multipart_upload_pool_idx(bucket, object, upload_id, opts).await {
+            Ok(pool_idx) => complete(pool_idx, uploaded_parts).await,
             // The staging upload is already gone. The completed object lives on
             // the pool that published it; other pools answer InvalidUploadID.
             Err(err) if is_err_invalid_upload_id(&err) => {
                 let mut missing = err;
                 let mut found = None;
                 for pool_idx in self.existing_multipart_pool_order().await {
-                    match self.pools[pool_idx]
-                        .clone()
-                        .complete_multipart_upload(bucket, object, upload_id, uploaded_parts.clone(), opts)
-                        .await
-                    {
+                    match complete(pool_idx, uploaded_parts.clone()).await {
                         Ok(info) => {
                             found = Some(Ok(info));
                             break;

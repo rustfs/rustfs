@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Clone, Copy)]
 enum Lookup {
     Identity(Option<Uuid>),
+    DelayedIdentity(Uuid, Duration),
     PermissionDenied,
     Quorum,
     Transport,
@@ -44,6 +45,10 @@ impl HealStorageAPI for ProbeStorage {
         let lookup = *self.lookup.lock().expect("lookup outcome");
         match lookup {
             Lookup::Identity(value) => Ok(value),
+            Lookup::DelayedIdentity(value, duration) => {
+                tokio::time::sleep(duration).await;
+                Ok(Some(value))
+            }
             Lookup::PermissionDenied => Err(Error::Io(std::io::ErrorKind::PermissionDenied.into())),
             Lookup::Quorum => Err(Error::Storage(EcstoreError::ErasureReadQuorum)),
             Lookup::Transport => Err(Error::Io(std::io::ErrorKind::ConnectionReset.into())),
@@ -879,7 +884,7 @@ fn unknown_source_deleted_bucket_writer_lost_result_is_resolved_by_exact_commit_
         let record = pending.record.clone();
         runtime.partial_writes.pending_lifecycle_transition = Some(pending);
         let sequence = runtime.next_checkpoint_sequence;
-        let (payload, _) = runtime.snapshot();
+        let payload = runtime.snapshot().authoritative;
         let lifecycle = encode_mrf_lifecycle_checkpoint(
             2,
             runtime.checkpoint_owner,
@@ -1008,4 +1013,115 @@ fn unknown_source_deleted_bucket_writer_failed_mirror_cannot_downgrade_a_committ
         assert_eq!(retried.format_version, 2);
         assert_eq!(retried.records, committed.records);
     });
+}
+
+#[tokio::test(start_paused = true)]
+async fn durable_dispatch_reads_one_incarnation_per_bucket_and_refreshes_the_next_batch() {
+    let source = Uuid::new_v4();
+    let storage = Arc::new(ProbeStorage {
+        lookup: Mutex::new(Lookup::Identity(Some(source))),
+        calls: AtomicUsize::new(0),
+    });
+    let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
+    let mut writes = PartialWrites::default();
+    let config = MrfConsumerConfig::default();
+
+    for index in 0..32 {
+        writes
+            .admit_with_source_incarnation(intent(&format!("batch-{index}")), Some(source), 64, usize::MAX)
+            .expect("admit a distinct responsibility in the same bucket");
+    }
+    let mut other = intent("another-bucket");
+    other.bucket = Arc::from("other-bucket");
+    writes
+        .admit_with_source_incarnation(other, Some(source), 64, usize::MAX)
+        .expect("admit a responsibility in a different bucket");
+    writes.mark_persisted();
+    assert!(!writes.dispatch_collecting_lifecycle_change(&manager, &config).await);
+    assert_eq!(storage.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(manager.get_queue_length().await, 33);
+
+    let changed = Uuid::new_v4();
+    *storage.lookup.lock().expect("lookup outcome") = Lookup::Identity(Some(changed));
+    let next = intent("next-batch");
+    let key = PartialWriteKey::new(&next, Some(source));
+    writes
+        .admit_with_source_incarnation(next, Some(source), 64, usize::MAX)
+        .expect("admit another responsibility from the original incarnation");
+    writes.mark_persisted();
+    assert!(writes.dispatch_collecting_lifecycle_change(&manager, &config).await);
+    assert_eq!(storage.calls.load(Ordering::Relaxed), 3);
+    assert_eq!(manager.get_queue_length().await, 33);
+    assert!(matches!(
+        writes.entries[&key].state,
+        ResponsibilityState::BucketIncarnationChanged {
+            source_bucket_incarnation_id,
+            observed_bucket_incarnation_id,
+            ..
+        } if source_bucket_incarnation_id == source && observed_bucket_incarnation_id == changed
+    ));
+    assert!(writes.entries[&key].anchor.is_none(), "the replacement incarnation cannot own this lease");
+    *storage.lookup.lock().expect("lookup outcome") = Lookup::PermissionDenied;
+    for object in ["failed-first", "failed-second"] {
+        writes
+            .admit_with_source_incarnation(intent(object), Some(source), 64, usize::MAX)
+            .expect("admit a due responsibility");
+    }
+    writes.mark_persisted();
+    assert!(!writes.dispatch_collecting_lifecycle_change(&manager, &config).await);
+    assert_eq!(storage.calls.load(Ordering::Relaxed), 4, "a failed lookup is shared within the batch");
+    assert_eq!(manager.get_queue_length().await, 33, "a failed lookup authorizes no additional work");
+}
+
+#[tokio::test(start_paused = true)]
+async fn durable_dispatch_completes_slow_reads_and_leaves_unexamined_work_due() {
+    let source = Uuid::new_v4();
+    let storage = Arc::new(ProbeStorage {
+        lookup: Mutex::new(Lookup::DelayedIdentity(source, Duration::from_secs(3))),
+        calls: AtomicUsize::new(0),
+    });
+    let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), None);
+    let mut writes = PartialWrites::default();
+    let config = MrfConsumerConfig::default();
+    let first = intent("slow-first");
+    let first_key = PartialWriteKey::new(&first, Some(source));
+    let same = intent("slow-second");
+    let same_key = PartialWriteKey::new(&same, Some(source));
+    let mut later = intent("later");
+    later.bucket = Arc::from("later-bucket");
+    let later_key = PartialWriteKey::new(&later, Some(source));
+    let mut purge = intent("purge");
+    purge.kind = MrfKind::DeleteMarkerPurge;
+    purge.version_id = Some([1; 16]);
+    purge.delete_marker_purge = rustfs_common::mrf_channel::MrfDeleteMarkerPurge::new(source, source, [2; 32], vec![3]);
+    for item in [first, same, later, purge] {
+        writes
+            .admit_with_source_incarnation(item, Some(source), 8, usize::MAX)
+            .expect("admit a persisted responsibility");
+    }
+    writes.mark_persisted();
+    let later_due = writes.entries[&later_key].next_attempt;
+    let start = Instant::now();
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(4), writes.dispatch_collecting_lifecycle_change(&manager, &config))
+            .await
+            .expect("bucket identity wait is bounded")
+    );
+    assert!(start.elapsed() >= Duration::from_secs(3), "give the in-progress lookup time to finish");
+    assert_eq!(storage.calls.load(Ordering::Relaxed), 1, "share the slow lookup and defer unseen buckets");
+    assert!(writes.entries[&first_key].attempt_in_flight);
+    assert!(writes.entries[&same_key].attempt_in_flight);
+    assert_eq!(writes.entries[&later_key].consecutive_unverified_attempts, 0);
+    assert_eq!(writes.entries[&later_key].next_attempt, later_due);
+    assert_eq!(
+        manager.get_queue_length().await,
+        3,
+        "the lookup covers both objects and the marker carries its own incarnation"
+    );
+
+    *storage.lookup.lock().expect("lookup outcome") = Lookup::Identity(Some(source));
+    assert!(!writes.dispatch_collecting_lifecycle_change(&manager, &config).await);
+    assert_eq!(storage.calls.load(Ordering::Relaxed), 2);
+    assert!(writes.entries[&later_key].attempt_in_flight);
+    assert_eq!(manager.get_queue_length().await, 4);
 }

@@ -226,6 +226,18 @@ mod tests {
                 .await?;
 
             let resumed_client = env.create_s3_client();
+            let pending = resumed_client
+                .list_multipart_uploads()
+                .bucket(bucket)
+                .prefix(&key)
+                .send()
+                .await?;
+            let upload = pending
+                .uploads()
+                .iter()
+                .find(|upload| upload.key() == Some(key.as_str()) && upload.upload_id() == Some(upload_id))
+                .ok_or("ListMultipartUploads omitted the pending upload")?;
+            assert_eq!(upload.storage_class().map(StorageClass::as_str), Some(class_name));
             let before_retry = resumed_client
                 .list_parts()
                 .bucket(bucket)

@@ -808,9 +808,26 @@ mod snowball_tests {
     use tokio_tar::Header;
     use uuid::Uuid;
 
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn snowball_extract_preserves_sha256_failure_after_sniffing() {
+    fn snowball_extract_preserves_sha256_failure_after_sniffing() {
+        let handle = std::thread::Builder::new()
+            .name("snowball-sha256".to_string())
+            .stack_size(8 * rustfs_config::DEFAULT_THREAD_STACK_SIZE)
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("snowball test runtime");
+                runtime.block_on(snowball_extract_preserves_sha256_failure_after_sniffing_case());
+            })
+            .expect("snowball test thread");
+        if let Err(payload) = handle.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    async fn snowball_extract_preserves_sha256_failure_after_sniffing_case() {
         let store = crate::app::gating_test_env::shared_gating_ecstore().await;
         if crate::runtime_sources::current_app_context().is_none() {
             crate::runtime_sources::install_test_app_context(Arc::clone(&store)).await;

@@ -582,6 +582,10 @@ pub trait HealStorageAPI: Send + Sync {
             .await
     }
 
+    async fn probe_mrf_unversioned_absence(&self, _anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Heal object using ecstore
     async fn heal_object(
         &self,
@@ -1411,6 +1415,26 @@ impl HealStorageAPI for ECStoreHealStorage {
                     .object_result_with_receipt(bucket, object, version_id, opts, result, Some(expected))
                     .await)
             }),
+        )
+        .await
+    }
+
+    async fn probe_mrf_unversioned_absence(&self, anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> Result<bool> {
+        let Some(scope) = anchor.scope else {
+            return Ok(false);
+        };
+        let opts = HealOpts {
+            pool: Some(scope.pool_index as usize),
+            set: Some(scope.set_index as usize),
+            ..Default::default()
+        };
+        let store = self.live_ecstore();
+        run_background_object(
+            self.admission.as_ref(),
+            || store.physical_heal_plan(&anchor.object, &opts).map_err(Error::Storage),
+            &opts,
+            |_| true,
+            boxed_object_operation(|| async { store.probe_mrf_unversioned_absence(anchor).await.map_err(Error::Storage) }),
         )
         .await
     }

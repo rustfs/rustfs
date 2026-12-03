@@ -7520,17 +7520,21 @@ mod tests {
             "write_metadata",
             "update_metadata",
             "read_version",
-            "batch_read_version",
+            "batch_read_version_with_mode",
             "read_multiple",
         ] {
             let start = source
                 .find(&format!("async fn {function}("))
                 .unwrap_or_else(|| panic!("missing {function}"));
             let tail = &source[start..];
-            let next_instrument = ["\n    #[tracing::", "instrument"].concat();
-            let end = tail[1..].find(&next_instrument).map_or(tail.len(), |offset| offset + 1);
-            let body = &tail[..end];
-            assert!(body.contains("with_msgpack_policy().await"), "{function} must capture one RPC policy");
+            let (body, _) = tail
+                .split_once("\n    }")
+                .unwrap_or_else(|| panic!("missing end of {function}"));
+            assert_eq!(
+                body.matches("with_msgpack_policy().await").count(),
+                1,
+                "{function} must capture one RPC policy"
+            );
             assert!(
                 body.contains("policy.guard_request(&mut request)"),
                 "{function} must bind the generation guard"

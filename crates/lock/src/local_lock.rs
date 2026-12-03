@@ -23,7 +23,7 @@ use std::time::Duration;
 
 /// Local lock handler using GlobalLockManager
 /// Directly uses FastObjectLockManager for high-performance local locking
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LocalLock {
     /// Global lock manager for fast local locks
     manager: Arc<GlobalLockManager>,
@@ -32,6 +32,14 @@ pub struct LocalLock {
 }
 
 impl LocalLock {
+    pub(crate) fn shares_write_backend(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.manager, &other.manager)
+    }
+
+    pub(crate) fn holds_guard(&self, guard: &FastLockGuard) -> bool {
+        matches!(self.manager.as_ref(), GlobalLockManager::Enabled(manager) if guard.is_held_on(manager.get_shard(guard.key())))
+    }
+
     /// Create new local lock
     pub fn new(namespace: String, manager: Arc<GlobalLockManager>) -> Self {
         Self::new_shared(namespace.into(), manager)

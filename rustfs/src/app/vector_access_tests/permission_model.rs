@@ -324,6 +324,7 @@ fn query_only_identity_writes_bounded_query_results_with_original_audit_identity
             handle: original_access.bucket().clone(),
             tags: BTreeMap::new(),
             policy: None,
+            encryption: VectorEffectiveEncryptionV1::Unencrypted,
         };
         let resource =
             CatalogResourceIdentity::try_new(bucket.handle.clone(), original_access.table_id().clone(), CatalogFormat::Lance)
