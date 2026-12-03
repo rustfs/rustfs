@@ -8199,6 +8199,68 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn delete_recovery_receipt_publication_uses_unnamed_file_for_first_receipt() {
+        for existing in [false, true] {
+            let (temp, disk, _, _) = fixture().await;
+            let probe = tempfile::tempdir_in(temp.path()).expect("probe the disk filesystem");
+            let probe_fd = open_dir_fd(probe.path()).expect("open probe");
+            let supports_unnamed =
+                try_publish_unnamed_delete_receipt(&probe_fd, b"first", true).expect("probe unnamed publication");
+            eprintln!("unnamed receipt publication supported: {supports_unnamed}");
+            if supports_unnamed {
+                assert!(
+                    !try_publish_unnamed_delete_receipt(&probe_fd, b"second", true).expect("no replacement on link"),
+                    "an existing name belongs to the atomic replacement path"
+                );
+                assert_eq!(
+                    std::fs::read(probe.path().join(DELETE_QUORUM_COMMITTED_FILE)).expect("probe bytes"),
+                    b"first"
+                );
+            }
+            drop(probe);
+
+            let transaction = Uuid::new_v4();
+            let prepared = apply(&disk, transaction).await;
+            let receipt = disk
+                .io_get_object_path("recovery", &format!("object/{transaction}/{DELETE_QUORUM_COMMITTED_FILE}"))
+                .expect("receipt path");
+            if existing {
+                std::fs::write(&receipt, []).expect("legacy empty commit receipt");
+            }
+            let observed = disk
+                .inspect_delete_transaction("recovery", "object", transaction)
+                .await
+                .expect("inspect stage 1");
+            let staging = disk.io_root().join(RUSTFS_META_TMP_BUCKET);
+            let parked_staging = temp.path().join(format!("parked-{transaction}"));
+            if staging.exists() {
+                std::fs::rename(&staging, parked_staging).expect("park the shared staging root");
+            }
+            let result = disk
+                .settle_delete_transaction(
+                    "recovery",
+                    "object",
+                    transaction,
+                    observed.fingerprint,
+                    DeleteRecoveryAction::PublishCommit,
+                )
+                .await
+                .expect("publish wrapped receipt");
+            assert_eq!(result.state, DeleteRecoveryState::QuorumCommitted);
+            let published: CommitReceipt =
+                serde_json::from_slice(&std::fs::read(&receipt).expect("read receipt")).expect("wrapped receipt");
+            assert_eq!(&published.journal, prepared.journal.as_ref().expect("prepared journal"));
+            assert!(!published.finished);
+            assert_eq!(
+                staging.exists(),
+                existing || !supports_unnamed,
+                "only the replacement or unsupported path needs staging"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn delete_recovery_receipt_publication_rejects_replaced_transaction_directory() {
         let (_temp, disk, _, _) = fixture().await;
         let transaction = Uuid::new_v4();

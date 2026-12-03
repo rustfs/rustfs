@@ -1035,6 +1035,39 @@ async fn write_delete_rollback_file(
     .map(|_| ())
 }
 
+#[cfg(target_os = "linux")]
+fn try_publish_unnamed_delete_receipt(directory: &std::fs::File, data: &[u8], sync: bool) -> std::io::Result<bool> {
+    use rustix::{
+        fs::{AtFlags, CWD, Mode, OFlags, linkat, openat},
+        io::Errno,
+    };
+    use std::os::fd::AsRawFd as _;
+
+    let mut file = match openat(
+        directory,
+        ".",
+        OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(Errno::NOTSUP | Errno::NOSYS | Errno::ISDIR | Errno::INVAL | Errno::NOENT | Errno::ACCESS | Errno::PERM) => {
+            return Ok(false);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    std::io::Write::write_all(&mut file, data)?;
+    if sync {
+        file.sync_data()?;
+    }
+    // Linking via procfs also works when the service user lacks CAP_DAC_READ_SEARCH.
+    let source = format!("/proc/self/fd/{}", file.as_raw_fd());
+    match linkat(CWD, source.as_str(), directory, DELETE_QUORUM_COMMITTED_FILE, AtFlags::SYMLINK_FOLLOW) {
+        Ok(()) => Ok(true),
+        Err(Errno::EXIST | Errno::NOSYS | Errno::NOTSUP | Errno::ACCESS | Errno::PERM | Errno::NOENT | Errno::XDEV) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn write_delete_rollback_files(
     publication_root: &os::PublicationRoot,
@@ -1095,6 +1128,8 @@ async fn write_delete_rollback_files(
         };
         #[cfg(not(target_os = "linux"))]
         let backup_fd: Option<std::fs::File> = None;
+        #[cfg(target_os = "linux")]
+        let mut receipt_missing = false;
         for (name, path) in removed_entries
             .iter()
             .map(|(name, path, _)| (*name, path))
@@ -1107,7 +1142,8 @@ async fn write_delete_rollback_files(
                     Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
                         return Err(DiskError::InvalidPath.into());
                     }
-                    Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::NOENT) => receipt_missing |= name == DELETE_QUORUM_COMMITTED_FILE,
                     Err(err) => return Err(err.into()),
                 }
                 continue;
@@ -1116,52 +1152,72 @@ async fn write_delete_rollback_files(
             let _ = name;
             reject_local_disk_symlink_components(&io_root, path).map_err(std::io::Error::from)?;
         }
-        reject_local_disk_symlink_components(&io_root, &staging_root).map_err(std::io::Error::from)?;
-        for (name, path, _) in &removed_entries {
-            #[cfg(all(any(test, feature = "test-util"), not(windows)))]
-            os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, path);
-            match delete_recovery::unlink_child_file(backup_fd.as_ref(), name, path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-        }
         let backup_dir_existed = backup_fd.is_some() || backup_dir.is_dir();
-        if backup_fd.is_none() {
-            std::fs::create_dir_all(&backup_dir)?;
-        }
-        std::fs::create_dir_all(&staging_root)?;
-        // tempfile's Windows `persist` hands both the staged and the final path
-        // straight to `MoveFileExW`, bypassing std's long-path handling, so a
-        // deep object key failed every delete at MAX_PATH (rustfs#8545).
-        let staging_root = rustfs_utils::extended_length_path(&staging_root)?;
-        // Private directory staging is reclaimed by existing tmp cleanup after
-        // a crash and cannot leave a regular artifact in the user's bucket.
-        let staging_dir = tempfile::Builder::new()
-            .prefix(".delete-rollback-")
-            .tempdir_in(&staging_root)?;
-        for (name, path, data, _) in &entries {
+        #[cfg(target_os = "linux")]
+        let published = if receipt_missing
+            && removed_entries.is_empty()
+            && let (Some(fd), [(DELETE_QUORUM_COMMITTED_FILE, path, data, _)]) = (&backup_fd, entries.as_slice())
+        {
             #[cfg(test)]
             run_owned_file_before_open(path);
-            let destination = rustfs_utils::extended_length_path(path)?;
-            let staged_path = staging_dir.path().join(name);
-            let mut staged_options = std::fs::OpenOptions::new();
-            staged_options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                staged_options.mode(0o600);
+            #[cfg(not(test))]
+            let _ = path;
+            try_publish_unnamed_delete_receipt(fd, data, sync)?
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let published = false;
+        let staging_dir = if published {
+            None
+        } else {
+            reject_local_disk_symlink_components(&io_root, &staging_root).map_err(std::io::Error::from)?;
+            for (name, path, _) in &removed_entries {
+                #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, path);
+                match delete_recovery::unlink_child_file(backup_fd.as_ref(), name, path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
             }
-            let mut staged = staged_options.open(&staged_path)?;
-            std::io::Write::write_all(&mut staged, data)?;
-            if sync && !data.is_empty() {
-                staged.sync_data()?;
+            if backup_fd.is_none() {
+                std::fs::create_dir_all(&backup_dir)?;
             }
-            // Close the writer before publishing via std::fs::rename, which applies
-            // verbatim long-path normalization and POSIX-semantics replacement on Windows.
-            drop(staged);
-            delete_recovery::rename_into_dir_fd(&staged_path, backup_fd.as_ref(), name, &destination)?;
-        }
+            std::fs::create_dir_all(&staging_root)?;
+            // tempfile's Windows `persist` hands both the staged and the final path
+            // straight to `MoveFileExW`, bypassing std's long-path handling, so a
+            // deep object key failed every delete at MAX_PATH (rustfs#8545).
+            let staging_root = rustfs_utils::extended_length_path(&staging_root)?;
+            // Private directory staging is reclaimed by existing tmp cleanup after
+            // a crash and cannot leave a regular artifact in the user's bucket.
+            let staging_dir = tempfile::Builder::new()
+                .prefix(".delete-rollback-")
+                .tempdir_in(&staging_root)?;
+            for (name, path, data, _) in &entries {
+                #[cfg(test)]
+                run_owned_file_before_open(path);
+                let destination = rustfs_utils::extended_length_path(path)?;
+                let staged_path = staging_dir.path().join(name);
+                let mut staged_options = std::fs::OpenOptions::new();
+                staged_options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    staged_options.mode(0o600);
+                }
+                let mut staged = staged_options.open(&staged_path)?;
+                std::io::Write::write_all(&mut staged, data)?;
+                if sync && !data.is_empty() {
+                    staged.sync_data()?;
+                }
+                // Close the writer before publishing via std::fs::rename, which applies
+                // verbatim long-path normalization and POSIX-semantics replacement on Windows.
+                drop(staged);
+                delete_recovery::rename_into_dir_fd(&staged_path, backup_fd.as_ref(), name, &destination)?;
+            }
+            Some(staging_dir)
+        };
         if sync {
             os::fsync_directory_handle_std(&backup_dir, backup_fd.as_ref())?;
             if !backup_dir_existed && let Some(parent) = backup_dir.parent() {
@@ -3484,7 +3540,7 @@ fn set_rename_data_after_first_publication(root: &Path, dst_volume: &str, dst_pa
 }
 
 #[cfg(test)]
-fn set_owned_file_before_open(path: &Path, hook: impl FnOnce() + Send + 'static) {
+pub(crate) fn set_owned_file_before_open(path: &Path, hook: impl FnOnce() + Send + 'static) {
     OWNED_FILE_BEFORE_OPEN
         .lock()
         .expect("test file open hook lock should not be poisoned")
