@@ -195,25 +195,17 @@ fn test_version_name_nested_paths() {
     assert!(version.ends_with("/photos/2024/cat.jpg"));
 }
 
-/// Test version name generation is deterministic for same inputs at same time
+/// Consecutive writes to the same object get distinct, newest-first names.
 #[test]
-fn test_version_name_determinism() {
-    // Note: This test may be flaky if system time changes between calls
-    // But should pass under normal conditions
-
+fn test_consecutive_version_names_sort_newest_first() {
     let version1 = generate_version_name("container", "object");
     let version2 = generate_version_name("container", "object");
 
-    // Same inputs should produce similar (but not identical) timestamps
-    // Extract timestamps
-    let ts1 = version1.split('/').next().unwrap();
-    let ts2 = version2.split('/').next().unwrap();
-
-    // Timestamps should be very close (within 1 millisecond)
-    let t1: f64 = ts1.parse().unwrap();
-    let t2: f64 = ts2.parse().unwrap();
-
-    assert!((t1 - t2).abs() < 0.001, "Timestamps {} and {} differ by more than 1ms", t1, t2);
+    let (ts1, path1) = version1.split_once('/').unwrap();
+    let (ts2, path2) = version2.split_once('/').unwrap();
+    assert_eq!(path1, "container/object");
+    assert_eq!(path1, path2);
+    assert!(ts2 < ts1, "the newer version must sort before the older version");
 }
 
 /// Test version sorting with realistic timestamps
