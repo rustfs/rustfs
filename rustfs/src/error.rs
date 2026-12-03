@@ -784,6 +784,29 @@ pub(crate) fn classify_s3_503_subcause(
     "service_unavailable_other"
 }
 
+/// Classify a 503-equivalent `ApiError` into `(code_label, subcause)` for
+/// multi-object responses (such as `DeleteObjects`) that embed per-key errors
+/// in an HTTP 200 body and therefore bypass the HTTP 503 middleware counter.
+pub(crate) fn classify_api_error_503(api_error: &ApiError) -> Option<(&'static str, &'static str)> {
+    let code_label = match &api_error.code {
+        S3ErrorCode::ServiceUnavailable => "ServiceUnavailable",
+        S3ErrorCode::SlowDown => "SlowDown",
+        S3ErrorCode::Busy => "Busy",
+        S3ErrorCode::Custom(name) if &**name == SLOW_DOWN_READ_CODE => "SlowDownRead",
+        _ => return None,
+    };
+    let subcause = classify_s3_503_subcause(
+        &api_error.code,
+        Some(api_error.message.as_str()),
+        None,
+        api_error
+            .source
+            .as_deref()
+            .map(|err| err as &(dyn std::error::Error + 'static)),
+    );
+    Some((code_label, subcause))
+}
+
 fn classify_503_source_chain(source: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
     if let Some(admission_subcause) = error_chain_find(source, |error| {
         error

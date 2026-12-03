@@ -527,6 +527,12 @@ fn delete_marker_response_version_id(
     delete_response_version_id(version_id, synthetic_version_id)
 }
 
+fn record_delete_objects_embedded_503(error: &ApiError) {
+    if let Some((code_label, subcause)) = crate::error::classify_api_error_503(error) {
+        rustfs_io_metrics::s3_http_metrics::record_s3_http_embedded_503(code_label, subcause);
+    }
+}
+
 fn project_delete_objects_pre_stat_error(
     object: ObjectToDelete,
     synthetic_version_id: bool,
@@ -536,6 +542,7 @@ fn project_delete_objects_pre_stat_error(
     if error.code == rustfs_s3_types::S3ErrorCode::NoSuchBucket {
         return Err(error.into());
     }
+    record_delete_objects_embedded_503(&error);
     Ok(DeleteBatchError {
         code: Some(error.code.as_str().to_string()),
         key: Some(object.object_name),
@@ -575,6 +582,7 @@ fn reduce_delete_objects_result<'a>(
         None => Ok(deleted),
         Some(error) => {
             let api_error = ApiError::from(error.clone());
+            record_delete_objects_embedded_503(&api_error);
             Err(DeleteBatchError {
                 code: Some(api_error.code.as_str().to_string()),
                 key: Some(object.object_name.clone()),
@@ -3414,6 +3422,86 @@ mod tests {
             .expect_err("a failed existence condition is not an idempotent successful delete");
         assert_eq!(error.key.as_deref(), Some("missing-key"));
         assert_eq!(error.code.as_deref(), Some("NoSuchKey"));
+    }
+
+    #[test]
+    fn delete_objects_embedded_service_unavailable_records_s3_503_metrics() {
+        use metrics::with_local_recorder;
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use rustfs_io_metrics::s3_http_metrics::{S3HttpRequestGuard, observe_s3_http_operation};
+        use rustfs_s3_ops::S3Operation;
+
+        let recorder = DebuggingRecorder::new();
+        with_local_recorder(&recorder, || {
+            let mut guard = S3HttpRequestGuard::new("POST");
+            guard.in_scope(|| {
+                observe_s3_http_operation(S3Operation::DeleteObjects);
+                let object = ObjectToDelete {
+                    object_name: "hot-key".to_string(),
+                    ..Default::default()
+                };
+                let deleted = StorageDeletedObject::default();
+
+                let lock_err = StorageError::NamespaceLockQuorumUnavailable {
+                    mode: "delete_objects_commit",
+                    bucket: "bucket".to_owned(),
+                    object: "hot-key".to_owned(),
+                    required: 3,
+                    achieved: 1,
+                };
+                assert_eq!(
+                    reduce_delete_objects_result(&object, &deleted, Some(&lock_err), false)
+                        .expect_err("lock quorum error should produce embedded error")
+                        .code
+                        .as_deref(),
+                    Some("ServiceUnavailable")
+                );
+
+                assert_eq!(
+                    reduce_delete_objects_result(&object, &deleted, Some(&StorageError::ErasureWriteQuorum), false)
+                        .expect_err("write quorum error should produce embedded error")
+                        .code
+                        .as_deref(),
+                    Some("ServiceUnavailable")
+                );
+
+                // Non-503 embedded error must not increment the 503 counter.
+                let _ = reduce_delete_objects_result(&object, &deleted, Some(&StorageError::PreconditionFailed), false);
+
+                // Pre-stat 503 error must also be attributed.
+                let pre_stat_err = ApiError::from(StorageError::ErasureReadQuorum);
+                let batch_err = project_delete_objects_pre_stat_error(object, false, pre_stat_err)
+                    .expect("pre-stat 503 becomes embedded DeleteBatchError");
+                assert_eq!(batch_err.code.as_deref(), Some("ServiceUnavailable"));
+            });
+            guard.response(200);
+        });
+
+        let mut counts = BTreeMap::new();
+        for (key, _, _, value) in recorder.snapshotter().snapshot().into_vec() {
+            if key.key().name() != "rustfs_s3_503_responses_total" {
+                continue;
+            }
+            let labels: BTreeMap<_, _> = key.key().labels().map(|label| (label.key(), label.value())).collect();
+            let DebugValue::Counter(total) = value else {
+                panic!("rustfs_s3_503_responses_total must be a counter");
+            };
+            counts.insert((labels["op"].to_owned(), labels["code"].to_owned(), labels["subcause"].to_owned()), total);
+        }
+
+        assert_eq!(
+            counts.get(&(
+                "s3:DeleteObjects".to_owned(),
+                "ServiceUnavailable".to_owned(),
+                "storage_write_quorum".to_owned()
+            )),
+            Some(&1)
+        );
+        assert_eq!(
+            counts.values().sum::<u64>(),
+            3,
+            "expected exactly three embedded 503 attributions (lock, write quorum, pre-stat read quorum), got {counts:?}"
+        );
     }
 
     #[test]

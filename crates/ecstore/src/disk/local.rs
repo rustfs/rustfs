@@ -11745,7 +11745,7 @@ impl LocalDisk {
     ) -> Result<T> {
         let root = self.publication_root.clone();
         self.blocking_queue
-            .run_cancellable(move |is_cancelled| {
+            .run_metadata_read_cancellable(move |is_cancelled| {
                 if is_cancelled() {
                     return Err(std::io::Error::other("metadata read worker cancelled"));
                 }
@@ -13077,7 +13077,7 @@ impl LocalDisk {
         let length = u64::try_from(length).map_err(|_| DiskError::FileCorrupt)?;
         let end_offset = offset.checked_add(length).ok_or(DiskError::FileCorrupt)?;
         self.blocking_queue
-            .run_cancellable(move |is_cancelled| {
+            .run_metadata_read_cancellable(move |is_cancelled| {
                 if is_cancelled() {
                     return Err(IoError::new(ErrorKind::Interrupted, "format bootstrap read cancelled"));
                 }
@@ -34759,34 +34759,38 @@ mod test {
         let max_active = Arc::new(AtomicUsize::new(0));
         let executed_cancelled = Arc::new(AtomicBool::new(false));
         let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let release_rx = Arc::new(ParkingLotMutex::new(release_rx));
+        let (release_tx, _) = tokio::sync::broadcast::channel::<()>(1);
 
-        let active_worker = Arc::clone(&active);
-        let max_active_worker = Arc::clone(&max_active);
-        let first_job = tokio::spawn({
+        let mut blocker_handles = Vec::with_capacity(os::MAX_METADATA_READ_WORKERS_PER_DISK);
+        for _ in 0..os::MAX_METADATA_READ_WORKERS_PER_DISK {
             let queue = Arc::clone(&disk.blocking_queue);
-            async move {
+            let active_worker = Arc::clone(&active);
+            let max_active_worker = Arc::clone(&max_active);
+            let entered_tx = entered_tx.clone();
+            let mut release_rx = release_tx.subscribe();
+            blocker_handles.push(tokio::spawn(async move {
                 queue
-                    .run_cancellable(move |_| {
+                    .run_metadata_read_cancellable(move |_| {
                         let cur = active_worker.fetch_add(1, Ordering::AcqRel) + 1;
                         max_active_worker.fetch_max(cur, Ordering::AcqRel);
                         let _ = entered_tx.send(());
-                        let _ = release_rx.lock().recv();
+                        let _ = release_rx.blocking_recv();
                         active_worker.fetch_sub(1, Ordering::AcqRel);
                         Ok(())
                     })
                     .await
-            }
-        });
+            }));
+        }
 
-        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
-            .await
-            .expect("initial worker should enter")
-            .expect("channel should stay open");
+        for _ in 0..os::MAX_METADATA_READ_WORKERS_PER_DISK {
+            tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+                .await
+                .expect("metadata read worker should enter")
+                .expect("channel should stay open");
+        }
 
-        // Poll both cancelled futures once inside an inner scope while the worker is
-        // blocked so they are enqueued and their receivers are dropped before release.
+        // Poll both cancelled futures once inside an inner scope while every metadata-read
+        // worker is blocked so they are enqueued and their receivers are dropped before release.
         let saw_cancelled = Arc::new(AtomicBool::new(false));
         {
             let mut cancelled_read =
@@ -34795,7 +34799,7 @@ mod test {
 
             let saw_cancelled_clone = Arc::clone(&saw_cancelled);
             let executed_cancelled_clone = Arc::clone(&executed_cancelled);
-            let mut cancelled_custom = std::pin::pin!(disk.blocking_queue.run_cancellable(move |is_cancelled| {
+            let mut cancelled_custom = std::pin::pin!(disk.blocking_queue.run_metadata_read_cancellable(move |is_cancelled| {
                 if is_cancelled() {
                     saw_cancelled_clone.store(true, Ordering::Release);
                 } else {
@@ -34808,13 +34812,13 @@ mod test {
 
         let mut panic_job = std::pin::pin!(
             disk.blocking_queue
-                .run_cancellable::<()>(|_| panic!("synthetic worker panic"))
+                .run_metadata_read_cancellable::<()>(|_| panic!("synthetic worker panic"))
         );
         assert!(futures::FutureExt::now_or_never(&mut panic_job).is_none());
 
         let active_trailing = Arc::clone(&active);
         let max_active_trailing = Arc::clone(&max_active);
-        let mut trailing_job = std::pin::pin!(disk.blocking_queue.run_cancellable(move |_| {
+        let mut trailing_job = std::pin::pin!(disk.blocking_queue.run_metadata_read_cancellable(move |_| {
             let cur = active_trailing.fetch_add(1, Ordering::AcqRel) + 1;
             max_active_trailing.fetch_max(cur, Ordering::AcqRel);
             active_trailing.fetch_sub(1, Ordering::AcqRel);
@@ -34822,8 +34826,10 @@ mod test {
         }));
         assert!(futures::FutureExt::now_or_never(&mut trailing_job).is_none());
 
-        release_tx.send(()).expect("release blocked worker");
-        first_job.await.expect("first job join").expect("first job ok");
+        let _ = release_tx.send(());
+        for handle in blocker_handles {
+            handle.await.expect("blocker job join").expect("blocker job ok");
+        }
         assert!(panic_job.await.is_err());
         tokio::time::timeout(Duration::from_secs(5), trailing_job)
             .await
@@ -34831,7 +34837,7 @@ mod test {
             .expect("trailing job ok");
         assert!(saw_cancelled.load(Ordering::Acquire), "queued job must observe cancellation");
         assert!(!executed_cancelled.load(Ordering::Acquire), "cancelled job must be skipped");
-        assert_eq!(max_active.load(Ordering::Acquire), 1);
+        assert_eq!(max_active.load(Ordering::Acquire), os::MAX_METADATA_READ_WORKERS_PER_DISK);
     }
 
     #[tokio::test]

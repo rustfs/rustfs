@@ -859,6 +859,45 @@ fn classify_transport_error(
     InternodeHttpErrorKind::Unknown
 }
 
+/// Classify transient Unix socket/resource exhaustion errors that surface as
+/// `io::ErrorKind::Other` into a retryable transport disruption rather than an
+/// opaque `Unknown` error.
+#[cfg(unix)]
+fn classify_unix_os_error(raw: i32) -> Option<InternodeHttpErrorKind> {
+    #[cfg(target_os = "linux")]
+    const ENOBUFS: i32 = 105;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    const ENOBUFS: i32 = 55;
+    const EMFILE: i32 = 24;
+    const ENFILE: i32 = 23;
+    const ENOMEM: i32 = 12;
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    if raw == ENOBUFS {
+        return Some(InternodeHttpErrorKind::ConnectionReset);
+    }
+
+    match raw {
+        EMFILE | ENFILE | ENOMEM => Some(InternodeHttpErrorKind::ConnectionReset),
+        _ => None,
+    }
+}
+
 /// Map typed I/O failures and HTTP EOFs from the error source chain.
 fn find_transport_error_kind_in_chain(
     err: &(dyn std::error::Error + 'static),
@@ -870,28 +909,41 @@ fn find_transport_error_kind_in_chain(
         let Some(current) = source else { break };
         if let Some(io_err) = current.downcast_ref::<io::Error>() {
             match io_err.kind() {
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::AddrNotAvailable => {
+                io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::AddrNotAvailable
+                | io::ErrorKind::AddrInUse
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkUnreachable => {
                     return Some(InternodeHttpErrorKind::ConnectionRefused);
                 }
                 io::ErrorKind::ConnectionReset
                 | io::ErrorKind::BrokenPipe
                 | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::NotConnected => {
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::WriteZero
+                | io::ErrorKind::WouldBlock
+                | io::ErrorKind::OutOfMemory => {
                     return Some(InternodeHttpErrorKind::ConnectionReset);
                 }
                 io::ErrorKind::TimedOut => return Some(InternodeHttpErrorKind::ConnectTimeout),
                 io::ErrorKind::UnexpectedEof => request_closed |= before_headers,
-                io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable => {
-                    return Some(InternodeHttpErrorKind::ConnectionRefused);
+                _ =>
+                {
+                    #[cfg(unix)]
+                    if let Some(kind) = io_err.raw_os_error().and_then(classify_unix_os_error) {
+                        return Some(kind);
+                    }
                 }
-                _ => {}
             }
         }
         if let Some(hyper_err) = current.downcast_ref::<hyper::Error>() {
             if hyper_err.is_body_write_aborted() {
                 return Some(InternodeHttpErrorKind::BodyStreamAborted);
             }
-            if hyper_err.is_incomplete_message() {
+            if hyper_err.is_timeout() {
+                return Some(InternodeHttpErrorKind::ConnectTimeout);
+            }
+            if hyper_err.is_incomplete_message() || hyper_err.is_shutdown() {
                 return Some(InternodeHttpErrorKind::ConnectionReset);
             }
             request_closed |= before_headers && (hyper_err.is_closed() || hyper_err.is_canceled());
@@ -903,6 +955,24 @@ fn find_transport_error_kind_in_chain(
             .or_else(|| current.source());
     }
     request_closed.then_some(InternodeHttpErrorKind::ConnectionReset)
+}
+
+/// Format only the inner source chain of a `reqwest::Error` (excluding the top-level
+/// wrapper that includes the request URL) for structured diagnostics when an
+/// internode transport failure falls through to `Unknown`.
+fn format_reqwest_source_chain(err: &reqwest::Error) -> String {
+    let mut parts = Vec::new();
+    let mut source = std::error::Error::source(err);
+    for _ in 0..16 {
+        let Some(current) = source else { break };
+        parts.push(format!("{current:?}"));
+        source = current.source();
+    }
+    if parts.is_empty() {
+        "<no source>".to_string()
+    } else {
+        parts.join(" -> ")
+    }
 }
 
 /// The SOLE remaining string heuristic, gated behind `is_connect`: reqwest and
@@ -1642,6 +1712,20 @@ impl HttpWriter {
                     record_internode_operation_duration(track_internode_metrics, internode_operation, request_started.elapsed());
                     record_internode_error(track_internode_metrics, internode_operation);
                     let classified = classify_reqwest_error(&e);
+                    if classified == InternodeHttpErrorKind::Unknown {
+                        warn!(
+                            operation = internode_operation.unwrap_or("unknown"),
+                            method = %method_clone,
+                            is_timeout = e.is_timeout(),
+                            is_connect = e.is_connect(),
+                            is_body = e.is_body(),
+                            is_request = e.is_request(),
+                            is_decode = e.is_decode(),
+                            is_status = e.is_status(),
+                            source_chain = %format_reqwest_source_chain(&e),
+                            "Unclassified internode HTTP request error"
+                        );
+                    }
                     record_internode_classified_error(track_internode_metrics, internode_operation, classified);
                     return Err(internode_reqwest_error(&method_clone, &url_clone, internode_operation, classified, e));
                 }
@@ -2430,6 +2514,56 @@ mod tests {
             classify_transport_error(&err, false, true, false),
             InternodeHttpErrorKind::ConnectionRefused
         );
+    }
+
+    #[test]
+    fn classify_transient_io_and_unix_resource_exhaustion_errors() {
+        for kind in [
+            io::ErrorKind::WriteZero,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::OutOfMemory,
+        ] {
+            let err = WrapperError::new("transport write failure", Some(io_source(kind)));
+            assert_eq!(
+                classify_transport_error(&err, false, false, false),
+                InternodeHttpErrorKind::ConnectionReset,
+                "{kind:?} must classify as retryable ConnectionReset"
+            );
+        }
+
+        let addr_in_use = WrapperError::new("local port exhausted", Some(io_source(io::ErrorKind::AddrInUse)));
+        assert_eq!(
+            classify_transport_error(&addr_in_use, false, false, false),
+            InternodeHttpErrorKind::ConnectionRefused
+        );
+
+        #[cfg(unix)]
+        {
+            #[cfg(target_os = "linux")]
+            let enobufs = 105;
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly",
+            ))]
+            let enobufs = 55;
+
+            for raw in [enobufs, 24, 23, 12] {
+                let err = WrapperError::new("unix socket exhaustion", Some(Box::new(io::Error::from_raw_os_error(raw))));
+                assert_eq!(
+                    classify_transport_error(&err, false, false, false),
+                    InternodeHttpErrorKind::ConnectionReset,
+                    "raw os error {raw} must classify as retryable ConnectionReset"
+                );
+            }
+
+            // Non-transport OS errors must remain Unknown so genuine bugs are not masked.
+            let perm = WrapperError::new("permission denied", Some(io_source(io::ErrorKind::PermissionDenied)));
+            assert_eq!(classify_transport_error(&perm, false, false, false), InternodeHttpErrorKind::Unknown);
+        }
     }
 
     #[test]
