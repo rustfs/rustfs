@@ -697,20 +697,24 @@ impl SetDisks {
         if !missing(&first).await? {
             return Ok(false);
         }
-        // Match heal's lock order: lifecycle, raw object, capacity, and transaction.
-        let namespace = self.new_ns_lock(bucket, object).await?;
-        let object_guard = namespace.get_read_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
-        let capacity_guard = if let Some(store) = capacity_store {
-            Some(
-                store
+        // Lock order matches delete recovery and multi-pool decommission:
+        // lifecycle, fixed/target raw object, decommission capacity, transaction, then inventory validation.
+        let (fixed_guard, object_guard, capacity_guard) = if let Some(store) = capacity_store {
+            Box::pin(async {
+                let (fixed_guard, target_guard) = store.acquire_external_read_namespace(bucket, object, self).await?;
+                let capacity_guard = store
                     .acquire_external_decommission_capacity_fence(
                         &[self.pool_index],
                         crate::core::pools::DecommissionCapacityAdmission::Heal,
                     )
-                    .await?,
-            )
+                    .await?;
+                crate::error::Result::Ok((Some(fixed_guard), target_guard, Some(capacity_guard)))
+            })
+            .await?
         } else {
-            None
+            let namespace = self.new_ns_lock(bucket, object).await?;
+            let object_guard = namespace.get_read_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
+            (None, Some(object_guard), None)
         };
         let transaction_guard = self.acquire_delete_transaction_lock(bucket, object).await?;
         let disks = self.get_disks_internal().await;
@@ -738,6 +742,9 @@ impl SetDisks {
         // Do not hold the registry read guard across RPC or disk I/O. A
         // topology writer may have replaced a member while the probe ran.
         let current = self.disks.read().await;
+        let namespace_alive = fixed_guard.as_ref().is_none_or(|guard| !guard.is_lock_lost())
+            && object_guard.as_ref().is_none_or(|guard| !guard.is_lock_lost())
+            && capacity_guard.as_ref().is_none_or(|guard| !guard.is_lock_lost());
         Ok(current.len() == disks.len()
             && current.iter().zip(&disks).all(|(current, probed)| {
                 current
@@ -745,8 +752,7 @@ impl SetDisks {
                     .zip(probed.as_ref())
                     .is_some_and(|(current, probed)| Arc::ptr_eq(current, probed))
             })
-            && !object_guard.is_lock_lost()
-            && !capacity_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
+            && namespace_alive
             && !transaction_guard.is_lock_lost())
     }
 

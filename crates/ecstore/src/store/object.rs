@@ -4088,6 +4088,32 @@ impl ECStore {
         Ok(fixed)
     }
 
+    /// Acquire the fixed namespace read lock before the target set read lock
+    /// when a multi-pool read-only probe must check decommission capacity afterward.
+    pub(crate) async fn acquire_external_read_namespace(
+        &self,
+        bucket: &str,
+        object: &str,
+        target: &crate::set_disk::SetDisks,
+    ) -> Result<(ObjectLockDiagGuard, Option<rustfs_lock::NamespaceLockGuard>)> {
+        let mut opts = ObjectOptions::default();
+        let fixed = self
+            .acquire_object_read_lock_if_needed("mrf_absence_probe", bucket, object, &mut opts)
+            .await?
+            .ok_or_else(|| Error::other("MRF absence probe failed to acquire its fixed namespace lock"))?;
+        let target_guard = if self.pools[0].disk_set[0].shares_namespace_lock_domain(target).await {
+            None
+        } else {
+            let lock = target.new_ns_lock(bucket, object).await?;
+            let guard = lock
+                .get_read_lock(get_lock_acquire_timeout())
+                .await
+                .map_err(|err| Self::map_namespace_lock_error(bucket, object, "read", err))?;
+            Some(guard)
+        };
+        Ok((fixed, target_guard))
+    }
+
     pub(crate) async fn acquire_decommission_object_mutation_fence(
         &self,
         bucket: &str,

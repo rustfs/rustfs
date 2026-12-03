@@ -2819,7 +2819,7 @@ impl SetDisks {
                         };
                         Ok(Some((file_info, object)))
                     })();
-                    let (file_info, object) = match decoded {
+                    let (mut file_info, object) = match decoded {
                         Ok(Some(decoded)) => decoded,
                         Ok(None) => return Ok(None),
                         // Deterministic damage (undecodable metadata that still
@@ -2856,7 +2856,11 @@ impl SetDisks {
                         object,
                         upload_id: runtime_sources::deployment_upload_id(raw_upload_id),
                         initiated,
-                        ..Default::default()
+                        user_defined: file_info
+                            .metadata
+                            .remove_entry(metadata_keys::STORAGE_CLASS)
+                            .into_iter()
+                            .collect(),
                     }))
                 }
             })

@@ -22,8 +22,8 @@ use crate::backends::vault_credentials::{
 use crate::backends::{
     BackendCapabilities, ExpiredKeyRemoval, KmsBackend, ListedKeyFailure, StateGatedOperation, UnreadableKeys,
     classify_listed_key_failure, destruction_requires_pending_deletion, empty_key_page, ensure_key_state_permits,
-    ensure_rewrap_context_matches, ensure_tag_keys_are_mutable, list_keys_page_size, paginate_keys, started_at_the_first_key,
-    validate_key_id_segment,
+    ensure_rewrap_context_matches, ensure_tag_keys_are_mutable, filter_key_directory_entries, list_keys_page_size, paginate_keys,
+    started_at_the_first_key, validate_key_id_segment,
 };
 use crate::config::{KmsConfig, VaultTransitConfig};
 use crate::encryption::{DataKeyEnvelope, generate_key_material};
@@ -1418,7 +1418,7 @@ impl VaultTransitKmsClient {
             .run("vault_transit_list_keys", OpClass::ReadIdempotent, move || async move {
                 let vault = self.vault().map_err(AttemptError::fatal)?;
                 match key::list(&vault.client, &self.config.mount_path).await {
-                    Ok(response) => Ok(response.keys),
+                    Ok(response) => Ok(filter_key_directory_entries(response.keys)),
                     // An empty transit engine answers LIST with a bare 404;
                     // that is an empty listing, not a backend failure.
                     Err(error) if is_empty_transit_list(&error) => Ok(Vec::new()),
@@ -2414,6 +2414,43 @@ mod tests {
         assert!(response.keys.is_empty(), "got {:?}", response.keys);
         assert!(!response.truncated, "an empty listing has nothing left to page through");
         assert_eq!(response.next_marker, None);
+    }
+
+    /// Regression test for rustfs/rustfs#9846.
+    ///
+    /// Once BYOK key import is used on a Transit mount, Vault/OpenBao includes
+    /// the directory entry `"import/"` in `LIST /v1/transit/keys`. It is not a
+    /// key ID and must be filtered out before `key_info()` validates key names.
+    #[tokio::test]
+    async fn list_keys_ignores_byok_import_directory_entry() {
+        let metadata = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
+        let (vault, client) = scripted_client(vec![
+            ScriptedResponse::ok(serde_json::json!({
+                "keys": ["import/", "my-key"]
+            })),
+            ScriptedResponse::ok(transit_key_read_data("my-key")),
+            ScriptedResponse::ok(metadata_read_data(&metadata)),
+        ])
+        .await;
+
+        let response = client
+            .list_keys(&ListKeysRequest::default(), None)
+            .await
+            .expect("directory entries like import/ must be ignored when listing transit keys");
+        assert_eq!(response.keys.len(), 1);
+        assert_eq!(response.keys[0].key_id, "my-key");
+        assert!(response.unreadable_key_ids.is_empty());
+        assert!(!response.truncated);
+
+        let requests = vault.requests();
+        assert_eq!(
+            requests,
+            vec![
+                "LIST /v1/transit/keys".to_string(),
+                "GET /v1/transit/keys/my-key".to_string(),
+                "GET /v1/secret/data/rustfs/kms/transit-metadata/my-key".to_string(),
+            ]
+        );
     }
 
     fn test_vault_transit_config() -> VaultTransitConfig {
