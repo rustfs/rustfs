@@ -807,7 +807,7 @@ fn publish_heal_queue_length(queue: &PriorityHealQueue) {
     crate::set_heal_queue_length(queue.len());
 }
 
-fn active_heal_for_dedup_key(active_heals: &HashMap<String, Arc<HealTask>>, key: &str) -> Option<(String, HealType)> {
+fn active_heal_for_dedup_key(active_heals: &HashMap<String, Arc<HealTask>>, key: &str) -> Option<String> {
     active_heals
         .iter()
         .find(|(_, task)| {
@@ -818,7 +818,7 @@ fn active_heal_for_dedup_key(active_heals: &HashMap<String, Arc<HealTask>>, key:
                 task.expected_mrf_bucket_incarnation_id,
             ) == key
         })
-        .map(|(task_id, task)| (task_id.clone(), task.heal_type.clone()))
+        .map(|(task_id, _)| task_id.clone())
 }
 
 fn request_matches_task(request: &HealRequest, task: &HealTask) -> bool {
@@ -844,11 +844,11 @@ fn request_matches_request(request: &HealRequest, existing: &HealRequest) -> boo
         && request.heal_endpoints == existing.heal_endpoints
 }
 
-fn retrying_heal_for_dedup_key(retrying_heals: &HashMap<String, RetryingHeal>, key: &str) -> Option<(String, HealType)> {
+fn retrying_heal_for_dedup_key(retrying_heals: &HashMap<String, RetryingHeal>, key: &str) -> Option<String> {
     retrying_heals
         .iter()
         .find(|(_, retrying)| PriorityHealQueue::make_dedup_key(&retrying.request) == key)
-        .map(|(task_id, retrying)| (task_id.clone(), retrying.request.heal_type.clone()))
+        .map(|(task_id, _)| task_id.clone())
 }
 
 fn completed_status_is_retrying(status: &HealTaskStatus) -> bool {
@@ -2510,7 +2510,8 @@ impl HealManager {
         }
 
         let rejection = if source == HealRequestSource::Admin {
-            let live_owners = active_heals
+            let mut live_ids = (!durable_owners.is_empty()).then(HashSet::new);
+            let live_rejection = active_heals
                 .values()
                 .map(|task| (task.id.as_str(), &task.heal_type, &task.options, task.source))
                 .chain(
@@ -2519,36 +2520,33 @@ impl HealManager {
                         .chain(retrying_heals.values().map(|retrying| &retrying.request))
                         .map(|owner| (owner.id.as_str(), &owner.heal_type, &owner.options, owner.source)),
                 )
-                .collect::<Vec<_>>();
-            let live_ids = live_owners.iter().map(|(id, _, _, _)| *id).collect::<HashSet<_>>();
-            live_owners
-                .iter()
                 .filter_map(|(id, heal_type, options, owner_source)| {
-                    admin_overlap_rejection(&request, heal_type, options, *owner_source, config.overlap_policy)
-                        .map(|reason| (reason, *id))
+                    if let Some(ids) = &mut live_ids {
+                        ids.insert(id);
+                    }
+                    admin_overlap_rejection(&request, heal_type, options, owner_source, config.overlap_policy)
+                        .map(|reason| (reason, id))
                 })
-                .chain(
-                    durable_owners
-                        .iter()
-                        .filter(|owner| !live_ids.contains(owner.id.as_str()))
-                        .filter_map(|owner| {
-                            // A persisted-only task still owns its scope, but cannot serve
-                            // a merged runtime receipt until recovery has restored it.
-                            admin_overlap_rejection(
-                                &request,
-                                &owner.heal_type,
-                                &owner.options,
-                                owner.source,
-                                HealOverlapPolicy::MinioError,
-                            )
-                            .map(|reason| (reason, owner.id.as_str()))
-                        }),
-                )
-                .min_by(|(left_reason, left_id), (right_reason, right_id)| {
-                    (*left_reason != HealAdmissionDropReason::AlreadyRunning)
-                        .cmp(&(*right_reason != HealAdmissionDropReason::AlreadyRunning))
-                        .then_with(|| left_id.cmp(right_id))
-                })
+                .min_by_key(|&(reason, id)| (reason != HealAdmissionDropReason::AlreadyRunning, id));
+            let durable_rejections = durable_owners
+                .iter()
+                .filter(|owner| !live_ids.as_ref().is_some_and(|ids| ids.contains(owner.id.as_str())))
+                .filter_map(|owner| {
+                    // A persisted-only task still owns its scope, but cannot serve
+                    // a merged runtime receipt until recovery has restored it.
+                    admin_overlap_rejection(
+                        &request,
+                        &owner.heal_type,
+                        &owner.options,
+                        owner.source,
+                        HealOverlapPolicy::MinioError,
+                    )
+                    .map(|reason| (reason, owner.id.as_str()))
+                });
+            live_rejection
+                .into_iter()
+                .chain(durable_rejections)
+                .min_by_key(|&(reason, id)| (reason != HealAdmissionDropReason::AlreadyRunning, id))
                 .map(|(reason, id)| (reason, id.to_string()))
         } else {
             None
@@ -2556,13 +2554,13 @@ impl HealManager {
 
         let duplicate = (!request.force_start && rejection.is_none()).then(|| {
             active_heal_for_dedup_key(&active_heals, &dedup_key)
-                .map(|(task_id, _)| (task_id, "active"))
+                .map(|task_id| (task_id, "active"))
                 .or_else(|| {
                     queue
                         .queued_request_id_for_dedup_key(&dedup_key)
                         .map(|queued_id| (queued_id.to_string(), "queued"))
                 })
-                .or_else(|| retrying_heal_for_dedup_key(&retrying_heals, &dedup_key).map(|(task_id, _)| (task_id, "retrying")))
+                .or_else(|| retrying_heal_for_dedup_key(&retrying_heals, &dedup_key).map(|task_id| (task_id, "retrying")))
         });
         if let Some((merged_task_id, duplicate_state)) = duplicate.flatten() {
             // HS-06: under the minio_error overlap policy an exact duplicate
@@ -2578,6 +2576,32 @@ impl HealManager {
             } else {
                 Self::duplicate_admission_for_request(&request, &config)
             };
+            if matches!(admission, HealAdmissionResult::Merged)
+                && source == HealRequestSource::Admin
+                && matches!(&request.heal_type, HealType::Bucket { .. })
+            {
+                let covers_request = |source, incarnation, options| {
+                    source == HealRequestSource::Admin
+                        && incarnation == request.bucket_incarnation_id
+                        && admin_heal_options_compatible(&request.options, options)
+                };
+                let covered = match duplicate_state {
+                    "active" => active_heals.get(&merged_task_id).is_some_and(|task| {
+                        covers_request(task.source, task.bucket_incarnation_id, &task.options) && task.request_bucket_rescan()
+                    }),
+                    "queued" => queue
+                        .requests()
+                        .find(|owner| owner.id == merged_task_id)
+                        .is_some_and(|owner| covers_request(owner.source, owner.bucket_incarnation_id, &owner.options)),
+                    _ => retrying_heals.get(&merged_task_id).is_some_and(|retry| {
+                        let owner = &retry.request;
+                        covers_request(owner.source, owner.bucket_incarnation_id, &owner.options)
+                    }),
+                };
+                if !covered {
+                    admission = HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning);
+                }
+            }
             if matches!(admission, HealAdmissionResult::Merged)
                 && request.source == HealRequestSource::AutoHeal
                 && !request.heal_endpoints.is_empty()

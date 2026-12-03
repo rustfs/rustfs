@@ -369,12 +369,34 @@ static SCANNER_CYCLE_RECOVERY_STATUS_VERSION: AtomicU64 = AtomicU64::new(0);
 // floor load), so `first_detected_at_unix_secs` and the daily budget window
 // describe the whole fault rather than the last attempt.
 static SCANNER_CYCLE_RECOVERY_WINDOW_STARTED_AT: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_SCANNER_LEADER_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Publishes the durably claimed epoch for the lifetime of a local leader iteration.
+pub(super) struct ActiveScannerLeaderEpoch(u64);
+
+impl ActiveScannerLeaderEpoch {
+    pub(super) fn publish(epoch: u64) -> Self {
+        ACTIVE_SCANNER_LEADER_EPOCH.store(epoch, Ordering::Relaxed);
+        Self(epoch)
+    }
+}
+
+impl Drop for ActiveScannerLeaderEpoch {
+    fn drop(&mut self) {
+        let _ = ACTIVE_SCANNER_LEADER_EPOCH.compare_exchange(self.0, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
 
 pub fn scanner_cycle_recovery_status() -> ScannerCycleRecoveryStatus {
-    SCANNER_CYCLE_RECOVERY_STATUS
+    let mut status = SCANNER_CYCLE_RECOVERY_STATUS
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+        .clone();
+    if status.state == "healthy" {
+        let epoch = ACTIVE_SCANNER_LEADER_EPOCH.load(Ordering::Relaxed);
+        status.leader_epoch = (epoch != 0).then_some(epoch);
+    }
+    status
 }
 
 fn set_scanner_cycle_recovery_status(status: ScannerCycleRecoveryStatus) {

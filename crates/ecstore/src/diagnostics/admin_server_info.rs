@@ -414,7 +414,7 @@ fn is_online_drive_state(state: &str) -> bool {
 /// out of the `offline` bucket means a transient probe miss no longer inflates
 /// the offline count for a healthy member, while `online + offline + unknown`
 /// still sums to the pool's total drive count (rustfs/backlog#1049).
-fn get_online_offline_disks_stats(disks_info: &[Disk]) -> (BackendDisks, BackendDisks, BackendDisks) {
+pub fn get_online_offline_disks_stats(disks_info: &[Disk]) -> (BackendDisks, BackendDisks, BackendDisks) {
     let mut online_disks: HashMap<String, usize> = HashMap::new();
     let mut offline_disks: HashMap<String, usize> = HashMap::new();
     let mut unknown_disks: HashMap<String, usize> = HashMap::new();

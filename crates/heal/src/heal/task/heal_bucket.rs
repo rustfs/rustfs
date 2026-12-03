@@ -142,6 +142,39 @@ fn unavailable_recreate_error(result: &HealResultItem, opts: &HealOpts) -> Optio
 }
 
 impl HealTask {
+    pub(in crate::heal) fn request_bucket_rescan(&self) -> bool {
+        let Some(bucket_heal_pass) = &self.bucket_heal_pass else {
+            return false;
+        };
+        let mut pass = bucket_heal_pass.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *pass == super::BucketHealPass::Closed || self.cancel_token.is_cancelled() {
+            return false;
+        }
+        if *pass == super::BucketHealPass::Running {
+            *pass = super::BucketHealPass::RescanRequested;
+        }
+        true
+    }
+
+    pub(super) async fn heal_bucket_with_rescans(&self, bucket: &str) -> Result<()> {
+        let Some(bucket_heal_pass) = &self.bucket_heal_pass else {
+            return self.heal_bucket(bucket).await;
+        };
+        loop {
+            *bucket_heal_pass.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = super::BucketHealPass::Running;
+            let result = self.heal_bucket(bucket).await;
+            let mut pass = bucket_heal_pass.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if result.is_ok() && *pass == super::BucketHealPass::RescanRequested {
+                *pass = super::BucketHealPass::Pending;
+            } else {
+                // Admit a follow-up under the same lock that closes the last pass.
+                // A merged request must never race a successful terminal result.
+                *pass = super::BucketHealPass::Closed;
+                return result;
+            }
+        }
+    }
+
     async fn recover_bucket_delete_transactions(&self, bucket: &str, opts: &HealOpts) -> Result<bool> {
         if let Some(result) = self
             .await_with_control(

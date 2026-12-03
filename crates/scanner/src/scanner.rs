@@ -3523,6 +3523,11 @@ where
         finish_scanner_leader_iteration(true, "lost", String::new()).await;
         return Ok(());
     }
+    if ctx.is_cancelled() {
+        global_metrics().set_cycle(None).await;
+        finish_scanner_leader_iteration(false, "stopped", String::new()).await;
+        return Ok(());
+    }
     if !leadership_claimed {
         let observation = current_scanner_pause_backlog_observation(&storeapi).await;
         pause_backlog.observe(observation).await;
@@ -3550,6 +3555,7 @@ where
         finish_scanner_leader_iteration(false, "epoch_claim_failed", "leadership epoch claim failed".to_string()).await;
         return Ok(());
     }
+    let _published_leader_epoch = ActiveScannerLeaderEpoch::publish(leader_epoch);
     let service_cohort = previous
         .filter(|previous| previous.matches_claim(&previous_revision, leader_epoch))
         .map(|previous| previous.cohort)

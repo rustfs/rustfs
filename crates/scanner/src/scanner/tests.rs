@@ -380,6 +380,47 @@ async fn restarted_main_loop_completes_durable_pause_backlog_catch_up() {
 
 #[tokio::test]
 #[serial]
+async fn running_main_loop_reports_claimed_epoch_across_restart() {
+    let (_temp_dir, store) = setup_scanner_cycle_store().await;
+    let mut previous_epoch = 0;
+    let mut previous_cycle = 0;
+    for _ in 0..2 {
+        let ctx = CancellationToken::new();
+        let ready = ScannerRuntimeObservedProbe::install(&store, false);
+        let task = tokio::spawn(run_data_scanner(ctx.clone(), store.clone()));
+        let (epoch, cycle) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                ready.wait().await;
+                if let Ok((epoch, cycle)) = read_scanner_status_fence(store.clone()).await
+                    && epoch > previous_epoch
+                    && cycle.next > previous_cycle
+                {
+                    break (epoch, cycle.next);
+                }
+            }
+        })
+        .await
+        .expect("each scanner leadership claim must advance a persisted cycle");
+        let status = scanner_cycle_recovery_status();
+
+        ctx.cancel();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("scanner must stop after cancellation")
+            .expect("scanner task must not panic")
+            .expect("scanner must exit cleanly");
+        drop(ready);
+
+        assert_eq!(status.state, "healthy");
+        assert_eq!(status.leader_epoch, Some(epoch));
+        assert_eq!(scanner_cycle_recovery_status().leader_epoch, None);
+        previous_epoch = epoch;
+        previous_cycle = cycle;
+    }
+}
+
+#[tokio::test]
+#[serial]
 async fn running_main_loop_starts_next_cycle_despite_maintenance_config_churn() {
     temp_env::async_with_vars([(ENV_SCANNER_CYCLE, Some("2")), (ENV_SCANNER_START_DELAY_SECS, Some("0"))], async {
         crate::runtime_config::refresh_scanner_runtime_config_for_tests();
