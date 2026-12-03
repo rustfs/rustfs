@@ -100,7 +100,7 @@ use std::io::Cursor;
 use std::io::Write;
 use std::mem;
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, ReadBuf};
 use tracing::error;
@@ -174,6 +174,8 @@ pin_project! {
         content_sha256: Option<String>,
         content_sha256_hasher: Option<Sha256Hasher>,
         checksum_on_finish: bool,
+        // Only allocated for a calculated plaintext digest that must cross a stream transformation.
+        transformed_checksum: Option<Arc<OnceLock<Checksum>>>,
         pub encrypted_etag: bool,
 
         // Read only at EOF; see the timing contract in `crate::trailer`.
@@ -224,6 +226,7 @@ impl HashReader {
             content_sha256: sha256hex,
             content_sha256_hasher,
             checksum_on_finish: false,
+            transformed_checksum: None,
             encrypted_etag: false,
             trailer: None,
         })
@@ -283,6 +286,7 @@ impl HashReader {
             content_sha256: sha256hex,
             content_sha256_hasher,
             checksum_on_finish: false,
+            transformed_checksum: None,
             encrypted_etag: false,
             trailer: None,
         })
@@ -353,6 +357,7 @@ impl HashReader {
                 content_hash,
                 content_hasher,
                 checksum_on_finish: false,
+                transformed_checksum: None,
                 encrypted_etag: false,
                 trailer: existing_hash_reader.get_trailer().cloned(),
             })
@@ -383,6 +388,7 @@ impl HashReader {
                 content_sha256: sha256hex,
                 content_sha256_hasher,
                 checksum_on_finish: false,
+                transformed_checksum: None,
                 encrypted_etag: false,
                 trailer: None,
             })
@@ -487,15 +493,37 @@ impl HashReader {
         Ok(())
     }
 
-    pub fn checksum(&self) -> Option<Checksum> {
-        if self
-            .content_hash
-            .as_ref()
-            .is_none_or(|v| !v.checksum_type.is_set() || !v.valid())
+    /// Keep the plaintext checksum accessible on the outer reader while a transformation
+    /// consumes the inner reader. Only the plaintext reader verifies or hashes the body.
+    pub fn wrap_preserving_checksum(mut self, wrap: impl FnOnce(Self) -> std::io::Result<Self>) -> std::io::Result<Self> {
+        let checksum = self.content_hash.clone();
+        let trailer = self.trailer.clone();
+        if self.content_hasher.is_some()
+            && checksum
+                .as_ref()
+                .is_some_and(|c| !c.checksum_type.trailing() && c.encoded.is_empty())
         {
-            return None;
+            self.transformed_checksum.get_or_insert_with(Default::default);
         }
-        self.content_hash.clone()
+        let calculated = self.transformed_checksum.clone();
+        let mut outer = wrap(self)?;
+        outer.add_non_trailing_checksum(checksum, true)?;
+        outer.trailer = trailer;
+        outer.transformed_checksum = calculated;
+        Ok(outer)
+    }
+
+    fn resolved_checksum(&self) -> Option<&Checksum> {
+        self.transformed_checksum
+            .as_ref()
+            .and_then(|shared| shared.get())
+            .or(self.content_hash.as_ref())
+    }
+
+    pub fn checksum(&self) -> Option<Checksum> {
+        self.resolved_checksum()
+            .filter(|v| v.checksum_type.is_set() && v.valid())
+            .cloned()
     }
     pub fn content_crc_type(&self) -> Option<ChecksumType> {
         self.content_hash.as_ref().map(|v| v.checksum_type)
@@ -503,7 +531,7 @@ impl HashReader {
 
     pub fn content_crc(&self) -> HashMap<String, String> {
         let mut map = HashMap::new();
-        if let Some(checksum) = self.content_hash.as_ref() {
+        if let Some(checksum) = self.resolved_checksum() {
             if !checksum.valid() || checksum.checksum_type.is(ChecksumType::NONE) {
                 return map;
             }
@@ -658,6 +686,9 @@ impl AsyncRead for HashReader {
                         {
                             expected_content_hash.raw = content_hash;
                             expected_content_hash.encoded = base64_simd::STANDARD.encode_to_string(&expected_content_hash.raw);
+                            if let Some(shared) = this.transformed_checksum {
+                                let _ = shared.set(expected_content_hash.clone());
+                            }
                         } else if content_hash != expected_content_hash.raw {
                             let expected_hex = hex_simd::encode_to_string(&expected_content_hash.raw, hex_simd::AsciiCase::Lower);
                             let actual_hex = hex_simd::encode_to_string(content_hash, hex_simd::AsciiCase::Lower);

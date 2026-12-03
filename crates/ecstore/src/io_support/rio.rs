@@ -168,12 +168,14 @@ impl WritePlan {
     }
 
     pub fn apply(self, mut reader: HashReader, actual_size: i64) -> std::io::Result<HashReader> {
-        // Transformations create new HashReaders around the plaintext reader. Keep
-        // the request checksum metadata on the final reader for multipart/single
-        // PUT persistence, but leave verification to the plaintext reader.
-        let checksum = reader.content_hash().clone();
-        let trailer = reader.get_trailer().cloned();
+        if self.is_passthrough() {
+            reader.encrypted_etag = false;
+            return Ok(reader);
+        }
+        reader.wrap_preserving_checksum(|reader| self.apply_transforms(reader, actual_size))
+    }
 
+    fn apply_transforms(self, mut reader: HashReader, actual_size: i64) -> std::io::Result<HashReader> {
         let delegate_inner_etag = self.compression.is_none() && reader.is_etag_reader();
         let encrypted = self.encryption.is_some();
         let s3_content_etag = self.encryption.is_some_and(|enc| enc.s3_content_etag);
@@ -218,13 +220,7 @@ impl WritePlan {
             reader = encryption.encrypt(protected_reader, actual_size)?;
         }
 
-        // `ignore_value` deliberately avoids a second hasher over compressed or
-        // encrypted bytes. The inner reader still validates the plaintext request
-        // checksum while this outer reader exposes the request checksum context.
         reader.encrypted_etag = encrypted && !s3_content_etag;
-        reader.add_non_trailing_checksum(checksum, true)?;
-        reader.set_trailer(trailer);
-
         Ok(reader)
     }
 }
@@ -237,6 +233,28 @@ mod tests {
     use rustfs_utils::CompressionAlgorithm;
     use std::io::Cursor;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn inherited_part_checksum_tracks_plaintext_through_each_write_plan() {
+        let data = b"part one payload";
+        let size = i64::try_from(data.len()).expect("part size");
+        let compression = CompressionAlgorithm::default();
+        let encryption = WriteEncryption::multipart_object_key([1; 32], 1).for_sse_type(SSEType::SseS3);
+        for plan in [
+            WritePlan::new(),
+            WritePlan::new().with_compression(compression),
+            WritePlan::new().with_encryption(encryption),
+            WritePlan::new().with_compression(compression).with_encryption(encryption),
+        ] {
+            let mut source = HashReader::from_stream(Cursor::new(data), size, size, None, None, false).expect("part reader");
+            source.add_calculated_checksum(ChecksumType::CRC32).expect("session CRC32");
+            let mut reader = plan.apply(source, size).expect("apply write plan");
+            assert_eq!(reader.content_crc_type(), Some(ChecksumType::CRC32));
+            assert!(reader.checksum().is_none());
+            reader.read_to_end(&mut Vec::new()).await.expect("drain stored part");
+            assert_eq!(reader.content_crc().get("CRC32").map(String::as_str), Some("naWZrg=="));
+        }
+    }
 
     #[tokio::test]
     async fn sse_s3_content_etag_hashes_plaintext_before_compression_and_encryption() {
