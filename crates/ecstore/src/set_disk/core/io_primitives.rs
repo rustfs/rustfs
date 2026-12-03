@@ -11006,38 +11006,52 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn metadata_slowtail_fault_delays_early_stop_metadata_task() {
         const DISKS: usize = 4;
+        const SLOWTAIL_DELAY: Duration = Duration::from_millis(150);
         let bucket = "metadata-slowtail-early-stop-bucket";
         let object = "objects/metadata-slowtail-early-stop-object";
         let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
         install_metadata_fanout_fileinfo(&disks, bucket, object, None).await;
+        let delay_ms = SLOWTAIL_DELAY.as_millis().to_string();
 
         temp_env::async_with_vars(
             [
+                (ENV_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE, Some("false")),
                 (ENV_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE, Some("true")),
                 (ENV_RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE, Some("true")),
                 (ENV_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT, Some("false")),
-                (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_DELAY_MS, Some("150")),
+                (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_DELAY_MS, Some(delay_ms.as_str())),
                 (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_DISKS, Some("3")),
                 (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_BUCKET, Some(bucket)),
                 (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_OBJECT_PREFIX, Some("objects/")),
             ],
             async {
-                let mut read_with_data = Box::pin(SetDisks::read_all_fileinfo_observed(
-                    &disks, bucket, bucket, object, "", true, false, false, true, 2,
-                ));
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(40), &mut read_with_data)
+                let slow_fault = rename_fanout_barrier::arm(object, 3, rename_fanout_barrier::PHASE_METADATA_SLOWTAIL_FAULT);
+                let calls = disk_call_counters::observe(object);
+                let tracker = rename_fanout_barrier::observe_tasks(object);
+                let disks_for_read = disks.clone();
+                // Zero default parity requires every response. Isolate the fault
+                // hook from the EC2 post-quorum straggler grace policy.
+                let mut read_with_data = tokio::spawn(async move {
+                    SetDisks::read_all_fileinfo_observed(&disks_for_read, bucket, bucket, object, "", true, false, false, true, 0)
                         .await
-                        .is_err(),
-                    "early-stop metadata fanout must still wait for the injected slow response after fallback to full wait"
-                );
-                let (parts_metadata, errs, diagnostics) = tokio::time::timeout(Duration::from_secs(2), read_with_data)
+                });
+                tokio::time::timeout(BARRIER_PAUSE_GUARD, slow_fault.wait_until_paused())
+                    .await
+                    .expect("slow metadata task should reach the injected fault");
+                assert!(!read_with_data.is_finished(), "the required slow response must still be pending");
+                assert_eq!(calls.for_disk(disk_call_counters::KIND_METADATA_SLOWTAIL_FAULT, 3), 1);
+                let released_at = std::time::Instant::now();
+                slow_fault.release();
+                let (parts_metadata, errs, diagnostics) = tokio::time::timeout(Duration::from_secs(2), &mut read_with_data)
                     .await
                     .expect("injected early-stop slowtail should eventually complete")
+                    .expect("early-stop metadata task should join")
                     .expect("early-stop metadata fanout should resolve");
+                assert!(released_at.elapsed() >= SLOWTAIL_DELAY, "the configured fault delay must be honored");
                 assert_eq!(parts_metadata.iter().filter(|fi| fi.name == object).count(), DISKS);
                 assert!(errs.iter().all(Option::is_none));
                 assert_eq!(diagnostics.total_responses(), DISKS);
+                assert_eq!(tracker.running(), 0, "all metadata tasks should be drained");
             },
         )
         .await;
