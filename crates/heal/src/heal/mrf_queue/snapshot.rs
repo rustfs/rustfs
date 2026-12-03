@@ -126,6 +126,16 @@ impl Manifest {
             payload_digest: bytes[41..73].try_into().map_err(|_| SnapshotError::Corrupt)?,
         })
     }
+
+    fn validate_payload(&self, payload: &[u8]) -> Result<(), SnapshotError> {
+        if payload.len() != self.payload_len || <[u8; 32]>::from(Sha256::digest(payload)) != self.payload_digest {
+            return Err(SnapshotError::Corrupt);
+        }
+        if !journal_is_complete(payload) {
+            return Err(SnapshotError::Corrupt);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -140,6 +150,15 @@ struct SnapshotReadStats {
     file_reads: usize,
     bytes_read: usize,
     peak_file_bytes: usize,
+}
+
+impl SnapshotReadStats {
+    fn record_file(&mut self, len: usize) -> Result<(), SnapshotError> {
+        self.file_reads += 1;
+        self.bytes_read = self.bytes_read.checked_add(len).ok_or(SnapshotError::TooLarge)?;
+        self.peak_file_bytes = self.peak_file_bytes.max(len);
+        Ok(())
+    }
 }
 
 impl CommittedSnapshot {
@@ -164,18 +183,13 @@ impl CommittedSnapshot {
         &self.payload
     }
 
+    #[cfg(test)]
     fn decode(slot: usize, manifest: &[u8], payload: Vec<u8>, limit: usize) -> Result<Self, SnapshotError> {
         Self::from_manifest(slot, Manifest::decode(manifest, limit)?, payload)
     }
 
     fn from_manifest(slot: usize, manifest: Manifest, payload: Vec<u8>) -> Result<Self, SnapshotError> {
-        let checksum: [u8; 32] = Sha256::digest(&payload).into();
-        if payload.len() != manifest.payload_len || checksum != manifest.payload_digest {
-            return Err(SnapshotError::Corrupt);
-        }
-        if !journal_is_complete(&payload) {
-            return Err(SnapshotError::Corrupt);
-        }
+        manifest.validate_payload(&payload)?;
         Ok(Self { manifest, payload, slot })
     }
 }
@@ -234,9 +248,7 @@ async fn read_bounded_with_stats(
         return Err(SnapshotError::TooLarge);
     }
     if let Some(stats) = stats.as_mut() {
-        stats.file_reads += 1;
-        stats.bytes_read = stats.bytes_read.checked_add(bytes.len()).ok_or(SnapshotError::TooLarge)?;
-        stats.peak_file_bytes = stats.peak_file_bytes.max(bytes.len());
+        stats.record_file(bytes.len())?;
     }
     Ok(Some(bytes))
 }
@@ -268,13 +280,27 @@ async fn read_committed_with_stats(
     let mut selected = None;
     let mut damaged = None;
     let mut identities = HashMap::new();
-    for disk in disks {
-        for (slot, (manifest_path, payload_path)) in MANIFEST_PATHS.into_iter().zip(PAYLOAD_PATHS).enumerate() {
+    // Overlap the small manifest reads across disks, retaining disk/slot order for
+    // deterministic selection. A payload is loaded only when its manifest
+    // has no already verified identical replica.
+    let manifests = journal_disk_io((0..disks.len()).map(|index| async move {
+        let disk = &disks[index];
+        let [first, second] = MANIFEST_PATHS;
+        [
+            read_bounded(disk, first, MANIFEST_LEN).await,
+            read_bounded(disk, second, MANIFEST_LEN).await,
+        ]
+    }))
+    .await;
+    for (disk, manifests) in disks.iter().zip(manifests) {
+        for (slot, manifest) in manifests.into_iter().enumerate() {
             let candidate = async {
-                let Some(manifest) = read_bounded_with_stats(disk, manifest_path, MANIFEST_LEN, stats.as_deref_mut()).await?
-                else {
+                let Some(manifest) = manifest? else {
                     return Ok(None);
                 };
+                if let Some(stats) = stats.as_deref_mut() {
+                    stats.record_file(manifest.len())?;
+                }
                 let header = Manifest::decode(&manifest, limit)?;
                 // A verified replica already supplies the exact payload named by
                 // this manifest. Still inspect every manifest for newer commits,
@@ -282,7 +308,7 @@ async fn read_committed_with_stats(
                 if identities.get(&header.sequence) == Some(&header) {
                     return Ok(None);
                 }
-                let payload = read_bounded_with_stats(disk, payload_path, header.payload_len, stats.as_deref_mut())
+                let payload = read_bounded_with_stats(disk, PAYLOAD_PATHS[slot], header.payload_len, stats.as_deref_mut())
                     .await?
                     .ok_or(SnapshotError::Corrupt)?;
                 CommittedSnapshot::from_manifest(slot, header, payload).map(Some)
@@ -542,7 +568,7 @@ pub async fn read_committed_companion(
                     continue;
                 }
             };
-            if CommittedSnapshot::decode(slot, &manifest_bytes, payload, checkpoint_limit).is_ok() {
+            if manifest.validate_payload(&payload).is_ok() {
                 checkpoint_slot = Some(slot);
                 break;
             }
@@ -606,11 +632,10 @@ pub async fn reclaim_committed_snapshot_predecessor(
         let Some(payload_bytes) = read_bounded(disk, PAYLOAD_PATHS[reclaimed_slot], manifest.payload_len).await? else {
             continue;
         };
-        if CommittedSnapshot::decode(reclaimed_slot, &manifest_bytes, payload_bytes.clone(), limit).is_err() {
+        if manifest.validate_payload(&payload_bytes).is_err() {
             continue;
         }
-        match cas_delete_expected(disk, MANIFEST_PATHS[reclaimed_slot], EcstoreDiskBytes::copy_from_slice(&manifest_bytes)).await
-        {
+        match cas_delete_expected(disk, MANIFEST_PATHS[reclaimed_slot], EcstoreDiskBytes::from(manifest_bytes)).await {
             Ok(EcstoreConditionalFileUpdate::Updated) => manifest_replicas += 1,
             Ok(EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch) => continue,
             Err(error) => return Err(error),
@@ -619,7 +644,7 @@ pub async fn reclaim_committed_snapshot_predecessor(
             disk.as_ref(),
             RUSTFS_META_BUCKET,
             PAYLOAD_PATHS[reclaimed_slot],
-            Some(EcstoreDiskBytes::copy_from_slice(&payload_bytes)),
+            Some(EcstoreDiskBytes::from(payload_bytes)),
             None,
         )
         .await
@@ -762,7 +787,7 @@ async fn delete_committed_snapshots_through_on(
                     continue;
                 }
             };
-            if let Err(error) = CommittedSnapshot::decode(0, &manifest_bytes, payload_bytes.clone(), max_bytes) {
+            if let Err(error) = manifest.validate_payload(&payload_bytes) {
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
@@ -772,7 +797,7 @@ async fn delete_committed_snapshots_through_on(
                 disk.as_ref(),
                 RUSTFS_META_BUCKET,
                 manifest_path,
-                Some(EcstoreDiskBytes::copy_from_slice(&manifest_bytes)),
+                Some(EcstoreDiskBytes::from(manifest_bytes)),
                 None,
             )
             .await
@@ -782,7 +807,7 @@ async fn delete_committed_snapshots_through_on(
                         disk.as_ref(),
                         RUSTFS_META_BUCKET,
                         payload_path,
-                        Some(EcstoreDiskBytes::copy_from_slice(&payload_bytes)),
+                        Some(EcstoreDiskBytes::from(payload_bytes)),
                         None,
                     )
                     .await
@@ -965,18 +990,27 @@ mod tests {
     #[tokio::test]
     async fn newest_complete_replica_wins_in_both_disk_orders() {
         let root = TempDir::new().expect("test directory");
-        let first = disk(&root, "first").await;
-        let second = disk(&root, "second").await;
         let owner = Uuid::new_v4();
-        commit(&first, 0, owner, 1, &payload("old")).await;
-        commit(&second, 1, owner, 2, &payload("new")).await;
-        for disks in [vec![first.clone(), second.clone()], vec![second.clone(), first.clone()]] {
+        let old = payload("old");
+        let new = payload("new");
+        let mut disks = Vec::new();
+        for index in 0..super::super::MRF_JOURNAL_DISK_CONCURRENCY {
+            let replica = disk(&root, &format!("older-{index}")).await;
+            commit(&replica, 0, owner, 1, &old).await;
+            disks.push(replica);
+        }
+        // The first read must find the only newer commit beyond the initial fan-out.
+        let newest = disk(&root, "newest").await;
+        commit(&newest, 1, owner, 2, &new).await;
+        disks.push(newest);
+        for _ in 0..2 {
             let recovered = read_committed(&disks, 4096)
                 .await
                 .expect("read replicas")
                 .expect("committed snapshot");
             assert_eq!(recovered.manifest.sequence, 2);
-            assert_eq!(recovered.payload, payload("new"));
+            assert_eq!(recovered.payload, new);
+            disks.reverse();
         }
     }
 

@@ -871,8 +871,8 @@ fn distinct_journal_disks<'a>(disks: impl IntoIterator<Item = &'a DiskStore>) ->
         .collect()
 }
 
-// Bound disk fan-out without serializing independent fsyncs. The caller keeps
-// each disk's commit steps in one future and waits for every replica result.
+// Bound disk fan-out and return every result in input order. Publication
+// callers keep each replica's commit steps in one future.
 fn journal_disk_io<I, F>(operations: I) -> impl std::future::Future<Output = Vec<F::Output>>
 where
     I: IntoIterator<Item = F>,
@@ -2768,6 +2768,7 @@ mod tests {
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
         let completed = AtomicUsize::new(0);
+        let start = tokio::time::Instant::now();
         let results = journal_disk_io((0..9).map(|index| {
             let (active, peak, completed) = (&active, &peak, &completed);
             async move {
@@ -2782,6 +2783,10 @@ mod tests {
         .await;
 
         assert_eq!(peak.load(Ordering::SeqCst), MRF_JOURNAL_DISK_CONCURRENCY);
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "nine one-second operations should finish in three batches"
+        );
         assert_eq!(active.load(Ordering::SeqCst), 0);
         assert_eq!(completed.load(Ordering::SeqCst), 9, "an early failure must not skip later replicas");
         assert_eq!(results, vec![Err(0), Ok(1), Ok(2), Ok(3), Ok(4), Ok(5), Ok(6), Ok(7), Err(8)]);
