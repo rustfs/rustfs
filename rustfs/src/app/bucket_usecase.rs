@@ -56,7 +56,7 @@ use super::storage_api::bucket_usecase::bucket::{
 };
 #[cfg(test)]
 use super::storage_api::bucket_usecase::contract::bucket::DeleteBucketOptions;
-use super::storage_api::bucket_usecase::contract::bucket::{BucketOperations, BucketOptions, MakeBucketOptions};
+use super::storage_api::bucket_usecase::contract::bucket::{BucketInfo, BucketOperations, BucketOptions, MakeBucketOptions};
 use super::storage_api::bucket_usecase::contract::list::{
     ListObjectVersionsInfo as StorageListObjectVersionsInfo, ListObjectsV2Info as StorageListObjectsV2Info,
 };
@@ -866,19 +866,18 @@ impl DefaultBucketUsecase {
     ///
     /// The access phase must have installed the caller's `ReqInfo`. A caller allowed
     /// `s3:ListAllMyBuckets` sees every bucket; any other caller sees the buckets it may list or
-    /// locate. `_input` is not read: RustFS answers one unpaginated listing and ignores `prefix`,
-    /// `max-buckets`, `continuation-token` and `bucket-region`.
+    /// locate. Pagination applies to those visible general-purpose buckets.
     ///
     /// # Errors
     ///
     /// `AccessDenied` for an anonymous caller and for one that may see no bucket; `InternalError`
     /// when the store or IAM is not initialized or the access phase did not run; otherwise the
     /// storage error of the listing.
-    #[instrument(level = "debug", skip(self, envelope, _input))]
+    #[instrument(level = "debug", skip(self, envelope, input))]
     pub async fn execute_list_buckets(
         &self,
         envelope: RequestEnvelope,
-        _input: gateway_dto::ListBucketsInput,
+        input: gateway_dto::ListBucketsInput,
     ) -> rustfs_s3_types::S3Result<gateway_dto::ListBucketsOutput> {
         let Some(store) = self.object_store() else {
             return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
@@ -914,28 +913,202 @@ impl DefaultBucketUsecase {
             visible_bucket_infos
         };
 
-        let buckets = bucket_infos
-            .iter()
-            .filter(|info| !info.name.starts_with(managed::BUCKET_VECTOR_STORAGE_PREFIX))
-            .map(|info| {
-                Ok(gateway_dto::Bucket {
-                    name: dto_values::stored_bucket_name(&info.name)?,
-                    creation_date: dto_values::timestamp(info.created.unwrap_or(time::OffsetDateTime::UNIX_EPOCH)),
-                    ..Default::default()
-                })
-            })
-            .collect::<rustfs_s3_types::S3Result<_>>()?;
-        Ok(gateway_dto::ListBucketsOutput {
-            buckets,
-            owner: dto_values::owner(),
-            continuation_token: None,
-            prefix: None,
-        })
+        let region = self.global_region();
+        list_buckets_page(bucket_infos, input, region.as_ref().map_or(RUSTFS_REGION, Region::as_str))
     }
+}
+
+fn list_buckets_page(
+    mut visible: Vec<BucketInfo>,
+    input: gateway_dto::ListBucketsInput,
+    region: &str,
+) -> S3Result<gateway_dto::ListBucketsOutput> {
+    const MAX_BUCKETS: i32 = 10_000;
+    let paginated = input.max_buckets.is_some()
+        || input.prefix.is_some()
+        || input.bucket_region.is_some()
+        || input.continuation_token.is_some();
+    let limit = input.max_buckets.unwrap_or(MAX_BUCKETS);
+    if !(1..=MAX_BUCKETS).contains(&limit) {
+        return Err(rustfs_s3_types::s3_error!(InvalidArgument, "max-buckets must be between 1 and 10000"));
+    }
+    let prefix = input.prefix.as_deref().unwrap_or_default();
+    let after = input
+        .continuation_token
+        .as_ref()
+        .map(|token| bucket_listing_marker(token.as_str(), prefix))
+        .transpose()?;
+    let in_region = input.bucket_region.as_deref().is_none_or(|requested| requested == region);
+    visible.retain(|bucket| {
+        in_region
+            && !bucket.name.starts_with(managed::BUCKET_VECTOR_STORAGE_PREFIX)
+            && bucket.name.starts_with(prefix)
+            && after.as_ref().is_none_or(|marker| bucket.name.as_str() > marker.as_str())
+    });
+    let mut continuation_token = None;
+    if paginated {
+        visible.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let limit = limit as usize;
+        if visible.len() > limit {
+            // Resume by name so deleting the last bucket on a page does not invalidate its cursor.
+            continuation_token = Some(
+                base64_simd::URL_SAFE_NO_PAD
+                    .encode_to_string(visible[limit - 1].name.as_bytes())
+                    .into(),
+            );
+            visible.truncate(limit);
+        }
+    }
+    let buckets = visible
+        .into_iter()
+        .map(|info| {
+            Ok(gateway_dto::Bucket {
+                name: dto_values::stored_bucket_name(&info.name)?,
+                creation_date: dto_values::timestamp(info.created.unwrap_or(time::OffsetDateTime::UNIX_EPOCH)),
+                bucket_region: paginated.then(|| region.to_owned()),
+                ..Default::default()
+            })
+        })
+        .collect::<S3Result<_>>()?;
+    Ok(gateway_dto::ListBucketsOutput {
+        buckets,
+        owner: dto_values::owner(),
+        continuation_token,
+        prefix: input.prefix,
+    })
+}
+
+fn bucket_listing_marker(token: &str, prefix: &str) -> S3Result<String> {
+    let invalid = || rustfs_s3_types::s3_error!(InvalidArgument, "Invalid bucket listing continuation token");
+    if token.len() > 1024 {
+        return Err(invalid());
+    }
+    let bytes = base64_simd::URL_SAFE_NO_PAD.decode_to_vec(token).map_err(|_| invalid())?;
+    let name = String::from_utf8(bytes).map_err(|_| invalid())?;
+    if !name.starts_with(prefix) || dto_values::stored_bucket_name(&name).is_err() {
+        return Err(invalid());
+    }
+    Ok(name)
 }
 
 #[cfg(test)]
 mod tests {
+    fn bucket_infos(names: &[&str]) -> Vec<super::BucketInfo> {
+        names
+            .iter()
+            .map(|&name| super::BucketInfo {
+                name: name.to_owned(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn list_buckets_page_filters_before_limiting_and_resumes_after_a_deleted_marker() {
+        use super::{gateway_dto::ListBucketsInput, list_buckets_page};
+        let input = ListBucketsInput {
+            max_buckets: Some(2),
+            prefix: Some("test-".into()),
+            bucket_region: Some("us-east-1".into()),
+            ..Default::default()
+        };
+        let first =
+            list_buckets_page(bucket_infos(&["test-c", "other", "test-a", "test-b"]), input.clone(), "us-east-1").unwrap();
+        assert_eq!(
+            first.buckets.iter().map(|bucket| bucket.name.as_str()).collect::<Vec<_>>(),
+            ["test-a", "test-b"]
+        );
+        assert!(
+            first
+                .buckets
+                .iter()
+                .all(|bucket| bucket.bucket_region.as_deref() == Some("us-east-1"))
+        );
+        assert_eq!(first.prefix, input.prefix);
+        let token = first.continuation_token.expect("more buckets");
+        assert_ne!(token.as_str(), "test-b");
+        let next = ListBucketsInput {
+            continuation_token: Some(token),
+            ..input
+        };
+        let last = list_buckets_page(bucket_infos(&["test-c", "test-a", "other"]), next, "us-east-1").unwrap();
+        assert_eq!(last.buckets.iter().map(|bucket| bucket.name.as_str()).collect::<Vec<_>>(), ["test-c"]);
+        assert!(last.continuation_token.is_none());
+    }
+
+    #[test]
+    fn list_buckets_page_keeps_the_unpaginated_shape_and_filters_the_region() {
+        use super::{gateway_dto::ListBucketsInput, list_buckets_page};
+        let names = ["visible", "rustfs-v-hidden"];
+        let ordinary = list_buckets_page(bucket_infos(&names), ListBucketsInput::default(), "us-west-2").unwrap();
+        assert_eq!(ordinary.buckets.len(), 1);
+        assert_eq!(ordinary.buckets[0].name.as_str(), "visible");
+        assert!(
+            ordinary.buckets[0].bucket_region.is_none() && ordinary.continuation_token.is_none() && ordinary.prefix.is_none()
+        );
+        let elsewhere = ListBucketsInput {
+            bucket_region: Some("us-east-1".into()),
+            ..Default::default()
+        };
+        assert!(
+            list_buckets_page(bucket_infos(&names), elsewhere, "us-west-2")
+                .unwrap()
+                .buckets
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn list_buckets_page_uses_the_default_limit_only_for_paginated_requests() {
+        use super::{BucketInfo, gateway_dto::ListBucketsInput, list_buckets_page};
+        let names = (0..10_001)
+            .map(|n| BucketInfo {
+                name: format!("bucket-{n:05}"),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let ordinary = list_buckets_page(names.clone(), ListBucketsInput::default(), "us-east-1").unwrap();
+        assert_eq!(ordinary.buckets.len(), 10_001);
+        assert!(ordinary.continuation_token.is_none());
+        let filtered = ListBucketsInput {
+            prefix: Some("bucket-".into()),
+            ..Default::default()
+        };
+        let page = list_buckets_page(names, filtered, "us-east-1").unwrap();
+        assert_eq!(page.buckets.len(), 10_000);
+        assert!(page.continuation_token.is_some());
+    }
+
+    #[test]
+    fn list_buckets_page_rejects_invalid_limits_and_cursors() {
+        use super::{S3ErrorCode, bucket_listing_marker, gateway_dto::ListBucketsInput, list_buckets_page};
+        for limit in [-1, 0, 10_001] {
+            let input = ListBucketsInput {
+                max_buckets: Some(limit),
+                ..Default::default()
+            };
+            let error = list_buckets_page(Vec::new(), input, "us-east-1").unwrap_err();
+            assert_eq!(error.code(), &S3ErrorCode::InvalidArgument);
+        }
+        let other_prefix = base64_simd::URL_SAFE_NO_PAD.encode_to_string(b"other");
+        for token in ["", "%", &"A".repeat(1025), &other_prefix] {
+            assert_eq!(bucket_listing_marker(token, "test-").unwrap_err().code(), &S3ErrorCode::InvalidArgument);
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn list_buckets_page_cursor_round_trips_stored_bucket_names(suffix in "[a-z0-9]{1,40}", arbitrary in ".{0,160}") {
+            let name = format!("test-{suffix}");
+            let token = base64_simd::URL_SAFE_NO_PAD.encode_to_string(name.as_bytes());
+            proptest::prop_assert_eq!(super::bucket_listing_marker(&token, "test-").unwrap(), name);
+            if let Ok(name) = super::bucket_listing_marker(&arbitrary, "") {
+                proptest::prop_assert!(super::dto_values::stored_bucket_name(&name).is_ok());
+                proptest::prop_assert_eq!(base64_simd::URL_SAFE_NO_PAD.encode_to_string(name.as_bytes()), arbitrary);
+            }
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn managed_bucket_config_mutation_retains_locks_after_caller_cancellation() {
