@@ -2583,7 +2583,7 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
 
         let acquired = match storage.new_ns_lock(&bucket, &replication_lock_key).await {
             Ok(lock) => lock
-                .get_write_lock(lock_timeout)
+                .get_write_lock_quiet(lock_timeout)
                 .await
                 .map_err(|error| (Error::from(error), "write_lock_unavailable")),
             Err(error) => Err((error, "ns_lock_unavailable")),

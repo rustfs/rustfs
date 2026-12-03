@@ -1372,7 +1372,12 @@ async fn overlapping_admin_bucket_heal_rescans_before_finishing() {
     hook.execute.notify_one();
 
     await_last_page().await;
-    assert_eq!(manager.get_task_status(&task_id).await.expect("active token"), HealTaskStatus::Running);
+    let report = manager.get_task_report(&task_id).await.expect("active token");
+    assert_eq!(report.status, HealTaskStatus::Running);
+    let progress = report.progress.expect("progress during the rescan");
+    assert_eq!(progress.objects_scanned, 2, "the receipt counts work across both passes");
+    assert_eq!(progress.progress_state, crate::heal::progress::HealProgressState::Indeterminate);
+    assert!(!progress.ledger_complete, "cumulative counters cannot complete an active rescan");
     hook.execute.notify_one();
     tokio::time::timeout(Duration::from_secs(5), hook.before_publish.notified())
         .await

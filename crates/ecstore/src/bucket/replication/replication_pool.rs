@@ -4581,6 +4581,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_worker_reports_contention_only_if_the_retry_also_expires() {
+        use super::super::replication_event_sink::test_recorder;
+        use rustfs_s3_types::EventName;
+
+        test_recorder::install();
+        let arn = "arn:test";
+        let lock_timeout = ReplicationLockTiming::acquire_timeout();
+        for recover in [true, false] {
+            let shared = empty_resync_shared_state();
+            let manager = shared
+                .lock_manager
+                .as_fast_lock_manager()
+                .expect("lock manager must be enabled");
+            let bucket = format!("delete-lock-contention-{recover}");
+            *shared.delete_error.lock().expect("delete error lock should not be poisoned") =
+                EcstoreError::ObjectNotFound(bucket.clone(), "purged".to_string());
+            let version_id = Uuid::new_v4();
+            let mut delete = purged_on_target_delete(arn, version_id, VersionPurgeStatusType::Complete);
+            delete.bucket.clone_from(&bucket);
+
+            let holder = LoadResyncNodeStore::new("replication-lock-holder", shared.clone());
+            let lock = holder
+                .new_ns_lock(&bucket, "/[replicate]/purged")
+                .await
+                .expect("construct competing lock");
+            let guard = lock.get_write_lock(lock_timeout).await.expect("acquire competing lock");
+            let worker = run_delete_worker_and_collect_mrf(delete, shared);
+            let journaled = tokio::time::timeout(lock_timeout * 3 + Duration::from_secs(2), async {
+                if recover {
+                    let (journaled, ()) = tokio::join!(worker, async {
+                        let mut observe = tokio::time::interval(Duration::from_millis(10));
+                        while manager.get_metrics().shard_metrics.timeouts == 0 {
+                            observe.tick().await;
+                        }
+                        let events = test_recorder::recorded_for_bucket(&bucket);
+                        assert!(events.is_empty(), "the expired first attempt must not emit an event");
+                        drop(guard);
+                    });
+                    journaled
+                } else {
+                    let journaled = worker.await;
+                    drop(guard);
+                    journaled
+                }
+            })
+            .await
+            .expect("lock contention must have a bounded outcome");
+
+            assert_eq!(manager.get_metrics().shard_metrics.timeouts, if recover { 1 } else { 2 });
+            assert_eq!(journaled.len(), usize::from(!recover));
+            let not_tracked = EventName::ObjectReplicationNotTracked.to_string();
+            assert_eq!(
+                test_recorder::recorded_for_bucket(&bucket)
+                    .iter()
+                    .filter(|event| event.event_name == not_tracked && event.version_id == Some(version_id))
+                    .count(),
+                usize::from(!recover)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn object_worker_journals_retryable_attempt_with_original_admission() {
         let storage = Arc::new(LoadResyncNodeStore::new("object-worker-journal", empty_resync_shared_state()));
         let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(4);
