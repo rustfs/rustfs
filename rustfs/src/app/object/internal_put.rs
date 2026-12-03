@@ -549,7 +549,7 @@ impl DefaultObjectUsecase {
                     WriteEncryption::multipart(managed_material.key_bytes, managed_material.base_nonce, part_number)
                 }
             };
-            write_plan = write_plan.with_encryption(managed_write);
+            write_plan = write_plan.with_encryption(managed_write.for_sse_type(managed_material.sse_type));
         }
 
         reader = write_plan.apply(reader, actual_size).map_err(ApiError::from)?;

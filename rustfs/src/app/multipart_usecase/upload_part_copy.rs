@@ -469,7 +469,7 @@ impl DefaultMultipartUsecase {
                     WriteEncryption::multipart(managed_material.key_bytes, managed_material.base_nonce, part_id)
                 }
             };
-            write_plan = write_plan.with_encryption(managed_write);
+            write_plan = write_plan.with_encryption(managed_write.for_sse_type(managed_material.sse_type));
             (Some(server_side_encryption), ssekms_key_id)
         } else {
             (None, None)

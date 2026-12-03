@@ -130,20 +130,16 @@ impl DefaultBucketUsecase {
         .await
         .map_err(ApiError::from)?;
 
-        let mut is_public = read_allowed || write_allowed;
-        let ignore_public_acls = match metadata_sys::get_public_access_block_config(bucket).await {
-            Ok((config, _)) => config.ignore_public_acls.unwrap_or(false),
-            Err(_) => false,
-        };
-
-        let _ = ignore_public_acls;
-
         let policy_public = match metadata_sys::get_bucket_policy(bucket).await {
             Ok((cfg, _)) => cfg.statements.iter().any(|statement| {
+                // Object grants can apply only to a prefix, even when the bucket cannot be listed.
                 matches!(statement.effect, Effect::Allow)
                     && statement.principal.is_public()
                     && statement.conditions.is_empty()
-                    && statement.actions.is_match(&Action::S3Action(S3Action::ListBucketAction))
+                    && statement
+                        .actions
+                        .iter()
+                        .any(|action| matches!(action, Action::All | Action::S3Action(_)))
             }),
             Err(err) => {
                 if err == StorageError::ConfigNotFound {
@@ -154,13 +150,9 @@ impl DefaultBucketUsecase {
             }
         };
 
-        if policy_public {
-            is_public = true;
-        }
-
         Ok(gateway_dto::GetBucketPolicyStatusOutput {
             policy_status: Some(gateway_dto::PolicyStatus {
-                is_public: Some(is_public),
+                is_public: Some(read_allowed || write_allowed || policy_public),
             }),
         })
     }
@@ -412,19 +404,22 @@ mod tests {
                 .await
                 .expect("Deny statement should not be rejected as a public grant");
 
-            // GetBucketPolicyStatus also classifies empty and `?` Allow principals as public.
             let status_bucket = format!("policy-status-public-{}", uuid::Uuid::new_v4().simple());
             store
                 .make_bucket(&status_bucket, &MakeBucketOptions::default())
                 .await
                 .expect("create status bucket");
-            for (label, principal_json, expected_public) in [
-                ("empty_principal", r#"{"AWS":[""]}"#, true),
-                ("leading_question_mark", r#"{"AWS":["?nobody"]}"#, true),
-                ("named_principal", r#"{"AWS":["alice"]}"#, false),
+            for (label, principal_json, effect, action, suffix, expected_public) in [
+                ("empty_principal", r#"{"AWS":[""]}"#, "Allow", "s3:ListBucket", "", true),
+                ("leading_question_mark", r#"{"AWS":["?nobody"]}"#, "Allow", "s3:ListBucket", "", true),
+                ("named_principal", r#"{"AWS":["alice"]}"#, "Allow", "s3:ListBucket", "", false),
+                ("public_object_read", r#""*""#, "Allow", "s3:GetObject", "/*", true),
+                ("public_object_prefix", r#""*""#, "Allow", "s3:GetObjectTagging", "/public/*", true),
+                ("private_object_read", r#"{"AWS":["alice"]}"#, "Allow", "s3:GetObject", "/*", false),
+                ("object_deny_only", r#""*""#, "Deny", "s3:GetObject", "/*", false),
             ] {
                 let policy = format!(
-                    r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{principal_json},"Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::{status_bucket}"]}}]}}"#
+                    r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"{effect}","Principal":{principal_json},"Action":"{action}","Resource":"arn:aws:s3:::{status_bucket}{suffix}"}}]}}"#
                 );
                 metadata_sys::update(&status_bucket, BUCKET_POLICY_CONFIG, policy.into_bytes())
                     .await

@@ -4417,6 +4417,7 @@ impl DefaultObjectUsecase {
         manager: &ConcurrencyManager,
         bucket: &str,
         key: &str,
+        version_requested: bool,
         info: ObjectInfo,
         event_info: Option<ObjectInfo>,
         final_stream: DynReader,
@@ -4583,10 +4584,12 @@ impl DefaultObjectUsecase {
         let output_struct_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let parts_count = Self::get_object_parts_count(part_number, &info);
         let response_etag = crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref()).await;
+        let tag_count = readable_object_tag_count(envelope, &info.user_tags, version_requested, false).await?;
         let output = GetObjectOutputFacts {
             body: Some(body),
             etag: response_etag.as_deref().map(ResponseEtag::from_stored),
             dto: gateway_dto::GetObjectOutput {
+                tag_count,
                 content_length: Some(http_content_length),
                 last_modified: last_modified.map(timestamp),
                 content_type: content_type.map(|value| value.to_string()),
@@ -5144,6 +5147,7 @@ impl DefaultObjectUsecase {
                 manager,
                 &bucket,
                 &key,
+                input.version_id.is_some(),
                 info,
                 event_info,
                 final_stream,
@@ -12623,6 +12627,7 @@ mod tests {
                     get_concurrency_manager(),
                     "test-bucket",
                     "path/raw",
+                    false,
                     info.clone(),
                     Some(info),
                     wrap_reader(tokio::io::empty()),

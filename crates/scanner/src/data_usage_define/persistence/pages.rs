@@ -372,6 +372,29 @@ async fn committed_keys<S: ScannerObjectIO>(
     Ok(known)
 }
 
+#[cfg(all(test, feature = "e2e-test-hooks"))]
+impl DataUsageCache {
+    pub(crate) async fn committed_page_bytes_for_test<S: ScannerObjectIO>(
+        store: Arc<S>,
+        name: &str,
+        revisions: &DataUsageCacheRevisions,
+    ) -> Option<(u64, u64)> {
+        let header = previous_header(store.clone(), name, &revisions.main).await.unwrap()?;
+        let head = header.manifest()?;
+        let keys = committed_keys(store.clone(), name, head, &Archive::default()).await.unwrap();
+        let mut live = 0;
+        for key in keys {
+            let block = read_block(store.clone(), name, head.bundle, key)
+                .await
+                .expect("read an authenticated checkpoint page");
+            live += u64::try_from(block.len()).unwrap();
+        }
+        // The production writer rotates a bundle once its retained pages would exceed twice the live pages.
+        assert!(live > 0 && (live..=2 * live).contains(&head.bundle_bytes));
+        Some((live, head.bundle_bytes))
+    }
+}
+
 pub(super) async fn decode<S: ScannerObjectIO>(store: Arc<S>, load_name: &str, bytes: &[u8]) -> StorageResult<DataUsageCache> {
     if !is_manifest(bytes) {
         return DataUsageCache::unmarshal(bytes).map_err(|_| invalid("invalid scanner cache"));

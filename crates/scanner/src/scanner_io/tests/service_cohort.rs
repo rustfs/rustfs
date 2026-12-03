@@ -596,11 +596,13 @@ fn source_turn_zero_new_frontier_stops_requeuing_without_starving_other_sources(
 }
 
 async fn source_turn_zero_new_frontier_stops_requeuing_without_starving_other_sources_case() {
-    temp_env::async_with_vars([(ENV_SCANNER_MAX_CONCURRENT_SET_SCANS, Some("1"))], async {
+    let evidence = temp_env::async_with_vars([(ENV_SCANNER_MAX_CONCURRENT_SET_SCANS, Some("1"))], async {
         crate::runtime_config::refresh_scanner_runtime_config_for_tests();
-        let (_dir, store) = setup_two_pool_scanner_store().await;
+        let (dir, store) = setup_two_pool_scanner_store().await;
         clear_dirty_usage_buckets_for_tests();
         create_cohort_bucket_objects(&store, "blocked-frontier", 3).await;
+        record_dirty_usage_bucket("blocked-frontier");
+        let generation = dirty_usage_buckets_for_tests()["blocked-frontier"];
         let budget = quantum_budget(crate::scanner_budget::ScannerBucketQuantum {
             max_objects: Some(1),
             ..Default::default()
@@ -617,10 +619,23 @@ async fn source_turn_zero_new_frontier_stops_requeuing_without_starving_other_so
         assert_eq!(result.status, ScannerCycleStatus::Incomplete);
         assert!(usage.is_none(), "partial sources cannot publish complete usage");
         assert!(!budget.budget_elapsed());
+        assert!(!result.has_dirty_usage_to_acknowledge());
+        assert!(result.clear_verified_usage().is_empty());
+        assert_eq!(dirty_usage_buckets_for_tests()["blocked-frontier"], generation);
         clear_dirty_usage_buckets_for_tests();
+        drop(store);
+        let path = dir.path().to_path_buf();
+        dir.close().expect("remove the partial source fixture");
+        assert!(!path.exists());
+        serde_json::json!({"physical_sources": sources, "source_turns": admissions, "complete_totals": false, "retained_dirty_generation": generation})
     })
     .await;
     crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-07","assertion_id":"USAGE-07-A03","status":"PASS","evidence":evidence})
+    );
+    println!("usage_cleanup: {}", serde_json::json!({"case_id":"USAGE-07","status":"PASS"}));
 }
 
 #[test]
@@ -666,7 +681,11 @@ fn fair_prefix_quantum_without_durable_motion_ends_the_bucket_turn() {
 }
 
 async fn fair_prefix_quantum_without_durable_motion_ends_the_bucket_turn_case() {
-    let (_dir, store) = setup_local_scanner_store(1, 4).await;
+    assert_eq!(service_turns_without_progress().await, 1);
+}
+
+async fn service_turns_without_progress() -> u64 {
+    let (dir, store) = setup_local_scanner_store(1, 4).await;
     clear_dirty_usage_buckets_for_tests();
     create_cohort_bucket_objects(&store, "a-flat", 6).await;
     let cohort = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
@@ -684,6 +703,83 @@ async fn fair_prefix_quantum_without_durable_motion_ends_the_bucket_turn_case() 
     );
     assert_eq!(ledger.failure_debt(), (0, None));
     clear_dirty_usage_buckets_for_tests();
+    drop(store);
+    let path = dir.path().to_path_buf();
+    dir.close().expect("remove zero-progress fixture");
+    assert!(!path.exists());
+    ledger.buckets["a-flat"].service_quanta
+}
+
+#[test]
+#[serial]
+fn usage_shared_budget_serves_three_cold_buckets_and_stops_empty_turns() {
+    run_cohort_test(
+        "usage-cold-budget",
+        usage_shared_budget_serves_three_cold_buckets_and_stops_empty_turns_case,
+    );
+}
+
+async fn usage_shared_budget_serves_three_cold_buckets_and_stops_empty_turns_case() {
+    let (dir, store) = setup_local_scanner_store(1, 4).await;
+    clear_dirty_usage_buckets_for_tests();
+    create_cohort_bucket_objects(&store, "a-hot", 6).await;
+    let cold = ["z-cold-one", "z-cold-two", "z-cold-three"];
+    for bucket in cold {
+        create_cohort_bucket(&store, bucket).await;
+    }
+    let cohort = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
+    let share = crate::scanner_budget::ScannerBucketQuantum {
+        max_objects: Some(2),
+        ..Default::default()
+    };
+    let owner = CancellationToken::new();
+    let budget = ScannerCycleBudget::new_with_progress_tracking(
+        &owner,
+        ScannerCycleBudgetConfig {
+            max_objects: Some(5),
+            bucket_quantum: Some(share),
+            ..Default::default()
+        },
+    );
+    let (partial, usage) = run_cohort_cycle(&store, cohort.clone(), 1, budget.clone()).await;
+    assert_eq!(partial.status, ScannerCycleStatus::Incomplete);
+    assert!(usage.is_none());
+    assert_eq!(budget.reason(), Some(crate::scanner_budget::ScannerCycleBudgetReason::Objects));
+    assert_eq!(budget.progress().0, 5, "the parent must continue past the first two-object share");
+    assert!(!owner.is_cancelled());
+    let next = quantum_budget(share);
+    let (result, usage) = run_cohort_cycle(&store, cohort, 2, next.clone()).await;
+    assert_eq!(result.status, ScannerCycleStatus::Complete);
+    assert!(!next.budget_elapsed());
+    let usage = usage.expect("complete physical-source inventory");
+    assert_eq!(usage.objects_total_count, 9);
+    let ledger = load_set_cache(&store)
+        .await
+        .info
+        .scan_bucket_service
+        .expect("durable service ledger");
+    let quanta = cold.map(|bucket| {
+        assert_eq!(usage.buckets_usage[bucket].objects_count, 1);
+        let turns = ledger.buckets[bucket].service_quanta;
+        assert!(turns > 0);
+        turns
+    });
+    clear_dirty_usage_buckets_for_tests();
+    drop(store);
+    let path = dir.path().to_path_buf();
+    dir.close().expect("remove shared-budget fixture");
+    assert!(!path.exists());
+    let zero_turns = service_turns_without_progress().await;
+    assert_eq!(zero_turns, 1);
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-05","assertion_id":"USAGE-05-A02","status":"PASS","evidence":{"cycle_objects":budget.progress().0,"bucket_object_limit":share.max_objects,"remaining_owner":!owner.is_cancelled()}})
+    );
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-05","assertion_id":"USAGE-05-A03","status":"PASS","evidence":{"cold_bucket_service_quanta":quanta,"objects":usage.objects_total_count,"zero_progress_turns":zero_turns}})
+    );
+    println!("usage_cleanup: {}", serde_json::json!({"case_id":"USAGE-05","status":"PASS"}));
 }
 
 /// A one-object share stops inside its first child, so the frontier never
