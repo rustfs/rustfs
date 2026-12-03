@@ -1102,7 +1102,7 @@ fn owned_join_error(source: tokio::task::JoinError) -> LanceManifestError {
     }
 }
 
-pub(super) fn data_metadata_reference(
+fn data_metadata_reference(
     key: CatalogObjectKey,
     size: u64,
     revision: uuid::Uuid,
@@ -1139,6 +1139,46 @@ impl ManagedObjectStore {
             })?;
         let revision = require_revision(metadata.body_revision)?;
         data_metadata_reference(key.clone(), metadata.size, revision, metadata.etag)
+    }
+
+    /// The SDK fault receipt records the digest of the uploaded bytes before publication.
+    #[cfg(test)]
+    pub(super) async fn sdk_receipt_data_reference(
+        &self,
+        key: &CatalogObjectKey,
+    ) -> Result<CatalogMetadataRef, LanceManifestError> {
+        use futures::TryStreamExt;
+        use sha2::{Digest, Sha256};
+
+        self.access.check(key.as_str(), ManagedObjectOperation::Get)?;
+        let metadata = self.bound_data_metadata(key)?;
+        let mut chunks = self
+            .get_data(&Path::from(key.as_str()), GetOptions::default(), metadata.clone())
+            .await?
+            .into_stream();
+        let mut digest = Sha256::new();
+        let mut length = 0_u64;
+        while let Some(bytes) = chunks.try_next().await? {
+            length = length
+                .checked_add(bytes.len() as u64)
+                .ok_or(LanceManifestError::ReferenceMismatch {
+                    reason: "SDK receipt byte count overflowed",
+                })?;
+            digest.update(&bytes);
+        }
+        if length != metadata.size {
+            return Err(LanceManifestError::LengthMismatch {
+                expected: metadata.size,
+                actual: length,
+            });
+        }
+        Ok(CatalogMetadataRef::try_from_identity(
+            key.clone(),
+            length,
+            crate::table_catalog::CatalogContentSha256::from_bytes(digest.finalize().into()),
+            crate::table_catalog::CatalogBodyRevision::try_new(require_revision(metadata.body_revision)?)?,
+            metadata.etag,
+        )?)
     }
 
     pub(super) async fn discover_exact_candidate(

@@ -300,18 +300,10 @@ async fn sdk_candidate_failure_retains_real_uploaded_closure_without_catalog_pub
             .await
             .unwrap();
         assert_eq!(bytes.data.len() as u64, exact.content_length());
-        if exact.object_key().as_str().ends_with(".manifest") {
-            assert_eq!(CatalogMetadataRef::from_read(exact.object_key().clone(), &bytes).unwrap(), exact);
-        } else {
-            let expected = super::super::object_store::data_metadata_reference(
-                exact.object_key().clone(),
-                head.size,
-                head.body_revision.expect("bound revision"),
-                head.etag,
-            )
-            .unwrap();
-            assert_eq!(expected, exact);
-        }
+        assert_eq!(head.body_revision, record.body_revision);
+        assert_eq!(head.etag, record.etag);
+        assert_eq!(head.size, record.content_length);
+        assert_eq!(CatalogMetadataRef::from_read(exact.object_key().clone(), &bytes).unwrap(), exact);
     }
     guard.check_held().unwrap();
     drop(guard);
@@ -319,6 +311,41 @@ async fn sdk_candidate_failure_retains_real_uploaded_closure_without_catalog_pub
     request.owner.request = put_request("published-later");
     service.execute(&request).await.unwrap();
     assert_eq!(fault.snapshot().hits, 1);
+}
+
+#[tokio::test]
+async fn sdk_fault_receipt_hashes_chunked_data_at_the_bound_revision() {
+    use crate::table_catalog::{CatalogContentSha256, CatalogObjectKey};
+    use object_store_lance::{ObjectStore as _, PutOptions};
+
+    let objects = Arc::new(TestManagedObjects::default());
+    let store = super::super::object_store::ManagedObjectStore::new(objects.clone(), dataset_access(), io_limits());
+    let path = native_data_path(1);
+    let key = CatalogObjectKey::try_new(path.to_string()).unwrap();
+    let chunk_size = 1024 * 1024;
+    let mut data = vec![0x11; chunk_size];
+    data.push(0x22);
+    let data = Bytes::from(data);
+    store
+        .put_opts(&path, data.clone().into(), PutOptions::default())
+        .await
+        .unwrap();
+
+    let gc = store.exact_data_reference(&key).await.unwrap();
+    assert!(objects.ranges.lock().unwrap().is_empty());
+    let receipt = store.sdk_receipt_data_reference(&key).await.unwrap();
+    assert_eq!(receipt.body_revision(), gc.body_revision());
+    assert_eq!(receipt.etag(), gc.etag());
+    assert_eq!(receipt.content_length(), gc.content_length());
+    assert_eq!(receipt.content_sha256(), CatalogContentSha256::digest(&data));
+    assert_ne!(receipt.content_sha256(), gc.content_sha256());
+    assert_eq!(
+        *objects.ranges.lock().unwrap(),
+        [Some(0..chunk_size as u64), Some(chunk_size as u64..data.len() as u64)]
+    );
+
+    objects.objects.lock().unwrap().get_mut(path.as_ref()).unwrap().body_revision = Some(Uuid::new_v4());
+    assert!(store.sdk_receipt_data_reference(&key).await.is_err());
 }
 
 #[tokio::test]

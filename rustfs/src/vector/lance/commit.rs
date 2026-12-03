@@ -1997,7 +1997,10 @@ impl<B: TableCatalogObjectBackend> CatalogCommitHandler<B> {
             let adapter = LanceManifestAdapter {
                 inner: self.adapter.clone(),
             };
-            let references = match adapter.collect_candidate_references(&reference, &descriptor).await {
+            let references = match adapter
+                .collect_gc_reference_roots(vec![(reference.clone(), descriptor.clone())], ReferenceClosure::SdkFaultReceipt)
+                .await
+            {
                 Ok(references) => references,
                 Err(error) => {
                     probe.observation_failed();
@@ -3101,6 +3104,14 @@ fn maintenance_execution_error(error: impl Into<DatasetError>) -> crate::table_c
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReferenceClosure {
+    Committed,
+    Candidate,
+    #[cfg(test)]
+    SdkFaultReceipt,
+}
+
 impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
     /// Parse every retained committed snapshot and the exact selected root before producing GC evidence.
     pub(crate) async fn collect_references(
@@ -3139,7 +3150,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         if !roots.iter().any(|(root, _)| root == reference) {
             roots.push((reference.clone(), descriptor.clone()));
         }
-        self.collect_gc_reference_roots(roots, false).await
+        self.collect_gc_reference_roots(roots, ReferenceClosure::Committed).await
     }
 
     /// Include the exact candidate and its native original-base dependencies for unresolved GC evidence.
@@ -3149,14 +3160,14 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         descriptor: &CatalogFormatDescriptor,
     ) -> Result<Vec<CatalogMetadataRef>, LanceManifestError> {
         let _construction_memory = self.inner.objects.budget_memory(64 * 1024 * 1024)?;
-        self.collect_gc_reference_roots(vec![(reference.clone(), descriptor.clone())], true)
+        self.collect_gc_reference_roots(vec![(reference.clone(), descriptor.clone())], ReferenceClosure::Candidate)
             .await
     }
 
     async fn collect_gc_reference_roots(
         &self,
         roots: Vec<(CatalogMetadataRef, CatalogFormatDescriptor)>,
-        include_original_base: bool,
+        purpose: ReferenceClosure,
     ) -> Result<Vec<CatalogMetadataRef>, LanceManifestError> {
         let max_references = crate::table_catalog::VECTOR_RETIREMENT_MAX_REFERENCES;
         if roots.len() > max_references {
@@ -3173,7 +3184,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 .inner
                 .validate_reference_with_gc_limit(&reference, &descriptor, Some(max_references))
                 .await?;
-            if include_original_base && first {
+            if purpose != ReferenceClosure::Committed && first {
                 first = false;
                 if let Some(transaction) = validated.transaction().filter(|transaction| transaction.read_version > 0) {
                     let mut required = vec![transaction.read_version];
@@ -3220,7 +3231,13 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 }
             }
             let references = stream::iter(unhashed)
-                .map(|file| async move { self.inner.objects.exact_data_reference(&file.key).await })
+                .map(|file| async move {
+                    #[cfg(test)]
+                    if purpose == ReferenceClosure::SdkFaultReceipt {
+                        return self.inner.objects.sdk_receipt_data_reference(&file.key).await;
+                    }
+                    self.inner.objects.exact_data_reference(&file.key).await
+                })
                 .buffer_unordered(self.inner.limits.max_concurrent_reads.get());
             futures::pin_mut!(references);
             insert_closure_reference(&mut closure, reference)?;
