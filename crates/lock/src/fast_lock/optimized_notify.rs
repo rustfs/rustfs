@@ -17,9 +17,11 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
-/// Optimized notification pool to reduce memory overhead and thundering herd effects
-/// Increased pool size for better performance under high concurrency
-static NOTIFY_POOL: LazyLock<Vec<Arc<Notify>>> = LazyLock::new(|| (0..128).map(|_| Arc::new(Notify::new())).collect());
+/// Separate notification pools for readers and writers so `notify_writer()` (`notify_one()`)
+/// can never be consumed by a waiting shared reader (which would fail `try_acquire_shared_fast`
+/// while `writers_waiting > 0` and discard the wakeup, stalling writers until timeout cap).
+static READER_NOTIFY_POOL: LazyLock<Vec<Arc<Notify>>> = LazyLock::new(|| (0..128).map(|_| Arc::new(Notify::new())).collect());
+static WRITER_NOTIFY_POOL: LazyLock<Vec<Arc<Notify>>> = LazyLock::new(|| (0..128).map(|_| Arc::new(Notify::new())).collect());
 static NEXT_NOTIFY_POOL_INDEX: AtomicUsize = AtomicUsize::new(0);
 
 /// Optimized notification system for object locks
@@ -59,7 +61,7 @@ impl Drop for WaiterCountGuard<'_> {
 impl OptimizedNotify {
     pub fn new() -> Self {
         // Round-robin pool index to distribute load without a clock syscall
-        let pool_index = NEXT_NOTIFY_POOL_INDEX.fetch_add(1, Ordering::Relaxed) % NOTIFY_POOL.len();
+        let pool_index = NEXT_NOTIFY_POOL_INDEX.fetch_add(1, Ordering::Relaxed) % READER_NOTIFY_POOL.len();
 
         Self {
             reader_waiters: AtomicU32::new(0),
@@ -71,35 +73,57 @@ impl OptimizedNotify {
     /// Notify waiting readers
     pub fn notify_readers(&self) {
         if self.reader_waiters.load(Ordering::Acquire) > 0 {
-            let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % NOTIFY_POOL.len();
-            NOTIFY_POOL[pool_index].notify_waiters();
+            let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % READER_NOTIFY_POOL.len();
+            READER_NOTIFY_POOL[pool_index].notify_waiters();
         }
     }
 
     /// Notify one waiting writer
     pub fn notify_writer(&self) {
         if self.writer_waiters.load(Ordering::Acquire) > 0 {
-            let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % NOTIFY_POOL.len();
-            NOTIFY_POOL[pool_index].notify_one();
+            let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % WRITER_NOTIFY_POOL.len();
+            WRITER_NOTIFY_POOL[pool_index].notify_one();
         }
+    }
+
+    /// Register and wait for reader notification, re-checking `already_acquired` after registration
+    /// so an unlock between the fast check and listener registration cannot be lost.
+    pub async fn wait_for_read_unless(&self, mut try_acquire: impl FnMut() -> bool) -> bool {
+        let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % READER_NOTIFY_POOL.len();
+        let notified = READER_NOTIFY_POOL[pool_index].notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let _guard = WaiterCountGuard::new(&self.reader_waiters);
+        if try_acquire() {
+            return true;
+        }
+        notified.await;
+        try_acquire()
+    }
+
+    /// Register and wait for writer notification, re-checking `try_acquire` after registration
+    /// so an unlock between the fast check and listener registration cannot be lost.
+    pub async fn wait_for_write_unless(&self, mut try_acquire: impl FnMut() -> bool) -> bool {
+        let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % WRITER_NOTIFY_POOL.len();
+        let notified = WRITER_NOTIFY_POOL[pool_index].notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let _guard = WaiterCountGuard::new(&self.writer_waiters);
+        if try_acquire() {
+            return true;
+        }
+        notified.await;
+        try_acquire()
     }
 
     /// Wait for reader notification
     pub async fn wait_for_read(&self) {
-        // RAII guard decrements the counter even if this future is dropped at
-        // the await below (e.g. when the caller wraps it in a `timeout(...)`
-        // that elapses), preventing the waiter counter from leaking upward.
-        let _guard = WaiterCountGuard::new(&self.reader_waiters);
-        let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % NOTIFY_POOL.len();
-        NOTIFY_POOL[pool_index].notified().await;
+        let _ = self.wait_for_read_unless(|| false).await;
     }
 
     /// Wait for writer notification
     pub async fn wait_for_write(&self) {
-        // See `wait_for_read` for why the decrement must be RAII-guarded.
-        let _guard = WaiterCountGuard::new(&self.writer_waiters);
-        let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % NOTIFY_POOL.len();
-        NOTIFY_POOL[pool_index].notified().await;
+        let _ = self.wait_for_write_unless(|| false).await;
     }
 
     /// Check if anyone is waiting

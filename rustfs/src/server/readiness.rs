@@ -1095,6 +1095,17 @@ async fn collect_lock_quorum_observation() -> LockQuorumObservation {
     }
 }
 
+async fn collect_lock_quorum_observation_for_host(host: &str) -> LockQuorumObservation {
+    if let Some(cached) = load_cached_lock_quorum_status().await
+        && cached.online_hosts.contains(host)
+    {
+        return cached;
+    }
+    let computed = collect_lock_quorum_observation_uncached().await;
+    update_lock_quorum_status_cache(computed.clone()).await;
+    computed
+}
+
 async fn collect_storage_write_readiness_uncached() -> StorageWriteReadinessStatus {
     if let Some(store) = runtime_sources::current_object_store_handle() {
         let metadata = pool_metadata_write_readiness(store.pool_meta_write_status().await);

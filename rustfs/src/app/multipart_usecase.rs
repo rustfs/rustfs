@@ -68,8 +68,9 @@ use super::storage_api::multipart_usecase::{
     StorageObjectOptions as ObjectOptions, StoragePutObjReader as PutObjReader, validate_new_object_key,
 };
 use crate::app::object::{
-    ConcurrencyManager, ForegroundWriteAdmission, get_concurrency_manager, put_object_body_read_timeout,
-    reject_non_wildcard_write_if_none_match, reject_oversize_single_upload, reject_veeam_sosapi_mutation,
+    ConcurrencyManager, CopyInLockReconcile, CopyPrelockAdmission, ForegroundWriteAdmission, ForegroundWriteRejectionReason,
+    get_concurrency_manager, put_object_body_read_timeout, reject_non_wildcard_write_if_none_match,
+    reject_oversize_single_upload, reject_veeam_sosapi_mutation,
 };
 use crate::app::object_data_cache::{
     ObjectDataCacheAdapter, invalidate_object_data_cache_after_complete_multipart_success,

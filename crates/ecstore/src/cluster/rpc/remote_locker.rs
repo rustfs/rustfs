@@ -211,6 +211,37 @@ fn lock_peer_channel_health() -> &'static Mutex<HashMap<String, LockPeerChannelH
     HEALTH.get_or_init(Mutex::default)
 }
 
+fn endpoint_matches_audience(endpoint: &str, audience: &str) -> bool {
+    endpoint
+        .parse::<http::Uri>()
+        .ok()
+        .and_then(|uri| {
+            uri.authority()
+                .map(|authority| crate::cluster::rpc::normalize_tonic_rpc_audience(authority.as_str()))
+        })
+        .and_then(std::result::Result::ok)
+        .is_some_and(|normalized| normalized == audience)
+}
+
+pub(crate) fn on_authenticated_peer_boot_epoch_changed(audience: &str, old_epoch: uuid::Uuid, new_epoch: uuid::Uuid) {
+    if old_epoch == new_epoch {
+        return;
+    }
+    let mut peers = lock_peer_channel_health()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (addr, health) in peers.iter_mut() {
+        if endpoint_matches_audience(addr, audience) {
+            health.consecutive_timeouts = 0;
+            health.request_consecutive_timeouts = 0;
+            health.request_backoff_until = None;
+            health.request_backoff = Duration::ZERO;
+            health.request_probe_generation = None;
+            health.request_generation = health.request_generation.wrapping_add(1);
+        }
+    }
+}
+
 fn timeout_log_health() -> &'static Mutex<HashMap<(String, &'static str), TimeoutLogHealth>> {
     static HEALTH: OnceLock<Mutex<HashMap<(String, &'static str), TimeoutLogHealth>>> = OnceLock::new();
     HEALTH.get_or_init(Mutex::default)
@@ -2011,7 +2042,10 @@ impl LockClient for RemoteClient {
                 return false;
             }
         };
-        let ping_req = Request::new(Self::build_ping_request());
+        let mut ping_req = Request::new(Self::build_ping_request());
+        ping_req
+            .extensions_mut()
+            .insert(crate::cluster::rpc::client::ForceBootEpochProbe);
         match self
             .execute_rpc(
                 "ping",
@@ -2325,6 +2359,49 @@ mod tests {
         assert!(lock_peer_health_for_test(addr).owns_probe(second));
         assert!(lock_peer_health_for_test(addr).request_backoff_until.is_some());
         client.release_lock_request("lock", Some(second));
+        reset_lock_peer_health_for_test(addr);
+    }
+
+    #[test]
+    fn authenticated_peer_boot_epoch_change_clears_open_lock_breaker() {
+        let addr = "http://127.0.0.1:19987";
+        let client = RemoteClient::new(addr.to_string());
+        reset_lock_peer_health_for_test(addr);
+        let old_epoch = uuid::Uuid::from_u128(0x1111);
+        let new_epoch = uuid::Uuid::from_u128(0x2222);
+        crate::cluster::rpc::client::set_peer_authenticated_boot_epoch_for_addr_for_test(addr, Some(old_epoch));
+
+        let stale_pre_restart = client
+            .admit_lock_request("lock")
+            .expect("initial lock request should be admitted");
+        for _ in 0..LOCK_RPC_REQUEST_BACKOFF_THRESHOLD {
+            let req = client.admit_lock_request("lock").expect("admitted before threshold");
+            client.record_request_timeout("lock", Duration::from_secs(4), Some(req));
+            client.release_lock_request("lock", Some(req));
+        }
+        assert!(client.admit_lock_request("lock").is_none(), "breaker should be open during peer outage");
+
+        // Same-epoch ping does not clear lock request backoff (channel liveness != lock capacity).
+        client.record_rpc_success("ping", None);
+        assert!(
+            client.admit_lock_request("lock").is_none(),
+            "same-epoch ping must keep lock request backoff separate"
+        );
+
+        // Authenticated peer restart transitions boot_epoch -> stale backoff from dead incarnation clears.
+        crate::cluster::rpc::client::set_peer_authenticated_boot_epoch_for_addr_for_test(addr, Some(new_epoch));
+        let post_restart = client
+            .admit_lock_request("lock")
+            .expect("authenticated peer restart must clear stale lock request backoff immediately");
+        assert!(matches!(post_restart, LockRequestAdmission::Normal(_)));
+        client.release_lock_request("lock", Some(post_restart));
+
+        // Even if the pre-restart straggler times out after restart, it must not re-arm timeouts.
+        client.record_request_timeout("lock", Duration::from_secs(4), Some(stale_pre_restart));
+        client.release_lock_request("lock", Some(stale_pre_restart));
+        assert_eq!(lock_peer_health_for_test(addr).request_consecutive_timeouts, 0);
+
+        crate::cluster::rpc::client::clear_peer_replay_state_for_addr(addr).expect("clear test replay state");
         reset_lock_peer_health_for_test(addr);
     }
 

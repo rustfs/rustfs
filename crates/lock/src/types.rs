@@ -858,6 +858,17 @@ impl WaitQueueItem {
     }
 }
 
+/// Quantitative telemetry for a single lock acquisition attempt sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockAcquireStats {
+    /// Total `LockClient::acquire_lock` voting RPCs dispatched across all attempts.
+    pub vote_rpcs_dispatched: u32,
+    /// Number of quorum rounds attempted (`1` for first-round uncontended success).
+    pub attempts: u32,
+    /// Whether the acquisition encountered contention (slow path, retry round, or voter contention).
+    pub contended: bool,
+}
+
 #[cfg(test)]
 mod cache_fence_tests {
     use super::{

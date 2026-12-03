@@ -16,7 +16,7 @@ use crate::{
     ObjectKey,
     client::{BatchAcquireOutcome, LockCleanupOutcome, LockClient},
     error::{LockError, Result},
-    types::{CacheFenceProof, CacheFenceStamp, LockId, LockRequest, LockResponse, LockType},
+    types::{CacheFenceProof, CacheFenceStamp, LockAcquireStats, LockId, LockRequest, LockResponse, LockType},
 };
 use futures::{
     future::join_all,
@@ -53,8 +53,19 @@ const DEFERRED_UNLOCK_BACKOFF: [Duration; 5] = [
     Duration::from_secs(16),
 ];
 const LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const ENV_LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF_MS: &str = "RUSTFS_LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF_MS";
+const DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_INITIAL_BACKOFF_MS: u64 = 5;
+const ENV_LOCK_ACQUIRE_RETRY_MAX_BACKOFF_MS: &str = "RUSTFS_LOCK_ACQUIRE_RETRY_MAX_BACKOFF_MS";
+const DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_MAX_BACKOFF_MS: u64 = 25;
 // Bound a peer's contention wait without discarding slow responses to that wait.
 const LOCK_PEER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(1);
+// Bound first-round optimistic parallel Exclusive fanout contention wait across
+// multi-voter sets so N-node local-first split votes yield within 15ms instead of
+// deadlocking all voters for 1s, while keeping 1-RTT cold-key fast-path latency.
+const ENV_LOCK_EXCLUSIVE_PROBE_TIMEOUT_MS: &str = "RUSTFS_LOCK_EXCLUSIVE_PROBE_TIMEOUT_MS";
+const DEFAULT_LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT_MS: u64 = 15;
+#[cfg(test)]
+const LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(DEFAULT_LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT_MS);
 // A retrying writer must keep its queue position through longer reader holds.
 const LOCK_PEER_WRITER_RETRY_TIMEOUT: Duration = LOCK_PEER_ACQUIRE_TIMEOUT.saturating_mul(2);
 const LOCK_ACQUIRE_SPARE_HEDGES: usize = 1;
@@ -502,6 +513,7 @@ pub struct DistributedLockGuard {
     lock_lost: Arc<LockLostSignal>,
     write_domain: Option<Box<WriteDomainOwnership>>,
     cache_fence_proof: Option<CacheFenceProof>,
+    acquire_stats: LockAcquireStats,
 }
 
 impl DistributedLockGuard {
@@ -517,6 +529,17 @@ impl DistributedLockGuard {
         lock_type: LockType,
         heartbeat: LockHeartbeatConfig,
         track_write_votes: bool,
+    ) -> Self {
+        Self::new_with_stats(lock_id, entries, lock_type, heartbeat, track_write_votes, LockAcquireStats::default())
+    }
+
+    fn new_with_stats(
+        lock_id: LockId,
+        entries: Vec<HeldLockEntry>,
+        lock_type: LockType,
+        heartbeat: LockHeartbeatConfig,
+        track_write_votes: bool,
+        acquire_stats: LockAcquireStats,
     ) -> Self {
         record_lock_held_acquire(lock_type);
         let cache_fence_proof = (lock_type == LockType::Shared)
@@ -569,6 +592,7 @@ impl DistributedLockGuard {
             refresh_task,
             lock_lost,
             cache_fence_proof,
+            acquire_stats,
         }
     }
 
@@ -718,6 +742,11 @@ impl DistributedLockGuard {
         self.cache_fence_proof.as_ref()
     }
 
+    /// Quantitative telemetry captured during lock acquisition.
+    pub fn acquire_stats(&self) -> LockAcquireStats {
+        self.acquire_stats
+    }
+
     /// Whether the guard's heartbeat has observed a refresh-quorum loss.
     pub fn is_lock_lost(&self) -> bool {
         self.lock_lost.is_lost()
@@ -844,7 +873,7 @@ fn normalized_batch_outcome(request: &LockRequest, outcome: Option<BatchAcquireO
 }
 
 enum LockAcquireQuorumResult {
-    Granted(Vec<HeldLockEntry>),
+    Granted(Vec<HeldLockEntry>, LockAcquireStats),
     Failed(LockAcquireQuorumFailure),
 }
 
@@ -854,6 +883,7 @@ struct LockAcquireQuorumFailure {
     kind: LockAcquireFailureKind,
     quorum_impossible: bool,
     attempt_timed_out: bool,
+    dispatched_vote_rpcs: u32,
 }
 
 /// Whether both domains contain the same nonempty set of distinct write voters.
@@ -929,7 +959,7 @@ impl DistributedLock {
     /// Acquire a lock and return a RAII guard
     #[hotpath::measure]
     pub(crate) async fn acquire_guard(&self, request: &LockRequest) -> Result<Option<DistributedLockGuard>> {
-        self.acquire_guard_for_domain(request, false).await
+        self.acquire_guard_inner(request, false, false).await
     }
 
     async fn acquire_guard_for_domain(
@@ -937,13 +967,31 @@ impl DistributedLock {
         request: &LockRequest,
         track_write_votes: bool,
     ) -> Result<Option<DistributedLockGuard>> {
+        self.acquire_guard_inner(request, track_write_votes, false).await
+    }
+
+    #[hotpath::measure]
+    pub(crate) async fn acquire_guard_with_contended_hint(
+        &self,
+        request: &LockRequest,
+        contended_hint: bool,
+    ) -> Result<Option<DistributedLockGuard>> {
+        self.acquire_guard_inner(request, false, contended_hint).await
+    }
+
+    async fn acquire_guard_inner(
+        &self,
+        request: &LockRequest,
+        track_write_votes: bool,
+        contended_hint: bool,
+    ) -> Result<Option<DistributedLockGuard>> {
         if self.clients.is_empty() {
             return Err(LockError::internal("No lock clients available"));
         }
 
         let required_quorum = self.required_quorum(request.lock_type);
-        match self.acquire_lock_quorum_with_retry(request).await? {
-            LockAcquireQuorumResult::Granted(grants) => {
+        match self.acquire_lock_quorum_with_retry(request, contended_hint).await? {
+            LockAcquireQuorumResult::Granted(grants, acquire_stats) => {
                 // Refresh and release use the exact IDs returned by the voters.
                 let heartbeat = LockHeartbeatConfig {
                     ttl: request.ttl,
@@ -952,12 +1000,13 @@ impl DistributedLock {
                     owner: request.owner.clone(),
                     resource: request.resource.clone(),
                 };
-                Ok(Some(DistributedLockGuard::new(
+                Ok(Some(DistributedLockGuard::new_with_stats(
                     LockId::new_unique(&request.resource),
                     grants,
                     request.lock_type,
                     heartbeat,
                     track_write_votes,
+                    acquire_stats,
                 )))
             }
             LockAcquireQuorumResult::Failed(failure) => {
@@ -1006,10 +1055,25 @@ impl DistributedLock {
         timeout: Duration,
         ttl: Duration,
     ) -> Result<Option<DistributedLockGuard>> {
+        self.lock_guard_with_contended_hint(resource, owner, timeout, ttl, false)
+            .await
+    }
+
+    /// Acquire exclusive lock as a guard, optionally serializing round 1 on the canonical
+    /// anchor voter when the initiator already observed local per-object write contention.
+    #[hotpath::measure]
+    pub async fn lock_guard_with_contended_hint(
+        &self,
+        resource: ObjectKey,
+        owner: &str,
+        timeout: Duration,
+        ttl: Duration,
+        contended_hint: bool,
+    ) -> Result<Option<DistributedLockGuard>> {
         let req = LockRequest::new(resource, LockType::Exclusive, owner)
             .with_acquire_timeout(timeout)
             .with_ttl(ttl);
-        self.acquire_guard(&req).await
+        self.acquire_guard_with_contended_hint(&req, contended_hint).await
     }
 
     /// Acquire this domain's write quorum, retaining any same-key peer leases
@@ -1079,12 +1143,14 @@ impl DistributedLock {
                 achieved: votes.len(),
             });
         }
+        let mut acquire_stats = LockAcquireStats::default();
         if votes.len() < self.quorum {
             let remaining = Self::new_shared(Arc::clone(&self.namespace), missing.into(), self.quorum - votes.len());
             let additional = remaining
                 .acquire_guard_for_domain(&request, true)
                 .await?
                 .ok_or_else(|| LockError::timeout(resource.to_string(), timeout))?;
+            acquire_stats = additional.acquire_stats();
             votes.extend(additional.write_votes().iter().cloned());
             owners.push(Arc::new(NamespaceLockGuard::Standard(additional)));
         }
@@ -1112,6 +1178,7 @@ impl DistributedLock {
                 votes: votes.into(),
                 owners,
             })),
+            acquire_stats,
         })
     }
 
@@ -1576,6 +1643,7 @@ impl DistributedLock {
         next_client_index: &mut usize,
         target_pending: usize,
         quorum_deadline: Instant,
+        dispatched_vote_rpcs: &mut u32,
     ) {
         while pending.len() < target_pending {
             if *next_client_index >= self.clients.len() {
@@ -1583,7 +1651,7 @@ impl DistributedLock {
             }
             let idx = *next_client_index;
             *next_client_index = (*next_client_index).saturating_add(1);
-            self.spawn_lock_request(pending, request, idx, quorum_deadline);
+            self.spawn_lock_request(pending, request, idx, quorum_deadline, dispatched_vote_rpcs);
         }
     }
 
@@ -1593,10 +1661,12 @@ impl DistributedLock {
         request: &LockRequest,
         idx: usize,
         quorum_deadline: Instant,
+        dispatched_vote_rpcs: &mut u32,
     ) {
         let Some(client) = self.clients.get(idx).cloned() else {
             return;
         };
+        *dispatched_vote_rpcs = dispatched_vote_rpcs.saturating_add(1);
         let mut request = request.clone();
         let scheduled = Instant::now();
         pending.spawn(async move {
@@ -1627,8 +1697,64 @@ impl DistributedLock {
         });
     }
 
+    fn round_retry_backoff_bounds() -> (Duration, Duration) {
+        #[cfg(test)]
+        {
+            let initial_ms = rustfs_utils::get_env_u64(
+                ENV_LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF_MS,
+                DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_INITIAL_BACKOFF_MS,
+            )
+            .max(1);
+            let max_ms =
+                rustfs_utils::get_env_u64(ENV_LOCK_ACQUIRE_RETRY_MAX_BACKOFF_MS, DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_MAX_BACKOFF_MS)
+                    .max(initial_ms);
+            (Duration::from_millis(initial_ms), Duration::from_millis(max_ms))
+        }
+        #[cfg(not(test))]
+        {
+            static CACHED: std::sync::OnceLock<(Duration, Duration)> = std::sync::OnceLock::new();
+            *CACHED.get_or_init(|| {
+                let initial_ms = rustfs_utils::get_env_u64(
+                    ENV_LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF_MS,
+                    DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_INITIAL_BACKOFF_MS,
+                )
+                .max(1);
+                let max_ms = rustfs_utils::get_env_u64(
+                    ENV_LOCK_ACQUIRE_RETRY_MAX_BACKOFF_MS,
+                    DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_MAX_BACKOFF_MS,
+                )
+                .max(initial_ms);
+                (Duration::from_millis(initial_ms), Duration::from_millis(max_ms))
+            })
+        }
+    }
+
+    fn exclusive_first_attempt_probe_timeout() -> Duration {
+        #[cfg(test)]
+        {
+            match rustfs_utils::get_env_u64(ENV_LOCK_EXCLUSIVE_PROBE_TIMEOUT_MS, DEFAULT_LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT_MS) {
+                0 => LOCK_PEER_ACQUIRE_TIMEOUT,
+                ms => Duration::from_millis(ms),
+            }
+        }
+        #[cfg(not(test))]
+        {
+            static CACHED: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+            *CACHED.get_or_init(|| {
+                match rustfs_utils::get_env_u64(ENV_LOCK_EXCLUSIVE_PROBE_TIMEOUT_MS, DEFAULT_LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT_MS)
+                {
+                    0 => LOCK_PEER_ACQUIRE_TIMEOUT,
+                    ms => Duration::from_millis(ms),
+                }
+            })
+        }
+    }
+
     fn lock_acquire_retry_backoff(attempt: usize, rng: &mut impl rand::Rng) -> Duration {
-        let base = LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF.saturating_mul(attempt.try_into().unwrap_or(u32::MAX));
+        let (initial, max_backoff) = Self::round_retry_backoff_bounds();
+        let base = initial
+            .saturating_mul(attempt.try_into().unwrap_or(u32::MAX))
+            .min(max_backoff);
         let jitter = base / 4;
         let lower = base.saturating_sub(jitter);
         let upper = base.saturating_add(jitter);
@@ -2087,11 +2213,16 @@ impl DistributedLock {
         }
     }
 
-    async fn acquire_lock_quorum_with_retry(&self, request: &LockRequest) -> Result<LockAcquireQuorumResult> {
+    async fn acquire_lock_quorum_with_retry(
+        &self,
+        request: &LockRequest,
+        contended_hint: bool,
+    ) -> Result<LockAcquireQuorumResult> {
         let start = Instant::now();
         let deadline = start.checked_add(request.acquire_timeout).unwrap_or(start);
         let mut attempt = 1;
         let mut last_failure: Option<LockAcquireQuorumFailure> = None;
+        let mut dispatched_vote_rpcs = 0_u32;
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2101,9 +2232,12 @@ impl DistributedLock {
 
             let mut attempt_request = request.clone();
             // Give later writer attempts enough queue time to outlast readers that entered the gap.
-            let exclusive_retry = request.lock_type == LockType::Exclusive && attempt > 1;
+            let exclusive = request.lock_type == LockType::Exclusive;
+            let exclusive_retry = exclusive && (attempt > 1 || contended_hint);
             let peer_wait_limit = if exclusive_retry {
                 LOCK_PEER_WRITER_RETRY_TIMEOUT
+            } else if exclusive && !crate::fast_lock::is_publication_fence(&request.resource) {
+                Self::exclusive_first_attempt_probe_timeout()
             } else {
                 LOCK_PEER_ACQUIRE_TIMEOUT
             };
@@ -2112,7 +2246,7 @@ impl DistributedLock {
 
             // Object writers start at the anchor. An anchor-only refusal can represent
             // a single stale or contended voter, so the next attempt may bypass it.
-            let serialize_on_anchor = (exclusive_retry || (self.order_object_writes && request.lock_type == LockType::Exclusive))
+            let serialize_on_anchor = (exclusive_retry || (self.order_object_writes && exclusive))
                 && !last_failure
                     .as_ref()
                     .is_some_and(|failure| matches!(failure.kind, LockAcquireFailureKind::AnchorContention));
@@ -2120,9 +2254,15 @@ impl DistributedLock {
                 .acquire_lock_quorum_once(&attempt_request, deadline, serialize_on_anchor)
                 .await?
             {
-                LockAcquireQuorumResult::Granted(grants) => return Ok(LockAcquireQuorumResult::Granted(grants)),
+                LockAcquireQuorumResult::Granted(grants, mut stats) => {
+                    stats.vote_rpcs_dispatched = stats.vote_rpcs_dispatched.saturating_add(dispatched_vote_rpcs);
+                    stats.attempts = u32::try_from(attempt).unwrap_or(u32::MAX);
+                    stats.contended |= contended_hint || attempt > 1;
+                    return Ok(LockAcquireQuorumResult::Granted(grants, stats));
+                }
                 LockAcquireQuorumResult::Failed(failure) => failure,
             };
+            dispatched_vote_rpcs = dispatched_vote_rpcs.saturating_add(failure.dispatched_vote_rpcs);
             tracing::trace!(
                 target: "rustfs_lock::namespace_owner",
                 event = EVENT_NAMESPACE_LOCK_ACQUIRE,
@@ -2188,6 +2328,7 @@ impl DistributedLock {
             kind,
             quorum_impossible: matches!(kind, LockAcquireFailureKind::UnrecoverableQuorum),
             attempt_timed_out: true,
+            dispatched_vote_rpcs: 0,
         }
     }
 
@@ -2216,6 +2357,8 @@ impl DistributedLock {
             fallback_lock_id: &request.lock_id,
         };
         let mut next_client_index = 0usize;
+        let mut dispatched_vote_rpcs = 0_u32;
+        let mut had_voter_contention = false;
         let initial_target = if anchor_serialized {
             1
         } else {
@@ -2223,7 +2366,14 @@ impl DistributedLock {
                 .saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
                 .min(self.clients.len())
         };
-        self.spawn_lock_requests_until(&mut round.pending, request, &mut next_client_index, initial_target, quorum_deadline);
+        self.spawn_lock_requests_until(
+            &mut round.pending,
+            request,
+            &mut next_client_index,
+            initial_target,
+            quorum_deadline,
+            &mut dispatched_vote_rpcs,
+        );
         let mut last_failure = None;
         let mut last_failure_kind = None;
         let mut last_hard_failure_kind = None;
@@ -2257,7 +2407,7 @@ impl DistributedLock {
                         for (idx, retry) in retries.iter_mut().enumerate() {
                             if retry.deadline.is_some_and(|deadline| deadline <= now) {
                                 retry.deadline = None;
-                                self.spawn_lock_request(&mut round.pending, request, idx, quorum_deadline);
+                                self.spawn_lock_request(&mut round.pending, request, idx, quorum_deadline, &mut dispatched_vote_rpcs);
                             }
                         }
                     }
@@ -2273,7 +2423,7 @@ impl DistributedLock {
                             round.pending.len().saturating_add(1)
                         };
                         self.spawn_lock_requests_until(
-                            &mut round.pending, request, &mut next_client_index, target_pending, quorum_deadline,
+                            &mut round.pending, request, &mut next_client_index, target_pending, quorum_deadline, &mut dispatched_vote_rpcs,
                         );
                     }
                     hedge_timer.as_mut().reset(now.checked_add(hedge_interval).unwrap_or(quorum_deadline));
@@ -2309,6 +2459,7 @@ impl DistributedLock {
                         // Only an authoritative no-grant response is safe to retry under
                         // the same ID. A successful or still-pending voter is never retried.
                         if is_definitive_lock_contention(&error) {
+                            had_voter_contention = true;
                             // Before a hedge starts, let the anchor arbitrate contention
                             // without acquiring partial votes at the remaining peers.
                             if anchor_serialized && idx == 0 && next_client_index == 1 {
@@ -2318,6 +2469,7 @@ impl DistributedLock {
                                     kind: LockAcquireFailureKind::AnchorContention,
                                     quorum_impossible: false,
                                     attempt_timed_out: false,
+                                    dispatched_vote_rpcs,
                                 }));
                             }
                             if retries.is_empty() {
@@ -2371,6 +2523,7 @@ impl DistributedLock {
                     kind: last_hard_failure_kind.unwrap_or(LockAcquireFailureKind::UnrecoverableQuorum),
                     quorum_impossible: true,
                     attempt_timed_out: false,
+                    dispatched_vote_rpcs,
                 }));
             }
 
@@ -2387,10 +2540,18 @@ impl DistributedLock {
                         kind: LockAcquireFailureKind::RetryableContention,
                         quorum_impossible: false,
                         attempt_timed_out: false,
+                        dispatched_vote_rpcs,
                     }));
                 }
                 round.release_pending("distributed_lock_success_cleanup");
-                return Ok(LockAcquireQuorumResult::Granted(std::mem::take(&mut round.grants)));
+                return Ok(LockAcquireQuorumResult::Granted(
+                    std::mem::take(&mut round.grants),
+                    LockAcquireStats {
+                        vote_rpcs_dispatched: dispatched_vote_rpcs,
+                        attempts: 1,
+                        contended: had_voter_contention,
+                    },
+                ));
             }
 
             let needed = required_quorum.saturating_sub(round.grants.len());
@@ -2400,6 +2561,7 @@ impl DistributedLock {
                 &mut next_client_index,
                 needed.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES),
                 quorum_deadline,
+                &mut dispatched_vote_rpcs,
             );
             let unstarted_clients = self.clients.len().saturating_sub(next_client_index);
             // Scheduled retries cannot rescue an otherwise impossible round. Roll back
@@ -2426,17 +2588,16 @@ impl DistributedLock {
                     kind,
                     quorum_impossible,
                     attempt_timed_out: false,
+                    dispatched_vote_rpcs,
                 }));
             }
         }
 
         if Instant::now() >= quorum_deadline {
             let achieved = round.rollback("distributed_lock_attempt_timeout", "distributed_lock_attempt_timeout_cleanup");
-            return Ok(LockAcquireQuorumResult::Failed(Self::lock_acquire_attempt_timeout(
-                achieved,
-                last_failure,
-                last_failure_kind,
-            )));
+            let mut failure = Self::lock_acquire_attempt_timeout(achieved, last_failure, last_failure_kind);
+            failure.dispatched_vote_rpcs = dispatched_vote_rpcs;
+            return Ok(LockAcquireQuorumResult::Failed(failure));
         }
 
         let achieved = round.rollback("distributed_lock_quorum_rollback", "distributed_lock_failure_cleanup");
@@ -2457,6 +2618,7 @@ impl DistributedLock {
             kind,
             quorum_impossible,
             attempt_timed_out: false,
+            dispatched_vote_rpcs,
         }))
     }
 }
@@ -2486,10 +2648,12 @@ mod batch_retry_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        BatchLockPeerDiagnostics, DEFERRED_UNLOCK_BACKOFF, DistributedLock, HeldLockEntry, LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF,
-        LOCK_ACQUIRE_SPARE_HEDGES, LOCK_PEER_ACQUIRE_TIMEOUT, LOCK_PEER_WRITER_RETRY_TIMEOUT, LockAcquireFailureKind,
-        LockAcquireQuorumFailure, LockAcquireQuorumResult, LockLostSignal, UNLOCK_RETRY_ATTEMPTS, UNLOCK_RETRY_BACKOFF,
-        is_definitive_lock_contention, is_remote_lock_rpc_failure, should_warn_lock_failure,
+        BatchLockPeerDiagnostics, DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_INITIAL_BACKOFF_MS,
+        DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_MAX_BACKOFF_MS, DEFERRED_UNLOCK_BACKOFF, DistributedLock, HeldLockEntry,
+        LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF, LOCK_ACQUIRE_SPARE_HEDGES, LOCK_PEER_ACQUIRE_TIMEOUT,
+        LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT, LOCK_PEER_WRITER_RETRY_TIMEOUT, LockAcquireFailureKind, LockAcquireQuorumFailure,
+        LockAcquireQuorumResult, LockLostSignal, UNLOCK_RETRY_ATTEMPTS, UNLOCK_RETRY_BACKOFF, is_definitive_lock_contention,
+        is_remote_lock_rpc_failure, should_warn_lock_failure,
     };
     use crate::{
         GlobalLockManager, LocalClient, LockCleanupOutcome, LockError, LockId, LockInfo, LockRequest, LockResponse, LockStats,
@@ -2761,7 +2925,9 @@ mod tests {
     #[test]
     fn lock_acquire_retry_backoff_uses_bounded_jitter() {
         let mut rng = StdRng::seed_from_u64(42);
-        let base = LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF * 3;
+        let initial = Duration::from_millis(DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_INITIAL_BACKOFF_MS);
+        let max_backoff = Duration::from_millis(DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_MAX_BACKOFF_MS);
+        let base = initial * 3;
         let jitter = base / 4;
         let lower = base - jitter;
         let upper = base + jitter;
@@ -2776,6 +2942,10 @@ mod tests {
         let mut upper_rng = ConstantRng(u64::MAX);
         assert_eq!(DistributedLock::lock_acquire_retry_backoff(3, &mut lower_rng), lower);
         assert_eq!(DistributedLock::lock_acquire_retry_backoff(3, &mut upper_rng), upper);
+
+        // High attempt counts must stay bounded by the retry ceiling.
+        let capped_upper = max_backoff + (max_backoff / 4);
+        assert_eq!(DistributedLock::lock_acquire_retry_backoff(32, &mut upper_rng), capped_upper);
     }
 
     /// Counting test client: acquires successfully and echoes back request.lock_id as
@@ -3018,7 +3188,7 @@ mod tests {
             .acquire_lock_quorum_once(&request, started + budget, true)
             .await
             .expect("retry round");
-        let LockAcquireQuorumResult::Granted(votes) = votes else {
+        let LockAcquireQuorumResult::Granted(votes, _) = votes else {
             panic!("the remaining voters should form quorum");
         };
         assert_eq!(votes.len(), 3);
@@ -4130,7 +4300,7 @@ mod tests {
                 .await
                 .expect("the three remaining peers can form quorum");
 
-            let LockAcquireQuorumResult::Granted(grants) = result else {
+            let LockAcquireQuorumResult::Granted(grants, _) = result else {
                 panic!("the three remaining voters should form quorum");
             };
             assert_eq!(grants.len(), 3);
@@ -4607,7 +4777,7 @@ mod tests {
         let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
             .with_acquire_timeout(Duration::from_millis(120));
 
-        let failure = expect_quorum_failure(lock.acquire_lock_quorum_with_retry(&request).await.unwrap());
+        let failure = expect_quorum_failure(lock.acquire_lock_quorum_with_retry(&request, false).await.unwrap());
 
         assert_matches!(failure.kind, LockAcquireFailureKind::NonRetryable);
         assert!(failure.error.contains("permission denied"), "unexpected error: {}", failure.error);
@@ -4672,8 +4842,12 @@ mod tests {
             assert!(!seen_timeouts.is_empty(), "expected lock clients to observe acquire timeouts");
             let first_round_id = &seen_timeouts[0].0;
             for (id, dispatched, timeout) in seen_timeouts.iter() {
-                let limit = if lock_type == LockType::Exclusive && id != first_round_id {
-                    LOCK_PEER_WRITER_RETRY_TIMEOUT
+                let limit = if lock_type == LockType::Exclusive {
+                    if id != first_round_id {
+                        LOCK_PEER_WRITER_RETRY_TIMEOUT
+                    } else {
+                        LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT
+                    }
                 } else {
                     LOCK_PEER_ACQUIRE_TIMEOUT
                 };
@@ -4681,7 +4855,12 @@ mod tests {
                 let remaining = request.acquire_timeout.saturating_sub(dispatched.duration_since(started));
                 assert!(*timeout <= remaining, "a peer wait must fit the caller's remaining budget");
             }
-            assert_eq!(seen_timeouts[0].2, LOCK_PEER_ACQUIRE_TIMEOUT, "the first probe must retain its limit");
+            let expected_first_limit = if lock_type == LockType::Exclusive {
+                LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT
+            } else {
+                LOCK_PEER_ACQUIRE_TIMEOUT
+            };
+            assert_eq!(seen_timeouts[0].2, expected_first_limit, "the first probe must retain its limit");
             if lock_type == LockType::Exclusive {
                 assert!(
                     seen_timeouts
