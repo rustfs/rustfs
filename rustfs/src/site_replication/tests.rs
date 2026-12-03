@@ -2091,7 +2091,7 @@ fn test_reconcile_site_replication_bucket_targets_keeps_operator_target_to_peer(
         reset_id: "bucket-level-reset".to_string(),
         ..Default::default()
     };
-    let reconciled = reconcile_site_replication_bucket_targets(
+    let mut reconciled = reconcile_site_replication_bucket_targets(
         BucketTargets {
             targets: vec![operator_target.clone()],
         },
@@ -2110,7 +2110,7 @@ fn test_reconcile_site_replication_bucket_targets_keeps_operator_target_to_peer(
         "the operator target is untouched"
     );
     assert_eq!(kept.credentials.as_ref().map(|c| c.access_key.as_str()), Some("operator-key"));
-    let site_target = &reconciled.targets[1];
+    let site_target = reconciled.targets.pop().expect("the reconciled site target is last");
     assert_eq!(site_target.arn, "arn:minio:replication::remote:photos");
     assert_eq!(site_target.target_bucket, "photos");
     assert!(
@@ -2145,7 +2145,7 @@ fn test_reconcile_site_replication_bucket_targets_keeps_operator_target_to_peer(
     // be adopted as the site-replication target ARN, which would duplicate the
     // operator target ARN in `BucketTargets` and disable both target clients.
     let operator_peer_arn = "arn:minio:replication:us-east-1:remote:photos-dst".to_string();
-    let mut operator_on_peer = operator_target.clone();
+    let mut operator_on_peer = operator_target;
     operator_on_peer.arn = operator_peer_arn.clone();
     let operator_config = PersistedReplicationConfiguration {
         role: String::new(),
@@ -2153,7 +2153,7 @@ fn test_reconcile_site_replication_bucket_targets_keeps_operator_target_to_peer(
     };
     let reconciled_with_cfg = reconcile_site_replication_bucket_targets(
         BucketTargets {
-            targets: vec![operator_on_peer.clone(), site_target.clone()],
+            targets: vec![operator_on_peer, site_target],
         },
         "photos",
         &state,
