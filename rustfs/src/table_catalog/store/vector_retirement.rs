@@ -128,7 +128,11 @@ fn stamp_progress(
     progress.last_update_id = maintenance_uuid_from_digest(digest);
     progress.last_update_sha256 = hex_simd::encode_to_string(digest, hex_simd::AsciiCase::Lower);
     progress.revision = Uuid::new_v4();
-    progress.updated_at = maintenance_now();
+    let now_ts = OffsetDateTime::now_utc();
+    let clamped = vector_maintenance_timestamp(&progress.created_at)
+        .ok()
+        .map_or(now_ts, |created| now_ts.max(created));
+    progress.updated_at = maintenance_format_time(clamped);
     Ok(())
 }
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
@@ -1072,13 +1076,19 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         target.receipt = if failure.is_some() {
             None
         } else {
+            let now_ts = OffsetDateTime::now_utc();
+            let clamped_completed = target
+                .dispatch
+                .as_ref()
+                .and_then(|dispatch| vector_maintenance_timestamp(&dispatch.admitted_at).ok())
+                .map_or(now_ts, |admitted| now_ts.max(admitted));
             Some(VectorRetirementReceiptV1 {
                 outcome: if state == VectorRetirementTargetState::DeleteCommitted {
                     VectorRetirementReceiptOutcome::DeleteCommitted
                 } else {
                     VectorRetirementReceiptOutcome::AbsentAfterRecovery
                 },
-                completed_at: maintenance_now(),
+                completed_at: maintenance_format_time(clamped_completed),
                 accounting,
                 recovery_pending: counts.0,
                 recovery_blocked: counts.1,

@@ -108,6 +108,7 @@ impl ResourceFixture {
                 handle,
                 tags: BTreeMap::from([("department".into(), "research".into())]),
                 policy: None,
+                encryption: VectorEffectiveEncryptionV1::Unencrypted,
             },
             index_name: CatalogName::parse(INDEX).unwrap(),
             resource,

@@ -408,6 +408,11 @@ fn vector_aws_sdk_business_operations_use_real_iam_and_storage() {
                 "Effect":"Deny", "Principal":"*", "Action":"s3vectors:GetVectorBucket", "Resource":bucket_arn
             }]})
             .to_string();
+            assert_sdk_error!(
+                client.get_vector_bucket_policy().vector_bucket_name(&bucket).send().await,
+                "NotFoundException",
+                404
+            );
             client
                 .put_vector_bucket_policy()
                 .vector_bucket_name(&bucket)
@@ -436,13 +441,11 @@ fn vector_aws_sdk_business_operations_use_real_iam_and_storage() {
                 .send()
                 .await
                 .unwrap();
-            let stored = client
-                .get_vector_bucket_policy()
-                .vector_bucket_name(&bucket)
-                .send()
-                .await
-                .unwrap();
-            assert!(stored.policy().is_none());
+            assert_sdk_error!(
+                client.get_vector_bucket_policy().vector_bucket_name(&bucket).send().await,
+                "NotFoundException",
+                404
+            );
             client.get_vector_bucket().vector_bucket_name(&bucket).send().await.unwrap();
 
             let created = client
@@ -575,6 +578,52 @@ fn vector_aws_sdk_business_operations_use_real_iam_and_storage() {
             assert_eq!(query.vectors()[0].metadata(), Some(&metadata("included")));
             assert_eq!(query.distance_metric(), Some(&DistanceMetric::Euclidean));
             assert!(query.next_token().is_none());
+
+            let bad_dim_err = client
+                .query_vectors()
+                .index_arn(index_arn)
+                .query_vector(VectorData::Float32(vec![0.0, 0.0, 0.0]))
+                .top_k(1)
+                .send()
+                .await
+                .unwrap_err();
+            let bad_dim_fields = match bad_dim_err.as_service_error().unwrap() {
+                aws_sdk_s3vectors::operation::query_vectors::QueryVectorsError::ValidationException(ve) => ve.field_list(),
+                other => panic!("expected ValidationException, got {other:?}"),
+            };
+            assert_eq!(bad_dim_fields[0].path(), "queryVector.float32");
+
+            let bad_filter_err = client
+                .query_vectors()
+                .index_arn(index_arn)
+                .query_vector(VectorData::Float32(vec![0.0, 0.0]))
+                .top_k(1)
+                .filter(Document::Object(HashMap::from([(
+                    "private".into(),
+                    Document::String("non-filterable".into()),
+                )])))
+                .send()
+                .await
+                .unwrap_err();
+            let bad_filter_fields = match bad_filter_err.as_service_error().unwrap() {
+                aws_sdk_s3vectors::operation::query_vectors::QueryVectorsError::ValidationException(ve) => ve.field_list(),
+                other => panic!("expected ValidationException, got {other:?}"),
+            };
+            assert_eq!(bad_filter_fields[0].path(), "filter");
+
+            let dup_key_err = client
+                .put_vectors()
+                .index_arn(index_arn)
+                .vectors(vector("dup", [1.0, 2.0], "first"))
+                .vectors(vector("dup", [3.0, 4.0], "second"))
+                .send()
+                .await
+                .unwrap_err();
+            let dup_key_fields = match dup_key_err.as_service_error().unwrap() {
+                aws_sdk_s3vectors::operation::put_vectors::PutVectorsError::ValidationException(ve) => ve.field_list(),
+                other => panic!("expected ValidationException, got {other:?}"),
+            };
+            assert_eq!(dup_key_fields[0].path(), "vectors[1].key");
 
             client.delete_vectors().index_arn(index_arn).keys("far").send().await.unwrap();
             let missing = client.get_vectors().index_arn(index_arn).keys("far").send().await.unwrap();
@@ -1094,6 +1143,8 @@ async fn permission_case(supplementary: bool) {
             denied!("TagResource", client.tag_resource().resource_arn(bucket_arn).tags("denied", "value"));
             denied!("UntagResource", client.untag_resource().resource_arn(bucket_arn).tag_keys("seed"));
             denied!("ListTagsForResource", client.list_tags_for_resource().resource_arn(bucket_arn));
+            denied!("GetVectorBucket", client.get_vector_bucket().vector_bucket_name(&absent_bucket));
+            denied!("GetIndex", client.get_index().vector_bucket_name(&bucket).index_name("sdk.absent"));
         }
         restore_permissions(&fixture).await;
         assert_sdk_error!(

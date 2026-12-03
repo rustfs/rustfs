@@ -421,3 +421,46 @@ fn persisted_checkpoint_keeps_the_starting_watch_across_mixed_requests() {
     assert_eq!(loaded.info.scan_progress.unwrap().started_plan, start_plan);
     assert_eq!(loaded.info.scan_progress.unwrap().requested_plan, next_plan);
 }
+
+#[test]
+fn watched_coverage_survives_local_epoch_and_dirty_generation_changes() {
+    use crate::scanner_io::{ScannerBucketPlanDigests, scanner_single_bucket_coverage_digest};
+    use crate::{DataUsageCacheSource, DataUsageScanIdentity};
+    use rustfs_heal_contracts::heal_channel::HealScanMode;
+
+    let (proof, _) = fixture();
+    let bucket = crate::storage_api::scanner_io::BucketInfo {
+        name: proof.bucket.clone(),
+        ..Default::default()
+    };
+    let identity = DataUsageScanIdentity {
+        version: 1,
+        bucket_incarnation: proof.bucket_incarnation,
+        set_layout: proof.structure,
+        publication_epoch: 1,
+        tier_registry_generation: 2,
+        scan_mode: HealScanMode::Normal,
+    };
+    let source = DataUsageCacheSource::new(0, 0);
+    let plans = |identity, dirty, watched| {
+        let coverage = scanner_single_bucket_coverage_digest(&bucket, source, Some(identity), proof.digest());
+        ScannerBucketPlanDigests::from_work_plans(coverage, coverage, Some(dirty), watched)
+    };
+    let before = plans(identity, 10, true);
+    let after = plans(
+        DataUsageScanIdentity {
+            publication_epoch: 99,
+            ..identity
+        },
+        20,
+        true,
+    );
+    assert_eq!(before.coverage, after.coverage);
+    assert_ne!(before.reuse, after.reuse);
+    assert_ne!(plans(identity, 10, false).coverage, plans(identity, 20, false).coverage);
+    let replaced = DataUsageScanIdentity {
+        tier_registry_generation: 3,
+        ..identity
+    };
+    assert_ne!(before.coverage, plans(replaced, 10, true).coverage);
+}

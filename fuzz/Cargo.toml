@@ -13,6 +13,23 @@ cargo-fuzz = true
 name = "rustfs_fuzz"
 path = "src/lib.rs"
 
+[features]
+default = ["core", "s3-select"]
+core = [
+    "dep:rustfs-ecstore",
+    "dep:rustfs-filemeta",
+    "dep:rustfs-kms",
+    "dep:rustfs-lifecycle",
+    "dep:rustfs-notify",
+    "dep:rustfs-policy",
+    "dep:rustfs-rio",
+    "dep:rustfs-security-governance",
+    "dep:rustfs-signer",
+    "dep:rustfs-sse",
+    "dep:rustfs-utils",
+]
+s3-select = ["dep:rustfs-s3select-api", "dep:rustfs-s3select-query"]
+
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
 bytes = "1.12.2"
@@ -20,19 +37,19 @@ http = "1.6.0"
 jiff = { version = "1.0.2", features = ["serde"] }
 libfuzzer-sys = "0.4"
 quick-xml = { version = "0.42.0", features = ["serialize", "serde-types", "encoding"] }
-rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"] }
-rustfs-filemeta = { path = "../crates/filemeta" }
-rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"] }
-rustfs-lifecycle = { path = "../crates/lifecycle" }
-rustfs-notify = { path = "../crates/notify" }
-rustfs-policy = { path = "../crates/policy" }
-rustfs-rio = { path = "../crates/rio" }
-rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false }
-rustfs-s3select-query = { path = "../crates/s3select-query", default-features = false }
-rustfs-security-governance = { path = "../crates/security-governance" }
-rustfs-signer = { path = "../crates/signer" }
-rustfs-sse = { path = "../crates/sse", default-features = false }
-rustfs-utils = { path = "../crates/utils", features = ["compress", "path", "http"] }
+rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"], optional = true }
+rustfs-filemeta = { path = "../crates/filemeta", optional = true }
+rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"], optional = true }
+rustfs-lifecycle = { path = "../crates/lifecycle", optional = true }
+rustfs-notify = { path = "../crates/notify", optional = true }
+rustfs-policy = { path = "../crates/policy", optional = true }
+rustfs-rio = { path = "../crates/rio", optional = true }
+rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false, optional = true }
+rustfs-s3select-query = { path = "../crates/s3select-query", default-features = false, optional = true }
+rustfs-security-governance = { path = "../crates/security-governance", optional = true }
+rustfs-signer = { path = "../crates/signer", optional = true }
+rustfs-sse = { path = "../crates/sse", default-features = false, optional = true }
+rustfs-utils = { path = "../crates/utils", features = ["compress", "path", "http"], optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.1"
@@ -117,6 +134,7 @@ debug = "line-tables-only"
 [[bin]]
 name = "bucket_validation"
 path = "fuzz_targets/bucket_validation.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false
@@ -124,6 +142,7 @@ bench = false
 [[bin]]
 name = "archive_extract"
 path = "fuzz_targets/archive_extract.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false
@@ -131,6 +150,7 @@ bench = false
 [[bin]]
 name = "local_metadata"
 path = "fuzz_targets/local_metadata.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false
@@ -138,6 +158,7 @@ bench = false
 [[bin]]
 name = "policy_ingress"
 path = "fuzz_targets/policy_ingress.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false
@@ -145,6 +166,7 @@ bench = false
 [[bin]]
 name = "path_containment"
 path = "fuzz_targets/path_containment.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false
@@ -152,6 +174,7 @@ bench = false
 [[bin]]
 name = "sigv4_request"
 path = "fuzz_targets/sigv4_request.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false
@@ -159,6 +182,7 @@ bench = false
 [[bin]]
 name = "notify_xml"
 path = "fuzz_targets/notify_xml.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false
@@ -166,6 +190,7 @@ bench = false
 [[bin]]
 name = "fuzz_filemeta_decode"
 path = "fuzz_targets/fuzz_filemeta_decode.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false
@@ -173,6 +198,7 @@ bench = false
 [[bin]]
 name = "fuzz_bitrot_framing"
 path = "fuzz_targets/fuzz_bitrot_framing.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false
@@ -180,6 +206,7 @@ bench = false
 [[bin]]
 name = "fuzz_iam_policy_eval"
 path = "fuzz_targets/fuzz_iam_policy_eval.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false
@@ -187,6 +214,7 @@ bench = false
 [[bin]]
 name = "fuzz_kms_envelope"
 path = "fuzz_targets/fuzz_kms_envelope.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false
@@ -194,6 +222,7 @@ bench = false
 [[bin]]
 name = "fuzz_s3_sigv4_and_xml"
 path = "fuzz_targets/fuzz_s3_sigv4_and_xml.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false
@@ -201,6 +230,11 @@ bench = false
 [[bin]]
 name = "fuzz_s3_select_sql"
 path = "fuzz_targets/fuzz_s3_select_sql.rs"
+required-features = ["s3-select"]
 test = false
 doc = false
 bench = false
+
+[[test]]
+name = "corpus_smoke"
+required-features = ["core", "s3-select"]

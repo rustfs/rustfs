@@ -138,6 +138,7 @@ use rustfs_io_metrics::{
 use rustfs_lock::LockClient;
 #[cfg(test)]
 use rustfs_lock::LockManager;
+use rustfs_lock::distributed_lock::same_write_voters;
 use rustfs_lock::fast_lock::types::LockResult;
 use rustfs_lock::{FastLockGuard, NamespaceLock, NamespaceLockGuard, NamespaceLockWrapper, ObjectKey};
 use rustfs_madmin::heal_commands::{HealDriveInfo, HealResultItem, Infos};
@@ -507,9 +508,12 @@ fn release_materialized_read_lock(bucket: &str, object: &str, read_lock_guard: O
     drop(read_lock_guard);
 }
 
+const MULTIPART_GENERATED_VERSION_SUFFIX: &str = "multipart-generated-version-id";
+
 pub(crate) fn strip_internal_multipart_metadata(metadata: &mut HashMap<String, String>) {
     metadata.remove(RUSTFS_MULTIPART_BUCKET_KEY);
     metadata.remove(RUSTFS_MULTIPART_OBJECT_KEY);
+    rustfs_utils::http::metadata_compat::remove_str(metadata, MULTIPART_GENERATED_VERSION_SUFFIX);
     rustfs_utils::http::metadata_compat::remove_str(metadata, SUFFIX_BUCKET_INCARNATION_ID);
 }
 
@@ -4955,17 +4959,6 @@ pub(crate) fn same_distributed_lock_domain(left: &[Arc<dyn LockClient>], right: 
             .all(|right_client| left.iter().any(|left_client| Arc::ptr_eq(left_client, right_client)))
 }
 
-// Reusing a held writer additionally requires the same quorum, so repeated
-// clients must not give different weight to an otherwise identical domain.
-fn same_distributed_lock_quorum(left: &[Arc<dyn LockClient>], right: &[Arc<dyn LockClient>]) -> bool {
-    !left.is_empty()
-        && left.len() == right.len()
-        && left.iter().all(|client| {
-            left.iter().filter(|other| Arc::ptr_eq(client, other)).count() == 1
-                && right.iter().filter(|other| Arc::ptr_eq(client, other)).count() == 1
-        })
-}
-
 const ERASURE_CACHE_MAX_ENTRIES: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -5952,7 +5945,7 @@ impl SetDisks {
             (false, false) => Arc::ptr_eq(&self.local_lock_manager, &other.local_lock_manager),
             // Distributed lock clients receive the raw ObjectKey; the pool
             // namespace is not part of the key stored by their backends.
-            (true, true) => same_distributed_lock_quorum(&self.lockers, &other.lockers),
+            (true, true) => same_write_voters(&self.lockers, &other.lockers),
             _ => false,
         }
     }
@@ -10484,13 +10477,10 @@ mod tests {
         let a: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::new())));
         let b: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::new())));
         let c: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::new())));
-        assert!(same_distributed_lock_quorum(&[a.clone(), b.clone()], &[b.clone(), a.clone()]));
-        assert!(!same_distributed_lock_quorum(&[a.clone(), b.clone()], &[a.clone(), c]));
-        assert!(!same_distributed_lock_quorum(
-            &[a.clone(), a.clone(), b.clone()],
-            &[a.clone(), b.clone(), b]
-        ));
-        assert!(!same_distributed_lock_quorum(&[], &[]));
+        assert!(same_write_voters(&[a.clone(), b.clone()], &[b.clone(), a.clone()]));
+        assert!(!same_write_voters(&[a.clone(), b.clone()], &[a.clone(), c]));
+        assert!(!same_write_voters(&[a.clone(), a.clone(), b.clone()], &[a.clone(), b.clone(), b]));
+        assert!(!same_write_voters(&[], &[]));
     }
 
     #[tokio::test(flavor = "multi_thread")]

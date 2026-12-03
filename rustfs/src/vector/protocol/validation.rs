@@ -568,6 +568,10 @@ impl Validate for PutVectorBucketPolicyInput {
             let field_path = child_path(path, "vectorBucketArn");
             validate_string("VectorBucketArn", value, &field_path, region)?;
         }
+        {
+            let field_path = child_path(path, "policy");
+            validate_length(self.policy.len(), 1, 20 * 1024, &field_path)?;
+        }
         validate_bucket_selector(self.vector_bucket_name.as_deref(), self.vector_bucket_arn.as_deref())?;
         Ok(())
     }

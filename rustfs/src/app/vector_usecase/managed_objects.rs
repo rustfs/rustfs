@@ -108,7 +108,7 @@ impl CatalogManagedCandidateReader for ManagedLanceObjects {
         };
         Ok(Some(TableCatalogObject {
             data: bytes.to_vec(),
-            body_revision: info.data_dir.filter(|revision| !revision.is_nil()),
+            body_revision: info.logical_body_revision(),
             etag: info.etag,
             mod_time: info.mod_time,
         }))
@@ -165,7 +165,7 @@ impl ManagedLanceObjects {
                 source: Box::new(source),
             })?;
         Ok(TableCatalogObjectMetadata {
-            body_revision: info.data_dir.filter(|revision| !revision.is_nil()),
+            body_revision: info.logical_body_revision(),
             etag: info.etag,
             mod_time: info.mod_time,
             size,

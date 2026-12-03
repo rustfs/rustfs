@@ -86,6 +86,6 @@ fn vector_missing_request_context_preserves_managed_error_cause() {
             }
             other => panic!("unexpected missing-context error: {other:?}"),
         }
-        assert_eq!(service_error(error).code(), ErrorCode::InternalServer);
+        assert_eq!(service_error(Operation::GetVectors, error).code(), ErrorCode::InternalServer);
     });
 }

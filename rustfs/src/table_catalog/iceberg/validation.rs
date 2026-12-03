@@ -3719,6 +3719,16 @@ fn validate_i64_requirement_with_metadata_key(
     Ok(())
 }
 
+pub(crate) fn table_snapshot_ref_id(metadata: &serde_json::Value, ref_name: &str) -> Option<i64> {
+    // Iceberg's main branch also exists in older metadata without an explicit refs entry.
+    if ref_name == "main"
+        && let Some(id) = metadata.get("current-snapshot-id").and_then(serde_json::Value::as_i64)
+    {
+        return (id != -1).then_some(id);
+    }
+    metadata.get("refs")?.get(ref_name)?.get("snapshot-id")?.as_i64()
+}
+
 fn validate_ref_snapshot_requirement(
     metadata: &serde_json::Value,
     requirement: &serde_json::Value,
@@ -3727,11 +3737,7 @@ fn validate_ref_snapshot_requirement(
         .get("ref")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| TableCatalogStoreError::Invalid("assert-ref-snapshot-id requires ref".to_string()))?;
-    let refs = metadata.get("refs").and_then(serde_json::Value::as_object);
-    let actual = refs
-        .and_then(|refs| refs.get(ref_name))
-        .and_then(|reference| reference.get("snapshot-id"))
-        .and_then(serde_json::Value::as_i64);
+    let actual = table_snapshot_ref_id(metadata, ref_name);
     if requirement.get("snapshot-id").is_some_and(serde_json::Value::is_null) {
         if actual.is_some() {
             return Err(TableCatalogStoreError::Conflict(

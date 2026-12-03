@@ -43,7 +43,7 @@ struct CachedManagedReadEncryptionResolver {
     bucket: String,
     key: String,
     expected_raw_metadata: Arc<HashMap<String, String>>,
-    expected_normalized_metadata: HashMap<String, String>,
+    principal: SseKmsPrincipal,
     material: Option<CachedDekMaterial>,
 }
 
@@ -60,15 +60,14 @@ impl ObjectEncryptionResolver for CachedManagedReadEncryptionResolver {
             ));
         }
         if request.metadata != self.expected_raw_metadata.as_ref() {
-            let normalized = rustfs_sse::normalize_encryption_metadata_case(request.metadata).map_err(|conflict| {
-                EncryptionResolutionError::new(EncryptionResolutionErrorKind::InvalidMetadata, conflict.to_string())
-            })?;
-            if normalized.as_ref() != &self.expected_normalized_metadata {
-                return Err(EncryptionResolutionError::new(
-                    EncryptionResolutionErrorKind::InvalidMetadata,
-                    "cached read resolver encryption metadata changed",
-                ));
-            }
+            // Relocation can update object metadata while preserving the logical body revision.
+            return crate::app::storage_api::object_usecase::sse::managed_read_encryption_resolver(
+                self.bucket.clone(),
+                self.key.clone(),
+                self.principal.clone(),
+            )
+            .resolve_read_material(request)
+            .await;
         }
         Ok(self.material.as_ref().map(|material| ReadEncryptionMaterial {
             key_bytes: material.key_bytes,
@@ -281,11 +280,9 @@ impl ManagedObjectContext {
             ))
             .into());
         }
-        let revision = info
-            .data_dir
-            .filter(|id| !id.is_nil())
-            .ok_or(ManagedObjectError::MissingBodyRevision)?;
-        if expected.is_some_and(|expected| expected != revision) {
+        let logical_revision = info.logical_body_revision().ok_or(ManagedObjectError::MissingBodyRevision)?;
+        let physical_revision = info.data_dir.filter(|id| !id.is_nil());
+        if expected.is_some_and(|expected| expected != logical_revision && Some(expected) != physical_revision) {
             return Err(ManagedObjectError::BodyRevisionMismatch);
         }
         self.validate_encryption_metadata(key, &info.user_defined, principal).await
@@ -576,9 +573,7 @@ impl DefaultObjectUsecase {
                 upload.origin(principal, Some(helper)),
             )
             .await?;
-        info.data_dir
-            .filter(|value| !value.is_nil())
-            .ok_or(ManagedObjectError::MissingBodyRevision)?;
+        info.logical_body_revision().ok_or(ManagedObjectError::MissingBodyRevision)?;
         info.get_actual_size().map_err(ApiError::from)?;
         Ok(info)
     }
@@ -826,9 +821,7 @@ impl DefaultObjectUsecase {
             .await?;
         let info = committed.obj_info.clone();
         committed.finish(&Ok(()), StatusCode::OK, &HeaderMap::new());
-        info.data_dir
-            .filter(|id| !id.is_nil())
-            .ok_or(ManagedObjectError::MissingBodyRevision)?;
+        info.logical_body_revision().ok_or(ManagedObjectError::MissingBodyRevision)?;
         Ok(info)
     }
 
@@ -1030,10 +1023,7 @@ impl DefaultObjectUsecase {
             // Authorize the stored key before the reader can unwrap any encryption material.
             let info = store.get_object_info(bucket, key, &opts).await.map_err(ApiError::from)?;
             context.validate_object(&info, key, expected_body_revision, principal).await?;
-            let revision = info
-                .data_dir
-                .filter(|id| !id.is_nil())
-                .ok_or(ManagedObjectError::MissingBodyRevision)?;
+            let revision = info.logical_body_revision().ok_or(ManagedObjectError::MissingBodyRevision)?;
             let resolver = if context.encryption != ManagedEncryption::Unencrypted && !principal.is_managed_maintenance() {
                 let normalized = rustfs_sse::normalize_encryption_metadata_case(&info.user_defined)
                     .map_err(|_| ManagedObjectError::EncryptionMismatch)?
@@ -1074,7 +1064,7 @@ impl DefaultObjectUsecase {
                     bucket: bucket.to_owned(),
                     key: key.to_owned(),
                     expected_raw_metadata: info.user_defined.clone(),
-                    expected_normalized_metadata: normalized,
+                    principal: principal.clone(),
                     material: Some(CachedDekMaterial {
                         key_bytes: material.key_bytes,
                         mode,
@@ -1116,15 +1106,9 @@ impl DefaultObjectUsecase {
                 request_id,
             })
             .await?;
-        if result.0.delete_marker {
-            return Err(ApiError::from(StorageError::ObjectNotFound(bucket.to_owned(), key.to_owned())).into());
-        }
-        if result.0.data_dir != info.data_dir {
-            return Err(ManagedObjectError::BodyRevisionMismatch);
-        }
-        if result.0.user_defined != info.user_defined {
-            context.validate_object(&result.0, key, info.data_dir, principal).await?;
-        }
+        context
+            .validate_object(&result.0, key, info.logical_body_revision(), principal)
+            .await?;
         if guard.is_lock_lost() {
             return Err(ApiError::from(StorageError::PreconditionFailed).into());
         }
@@ -1893,7 +1877,7 @@ pub(super) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn managed_index_encryption_override_and_object_mismatch_are_checked() {
-        let (usecase, plain, _, _reset) = managed_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
+        let (usecase, plain, store, _reset) = managed_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
         let plaintext_key = format!("{}plaintext.bin", plain.access.allowed_prefix());
         let plaintext = usecase
             .managed_create_object(&plain, &plaintext_key, 5, futures::stream::iter([Ok(Bytes::from_static(b"plain"))]))
@@ -1930,6 +1914,27 @@ pub(super) mod tests {
             .managed_get_object(&encrypted, &encrypted_key, info.data_dir, None, 3)
             .await
             .expect("AES256 candidate");
+        assert_eq!(bytes, Bytes::from_static(b"aes"));
+        let revision = info.logical_body_revision().expect("logical revision");
+        let mut metadata = HashMap::new();
+        rustfs_utils::http::insert_str(&mut metadata, "logical-body-revision-v1", revision.to_string());
+        let updated = store
+            .put_object_metadata(
+                encrypted.access.bucket().storage_bucket_id().as_str(),
+                &encrypted_key,
+                &ObjectOptions {
+                    eval_metadata: Some(metadata),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("persist the logical revision on the encrypted object");
+        assert_ne!(info.user_defined, updated.user_defined);
+        assert_eq!(updated.logical_body_revision(), Some(revision));
+        let (_, bytes) = usecase
+            .managed_get_object(&encrypted, &encrypted_key, Some(revision), None, 3)
+            .await
+            .expect("read the same encrypted body after relocation metadata changes");
         assert_eq!(bytes, Bytes::from_static(b"aes"));
         let (encrypted_usecase, encrypted_bucket, _, _encrypted_reset) = managed_fixture().await;
         let invalid = ManagedObjectContext::from_authorized_request(
@@ -3373,5 +3378,243 @@ pub(super) mod tests {
             cache.get("key-1", Uuid::from_u128(999), "alice").is_none(),
             "different body revision cannot hit cached entry"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn managed_ephemeral_query_results_bypass_exhausted_bucket_quota_while_dataset_rejects() {
+        use crate::app::storage_api::test::bucket::quota::{BucketQuota, checker::QuotaChecker};
+
+        let (usecase, dataset_ctx, store, _reset) = managed_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
+        let bucket = dataset_ctx.access.bucket().storage_bucket_id().as_str().to_owned();
+
+        // Configure hard durable quota of 64 bytes on the Vector storage bucket.
+        crate::app::storage_api::test::data_usage::seed_bucket_usage_memory_for_test(&bucket, 0).await;
+        let metadata_sys = crate::app::storage_api::test::get_global_bucket_metadata_sys()
+            .expect("test app context should expose bucket metadata");
+        QuotaChecker::new(metadata_sys)
+            .set_quota_config(&bucket, BucketQuota::new(Some(64)))
+            .await
+            .expect("install hard quota on managed Vector storage bucket");
+        crate::app::storage_api::test::set_disk::initialize_quota_ledger_for_test(store.clone(), &bucket)
+            .await
+            .expect("initialize quota ledger");
+
+        // Fill the 64-byte quota via a dataset write.
+        let first_key = format!("{}chunk-0.lance", dataset_ctx.access.allowed_prefix());
+        usecase
+            .managed_create_object(&dataset_ctx, &first_key, 64, futures::stream::iter([Ok(Bytes::from(vec![b'a'; 64]))]))
+            .await
+            .expect("initial dataset write within quota");
+
+        // A second dataset write must fail with QuotaExceeded.
+        let second_key = format!("{}chunk-1.lance", dataset_ctx.access.allowed_prefix());
+        let dataset_err = usecase
+            .managed_create_object(&dataset_ctx, &second_key, 32, futures::stream::iter([Ok(Bytes::from(vec![b'b'; 32]))]))
+            .await
+            .expect_err("dataset write beyond quota must fail");
+        assert!(
+            matches!(&dataset_err, ManagedObjectError::Api(err) if err.code.as_str().contains("Quota") || err.message.to_ascii_lowercase().contains("quota")),
+            "expected quota error on dataset write, got {dataset_err:?}"
+        );
+
+        // Ephemeral query-results session write on the same quota-exhausted bucket MUST succeed (#47a).
+        let query_prefix = format!(".rustfs-table/{}/query-results/", dataset_ctx.access.table_id().as_str());
+        let query_access = ManagedObjectAccess::try_from_parts(
+            dataset_ctx.access.bucket().clone(),
+            dataset_ctx.access.table_id().clone(),
+            query_prefix.clone(),
+            [ManagedObjectOperation::CreateOnly, ManagedObjectOperation::Get]
+                .into_iter()
+                .collect(),
+        )
+        .expect("query-results access");
+        let query_ctx = ManagedObjectContext::from_authorized_request(
+            query_access,
+            dataset_ctx.request_for_test().clone(),
+            ManagedEncryption::Unencrypted,
+        )
+        .expect("query-results context");
+        let session_key = format!("{query_prefix}{}.session", "a".repeat(64));
+        let session_info = usecase
+            .managed_create_object(&query_ctx, &session_key, 128, futures::stream::iter([Ok(Bytes::from(vec![b's'; 128]))]))
+            .await
+            .expect("ephemeral pagination session write must succeed even when bucket quota is exhausted");
+        let (_, read_back) = usecase
+            .managed_get_object(&query_ctx, &session_key, session_info.logical_body_revision(), None, 128)
+            .await
+            .expect("read back pagination session");
+        assert_eq!(read_back.len(), 128);
+
+        // A new quota revision rebuilds the ledger from the persisted objects.
+        let metadata_sys = crate::app::storage_api::test::get_global_bucket_metadata_sys().expect("bucket metadata");
+        QuotaChecker::new(metadata_sys)
+            .set_quota_config(&bucket, BucketQuota::new(Some(96)))
+            .await
+            .expect("increase quota by exactly one dataset chunk");
+        crate::app::storage_api::test::set_disk::initialize_quota_ledger_for_test(store.clone(), &bucket)
+            .await
+            .expect("reconcile persisted usage");
+        usecase
+            .managed_create_object(&dataset_ctx, &second_key, 32, futures::stream::iter([Ok(Bytes::from(vec![b'b'; 32]))]))
+            .await
+            .expect("remaining dataset capacity survives reconciliation");
+        let invalid_session = format!("{query_prefix}other.session");
+        assert!(
+            usecase
+                .managed_create_object(&query_ctx, &invalid_session, 1, futures::stream::iter([Ok(Bytes::from_static(b"x"))]))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn managed_get_and_head_succeed_after_logical_body_revision_migration() {
+        let (usecase, context, store, _reset) = managed_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
+        let bucket = context.access.bucket().storage_bucket_id().as_str();
+        let key = format!("{}migrated.manifest", context.access.allowed_prefix());
+        let payload = Bytes::from_static(b"lance-manifest-bytes");
+        let created = usecase
+            .managed_create_object(&context, &key, payload.len() as u64, futures::stream::iter([Ok(payload.clone())]))
+            .await
+            .expect("seed managed manifest");
+        let original_logical_rev = created.logical_body_revision().expect("logical revision");
+
+        // Simulate pool rebalance/decommission rewriting the object with a new physical data_dir
+        // while preserving x-rustfs-internal-logical-body-revision-v1.
+        let mut dm_meta = (*created.user_defined).clone();
+        rustfs_utils::http::insert_str(&mut dm_meta, "logical-body-revision-v1", original_logical_rev.to_string());
+        let migrated = store
+            .put_object(
+                bucket,
+                &key,
+                &mut crate::app::storage_api::test::StoragePutObjReader::from_vec(payload.to_vec()),
+                &ObjectOptions {
+                    data_movement: true,
+                    user_defined: dm_meta,
+                    preserve_etag: created.etag.clone(),
+                    mod_time: created.mod_time,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("simulate data_movement rewrite");
+        assert_ne!(migrated.data_dir, created.data_dir, "physical data_dir changed");
+        assert_eq!(migrated.logical_body_revision(), Some(original_logical_rev));
+
+        let head = usecase
+            .managed_head_object(&context, &key, Some(original_logical_rev))
+            .await
+            .expect("managed_head_object must accept preserved logical_body_revision");
+        assert_eq!(head.logical_body_revision(), Some(original_logical_rev));
+
+        let (read_info, bytes) = usecase
+            .managed_get_object(&context, &key, Some(original_logical_rev), None, payload.len())
+            .await
+            .expect("managed_get_object must accept preserved logical_body_revision across get.rs physical check");
+        assert_eq!(read_info.logical_body_revision(), Some(original_logical_rev));
+        assert_eq!(bytes, payload);
+
+        // The physical copy can change again between the preflight HEAD and the actual body read.
+        let second = store
+            .put_object(
+                bucket,
+                &key,
+                &mut crate::app::storage_api::test::StoragePutObjReader::from_vec(payload.to_vec()),
+                &ObjectOptions {
+                    data_movement: true,
+                    user_defined: (*head.user_defined).clone(),
+                    preserve_etag: head.etag.clone(),
+                    mod_time: head.mod_time,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("second relocation");
+        assert_ne!(second.data_dir, head.data_dir);
+        let principal = SseKmsPrincipal::from_request(context.request_for_test().as_ref()).expect("request principal");
+        let (_, body) = usecase
+            .managed_read_bytes_core(super::super::get::ManagedReadInput {
+                context: &context,
+                key: &key,
+                opts: &ObjectOptions::default(),
+                range: None,
+                expected: &head,
+                max_bytes: payload.len(),
+                principal: &principal,
+                request_id: "managed-relocation",
+            })
+            .await
+            .expect("HEAD and body reader share the logical revision across relocations");
+        assert_eq!(body, payload);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn managed_writes_and_multipart_do_not_increment_s3_io_metrics() {
+        let (usecase, mut context, _store, _reset) = managed_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
+        context.access = ManagedObjectAccess::try_from_parts(
+            context.access.bucket().clone(),
+            context.access.table_id().clone(),
+            context.access.allowed_prefix().to_owned(),
+            [
+                ManagedObjectOperation::CreateOnly,
+                ManagedObjectOperation::CreateMultipart,
+                ManagedObjectOperation::UploadPart,
+                ManagedObjectOperation::CompleteMultipart,
+                ManagedObjectOperation::AbortMultipart,
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .expect("multipart managed capabilities");
+        let guard = Arc::new(
+            crate::app::bucket_usecase::DefaultBucketUsecase::with_context(usecase.context.clone())
+                .acquire_bucket_handle_guard(context.access.bucket())
+                .await
+                .expect("bucket guard"),
+        );
+
+        let before = rustfs_io_metrics::s3_op_metrics_snapshot();
+        let before_in_flight = PutObjectGuard::concurrent_requests();
+        let single_key = format!("{}no-s3-metrics-single.bin", context.access.allowed_prefix());
+        usecase
+            .managed_create_object(
+                &context,
+                &single_key,
+                16,
+                futures::stream::iter([Ok(Bytes::from_static(b"0123456789abcdef"))]),
+            )
+            .await
+            .expect("managed_create_object");
+
+        let mpu_key = format!("{}no-s3-metrics-mpu.bin", context.access.allowed_prefix());
+        let upload = usecase
+            .managed_create_multipart_upload_with_guard(&context, &mpu_key, guard.clone())
+            .await
+            .expect("managed_create_multipart_upload");
+        let part = usecase
+            .managed_upload_part(&upload, 1, 8, futures::stream::iter([Ok(Bytes::from_static(b"abcdefgh"))]))
+            .await
+            .expect("managed_upload_part");
+        usecase
+            .managed_complete_multipart_upload(&upload, vec![part])
+            .await
+            .expect("managed_complete_multipart_upload");
+
+        let abort_key = format!("{}no-s3-metrics-abort.bin", context.access.allowed_prefix());
+        let abort_upload = usecase
+            .managed_create_multipart_upload_with_guard(&context, &abort_key, guard)
+            .await
+            .expect("managed_create_multipart_upload for abort");
+        usecase
+            .managed_abort_multipart_upload(&abort_upload)
+            .await
+            .expect("managed_abort_multipart_upload");
+
+        let after = rustfs_io_metrics::s3_op_metrics_snapshot();
+        assert_eq!(after, before);
+        assert_eq!(PutObjectGuard::concurrent_requests(), before_in_flight);
     }
 }

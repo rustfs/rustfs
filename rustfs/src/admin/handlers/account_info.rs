@@ -22,7 +22,10 @@ use crate::admin::service::caller_identity::{OidcProfileFields, oidc_profile_fie
 use crate::admin::storage_api::bucket::versioning_sys::BucketVersioningSys;
 use crate::admin::storage_api::contract::admin::StorageAdminApi;
 use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOptions};
-use crate::admin::storage_api::data_usage::{load_admin_data_usage_with_memory_overlay, load_bucket_scan_progress_for_admin};
+use crate::admin::storage_api::data_usage::{
+    load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot, load_bucket_scan_progress_for_admin,
+    verified_account_bucket_usage,
+};
 use crate::admin::storage_api::metadata_sys;
 use crate::auth::get_condition_values_with_client_info;
 use crate::server::ADMIN_PREFIX;
@@ -30,7 +33,7 @@ use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
 use matchit::Params;
-use rustfs_data_usage::{BucketScanStage, BucketUsageInfo, BucketUsageValueState, DataUsageInfo};
+use rustfs_data_usage::{BucketScanStage, BucketUsageInfo, BucketUsageValueState};
 use rustfs_gateway_types::dto::Status;
 use rustfs_gateway_types::persistence::PersistedObjectLockConfiguration as ObjectLockConfiguration;
 use rustfs_gateway_types::persistence::PersistedReplicationConfiguration;
@@ -44,8 +47,14 @@ use std::sync::Arc;
 
 const DATA_USAGE_LOAD_ERROR_MESSAGE: &str = "failed to load data usage";
 
-fn map_data_usage_result<E>(result: Result<DataUsageInfo, E>) -> S3Result<DataUsageInfo> {
-    result.map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, DATA_USAGE_LOAD_ERROR_MESSAGE))
+fn data_usage_load_error<E>(_: E) -> S3Error {
+    S3Error::with_message(S3ErrorCode::InternalError, DATA_USAGE_LOAD_ERROR_MESSAGE)
+}
+
+pub(super) fn requests_usage_snapshot(uri: &http::Uri) -> bool {
+    uri.query().is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| key == "view" && value == "snapshot")
+    })
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -126,6 +135,9 @@ fn bucket_scan_progress_response(progress: rustfs_data_usage::BucketScanProgress
         size: progress.size,
         sources_observed: progress.sources_observed,
         sources_total: progress.sources_total,
+        partial: Some(progress.partial),
+        converged: Some(progress.converged),
+        blocker: progress.blocker,
     }
 }
 
@@ -314,14 +326,6 @@ impl Operation for AccountInfoHandler {
             .await
             .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
 
-        // Serve the last persisted scanner snapshot plus an authoritative
-        // single-process overlay. Distributed nodes must not promote their
-        // process-local absolute counters to cluster-wide bucket totals.
-        // This path never triggers a live full-version listing
-        // (rustfs/backlog#1306); freshness is owned by the scanner.
-        let data_usage_info = map_data_usage_result(load_admin_data_usage_with_memory_overlay(store.clone()).await)?;
-        account_info.usage_snapshot_converged = data_usage_info.usage_snapshot_converged;
-
         for bucket in buckets.iter() {
             let (rd, wr) = is_allow(bucket.name.clone()).await;
             if rd || wr {
@@ -347,16 +351,25 @@ impl Operation for AccountInfoHandler {
             .iter()
             .map(|bucket| bucket.name.clone())
             .collect::<Vec<_>>();
-        let mut progress = load_bucket_scan_progress_for_admin(store.clone(), &visible_buckets, &data_usage_info).await;
-        let measured = crate::admin::storage_api::data_usage::verified_account_bucket_usage(
-            store,
-            data_usage_info.buckets_usage,
-            visible_buckets,
-        )
-        .await;
+        let snapshot_view = requests_usage_snapshot(req.uri());
+        let (converged, measured, mut progress) = if snapshot_view {
+            let view = load_admin_usage_snapshot(store, &visible_buckets)
+                .await
+                .map_err(data_usage_load_error)?;
+            (view.usage.usage_snapshot_converged, view.usage.buckets_usage, view.initial_scan_progress)
+        } else {
+            let usage = load_admin_data_usage_with_memory_overlay(store.clone())
+                .await
+                .map_err(data_usage_load_error)?;
+            let progress = load_bucket_scan_progress_for_admin(store.clone(), &visible_buckets, &usage).await;
+            let measured = verified_account_bucket_usage(store, usage.buckets_usage, visible_buckets).await;
+            (usage.usage_snapshot_converged, measured, progress)
+        };
+        account_info.usage_snapshot_converged = converged;
         for bucket in &mut account_info.buckets {
             apply_usage_to_bucket_access_info(bucket, measured.get(&bucket.name));
             bucket.scan_progress = progress.remove(&bucket.name).map(bucket_scan_progress_response);
+            bucket.initial_scan = snapshot_view.then_some(bucket.scan_progress.is_some());
         }
 
         let data = serde_json::to_vec(&AccountInfoResponse {
@@ -487,6 +500,9 @@ mod tests {
                 size: Some(71),
                 sources_observed: 1,
                 sources_total: 2,
+                partial: true,
+                converged: false,
+                blocker: Some("runtime_budget".to_owned()),
             })),
             ..Default::default()
         };
@@ -513,6 +529,21 @@ mod tests {
     }
 
     #[test]
+    fn accountinfo_selects_only_the_explicit_snapshot_view() {
+        for (query, expected) in [
+            ("", false),
+            ("?view=other", false),
+            ("?snapshot=true", false),
+            ("?other=view%3Dsnapshot", false),
+            ("?view=snapshot", true),
+            ("?client=console&view=%73napshot", true),
+        ] {
+            let uri = format!("/rustfs/admin/v3/accountinfo{query}").parse().expect("test URI");
+            assert_eq!(requests_usage_snapshot(&uri), expected, "{query}");
+        }
+    }
+
+    #[test]
     fn accountinfo_scan_progress_projection_preserves_wire_contract() {
         for (stage, objects, size, sources_observed) in [
             (BucketScanStage::Enumerating, None, None, 2),
@@ -527,6 +558,9 @@ mod tests {
                 size,
                 sources_observed,
                 sources_total: 2,
+                partial: stage != BucketScanStage::Completed,
+                converged: stage == BucketScanStage::Completed,
+                blocker: (stage != BucketScanStage::Completed).then(|| "runtime_budget".to_owned()),
             };
             let expected = serde_json::to_value(&progress).expect("domain progress wire contract");
             let response = bucket_scan_progress_response(progress);
@@ -557,7 +591,7 @@ mod tests {
 
     #[test]
     fn accountinfo_data_usage_error_message_is_generic() {
-        let err = map_data_usage_result::<&str>(Err("sensitive disk path")).expect_err("load failure must reach the response");
+        let err = data_usage_load_error("sensitive disk path");
 
         assert_eq!(err.code(), &S3ErrorCode::InternalError);
         assert_eq!(err.message(), Some("failed to load data usage"));

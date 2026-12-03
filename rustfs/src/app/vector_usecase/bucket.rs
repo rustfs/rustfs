@@ -10,8 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LIST_INDEXES_PREFIX_PAGE_FLOOR: usize = 128;
-const LIST_INDEXES_MAX_SCANNED_PAGES: usize = 64;
+const LIST_INDEXES_PREFIX_PAGE_FLOOR: usize = 160;
+const LIST_INDEXES_MAX_SCANNED_PAGES: usize = 80;
 const LIST_INDEXES_SCAN_DEADLINE: Duration = Duration::from_secs(15);
 
 #[cfg(test)]
@@ -142,6 +142,7 @@ pub(super) fn authorization_facts(
         handle: handle.clone(),
         tags,
         policy: metadata.policy_config.clone(),
+        encryption: encryption::stored(metadata)?,
     })
 }
 
@@ -624,13 +625,14 @@ impl DefaultVectorUsecase {
                     default_index_mode: Some(dto::IndexMode::Enhanced),
                 },
             }),
-            Request::GetVectorBucketPolicy(_) => Response::GetVectorBucketPolicy(dto::GetVectorBucketPolicyOutput {
-                policy: if metadata.policy_config_json.is_empty() {
-                    None
-                } else {
-                    Some(String::from_utf8(metadata.policy_config_json.clone()).map_err(|_| unavailable())?)
-                },
-            }),
+            Request::GetVectorBucketPolicy(_) => {
+                if metadata.policy_config_json.is_empty() {
+                    return Err(ProtocolError::new(ErrorCode::NotFound, "The vector bucket policy does not exist"));
+                }
+                Response::GetVectorBucketPolicy(dto::GetVectorBucketPolicyOutput {
+                    policy: Some(String::from_utf8(metadata.policy_config_json.clone()).map_err(|_| unavailable())?),
+                })
+            }
             Request::ListTagsForResource(_) => Response::ListTagsForResource(dto::ListTagsForResourceOutput { tags: facts.tags }),
             Request::PutVectorBucketDefaultIndexMode(input) => {
                 if input.default_index_mode != dto::IndexMode::Enhanced {

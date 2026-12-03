@@ -1,5 +1,7 @@
 # S3 Vectors maintenance
 
+`RUSTFS_S3VECTORS_ENABLE` controls the S3 Vectors HTTP endpoint. It defaults to `true` and is read at startup. Set it to `false` and restart the server to return HTTP 503 (`ServiceUnavailableException`) for Vectors requests. The background worker has its own `s3vectors_maintenance` configuration.
+
 **Use this when:** inspecting or overriding background Vector maintenance, tuning or troubleshooting index optimization and garbage collection, deleting populated Vector buckets, or executing a rolling upgrade across a cluster serving S3 Vectors.
 
 ## Configuration and identity

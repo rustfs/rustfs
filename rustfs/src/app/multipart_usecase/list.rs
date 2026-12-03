@@ -20,6 +20,7 @@ use crate::app::dto_values;
 use crate::app::storage_api::multipart_usecase::contract::multipart::ListMultipartsInfo;
 pub(crate) use crate::app::storage_api::multipart_usecase::contract::multipart::ListPartsInfo;
 use crate::app::storage_api::multipart_usecase::contract::multipart::ListPartsOwner;
+use crate::app::storage_api::multipart_usecase::storage_class::effective_class;
 use rustfs_gateway_types::dto as gateway_dto;
 use rustfs_gateway_types::{BucketName, ObjectKey, RecordedUpload, UploadIdClaim, resolve_upload_async};
 use rustfs_s3_types::S3Result;
@@ -247,6 +248,9 @@ fn list_multipart_uploads_output(
                 key: Some(key),
                 upload_id: Some(upload.upload_id),
                 initiated: upload.initiated.map(dto_values::timestamp),
+                storage_class: Some(gateway_dto::StorageClass::custom(
+                    effective_class(upload.user_defined.get(AMZ_STORAGE_CLASS).map(String::as_str), None).to_owned(),
+                )),
                 owner: Some(owner.clone()),
                 initiator: Some(initiator.clone()),
                 ..Default::default()

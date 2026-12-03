@@ -126,7 +126,7 @@ rustfs-iam = { path = "crates/iam", version = "1.0.8" }
 rustfs-keystone = { path = "crates/keystone", version = "1.0.8" }
 rustfs-license = { path = "crates/license", version = "1.0.8" }
 rustfs-lifecycle = { path = "crates/lifecycle", version = "1.0.8" }
-rustfs-kms = { path = "crates/kms", version = "1.0.8" }
+rustfs-kms = { path = "crates/kms", version = "1.0.8", default-features = false }
 rustfs-lock = { path = "crates/lock", version = "1.0.8" }
 rustfs-madmin = { path = "crates/madmin", version = "1.0.8" }
 rustfs-notify = { path = "crates/notify", version = "1.0.8" }
@@ -145,7 +145,7 @@ rustfs-rio-v2 = { path = "crates/rio-v2", version = "1.0.8" }
 rustfs-s3-client = { path = "crates/s3-client", version = "1.0.8" }
 rustfs-s3-types = { path = "crates/s3-types", version = "1.0.8" }
 rustfs-s3-ops = { path = "crates/s3-ops", version = "1.0.8" }
-rustfs-s3select-api = { path = "crates/s3select-api", version = "1.0.8" }
+rustfs-s3select-api = { path = "crates/s3select-api", version = "1.0.8", default-features = false }
 rustfs-s3select-query = { path = "crates/s3select-query", version = "1.0.8" }
 rustfs-scanner = { path = "crates/scanner", version = "1.0.8" }
 rustfs-security-governance = { path = "crates/security-governance", version = "1.0.8" }

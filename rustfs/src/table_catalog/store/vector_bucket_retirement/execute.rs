@@ -281,7 +281,13 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         progress.previous_revision = Some(progress.revision);
         progress.revision = Uuid::new_v4();
         progress.targets[ordinal].state = VectorCatalogRetirementTargetState::DeleteAcknowledged;
-        progress.targets[ordinal].acknowledged_at = Some(maintenance_now());
+        let now_ts = OffsetDateTime::now_utc();
+        let clamped_ack = progress.targets[ordinal]
+            .started_at
+            .as_deref()
+            .and_then(|start| vector_maintenance_timestamp(start).ok())
+            .map_or(now_ts, |start| now_ts.max(start));
+        progress.targets[ordinal].acknowledged_at = Some(maintenance_format_time(clamped_ack));
         let published = self
             .write_bucket_retirement_record(in_flight.object_key().as_str(), Some(&in_flight), &progress, fence)
             .await;
