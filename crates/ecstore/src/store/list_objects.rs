@@ -3549,6 +3549,9 @@ mod differential_tests;
 mod lifecycle_exact_tests;
 
 #[cfg(test)]
+mod protected_migration_tests;
+
+#[cfg(test)]
 mod test {
     use super::{
         ENV_API_LIST_OBJECTS_QUORUM, GatherResultsState, ListPathOptions, ListSourceMode, MAX_OBJECT_LIST, RUSTFS_META_BUCKET,

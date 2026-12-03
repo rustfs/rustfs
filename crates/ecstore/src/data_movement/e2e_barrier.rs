@@ -35,6 +35,9 @@ pub(crate) const BARRIER_DIR_ENV: &str = "RUSTFS_E2E_DATA_MOVEMENT_BARRIER_DIR";
 pub(crate) const STAGE_AFTER_ENTRY_ADMISSION: &str = "after_entry_admission";
 /// Every target part is staged and the target version is not yet published.
 pub(crate) const STAGE_BEFORE_TARGET_COMMIT: &str = "before_target_commit";
+/// The target version is durable. Cancellation can still prevent admission of
+/// the source delete without interrupting an in-flight storage operation.
+pub(crate) const STAGE_BEFORE_SOURCE_CLEANUP_ADMISSION: &str = "before_source_cleanup_admission";
 /// The target commit is durable and the source preflight matched; the source
 /// delete has not been issued.
 pub(crate) const STAGE_BEFORE_SOURCE_CLEANUP: &str = "before_source_cleanup";

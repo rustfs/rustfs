@@ -186,40 +186,22 @@ fn same_user_defined_identity(left: &ObjectInfo, right: &ObjectInfo) -> bool {
     }
 }
 
-/// Pool-specific erasure geometry, version history, and data-movement rewrites
-/// are intentionally excluded. A copied version can be the target's latest
-/// while the source still holds newer versions. The selected winner keeps its
-/// pool's layout; the version's read-visible identity must still agree.
-pub(super) fn same_latest_object_info_identity(left: &ObjectInfo, right: &ObjectInfo) -> bool {
-    let same_read_surface = left.bucket == right.bucket
+fn same_read_surface(left: &ObjectInfo, right: &ObjectInfo) -> bool {
+    left.bucket == right.bucket
         && left.name == right.name
         && left.is_dir == right.is_dir
         && left.restore_ongoing == right.restore_ongoing
         && left.restore_expires == right.restore_expires
         && left.content_type == right.content_type
         && left.content_encoding == right.content_encoding
-        && left.inlined == right.inlined
         && left.metadata_only == right.metadata_only
         && left.version_only == right.version_only
-        && left.replication_decision == right.replication_decision;
+        && left.replication_decision == right.replication_decision
+}
 
-    if !same_read_surface {
-        return false;
-    }
-
-    // These describe the pool's version list, not the version itself. A
-    // partially moved entry keeps every version on its source and only some
-    // on its target, so copies of one version legitimately disagree here
-    // (rustfs/backlog#2873, defect F). A version id names one version, so an
-    // exact copy of an identified version needs no matching list. A tiered
-    // null copy identifies the same remote object; an ordinary null version
-    // keeps the full comparison.
-    let same_version_history = left.is_latest == right.is_latest
-        && left.num_versions == right.num_versions
-        && left.successor_mod_time == right.successor_mod_time;
-    let identified_version = left.version_id.is_some_and(|id| !id.is_nil());
-
-    let exact_identity = left.storage_class == right.storage_class
+fn same_physical_version(left: &ObjectInfo, right: &ObjectInfo) -> bool {
+    left.inlined == right.inlined
+        && left.storage_class == right.storage_class
         && left.mod_time == right.mod_time
         && left.size == right.size
         && left.actual_size == right.actual_size
@@ -236,15 +218,39 @@ pub(super) fn same_latest_object_info_identity(left: &ObjectInfo, right: &Object
         && left.replication_status == right.replication_status
         && left.version_purge_status_internal == right.version_purge_status_internal
         && left.version_purge_status == right.version_purge_status
-        && left.checksum == right.checksum;
+        && left.checksum == right.checksum
+}
 
+fn same_pool_history(left: &ObjectInfo, right: &ObjectInfo) -> bool {
+    left.is_latest == right.is_latest
+        && left.num_versions == right.num_versions
+        && left.successor_mod_time == right.successor_mod_time
+}
+
+/// Pool-specific erasure geometry, version history, and data-movement rewrites
+/// are intentionally excluded. A copied version can be the target's latest
+/// while the source still holds newer versions. The selected winner keeps its
+/// pool's layout; the version's read-visible identity must still agree.
+pub(super) fn same_latest_object_info_identity(left: &ObjectInfo, right: &ObjectInfo) -> bool {
+    if !same_read_surface(left, right) {
+        return false;
+    }
+
+    // These describe the pool's version list, not the version itself. A
+    // partially moved entry keeps every version on its source and only some
+    // on its target, so copies of one version legitimately disagree here
+    // (rustfs/backlog#2873, defect F). A version id names one version, so an
+    // exact copy of an identified version needs no matching list. A tiered
+    // null copy identifies the same remote object; an ordinary null version
+    // keeps the full comparison.
+    let identified_version = left.version_id.is_some_and(|id| !id.is_nil());
     let tiered_null_version = !identified_version
         && !left.delete_marker
         && !left.transitioned_object.free_version
         && left.transitioned_object.status == rustfs_filemeta::TRANSITION_COMPLETE
         && !left.transitioned_object.tier.is_empty()
         && !left.transitioned_object.name.is_empty();
-    if exact_identity && (same_version_history || identified_version || tiered_null_version) {
+    if same_physical_version(left, right) && (same_pool_history(left, right) || identified_version || tiered_null_version) {
         return true;
     }
 
@@ -275,10 +281,12 @@ pub(super) fn same_latest_object_info_identity(left: &ObjectInfo, right: &Object
 pub(super) fn validate_prepared_pool_refetch_identity(expected: &ObjectInfo, refetched: &ObjectInfo) -> Result<()> {
     // A refetch stays in the same pool, so its history must still match the
     // snapshot even though cross-pool copies may have different inventories.
-    if expected.is_latest == refetched.is_latest
-        && expected.num_versions == refetched.num_versions
-        && expected.successor_mod_time == refetched.successor_mod_time
-        && same_latest_object_info_identity(expected, refetched)
+    if same_pool_history(expected, refetched)
+        && same_read_surface(expected, refetched)
+        && same_physical_version(expected, refetched)
+        && expected.data_blocks == refetched.data_blocks
+        && expected.parity_blocks == refetched.parity_blocks
+        && expected.ec_block_size == refetched.ec_block_size
     {
         Ok(())
     } else {
@@ -402,6 +410,42 @@ mod tests {
             let error = validate_prepared_pool_refetch_identity(&expected, &refetched)
                 .expect_err("a changed same-pool history must invalidate the prepared snapshot");
             assert_eq!(error, Error::ErasureReadQuorum);
+        }
+    }
+
+    #[test]
+    fn prepared_pool_refetch_identity_requires_the_selected_physical_copy() {
+        let selected = ObjectInfo {
+            data_dir: Some(uuid::Uuid::from_u128(1)),
+            data_blocks: 8,
+            parity_blocks: 4,
+            ec_block_size: Some(1 << 20),
+            ..Default::default()
+        };
+        validate_prepared_pool_refetch_identity(&selected, &selected).expect("unchanged selected copy");
+        for changed in [
+            ObjectInfo {
+                inlined: !selected.inlined,
+                ..selected.clone()
+            },
+            ObjectInfo {
+                data_dir: Some(uuid::Uuid::from_u128(2)),
+                ..selected.clone()
+            },
+            ObjectInfo {
+                data_blocks: 2,
+                parity_blocks: 1,
+                ..selected.clone()
+            },
+            ObjectInfo {
+                ec_block_size: Some(1 << 19),
+                ..selected.clone()
+            },
+        ] {
+            assert_eq!(
+                validate_prepared_pool_refetch_identity(&selected, &changed),
+                Err(Error::ErasureReadQuorum)
+            );
         }
     }
 

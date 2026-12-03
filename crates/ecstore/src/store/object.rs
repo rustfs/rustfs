@@ -5076,12 +5076,21 @@ impl ECStore {
             .and_then(RemoteTuplePublicationFence::fixed_read_anchor_guard);
         self.apply_decommission_target_mutation_fence(idx, object.as_str(), &mut opts, mutation_fence.or(fixed_read_anchor))
             .await;
+        let capacity_owner = DecommissionCapacityOwner::from_options(&opts);
+        if let Some(owner) = capacity_owner
+            && let Some(fence) = publication_fence.as_ref()
+            && let RemoteTuplePublicationSource::Object(source) = &fence.source
+            && let Some(target) =
+                crate::data_movement::reconcile_existing_decommission_copy(self, idx, bucket, source, owner).await?
+        {
+            return Ok((idx, Ok(target)));
+        }
         let expected_data_bytes = usize::try_from(data.size()).ok();
         let mut transition_opts = opts.clone();
         let result = self
             .run_decommission_capacity_admitted_mutation_with_capacity_lease(
                 idx,
-                DecommissionCapacityOwner::from_options(&opts),
+                capacity_owner,
                 expected_data_bytes,
                 |capacity_lease| async move {
                     if let Some(capacity_lease) = capacity_lease {
