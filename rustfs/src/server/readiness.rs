@@ -325,7 +325,7 @@ struct LockQuorumCacheEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct LockQuorumObservation {
     status: LockQuorumStatus,
-    online_hosts: HashSet<String>,
+    online_hosts: Arc<HashSet<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -860,7 +860,7 @@ pub async fn collect_cluster_read_health_report() -> DependencyReadinessReport {
 }
 
 pub async fn collect_node_readiness_report() -> DependencyReadinessReport {
-    let lock_observation = collect_lock_quorum_observation().await;
+    let lock_observation = collect_lock_quorum_observation(Clone::clone).await;
     let mut storage = StorageWriteReadinessStatus::default();
     let mut details = StorageReadinessDetails::default();
     let mut storage_check_timed_out = false;
@@ -1082,16 +1082,17 @@ pub(crate) async fn snapshot_dependency_readiness_report() -> DependencyReadines
 }
 
 async fn collect_lock_quorum_status() -> LockQuorumStatus {
-    collect_lock_quorum_observation().await.status
+    collect_lock_quorum_observation(|observation| observation.status).await
 }
 
-async fn collect_lock_quorum_observation() -> LockQuorumObservation {
-    if let Some(cached) = load_cached_lock_quorum_status(Clone::clone).await {
+async fn collect_lock_quorum_observation<T>(read: impl Fn(&LockQuorumObservation) -> T) -> T {
+    if let Some(cached) = load_cached_lock_quorum_status(&read).await {
         cached
     } else {
         let computed = collect_lock_quorum_observation_uncached().await;
-        update_lock_quorum_status_cache(computed.clone()).await;
-        computed
+        let result = read(&computed);
+        update_lock_quorum_status_cache(computed).await;
+        result
     }
 }
 
@@ -1214,7 +1215,7 @@ async fn collect_lock_quorum_observation_uncached() -> LockQuorumObservation {
                 required_quorum: 1,
                 required_read_quorum: 1,
             },
-            online_hosts: HashSet::new(),
+            online_hosts: Arc::default(),
         };
     }
 
@@ -1237,7 +1238,7 @@ async fn collect_lock_quorum_observation_uncached() -> LockQuorumObservation {
 
     LockQuorumObservation {
         status: aggregate_lock_quorum_status(&pool_endpoints, &online_hosts),
-        online_hosts,
+        online_hosts: Arc::new(online_hosts),
     }
 }
 
@@ -3359,11 +3360,14 @@ mod tests {
                     required_quorum: 2,
                     required_read_quorum: 2,
                 },
-                online_hosts: HashSet::from(["node-a:9000".to_owned(), "node-b:9000".to_owned()]),
+                online_hosts: Arc::new(HashSet::from(["node-a:9000".to_owned(), "node-b:9000".to_owned()])),
             };
             update_lock_quorum_status_cache(observation.clone()).await;
             assert!(lock_host_is_online_for_readmission("node-a:9000").await);
-            assert_eq!(load_cached_lock_quorum_status(Clone::clone).await, Some(observation));
+            assert_eq!(collect_lock_quorum_status().await, observation.status);
+            let cached = collect_lock_quorum_observation(Clone::clone).await;
+            assert_eq!(cached, observation);
+            assert!(Arc::ptr_eq(&cached.online_hosts, &observation.online_hosts));
         })
         .await;
     }
