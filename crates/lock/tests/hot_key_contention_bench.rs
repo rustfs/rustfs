@@ -629,7 +629,6 @@ async fn run_hot_key_workload(concurrency: usize, duration: Duration, acquire_ti
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "quantitative 4-node hot-key benchmark; run explicitly with --ignored --nocapture"]
 async fn benchmark_four_node_hot_key_contention_matrix() {
     let use_local_queue = std::env::var("BENCH_LOCAL_COMMIT_QUEUE")
         .ok()
