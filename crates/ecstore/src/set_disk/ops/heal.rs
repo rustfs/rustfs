@@ -13317,8 +13317,8 @@ mod shard_identity_tests {
                 .await
                 .expect("keep drives 4..6 on V1");
         }
-        for idx in 0..2 {
-            tokio::fs::remove_dir_all(dirs[idx].path().join(bucket).join(object))
+        for dir in &dirs[..2] {
+            tokio::fs::remove_dir_all(dir.path().join(bucket).join(object))
                 .await
                 .expect("blank replaced drives 0..2");
         }
