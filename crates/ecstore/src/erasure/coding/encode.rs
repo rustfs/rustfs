@@ -110,6 +110,18 @@ fn small_ingest_capacity(erasure: &Erasure, size_hint: usize) -> usize {
     }
 }
 
+fn inline_ingest_capacity(erasure: &Erasure, size_hint: usize) -> std::io::Result<usize> {
+    let capacity = small_ingest_capacity(erasure, size_hint);
+    if capacity == 0 {
+        return Ok(0);
+    }
+    erasure
+        .total_shard_count()
+        .checked_mul(HashAlgorithm::HighwayHash256S.size())
+        .and_then(|hash_bytes| capacity.checked_add(hash_bytes))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "inline ingest capacity exceeds usize"))
+}
+
 /// Keeps the encoder producer scoped to its parent future. Tokio detaches a
 /// task when its `JoinHandle` is dropped, so the producer must be aborted when
 /// an upload is cancelled before the encode pipeline finishes.
@@ -930,25 +942,27 @@ impl Erasure {
     {
         use tokio::io::AsyncReadExt;
 
-        let mut buf = Vec::with_capacity(small_ingest_capacity(&self, size_hint));
-        let total = reader.read_to_end(&mut buf).await?;
+        // Match read_to_end's minimum allocation; a zero-capacity BytesMut
+        // otherwise grows to 64 bytes even when its first read reaches EOF.
+        let mut buf = BytesMut::with_capacity(inline_ingest_capacity(&self, size_hint)?.max(32));
+        loop {
+            match reader.read_buf(&mut buf).await {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let total = buf.len();
         if total == 0 {
             return Ok((reader, 0, Vec::new()));
         }
 
-        let block = self.encode_data_owned_block(buf)?;
+        let block = self.encode_buffer_mut(buf, total)?;
         if let Some(integrity) = integrity {
             integrity.push(block.shards()).await?;
         }
-        let shard_count = block.shards().len();
-        let mut encoded = BytesMut::with_capacity(shard_count * 32 + block.queued_bytes());
-        let mut inline_shards = Vec::with_capacity(shard_count);
-        for shard in block.shards() {
-            let hash = HashAlgorithm::HighwayHash256S.hash_encode(shard);
-            encoded.extend_from_slice(hash.as_ref());
-            encoded.extend_from_slice(shard);
-            inline_shards.push(encoded.split().freeze());
-        }
+        let inline_shards = block.into_inline_shards()?;
 
         Ok((reader, total, inline_shards))
     }
@@ -3380,34 +3394,151 @@ mod tests {
 
     #[tokio::test]
     async fn encode_inline_shards_matches_writer_bitrot_layout() {
-        const DATA_SHARDS: usize = 2;
-        const PARITY_SHARDS: usize = 2;
         const BLOCK_SIZE: usize = 64;
         let checksum_algo = HashAlgorithm::HighwayHash256S;
         for uses_legacy in [false, true] {
-            let erasure = Arc::new(Erasure::new_with_options(DATA_SHARDS, PARITY_SHARDS, BLOCK_SIZE, uses_legacy));
-            for payload in [Vec::new(), vec![0xA5], vec![0x5A; BLOCK_SIZE - 1], vec![0xC3; BLOCK_SIZE]] {
-                let reader = tokio::io::BufReader::new(Cursor::new(payload.clone()));
-                let (_reader, total, inline_shards) = erasure
-                    .clone()
-                    .encode_inline_shards_with_size_hint(reader, payload.len())
-                    .await
-                    .expect("inline shards should encode");
+            for (data_shards, parity_shards) in [(1, 0), (2, 2), (4, 2), (12, 4)] {
+                let erasure = Arc::new(Erasure::new_with_options(data_shards, parity_shards, BLOCK_SIZE, uses_legacy));
+                for payload in [
+                    Vec::new(),
+                    vec![0xA5],
+                    (0_u8..63).collect(),
+                    (0_u8..64).collect(),
+                    vec![0x5A; BLOCK_SIZE - 1],
+                    vec![0xC3; BLOCK_SIZE],
+                ] {
+                    for hint in [0, payload.len(), BLOCK_SIZE * 2] {
+                        let reader = tokio::io::BufReader::new(Cursor::new(payload.clone()));
+                        let (_reader, total, inline_shards) = erasure
+                            .clone()
+                            .encode_inline_shards_with_size_hint(reader, hint)
+                            .await
+                            .expect("inline shards should encode");
 
-                assert_eq!(total, payload.len());
-                if payload.is_empty() {
-                    assert!(inline_shards.is_empty());
-                    continue;
+                        assert_eq!(total, payload.len());
+                        if payload.is_empty() {
+                            assert!(inline_shards.is_empty());
+                            continue;
+                        }
+
+                        let raw_shards = erasure.encode_data(&payload).expect("reference shards should encode");
+                        assert_eq!(inline_shards.len(), data_shards + parity_shards);
+                        for (inline, raw) in inline_shards.iter().zip(raw_shards) {
+                            let mut writer =
+                                BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), raw.len(), checksum_algo.clone());
+                            writer.write(&raw).await.expect("reference writer should accept shard");
+                            writer.shutdown().await.expect("reference writer should shutdown");
+                            assert_eq!(inline.as_ref(), writer.into_inline_data().expect("reference writer should retain bytes"));
+                        }
+                    }
                 }
+            }
+        }
+    }
 
-                let raw_shards = erasure.encode_data(&payload).expect("reference shards should encode");
-                assert_eq!(inline_shards.len(), DATA_SHARDS + PARITY_SHARDS);
-                for (inline, raw) in inline_shards.iter().zip(raw_shards) {
-                    let mut writer =
-                        BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), raw.len(), checksum_algo.clone());
-                    writer.write(&raw).await.expect("reference writer should accept shard");
-                    writer.shutdown().await.expect("reference writer should shutdown");
-                    assert_eq!(inline.as_ref(), writer.into_inline_data().expect("reference writer should retain bytes"));
+    #[tokio::test]
+    async fn inline_framing_keeps_integrity_over_raw_shards() {
+        use rustfs_filemeta::shard_integrity::IntegrityLayout;
+
+        for uses_legacy in [false, true] {
+            let erasure = Arc::new(Erasure::new_with_options(2, 2, 128 * 1024, uses_legacy));
+            let payload: Vec<_> = (0_u8..=250).cycle().take(128 * 1024).collect();
+            let raw_shards = erasure.encode_data(&payload).expect("reference data must encode");
+            let layout = IntegrityLayout::new(2, 2, erasure.block_size, uses_legacy).expect("valid layout");
+
+            let (_, total, inline, proof) = Arc::clone(&erasure)
+                .encode_with_shard_integrity(
+                    Cursor::new(payload.clone()),
+                    &mut [],
+                    ShardWritePolicy::object(3),
+                    1,
+                    IntegrityEncodeMode::Inline(payload.len()),
+                    true,
+                )
+                .await
+                .expect("protected inline data must encode");
+            let proof = proof.expect("protected encode must retain its proof");
+
+            assert_eq!(total, payload.len());
+            assert_eq!(inline.expect("inline payload").len(), 4);
+            proof.part.validate().expect("the prepared part must be valid");
+            assert_eq!(proof.part.layout, layout);
+            assert_eq!(proof.part.size, u64::try_from(payload.len()).expect("payload length fits u64"));
+            assert_eq!(proof.part.stripes, 1);
+            let index = proof.inline_bytes().expect("inline proof");
+            assert_eq!(index.len(), proof.part.index_size().expect("valid proof length"));
+            assert!(index.starts_with(&proof.part.index_header()));
+            let offset = proof.part.record_offset(0).expect("first stripe exists");
+            let record = &index[offset..offset + proof.part.record_size()];
+            for (coding_index, raw_shard) in raw_shards.iter().enumerate() {
+                proof
+                    .part
+                    .verify_shard(0, coding_index, raw_shard, record)
+                    .expect("the authenticated proof must cover the raw shard without its bitrot prefix");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_framing_preserves_eof_digest_validation() {
+        use crate::io_support::rio::HashReader;
+
+        let erasure = Arc::new(Erasure::new(2, 2, 64));
+        let payload = vec![0xA5; 64];
+        for (md5, sha256) in [(Some("0".repeat(32)), None), (None, Some("0".repeat(64)))] {
+            let reader = HashReader::from_stream(Cursor::new(payload.clone()), 64, 64, md5, sha256, false)
+                .expect("valid digest input shape");
+            let err = Arc::clone(&erasure)
+                .encode_inline_shards_with_size_hint(reader, payload.len())
+                .await
+                .err()
+                .expect("a failed EOF digest must prevent inline publication");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_ingest_retries_interrupted_and_preserves_other_errors() {
+        use std::task::{Context, Poll};
+        use tokio::io::ReadBuf;
+
+        struct ErrorAfterPrefix {
+            prefix: Cursor<Vec<u8>>,
+            error: Option<std::io::ErrorKind>,
+        }
+
+        impl AsyncRead for ErrorAfterPrefix {
+            fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+                if self.prefix.position() < u64::try_from(self.prefix.get_ref().len()).expect("small test reader length") {
+                    return Pin::new(&mut self.prefix).poll_read(cx, buf);
+                }
+                if let Some(kind) = self.error.take() {
+                    return Poll::Ready(Err(std::io::Error::new(kind, "inline reader failed")));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let erasure = Arc::new(Erasure::new(2, 2, 64));
+        for payload in [Vec::new(), (0_u8..7).collect()] {
+            for kind in [
+                std::io::ErrorKind::Interrupted,
+                std::io::ErrorKind::InvalidData,
+                std::io::ErrorKind::BrokenPipe,
+            ] {
+                let reader = ErrorAfterPrefix {
+                    prefix: Cursor::new(payload.clone()),
+                    error: Some(kind),
+                };
+                let result = Arc::clone(&erasure).encode_inline_shards_with_size_hint(reader, 0).await;
+                if kind == std::io::ErrorKind::Interrupted {
+                    let (_, total, shards) = result.expect("Interrupted must be retried through the final EOF");
+                    assert_eq!(total, payload.len());
+                    assert_eq!(shards.len(), if payload.is_empty() { 0 } else { 4 });
+                } else {
+                    let err = result.err().expect("the original read error must prevent inline publication");
+                    assert_eq!(err.kind(), kind, "partial reads must preserve the error kind");
+                    assert_eq!(err.to_string(), "inline reader failed");
                 }
             }
         }

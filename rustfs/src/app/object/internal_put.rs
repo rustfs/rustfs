@@ -422,7 +422,7 @@ impl DefaultObjectUsecase {
             &mt2,
             "".to_string(),
             opts.delete_marker_replication_status(),
-            opts.clone(),
+            opts.replication_request,
         )
         .await;
         if dsc.replicate_any() {
@@ -676,7 +676,7 @@ impl DefaultObjectUsecase {
             &completion_source_metadata,
             "".to_string(),
             opts.delete_marker_replication_status(),
-            opts.clone(),
+            opts.replication_request,
         )
         .await;
         let mut completion_replication_metadata = HashMap::new();
@@ -1032,7 +1032,7 @@ mod tests {
             &stored.user_defined,
             "replicate=yes".to_string(),
             stored.replication_status.clone(),
-            ObjectOptions::default(),
+            false,
         )
         .await;
         assert!(

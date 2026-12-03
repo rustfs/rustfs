@@ -32,14 +32,16 @@ use super::replication_storage_boundary::{
 pub struct ReplicationObjectBridge;
 
 impl ReplicationObjectBridge {
+    /// Builds a decision snapshot using the replication-request flag from the
+    /// caller's authorized storage options.
     pub fn must_replicate_options(
         user_defined: &HashMap<String, String>,
         user_tags: String,
         status: ReplicationStatusType,
         op_type: ReplicationType,
-        opts: ObjectOptions,
+        replication_request: bool,
     ) -> MustReplicateOptions {
-        get_must_replicate_options(user_defined, user_tags, status, op_type, opts)
+        get_must_replicate_options(user_defined, user_tags, status, op_type, replication_request)
     }
 
     pub async fn must_replicate(bucket: &str, object: &str, options: MustReplicateOptions) -> ReplicateDecision {
@@ -204,7 +206,7 @@ mod tests {
             String::new(),
             ReplicationStatusType::Empty,
             ReplicationType::Metadata,
-            ObjectOptions::default(),
+            false,
         );
         assert!(metadata.is_metadata_replication());
         assert!(!metadata.is_existing_object_replication());
@@ -214,7 +216,7 @@ mod tests {
             String::new(),
             ReplicationStatusType::Empty,
             ReplicationType::ExistingObject,
-            ObjectOptions::default(),
+            false,
         );
         assert!(existing.is_existing_object_replication());
         assert!(!existing.is_metadata_replication());

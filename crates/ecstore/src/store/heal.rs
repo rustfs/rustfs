@@ -4420,6 +4420,11 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn targeted_heal_is_blocked_by_exact_fit_decommission_reservation() {
+        use rustfs_common::mrf_channel::{
+            MrfDurableRepairAnchor, MrfIngressResult, MrfIntent, MrfKind, MrfScope, release_mrf_intent,
+            try_rearm_mrf_replay_intent,
+        };
+
         let (_temp_dirs, store, _other_store) = test_two_pool_stores(None).await;
         let bucket = format!("heal-capacity-{}", Uuid::new_v4().simple());
         let object = "targeted-heal.bin";
@@ -4427,6 +4432,34 @@ mod tests {
             .make_bucket(&bucket, &MakeBucketOptions::default())
             .await
             .expect("heal capacity bucket should be created");
+
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("MRF probe bucket incarnation should be readable");
+        let mut intent = MrfIntent {
+            bucket: Arc::from(bucket.as_str()),
+            object: Arc::from("absent-mrf-target.bin"),
+            version_id: None,
+            kind: MrfKind::PartialWrite,
+            scope: Some(MrfScope {
+                pool_index: 1,
+                set_index: 0,
+            }),
+            lease: None,
+            enqueued_at_ms: 0,
+            attempts: 0,
+            delete_marker_purge: None,
+        };
+        assert_eq!(try_rearm_mrf_replay_intent(&mut intent), MrfIngressResult::Enqueued);
+        let anchor = MrfDurableRepairAnchor::from_intent(&intent, incarnation).expect("MRF probe anchor should be valid");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), store.probe_mrf_unversioned_absence(&anchor))
+                .await
+                .expect("unreserved MRF probe should finish")
+                .expect("unreserved MRF probe should be admitted"),
+            "an absent target should be proven before the reservation"
+        );
 
         let target_set = store.pools[1].get_disks(0);
         let mut reader = PutObjReader::from_vec(b"targeted heal body".to_vec());
@@ -4477,6 +4510,15 @@ mod tests {
             assert_eq!(reservation.targets[0].pool_index, 1);
             assert_eq!(reservation.targets[0].reserved_physical_bytes, 60);
         }
+
+        let probe = tokio::time::timeout(std::time::Duration::from_secs(2), store.probe_mrf_unversioned_absence(&anchor))
+            .await
+            .expect("reserved-target MRF admission should finish");
+        release_mrf_intent(&intent);
+        assert!(
+            matches!(probe, Err(Error::SlowDown)),
+            "reserved-target MRF probe must remain capacity-blocked: {probe:?}"
+        );
 
         let (_, err) = store
             .handle_heal_object(

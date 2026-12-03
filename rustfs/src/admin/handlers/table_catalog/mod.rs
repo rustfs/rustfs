@@ -4468,6 +4468,7 @@ fn apply_table_updates_at(
         }
     }
 
+    snapshot_roots.validate_publication(&metadata)?;
     prune_intermediate_snapshot_log_entries(&mut metadata, &snapshot_roots.added)?;
 
     if metadata.get("format-version").is_some() {
@@ -5785,6 +5786,11 @@ struct SnapshotCommitRoots {
     by_snapshot: BTreeMap<i64, SnapshotHistory>,
     by_branch: BTreeMap<String, i64>,
     added: BTreeSet<i64>,
+    // Branch targets assigned in this commit. A parentless snapshot may be staged with no ref.
+    // Once a branch points at that new history, or a tag names it, the final metadata must still
+    // have a branch on the same history. Removing or retargeting the only branch would leave the
+    // root detached on a populated table.
+    published_branch_snapshots: BTreeSet<i64>,
 }
 
 impl SnapshotCommitRoots {
@@ -5857,6 +5863,65 @@ impl SnapshotCommitRoots {
         }
         if is_branch || current.is_some() {
             self.by_branch.insert(name.to_owned(), id);
+        }
+        if is_branch {
+            self.published_branch_snapshots.insert(id);
+        }
+        Ok(())
+    }
+
+    fn added_history_root(&self, snapshot_id: i64) -> Option<i64> {
+        let root = self.by_snapshot.get(&snapshot_id)?.root?;
+        self.added.contains(&root).then_some(root)
+    }
+
+    fn validate_publication(&self, metadata: &serde_json::Value) -> S3Result<()> {
+        let retained = metadata
+            .get("snapshots")
+            .and_then(serde_json::Value::as_array)
+            .map(|snapshots| {
+                snapshots
+                    .iter()
+                    .filter_map(|snapshot| snapshot.get("snapshot-id").and_then(serde_json::Value::as_i64))
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        let history_retained = |root: i64| {
+            self.by_snapshot
+                .iter()
+                .any(|(id, history)| history.root == Some(root) && self.added.contains(id) && retained.contains(id))
+        };
+        let mut surviving_branch_roots = BTreeSet::new();
+        let mut required_roots = BTreeSet::new();
+        if let Some(refs) = metadata.get("refs").and_then(serde_json::Value::as_object) {
+            for reference in refs.values() {
+                let Some(snapshot_id) = reference.get("snapshot-id").and_then(serde_json::Value::as_i64) else {
+                    continue;
+                };
+                let Some(root) = self.added_history_root(snapshot_id) else {
+                    continue;
+                };
+                match reference.get("type").and_then(serde_json::Value::as_str) {
+                    Some("branch") => {
+                        surviving_branch_roots.insert(root);
+                    }
+                    Some("tag") => {
+                        required_roots.insert(root);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for snapshot_id in &self.published_branch_snapshots {
+            let Some(root) = self.added_history_root(*snapshot_id) else {
+                continue;
+            };
+            if history_retained(root) {
+                required_roots.insert(root);
+            }
+        }
+        if required_roots.iter().any(|root| !surviving_branch_roots.contains(root)) {
+            return Err(s3_error!(InvalidRequest, "cannot publish a snapshot history without a surviving branch"));
         }
         Ok(())
     }
