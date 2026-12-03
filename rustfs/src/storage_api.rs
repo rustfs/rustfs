@@ -79,6 +79,7 @@ pub(crate) mod config_test {
 }
 
 pub(crate) mod error {
+    pub(crate) use crate::storage::storage_api::concurrency_consumer::ForegroundWriteRejectionReason;
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::ecstore_disk::error::Error as DiskError;
     #[cfg(test)]
