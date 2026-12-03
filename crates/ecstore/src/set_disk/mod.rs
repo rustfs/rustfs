@@ -5812,6 +5812,15 @@ impl SetDisks {
         &self.ctx
     }
 
+    pub(crate) fn cohort_disk_ids(&self) -> crate::error::Result<&[Uuid]> {
+        self.format
+            .erasure
+            .sets
+            .get(self.set_index)
+            .map(Vec::as_slice)
+            .ok_or(crate::error::Error::CorruptedBackend)
+    }
+
     pub(crate) fn multipart_proof_verification_context(&self) -> crate::disk::multipart_source::ProofVerificationContext {
         #[cfg(test)]
         if let Some(authority) = self

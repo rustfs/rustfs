@@ -699,6 +699,9 @@ pub enum MultipartSourceOperation {
         expected: MultipartSourceSnapshot,
         round: MultipartAbortRound,
     },
+    PrepareMissingAbort {
+        round: MultipartAbortRound,
+    },
     CommitAbort {
         expected: MultipartSourceSnapshot,
         certificate: MultipartAbortCertificate,
@@ -792,6 +795,9 @@ impl MultipartSourceRequest {
                     return Err(DiskError::ConditionalDeleteConflict);
                 }
             }
+            MultipartSourceOperation::PrepareMissingAbort { round } => {
+                round.validate()?;
+            }
             MultipartSourceOperation::CommitAbort { expected, certificate }
             | MultipartSourceOperation::DeleteAborted { expected, certificate } => {
                 certificate.validate_shape()?;
@@ -826,6 +832,7 @@ impl MultipartSourceRequest {
             | MultipartSourceOperation::Activate { expected, .. }
             | MultipartSourceOperation::SealConsumedTerminal { expected, .. } => Some(&expected.lineage),
             MultipartSourceOperation::UndoAndClaim { expected, .. } => Some(&expected.lineage),
+            MultipartSourceOperation::PrepareMissingAbort { round } => Some(&round.lineage),
             MultipartSourceOperation::ConfirmTerminal { publication, .. } => Some(&publication.lineage),
         };
         if let Some(lineage) = lineage {
@@ -937,6 +944,13 @@ impl MultipartSourceResponse {
                     && proof.challenge == round.round
                     && proof.snapshot.disk_id == expected.disk_id
                     && proof.snapshot.physical_slot == expected.physical_slot =>
+            {
+                proof.verify_with_authority(authority)
+            }
+            (Self::AbortPrepared(proof), MultipartSourceOperation::PrepareMissingAbort { round })
+                if proof.kind == MultipartAbortProofKind::RootMissing
+                    && proof.round == *round
+                    && proof.challenge == round.round =>
             {
                 proof.verify_with_authority(authority)
             }
