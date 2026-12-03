@@ -4898,6 +4898,13 @@ impl DiskAPI for RemoteDisk {
                 {
                     return Err(DiskError::UnsupportedDisk);
                 }
+                // Older servers reject all incarnation-bound undo operations.
+                // Sending a guarded repair over legacy DeleteVersion would lose its CAS.
+                if opts.expected_overwrite.is_some() && crate::store::bucket_heal_scope(volume).is_none() {
+                    return Err(DiskError::UnsupportedDisk);
+                }
+                let original_overwrite_undo = opts.original_overwrite.is_some();
+                let requires_rollback_proof = original_overwrite_undo || opts.expected_overwrite.is_some();
                 let file_info = serde_json::to_string(&fi)?;
                 let opts = serde_json::to_string(&opts)?;
 
@@ -4917,7 +4924,7 @@ impl DiskAPI for RemoteDisk {
                 });
                 let canonical_body = rustfs_protos::canonical_delete_version_request_body(request.get_ref());
                 let incarnation_bound = !request.get_ref().bucket_incarnation_id.is_empty();
-                if incarnation_bound || pool_meta_undo {
+                if incarnation_bound || pool_meta_undo || requires_rollback_proof {
                     let body = canonical_body.map_err(|_| Error::other("delete-version body length cannot be represented"))?;
                     crate::cluster::rpc::set_tonic_canonical_body_digest(&mut request, &body).map_err(Error::other)?;
                 } else {
@@ -4928,6 +4935,16 @@ impl DiskAPI for RemoteDisk {
                 // also binds any incarnation, so neither precondition can be lost.
                 let response = if pool_meta_undo {
                     client.undo_pool_meta_write(request).await.map_err(|status| {
+                        if status.code() == Code::Unimplemented {
+                            DiskError::UnsupportedDisk
+                        } else {
+                            status.into()
+                        }
+                    })?
+                } else if original_overwrite_undo {
+                    // Older targets do not check the failed writer's generation.
+                    // Never retry this operation through generic DeleteVersion.
+                    client.undo_failed_overwrite(request).await.map_err(|status| {
                         if status.code() == Code::Unimplemented {
                             DiskError::UnsupportedDisk
                         } else {
@@ -7546,6 +7563,36 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn failed_overwrite_receipt_old_peer_rejects_without_legacy_fallback() {
+        runtime_sources::ensure_test_rpc_secret();
+        let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new()).await.expect("bind old peer");
+        let remote = remote_disk_for_addr(&peer.addr).await;
+        use crate::disk::OriginalOverwriteUndo::{CheckGeneration, RecordAbort};
+        for mode in [CheckGeneration, RecordAbort] {
+            let result = remote
+                .delete_version(
+                    "bucket",
+                    "object",
+                    FileInfo::default(),
+                    false,
+                    DeleteOptions {
+                        undo_write: true,
+                        original_overwrite: Some(mode),
+                        old_data_dir: Some(Uuid::new_v4()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert_eq!(result, Err(DiskError::UnsupportedDisk));
+        }
+        assert_eq!(
+            *peer.peer.unsupported_methods.lock().expect("observed RPC methods"),
+            ["/node_service.NodeService/UndoFailedOverwrite"; 2]
+        );
+        peer.stop().await;
     }
 
     #[tokio::test]

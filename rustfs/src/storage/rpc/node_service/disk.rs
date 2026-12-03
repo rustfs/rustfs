@@ -528,6 +528,14 @@ fn encode_rename_data_response_payloads(
     Ok((rename_data_resp_json, rename_data_resp_bin))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeleteVersionRpc {
+    Ordinary,
+    RetiredMarker,
+    PoolUndo,
+    FailedOverwrite,
+}
+
 impl NodeService {
     pub(super) fn quota_store_for_topology<'a>(
         &self,
@@ -1068,9 +1076,10 @@ impl NodeService {
     pub(super) async fn handle_delete_version(
         &self,
         request: Request<DeleteVersionRequest>,
-        require_marker_condition: bool,
-        pool_meta_undo: bool,
+        method: DeleteVersionRpc,
     ) -> Result<Response<DeleteVersionResponse>, Status> {
+        let require_marker_condition = method == DeleteVersionRpc::RetiredMarker;
+        let pool_meta_undo = method == DeleteVersionRpc::PoolUndo;
         if !request.get_ref().bucket_incarnation_id.is_empty()
             && !request
                 .metadata()
@@ -1080,11 +1089,11 @@ impl NodeService {
         {
             return Err(Status::permission_denied("incarnation-bound delete requires a body-bound digest"));
         }
-        if pool_meta_undo {
+        if pool_meta_undo || method == DeleteVersionRpc::FailedOverwrite {
             let body = rustfs_protos::canonical_delete_version_request_body(request.get_ref())
-                .map_err(|_| Status::invalid_argument("invalid pool metadata undo body length"))?;
+                .map_err(|_| Status::invalid_argument("invalid protected undo body length"))?;
             verify_tonic_canonical_body_digest(&request, &body)
-                .map_err(|_| Status::permission_denied("pool metadata undo requires body-bound v2 authentication"))?;
+                .map_err(|_| Status::permission_denied("protected undo requires body-bound v2 authentication"))?;
         } else {
             verify_disk_mutation_digest(
                 &request,
@@ -1100,7 +1109,8 @@ impl NodeService {
         {
             return Err(Status::invalid_argument("retired marker deletion requires a non-nil bucket incarnation"));
         }
-        let request = request.into_inner();
+        let envelope = request;
+        let request = envelope.get_ref();
         let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
             Ok(file_info) => file_info,
             Err(err) => {
@@ -1123,6 +1133,18 @@ impl NodeService {
         };
         let has_pool_meta_cas =
             rustfs_utils::http::metadata_compat::contains_key_str(&file_info.metadata, POOL_META_NATIVE_CAS_METADATA_SUFFIX);
+        if opts.original_overwrite.is_some() != (method == DeleteVersionRpc::FailedOverwrite) {
+            return Err(Status::invalid_argument("original failed-overwrite undo requires UndoFailedOverwrite"));
+        }
+        if opts.expected_overwrite.is_some() {
+            let body = rustfs_protos::canonical_delete_version_request_body(request)
+                .map_err(|_| Status::invalid_argument("invalid overwrite rollback body"))?;
+            verify_tonic_canonical_body_digest(&envelope, &body)
+                .map_err(|_| Status::permission_denied("overwrite rollback requires body-bound v2 authentication"))?;
+        }
+        if opts.expected_overwrite.is_some() && request.bucket_incarnation_id.is_empty() {
+            return Err(Status::invalid_argument("overwrite repair requires a bucket incarnation"));
+        }
         if has_pool_meta_cas != pool_meta_undo {
             return Err(Status::invalid_argument("protected pool metadata undo requires UndoPoolMetaWrite"));
         }

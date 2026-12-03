@@ -1596,6 +1596,10 @@ impl Disk {
             #[cfg(feature = "dst")]
             Self::Sim(disk) => {
                 let _owner = namespace_owner;
+                if opts.original_overwrite.is_some() || opts.expected_overwrite.is_some() {
+                    // The simulation adapter exposes only unconditional DeleteVersion.
+                    return Err(error::DiskError::UnsupportedDisk);
+                }
                 disk.delete_version(volume, path, fi, false, opts).await
             }
         }
@@ -2810,6 +2814,44 @@ pub struct RenameDataResp {
     pub old_current_source: Option<FileInfo>,
 }
 
+/// Produced only by a coordinator whose successful and indeterminate rename slots
+/// together fell short of write quorum. The raw digests also fence changes to other
+/// versions and to the inline data carried inside xl.meta.
+pub const OVERWRITE_ABORT_RECEIPT: &str = "xl.meta.overwrite-aborted";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverwriteRollbackProof {
+    live: [u8; 32],
+    backup: [u8; 32],
+}
+
+impl OverwriteRollbackProof {
+    pub fn from_metadata(live: &[u8], backup: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            live: Sha256::digest(live).into(),
+            backup: Sha256::digest(backup).into(),
+        }
+    }
+
+    pub fn receipt(&self) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        bytes[..32].copy_from_slice(&self.live);
+        bytes[32..].copy_from_slice(&self.backup);
+        bytes
+    }
+}
+
+/// An acknowledged rename slot always checks its generation before Undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalOverwriteUndo {
+    /// Indeterminate peers may have reached write quorum. Issue no retry evidence.
+    CheckGeneration,
+    /// Every possible publication together was below write quorum.
+    RecordAbort,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeleteOptions {
     pub recursive: bool,
@@ -2833,6 +2875,11 @@ pub struct DeleteOptions {
     /// Keep `recursive` false so an older peer cannot widen this operation.
     #[serde(default)]
     pub orphan_data_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_overwrite: Option<OriginalOverwriteUndo>,
+    /// Deferred repair must compare both full metadata files under the publication lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_overwrite: Option<OverwriteRollbackProof>,
 }
 
 pub const DELETE_RECOVERY_PROTOCOL_VERSION: u32 = 1;
@@ -3820,6 +3867,28 @@ mod tests {
         assert_eq!(from_messagepack.base_dir, options.base_dir);
     }
 
+    #[test]
+    fn overwrite_rollback_proof_binds_both_metadata_files_on_json_and_msgpack() {
+        let proof = OverwriteRollbackProof::from_metadata(b"current", b"predecessor");
+        let opts = DeleteOptions {
+            undo_write: true,
+            old_data_dir: Some(Uuid::new_v4()),
+            expected_overwrite: Some(proof.clone()),
+            ..Default::default()
+        };
+        let json: DeleteOptions = serde_json::from_slice(&serde_json::to_vec(&opts).expect("write JSON")).expect("read JSON");
+        let packed: DeleteOptions =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&opts).expect("write msgpack")).expect("read msgpack");
+        assert_eq!(json.expected_overwrite.as_ref(), Some(&proof));
+        assert_eq!(packed.expected_overwrite.as_ref(), Some(&proof));
+        assert_ne!(proof, OverwriteRollbackProof::from_metadata(b"concurrent PUT", b"predecessor"));
+        assert_ne!(proof, OverwriteRollbackProof::from_metadata(b"current", b"other backup"));
+        let old = serde_json::to_value(DeleteOptions::default()).expect("legacy fields");
+        assert!(old.get("original_overwrite").is_none() && old.get("expected_overwrite").is_none());
+        let legacy: DeleteOptions = serde_json::from_value(old).expect("read legacy opts");
+        assert!(legacy.original_overwrite.is_none() && legacy.expected_overwrite.is_none());
+    }
+
     /// Test DeleteOptions structure
     #[test]
     fn test_delete_options() {
@@ -3834,6 +3903,7 @@ mod tests {
             recoverable_delete: false,
             requires_bounded_delete_recovery: true,
             orphan_data_dir: false,
+            ..Default::default()
         };
 
         let wire = serde_json::to_value(&opts).expect("encode legacy wire options");

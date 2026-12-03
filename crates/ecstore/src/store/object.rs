@@ -7191,22 +7191,42 @@ impl ECStore {
         #[cfg(test)]
         inject_conditional_delete_post_admission_mutations(self, bucket).await;
 
+        // Rows with their own generation, replication decision or request-level
+        // precondition must complete their own admission against the stored object.
+        let can_share_result = |object: &ObjectToDelete| {
+            object.expected_identity.is_none()
+                && !object.synthetic_version_id
+                && object.delete_marker_replication_status.is_none()
+                && object.version_purge_status.is_none()
+                && object.version_purge_statuses.is_none()
+                && object.replicate_decision_str.is_none()
+                && !opts.replication_request
+                && !opts.data_movement
+                && opts.http_preconditions.is_none()
+        };
+
         if !has_conditions {
-            // Keys whose write lock failed are already reported in `del_errs`;
-            // deduplicate identical `(object_name, version_id)` actions so a batch
-            // with duplicate versionless keys creates one persisted delete marker
-            // and echoes that exact marker VersionId across all duplicate rows.
-            let mut unconditional_actions = HashMap::with_capacity(objects.len());
+            let mut marker_rows = HashMap::new();
             let mut indices = Vec::with_capacity(objects.len());
             for (idx, object) in objects.iter().enumerate() {
                 if del_errs[idx].is_some() {
                     continue;
                 }
-                let representative = *unconditional_actions.entry(batch_delete_action_key(object)).or_insert(idx);
-                representatives[idx] = representative;
-                if representative == idx {
-                    indices.push(idx);
+                if can_share_result(object)
+                    && object.version_id.is_none()
+                    && opts
+                        .delete_replication_config_snapshot
+                        .as_deref()
+                        .is_some_and(|snapshot| batch_delete_creates_latest_marker(object, snapshot))
+                {
+                    // Select one destination and one durable marker for ordinary aliases.
+                    let representative = *marker_rows.entry(object.object_name.as_str()).or_insert(idx);
+                    if representative != idx {
+                        representatives[idx] = representative;
+                        continue;
+                    }
                 }
+                indices.push(idx);
             }
             if !indices.is_empty() {
                 let (mut phase_deleted, mut phase_errors, mut phase_accounting) = self
@@ -7232,6 +7252,10 @@ impl ECStore {
             let mut conditional_indices = Vec::with_capacity(objects.len());
             for (idx, object) in objects.iter().enumerate() {
                 if admitted_conditions[idx] && del_errs[idx].is_none() {
+                    if !can_share_result(object) {
+                        conditional_indices.push(idx);
+                        continue;
+                    }
                     let representative = *conditional_actions.entry(batch_delete_action_key(object)).or_insert(idx);
                     representatives[idx] = representative;
                     if representative == idx {
@@ -7268,10 +7292,12 @@ impl ECStore {
                 if requested_conditions[idx] || del_errs[idx].is_some() {
                     continue;
                 }
+                if !can_share_result(object) {
+                    ordinary_indices.push(idx);
+                    continue;
+                }
                 let action = batch_delete_action_key(object);
-                if object.expected_identity.is_none()
-                    && let Some(representative) = successful_conditional_actions.get(&action)
-                {
+                if let Some(representative) = successful_conditional_actions.get(&action) {
                     // Only a committed conditional action can satisfy its
                     // unconditional alias. A CAS failure grants no deletion.
                     representatives[idx] = *representative;
@@ -7316,7 +7342,7 @@ impl ECStore {
         if has_conditions {
             let mut first_successes = HashMap::with_capacity(objects.len());
             for (idx, object) in objects.iter().enumerate() {
-                if del_errs[idx].is_none() {
+                if del_errs[idx].is_none() && can_share_result(object) {
                     let first = *first_successes.entry(batch_delete_action_key(object)).or_insert(idx);
                     if first != idx && accounting[idx].is_some() {
                         accounting[first] = accounting[idx].take();
@@ -16327,6 +16353,56 @@ mod batch_delete_lock_tests {
                 .get_object_info_for_delete(bucket, "a-object", &ObjectOptions::default())
                 .await
                 .expect("replacement remains readable");
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_delete_keeps_each_duplicate_generation_guard_and_receipt() {
+        let bucket = "duplicate-guarded-generation";
+        let (_dirs, store) = seeded_store(bucket).await;
+        let incarnation = get_cached_bucket_incarnation_id_in(&store.ctx, bucket)
+            .await
+            .expect("bucket incarnation");
+        let guard = Arc::new(
+            store
+                .acquire_bucket_incarnation_fence(bucket, incarnation)
+                .await
+                .expect("current bucket guard"),
+        );
+        for (key, valid_first) in [("a-object", true), ("b-object", false)] {
+            let current = store
+                .get_object_info_for_delete(bucket, key, &ObjectOptions::default())
+                .await
+                .expect("source generation");
+            let valid = ObjectToDelete {
+                object_name: key.to_owned(),
+                ..Default::default()
+            }
+            .with_expected_identity(current.data_dir, current.mod_time, false);
+            let stale = valid
+                .clone()
+                .with_expected_identity(Some(Uuid::new_v4()), current.mod_time, false);
+            let rows = if valid_first { vec![valid, stale] } else { vec![stale, valid] };
+            let (_, errors, receipts) = store
+                .delete_objects_with_tier_delete_journal_and_accounting_under_bucket_fence(
+                    bucket,
+                    rows,
+                    ObjectOptions {
+                        expected_bucket_incarnation_id: Some(incarnation),
+                        ..Default::default()
+                    },
+                    Arc::clone(&guard),
+                )
+                .await;
+            let valid_index = usize::from(!valid_first);
+            assert!(errors[valid_index].is_none(), "matching generation: {errors:?}");
+            assert!(
+                receipts[valid_index]
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.removed_current_object)
+            );
+            assert_eq!(errors[1 - valid_index], Some(StorageError::PreconditionFailed));
+            assert!(receipts[1 - valid_index].is_none());
         }
     }
 

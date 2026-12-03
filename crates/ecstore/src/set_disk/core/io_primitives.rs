@@ -3868,6 +3868,7 @@ impl PublishingMultipartCapabilities {
 }
 
 struct RenameRollbackOwnership {
+    write_quorum: usize,
     receipt: Option<RenameRollbackReceipt>,
     namespace_commit_guard: Option<Arc<crate::runtime::instance::NamespaceCommitGuard>>,
 }
@@ -3910,6 +3911,24 @@ fn rename_rollback_task_outcome(
     }
 }
 
+fn rename_provably_below_quorum(
+    slots: usize,
+    errors: &[Option<DiskError>],
+    dispatch: &[RenameDispatchState],
+    write_quorum: usize,
+) -> bool {
+    // A timeout or an unobserved/aborted task can already have published.
+    slots == errors.len()
+        && slots == dispatch.len()
+        && write_quorum <= slots
+        && errors
+            .iter()
+            .zip(dispatch)
+            .filter(|(err, state)| err.is_none() || matches!(state, RenameDispatchState::MayHavePublished))
+            .count()
+            < write_quorum
+}
+
 async fn rollback_failed_rename(
     disks: &[Option<DiskStore>],
     file_infos: Vec<FileInfo>,
@@ -3920,9 +3939,11 @@ async fn rollback_failed_rename(
     ownership: RenameRollbackOwnership,
 ) {
     let RenameRollbackOwnership {
+        write_quorum,
         receipt,
         namespace_commit_guard,
     } = ownership;
+    let definitively_failed = rename_provably_below_quorum(disks.len(), errs, dispatch_states, write_quorum);
     let owned_disks = disks.to_vec();
     let owned_errs = errs.to_vec();
     let owned_dispatch_states = dispatch_states.to_vec();
@@ -3976,6 +3997,15 @@ async fn rollback_failed_rename(
                 SetDisks::rename_fanout_barrier(&object, disk_index, rename_fanout_barrier_phase::ROLLBACK).await;
                 #[cfg(test)]
                 rollback_fault_injection::before_undo(&object, disk_index)?;
+                let original_overwrite = (rollback_dir.is_some()
+                    && !crate::bucket::utils::is_meta_bucketname(&bucket)
+                    && fi.version_id.is_none_or(|id| id.is_nil())
+                    && !fi.deleted)
+                    .then_some(if definitively_failed {
+                        disk::OriginalOverwriteUndo::RecordAbort
+                    } else {
+                        disk::OriginalOverwriteUndo::CheckGeneration
+                    });
                 disk.undo_write_with_namespace_owner(
                     &bucket,
                     &object,
@@ -3983,6 +4013,7 @@ async fn rollback_failed_rename(
                     DeleteOptions {
                         undo_write: true,
                         old_data_dir: rollback_dir,
+                        original_overwrite,
                         ..Default::default()
                     },
                     disk_namespace_commit_guard.map(|owner| owner as Arc<dyn Send + Sync>),
@@ -5347,6 +5378,7 @@ impl SetDisks {
                         &data_dirs,
                         (&paths.dst_bucket, &paths.dst_object),
                         RenameRollbackOwnership {
+                            write_quorum,
                             receipt: rollback_receipt,
                             namespace_commit_guard,
                         },
@@ -5921,6 +5953,7 @@ impl SetDisks {
                     &data_dirs,
                     (dst_bucket, dst_object),
                     RenameRollbackOwnership {
+                        write_quorum,
                         receipt: rollback_receipt,
                         namespace_commit_guard,
                     },
@@ -8870,6 +8903,36 @@ pub(crate) mod rename_fanout_barrier {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_overwrite_receipts_exclude_indeterminate_quorum_and_incomplete_inventory() {
+        use super::{
+            DiskError,
+            RenameDispatchState::{MayHavePublished, NotDispatched, RejectedBeforePublication},
+            rename_provably_below_quorum,
+        };
+        let errors = [
+            None,
+            None,
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+            Some(DiskError::DiskNotFound),
+            Some(DiskError::DiskNotFound),
+        ];
+        let mut dispatch = [
+            MayHavePublished,
+            MayHavePublished,
+            MayHavePublished,
+            MayHavePublished,
+            NotDispatched,
+            RejectedBeforePublication,
+        ];
+        assert!(!rename_provably_below_quorum(6, &errors, &dispatch, 4));
+        dispatch[3] = RejectedBeforePublication;
+        assert!(rename_provably_below_quorum(6, &errors, &dispatch, 4));
+        assert!(!rename_provably_below_quorum(6, &errors[..5], &dispatch, 4));
+        assert!(!rename_provably_below_quorum(6, &errors, &dispatch[..5], 4));
+    }
+
     use crate::disk::error::HEAL_DANGLING_DELETE_GRACE_MESSAGE;
     use crate::disk::local::{DurabilityMode, durability_mode_override};
 
@@ -11040,9 +11103,7 @@ mod tests {
         const DISKS: usize = 4;
         const SLOWTAIL_DELAY: Duration = Duration::from_millis(150);
         let bucket = "metadata-slowtail-early-stop-bucket";
-        let object = "objects/metadata-slowtail-early-stop-object";
         let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
-        install_metadata_fanout_fileinfo(&disks, bucket, object, None).await;
         let delay_ms = SLOWTAIL_DELAY.as_millis().to_string();
 
         temp_env::async_with_vars(
@@ -11057,33 +11118,51 @@ mod tests {
                 (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_OBJECT_PREFIX, Some("objects/")),
             ],
             async {
-                let slow_fault = rename_fanout_barrier::arm(object, 3, rename_fanout_barrier::PHASE_METADATA_SLOWTAIL_FAULT);
-                let calls = disk_call_counters::observe(object);
-                let tracker = rename_fanout_barrier::observe_tasks(object);
-                let disks_for_read = disks.clone();
-                // Zero default parity requires every response. Isolate the fault
-                // hook from the EC2 post-quorum straggler grace policy.
-                let mut read_with_data = tokio::spawn(async move {
-                    SetDisks::read_all_fileinfo_observed(&disks_for_read, bucket, bucket, object, "", true, false, false, true, 0)
+                // Both reads need the fourth reply. At EC2, no three drives agree on a generation.
+                for (object, parity, drives_per_generation) in [
+                    ("objects/metadata-slowtail-early-stop-object", 0, DISKS),
+                    ("objects/metadata-slowtail-split-generations", 2, DISKS / 2),
+                ] {
+                    for generation in disks.chunks(drives_per_generation) {
+                        install_metadata_fanout_fileinfo(generation, bucket, object, None).await;
+                    }
+                    let slow_fault = rename_fanout_barrier::arm(object, 3, rename_fanout_barrier::PHASE_METADATA_SLOWTAIL_FAULT);
+                    let calls = disk_call_counters::observe(object);
+                    let tracker = rename_fanout_barrier::observe_tasks(object);
+                    let disks_for_read = disks.clone();
+                    let mut read_with_data = tokio::spawn(async move {
+                        SetDisks::read_all_fileinfo_observed(
+                            &disks_for_read,
+                            bucket,
+                            bucket,
+                            object,
+                            "",
+                            true,
+                            false,
+                            false,
+                            true,
+                            parity,
+                        )
                         .await
-                });
-                tokio::time::timeout(BARRIER_PAUSE_GUARD, slow_fault.wait_until_paused())
-                    .await
-                    .expect("slow metadata task should reach the injected fault");
-                assert!(!read_with_data.is_finished(), "the required slow response must still be pending");
-                assert_eq!(calls.for_disk(disk_call_counters::KIND_METADATA_SLOWTAIL_FAULT, 3), 1);
-                let released_at = std::time::Instant::now();
-                slow_fault.release();
-                let (parts_metadata, errs, diagnostics) = tokio::time::timeout(Duration::from_secs(2), &mut read_with_data)
-                    .await
-                    .expect("injected early-stop slowtail should eventually complete")
-                    .expect("early-stop metadata task should join")
-                    .expect("early-stop metadata fanout should resolve");
-                assert!(released_at.elapsed() >= SLOWTAIL_DELAY, "the configured fault delay must be honored");
-                assert_eq!(parts_metadata.iter().filter(|fi| fi.name == object).count(), DISKS);
-                assert!(errs.iter().all(Option::is_none));
-                assert_eq!(diagnostics.total_responses(), DISKS);
-                assert_eq!(tracker.running(), 0, "all metadata tasks should be drained");
+                    });
+                    tokio::time::timeout(BARRIER_PAUSE_GUARD, slow_fault.wait_until_paused())
+                        .await
+                        .expect("slow metadata task should reach the injected fault");
+                    assert!(!read_with_data.is_finished(), "the required slow response must still be pending");
+                    assert_eq!(calls.for_disk(disk_call_counters::KIND_METADATA_SLOWTAIL_FAULT, 3), 1);
+                    let released_at = std::time::Instant::now();
+                    slow_fault.release();
+                    let (parts_metadata, errs, diagnostics) = tokio::time::timeout(Duration::from_secs(2), &mut read_with_data)
+                        .await
+                        .expect("injected early-stop slowtail should eventually complete")
+                        .expect("early-stop metadata task should join")
+                        .expect("early-stop metadata fanout should resolve");
+                    assert!(released_at.elapsed() >= SLOWTAIL_DELAY, "the configured fault delay must be honored");
+                    assert_eq!(parts_metadata.iter().filter(|fi| fi.name == object).count(), DISKS);
+                    assert!(errs.iter().all(Option::is_none));
+                    assert_eq!(diagnostics.total_responses(), DISKS);
+                    assert_eq!(tracker.running(), 0, "all metadata tasks should be drained");
+                }
             },
         )
         .await;

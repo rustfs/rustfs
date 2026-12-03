@@ -36,6 +36,14 @@ async fn retire(probe: &Probe, disk: &Arc<Disk>) {
         assert_eq!(next.get_disk_id().await.expect("read replacement identity"), Some(identity));
         Some(next)
     } else {
+        // Keep the drive unavailable across monitor ticks. Closing a healthy
+        // wrapper alone allows a new wrapper to verify the same disk and rejoin.
+        let format = std::path::Path::new(&disk.endpoint().get_file_path())
+            .join(RUSTFS_META_BUCKET)
+            .join("format.json");
+        tokio::fs::write(format, b"invalid drive format")
+            .await
+            .expect("prevent the retired test drive from rejoining");
         None
     };
     disk.close().await.expect("retire old wrapper");

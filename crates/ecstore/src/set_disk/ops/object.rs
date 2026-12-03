@@ -11976,6 +11976,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
 
         for obj_idx in 0..objects.len() {
+            if del_errs[obj_idx].is_some() {
+                continue;
+            }
             let mut has_err = match group_by_object[obj_idx] {
                 Some(group_index) => group_results[group_index].1.clone(),
                 None => missing_group_error.clone(),
