@@ -73,7 +73,7 @@ pub(crate) use rustfs_ecstore::api::bucket::metadata::is_vector_pagination_sessi
 #[cfg(test)]
 pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::init_bucket_metadata_sys as ecstore_init_bucket_metadata_sys;
 pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::{
-    BucketMetadataMutationGuard as EcstoreBucketMetadataMutationGuard,
+    BucketMetadataMutationGuard as EcstoreBucketMetadataMutationGuard, BucketMetadataSys as EcstoreBucketMetadataSys,
     ScannerBucketIncarnationReadGuard as EcstoreScannerBucketIncarnationReadGuard,
     get_lifecycle_config as ecstore_get_lifecycle_config, get_object_lock_config as ecstore_get_object_lock_config,
     get_replication_config as ecstore_get_replication_config,
@@ -468,6 +468,7 @@ pub(crate) trait ScannerStorage:
     + storage_contracts::NamespaceLocking<Error = EcstoreErrorType, NamespaceLock = NamespaceLockWrapper>
 {
     fn scanner_topology_digest(&self) -> [u8; 32];
+    async fn scanner_bucket_metadata_sys(&self) -> EcstoreResultType<EcstoreBucketMetadataSys>;
     fn scanner_local_node_name(&self) -> Option<String> {
         None
     }
@@ -506,6 +507,10 @@ pub(crate) trait ScannerStorage:
 
 #[async_trait::async_trait]
 impl ScannerStorage for EcstoreStore {
+    async fn scanner_bucket_metadata_sys(&self) -> EcstoreResultType<EcstoreBucketMetadataSys> {
+        self.instance_bucket_metadata_sys().await
+    }
+
     async fn scanner_usage_watch_store_handle(&self) -> Option<Arc<EcstoreStore>> {
         EcstoreStore::scanner_usage_watch_store_handle(self).await
     }
@@ -709,6 +714,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ScannerStorage for FakeScannerStorage {
+        async fn scanner_bucket_metadata_sys(&self) -> EcstoreResultType<EcstoreBucketMetadataSys> {
+            Err(EcstoreErrorType::other("fake scanner storage has no bucket metadata"))
+        }
+
         fn scanner_topology_digest(&self) -> [u8; 32] {
             [0; 32]
         }

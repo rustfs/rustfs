@@ -21,7 +21,7 @@ use tokio::time::timeout;
 use crate::fast_lock::{
     metrics::ShardMetrics,
     object_pool::ObjectStatePool,
-    publication::{self, PublicationTicket},
+    publication::{self, AdmissionTicket},
     state::ObjectLockState,
     types::{LockMode, LockResult, ObjectKey, ObjectLockRequest},
 };
@@ -85,38 +85,25 @@ pub struct LockShard {
     active_guards: parking_lot::Mutex<HashMap<u64, Option<ActiveGuardInfo>>>,
 }
 
-/// Cancellation-safe waiter counter ticket.
-///
-/// Ensures waiting counters are decremented even if the waiting future
-/// is cancelled/dropped before the normal post-await path runs.
-struct WaiterCounterGuard {
-    state: Arc<ObjectLockState>,
-    mode: LockMode,
-    incremented: bool,
+/// Keep a sleeping reader visible until its wait completes or is cancelled.
+struct WaitingReader<'a> {
+    state: &'a ObjectLockState,
+    counted: bool,
 }
 
-impl WaiterCounterGuard {
-    fn new(state: Arc<ObjectLockState>, mode: LockMode) -> Self {
-        let incremented = match mode {
-            LockMode::Shared => state.atomic_state.inc_readers_waiting(),
-            LockMode::Exclusive => state.atomic_state.inc_writers_waiting(),
-        };
+impl<'a> WaitingReader<'a> {
+    fn new(state: &'a ObjectLockState) -> Self {
         Self {
             state,
-            mode,
-            incremented,
+            counted: state.atomic_state.inc_readers_waiting(),
         }
     }
 }
 
-impl Drop for WaiterCounterGuard {
+impl Drop for WaitingReader<'_> {
     fn drop(&mut self) {
-        if !self.incremented {
-            return;
-        }
-        match self.mode {
-            LockMode::Shared => self.state.atomic_state.dec_readers_waiting(),
-            LockMode::Exclusive => self.state.atomic_state.dec_writers_waiting(),
+        if self.counted {
+            self.state.atomic_state.dec_readers_waiting();
         }
     }
 }
@@ -135,7 +122,7 @@ impl LockShard {
     /// Acquire lock with fast path optimization
     pub async fn acquire_lock(&self, request: &ObjectLockRequest) -> Result<(), LockResult> {
         if publication::applies(&request.key) {
-            return self.acquire_publication(request, Instant::now()).await;
+            return self.acquire_queued(request, Instant::now(), request.acquire_timeout).await;
         }
 
         // Try fast path first without sampling Instant::now()
@@ -144,21 +131,31 @@ impl LockShard {
             return Ok(());
         }
 
-        // Slow path with waiting
-        self.acquire_lock_slow_path(request, Instant::now()).await
+        let started = Instant::now();
+        let budget = self.calculate_adaptive_timeout(request);
+        match request.mode {
+            LockMode::Exclusive => self.acquire_queued(request, started, budget).await,
+            LockMode::Shared => self.acquire_read_slow_path(request, started, budget).await,
+        }
     }
 
-    fn publication_ticket(&self, request: &ObjectLockRequest) -> Option<PublicationTicket> {
+    fn admission_ticket(&self, request: &ObjectLockRequest) -> Option<AdmissionTicket> {
         let mut objects = self.objects.write();
         let state = objects
             .entry(request.key.clone())
             .or_insert_with(|| Arc::new(*self.object_pool.acquire()))
             .clone();
-        PublicationTicket::new(state, request.mode)
+        // Pin the entry against cleanup until the ticket owns its waiter count.
+        let objects = parking_lot::RwLockWriteGuard::downgrade(objects);
+        #[cfg(test)]
+        test_pause(TestPausePoint::SlowLookup, &request.key);
+        let ticket = AdmissionTicket::new(state, request.mode);
+        drop(objects);
+        ticket
     }
 
-    async fn acquire_publication(&self, request: &ObjectLockRequest, started: Instant) -> Result<(), LockResult> {
-        let Some(ticket) = self.publication_ticket(request) else {
+    async fn acquire_queued(&self, request: &ObjectLockRequest, started: Instant, budget: Duration) -> Result<(), LockResult> {
+        let Some(ticket) = self.admission_ticket(request) else {
             return Err(LockResult::Timeout);
         };
         let mut first_attempt = true;
@@ -166,7 +163,7 @@ impl LockShard {
             // Register before checking so a release/cancellation cannot be lost
             // between the eligibility check and the notification wait.
             let notified = ticket.queue.changed.notified();
-            let remaining = request.acquire_timeout.saturating_sub(started.elapsed());
+            let remaining = budget.saturating_sub(started.elapsed());
             if !first_attempt && remaining.is_zero() {
                 self.metrics.record_timeout();
                 return Err(LockResult::Timeout);
@@ -189,7 +186,7 @@ impl LockShard {
             // Batch acquisition must join the same queue, even for a no-wait
             // attempt. Dropping a failed ticket does not consume a queue turn.
             return self
-                .publication_ticket(request)
+                .admission_ticket(request)
                 .is_some_and(|ticket| ticket.try_acquire(request));
         }
         // Early check to avoid unnecessary lock contention
@@ -223,7 +220,7 @@ impl LockShard {
                 // Try atomic acquisition
                 let success = match request.mode {
                     LockMode::Shared => state.try_acquire_shared_fast(&request.owner, request.lock_timeout),
-                    LockMode::Exclusive => state.try_acquire_exclusive_fast(&request.owner, request.lock_timeout),
+                    LockMode::Exclusive => state.try_acquire_unqueued_exclusive(&request.owner, request.lock_timeout),
                 };
                 drop(objects);
 
@@ -248,7 +245,7 @@ impl LockShard {
                 #[cfg(test)]
                 test_pause(TestPausePoint::FastWriteExisting, &request.key);
 
-                let acquired = state.try_acquire_exclusive_fast(&request.owner, request.lock_timeout);
+                let acquired = state.try_acquire_unqueued_exclusive(&request.owner, request.lock_timeout);
                 drop(objects);
                 if acquired {
                     return Some(state);
@@ -257,7 +254,7 @@ impl LockShard {
                 // Create new state from pool and acquire immediately
                 let state_box = self.object_pool.acquire();
                 let state = Arc::new(*state_box);
-                if state.try_acquire_exclusive_fast(&request.owner, request.lock_timeout) {
+                if state.try_acquire_unqueued_exclusive(&request.owner, request.lock_timeout) {
                     objects.insert(request.key.clone(), state.clone());
                     return Some(state);
                 }
@@ -267,11 +264,14 @@ impl LockShard {
         None
     }
 
-    /// Slow path with async waiting
-    async fn acquire_lock_slow_path(&self, request: &ObjectLockRequest, start_time: Instant) -> Result<(), LockResult> {
-        // Use adaptive timeout based on current load and request priority
-        let adaptive_timeout = self.calculate_adaptive_timeout(request);
-        let deadline = start_time + adaptive_timeout;
+    /// Ordinary readers retain writer preference and the pooled notification path.
+    async fn acquire_read_slow_path(
+        &self,
+        request: &ObjectLockRequest,
+        started: Instant,
+        budget: Duration,
+    ) -> Result<(), LockResult> {
+        let deadline = started + budget;
 
         let mut retry_count = 0u32;
         const MAX_RETRIES: u32 = 10;
@@ -302,10 +302,7 @@ impl LockShard {
 
                 #[cfg(test)]
                 test_pause(TestPausePoint::SlowLookup, &request.key);
-                let success = match request.mode {
-                    LockMode::Shared => state.try_acquire_shared_fast(&request.owner, request.lock_timeout),
-                    LockMode::Exclusive => state.try_acquire_exclusive_fast(&request.owner, request.lock_timeout),
-                };
+                let success = state.try_acquire_shared_fast(&request.owner, request.lock_timeout);
                 drop(objects);
                 (state, success)
             };
@@ -325,30 +322,14 @@ impl LockShard {
             let remaining = deadline - Instant::now();
 
             if retry_count < MAX_RETRIES && remaining > Duration::from_millis(10) {
-                // For early retries, wait for a release notification bounded by
-                // an exponential backoff. The bound (not a bare sleep) matters:
-                // a plain `sleep` subscribes to nothing, so a release during
-                // the backoff wakes nobody — `notify_writer`/`notify_readers`
-                // are gated on the waiter counters, which a sleeper never
-                // increments. Under N-writer same-key contention the lock sits
-                // free while every loser sleeps out its full backoff, and the
-                // ladder compounds superlinearly with N. The backoff cap still
-                // protects against lost/stolen wakeups, exactly as
-                // NOTIFY_WAIT_CAP does for the post-retry wait below.
+                // Wait for a release during early backoff, with a cap in case
+                // another key consumes the pooled notification.
                 let backoff_ms = std::cmp::min(10 << retry_count, 100); // 10ms, 20ms, 40ms, 80ms, 100ms max
                 let backoff_duration = Duration::from_millis(backoff_ms);
 
                 if backoff_duration < remaining {
-                    match request.mode {
-                        LockMode::Shared => {
-                            let _waiter_guard = WaiterCounterGuard::new(state.clone(), LockMode::Shared);
-                            let _ = timeout(backoff_duration, state.optimized_notify.wait_for_read()).await;
-                        }
-                        LockMode::Exclusive => {
-                            let _waiter_guard = WaiterCounterGuard::new(state.clone(), LockMode::Exclusive);
-                            let _ = timeout(backoff_duration, state.optimized_notify.wait_for_write()).await;
-                        }
-                    }
+                    let _reader = WaitingReader::new(&state);
+                    let _ = timeout(backoff_duration, state.optimized_notify.wait_for_read()).await;
                     retry_count += 1;
                     continue;
                 }
@@ -358,21 +339,9 @@ impl LockShard {
             // notification wait, but bounded by NOTIFY_WAIT_CAP so a lost/stolen
             // wakeup cannot strand this waiter until the deadline.
             let wait = remaining.min(NOTIFY_WAIT_CAP);
-            let wait_result = match request.mode {
-                LockMode::Shared => {
-                    let _waiter_guard = WaiterCounterGuard::new(state.clone(), LockMode::Shared);
-                    timeout(wait, state.optimized_notify.wait_for_read()).await
-                }
-                LockMode::Exclusive => {
-                    let _waiter_guard = WaiterCounterGuard::new(state.clone(), LockMode::Exclusive);
-                    timeout(wait, state.optimized_notify.wait_for_write()).await
-                }
-            };
-
-            // A capped-wait elapse is not a real timeout: loop back and re-try the
-            // acquisition. The deadline check at the top of the loop is the single
-            // source of truth for returning `Timeout`.
-            let _ = wait_result;
+            let _reader = WaitingReader::new(&state);
+            // A capped wait only re-polls. The request deadline above decides timeout.
+            let _ = timeout(wait, state.optimized_notify.wait_for_read()).await;
             retry_count += 1;
         }
     }

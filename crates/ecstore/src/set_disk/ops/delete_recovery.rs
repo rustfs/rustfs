@@ -18,13 +18,15 @@
 use crate::disk::error::{DiskError, Result, RpcStatusError};
 use crate::disk::{
     DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryAction, DeleteRecoveryInspection, DeleteRecoveryJournal, DeleteRecoveryState,
-    DeleteRecoveryVersionIdentity, DeleteTransactionId, DiskAPI, DiskStore,
+    DeleteRecoveryVersionIdentity, DeleteTransactionId, DiskAPI, DiskStore, ReadOptions, is_unprotected_null_object,
 };
 use crate::error::StorageError;
 use crate::set_disk::SetDisks;
 use crate::storage_api_contracts::namespace::NamespaceLocking as _;
-use futures::future::{join_all, try_join_all};
+use futures::future::join_all;
+use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -250,13 +252,65 @@ fn superseded_write_backup_group(copies: &[DeleteRecoveryInspection]) -> bool {
 /// Each drive judged its backup against its own live metadata. Only identical
 /// live metadata on every drive of the set proves that the successor, rather
 /// than the backed-up generation, is the committed one.
-fn live_generation_is_unanimous(copies: &[DeleteRecoveryInspection]) -> bool {
-    copies.split_first().is_some_and(|(first, rest)| {
-        first.current_digest.is_some()
-            && rest
-                .iter()
-                .all(|copy| copy.current_digest.is_some() && copy.current_versions == first.current_versions)
-    })
+fn unanimous_live_versions(copies: &[DeleteRecoveryInspection]) -> Option<&[DeleteRecoveryVersionIdentity]> {
+    let (first, rest) = copies.split_first()?;
+    (first.current_digest.is_some()
+        && rest
+            .iter()
+            .all(|copy| copy.current_digest.is_some() && copy.current_versions == first.current_versions))
+    .then_some(first.current_versions.as_slice())
+}
+
+async fn verify_unprotected_successor(
+    disks: &[Option<DiskStore>],
+    versions: &[DeleteRecoveryVersionIdentity],
+    bucket: &str,
+    object: &str,
+    verified: &mut Option<DeleteRecoveryVersionIdentity>,
+) -> Result<bool> {
+    let Some(expected) = versions
+        .iter()
+        .find(|version| version.version_id.is_none_or(|id| id.is_nil()))
+    else {
+        return Ok(false);
+    };
+    if verified.as_ref() == Some(expected) {
+        return Ok(true);
+    }
+    let present = || {
+        disks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, disk)| disk.as_ref().map(|disk| (index, disk)))
+    };
+    let Some((_index, disk)) = present().find(|(_, disk)| disk.is_local()).or_else(|| present().next()) else {
+        return Ok(false);
+    };
+    // Older peers can report a superseded backup without checking the successor's
+    // protection. The agreed identity lets one member verify it under the fence.
+    let mut selector = Uuid::encode_buffer();
+    let null_version = Uuid::nil().hyphenated().encode_lower(&mut selector);
+    #[cfg(test)]
+    crate::set_disk::core::io_primitives::disk_call_counters::record(
+        object,
+        crate::set_disk::core::io_primitives::disk_call_counters::KIND_READ_VERSION,
+        _index,
+    );
+    let info = match disk
+        .read_version("", bucket, object, null_version, &ReadOptions::default())
+        .await
+    {
+        Ok(info) => info,
+        Err(error) if unavailable(&error) || matches!(error, DiskError::FileNotFound | DiskError::FileVersionNotFound) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    if is_unprotected_null_object(&info) && DeleteRecoveryVersionIdentity::from_file_info(info)? == *expected {
+        *verified = Some(expected.clone());
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub(in crate::set_disk) fn unsupported_recovery(error: &DiskError) -> bool {
@@ -599,6 +653,18 @@ fn causal_transaction_order(states: &BTreeMap<Uuid, Vec<DeleteRecoveryInspection
     Ok(order)
 }
 
+/// Absence requires every drive to confirm it. A veto can end the read-only
+/// checks while the slower drives are still pending.
+async fn all_drives_confirm_absence(checks: impl IntoIterator<Item = impl Future<Output = Result<bool>>>) -> Result<bool> {
+    let mut pending: FuturesUnordered<_> = checks.into_iter().collect();
+    while let Some(confirmed) = pending.next().await {
+        if !confirmed? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl SetDisks {
     /// With the lifecycle fence held by the caller, check the exact set without
     /// repairing payloads or settling delete transactions.
@@ -655,9 +721,9 @@ impl SetDisks {
         if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
             return Ok(false);
         }
-        // The fast rejection is a hint. Read every member under both locks
-        // before accepting a candidate absence.
-        if try_join_all(disks.iter().flatten().map(missing)).await?.contains(&false) {
+        // The initial unlocked read is a hint. Only the fenced reads can
+        // confirm absence on every member.
+        if !all_drives_confirm_absence(disks.iter().flatten().map(missing)).await? {
             return Ok(false);
         }
 
@@ -665,14 +731,12 @@ impl SetDisks {
         // Require complete, empty discovery on every disk. No inspection or
         // settlement is needed for this read-only path.
         let budget = crate::object_api::DeleteRecoveryWorkBudget::for_disks(disks.len());
-        let transactions = try_join_all(
-            disks
-                .iter()
-                .flatten()
-                .map(|disk| discover_bounded(disk, bucket, object, &budget)),
-        )
-        .await?;
-        if transactions.iter().any(|transactions| !transactions.is_empty()) {
+        if !all_drives_confirm_absence(disks.iter().flatten().map(|disk| {
+            let budget = &budget;
+            async move { Ok(discover_bounded(disk, bucket, object, budget).await?.is_empty()) }
+        }))
+        .await?
+        {
             return Ok(false);
         }
         // Do not hold the registry read guard across RPC or disk I/O. A
@@ -1253,6 +1317,9 @@ impl SetDisks {
             .collect::<Vec<_>>();
         let mut unresolved = false;
         let mut mutated = false;
+        // Each transaction still needs its own inspection and fingerprint. Only
+        // reuse the live successor check across file-only cleanup of that key.
+        let mut verified_successor = None;
         for transaction in transaction_order {
             let copies = all_states.get_mut(&transaction).ok_or(DiskError::FileCorrupt)?;
             if mutated {
@@ -1267,9 +1334,26 @@ impl SetDisks {
                 continue;
             }
             if copies.iter().any(|state| state.state == DeleteRecoveryState::LegacyAmbiguous) {
-                if explicit_legacy_removal {
+                let (can_repair, can_discard) = if !explicit_legacy_removal && superseded_write_backup_group(copies) {
+                    if discard_superseded_write_backups && let Some(versions) = unanimous_live_versions(copies) {
+                        (
+                            false,
+                            verify_unprotected_successor(&disks, versions, bucket, object, &mut verified_successor).await?,
+                        )
+                    } else {
+                        (true, false)
+                    }
+                } else {
+                    (false, false)
+                };
+                if explicit_legacy_removal || can_discard {
+                    let reclaimed = if explicit_legacy_removal {
+                        &mut summary.reclaimed
+                    } else {
+                        &mut summary.discarded_write_backups
+                    };
                     if dry_run {
-                        summary.reclaimed += 1;
+                        *reclaimed += 1;
                         continue;
                     }
                     mutated = true;
@@ -1292,48 +1376,19 @@ impl SetDisks {
                         summary.pending += 1;
                         unresolved = true;
                     } else {
-                        summary.reclaimed += 1;
-                    }
-                } else if discard_superseded_write_backups
-                    && superseded_write_backup_group(copies)
-                    && live_generation_is_unanimous(copies)
-                {
-                    if dry_run {
-                        summary.discarded_write_backups += 1;
-                        continue;
-                    }
-                    mutated = true;
-                    if settle_group(
-                        &disks,
-                        bucket,
-                        copies,
-                        |copy| {
-                            (copy.state == DeleteRecoveryState::LegacyAmbiguous).then_some(DeleteRecoveryAction::DiscardLegacy)
-                        },
-                        can_commit,
-                        RecoveryWorkScope {
-                            namespace_owner: namespace_owner.as_ref(),
-                            budget: work_budget.as_deref(),
-                        },
-                        &mut summary.removed_versions,
-                    )
-                    .await?
-                    {
-                        summary.pending += 1;
-                        unresolved = true;
-                    } else {
-                        summary.discarded_write_backups += 1;
+                        *reclaimed += 1;
                     }
                 } else {
                     summary.blocked += 1;
                     summary.legacy_ambiguous += 1;
-                    if superseded_write_backup_group(copies) {
+                    if can_repair {
                         summary.superseded_write_backups += 1;
                     }
                     unresolved = true;
                 }
                 continue;
             }
+            verified_successor = None;
             if finished_marker_already_present(copies, incarnation, self.set_drive_count) {
                 // Retain the witness until the normal key-wide finalization
                 // barrier has verified that every other transaction settled.
@@ -1843,6 +1898,27 @@ mod tests {
     use rustfs_heal_contracts::heal_channel::HealOpts;
     use std::sync::Arc;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn mrf_absence_returns_on_a_veto_and_requires_every_confirmation() {
+        use futures::future::{Either, pending, ready};
+        use std::task::Poll;
+
+        let checks = |verdict| [Either::Left(pending()), Either::Right(ready(verdict))];
+        let vetoed = std::pin::pin!(all_drives_confirm_absence(checks(Ok(false))));
+        assert!(matches!(futures::poll!(vetoed), Poll::Ready(Ok(false))));
+
+        let still_pending = std::pin::pin!(all_drives_confirm_absence(checks(Ok(true))));
+        assert!(matches!(futures::poll!(still_pending), Poll::Pending));
+
+        let unavailable = std::pin::pin!(all_drives_confirm_absence(checks(Err(DiskError::DiskNotFound))));
+        assert!(matches!(futures::poll!(unavailable), Poll::Ready(Err(DiskError::DiskNotFound))));
+        assert!(
+            all_drives_confirm_absence([ready(Ok(true)), ready(Ok(true))])
+                .await
+                .expect("all drives confirmed absence")
+        );
+    }
 
     async fn fixture(bucket: &str) -> (Vec<tempfile::TempDir>, Arc<ECStore>, Vec<DiskStore>) {
         let (dirs, store) = isolated_store_over_temp_disks().await;
@@ -2953,8 +3029,8 @@ mod tests {
     /// and keeps failing closed while the backup may still be needed.
     #[tokio::test]
     async fn heal_converges_past_superseded_overwrite_backups() {
-        for stale in [0, 1, 2] {
-            let bucket = format!("heal-superseded-backup-{stale}");
+        for (stale, locked_quorum) in [(0, false), (1, false), (2, false), (0, true)] {
+            let bucket = format!("heal-superseded-backup-{stale}-{locked_quorum}");
             let bucket = bucket.as_str();
             let (dirs, store, disks) = fixture(bucket).await;
             put(&store, bucket, &vec![71; 1024 * 1024], false).await;
@@ -2973,6 +3049,21 @@ mod tests {
                 .to_string();
             let latest = vec![72; 1024 * 1024];
             put(&store, bucket, &latest, false).await;
+            if locked_quorum {
+                for disk in &disks[1..] {
+                    let mut successor = disk
+                        .read_version("", bucket, "object", "", &ReadOptions::default())
+                        .await
+                        .expect("read successor metadata");
+                    successor.mod_time = successor.mod_time.map(|time| time + std::time::Duration::from_secs(1));
+                    successor
+                        .metadata
+                        .insert("x-amz-object-lock-legal-hold".to_owned(), "ON".to_owned());
+                    disk.write_metadata("", bucket, "object", successor)
+                        .await
+                        .expect("write locked successor metadata");
+                }
+            }
             // The last `stale` drives never saw the overwrite. The others kept
             // the replaced parts and their backup beside the new metadata.
             let reached = disks.len() - stale;
@@ -2993,7 +3084,7 @@ mod tests {
                         .expect("replaced generation directory");
                     tokio::fs::write(path, bytes).await.expect("replaced generation bytes");
                 }
-                if index < reached {
+                if index < reached && (!locked_quorum || index == 0) {
                     tokio::fs::write(
                         root.join(&old_data_dir).join("xl.meta.bkp"),
                         &previous[index][std::path::Path::new(STORAGE_FORMAT_FILE)],
@@ -3014,10 +3105,10 @@ mod tests {
                 Ok(result) => result.error,
                 Err(error) => Some(error),
             };
-            if reached < store.pools[0].disk_set[0].default_write_quorum() {
+            if locked_quorum || reached < store.pools[0].disk_set[0].default_write_quorum() {
                 assert!(
                     matches!(failure, Some(StorageError::DeleteRecoveryLegacyAmbiguous)),
-                    "stale={stale}: an uncommitted successor cannot retire the backup: {failure:?}"
+                    "stale={stale}, locked_quorum={locked_quorum}: the backup must remain blocked: {failure:?}"
                 );
                 for (index, dir) in dirs.iter().enumerate() {
                     assert_eq!(
@@ -3048,6 +3139,68 @@ mod tests {
             }
             assert_eq!(body(&store, bucket, None).await, latest, "stale={stale}");
         }
+    }
+
+    #[tokio::test]
+    async fn unanimous_overwrite_backup_reports_cannot_authorize_a_protected_successor() {
+        use crate::set_disk::core::io_primitives::disk_call_counters;
+
+        let bucket = "heal-superseded-backup-old-peers";
+        let object = "superseded-backup-proof-reuse";
+        let (_dirs, store, disks) = fixture(bucket).await;
+        let mut reader = PutObjReader::from_vec(vec![73; 1024 * 1024]);
+        store
+            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
+            .await
+            .expect("write ordinary successor");
+        let disks: Vec<_> = disks.into_iter().map(Some).collect();
+        let transaction = Uuid::new_v4();
+        let observed = inspect(&disks, bucket, object, transaction, None)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .expect("inspect ordinary successor");
+        let versions = unanimous_live_versions(&observed).expect("all drives agree on the ordinary successor");
+        let reads = disk_call_counters::observe(object);
+        let mut verified = None;
+        for _ in 0..2 {
+            assert!(
+                verify_unprotected_successor(&disks, versions, bucket, object, &mut verified)
+                    .await
+                    .expect("verify ordinary successor")
+            );
+        }
+        assert_eq!(reads.total(disk_call_counters::KIND_READ_VERSION), 1);
+
+        for disk in disks.iter().flatten() {
+            let mut successor = disk
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("read successor metadata");
+            successor
+                .metadata
+                .insert("x-amz-object-lock-legal-hold".to_owned(), "ON".to_owned());
+            disk.write_metadata("", bucket, object, successor)
+                .await
+                .expect("write protected successor metadata");
+        }
+        let mut copies = inspect(&disks, bucket, object, transaction, None)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .expect("inspect unanimous metadata");
+        // Model an older peer that approved supersession based on its backup alone.
+        copies[0].state = DeleteRecoveryState::LegacyAmbiguous;
+        copies[0].commit_data_safe = true;
+        assert!(superseded_write_backup_group(&copies));
+        let versions = unanimous_live_versions(&copies).expect("all members report the same protected successor");
+        assert!(
+            !verify_unprotected_successor(&disks, versions, bucket, object, &mut verified)
+                .await
+                .expect("verify physical successor"),
+            "old peer reports must not authorize discarding a backup beside a protected successor"
+        );
+        assert_eq!(reads.total(disk_call_counters::KIND_READ_VERSION), 2);
     }
 
     #[tokio::test]

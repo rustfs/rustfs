@@ -3004,6 +3004,26 @@ impl DeleteRecoveryVersionIdentity {
     }
 }
 
+pub(crate) fn has_object_lock_metadata(info: &FileInfo) -> bool {
+    use rustfs_utils::http::metadata_compat::{starts_with_ignore_ascii_case, strip_internal_prefix_preserving_case};
+
+    info.metadata.keys().any(|key| {
+        starts_with_ignore_ascii_case(key, "x-amz-object-lock-")
+            || strip_internal_prefix_preserving_case(key)
+                .is_some_and(|suffix| starts_with_ignore_ascii_case(suffix, "objectlock-"))
+    })
+}
+
+/// An overwrite can supersede this generation without transferring tier or lock ownership.
+pub(crate) fn is_unprotected_null_object(info: &FileInfo) -> bool {
+    info.version_id.is_none_or(|id| id.is_nil())
+        && !info.deleted
+        && info.transition_status.is_empty()
+        && info.transition_tier.is_empty()
+        && info.transitioned_objname.is_empty()
+        && !has_object_lock_metadata(info)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeleteRecoveryState {
     Absent,

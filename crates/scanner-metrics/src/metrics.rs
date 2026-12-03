@@ -2896,6 +2896,19 @@ impl Metrics {
         }
     }
 
+    /// Record the site runtime's durable admission decision. Replaying an existing operation does not queue a new run.
+    pub fn record_site_resync_admission<E>(&self, result: &Result<bool, E>) {
+        let work = ScannerSourceWorkUpdate {
+            checked: 1,
+            queued: u64::from(matches!(result, Ok(true))),
+            skipped: u64::from(matches!(result, Ok(false))),
+            missed: u64::from(result.is_err()),
+            ..Default::default()
+        };
+        self.record_scanner_source_work(ScannerWorkSource::SiteReplication, work);
+        self.record_scanner_replication_repair_work(ScannerReplicationRepairKind::SiteActiveResync, work);
+    }
+
     fn record_last_cycle_scanner_source_work(&self, source: ScannerWorkSource, work: ScannerSourceWorkUpdate) {
         if let Some(counters) = self.last_scan_cycle_source_work.get(source.index()) {
             counters.add(work);
@@ -4382,6 +4395,36 @@ mod tests {
         assert_eq!(value["collected_at"].as_str(), Some("2023-11-14T22:13:20.123456Z"));
         assert_eq!(value["current_started"].as_str(), Some("2023-11-14T22:12:20Z"));
         assert_eq!(value["cycles_completed_at"][0].as_str(), Some("2023-11-14T22:14:20.987654Z"));
+    }
+
+    #[tokio::test]
+    async fn site_resync_admission_distinguishes_new_work_replays_and_rejections() {
+        let metrics = Metrics::new();
+        for admission in [Ok(true), Ok(false), Err(())] {
+            metrics.record_site_resync_admission(&admission);
+        }
+        let report = metrics.report().await;
+        let site = report
+            .source_work
+            .iter()
+            .find(|work| work.source == "site_replication")
+            .unwrap();
+        let active = report
+            .replication_repair
+            .iter()
+            .find(|work| work.kind == "active_resync")
+            .unwrap();
+        assert_eq!((site.checked, site.queued, site.skipped, site.missed, site.executed), (3, 1, 1, 1, 0));
+        assert_eq!(
+            (active.checked, active.queued, active.skipped, active.missed, active.executed),
+            (3, 1, 1, 1, 0)
+        );
+        let bucket = report
+            .source_work
+            .iter()
+            .find(|work| work.source == "bucket_replication")
+            .unwrap();
+        assert_eq!((bucket.checked, bucket.queued), (0, 0));
     }
 
     #[tokio::test]

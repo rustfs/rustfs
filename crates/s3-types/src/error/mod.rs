@@ -30,11 +30,42 @@ use http::{HeaderMap, StatusCode};
 use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fmt;
+use std::sync::Arc;
 
 pub use code::S3ErrorCode;
 
 /// A boxed, thread-safe error cause.
 pub type StdError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+#[derive(Debug)]
+struct SharedSource(Arc<dyn std::error::Error + Send + Sync>);
+
+impl fmt::Display for SharedSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.0.as_ref(), f)
+    }
+}
+
+impl std::error::Error for SharedSource {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+/// Carries a shared cause across a boundary that owns a boxed error.
+pub fn shared_error_source(source: Arc<dyn std::error::Error + Send + Sync>) -> StdError {
+    Box::new(SharedSource(source))
+}
+
+/// Borrows the original concrete cause for both owned and shared sources.
+pub fn error_source_ref<'a>(
+    source: &'a (dyn std::error::Error + Send + Sync + 'static),
+) -> &'a (dyn std::error::Error + Send + Sync + 'static) {
+    match source.downcast_ref::<SharedSource>() {
+        Some(shared) => shared.0.as_ref(),
+        None => source,
+    }
+}
 
 /// `Result` with [`S3Error`] as the default error type.
 pub type S3Result<T = (), E = S3Error> = Result<T, E>;
@@ -168,7 +199,7 @@ impl S3Error {
 
     /// The cause, if one was attached.
     pub fn source(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
-        let source = self.0.source.as_deref()?;
+        let source = error_source_ref(self.0.source.as_deref()?);
         #[cfg(test)]
         if let Some(legacy) = source.downcast_ref::<crate::compat_s3s::LegacyCause>() {
             return legacy.cause();

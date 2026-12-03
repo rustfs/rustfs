@@ -4037,22 +4037,22 @@ impl SetDisks {
         // The inner heal and missing-object report read the registry again;
         // release this snapshot guard before a topology writer can queue between reads.
         let disks = self.get_disks_internal().await;
-        if superseded_write_backups {
+        let errs = {
+            let (metadata, errs, _) =
+                Self::read_metadata(&disks, "", bucket, object, version_id, false, superseded_write_backups, false)
+                    .await
+                    .map_err(|e| to_object_err(e.into(), vec![bucket, object]))?
+                    .into_legacy();
             // The backup may be the only remaining copy of the generation this
             // heal would have to restore. It stops blocking only once the
             // generation that replaced it is committed.
-            let (metadata, errs, _) = Self::read_metadata(&disks, "", bucket, object, version_id, false, true, false)
-                .await
-                .map_err(|e| to_object_err(e.into(), vec![bucket, object]))?
-                .into_legacy();
-            if !Self::newest_unversioned_generation_is_committed(&metadata, &errs, self.default_parity_count) {
+            if superseded_write_backups
+                && !Self::newest_unversioned_generation_is_committed(&metadata, &errs, self.default_parity_count)
+            {
                 return Err(Error::DeleteRecoveryLegacyAmbiguous);
             }
-        }
-        let (_, errs, _) = Self::read_metadata(&disks, "", bucket, object, version_id, false, false, false)
-            .await
-            .map_err(|e| to_object_err(e.into(), vec![bucket, object]))?
-            .into_legacy();
+            errs
+        };
         if DiskError::is_all_not_found(&errs) {
             debug!(
                 event = EVENT_SET_DISK_HEAL,
@@ -4223,7 +4223,7 @@ impl SetDisks {
         let Some(newest) = readable().max_by_key(|info| info.mod_time) else {
             return false;
         };
-        if newest.mod_time.is_none() || newest.deleted || newest.version_id.is_some_and(|id| !id.is_nil()) {
+        if newest.mod_time.is_none() || !crate::disk::is_unprotected_null_object(newest) {
             return false;
         }
         let Ok(generation) = crate::disk::DeleteRecoveryVersionIdentity::from_file_info(newest.clone()) else {
@@ -4231,11 +4231,17 @@ impl SetDisks {
         };
         readable()
             .filter(|info| {
-                crate::disk::DeleteRecoveryVersionIdentity::from_file_info((*info).clone())
-                    .is_ok_and(|identity| identity == generation)
+                std::ptr::eq(*info, newest)
+                    || (info.mod_time == generation.mod_time
+                        && info.version_id == generation.version_id
+                        && info.data_dir == generation.data_dir
+                        && info.deleted == generation.deleted
+                        && crate::disk::DeleteRecoveryVersionIdentity::from_file_info((*info).clone())
+                            .is_ok_and(|identity| identity == generation))
             })
+            .take(write_quorum)
             .count()
-            >= write_quorum
+            == write_quorum
     }
 
     /// Once a heal has converged the live generation onto every drive, the

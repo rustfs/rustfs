@@ -34,6 +34,24 @@ fn corrupt() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "shard integrity verification failed")
 }
 
+/// Validate an inline index against the commitment of this physical part.
+pub(crate) fn decode_inline_index(part: &PartIntegrity, value: &str) -> Option<Bytes> {
+    let size = part.index_size().ok()?;
+    if size > MAX_INLINE_PROOF_BYTES || value.len() > MAX_INLINE_PROOF_BYTES.div_ceil(3) * 4 {
+        return None;
+    }
+    let decoded = base64_simd::STANDARD.decode_to_vec(value).ok()?;
+    if decoded.len() != size || !decoded.starts_with(&part.index_header()) {
+        return None;
+    }
+    for stripe in 0..part.stripes {
+        let offset = part.record_offset(stripe).ok()?;
+        part.verify_record(stripe, decoded.get(offset..offset + part.record_size())?)
+            .ok()?;
+    }
+    Some(Bytes::from(decoded))
+}
+
 /// Only encoded digest rows are retained. Payload bytes never enter the spool.
 /// Large parts spill to an anonymous temporary file; cancellation drops it.
 pub(crate) struct IntegrityBuilder {
@@ -629,22 +647,8 @@ impl PartProofReader {
                 continue;
             }
             if inline.is_none() && contains_key_str(&file.metadata, SUFFIX_INLINE_INTEGRITY) {
-                let candidate = (|| {
-                    let value = get_consistent_str(&file.metadata, SUFFIX_INLINE_INTEGRITY)?;
-                    if value.len() > MAX_INLINE_PROOF_BYTES.div_ceil(3) * 4 {
-                        return None;
-                    }
-                    let decoded = base64_simd::STANDARD.decode_to_vec(value).ok()?;
-                    if decoded.len() != part.index_size().ok()? || !decoded.starts_with(&part.index_header()) {
-                        return None;
-                    }
-                    for stripe in 0..part.stripes {
-                        let offset = part.record_offset(stripe).ok()?;
-                        part.verify_record(stripe, decoded.get(offset..offset + part.record_size())?)
-                            .ok()?;
-                    }
-                    Some(Bytes::from(decoded))
-                })();
+                let candidate = get_consistent_str(&file.metadata, SUFFIX_INLINE_INTEGRITY)
+                    .and_then(|value| decode_inline_index(&part, value));
                 if let Some(candidate) = candidate {
                     inline = Some(candidate);
                 }

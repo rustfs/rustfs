@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! All-participant, irreversible source closure. No operation in this module undoes a target.
+//! Write-quorum, irreversible source closure. No operation in this module undoes a target.
 use super::{
     LocalDisk,
     multipart_source_state::{
@@ -133,6 +133,11 @@ impl SourceStore {
         if certificate.disk_ids != self.disk_ids
             || certificate.disk_ids.get(self.physical_slot) != Some(&self.disk_id)
             || certificate.round.lineage.path != self.path
+            || !certificate.proofs.iter().any(|proof| {
+                proof.snapshot.physical_slot == self.physical_slot
+                    && proof.snapshot.disk_id == self.disk_id
+                    && proof.kind == MultipartAbortProofKind::Prepared
+            })
         {
             return Err(DiskError::ConditionalDeleteConflict);
         }
@@ -369,6 +374,46 @@ impl LocalDisk {
                         .abort_proof(MultipartAbortProofKind::Prepared, &round, None, None, round.round)
                         .await?,
                 ))
+            }
+            MultipartSourceOperation::PrepareMissingAbort { round } => {
+                round.validate()?;
+                if store.disk_ids.len() != round.lineage.geometry.disks()
+                    || store.disk_ids.get(store.physical_slot) != Some(&store.disk_id)
+                    || round.lineage.path != store.path
+                {
+                    return Err(DiskError::ConditionalDeleteConflict);
+                }
+                let loaded = store.load().await?;
+                if !loaded.root_missing
+                    || loaded.snapshot.is_some()
+                    || loaded.state.is_some()
+                    || loaded.head.is_some()
+                    || loaded.original.is_some()
+                {
+                    return Err(DiskError::ConditionalDeleteConflict);
+                }
+                let snapshot = MultipartSourceSnapshot {
+                    disk_id: store.disk_id,
+                    physical_slot: store.physical_slot,
+                    lineage: round.lineage.clone(),
+                    generation: round.generation,
+                    revision: 0,
+                    phase: MultipartSourcePhase::RootMissing,
+                    state_sha256: [0; 32],
+                    head_sha256: None,
+                    inventory_sha256: [0; 32],
+                    capability_sha256: None,
+                    publication: None,
+                };
+                Ok(MultipartSourceResponse::AbortPrepared(MultipartAbortProof::issue(
+                    &store.authority,
+                    MultipartAbortProofKind::RootMissing,
+                    round.round,
+                    round,
+                    snapshot,
+                    None,
+                    None,
+                )?))
             }
             MultipartSourceOperation::CommitAbort { expected, certificate } => {
                 let loaded = store.load().await?;

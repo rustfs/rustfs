@@ -139,6 +139,13 @@ pub fn encryption_material_to_metadata(material: &EncryptionMaterial) -> Result<
                 .as_deref()
                 .ok_or_else(|| SseError::internal("managed SSE materials must carry an encrypted data key"))?;
             record_managed_scheme(&mut metadata, material);
+            if material.sse_type == SSEType::SseS3 {
+                rustfs_utils::http::metadata_compat::insert_str(
+                    &mut metadata,
+                    rustfs_utils::http::SUFFIX_SSE_S3_ETAG,
+                    "v1".to_owned(),
+                );
+            }
 
             if material.key_kind == EncryptionKeyKind::Direct {
                 record_wrapped_data_key(&mut metadata, wrapped_data_key, material.base_nonce, material.algorithm.as_str());
@@ -239,6 +246,7 @@ pub fn strip_managed_encryption_metadata(metadata: &mut HashMap<String, String>)
         metadata.remove(*key);
     }
     rustfs_utils::http::metadata_compat::remove_str(metadata, rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG);
+    rustfs_utils::http::metadata_compat::remove_str(metadata, rustfs_utils::http::SUFFIX_SSE_S3_ETAG);
 }
 
 pub fn mark_encrypted_multipart_metadata(metadata: &mut HashMap<String, String>) {

@@ -101,6 +101,7 @@ impl MultipartAbortRound {
 #[serde(rename_all = "snake_case")]
 pub enum MultipartAbortProofKind {
     Prepared,
+    RootMissing,
     Committed,
     Deleted,
     CleanupTarget,
@@ -155,11 +156,29 @@ impl MultipartAbortProof {
             || snapshot.lineage != self.round.lineage
             || snapshot.physical_slot >= snapshot.lineage.geometry.disks()
             || self.challenge.is_nil()
-            || snapshot.phase != MultipartSourcePhase::Aborting
             || snapshot.head_sha256.is_some()
             || snapshot.capability_sha256.is_some()
             || snapshot.generation.epoch < self.round.generation.epoch
             || (snapshot.generation.epoch == self.round.generation.epoch && snapshot.generation != self.round.generation)
+        {
+            return Err(DiskError::FileCorrupt);
+        }
+        if self.kind == MultipartAbortProofKind::RootMissing {
+            if snapshot.phase != MultipartSourcePhase::RootMissing
+                || snapshot.revision != 0
+                || snapshot.state_sha256 != [0; 32]
+                || snapshot.inventory_sha256 != [0; 32]
+                || snapshot.publication.is_some()
+                || self.challenge != self.round.round
+                || snapshot.generation != self.round.generation
+                || self.certificate_sha256.is_some()
+                || self.publication.is_some()
+            {
+                return Err(DiskError::FileCorrupt);
+            }
+            return Ok(());
+        }
+        if snapshot.phase != MultipartSourcePhase::Aborting
             || (self.kind == MultipartAbortProofKind::Prepared
                 && (self.challenge != self.round.round
                     || snapshot.generation != self.round.generation
@@ -281,7 +300,8 @@ impl MultipartAbortCertificate {
     pub(super) fn validate_shape(&self) -> Result<()> {
         self.round.validate()?;
         let n = self.round.lineage.geometry.disks();
-        if self.disk_ids.len() != n || self.proofs.len() != n || self.disk_ids.iter().any(Uuid::is_nil) {
+        let q = self.round.lineage.geometry.write_quorum();
+        if self.disk_ids.len() != n || self.proofs.len() < q || self.proofs.len() > n || self.disk_ids.iter().any(Uuid::is_nil) {
             return Err(DiskError::FileCorrupt);
         }
         let mut ids = self.disk_ids.clone();
@@ -289,18 +309,24 @@ impl MultipartAbortCertificate {
         if ids.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(DiskError::FileCorrupt);
         }
-        let mut slots = [false; 16];
-        for (expected_slot, proof) in self.proofs.iter().enumerate() {
+        let mut prev_slot = None;
+        let mut has_prepared = false;
+        for proof in &self.proofs {
             proof.validate()?;
             let slot = proof.snapshot.physical_slot;
-            if slot != expected_slot
-                || proof.kind != MultipartAbortProofKind::Prepared
+            if slot >= n
+                || prev_slot.is_some_and(|prev| prev >= slot)
+                || !matches!(proof.kind, MultipartAbortProofKind::Prepared | MultipartAbortProofKind::RootMissing)
                 || proof.round != self.round
                 || self.disk_ids.get(slot) != Some(&proof.snapshot.disk_id)
-                || std::mem::replace(&mut slots[slot], true)
             {
                 return Err(DiskError::FileCorrupt);
             }
+            has_prepared |= proof.kind == MultipartAbortProofKind::Prepared;
+            prev_slot = Some(slot);
+        }
+        if !has_prepared {
+            return Err(DiskError::FileCorrupt);
         }
         Ok(())
     }
@@ -377,12 +403,54 @@ mod tests {
         (authority, MultipartAbortCertificate { round, disk_ids, proofs })
     }
     #[test]
-    fn abort_certificate_requires_all_actual_ordered_participants_and_native_provenance() {
+    fn abort_certificate_requires_write_quorum_ordered_participants_and_native_provenance() {
         let (authority, certificate) = certificate();
-        certificate.verify_with_authority(&authority).unwrap();
-        let mut partial = certificate.clone();
-        partial.proofs.pop();
-        assert!(partial.verify_with_authority(&authority).is_err());
+        certificate
+            .verify_with_authority(&authority)
+            .expect("full-cohort certificate must verify");
+        let mut quorum_partial = certificate.clone();
+        quorum_partial.proofs.pop();
+        quorum_partial
+            .verify_with_authority(&authority)
+            .expect("write-quorum certificate must verify");
+        let mut sub_quorum = quorum_partial.clone();
+        sub_quorum.proofs.pop();
+        assert!(sub_quorum.verify_with_authority(&authority).is_err());
+        let mut only_missing = MultipartAbortCertificate {
+            round: certificate.round.clone(),
+            disk_ids: certificate.disk_ids.clone(),
+            proofs: (0..3)
+                .map(|slot| {
+                    MultipartAbortProof::issue(
+                        &authority,
+                        MultipartAbortProofKind::RootMissing,
+                        certificate.round.round,
+                        certificate.round.clone(),
+                        MultipartSourceSnapshot {
+                            disk_id: certificate.disk_ids[slot],
+                            physical_slot: slot,
+                            lineage: certificate.round.lineage.clone(),
+                            generation: certificate.round.generation,
+                            revision: 0,
+                            phase: MultipartSourcePhase::RootMissing,
+                            state_sha256: [0; 32],
+                            head_sha256: None,
+                            inventory_sha256: [0; 32],
+                            capability_sha256: None,
+                            publication: None,
+                        },
+                        None,
+                        None,
+                    )
+                    .expect("issue RootMissing proof")
+                })
+                .collect(),
+        };
+        assert!(only_missing.verify_with_authority(&authority).is_err());
+        only_missing.proofs[0] = certificate.proofs[0].clone();
+        only_missing
+            .verify_with_authority(&authority)
+            .expect("certificate with Prepared + RootMissing at write quorum must verify");
         let mut reordered = certificate.clone();
         reordered.proofs.swap(0, 1);
         assert!(reordered.verify_with_authority(&authority).is_err());

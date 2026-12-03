@@ -1827,6 +1827,7 @@ impl ECStore {
                 pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::new(pool_meta_write_state),
                 ctx: self.ctx.clone(),
                 bucket_fence_registry: self.bucket_fence_registry.clone(),
+                bucket_validation: Default::default(),
             });
 
             // Pin the resolved target storage class on the staged generation before

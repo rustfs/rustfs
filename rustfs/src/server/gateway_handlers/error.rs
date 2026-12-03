@@ -176,24 +176,21 @@ fn sanitize_gateway_error_message(message: Cow<'static, str>) -> Cow<'static, st
 /// message (the code's legacy default when the error carries none), and every response header it
 /// carries. A custom code without a status is answered `500`, as the legacy writer answers it.
 pub(crate) fn handler_error(error: S3Error) -> HandlerError {
-    let parts = error.into_parts();
     // A custom code nobody gave a status is answered `500` with its own code and message, as the
     // legacy writer answers it (it falls back to 500 when neither the error nor its code has a
     // status); peers read the code from that body, e.g. the tier handlers' `TierNotFound`.
-    let status = parts
-        .status
-        .or_else(|| parts.code.status_code())
-        .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+    let status = error.status_code().unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
     if status == http::StatusCode::SERVICE_UNAVAILABLE {
         let subcause = crate::error::classify_s3_503_subcause(
-            &parts.code,
-            parts.message.as_deref(),
-            parts.headers.as_ref(),
-            parts.source.as_deref().map(|err| err as &(dyn std::error::Error + 'static)),
+            error.code(),
+            error.message(),
+            error.headers(),
+            error.source().map(|source| source as _),
         );
-        rustfs_io_metrics::s3_http_metrics::record_s3_http_503_response(s3_code_metric_label(&parts.code), subcause);
+        rustfs_io_metrics::s3_http_metrics::record_s3_http_503_response(s3_code_metric_label(error.code()), subcause);
         let _ = CURRENT_503_SUBCAUSE.try_with(|slot| slot.set(Some(subcause)));
     }
+    let parts = error.into_parts();
     // A declared code compares equal to the custom code of the same spelling and status.
     let code = ErrorCode::custom(parts.code.as_str().to_owned(), status);
     let headers = parts.headers.unwrap_or_default();

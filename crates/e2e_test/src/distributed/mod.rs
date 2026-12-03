@@ -47,6 +47,7 @@ mod scanner_heal_topology_tier_test;
 mod scanner_peer_bucket_fixture;
 pub(crate) use scanner_peer_bucket_fixture::ScannerBarrier;
 mod scanner_peer_bucket_test;
+mod scanner_remote_progress_test;
 mod site_replication_test;
 mod table_catalog_test;
 mod upgrade_test;

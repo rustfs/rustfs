@@ -432,6 +432,7 @@ fn should_enqueue_transition_immediately(oi: &ObjectInfo) -> bool {
 
 mod bucket;
 mod bucket_fence;
+pub(crate) mod bucket_validation;
 pub(crate) use bucket::await_bucket_namespace_operation;
 pub use bucket_fence::BucketIncarnationFenceGuard;
 pub(crate) mod delete_recovery_runtime;
@@ -517,6 +518,8 @@ pub struct ECStore {
     /// Memoizes bucket-incarnation validation under continuous lifecycle
     /// read-lock coverage (see [`bucket_fence`]).
     pub(crate) bucket_fence_registry: Arc<bucket_fence::BucketFenceRegistry>,
+    /// Fresh for each topology generation, including when it shares an instance context.
+    pub(crate) bucket_validation: std::sync::OnceLock<Arc<bucket_validation::BucketValidationCache>>,
 }
 
 impl Drop for ECStore {
@@ -2070,6 +2073,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
             ctx,
             bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
         };
 
         let rendered = format!("{store:?}");
@@ -2145,6 +2149,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
             ctx,
             bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
         })
     }
 

@@ -199,6 +199,64 @@ fn companion_only_observed_snapshot_does_not_create_a_legacy_quota_baseline() {
     );
 }
 
+#[tokio::test]
+async fn namespace_cleanup_preserves_the_observation_of_an_unrelated_bucket() {
+    let bucket = "pending-bucket";
+    let incarnation = uuid::Uuid::from_u128(31);
+    let original = companion_snapshot(bucket, incarnation);
+    let observation = &original.usage_snapshot_bucket_observations[bucket];
+    let store = UsageCasStore::default();
+    store.state.lock().await.object = Some((serde_json::to_vec(&original).expect("encode usage root"), 1));
+
+    remove_bucket_usage_from_object_with_retries(&store, DATA_USAGE_OBJ_NAME_PATH.as_str(), "new-bucket", 0, None, None)
+        .await
+        .expect("fence the new bucket's namespace");
+    let (mut saved, _) = load_data_usage_for_bucket_removal(&store, DATA_USAGE_OBJ_NAME_PATH.as_str())
+        .await
+        .expect("read updated usage root")
+        .expect("usage root remains present");
+
+    assert!(saved.last_update > original.last_update);
+    assert_eq!(saved.scanner_cycle, original.scanner_cycle);
+    assert_eq!(saved.scanner_epoch, original.scanner_epoch);
+    assert_eq!(saved.buckets_usage[bucket], original.buckets_usage[bucket]);
+    let retained = &saved.usage_snapshot_bucket_observations[bucket];
+    assert_eq!(retained.completed_at, observation.completed_at);
+    assert_eq!(retained.sources, observation.sources);
+    assert_eq!(
+        saved.project_bucket_observations_for_admin(&HashMap::from([(bucket.to_string(), incarnation.to_string())])),
+        1
+    );
+    assert_eq!(saved.buckets_usage[bucket].size, observation.usage.size);
+    assert!(!saved.buckets_usage.contains_key("new-bucket"));
+}
+
+#[test]
+fn namespace_cleanup_cannot_make_a_mismatched_observation_current() {
+    let bucket = "pending-bucket";
+    let incarnation = uuid::Uuid::from_u128(31);
+    let mut snapshot = companion_snapshot(bucket, incarnation);
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    snapshot.last_update = Some(future);
+    // With a future root timestamp, the namespace fence advances it by one nanosecond.
+    let next = future + Duration::from_nanos(1);
+    snapshot
+        .usage_snapshot_bucket_observations
+        .get_mut(bucket)
+        .expect("test observation")
+        .snapshot_identity
+        .last_update = Some(next);
+
+    advance_data_usage_last_update(&mut snapshot);
+
+    assert_eq!(snapshot.last_update, Some(next));
+    assert_eq!(
+        snapshot.project_bucket_observations_for_admin(&HashMap::from([(bucket.to_string(), incarnation.to_string())])),
+        0
+    );
+    assert_eq!(snapshot.buckets_usage[bucket].size, 100);
+}
+
 #[test]
 fn bucket_removal_discards_companions_even_without_a_canonical_entry() {
     let mut snapshot = companion_snapshot("bucket", uuid::Uuid::from_u128(31));
@@ -316,7 +374,7 @@ async fn blocked_companion_identity_stays_unknown_without_delaying_healthy_bucke
         future
     }
 
-    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    let (dirs, store) = isolated_store_over_temp_disks().await;
     init_bucket_metadata_sys(store.clone(), Vec::new()).await;
     let blocked = "usage-blocked-identity";
     let healthy = "usage-healthy-identity";
@@ -340,6 +398,10 @@ async fn blocked_companion_identity_stays_unknown_without_delaying_healthy_bucke
     canonical.usage_snapshot_pending_bucket_count = 2;
     canonical.buckets_count = 2;
     canonical.calculate_totals();
+    let completed_at = canonical.usage_snapshot_bucket_observations[healthy].completed_at;
+    let certificate = canonical.buckets_usage[healthy]
+        .usage_certification
+        .expect("persisted certificate");
     save_config(
         store.clone(),
         DATA_USAGE_OBJ_NAME_PATH.as_str(),
@@ -356,6 +418,8 @@ async fn blocked_companion_identity_stays_unknown_without_delaying_healthy_bucke
     )
     .await
     .expect("hold the real bucket metadata writer lock");
+    let collected_at = SystemTime::now();
+    assert!(collected_at > completed_at && completed_at > certificate.certified_at);
     let response = tokio::time::timeout(
         ADMIN_USAGE_INCARNATION_TIMEOUT + Duration::from_secs(3),
         assert_send(load_admin_data_usage_from_backend_cached(store.clone())),
@@ -368,6 +432,9 @@ async fn blocked_companion_identity_stays_unknown_without_delaying_healthy_bucke
         "an unavailable current identity cannot bind the canonical value"
     );
     assert!(!response.bucket_sizes.contains_key(blocked));
+    assert!(!response.usage_snapshot_bucket_observations.contains_key(blocked));
+    assert_eq!(response.usage_snapshot_bucket_observations[healthy].completed_at, completed_at);
+    assert!(response.buckets_usage[healthy].usage_certification.is_none());
     assert_eq!(response.buckets_usage[healthy].size, 250);
     assert_eq!(response.buckets_usage[healthy].usage_value_state, Some(BucketUsageValueState::Observed));
     assert!(response.usage_snapshot_admin_projection);
@@ -387,11 +454,32 @@ async fn blocked_companion_identity_stays_unknown_without_delaying_healthy_bucke
         "unavailable identity can recover on a cache hit"
     );
     assert_eq!(recovered.buckets_usage[healthy].size, 250);
+    for bucket in [blocked, healthy] {
+        assert_eq!(recovered.usage_snapshot_bucket_observations[bucket].completed_at, completed_at);
+        assert!(recovered.buckets_usage[bucket].usage_certification.is_none());
+    }
     let quota = load_data_usage_from_backend_cached(store)
         .await
         .expect("separate canonical quota read");
     assert_eq!(quota.buckets_usage[blocked].size, 100);
     assert_eq!(quota.buckets_usage[healthy].size, 100);
+    for bucket in [blocked, healthy] {
+        assert_eq!(quota.buckets_usage[bucket].usage_certification, Some(certificate));
+    }
+    let evidence = serde_json::json!({
+        "collection_started_at": collected_at, "persisted_observation_at": completed_at,
+        "retained_certificate_at": certificate.certified_at, "blocked_bucket_unknown": true,
+    });
+    let paths: Vec<_> = dirs.iter().map(|dir| dir.path().to_path_buf()).collect();
+    for dir in dirs {
+        dir.close().expect("remove collector timeout fixture");
+    }
+    assert!(paths.iter().all(|path| !path.exists()));
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-18","assertion_id":"USAGE-18-A02","status":"PASS","evidence":evidence})
+    );
+    println!("usage_cleanup: {}", serde_json::json!({"case_id":"USAGE-18","status":"PASS"}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
