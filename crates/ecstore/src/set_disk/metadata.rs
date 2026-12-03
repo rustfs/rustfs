@@ -46,7 +46,7 @@ struct FileInfoQuorumKey {
 
 impl SetDisks {
     /// Read one key's complete version stack without enumerating its parent.
-    pub(crate) async fn read_object_versions_for_lifecycle(
+    pub(crate) async fn read_object_version_history(
         &self,
         bucket: &str,
         object: &str,

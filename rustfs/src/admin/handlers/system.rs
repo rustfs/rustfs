@@ -14,8 +14,8 @@
 
 use super::{cluster_snapshot, realtime};
 use crate::admin::auth::{
-    AdminResourceScope, authorize_admin_envelope, authorize_admin_envelope_with_context_and_scope,
-    resolve_admin_object_read_sse_kms_principal,
+    AdminResourceScope, DATA_USAGE_INFO_ACTIONS, authorize_admin_envelope, authorize_admin_envelope_with_context_and_scope,
+    resolve_admin_object_read_sse_kms_principal, usage_snapshot_access,
 };
 use crate::admin::handlers::account::{ACCOUNT_INFO_ROUTE, ACCOUNT_PASSWORD_ROUTE};
 use crate::admin::handlers::mfa::{ACCOUNT_MFA_ROUTE, MFA_CHALLENGE_ROUTE, USER_MFA_ROUTE};
@@ -35,6 +35,8 @@ use crate::admin::storage_api::bucket::replication::{
 use crate::admin::storage_api::cluster::{
     CapabilityState, CapabilityStatus, ObservabilitySnapshotProvider, TopologySnapshot, TopologySnapshotProvider,
 };
+use crate::admin::storage_api::contract::bucket::{BucketOperations as _, BucketOptions};
+use crate::admin::storage_api::data_usage::load_admin_usage_snapshot;
 use crate::admin::storage_api::storageclass as storage_class_contract;
 use crate::admin::utils::is_compat_admin_request;
 use crate::runtime_capabilities::{EndpointTopologySnapshotProvider, RustFsObservabilitySnapshotProvider};
@@ -46,7 +48,7 @@ use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_concurrency::WorkloadAdmissionRegistrySnapshot;
 use rustfs_madmin::{InfoMessage, StorageInfo};
-use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
+use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_security_governance::{AdminRouteSpec, HttpMethod};
 use serde::{Deserialize, Serialize};
@@ -1261,10 +1263,7 @@ impl Operation for RuntimeCapabilitiesHandler {
 /// dedicated admin action OR the bucket listing action. Pinned by a unit test
 /// so the gate cannot silently narrow or widen (rustfs/backlog#1306).
 pub(crate) fn data_usage_info_gate_actions() -> Vec<Action> {
-    vec![
-        Action::AdminAction(AdminAction::DataUsageInfoAdminAction),
-        Action::S3Action(S3Action::ListBucketAction),
-    ]
+    DATA_USAGE_INFO_ACTIONS.to_vec()
 }
 
 #[async_trait::async_trait]
@@ -1275,12 +1274,37 @@ impl Operation for DataUsageInfoHandler {
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         }
 
-        authorize_admin_envelope(req.envelope(), data_usage_info_gate_actions()).await?;
-
-        let usecase = default_admin_usecase();
-        let info = usecase.execute_query_data_usage_info().await.map_err(S3Error::from)?;
-
-        let data = serde_json::to_vec(&info).map_err(|e| {
+        let data = if super::account_info::requests_usage_snapshot(req.uri()) {
+            let visible = usage_snapshot_access(&req).await?;
+            let store = object_store_from_envelope(req.envelope())
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Object store unavailable"))?;
+            let buckets = store
+                .list_bucket(&BucketOptions {
+                    cached: true,
+                    no_metadata: true,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Usage snapshot unavailable"))?;
+            let mut names = Vec::with_capacity(buckets.len());
+            for bucket in buckets {
+                if visible.allows(&req, &bucket.name).await {
+                    names.push(bucket.name);
+                }
+            }
+            let view = load_admin_usage_snapshot(store, &names)
+                .await
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Usage snapshot unavailable"))?;
+            serde_json::to_vec(&view)
+        } else {
+            authorize_admin_envelope(req.envelope(), data_usage_info_gate_actions()).await?;
+            let info = default_admin_usecase()
+                .execute_query_data_usage_info()
+                .await
+                .map_err(S3Error::from)?;
+            serde_json::to_vec(&info)
+        }
+        .map_err(|e| {
             log_system_request_failed!("query_data_usage_info", "serialize_data_usage_info_failed", e);
             S3Error::with_message(S3ErrorCode::InternalError, "parse DataUsageInfo failed")
         })?;

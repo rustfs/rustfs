@@ -1251,6 +1251,7 @@ pub(super) struct PutObjectCommitted {
     pub(super) ec_block_size_hint_outcome: EcBlockSizeHintOutcome,
     completion: Option<PutObjectCompletion>,
     put_request_guard: PutObjectGuard,
+    record_s3_metrics: bool,
     bucket: String,
     key: String,
     concurrent_put_requests: usize,
@@ -1278,11 +1279,13 @@ impl Drop for PutObjectCommitted {
             let result = Ok(());
             let _ = completion.complete(&result, http::StatusCode::OK, &HeaderMap::new());
         }
-        rustfs_io_metrics::record_put_object(
-            self.start_time.elapsed().as_millis() as f64,
-            self.size,
-            self.use_zero_copy_eager_put_path,
-        );
+        if self.record_s3_metrics {
+            rustfs_io_metrics::record_put_object(
+                self.start_time.elapsed().as_millis() as f64,
+                self.size,
+                self.use_zero_copy_eager_put_path,
+            );
+        }
         debug!(
             target: "rustfs::app::object_usecase",
             event = EVENT_PUT_OBJECT_REQUEST_COMPLETED,
@@ -1732,7 +1735,8 @@ impl DefaultObjectUsecase {
         frame_trailers: Option<Arc<super::native_body::FrameTrailers>>,
         start_time: Instant,
     ) -> rustfs_s3_types::S3Result<PutObjectCommitted> {
-        let put_stage_metrics_enabled = rustfs_io_metrics::put_stage_metrics_enabled();
+        let record_s3_metrics = !matches!(write.origin, PutObjectOrigin::Managed { .. });
+        let put_stage_metrics_enabled = record_s3_metrics && rustfs_io_metrics::put_stage_metrics_enabled();
         let PutObjectWriteRequest {
             bucket,
             key,
@@ -1812,14 +1816,21 @@ impl DefaultObjectUsecase {
 
         // The app check preserves the existing S3 error contract; the storage
         // commit path reserves the exact net logical growth under its locks.
+        // Ephemeral query-results pagination sessions are server-internal read
+        // cursors and must not fail with QuotaExceeded on a full Vector bucket.
+        let skip_quota_enforcement = matches!(&origin, PutObjectOrigin::Managed { .. })
+            && crate::app::storage_api::managed::is_vector_pagination_session(&bucket, &key);
         let quota_stage_start = put_stage_metrics_enabled.then(Instant::now);
-        let quota_check = self
-            .check_bucket_quota(
+        let quota_check = if skip_quota_enforcement {
+            None
+        } else {
+            self.check_bucket_quota(
                 &bucket,
                 quota_operation,
                 u64::try_from(size).map_err(|_| S3Error::new(S3ErrorCode::UnexpectedContent))?,
             )
-            .await?;
+            .await?
+        };
         rustfs_io_metrics::record_put_object_stage_duration_from("app_quota_check", quota_stage_start);
         let quota_enabled = quota_check.as_ref().is_some_and(|result| result.quota_limit.is_some());
         if quota_enabled && ciphertext_passthrough {
@@ -1852,11 +1863,15 @@ impl DefaultObjectUsecase {
         {
             ForegroundWriteAdmission::Disabled => None,
             ForegroundWriteAdmission::Admitted(permit) => {
-                counter!("rustfs.put_object.foreground_admission.total", "result" => "admitted").increment(1);
+                if record_s3_metrics {
+                    counter!("rustfs.put_object.foreground_admission.total", "result" => "admitted").increment(1);
+                }
                 Some(permit)
             }
             ForegroundWriteAdmission::Rejected => {
-                counter!("rustfs.put_object.foreground_admission.total", "result" => "rejected").increment(1);
+                if record_s3_metrics {
+                    counter!("rustfs.put_object.foreground_admission.total", "result" => "rejected").increment(1);
+                }
                 return Err(rustfs_s3_types::s3_error!(
                     SlowDown,
                     "foreground write concurrency limit reached, please reduce your request rate"
@@ -1864,7 +1879,7 @@ impl DefaultObjectUsecase {
             }
         };
 
-        let mut put_request_guard = PutObjectGuard::new();
+        let mut put_request_guard = PutObjectGuard::for_request(record_s3_metrics);
         let concurrent_put_requests = PutObjectGuard::concurrent_requests();
 
         // Apply adaptive buffer sizing based on file size for optimal streaming performance.
@@ -1874,7 +1889,7 @@ impl DefaultObjectUsecase {
         let base_buffer_size = get_buffer_size_opt_in(size);
         let use_large_put_concurrency_tuning = Self::should_use_large_put_concurrency_tuning(size);
         let buffer_size = if use_large_put_concurrency_tuning {
-            get_put_concurrency_aware_buffer_size(size, base_buffer_size)
+            put_request_guard.buffer_size(size, base_buffer_size)
         } else {
             base_buffer_size
         };
@@ -1941,19 +1956,23 @@ impl DefaultObjectUsecase {
                 concurrent_put_requests,
             );
         if use_zero_copy_eager_put_path {
-            counter!("rustfs_zero_copy_write_attempts_total").increment(1);
-            histogram!("rustfs_zero_copy_write_size_bytes").record(size as f64);
             debug!("Zero-copy write enabled for {} byte object (bucket={}, key={})", size, bucket, key);
-            counter!(buffered_write::ATTEMPTS_TOTAL).increment(1);
-            histogram!(buffered_write::ATTEMPT_SIZE_BYTES).record(size as f64);
+            if record_s3_metrics {
+                counter!("rustfs_zero_copy_write_attempts_total").increment(1);
+                histogram!("rustfs_zero_copy_write_size_bytes").record(size as f64);
+                counter!(buffered_write::ATTEMPTS_TOTAL).increment(1);
+                histogram!(buffered_write::ATTEMPT_SIZE_BYTES).record(size as f64);
+            }
         }
-        rustfs_io_metrics::record_put_object_diagnostics(
-            put_path,
-            zero_copy_eager_put_path_status,
-            size,
-            buffer_size,
-            use_large_put_concurrency_tuning,
-        );
+        if record_s3_metrics {
+            rustfs_io_metrics::record_put_object_diagnostics(
+                put_path,
+                zero_copy_eager_put_path_status,
+                size,
+                buffer_size,
+                use_large_put_concurrency_tuning,
+            );
+        }
 
         // Validate SSE-C headers early: reject partial/invalid combinations per S3 spec
         validate_sse_headers_for_write(
@@ -2207,7 +2226,12 @@ impl DefaultObjectUsecase {
                 let eager_read_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 let eager_body = read_zero_copy_put_body_exact(body, body_size as usize, registered_body).await?;
                 rustfs_io_metrics::record_put_object_stage_duration_from("app_body_eager_read_zero_copy", eager_read_stage_start);
-                rustfs_io_metrics::record_zero_copy_write(body_size as usize, zero_copy_start.elapsed().as_secs_f64() * 1000.0);
+                if record_s3_metrics {
+                    rustfs_io_metrics::record_zero_copy_write(
+                        body_size as usize,
+                        zero_copy_start.elapsed().as_secs_f64() * 1000.0,
+                    );
+                }
                 let hash_reader_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 let reader =
                     HashReader::from_stream_with_etag(eager_body, size, actual_size, md5hex, sha256hex, false, etag_algorithm)
@@ -2313,7 +2337,9 @@ impl DefaultObjectUsecase {
             put_extra_checksum_headers = additional_checksum_echo_pairs(&opts.want_checksum);
             rustfs_io_metrics::record_put_object_stage_duration_from("app_reader_checksum_setup", checksum_setup_stage_start);
         }
-        rustfs_io_metrics::record_put_object_path(put_path);
+        if record_s3_metrics {
+            rustfs_io_metrics::record_put_object_path(put_path);
+        }
         rustfs_io_metrics::record_put_object_stage_duration_from("ingress_prepare", ingress_stage_start);
 
         let (mut completion, request_context) = match &mut origin {
@@ -2647,41 +2673,19 @@ impl DefaultObjectUsecase {
                     "app_post_store_versioning_lookup",
                     versioning_lookup_stage_start,
                 );
-                // Fast in-memory update for immediate quota and admin usage consistency.
-                // The previous current size comes from the prelookup when it ran,
-                // otherwise from the rename_data backfill (rustfs/backlog#1009); the
-                // backfill reproduces the lookup's observation bit for bit (latest
-                // version's ObjectInfo.size — 0 for a delete-marker latest — or
-                // not-found → None).
                 let quota_size_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 let committed_size = quota_accounting_object_size(&obj_info, quota_enabled)?;
                 rustfs_io_metrics::record_put_object_stage_duration_from("app_post_store_quota_size", quota_size_stage_start);
                 let usage_memory_stage_start = put_stage_metrics_enabled.then(Instant::now);
-                match prelookup_previous_current_size.or_else(|| previous_current_size_from_backfill(backfilled_old_current_size))
-                {
-                    Some(previous_current_size) => {
-                        if put_versioned {
-                            record_bucket_object_version_write_memory(&bucket, previous_current_size, committed_size).await;
-                        } else {
-                            record_bucket_object_write_memory(&bucket, previous_current_size, committed_size).await;
-                        }
-                    }
-                    None => {
-                        // Neither source could determine the previous state (peers
-                        // predating the backfill field during a rolling upgrade, or
-                        // sub-quorum metadata divergence). Record the components that
-                        // are correct regardless; the next authoritative scanner
-                        // refresh replaces the in-memory numbers.
-                        debug!(
-                            target: "rustfs::app::object_usecase",
-                            bucket = %bucket,
-                            key = %key,
-                            put_versioned,
-                            "put_object old-size backfill unknown; recording degraded usage delta"
-                        );
-                        record_bucket_object_write_unknown_previous_memory(&bucket, committed_size, put_versioned).await;
-                    }
-                }
+                record_committed_usage(
+                    &bucket,
+                    &obj_info,
+                    prelookup_previous_current_size,
+                    backfilled_old_current_size,
+                    committed_size,
+                    put_versioned,
+                )
+                .await;
                 rustfs_io_metrics::record_put_object_stage_duration_from("app_post_store_usage_memory", usage_memory_stage_start);
 
                 if dsc.replicate_any() {
@@ -2724,7 +2728,7 @@ impl DefaultObjectUsecase {
             rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
             put_commit_future,
         );
-        let commit_owner_submit_started = rustfs_io_metrics::put_stage_timer();
+        let commit_owner_submit_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
         let put_commit = spawn_traced_join(async move {
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_APP_PUT_COMMIT_OWNER_SUBMIT_TO_START,
@@ -2764,6 +2768,7 @@ impl DefaultObjectUsecase {
                 ec_block_size_hint_outcome: ec_block_size_hint_resolution.outcome,
                 completion: Some(completion),
                 put_request_guard,
+                record_s3_metrics,
                 bucket,
                 key,
                 concurrent_put_requests,
@@ -2784,11 +2789,30 @@ impl DefaultObjectUsecase {
     }
 }
 
+pub(crate) async fn record_committed_usage(
+    bucket: &str,
+    object: &ObjectInfo,
+    previous_current_size: Option<Option<u64>>,
+    renamed_current_size: Option<OldCurrentSize>,
+    size: u64,
+    versioned: bool,
+) {
+    if let Some(receipt) = object.put_usage {
+        receipt.record(bucket, size).await;
+        return;
+    }
+    match previous_current_size.or_else(|| previous_current_size_from_backfill(renamed_current_size)) {
+        Some(previous) if versioned => record_bucket_object_version_write_memory(bucket, previous, size).await,
+        Some(previous) => record_bucket_object_write_memory(bucket, previous, size).await,
+        None => record_bucket_object_write_unknown_previous_memory(bucket, size, versioned).await,
+    }
+}
+
 /// rustfs/backlog#1009: map the rename_data old-size backfill onto the
 /// `previous_current_size` value the usage-accounting helpers expect. Outer
 /// `None` = unknown (no quorum agreement, or a peer predates the field) — the
 /// caller must fall back to the degraded accounting path.
-pub(crate) fn previous_current_size_from_backfill(backfill: Option<OldCurrentSize>) -> Option<Option<u64>> {
+fn previous_current_size_from_backfill(backfill: Option<OldCurrentSize>) -> Option<Option<u64>> {
     backfill.map(|observation| match observation {
         OldCurrentSize::Present(size) => Some(size.max(0) as u64),
         OldCurrentSize::Absent => None,

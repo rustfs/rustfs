@@ -850,7 +850,7 @@ async fn check_signed_scan_request(supports_tier_registry_preflight: bool) {
                 server_epoch: Uuid::new_v4(),
                 session_id: Uuid::new_v4(),
                 session_sequence: 0,
-                plans: ScannerBucketPlanDigests::from_work_plans(reuse, coverage, None),
+                plans: ScannerBucketPlanDigests::from_work_plans(reuse, coverage, None, false),
                 tier_registry_generation: GENERATION,
                 skip_healing: true,
                 scan_mode: HealScanMode::Deep,

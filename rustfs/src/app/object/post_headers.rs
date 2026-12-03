@@ -85,7 +85,8 @@ pub(crate) fn post_metadata_headers(
         }
     }
     if let Some(value) = content_type {
-        let wire = HeaderValue::from_str(value).map_err(|_| s3_error!(InvalidArgument, "Invalid POST content field"))?;
+        let wire =
+            HeaderValue::from_bytes(value.as_bytes()).map_err(|_| s3_error!(InvalidArgument, "Invalid POST content field"))?;
         let base = value.split(';').next().unwrap_or(value).trim();
         if !base.is_ascii() {
             return Err(s3_error!(InvalidArgument, "Invalid POST content field"));

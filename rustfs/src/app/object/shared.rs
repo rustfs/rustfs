@@ -740,7 +740,7 @@ fn build_put_object_expiration_header(event: &lifecycle::Event) -> Option<String
     // parser, which rejects `2026-10-02T00:00:00Z` and drops the metadata.
     let expiry_date = format_http_date(&expire_time).ok()?;
     let value = format!("expiry-date=\"{}\", rule-id=\"{}\"", expiry_date, event.rule_id);
-    http::HeaderValue::from_str(&value).is_ok().then_some(value)
+    http::HeaderValue::from_bytes(value.as_bytes()).is_ok().then_some(value)
 }
 
 pub(super) fn internal_object_info_lookup_opts(mut opts: ObjectOptions) -> ObjectOptions {
@@ -950,7 +950,11 @@ pub(crate) fn validate_existing_object_lock_for_write(
     existing_obj_info: &ObjectInfo,
     opts: &ObjectOptions,
 ) -> S3Result<()> {
-    if put_like_write_creates_new_version(opts) || existing_obj_info.delete_marker {
+    // A suspended PUT replaces only the null version. The locked commit checks
+    // that slot when the visible head is a named version.
+    let preserves_named_version =
+        opts.version_suspended && opts.version_id.is_none() && existing_obj_info.version_id.is_some_and(|id| !id.is_nil());
+    if put_like_write_creates_new_version(opts) || preserves_named_version || existing_obj_info.delete_marker {
         return Ok(());
     }
     // An authorized replication write may update metadata on a locked version
@@ -1977,6 +1981,18 @@ mod tests {
     }
 
     #[test]
+    fn validate_existing_object_lock_preserves_named_version_on_suspended_put() {
+        let mut current = compliance_retained_object_info();
+        current.version_id = Some(Uuid::new_v4());
+        let opts = ObjectOptions {
+            version_suspended: true,
+            ..Default::default()
+        };
+        validate_existing_object_lock_for_write(&NO_BUCKET_LOCK, &current, &opts)
+            .expect("a suspended PUT keeps the named version and its retention");
+    }
+
+    #[test]
     fn validate_existing_object_lock_blocks_explicit_version_compliance_overwrite() {
         let opts = ObjectOptions {
             versioned: true,
@@ -2278,7 +2294,7 @@ mod tests {
         }
         event.rule_id = "保留策略".to_owned();
         let header = build_put_object_expiration_header(&event).expect("valid UTF-8 IDs remain supported");
-        assert!(http::HeaderValue::from_str(&header).is_ok());
+        assert!(http::HeaderValue::from_bytes(header.as_bytes()).is_ok());
         assert!(header.contains("保留策略"));
     }
 

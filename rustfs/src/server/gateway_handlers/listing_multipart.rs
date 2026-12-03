@@ -152,6 +152,14 @@ fn list_parts_output(page: ListPartsInfo) -> S3Result<dto::ListPartsOutput> {
             .user_defined
             .keys()
             .any(|key| rustfs_utils::http::is_object_encryption_marker(key));
+    // The upload's checksum contract, recorded at CreateMultipartUpload, is echoed here so a
+    // client resuming from ListParts sees the same algorithm and type.
+    let checksum_algorithm = (!page.checksum_algorithm.is_empty())
+        .then_some(page.checksum_algorithm)
+        .map(dto::ChecksumAlgorithm::custom);
+    let checksum_type = (!page.checksum_type.is_empty())
+        .then_some(page.checksum_type)
+        .map(dto::ChecksumType::custom);
     let parts = page
         .parts
         .into_iter()
@@ -168,12 +176,23 @@ fn list_parts_output(page: ListPartsInfo) -> S3Result<dto::ListPartsOutput> {
                 i64::try_from(part.size)
                     .map_err(|_| s3_error!(InternalError, "a stored part size is outside the ListParts response range"))?
             };
+            let checksums = part.checksums.unwrap_or_default();
+            let checksum = |algorithm: &str| checksums.get(algorithm).cloned();
             Ok(dto::Part {
                 e_tag: dto_values::stored_etag(tag),
                 last_modified: part.last_mod.map(dto_values::timestamp),
                 part_number,
                 size,
-                ..Default::default()
+                checksum_crc32: checksum("CRC32"),
+                checksum_crc32c: checksum("CRC32C"),
+                checksum_crc64nvme: checksum("CRC64NVME"),
+                checksum_sha1: checksum("SHA1"),
+                checksum_sha256: checksum("SHA256"),
+                checksum_sha512: checksum("SHA512"),
+                checksum_md5: checksum("MD5"),
+                checksum_xxhash3: checksum("XXHASH3"),
+                checksum_xxhash64: checksum("XXHASH64"),
+                checksum_xxhash128: checksum("XXHASH128"),
             })
         })
         .collect::<S3Result<_>>()?;
@@ -192,6 +211,8 @@ fn list_parts_output(page: ListPartsInfo) -> S3Result<dto::ListPartsOutput> {
         storage_class: Some(dto::StorageClass::custom(
             effective_class(Some(page.storage_class.as_str()), None).to_owned(),
         )),
+        checksum_algorithm,
+        checksum_type,
         ..Default::default()
     })
 }

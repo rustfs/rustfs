@@ -4382,7 +4382,11 @@ fn apply_table_updates_at(
     let mut last_added_schema_id = None;
     let mut last_added_spec_id = None;
     let mut last_added_sort_order_id = None;
-    let mut added_snapshot_ids = BTreeSet::new();
+    let mut snapshot_roots = if updates.iter().any(|update| update["action"] == "set-snapshot-ref") {
+        SnapshotCommitRoots::new(&metadata)
+    } else {
+        SnapshotCommitRoots::default()
+    };
 
     for update in updates {
         let action = update
@@ -4416,13 +4420,14 @@ fn apply_table_updates_at(
                 apply_set_default_sort_order_update(&mut metadata, update, last_added_sort_order_id)?;
             }
             "add-snapshot" => {
-                added_snapshot_ids.insert(apply_add_snapshot_update(&mut metadata, update)?);
+                let id = apply_add_snapshot_update(&mut metadata, update)?;
+                snapshot_roots.add(id, &update["snapshot"]);
             }
             "set-snapshot-ref" => {
-                apply_set_snapshot_ref_update(&mut metadata, update, &added_snapshot_ids, commit_timestamp_ms)?;
+                apply_set_snapshot_ref_update(&mut metadata, update, &mut snapshot_roots, commit_timestamp_ms)?;
             }
             "remove-snapshots" => apply_remove_snapshots_update(&mut metadata, update)?,
-            "remove-snapshot-ref" => apply_remove_snapshot_ref_update(&mut metadata, update)?,
+            "remove-snapshot-ref" => apply_remove_snapshot_ref_update(&mut metadata, update, &mut snapshot_roots)?,
             "set-location" => apply_set_location_update(&mut metadata, update)?,
             "set-properties" => apply_set_properties_update(&mut metadata, update)?,
             "remove-properties" => apply_remove_properties_update(&mut metadata, update)?,
@@ -4463,7 +4468,8 @@ fn apply_table_updates_at(
         }
     }
 
-    prune_intermediate_snapshot_log_entries(&mut metadata, &added_snapshot_ids)?;
+    snapshot_roots.validate_publication(&metadata)?;
+    prune_intermediate_snapshot_log_entries(&mut metadata, &snapshot_roots.added)?;
 
     if metadata.get("format-version").is_some() {
         crate::table_catalog::synchronize_table_metadata_version_fields(&mut metadata).map_err(catalog_store_error)?;
@@ -4481,8 +4487,8 @@ fn apply_table_updates_at(
     Ok(metadata)
 }
 
-fn prune_intermediate_snapshot_log_entries(metadata: &mut serde_json::Value, added_snapshot_ids: &BTreeSet<i64>) -> S3Result<()> {
-    if added_snapshot_ids.is_empty() {
+fn prune_intermediate_snapshot_log_entries(metadata: &mut serde_json::Value, added: &BTreeSet<i64>) -> S3Result<()> {
+    if added.is_empty() {
         return Ok(());
     }
     let current_snapshot_id = metadata.get("current-snapshot-id").and_then(serde_json::Value::as_i64);
@@ -4497,7 +4503,7 @@ fn prune_intermediate_snapshot_log_entries(metadata: &mut serde_json::Value, add
         entry
             .get("snapshot-id")
             .and_then(serde_json::Value::as_i64)
-            .is_none_or(|snapshot_id| !added_snapshot_ids.contains(&snapshot_id) || Some(snapshot_id) == current_snapshot_id)
+            .is_none_or(|snapshot_id| !added.contains(&snapshot_id) || Some(snapshot_id) == current_snapshot_id)
     });
     Ok(())
 }
@@ -5143,10 +5149,9 @@ fn snapshot_has_manifest_references(snapshot: &serde_json::Value) -> bool {
         .get("manifests")
         .and_then(serde_json::Value::as_array)
         .is_some_and(|manifests| {
-            !manifests.is_empty()
-                && manifests
-                    .iter()
-                    .all(|manifest| manifest.as_str().is_some_and(|manifest| !manifest.is_empty()))
+            manifests
+                .iter()
+                .all(|manifest| manifest.as_str().is_some_and(|manifest| !manifest.is_empty()))
         })
 }
 
@@ -5160,6 +5165,14 @@ struct SnapshotLiveFiles {
 impl SnapshotLiveFiles {
     fn contains(&self, location: &str) -> bool {
         self.data_files.contains_key(location) || self.delete_files.contains_key(location)
+    }
+
+    fn live_file_count(&self) -> usize {
+        self.data_files.len() + self.delete_files.len()
+    }
+
+    fn live_identity(&self, location: &str) -> Option<&SnapshotFileIdentity> {
+        self.data_files.get(location).or_else(|| self.delete_files.get(location))
     }
 
     fn identity(
@@ -5183,6 +5196,7 @@ struct SnapshotFileChanges {
     deleted_delete_files: BTreeSet<String>,
     existing_files: BTreeSet<String>,
     invalid_existing_files: bool,
+    min_live_data_sequence_number: Option<i64>,
 }
 
 impl SnapshotFileChanges {
@@ -5192,14 +5206,25 @@ impl SnapshotFileChanges {
         current_live_files: &SnapshotLiveFiles,
         partition_spec_id: i32,
     ) {
+        if reference.object_kind == crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile {
+            self.record_live_data_sequence(reference.sequence_number.unwrap_or(0));
+        }
         self.invalid_existing_files |= !current_live_files
             .identity(&reference.location, &reference.object_kind)
             .is_some_and(|identity| identity.matches_existing_reference(&reference, partition_spec_id));
         self.invalid_existing_files |= !self.existing_files.insert(reference.location);
     }
 
-    fn has_delete_or_row_level_change(&self) -> bool {
-        !self.added_delete_files.is_empty() || !self.deleted_data_files.is_empty() || !self.deleted_delete_files.is_empty()
+    fn record_live_data_sequence(&mut self, sequence_number: i64) {
+        self.min_live_data_sequence_number = Some(
+            self.min_live_data_sequence_number
+                .map_or(sequence_number, |current| current.min(sequence_number)),
+        );
+    }
+
+    fn accounts_for_parent_files(&self, parent: &SnapshotLiveFiles) -> bool {
+        // Existing and deleted entries are unique, disjoint, and checked against the parent.
+        self.existing_files.len() + self.deleted_data_files.len() + self.deleted_delete_files.len() == parent.live_file_count()
     }
 
     fn has_any_change(&self) -> bool {
@@ -5213,7 +5238,6 @@ impl SnapshotFileChanges {
 
 struct SnapshotChangeContext<'a> {
     current_live_files: &'a SnapshotLiveFiles,
-    track_existing_files: bool,
     snapshot_id: i64,
     sequence_number: i64,
 }
@@ -5309,7 +5333,6 @@ where
         snapshot,
         SnapshotChangeContext {
             current_live_files: &parent_live_files,
-            track_existing_files: operation == "replace",
             snapshot_id,
             sequence_number,
         },
@@ -5323,47 +5346,48 @@ where
             ));
         }
     }
-
     match operation {
-        "append" => {
-            if changes.has_deleted_files() || !changes.added_delete_files.is_empty() {
-                return Err(s3_error!(InvalidRequest, "append snapshot cannot delete data files or add delete files"));
-            }
+        "append" if !changes.deleted_data_files.is_empty() || !changes.added_delete_files.is_empty() => {
+            return Err(s3_error!(InvalidRequest, "append snapshot cannot delete data files or add delete files"));
         }
-        "overwrite" | "delete" | "replace" => {
-            if parent_snapshot_id.is_none() {
-                return Err(s3_error!(InvalidRequest, "row-level snapshot operation requires a parent snapshot"));
-            }
-            if operation == "replace" && !changes.has_any_change() {
-                if changes.invalid_existing_files
-                    || changes.existing_files.len() != parent_live_files.data_files.len() + parent_live_files.delete_files.len()
-                {
-                    return Err(s3_error!(
-                        InvalidRequest,
-                        "manifest rewrite must preserve the parent snapshot's live files"
-                    ));
-                }
-            } else if operation == "overwrite" {
-                if !changes.has_any_change() {
-                    return Err(s3_error!(InvalidRequest, "overwrite snapshot operation requires changed files"));
-                }
-            } else if !changes.has_delete_or_row_level_change() {
-                return Err(s3_error!(
-                    InvalidRequest,
-                    "row-level snapshot operation requires deleted data files or added delete files"
-                ));
-            }
-            for location in changes.deleted_data_files.iter().chain(changes.deleted_delete_files.iter()) {
-                if !parent_live_files.contains(location) {
-                    return Err(commit_requirement_failed(
-                        "commit requirement failed: deleted file is not in the parent snapshot",
-                    ));
-                }
-            }
+        "replace" if changes.has_any_change() && !changes.has_deleted_files() => {
+            return Err(s3_error!(InvalidRequest, "replace snapshot operation requires deleted files"));
         }
+        "delete" if !changes.added_data_files.is_empty() => {
+            return Err(s3_error!(InvalidRequest, "delete snapshot cannot add data files"));
+        }
+        "append" | "overwrite" | "delete" | "replace" => {}
         _ => return Err(s3_error!(InvalidRequest, "unsupported snapshot operation: {operation}")),
     }
 
+    for location in changes.deleted_data_files.iter().chain(changes.deleted_delete_files.iter()) {
+        if changes.existing_files.contains(location) {
+            return Err(s3_error!(InvalidRequest, "snapshot cannot mark the same file as existing and deleted"));
+        }
+        let Some(identity) = parent_live_files.live_identity(location) else {
+            return Err(commit_requirement_failed(
+                "commit requirement failed: deleted file is not in the parent snapshot",
+            ));
+        };
+        if operation == "append"
+            && changes
+                .min_live_data_sequence_number
+                .is_some_and(|min_data_seq| identity.sequence_number.unwrap_or(0) >= min_data_seq)
+        {
+            return Err(s3_error!(InvalidRequest, "append snapshot cannot delete active delete files"));
+        }
+    }
+
+    if changes.invalid_existing_files || !changes.accounts_for_parent_files(&parent_live_files) {
+        let message = match operation {
+            "append" => "append snapshot must preserve the parent snapshot's live files",
+            "replace" if !changes.has_any_change() => "manifest rewrite must preserve the parent snapshot's live files",
+            _ if !changes.has_any_change() => "no-op snapshot must preserve the parent snapshot's live files",
+            _ if changes.invalid_existing_files => "existing manifest entry must match a live file in the parent snapshot",
+            _ => "snapshot must retain or explicitly delete each live file in the parent snapshot",
+        };
+        return Err(s3_error!(InvalidRequest, "{message}"));
+    }
     Ok(())
 }
 
@@ -5467,18 +5491,16 @@ where
             {
                 return Err(s3_error!(InvalidRequest, "inherited manifest must preserve its manifest-list identity"));
             }
-            if context.track_existing_files {
-                for reference in manifest
-                    .references
-                    .into_iter()
-                    .filter(|reference| matches!(reference.entry_status, Some(0 | 1)))
-                {
-                    changes.record_existing_file(
-                        reference,
-                        context.current_live_files,
-                        manifest.location.partition_spec_id.unwrap_or(0),
-                    );
-                }
+            for reference in manifest
+                .references
+                .into_iter()
+                .filter(|reference| matches!(reference.entry_status, Some(0 | 1)))
+            {
+                changes.record_existing_file(
+                    reference,
+                    context.current_live_files,
+                    manifest.location.partition_spec_id.unwrap_or(0),
+                );
             }
             continue;
         }
@@ -5517,41 +5539,57 @@ where
                 return Err(s3_error!(InvalidRequest, "added manifest entry file sequence must match its manifest"));
             }
             if status == 2
-                && context
-                    .current_live_files
-                    .identity(&reference.location, &reference.object_kind)
-                    .is_some_and(|current_identity| {
-                        current_identity.sequence_number != reference.sequence_number
-                            || current_identity.file_sequence_number != reference.file_sequence_number
-                    })
+                && let Some(current_identity) = context.current_live_files.live_identity(&reference.location)
             {
-                return Err(s3_error!(
-                    InvalidRequest,
-                    "deleted manifest entry must preserve the current file sequence"
-                ));
+                if current_identity.content != reference.content {
+                    return Err(s3_error!(InvalidRequest, "deleted manifest entry content must match the parent snapshot"));
+                }
+                if current_identity.sequence_number.unwrap_or(0) != reference.sequence_number.unwrap_or(0)
+                    || current_identity.file_sequence_number.unwrap_or(0) != reference.file_sequence_number.unwrap_or(0)
+                {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "deleted manifest entry must preserve the current file sequence"
+                    ));
+                }
             }
 
             match (status, &reference.object_kind) {
                 (0, _) => {
-                    if context.track_existing_files {
-                        changes.record_existing_file(
-                            reference,
-                            context.current_live_files,
-                            manifest.location.partition_spec_id.unwrap_or(0),
-                        );
-                    }
+                    changes.record_existing_file(
+                        reference,
+                        context.current_live_files,
+                        manifest.location.partition_spec_id.unwrap_or(0),
+                    );
                 }
                 (1, crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile) => {
-                    changes.added_data_files.insert(reference.location);
+                    changes.record_live_data_sequence(reference.sequence_number.unwrap_or(context.sequence_number));
+                    if changes.added_delete_files.contains(&reference.location)
+                        || !changes.added_data_files.insert(reference.location)
+                    {
+                        return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                    }
                 }
                 (1, crate::table_catalog::TableMetadataMaintenanceObjectKind::DeleteFile) => {
-                    changes.added_delete_files.insert(reference.location);
+                    if changes.added_data_files.contains(&reference.location)
+                        || !changes.added_delete_files.insert(reference.location)
+                    {
+                        return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                    }
                 }
                 (2, crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile) => {
-                    changes.deleted_data_files.insert(reference.location);
+                    if changes.deleted_delete_files.contains(&reference.location)
+                        || !changes.deleted_data_files.insert(reference.location)
+                    {
+                        return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                    }
                 }
                 (2, crate::table_catalog::TableMetadataMaintenanceObjectKind::DeleteFile) => {
-                    changes.deleted_delete_files.insert(reference.location);
+                    if changes.deleted_data_files.contains(&reference.location)
+                        || !changes.deleted_delete_files.insert(reference.location)
+                    {
+                        return Err(s3_error!(InvalidRequest, "snapshot contains a duplicate file reference"));
+                    }
                 }
                 _ => return Err(s3_error!(InvalidRequest, "manifest entry status is unsupported")),
             }
@@ -5723,10 +5761,176 @@ fn table_commit_object_key(
     Ok(object_key)
 }
 
+#[derive(Clone, Copy, Default)]
+struct SnapshotHistory {
+    root: Option<i64>,
+    // Sequence of the root or the oldest retained snapshot before an expired parent.
+    first_sequence: i64,
+}
+
+impl SnapshotHistory {
+    fn is_separate_from(self, other: Self, added: &BTreeSet<i64>) -> bool {
+        let (root, root_sequence, oldest_retained) = match (self.root, other.root) {
+            (Some(left), Some(right)) => return left != right,
+            (Some(root), None) => (root, self.first_sequence, other.first_sequence),
+            (None, Some(root)) => (root, other.first_sequence, self.first_sequence),
+            (None, None) => return false,
+        };
+        // An expired ancestor predates its retained child. V1 has no sequence numbers.
+        added.contains(&root) || (oldest_retained > 0 && root_sequence >= oldest_retained)
+    }
+}
+
+#[derive(Default)]
+struct SnapshotCommitRoots {
+    by_snapshot: BTreeMap<i64, SnapshotHistory>,
+    by_branch: BTreeMap<String, i64>,
+    added: BTreeSet<i64>,
+    // Branch targets assigned in this commit. A parentless snapshot may be staged with no ref.
+    // Once a branch points at that new history, or a tag names it, the final metadata must still
+    // have a branch on the same history. Removing or retargeting the only branch would leave the
+    // root detached on a populated table.
+    published_branch_snapshots: BTreeSet<i64>,
+}
+
+impl SnapshotCommitRoots {
+    fn new(metadata: &serde_json::Value) -> Self {
+        let mut roots = Self::default();
+        let mut parents: BTreeMap<_, _> = metadata["snapshots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|snapshot| {
+                Some((
+                    snapshot["snapshot-id"].as_i64()?,
+                    (snapshot["parent-snapshot-id"].as_i64(), snapshot["sequence-number"].as_i64().unwrap_or(0)),
+                ))
+            })
+            .collect();
+        // Imported snapshots can appear in any order. Resolve each retained parent link once.
+        let mut path = Vec::new();
+        while let Some((&start, _)) = parents.first_key_value() {
+            let mut id = start;
+            let mut history = SnapshotHistory::default();
+            while let Some((parent, sequence)) = parents.remove(&id) {
+                path.push(id);
+                history.first_sequence = sequence;
+                let Some(parent) = parent else {
+                    history.root = Some(id);
+                    break;
+                };
+                id = parent;
+            }
+            let history = roots.by_snapshot.get(&id).copied().unwrap_or(history);
+            roots.by_snapshot.extend(path.drain(..).map(|id| (id, history)));
+        }
+
+        roots.by_branch = metadata["refs"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, reference)| reference["type"] == "branch")
+            .filter_map(|(name, reference)| Some((name.clone(), reference["snapshot-id"].as_i64()?)))
+            .collect();
+        if let Some(id) = crate::table_catalog::table_snapshot_ref_id(metadata, "main") {
+            roots.by_branch.insert("main".to_owned(), id);
+        }
+        roots
+    }
+
+    fn add(&mut self, id: i64, snapshot: &serde_json::Value) {
+        let history = match snapshot["parent-snapshot-id"].as_i64() {
+            Some(parent) => self.by_snapshot.get(&parent).copied().unwrap_or_default(),
+            None => SnapshotHistory {
+                root: Some(id),
+                first_sequence: snapshot["sequence-number"].as_i64().unwrap_or(0),
+            },
+        };
+        self.by_snapshot.insert(id, history);
+        self.added.insert(id);
+    }
+
+    fn set_ref(&mut self, metadata: &serde_json::Value, name: &str, is_branch: bool, id: i64) -> S3Result<()> {
+        let current = self.by_branch.get(name).copied().or_else(|| {
+            // Setting a branch can also replace an existing tag.
+            crate::table_catalog::table_snapshot_ref_id(metadata, name).filter(|_| is_branch)
+        });
+        if let Some(previous) = current
+            && let (Some(target), Some(source)) = (self.by_snapshot.get(&id), self.by_snapshot.get(&previous))
+            && target.is_separate_from(*source, &self.added)
+        {
+            return Err(s3_error!(InvalidRequest, "cannot publish a new snapshot history over an existing branch"));
+        }
+        if is_branch || current.is_some() {
+            self.by_branch.insert(name.to_owned(), id);
+        }
+        if is_branch {
+            self.published_branch_snapshots.insert(id);
+        }
+        Ok(())
+    }
+
+    fn added_history_root(&self, snapshot_id: i64) -> Option<i64> {
+        let root = self.by_snapshot.get(&snapshot_id)?.root?;
+        self.added.contains(&root).then_some(root)
+    }
+
+    fn validate_publication(&self, metadata: &serde_json::Value) -> S3Result<()> {
+        let retained = metadata
+            .get("snapshots")
+            .and_then(serde_json::Value::as_array)
+            .map(|snapshots| {
+                snapshots
+                    .iter()
+                    .filter_map(|snapshot| snapshot.get("snapshot-id").and_then(serde_json::Value::as_i64))
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        let history_retained = |root: i64| {
+            self.by_snapshot
+                .iter()
+                .any(|(id, history)| history.root == Some(root) && self.added.contains(id) && retained.contains(id))
+        };
+        let mut surviving_branch_roots = BTreeSet::new();
+        let mut required_roots = BTreeSet::new();
+        if let Some(refs) = metadata.get("refs").and_then(serde_json::Value::as_object) {
+            for reference in refs.values() {
+                let Some(snapshot_id) = reference.get("snapshot-id").and_then(serde_json::Value::as_i64) else {
+                    continue;
+                };
+                let Some(root) = self.added_history_root(snapshot_id) else {
+                    continue;
+                };
+                match reference.get("type").and_then(serde_json::Value::as_str) {
+                    Some("branch") => {
+                        surviving_branch_roots.insert(root);
+                    }
+                    Some("tag") => {
+                        required_roots.insert(root);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for snapshot_id in &self.published_branch_snapshots {
+            let Some(root) = self.added_history_root(*snapshot_id) else {
+                continue;
+            };
+            if history_retained(root) {
+                required_roots.insert(root);
+            }
+        }
+        if required_roots.iter().any(|root| !surviving_branch_roots.contains(root)) {
+            return Err(s3_error!(InvalidRequest, "cannot publish a snapshot history without a surviving branch"));
+        }
+        Ok(())
+    }
+}
+
 fn apply_set_snapshot_ref_update(
     metadata: &mut serde_json::Value,
     update: &serde_json::Value,
-    added_snapshot_ids: &BTreeSet<i64>,
+    roots: &mut SnapshotCommitRoots,
     commit_timestamp_ms: i64,
 ) -> S3Result<()> {
     let ref_name = update
@@ -5744,42 +5948,40 @@ fn apply_set_snapshot_ref_update(
         .filter(|(key, _)| key.as_str() != "action" && key.as_str() != "ref-name")
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<serde_json::Map<_, _>>();
-    if !metadata
+    let snapshot = metadata
         .get("snapshots")
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|snapshots| {
+        .and_then(|snapshots| {
             snapshots
                 .iter()
-                .any(|snapshot| snapshot.get("snapshot-id").and_then(serde_json::Value::as_i64) == Some(snapshot_id))
+                .find(|snapshot| snapshot.get("snapshot-id").and_then(serde_json::Value::as_i64) == Some(snapshot_id))
         })
-    {
-        return Err(s3_error!(InvalidRequest, "set-snapshot-ref targets an unknown snapshot"));
-    }
+        .ok_or_else(|| s3_error!(InvalidRequest, "set-snapshot-ref targets an unknown snapshot"))?;
+    let new_snapshot = roots.added.contains(&snapshot_id);
+    roots.set_ref(
+        metadata,
+        ref_name,
+        reference.get("type").and_then(serde_json::Value::as_str) == Some("branch"),
+        snapshot_id,
+    )?;
     let next_reference = serde_json::Value::Object(reference);
     let unchanged = metadata
         .get("refs")
         .and_then(serde_json::Value::as_object)
         .and_then(|refs| refs.get(ref_name))
         == Some(&next_reference);
+    let timestamp_ms = if ref_name == "main" && !unchanged && new_snapshot {
+        snapshot
+            .get("timestamp-ms")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| s3_error!(InvalidRequest, "snapshot timestamp-ms must be an integer"))?
+    } else {
+        commit_timestamp_ms
+    };
     ensure_object_field(metadata, "refs")?.insert(ref_name.to_string(), next_reference);
     if ref_name == "main" {
         metadata_object_mut(metadata)?.insert("current-snapshot-id".to_string(), serde_json::Value::from(snapshot_id));
         if !unchanged {
-            let timestamp_ms = if added_snapshot_ids.contains(&snapshot_id) {
-                metadata
-                    .get("snapshots")
-                    .and_then(serde_json::Value::as_array)
-                    .and_then(|snapshots| {
-                        snapshots
-                            .iter()
-                            .find(|snapshot| snapshot.get("snapshot-id").and_then(serde_json::Value::as_i64) == Some(snapshot_id))
-                    })
-                    .and_then(|snapshot| snapshot.get("timestamp-ms"))
-                    .and_then(serde_json::Value::as_i64)
-                    .ok_or_else(|| s3_error!(InvalidRequest, "snapshot timestamp-ms must be an integer"))?
-            } else {
-                commit_timestamp_ms
-            };
             ensure_array_field(metadata, "snapshot-log")?.push(serde_json::json!({
                 "timestamp-ms": timestamp_ms,
                 "snapshot-id": snapshot_id
@@ -5867,13 +6069,20 @@ fn apply_remove_snapshots_update(metadata: &mut serde_json::Value, update: &serd
     Ok(())
 }
 
-fn apply_remove_snapshot_ref_update(metadata: &mut serde_json::Value, update: &serde_json::Value) -> S3Result<()> {
+fn apply_remove_snapshot_ref_update(
+    metadata: &mut serde_json::Value,
+    update: &serde_json::Value,
+    roots: &mut SnapshotCommitRoots,
+) -> S3Result<()> {
     let ref_name = update
         .get("ref-name")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| s3_error!(InvalidRequest, "remove-snapshot-ref requires ref-name"))?;
-    let removed = ensure_object_field(metadata, "refs")?.remove(ref_name).is_some();
-    if removed && ref_name == "main" {
+    let clears_current = ref_name == "main" && crate::table_catalog::table_snapshot_ref_id(metadata, ref_name).is_some();
+    ensure_object_field(metadata, "refs")?.remove(ref_name);
+    // Only explicit ref removal permits a new history. Snapshot expiration may also remove a ref from metadata.
+    roots.by_branch.remove(ref_name);
+    if clears_current {
         metadata_object_mut(metadata)?.insert("current-snapshot-id".to_string(), serde_json::Value::from(-1));
     }
     Ok(())

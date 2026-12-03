@@ -79,6 +79,8 @@ FUZZ_TARGET=path_containment FUZZ_SEED=123456789 ./scripts/fuzz/run.sh
 SKIP_BUILD=1 FUZZ_TARGET=local_metadata ./scripts/fuzz/run.sh
 ```
 
+The script builds the S3 Select harness separately from the other harnesses so each instrumented build uses its own dependency graph. CI builds the selected groups on separate runners and sends each harness to its matching smoke job. The default Cargo features still expose every target and the deterministic corpus tests.
+
 Each run writes `fuzz/artifacts/<target>/run-manifest.txt` and `fuzz/artifacts/<target>/run-summary.json` with the target, toolchain, libFuzzer seed, corpus digest, time budget, elapsed runtime (excluding build time), exit code, crash reproducer digest (if any), Git revision and dirty state, and runner mode. CI uploads those artifacts with the corpus and any crash input so the exact run can be replayed.
 
 ## Critical Rejection-Branch Mutation Verification
