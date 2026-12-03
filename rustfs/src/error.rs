@@ -241,12 +241,12 @@ pub(crate) enum ForegroundWriteAdmissionOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ForegroundWriteAdmissionError {
     pub op: ForegroundWriteAdmissionOp,
-    pub reason: crate::storage::concurrency::ForegroundWriteRejectionReason,
+    pub reason: crate::storage_api::error::ForegroundWriteRejectionReason,
 }
 
 impl ForegroundWriteAdmissionError {
     pub(crate) const fn subcause(self) -> &'static str {
-        use crate::storage::concurrency::ForegroundWriteRejectionReason::{QueueFull, WaitTimeout};
+        use crate::storage_api::error::ForegroundWriteRejectionReason::{QueueFull, WaitTimeout};
         match (self.op, self.reason) {
             (ForegroundWriteAdmissionOp::LargePut, QueueFull) => "foreground_write_large_put_queue_full",
             (ForegroundWriteAdmissionOp::LargePut, WaitTimeout) => "foreground_write_large_put_wait_timeout",
@@ -268,7 +268,7 @@ impl std::error::Error for ForegroundWriteAdmissionError {}
 
 pub(crate) fn foreground_write_slowdown_error(
     op: ForegroundWriteAdmissionOp,
-    reason: crate::storage::concurrency::ForegroundWriteRejectionReason,
+    reason: crate::storage_api::error::ForegroundWriteRejectionReason,
 ) -> rustfs_s3_types::S3Error {
     let mut err = rustfs_s3_types::S3Error::with_message(
         S3ErrorCode::SlowDown,
@@ -3304,7 +3304,7 @@ mod tests {
 
     #[test]
     fn test_classify_s3_503_subcause_splits_foreground_write_ops_and_reasons() {
-        use crate::storage::concurrency::ForegroundWriteRejectionReason::{QueueFull, WaitTimeout};
+        use crate::storage_api::error::ForegroundWriteRejectionReason::{QueueFull, WaitTimeout};
 
         for (op, reason, expected) in [
             (ForegroundWriteAdmissionOp::LargePut, QueueFull, "foreground_write_large_put_queue_full"),
