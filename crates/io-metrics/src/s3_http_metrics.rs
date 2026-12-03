@@ -253,6 +253,21 @@ pub fn observe_s3_http_503_subcause(classify: impl FnOnce() -> &'static str) {
     });
 }
 
+/// Record a 503-equivalent error embedded inside an HTTP 200 multi-object
+/// response (such as `DeleteObjects` `<Error>` entries) under the current
+/// external S3 request operation.
+pub fn record_s3_http_embedded_503(code: &'static str, subcause: &'static str) {
+    if let Some(op) = current_s3_http_operation_name() {
+        counter!(
+            S3_503_RESPONSES_METRIC,
+            "op" => op,
+            "code" => code,
+            "subcause" => subcause
+        )
+        .increment(1);
+    }
+}
+
 /// An external request is counted exactly once: at response headers, at a
 /// service error, or when its future is dropped before producing a response.
 /// Body-stream failures after headers use the existing streaming metrics.
