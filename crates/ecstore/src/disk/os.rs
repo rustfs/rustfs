@@ -4655,7 +4655,7 @@ fn open_anchored_metadata(path: &Path, publication_root: &PublicationRoot) -> io
 }
 
 #[cfg(unix)]
-fn same_inode(first: &std::fs::File, second: &std::fs::File) -> io::Result<bool> {
+pub(in crate::disk) fn same_inode(first: &std::fs::File, second: &std::fs::File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let first = first.metadata()?;
     let second = second.metadata()?;
