@@ -35,7 +35,7 @@ rustfs-keystone	31	0
 rustfs-kms	716	25
 rustfs-license	2	0
 rustfs-lifecycle	156	0
-rustfs-lock	182	0
+rustfs-lock	253	1
 rustfs-log-analyzer	91	0
 rustfs-madmin	210	0
 rustfs-notify	140	0
