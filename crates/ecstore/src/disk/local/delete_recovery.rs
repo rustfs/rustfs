@@ -1,7 +1,8 @@
 use super::*;
 use crate::disk::{
     DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryAction, DeleteRecoveryCursor, DeleteRecoveryDigest, DeleteRecoveryInspection,
-    DeleteRecoveryJournal, DeleteRecoveryPage, DeleteRecoveryState, DeleteTransactionId,
+    DeleteRecoveryJournal, DeleteRecoveryPage, DeleteRecoveryState, DeleteTransactionId, has_object_lock_metadata,
+    is_unprotected_null_object,
 };
 use sha2::{Digest, Sha256};
 
@@ -629,14 +630,6 @@ fn live_write_backup_matches(current: &FileMeta, backup: &FileMeta, transaction:
     Ok(true)
 }
 
-fn has_object_lock_metadata(info: &FileInfo) -> bool {
-    info.metadata.keys().any(|key| {
-        let key = key.to_ascii_lowercase();
-        key.starts_with("x-amz-object-lock-")
-            || rustfs_utils::http::metadata_compat::internal_key_strip_suffix_prefix(&key, "objectlock-").is_some()
-    })
-}
-
 /// An overwrite interrupted after publishing its metadata leaves the previous
 /// generation's backup behind a live successor. Every backed-up version is
 /// still live here, and each one that differs was replaced in place by a
@@ -646,21 +639,30 @@ fn has_object_lock_metadata(info: &FileInfo) -> bool {
 /// an uncommitted write, so the set must establish it on every drive before
 /// the backup may be discarded.
 fn superseded_write_backup_matches(current: &FileMeta, backup: &FileMeta, transaction: Uuid) -> Result<bool> {
-    if backup.versions.is_empty() || current.get_data_dirs()?.into_iter().flatten().any(|id| id == transaction) {
+    if backup.versions.is_empty() {
         return Ok(false);
     }
     let mut live = HashMap::with_capacity(current.versions.len());
+    let mut successor_mod_time = None;
     for version in &current.versions {
         let mut info = version.into_fileinfo("", "", true)?;
         let id = info.version_id.unwrap_or_default();
-        let successor_mod_time = (version.header.version_type == rustfs_filemeta::VersionType::Object && !info.deleted)
-            .then_some(info.mod_time)
-            .flatten();
+        if version.header.version_type == rustfs_filemeta::VersionType::Object {
+            if info.data_dir == Some(transaction) {
+                return Ok(false);
+            }
+            if is_unprotected_null_object(&info) {
+                successor_mod_time = info.mod_time;
+            }
+        }
         rustfs_utils::http::metadata_compat::remove_str(&mut info.metadata, rustfs_utils::http::metadata_compat::SUFFIX_HEALING);
-        if live.insert(id, (generation(info)?, successor_mod_time)).is_some() {
+        if live.insert(id, generation(info)?).is_some() {
             return Err(DiskError::FileCorrupt);
         }
     }
+    let Some(successor_mod_time) = successor_mod_time else {
+        return Ok(false);
+    };
     let mut seen = HashSet::with_capacity(backup.versions.len());
     let mut replaced = false;
     for version in &backup.versions {
@@ -669,22 +671,19 @@ fn superseded_write_backup_matches(current: &FileMeta, backup: &FileMeta, transa
         if !seen.insert(id) {
             return Err(DiskError::FileCorrupt);
         }
-        let Some((live_generation, successor_mod_time)) = live.get(&id) else {
+        let Some(live_generation) = live.get(&id) else {
             return Ok(false);
         };
         // Tiered and locked versions keep owners that an overwrite does not
         // obviously transfer; leave those to operator inspection.
-        let replaceable = id.is_nil()
-            && version.header.version_type == rustfs_filemeta::VersionType::Object
-            && !info.deleted
-            && !info.is_remote()
-            && !has_object_lock_metadata(&info);
+        let replaceable =
+            version.header.version_type == rustfs_filemeta::VersionType::Object && is_unprotected_null_object(&info);
         let mod_time = info.mod_time;
         rustfs_utils::http::metadata_compat::remove_str(&mut info.metadata, rustfs_utils::http::metadata_compat::SUFFIX_HEALING);
         if *live_generation == generation(info)? {
             continue;
         }
-        if !replaceable || !matches!((mod_time, successor_mod_time), (Some(old), Some(new)) if *new > old) {
+        if !replaceable || mod_time.is_none_or(|old| successor_mod_time <= old) {
             return Ok(false);
         }
         replaced = true;
@@ -5254,6 +5253,10 @@ mod tests {
             "marker-successor",
             "versioned",
             "locked",
+            "locked-successor",
+            "tiered-successor",
+            "restored-tiered-successor",
+            "referenced-data-dir",
             "missing-version",
             "delete-evidence",
         ] {
@@ -5301,6 +5304,24 @@ mod tests {
                         ..Default::default()
                     };
                 }
+                "locked-successor" => {
+                    successor
+                        .metadata
+                        .insert("X-Minio-Internal-ObjectLock-LegalHold-Timestamp".into(), "2026-01-01T00:00:00Z".into());
+                }
+                "tiered-successor" | "restored-tiered-successor" => {
+                    successor.transition_status = rustfs_filemeta::TRANSITION_COMPLETE.to_owned();
+                    successor.transition_tier = "WARM".to_owned();
+                    successor.transitioned_objname = "remote/successor".to_owned();
+                    if shape == "restored-tiered-successor" {
+                        successor.metadata.insert(
+                            rustfs_filemeta::metadata_keys::RESTORE.to_owned(),
+                            "ongoing-request=\"false\", expiry-date=\"Fri, 01 Jan 9999 00:00:00 GMT\"".to_owned(),
+                        );
+                        assert!(!successor.is_remote(), "the restored copy must be readable locally");
+                    }
+                }
+                "referenced-data-dir" => successor.data_dir = Some(transaction),
                 _ => {}
             }
             let current_bytes = test_meta(successor);
