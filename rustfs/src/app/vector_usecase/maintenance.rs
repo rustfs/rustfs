@@ -187,18 +187,15 @@ impl MaintenanceObjectAuthorizer {
             sse,
         }
     }
-}
 
-#[async_trait::async_trait]
-impl ManagedMaintenanceAuthorizer for MaintenanceObjectAuthorizer {
-    async fn authorize(
+    async fn authorize_resource(
         &self,
         access: &ManagedObjectAccess,
         operation: ManagedObjectOperation,
         key: &str,
         encryption: &ManagedEncryption,
         audit: &ManagedMaintenanceAuditContext,
-    ) -> Result<ManagedMaintenanceAdmission, ManagedObjectError> {
+    ) -> Result<(Credentials, HashMap<String, Vec<String>>), ManagedObjectError> {
         access.check(key, operation)?;
         if audit.execution_identity() != &self.identity {
             return Err(ApiError::access_denied().into());
@@ -331,7 +328,22 @@ impl ManagedMaintenanceAuthorizer for MaintenanceObjectAuthorizer {
                 }
             }
         }
-        let allowed_kms_key_id = match &expected_encryption {
+        Ok((credential, conditions))
+    }
+}
+
+#[async_trait::async_trait]
+impl ManagedMaintenanceAuthorizer for MaintenanceObjectAuthorizer {
+    async fn authorize(
+        &self,
+        access: &ManagedObjectAccess,
+        operation: ManagedObjectOperation,
+        key: &str,
+        encryption: &ManagedEncryption,
+        audit: &ManagedMaintenanceAuditContext,
+    ) -> Result<ManagedMaintenanceAdmission, ManagedObjectError> {
+        let (credential, conditions) = self.authorize_resource(access, operation, key, encryption, audit).await?;
+        let allowed_kms_key_id = match encryption {
             ManagedEncryption::AwsKms { key_id } => Some(key_id.clone()),
             ManagedEncryption::Unencrypted | ManagedEncryption::Aes256 => None,
         };
@@ -373,7 +385,7 @@ impl ManagedMaintenanceAuthorizer for MaintenanceObjectAuthorizer {
             &audit.operation_id().to_string(),
             Arc::new(MaintenanceKmsAuthorizer {
                 app: self.app.clone(),
-                identity,
+                identity: self.identity.clone(),
                 allowed_kms_key_id,
             }),
             Arc::new(self.sse.begin_operation(context).await),
@@ -404,11 +416,8 @@ impl KmsKeyAuthorizer for MaintenanceKmsAuthorizer {
         }
         if is_system_maintenance_identity(&identity) {
             let valid_principal = principal.is_managed_maintenance() && principal.account() == SYSTEM_MAINTENANCE_ACCOUNT;
-            let valid_action = matches!(
-                action,
-                KmsAction::DecryptAction | KmsAction::GenerateDataKeyAction | KmsAction::DescribeKeyAction
-            );
-            let valid_key = !key_id.is_empty() && self.allowed_kms_key_id.as_deref().is_none_or(|expected| expected == key_id);
+            let valid_action = matches!(action, KmsAction::DecryptAction | KmsAction::GenerateDataKeyAction);
+            let valid_key = !key_id.is_empty() && self.allowed_kms_key_id.as_deref() == Some(key_id);
             return Ok(valid_principal && valid_action && valid_key);
         }
         Ok(self
@@ -760,6 +769,46 @@ mod tests {
         });
         identity.sts_generation = Some([7; 16]);
         identity
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn system_maintenance_kms_requires_an_exact_resource_key() {
+        crate::app::gating_test_env::run_large_stack_test("vector-system-maintenance-key", || async {
+            let fixture = super::super::tests::Fixture::new().await;
+            let (identity, credential) = resolve_identity(&fixture.app, "").await.unwrap();
+            let runtime = Arc::new(ManagedSseRuntime::new(fixture.app.kms_runtime().service_manager()));
+            for allowed_key in [None, Some("index-key")] {
+                let authorizer = Arc::new(MaintenanceKmsAuthorizer {
+                    app: fixture.app.clone(),
+                    identity: identity.clone(),
+                    allowed_kms_key_id: allowed_key.map(str::to_owned),
+                });
+                let context = rustfs_kms::types::OperationContext::new(credential.access_key.clone());
+                let request_id = context.operation_id.to_string();
+                let principal = SseKmsPrincipal::for_managed_maintenance(
+                    &credential,
+                    identity_conditions(&fixture.app, &credential).unwrap(),
+                    &request_id,
+                    authorizer.clone(),
+                    Arc::new(runtime.begin_operation(context).await),
+                );
+                for action in [KmsAction::DecryptAction, KmsAction::GenerateDataKeyAction] {
+                    assert_eq!(
+                        authorizer.is_allowed(&principal, action, "index-key").await.unwrap(),
+                        allowed_key.is_some()
+                    );
+                    assert!(!authorizer.is_allowed(&principal, action, "other-key").await.unwrap());
+                    assert!(!authorizer.is_allowed(&principal, action, "").await.unwrap());
+                }
+                assert!(
+                    !authorizer
+                        .is_allowed(&principal, KmsAction::DescribeKeyAction, "index-key")
+                        .await
+                        .unwrap()
+                );
+            }
+        });
     }
 
     #[test]
