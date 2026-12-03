@@ -1596,6 +1596,10 @@ impl Disk {
             #[cfg(feature = "dst")]
             Self::Sim(disk) => {
                 let _owner = namespace_owner;
+                if opts.original_overwrite.is_some() || opts.expected_overwrite.is_some() {
+                    // The simulation adapter exposes only unconditional DeleteVersion.
+                    return Err(error::DiskError::UnsupportedDisk);
+                }
                 disk.delete_version(volume, path, fi, false, opts).await
             }
         }
@@ -2832,6 +2836,16 @@ impl OverwriteRollbackProof {
     }
 }
 
+/// An acknowledged rename slot always checks its generation before Undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalOverwriteUndo {
+    /// Indeterminate peers may have reached write quorum. Issue no retry evidence.
+    CheckGeneration,
+    /// Every possible publication together was below write quorum.
+    RecordAbort,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeleteOptions {
     pub recursive: bool,
@@ -2855,9 +2869,8 @@ pub struct DeleteOptions {
     /// Keep `recursive` false so an older peer cannot widen this operation.
     #[serde(default)]
     pub orphan_data_dir: bool,
-    /// Only the original, definitively below-quorum coordinator may request this.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub record_failed_overwrite: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_overwrite: Option<OriginalOverwriteUndo>,
     /// Deferred repair must compare both full metadata files under the publication lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_overwrite: Option<OverwriteRollbackProof>,
@@ -3865,9 +3878,9 @@ mod tests {
         assert_ne!(proof, OverwriteRollbackProof::from_metadata(b"concurrent PUT", b"predecessor"));
         assert_ne!(proof, OverwriteRollbackProof::from_metadata(b"current", b"other backup"));
         let old = serde_json::to_value(DeleteOptions::default()).expect("legacy fields");
-        assert!(old.get("record_failed_overwrite").is_none() && old.get("expected_overwrite").is_none());
+        assert!(old.get("original_overwrite").is_none() && old.get("expected_overwrite").is_none());
         let legacy: DeleteOptions = serde_json::from_value(old).expect("read legacy opts");
-        assert!(!legacy.record_failed_overwrite && legacy.expected_overwrite.is_none());
+        assert!(legacy.original_overwrite.is_none() && legacy.expected_overwrite.is_none());
     }
 
     /// Test DeleteOptions structure

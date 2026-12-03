@@ -13199,7 +13199,7 @@ mod shard_identity_tests {
                         fi,
                         crate::disk::DeleteOptions {
                             undo_write: true,
-                            record_failed_overwrite: true,
+                            original_overwrite: Some(crate::disk::OriginalOverwriteUndo::RecordAbort),
                             old_data_dir: Some(rollback_dir),
                             ..Default::default()
                         },
@@ -13305,6 +13305,79 @@ mod shard_identity_tests {
             post_reader.stream.read_to_end(&mut post_body).await.expect("post-heal body");
             assert_eq!(post_body, v2, "{label}: GET body after heal");
         }
+    }
+
+    #[tokio::test]
+    async fn failed_overwrite_receipt_indeterminate_original_undo_checks_generation_and_emits_no_evidence() {
+        use crate::disk::{
+            DeleteOptions, OVERWRITE_ABORT_RECEIPT, OriginalOverwriteUndo, STORAGE_FORMAT_FILE, STORAGE_FORMAT_FILE_BACKUP,
+        };
+        let (dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity_isolated(6, 0, 3).await;
+        let bucket = "unconfirmed-original-overwrite";
+        let object = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket");
+        }
+        let opts = ObjectOptions {
+            no_lock: true,
+            metadata_cache_safe: false,
+            ..Default::default()
+        };
+        let root = dirs[0].path().join(bucket).join(object);
+        let live = root.join(STORAGE_FORMAT_FILE);
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(vec![1; 138]), &opts)
+            .await
+            .expect("write predecessor");
+        let previous = tokio::fs::read(&live).await.expect("read predecessor");
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(vec![2; 138]), &opts)
+            .await
+            .expect("write new generation");
+        let current = tokio::fs::read(&live).await.expect("read new generation");
+        let mut info = disks[0]
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("read current");
+        let metadata = rustfs_filemeta::FileMeta::load(&previous).expect("parse predecessor");
+        let dir = metadata
+            .find_unshared_data_dir_for_version(Some(uuid::Uuid::nil()))
+            .unwrap_or_else(|| crate::disk::local::inline_metadata_rollback_dir(uuid::Uuid::nil(), &metadata));
+        let backup_dir = root.join(dir.to_string());
+        tokio::fs::create_dir_all(&backup_dir).await.expect("prepare undo");
+        tokio::fs::write(backup_dir.join(STORAGE_FORMAT_FILE_BACKUP), &previous)
+            .await
+            .expect("write predecessor backup");
+        let undo = DeleteOptions {
+            undo_write: true,
+            original_overwrite: Some(OriginalOverwriteUndo::CheckGeneration),
+            old_data_dir: Some(dir),
+            ..Default::default()
+        };
+        let real = info.clone();
+        info.metadata.insert("x-amz-meta-scope".into(), "changed-since-rename".into());
+        assert_eq!(
+            disks[0]
+                .undo_write_with_namespace_owner(bucket, object, info, undo.clone(), None)
+                .await,
+            Err(crate::disk::error::DiskError::DiskOngoingReq)
+        );
+        assert_eq!(tokio::fs::read(&live).await.expect("preserve new metadata"), current);
+        crate::disk::local::INTERRUPT_OVERWRITE_UNDO_AFTER_RECEIPT
+            .lock()
+            .expect("fault registry")
+            .insert(root.clone());
+        disks[0]
+            .undo_write_with_namespace_owner(bucket, object, real, undo, None)
+            .await
+            .expect("original owner can undo matching slot");
+        assert!(
+            crate::disk::local::INTERRUPT_OVERWRITE_UNDO_AFTER_RECEIPT
+                .lock()
+                .expect("fault registry")
+                .remove(&root),
+            "ambiguous outcome must never reach receipt registration"
+        );
+        assert_eq!(tokio::fs::read(&live).await.expect("restored predecessor"), previous);
+        assert!(!backup_dir.join(OVERWRITE_ABORT_RECEIPT).exists());
     }
 
     #[tokio::test]

@@ -10193,7 +10193,7 @@ impl LocalDisk {
             opts,
             namespace_owner,
         } = mutation;
-        if (opts.record_failed_overwrite || opts.expected_overwrite.is_some())
+        if (opts.original_overwrite.is_some() || opts.expected_overwrite.is_some())
             && (!opts.undo_write
                 || opts.undo_delete
                 || opts.old_data_dir.is_none()
@@ -10206,7 +10206,7 @@ impl LocalDisk {
                 || fi.version_id.is_some_and(|id| !id.is_nil())
                 || path.starts_with(SLASH_SEPARATOR)
                 || crate::bucket::utils::is_meta_bucketname(volume)
-                || (opts.record_failed_overwrite && opts.expected_overwrite.is_some()))
+                || (opts.original_overwrite.is_some() && opts.expected_overwrite.is_some()))
         {
             return Err(DiskError::FileCorrupt);
         }
@@ -10304,7 +10304,7 @@ impl LocalDisk {
             }
             if let Some(dir) = opts
                 .old_data_dir
-                .filter(|_| opts.record_failed_overwrite || opts.expected_overwrite.is_some())
+                .filter(|_| opts.original_overwrite.is_some() || opts.expected_overwrite.is_some())
             {
                 // The object metadata lease above excludes PUT and every other
                 // metadata mutation through the restore, including detached IO.
@@ -10363,7 +10363,8 @@ impl LocalDisk {
                     if rustfs_filemeta::FileMetaVersion::from(current) != rustfs_filemeta::FileMetaVersion::from(intent) {
                         return Err(DiskError::DiskOngoingReq);
                     }
-                    if version_count <= 1
+                    if opts.original_overwrite == Some(super::OriginalOverwriteUndo::RecordAbort)
+                        && version_count <= 1
                         && let Ok(backup) = self.read_all_data(volume, &volume_dir, &backup_path).await
                     {
                         let proof = super::OverwriteRollbackProof::from_metadata(&live, &backup);
