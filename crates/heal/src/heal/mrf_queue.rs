@@ -2463,6 +2463,7 @@ async fn run_mrf_consumer_with_stop(
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut batch: Vec<MrfIntent> = Vec::with_capacity(runtime.config.replay_batch);
     let mut durable_batch = Vec::with_capacity(runtime.config.replay_batch);
+    let mut observed_online_drives: HashMap<(u32, u32), usize> = HashMap::new();
     let mut held_probe = tokio::task::JoinSet::new();
     let mut retirement_probe = tokio::task::JoinSet::new();
     let mut next_held_probe = tokio::time::Instant::now();
@@ -2609,6 +2610,21 @@ async fn run_mrf_consumer_with_stop(
                 counter!("rustfs_heal_mrf_held_absence_probe_total", "result" => result).increment(1);
             }
             _ = flush_tick.tick() => {
+                if runtime.partial_writes.depth() > 0 {
+                    let mut recovered_scopes = HashSet::new();
+                    for (scope, online_count) in manager.online_drive_counts_by_set().await {
+                        if let Some(previous) = observed_online_drives.insert(scope, online_count)
+                            && online_count > previous
+                        {
+                            recovered_scopes.insert(scope);
+                        }
+                    }
+                    runtime.partial_writes.wake_recovered_scopes(&recovered_scopes);
+                } else if !observed_online_drives.is_empty() {
+                    for (scope, online_count) in manager.online_drive_counts_by_set().await {
+                        observed_online_drives.insert(scope, online_count);
+                    }
+                }
                 let now = tokio::time::Instant::now();
                 let can_probe = runtime.replay_readable && held_probe.is_empty() && now >= next_held_probe;
                 let (retirement, held) = runtime.partial_writes.plan_maintenance(

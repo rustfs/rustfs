@@ -8025,18 +8025,47 @@ impl SetDisks {
         // - If no_lock is false, we must have obtained the lock out side of this function
         // - If no_lock is true, we should not obtain locks
         lookup_opts.no_lock = true;
-        let lookup = self.get_object_info(bucket, object, &lookup_opts);
-        #[cfg(feature = "diagnostic-read-version-caller")]
-        let lookup = crate::cluster::rpc::runtime_sources::with_read_version_entry(
-            rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::WritePreconditionRead,
-            async {
-                crate::cluster::rpc::runtime_sources::observe_read_version_context_boundary(
-                    rustfs_io_metrics::internode_metrics::ReadVersionContextBoundary::WritePreconditionLookup,
-                );
-                lookup.await
-            },
-        );
-        let oi = lookup.await;
+        let oi = if let Some(store) = opts.decommission_capacity_admission.as_ref().filter(|store| {
+            !store.single_pool()
+                && !crate::bucket::utils::is_meta_bucketname(bucket)
+                && !opts.data_movement
+                && !opts.replication_request
+                && !opts.no_lock
+                && !opts.skip_decommissioned
+                && !opts.skip_rebalancing
+        }) {
+            lookup_opts.metadata_cache_safe = false;
+            lookup_opts.metadata_cache_fence_proof = None;
+            lookup_opts.suppress_read_repair = true;
+            let lookup = store.get_latest_object_info_for_conditional_write(bucket, object, &lookup_opts);
+            #[cfg(feature = "diagnostic-read-version-caller")]
+            let lookup = crate::cluster::rpc::runtime_sources::with_read_version_entry(
+                rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::WritePreconditionRead,
+                async {
+                    crate::cluster::rpc::runtime_sources::observe_read_version_context_boundary(
+                        rustfs_io_metrics::internode_metrics::ReadVersionContextBoundary::WritePreconditionLookup,
+                    );
+                    lookup.await
+                },
+            );
+            lookup.await.and_then(|(info, _)| {
+                lookup_opts.precondition_check(&info)?;
+                Ok(info)
+            })
+        } else {
+            let lookup = self.get_object_info(bucket, object, &lookup_opts);
+            #[cfg(feature = "diagnostic-read-version-caller")]
+            let lookup = crate::cluster::rpc::runtime_sources::with_read_version_entry(
+                rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::WritePreconditionRead,
+                async {
+                    crate::cluster::rpc::runtime_sources::observe_read_version_context_boundary(
+                        rustfs_io_metrics::internode_metrics::ReadVersionContextBoundary::WritePreconditionLookup,
+                    );
+                    lookup.await
+                },
+            );
+            lookup.await
+        };
         Self::evaluate_write_precondition(oi, &http_preconditions, bucket, object, opts)
     }
 }

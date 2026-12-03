@@ -4584,7 +4584,9 @@ impl DefaultObjectUsecase {
         let output_struct_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let parts_count = Self::get_object_parts_count(part_number, &info);
         let response_etag = crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref()).await;
-        let tag_count = readable_object_tag_count(envelope, &info.user_tags, version_requested, false).await?;
+        let replication_check = replication_request_authorized(envelope)
+            && get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
+        let tag_count = readable_object_tag_count(envelope, &info.user_tags, version_requested, replication_check).await?;
         let output = GetObjectOutputFacts {
             body: Some(body),
             etag: response_etag.as_deref().map(ResponseEtag::from_stored),

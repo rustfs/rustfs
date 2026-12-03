@@ -959,6 +959,9 @@ impl HealTask {
     }
 
     pub(crate) fn should_log_failure(&self, error: &Error) -> bool {
+        if error.is_slow_down() && self.source == HealRequestSource::Scanner {
+            return false;
+        }
         if !matches!(error, Error::Storage(crate::heal::StorageError::DeleteRecoveryLegacyAmbiguous)) {
             return true;
         }
