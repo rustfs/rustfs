@@ -7013,7 +7013,11 @@ impl ECStore {
         // receipt sink are shared by the request. Each window adds its own key guards.
         // An inactive window owns no key locks. Refill local work only after
         // an active window finishes; distributed planning fits in one wave.
-        let mut windows = futures::stream::iter(delete_lock_windows(objects, distributed))
+        let windows = delete_lock_windows(objects, distributed);
+        if windows.len() > 1 {
+            opts.bulk_delete_io_budget = Some(Arc::default());
+        }
+        let mut windows = futures::stream::iter(windows)
             .map(|window| {
                 let opts = opts.clone();
                 async move {

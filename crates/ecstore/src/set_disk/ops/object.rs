@@ -22,6 +22,7 @@
 use crate::core::pools::DecommissionCapacityAdmission;
 use crate::disk::CurrentDeleteGeneration;
 use crate::disk::cleanup_runtime::{self, OLD_DATA_CLEANUP_RECEIPT_FILE};
+use crate::object_api::{BULK_DELETE_JOURNAL_PUBLICATIONS, BULK_DELETE_SOURCE_READS};
 use rustfs_common::mrf_channel::MrfDeleteMarkerPurge;
 use rustfs_filemeta::metadata_keys;
 
@@ -10617,6 +10618,14 @@ fn batch_delete_group_generation<'a>(
     Ok(expected)
 }
 
+async fn bulk_delete_io_permit(limit: Option<&tokio::sync::Semaphore>) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    match limit {
+        // This request owns the semaphore for the lifetime of every window and never closes it.
+        Some(limit) => limit.acquire().await.ok(),
+        None => None,
+    }
+}
+
 fn project_coalesced_marker_results(
     deleted: &mut [DeletedObject],
     errors: &mut [Option<Error>],
@@ -11117,9 +11126,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .clone()
             .unwrap_or_else(|| Arc::new(DeleteReplicationConfigSnapshot::default()));
 
+        let mut invalidated_names = HashSet::new();
         for object in &objects {
-            self.invalidate_get_object_metadata_cache(bucket, &object.object_name).await;
+            if invalidated_names.insert(object.object_name.as_str()) {
+                self.invalidate_get_object_metadata_cache(bucket, &object.object_name).await;
+            }
         }
+        invalidated_names.clear();
 
         let mut del_errs = objects
             .iter()
@@ -11322,9 +11335,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // needs below. These reads are pure quorum lookups under the locks
         // already held; sequencing one metadata fan-out per key made a
         // 1000-key batch pay a full round of drive reads at a time.
-        const DELETE_OBJECTS_SOURCE_READ_CONCURRENCY: usize = 16;
+        let set_io = opts
+            .bulk_delete_io_budget
+            .as_ref()
+            .map(|budget| budget.for_set(self.pool_index, self.set_index));
+        let source_limit = set_io.as_ref().map(|io| &io.source_reads);
         let mut source_reads: HashMap<usize, (ObjectInfo, FileInfo, Option<Error>)> =
-            HashMap::with_capacity(DELETE_OBJECTS_SOURCE_READ_CONCURRENCY);
+            HashMap::with_capacity(BULK_DELETE_SOURCE_READS);
         let mut vers_map: HashMap<&str, FileInfoVersions> = HashMap::new();
         let mut tier_reference_leases: Vec<(usize, String, Option<TierDestinationId>)> = Vec::new();
         let mut tier_free_version_receipt_candidates: HashMap<usize, TierFreeVersionReceiptCandidate> = HashMap::new();
@@ -11333,15 +11350,10 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let mut deferred_recovery_indices = Vec::new();
 
         for (i, dobj) in objects.iter().enumerate() {
-            if i.is_multiple_of(DELETE_OBJECTS_SOURCE_READ_CONCURRENCY) {
+            if i.is_multiple_of(BULK_DELETE_SOURCE_READS) {
                 source_reads.clear();
                 let mut pending = Vec::new();
-                for (i, source) in source_inputs
-                    .iter()
-                    .enumerate()
-                    .skip(i)
-                    .take(DELETE_OBJECTS_SOURCE_READ_CONCURRENCY)
-                {
+                for (i, source) in source_inputs.iter().enumerate().skip(i).take(BULK_DELETE_SOURCE_READS) {
                     if del_errs[i].is_some() {
                         continue;
                     }
@@ -11354,6 +11366,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     let object_name = objects[i].object_name.clone();
                     let check_opts = &source.check_opts;
                     pending.push(async move {
+                        let _permit = bulk_delete_io_permit(source_limit).await;
                         let (goi, file_info, _write_quorum, gerr) = self
                             .get_object_info_fileinfo_and_quorum(bucket, &object_name, check_opts)
                             .await;
@@ -11361,7 +11374,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     });
                 }
                 let reads = futures::stream::iter(pending)
-                    .buffer_unordered(DELETE_OBJECTS_SOURCE_READ_CONCURRENCY)
+                    .buffer_unordered(BULK_DELETE_SOURCE_READS)
                     .collect::<Vec<_>>()
                     .await;
                 source_reads.extend(reads);
@@ -11397,6 +11410,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 match source_reads.remove(&i) {
                     Some(read) => read,
                     None => {
+                        let _permit = bulk_delete_io_permit(source_limit).await;
                         let (goi, file_info, _write_quorum, gerr) = self
                             .get_object_info_fileinfo_and_quorum(bucket, &dobj.object_name, &check_opts)
                             .await;
@@ -11458,6 +11472,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         continue;
                     }
                     Ok(recovery) if recovery.rolled_back > 0 || recovery.committed > 0 => {
+                        let _permit = bulk_delete_io_permit(source_limit).await;
                         let (fresh, info, _, error) = self
                             .get_object_info_fileinfo_and_quorum(bucket, &dobj.object_name, &check_opts)
                             .await;
@@ -12124,7 +12139,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // Journal publish fans out per object per drive; keep enough
             // publications in flight to feed the drives' durable-mutation
             // lanes (8 workers each) across a 16-drive set.
-            const DELETE_JOURNAL_PUBLISH_CONCURRENCY: usize = 32;
+            let publication_limit = set_io.as_ref().map(|io| &io.journal_publications);
             let publications = futures::stream::iter(groups.into_iter().map(|index: usize| {
                 let group = &vers[index];
                 let recovery_ticket = recovery_tickets[index].clone();
@@ -12135,6 +12150,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 let disks = &disks;
                 let opts = &opts;
                 async move {
+                    let _permit = bulk_delete_io_permit(publication_limit).await;
                     let can_commit = || {
                         ensure_delete_commit_locks_held(None, bucket, &group.name, opts).is_ok()
                             && opts
@@ -12161,7 +12177,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     (index, result)
                 }
             }))
-            .buffer_unordered(DELETE_JOURNAL_PUBLISH_CONCURRENCY)
+            .buffer_unordered(BULK_DELETE_JOURNAL_PUBLICATIONS)
             .collect::<Vec<_>>()
             .await;
             for (index, result) in publications {
@@ -12381,7 +12397,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         project_coalesced_marker_results(&mut del_objects, &mut del_errs, &mut accounting, &coalesced_markers);
         project_coalesced_marker_results(&mut del_objects, &mut del_errs, &mut accounting, &duplicate_markers);
         for (object, err) in objects.iter().zip(del_errs.iter()) {
-            if err.is_none() {
+            if err.is_none() && invalidated_names.insert(object.object_name.as_str()) {
                 self.invalidate_get_object_metadata_cache(bucket, &object.object_name).await;
             }
         }
@@ -30803,6 +30819,7 @@ mod batch_delete_marker_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(metadata_cache_invalidation_probe)]
     async fn repeated_versionless_bulk_deletes_report_only_the_persisted_marker() {
         let (_dirs, store) = isolated_store_over_temp_disks().await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
@@ -30845,9 +30862,11 @@ mod batch_delete_marker_tests {
                 ..Default::default()
             },
         );
+        let cache_probe = MetadataCacheInvalidationProbe::install(bucket, key);
         let (deleted, errors, _) = store
             .delete_objects_with_tier_delete_journal_and_accounting(bucket, requested, ObjectOptions::default())
             .await;
+        assert_eq!(cache_probe.count(), 2, "one cache invalidation before and one after the batch");
         assert_eq!(errors, vec![None; 17]);
         assert_eq!(deleted.len(), 17);
         assert_eq!(deleted[1].version_id, Some(versions[0]));
