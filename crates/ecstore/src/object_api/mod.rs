@@ -66,6 +66,19 @@ pub(crate) const ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX: &str = "encrypted-frame-
 pub(crate) const ENV_RUSTFS_ENCRYPTED_RANGE_SEEK: &str = "RUSTFS_ENCRYPTED_RANGE_SEEK";
 pub(crate) const DEFAULT_RUSTFS_ENCRYPTED_RANGE_SEEK: bool = true;
 
+/// Order a new version after the committed head even when the writer clock stalls or moves backwards.
+pub(crate) fn next_version_mod_time(previous: Option<OffsetDateTime>, now: OffsetDateTime) -> Result<OffsetDateTime> {
+    let next = match previous {
+        Some(previous) if previous >= now => previous
+            .checked_add(time::Duration::nanoseconds(1))
+            .ok_or_else(|| Error::other("object commit timestamp is exhausted"))?,
+        _ => now,
+    };
+    // xl.meta encodes modification time as signed nanoseconds since the epoch.
+    i64::try_from(next.unix_timestamp_nanos()).map_err(|_| Error::other("object commit timestamp exceeds xl.meta range"))?;
+    Ok(next)
+}
+
 pub(crate) fn has_encrypted_part_layout_marker(metadata: &HashMap<String, String>, suffix: &str, expected: &str) -> bool {
     let mut value = None;
     for (key, candidate) in metadata {

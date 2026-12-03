@@ -111,15 +111,7 @@ impl PutPredecessors {
     }
 
     pub(crate) fn commit_time(&self, now: OffsetDateTime) -> Result<OffsetDateTime> {
-        let next = match self.current().and_then(|info| info.mod_time) {
-            Some(previous) if previous >= now => previous
-                .checked_add(time::Duration::nanoseconds(1))
-                .ok_or_else(|| Error::other("object commit timestamp is exhausted"))?,
-            _ => now,
-        };
-        // xl.meta encodes modification time as signed nanoseconds since the epoch.
-        i64::try_from(next.unix_timestamp_nanos()).map_err(|_| Error::other("object commit timestamp exceeds xl.meta range"))?;
-        Ok(next)
+        crate::object_api::next_version_mod_time(self.current().and_then(|info| info.mod_time), now)
     }
 
     pub(crate) fn usage_receipt(&self) -> Result<crate::data_usage::PutUsageReceipt> {
@@ -11541,6 +11533,106 @@ mod tests {
             last_time
         );
         assert!(predecessors(last_time).commit_time(OffsetDateTime::UNIX_EPOCH).is_err());
+    }
+
+    #[tokio::test]
+    async fn single_pool_version_commits_after_clock_rollback_remain_current() {
+        use crate::storage_api_contracts::multipart::{CompletePart, MultipartOperations};
+
+        let bucket = "version-commit-order";
+        let key = "object";
+        let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+        let (_dirs, set) = make_local_set_disks_with_ctx(4, 2, Arc::clone(&ctx)).await;
+        let store = Arc::new(new_prepared_reader_test_store_with_ctx(&[Arc::clone(&set)], ctx).await);
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+        store
+            .handle_make_bucket(
+                bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create a versioned bucket");
+        let opts = ObjectOptions {
+            versioned: true,
+            ..Default::default()
+        };
+        let future = OffsetDateTime::now_utc() + time::Duration::days(1);
+        let first = store
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(vec![1]),
+                &ObjectOptions {
+                    mod_time: Some(future),
+                    ..opts.clone()
+                },
+            )
+            .await
+            .expect("seed the previous writer's timestamp");
+        assert_eq!(first.mod_time, Some(future));
+        let next = store
+            .put_object(bucket, key, &mut PutObjReader::from_vec(vec![2]), &opts)
+            .await
+            .expect("put a new version");
+        assert!(next.mod_time > first.mod_time);
+        assert_eq!(
+            set.get_object_info(bucket, key, &opts)
+                .await
+                .expect("read the new version")
+                .version_id,
+            next.version_id
+        );
+
+        let marker = store.delete_object(bucket, key, opts.clone()).await.expect("create a marker");
+        assert!(marker.delete_marker && marker.mod_time > next.mod_time);
+        let upload = store
+            .new_multipart_upload(bucket, key, &opts)
+            .await
+            .expect("start an upload after the marker");
+        let part = store
+            .put_object_part(bucket, key, &upload.upload_id, 1, &mut PutObjReader::from_vec(vec![3]), &opts)
+            .await
+            .expect("stage a part");
+        let completed = Arc::clone(&store)
+            .complete_multipart_upload(
+                bucket,
+                key,
+                &upload.upload_id,
+                vec![CompletePart {
+                    part_num: 1,
+                    etag: part.etag,
+                    ..Default::default()
+                }],
+                &opts,
+            )
+            .await
+            .expect("complete over the marker");
+        assert!(completed.mod_time > marker.mod_time);
+        assert_eq!(
+            set.get_object_info(bucket, key, &opts)
+                .await
+                .expect("read the completed upload")
+                .version_id,
+            completed.version_id
+        );
+
+        let (deleted, errors) = store
+            .delete_objects_with_tier_delete_journal(
+                bucket,
+                vec![ObjectToDelete {
+                    object_name: key.to_owned(),
+                    ..Default::default()
+                }],
+                opts.clone(),
+            )
+            .await;
+        assert_eq!(errors, [None]);
+        let latest = set.get_object_info(bucket, key, &opts).await.expect("read the batch marker");
+        assert!(latest.delete_marker && latest.mod_time > completed.mod_time);
+        assert_eq!(latest.version_id, deleted[0].delete_marker_version_id);
     }
 
     #[tokio::test]

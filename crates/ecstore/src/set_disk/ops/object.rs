@@ -4373,6 +4373,37 @@ struct CommittedPutOutcome {
 }
 
 impl SetDisks {
+    /// The caller owns the commit lock. Only new versions need a quorum timestamp from the existing head.
+    pub(super) async fn local_version_commit_time(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+        now: OffsetDateTime,
+    ) -> Result<OffsetDateTime> {
+        if !(opts.versioned || opts.version_suspended)
+            || opts.version_id.is_some()
+            || opts.data_movement
+            || opts.replication_request
+        {
+            return Ok(now);
+        }
+        let lookup = ObjectOptions {
+            no_lock: true,
+            suppress_read_repair: true,
+            ..Default::default()
+        };
+        let previous = match self
+            .get_object_fileinfo_for_object_read(bucket, object, &lookup, false, true)
+            .await
+        {
+            Ok(snapshot) => snapshot.fi().mod_time,
+            Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => None,
+            Err(err) => return Err(to_object_err(err, vec![bucket, object])),
+        };
+        crate::object_api::next_version_mod_time(previous, now)
+    }
+
     /// Failure cleanup stays awaited, but shares the same execution budget as
     /// successful PUT continuations when isolation is enabled.
     async fn delete_put_tmp_with_budget(&self, tmp_dir: &str, reservation: &Option<cleanup_runtime::Reservation>) -> Result<()> {
@@ -5648,7 +5679,7 @@ impl SetDisks {
                 let now = OffsetDateTime::now_utc();
                 let commit_time = Some(match &put_predecessors {
                     Some(predecessors) => predecessors.commit_time(now)?,
-                    None => now,
+                    None => self.local_version_commit_time(bucket, object, opts, now).await?,
                 });
                 for pfi in &mut parts_metadatas {
                     pfi.mod_time = commit_time;
@@ -10660,6 +10691,7 @@ fn batch_delete_source_inputs(
     let needs_source_read = !admission_error
         && (object_lock_check_required
             || replication_needs_source
+            || (dobj.version_id.is_none() && (versioned || version_suspended))
             || opts.tier_delete_journal_api.is_some()
             || dobj.expected_identity.is_some()
             || dobj.version_id.is_some());
@@ -10951,7 +10983,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
         fi.metadata = replacement_metadata.clone();
 
-        let mod_time = dst_opts.mod_time.unwrap_or_else(OffsetDateTime::now_utc);
+        let mod_time = match dst_opts.mod_time {
+            Some(time) => time,
+            None if src_info.version_only => {
+                self.local_version_commit_time(dst_bucket, dst_object, dst_opts, OffsetDateTime::now_utc())
+                    .await?
+            }
+            None => OffsetDateTime::now_utc(),
+        };
         fi.mod_time = Some(mod_time);
         fi.version_id = version_id;
         fi.versioned = src_opts.versioned || src_opts.version_suspended;
@@ -11576,7 +11615,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // del_objects[i].version_id = vr.version_id.map(|v| v.to_string());
 
             if dobj.version_id.is_none() && (version_suspended || versioned) {
-                vr.mod_time = Some(OffsetDateTime::now_utc());
+                let time = match crate::object_api::next_version_mod_time(goi.mod_time, OffsetDateTime::now_utc()) {
+                    Ok(time) => time,
+                    Err(err) => {
+                        del_errs[i] = Some(err);
+                        continue;
+                    }
+                };
+                vr.mod_time = Some(time);
                 vr.deleted = true;
                 vr.mark_deleted = true;
                 if versioned {
@@ -12792,10 +12838,16 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .then_some(delete_marker_purge_candidate)
             .flatten();
 
-        let mod_time = if let Some(mt) = opts.mod_time {
-            mt
-        } else {
-            OffsetDateTime::now_utc()
+        let mod_time = match opts.mod_time {
+            Some(time) => time,
+            None if opts.version_id.is_none()
+                && (opts.versioned || opts.version_suspended)
+                && !opts.replication_request
+                && !opts.data_movement =>
+            {
+                crate::object_api::next_version_mod_time(goi.mod_time, OffsetDateTime::now_utc())?
+            }
+            None => OffsetDateTime::now_utc(),
         };
 
         let find_vid = Uuid::new_v4();

@@ -5373,7 +5373,7 @@ impl SetDisks {
             let now = OffsetDateTime::now_utc();
             fi.mod_time = Some(match &predecessors {
                 Some(predecessors) => predecessors.commit_time(now)?,
-                None => now,
+                None => self.local_version_commit_time(bucket, object, opts, now).await?,
             });
         }
 
