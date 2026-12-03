@@ -139,6 +139,7 @@ pub(super) struct LoadedSource {
 
 pub(super) struct SourceStore {
     multipart_index: Arc<super::multipart_index::IndexOwner>,
+    pub missing_abort_fences: Arc<MissingAbortFenceSet>,
     pub disk_id: Uuid,
     pub physical_slot: usize,
     pub disk_ids: Vec<Uuid>,
@@ -150,6 +151,84 @@ pub(super) struct SourceStore {
     pub lease: Arc<os::NamespaceMutationLease>,
     pub owner: Option<Arc<dyn Send + Sync>>,
     pub authority: ProofVerificationContext,
+}
+
+const MISSING_ABORT_FENCE_MAX_ENTRIES: usize = 16_384;
+const MISSING_ABORT_FENCE_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Bounded in-memory absence fence recorded under `UploadEntry.lock` when a disk
+/// signs a `RootMissing` abort proof, preventing delayed `WriteMetadata(initial=true)`
+/// RPCs from creating an upload root without writing any tombstone files to disk.
+#[derive(Default)]
+pub(in crate::disk::local) struct MissingAbortFenceSet {
+    inner: parking_lot::Mutex<MissingAbortFenceMap>,
+}
+
+#[derive(Default)]
+struct MissingAbortFenceMap {
+    order: std::collections::VecDeque<(String, std::time::Instant)>,
+    entries: std::collections::HashMap<String, std::time::Instant>,
+}
+
+impl MissingAbortFenceSet {
+    fn normalize_scope(scope: &str) -> String {
+        super::multipart_staging::upload_scope_root(scope, false).to_ascii_lowercase()
+    }
+
+    fn prune_expired(map: &mut MissingAbortFenceMap, now: std::time::Instant) {
+        while let Some((_, front_ts)) = map.order.front() {
+            if now.saturating_duration_since(*front_ts) <= MISSING_ABORT_FENCE_TTL {
+                break;
+            }
+            let (expired_key, expired_ts) = map.order.pop_front().expect("front checked");
+            if map.entries.get(&expired_key) == Some(&expired_ts) {
+                map.entries.remove(&expired_key);
+            }
+        }
+    }
+
+    pub(super) fn record(&self, scope: &str) {
+        let key = Self::normalize_scope(scope);
+        if key.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut guard = self.inner.lock();
+        let map = &mut *guard;
+        Self::prune_expired(map, now);
+        map.entries.insert(key.clone(), now);
+        map.order.push_back((key, now));
+        if map.order.len() > MISSING_ABORT_FENCE_MAX_ENTRIES * 2 {
+            let entries = &map.entries;
+            map.order.retain(|(k, ts)| entries.get(k) == Some(ts));
+        }
+        while map.entries.len() > MISSING_ABORT_FENCE_MAX_ENTRIES {
+            let Some((oldest_key, oldest_ts)) = map.order.pop_front() else {
+                break;
+            };
+            if map.entries.get(&oldest_key) == Some(&oldest_ts) {
+                map.entries.remove(&oldest_key);
+            }
+        }
+    }
+
+    pub(super) fn is_fenced(&self, scope: &str) -> bool {
+        let key = Self::normalize_scope(scope);
+        if key.is_empty() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let mut map = self.inner.lock();
+        Self::prune_expired(&mut map, now);
+        match map.entries.get(&key).copied() {
+            Some(ts) if now.saturating_duration_since(ts) <= MISSING_ABORT_FENCE_TTL => true,
+            Some(_) => {
+                map.entries.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
 }
 
 /// A certificate can regain local runtime provenance only after this loader
@@ -236,6 +315,7 @@ impl LocalDisk {
         let lease = os::acquire_namespace_mutation_lease_with_owner(&logical, owner.clone()).await;
         Ok(SourceStore {
             multipart_index: self.multipart_index.clone(),
+            missing_abort_fences: self.missing_abort_fences.clone(),
             disk_id,
             physical_slot,
             disk_ids,
@@ -593,7 +673,19 @@ pub(super) fn invalidate_active_multipart_sources_under(prefix: &Path) {
 
 /// Canonical source mutations are admitted under SourceRW at the syscall,
 /// not on the earlier async caller that may have timed out.
-pub(super) fn validate_source_mutation(source: &Path, base: &Path, root: &os::PublicationRoot, initial: bool) -> Result<()> {
+pub(super) fn validate_source_mutation(
+    source: &Path,
+    base: &Path,
+    root: &os::PublicationRoot,
+    initial: bool,
+    missing_abort_fence: Option<(&MissingAbortFenceSet, &str)>,
+) -> Result<()> {
+    if initial
+        && let Some((fences, scope)) = missing_abort_fence
+        && fences.is_fenced(scope)
+    {
+        return Err(DiskError::ConditionalDeleteConflict);
+    }
     if !initial && has_active_multipart_source_head(source) {
         return Ok(());
     }

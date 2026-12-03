@@ -3827,6 +3827,12 @@ impl PublishingMultipartCapabilities {
             physical_disks[physical] = disks[logical].clone();
             physical_capabilities[physical] = capabilities[logical].take();
         }
+        let fallback_geometry = crate::disk::multipart_source::SourceGeometry {
+            data_blocks: info.erasure.data_blocks,
+            parity_blocks: info.erasure.parity_blocks,
+            block_size: info.erasure.block_size,
+            distribution: info.erasure.distribution.clone(),
+        };
         let source = source.to_owned();
         let target = (target.0.to_owned(), target.1.to_owned());
         let authority = self.authority;
@@ -3841,9 +3847,8 @@ impl PublishingMultipartCapabilities {
                 let _namespace_owner = namespace_owner.clone();
                 let _ = super::multipart_source::recover_source(
                     &physical_disks,
-                    &target.0,
-                    &target.1,
-                    &source,
+                    &fallback_geometry,
+                    (&target.0, &target.1, &source),
                     Some(physical_capabilities),
                     &authority,
                     namespace_owner,

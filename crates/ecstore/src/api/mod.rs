@@ -490,10 +490,12 @@ pub mod disk {
         MultipartIndexRpcRequest,
     };
     pub use crate::disk::multipart_source::{
-        MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartAbortCertificate, MultipartAbortProof, MultipartAbortProofKind,
-        MultipartAbortRound, MultipartSourceOperation, MultipartSourcePhase, MultipartSourceRequest, MultipartSourceResponse,
-        MultipartSourceSnapshot, PublicationIdentity, SourceGeneration, SourceGeometry, SourceLineage, capture_source_condition,
-        require_source_condition, strip_native_controls,
+        MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION, MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartAbortCertificate,
+        MultipartAbortProof, MultipartAbortProofKind, MultipartAbortRound, MultipartAbortV2Certificate, MultipartAbortV2Proof,
+        MultipartAbortV2ProofKind, MultipartSourceOperation, MultipartSourcePhase, MultipartSourceRequest,
+        MultipartSourceResponse, MultipartSourceSnapshot, MultipartSourceV2Inspection, MultipartSourceV2Operation,
+        MultipartSourceV2Request, MultipartSourceV2Response, PublicationIdentity, SourceGeneration, SourceGeometry,
+        SourceLineage, capture_source_condition, require_source_condition, strip_native_controls,
     };
     #[cfg(all(feature = "test-util", unix))]
     pub use crate::disk::os::set_local_dir_fsync_failure;
