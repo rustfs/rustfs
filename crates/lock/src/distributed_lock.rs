@@ -2464,10 +2464,16 @@ impl DistributedLock {
                             // Before a hedge starts, let the anchor arbitrate contention
                             // without acquiring partial votes at the remaining peers.
                             if awaiting_anchor {
+                                // A required replacement must remain ordered on retry.
+                                let can_bypass_anchor = self.clients.len().saturating_sub(next_client_index) >= required_quorum;
                                 return Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
                                     error,
                                     achieved: 0,
-                                    kind: LockAcquireFailureKind::AnchorContention,
+                                    kind: if can_bypass_anchor {
+                                        LockAcquireFailureKind::AnchorContention
+                                    } else {
+                                        LockAcquireFailureKind::RetryableContention
+                                    },
                                     quorum_impossible: false,
                                     attempt_timed_out: false,
                                     dispatched_vote_rpcs,
@@ -4341,6 +4347,33 @@ mod tests {
                 assert_eq!(dispatched_at.duration_since(started), Duration::from_millis(50));
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn indispensable_replacement_anchor_keeps_retries_ordered() {
+        let offline = ResponseClient::new(LockResponse::failure("Remote lock RPC failed: connection refused", Duration::ZERO))
+            .into_client();
+        let replacement = ResponseClient::new(LockResponse::failure("Lock acquisition timeout", Duration::ZERO)).into_client();
+        let other_voters = Arc::new(Mutex::new(Vec::new()));
+        let clients = vec![
+            offline,
+            replacement,
+            TimeoutRecordingClient::new(other_voters.clone()).into_client(),
+            TimeoutRecordingClient::new(other_voters.clone()).into_client(),
+        ];
+        let lock = DistributedLock::new("indispensable-anchor".to_owned(), clients, 3);
+        let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
+            .with_acquire_timeout(Duration::from_secs(1));
+
+        let failure = expect_quorum_failure(
+            lock.acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, true)
+                .await
+                .expect("contended replacement must finish the ordered round"),
+        );
+        assert_matches!(failure.kind, LockAcquireFailureKind::RetryableContention);
+        assert!(!failure.quorum_impossible);
+        assert_eq!(failure.dispatched_vote_rpcs, 2);
+        assert!(other_voters.lock().expect("record other voter calls").is_empty());
     }
 
     #[tokio::test(start_paused = true)]
