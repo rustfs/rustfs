@@ -1176,6 +1176,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sign_v4_trailer_sends_the_signed_amz_date() {
+        let mut req = request::Request::builder()
+            .method(http::Method::PUT)
+            .uri("http://examplebucket.s3.amazonaws.com/object")
+            .body(Body::empty())
+            .unwrap();
+        let headers = req.headers_mut();
+        headers.insert("host", HeaderValue::from_static("examplebucket.s3.amazonaws.com"));
+        headers.insert(
+            "x-amz-content-sha256",
+            HeaderValue::from_static(crate::constants::UNSIGNED_PAYLOAD_TRAILER),
+        );
+        let mut trailer = HeaderMap::new();
+        trailer.insert("x-amz-checksum-crc32", HeaderValue::from_static("AAAAAA=="));
+
+        let signed = try_sign_v4_trailer(req, "rustfsadmin", "rustfsadmin", "", "us-east-1", trailer).unwrap();
+
+        let amz_date = signed.headers().get("X-Amz-Date").unwrap().to_str().unwrap();
+        time::PrimitiveDateTime::parse(amz_date, format_description!("[year][month][day]T[hour][minute][second]Z"))
+            .expect("X-Amz-Date must use the SigV4 basic format");
+        let authorization = signed.headers().get(http::header::AUTHORIZATION).unwrap().to_str().unwrap();
+        let scope_date = format!("/{}/us-east-1/s3/aws4_request", &amz_date[..8]);
+        assert!(authorization.contains(&scope_date), "{authorization} must be scoped to {amz_date}");
+    }
+
     fn build_request_with_invalid_header_value(uri: &str) -> request::Request<Body> {
         let mut req = request::Request::builder()
             .method(http::Method::GET)
