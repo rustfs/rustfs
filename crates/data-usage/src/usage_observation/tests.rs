@@ -160,6 +160,7 @@ fn complete_companion_projects_only_the_admin_copy_and_keeps_measurement_times()
     assert_eq!(response.objects_total_size, 25);
     assert_eq!(response.bucket_sizes["bucket"], 25);
     assert_eq!(response.last_update, canonical.last_update);
+    assert_eq!(response.usage_snapshot_authoritative_baseline, Some(canonical.snapshot_identity()));
     assert_eq!(response.usage_snapshot_bucket_observations["bucket"].completed_at, time(40));
     assert!(response.usage_snapshot_admin_projection);
     assert!(response.usage_snapshot_partial);
@@ -260,6 +261,19 @@ fn companion_only_partial_keeps_legacy_maps_empty_until_admin_projection() {
     assert_eq!(candidate.objects_total_size, 25);
     assert!(candidate.usage_snapshot_partial);
     assert!(!candidate.usage_snapshot_complete);
+    assert_eq!(candidate.usage_snapshot_authoritative_baseline, None);
+}
+
+#[test]
+fn projection_preserves_the_root_of_an_already_anchored_observation() {
+    let mut candidate = snapshot();
+    let baseline = crate::DataUsageSnapshotIdentity {
+        scanner_cycle: Some(7),
+        ..candidate.snapshot_identity()
+    };
+    candidate.usage_snapshot_authoritative_baseline = Some(baseline);
+    assert_eq!(candidate.project_bucket_observations_for_admin(&incarnations()), 1);
+    assert_eq!(candidate.usage_snapshot_authoritative_baseline, Some(baseline));
 }
 
 #[test]

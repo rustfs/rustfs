@@ -318,6 +318,10 @@ impl DataUsageInfo {
         let Some([size, objects, versions, markers]) = totals else {
             return 0;
         };
+        // A display projection keeps the identity of the persisted root behind it.
+        if self.usage_snapshot_authoritative_baseline.is_none() && self.is_completed_usage_baseline() {
+            self.usage_snapshot_authoritative_baseline = Some(self.snapshot_identity());
+        }
         let projected = observations.len();
         self.buckets_usage.extend(observations);
         self.bucket_sizes = self
