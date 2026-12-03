@@ -97,8 +97,12 @@ jobs:
           rust-version: stable
           # Own key: rust-cache does not include the runner label.
           # rdma-build.yml owns ci-nixl-rdma; this nightly must not share it.
+          # Save only when the resolved source ref is main. github.ref is the
+          # branch that holds this workflow file, so a scheduled run with
+          # NIGHTLY_BRANCH set to something else would otherwise write that
+          # tree into nightly-rdma-nixl.
           cache-shared-key: nightly-rdma-nixl
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-save-if: ${{ needs.resolve-source.outputs.source_ref == 'main' }}
           install-build-packaging-tools: 'false'
           install-test-tools: 'false'
 
