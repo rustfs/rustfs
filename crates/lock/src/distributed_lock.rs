@@ -843,7 +843,8 @@ pub struct DistributedLock {
     order_object_writes: bool,
 }
 
-type LockAcquireTaskResult = (usize, Result<LockResponse>);
+// None means the round deadline elapsed before the voter was contacted.
+type LockAcquireTaskResult = Option<(usize, Result<LockResponse>)>;
 struct LockBatchAcquireTaskResult {
     peer_index: usize,
     key_indices: Vec<usize>,
@@ -1673,7 +1674,7 @@ impl DistributedLock {
             let entered = Instant::now();
             let remaining = quorum_deadline.saturating_duration_since(entered);
             if remaining.is_zero() {
-                return (idx, Err(LockError::timeout(request.resource.to_string(), Duration::ZERO)));
+                return None;
             }
             request.acquire_timeout = request.acquire_timeout.min(remaining);
             let response = client.acquire_lock(&request).await;
@@ -1693,7 +1694,7 @@ impl DistributedLock {
                     "Namespace peer lock acquisition completed slowly"
                 );
             }
-            (idx, response)
+            Some((idx, response))
         });
     }
 
@@ -2147,7 +2148,7 @@ impl DistributedLock {
                 let mut releases = JoinSet::new();
                 while let Some(join_result) = pending.join_next().await {
                     match join_result {
-                        Ok((idx, Ok(resp))) if resp.success => {
+                        Ok(Some((idx, Ok(resp)))) if resp.success => {
                             let lock_id = resp.lock_info.map(|info| info.id).unwrap_or_else(|| fallback_lock_id.clone());
                             let Some(client) = clients.get(idx) else {
                                 tracing::warn!("{context}: missing client for pending lock cleanup at index {}", idx);
@@ -2158,16 +2159,17 @@ impl DistributedLock {
                             // next late completion behind them.
                             releases.spawn(Self::release_entries(vec![(lock_id, client.clone())], context));
                         }
-                        Ok((idx, Ok(resp))) => {
+                        Ok(Some((idx, Ok(resp)))) => {
                             tracing::debug!(
                                 "{context}: pending lock request on client {} completed without success: {:?}",
                                 idx,
                                 resp.error
                             );
                         }
-                        Ok((idx, Err(err))) => {
+                        Ok(Some((idx, Err(err)))) => {
                             tracing::warn!("{context}: pending lock request on client {} failed: {}", idx, err);
                         }
+                        Ok(None) => {}
                         Err(err) => {
                             tracing::warn!("{context}: pending lock cleanup task join failed: {}", err);
                         }
@@ -2436,7 +2438,9 @@ impl DistributedLock {
             };
 
             match join_result {
-                Ok((idx, Ok(resp))) => {
+                // A scheduled vote can observe the deadline before the timer wakes this round.
+                Ok(None) => break,
+                Ok(Some((idx, Ok(resp)))) => {
                     if resp.success {
                         let cache_fence_stamp = resp.cache_fence_stamp;
                         let lock_id = resp
@@ -2498,7 +2502,7 @@ impl DistributedLock {
                         last_failure_kind = Some(failure_kind);
                     }
                 }
-                Ok((idx, Err(err))) => {
+                Ok(Some((idx, Err(err)))) => {
                     hard_failures += 1;
                     let failure_kind = classify_lock_error_failure(&err);
                     tracing::warn!("Failed to acquire lock on client {}: {}", idx, err);
@@ -3816,7 +3820,7 @@ mod tests {
         let mut pending = tokio::task::JoinSet::new();
         pending.spawn(async move {
             task_started.notify_one();
-            (0, acquire_client.acquire_lock(&late).await)
+            Some((0, acquire_client.acquire_lock(&late).await))
         });
         tokio::time::timeout(Duration::from_secs(1), started.notified())
             .await
@@ -4799,6 +4803,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn expired_scheduled_vote_reports_the_deadline_without_contacting_the_peer() {
+        let client = Arc::new(SequencedClient::new(Vec::new(), Arc::default()));
+        let lock = DistributedLock::new("test".to_owned(), vec![client.clone()], 1);
+        let request = LockRequest::new(ObjectKey::new("bucket", "expired-vote"), LockType::Exclusive, "owner");
+        let mut pending = tokio::task::JoinSet::new();
+        let mut dispatched_vote_rpcs = 0;
+        let remaining = Duration::from_secs(1);
+        let deadline = Instant::now() + remaining;
+        lock.spawn_lock_request(&mut pending, &request, 0, deadline, &mut dispatched_vote_rpcs);
+        tokio::time::advance(remaining).await;
+
+        assert_matches!(pending.join_next().await, Some(Ok(None)));
+        assert_eq!(client.requested_acquires.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn acquire_quorum_timeout_reports_and_releases_partial_grants() {
         let clients = (0..4)
             .map(|index| {
@@ -5356,7 +5376,7 @@ mod tests {
         let pending = runtime.block_on(async {
             let task_client = client.clone();
             let mut pending = tokio::task::JoinSet::new();
-            pending.spawn(async move { (0, task_client.acquire_lock(&request).await) });
+            pending.spawn(async move { Some((0, task_client.acquire_lock(&request).await)) });
             while client.completed_acquires.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
             }
