@@ -104,7 +104,13 @@ fn normalize_delete_object_key(key: &str) -> Cow<'_, str> {
     if !key.starts_with('/') {
         return Cow::Borrowed(key);
     }
-    let mut normalized = key.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("/");
+    let mut normalized = String::with_capacity(key.len());
+    for part in key.split('/').filter(|part| !part.is_empty()) {
+        if !normalized.is_empty() {
+            normalized.push('/');
+        }
+        normalized.push_str(part);
+    }
     if key.ends_with('/') {
         normalized.push('/');
     }
@@ -128,17 +134,23 @@ fn successful_delete_audit_objects(
 fn normalize_delete_objects_version_id(
     version_id: Option<String>,
 ) -> std::result::Result<(Option<String>, Option<Uuid>), String> {
-    let version_id = version_id.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    match version_id {
-        Some(id) => {
-            if id.eq_ignore_ascii_case("null") {
-                Ok((Some("null".to_string()), Some(Uuid::nil())))
-            } else {
-                let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-                Ok((Some(id), Some(uuid)))
-            }
-        }
-        None => Ok((None, None)),
+    let Some(raw) = version_id else {
+        return Ok((None, None));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((None, None));
+    }
+    if trimmed.eq_ignore_ascii_case("null") {
+        Ok((Some("null".to_string()), Some(Uuid::nil())))
+    } else {
+        let uuid = Uuid::parse_str(trimmed).map_err(|e| e.to_string())?;
+        let normalized = if trimmed.len() == raw.len() {
+            raw
+        } else {
+            trimmed.to_string()
+        };
+        Ok((Some(normalized), Some(uuid)))
     }
 }
 
@@ -439,6 +451,17 @@ async fn apply_delete_memory_update(bucket: &str, update: Option<DeleteMemoryUpd
         }) => record_bucket_object_delete_memory(bucket, size, removed_current_object).await,
         None => {}
     }
+}
+
+pub(super) async fn apply_managed_delete_accounting(
+    bucket: &str,
+    accounting: &crate::app::storage_api::managed::DeleteAccounting,
+) {
+    apply_delete_memory_update(
+        bucket,
+        delete_memory_update(false, false, true, accounting.size, accounting.removed_current_object),
+    )
+    .await;
 }
 
 /// `DeleteObjects` is idempotent. A raw filesystem `NotFound` can cross the
@@ -929,9 +952,9 @@ impl DefaultObjectUsecase {
 
         // Phase 3 (serial): apply outcomes in the original request order so
         // per-key success/failure reporting is unchanged.
-        let mut object_to_delete = Vec::new();
-        let mut object_to_delete_idx = Vec::new();
-        let mut object_versioning = Vec::new();
+        let mut object_to_delete = Vec::with_capacity(pre_stat_deletes.len());
+        let mut object_to_delete_idx = Vec::with_capacity(pre_stat_deletes.len());
+        let mut object_versioning = Vec::with_capacity(pre_stat_deletes.len());
         for admitted in pre_stat_deletes {
             if let Some(error) = admitted.error {
                 delete_results[admitted.idx].error = Some(project_delete_objects_pre_stat_error(
@@ -946,11 +969,17 @@ impl DefaultObjectUsecase {
             object_to_delete.push(admitted.object);
         }
         let cache_adapter = self.object_data_cache();
-        let cache_keys_before_delete = object_to_delete
-            .iter()
-            .map(|object| object.object_name.clone())
-            .collect::<Vec<_>>();
-        invalidate_object_data_cache_objects_before_mutation(&cache_adapter, &bucket, cache_keys_before_delete.iter()).await;
+        fn object_to_delete_name(object: &ObjectToDelete) -> &String {
+            &object.object_name
+        }
+        invalidate_object_data_cache_objects_before_mutation(
+            &cache_adapter,
+            &bucket,
+            object_to_delete
+                .iter()
+                .map(object_to_delete_name as for<'a> fn(&'a ObjectToDelete) -> &'a String),
+        )
+        .await;
 
         let mut storage_delete_opts = ObjectOptions {
             versioned: version_cfg.enabled(),
@@ -1004,28 +1033,28 @@ impl DefaultObjectUsecase {
             return result;
         }
 
-        let mut committed_actions = HashSet::new();
-        for (i, err) in errs.iter().enumerate() {
+        debug_assert_eq!(dobjs.len(), errs.len());
+        let mut committed_actions = HashSet::with_capacity(errs.len());
+        for (i, (dobj, err)) in dobjs.into_iter().zip(errs.iter()).enumerate() {
             let didx = object_to_delete_idx[i];
 
             match reduce_delete_objects_result(
                 &object_to_delete[i],
-                &dobjs[i],
+                &dobj,
                 err.as_ref(),
                 delete_results[didx].synthetic_version_id,
             ) {
-                Ok(deleted_object) => {
+                Ok(_) => {
                     let (versioned, version_suspended) = object_versioning[i];
-                    delete_results[didx].delete_object = Some(deleted_object.clone());
+                    let committed_delete_marker = dobj.delete_marker;
+                    let action_identity = delete_objects_action_identity(&dobj, delete_results[didx].requested_version_id);
+                    delete_results[didx].delete_object = Some(dobj);
                     delete_results[didx].version_suspended = version_suspended;
-                    if !committed_actions
-                        .insert(delete_objects_action_identity(deleted_object, delete_results[didx].requested_version_id))
-                    {
+                    if !committed_actions.insert(action_identity) {
                         continue;
                     }
                     delete_results[didx].emit_side_effects = true;
                     let creates_delete_marker = object_to_delete[i].version_id.is_none() && versioned && !version_suspended;
-                    let committed_delete_marker = dobjs[i].delete_marker;
                     let delete_accounting = accounting.get(i).and_then(Option::as_ref);
                     // `requested_version_id` distinguishes marker creation
                     // (no version in the request) from marker removal by
@@ -1125,9 +1154,10 @@ impl DefaultObjectUsecase {
             let _ = replication_task.await;
         }
 
-        let req_headers = envelope.headers().clone();
         let notify = current_notify_interface_for_context(self.context.as_deref());
-        let req_params = rustfs_targets::extract_params_header(&req_headers);
+        let req_params = rustfs_targets::extract_params_header(envelope.headers());
+        let req_host = get_request_host(envelope.headers());
+        let req_user_agent = get_request_user_agent(envelope.headers());
         let resp_elements = build_owned_event_resp_elements(&HeaderMap::new(), &request_context.request_id);
         let deleted_any = delete_results.iter().any(|result| result.delete_object.is_some());
         let delete_producers = delete_results
@@ -1183,8 +1213,8 @@ impl DefaultObjectUsecase {
                     .version_id(version_id.unwrap_or_default())
                     .req_params(req_params.clone())
                     .resp_elements(resp_elements.clone())
-                    .host(get_request_host(&req_headers))
-                    .user_agent(get_request_user_agent(&req_headers))
+                    .host(req_host.clone())
+                    .user_agent(req_user_agent.clone())
                     .build();
 
                     #[cfg(test)]
@@ -1638,23 +1668,25 @@ impl DefaultObjectUsecase {
         let version_id = obj_info.version_id;
         let response_version_id = delete_response_version_id(version_id, synthetic_version_id);
 
-        let output = gateway_dto::DeleteObjectOutput {
-            delete_marker: Some(delete_marker),
-            version_id: response_version_id.clone(),
-            ..Default::default()
-        };
-
         // `DeleteMarkerCreated` is a creation event; a delete marker removed
         // by an explicit version id is a plain versioned delete (issue #6745).
         let event_name = delete_event_name_for_marker(delete_marker && version_id_clone.is_none());
 
         helper = helper.event_name(event_name);
-        helper = helper
-            .object(ObjectInfo {
-                version_id: version_id.filter(|_| !synthetic_version_id),
-                ..obj_info
-            })
-            .version_id(response_version_id.unwrap_or_default());
+        if helper.wants_object_info() {
+            helper = helper
+                .object(ObjectInfo {
+                    version_id: version_id.filter(|_| !synthetic_version_id),
+                    ..obj_info
+                })
+                .version_id(response_version_id.clone().unwrap_or_default());
+        }
+
+        let output = gateway_dto::DeleteObjectOutput {
+            delete_marker: Some(delete_marker),
+            version_id: response_version_id,
+            ..Default::default()
+        };
 
         let result = Ok(output);
         // Record write operation for capacity management (inline to avoid per-request tokio::spawn overhead)

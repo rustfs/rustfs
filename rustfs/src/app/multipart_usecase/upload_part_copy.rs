@@ -60,7 +60,7 @@ fn normalize_copy_source_version_id(version_id: Option<&str>) -> S3Result<Option
         Some(v) => {
             let trimmed = v.trim();
             if trimmed.eq_ignore_ascii_case("null") {
-                Ok(Some(Uuid::nil().to_string()))
+                Ok(Some("00000000-0000-0000-0000-000000000000".to_owned()))
             } else if Uuid::parse_str(trimmed).is_ok() {
                 Ok(Some(trimmed.to_string()))
             } else {
@@ -129,6 +129,25 @@ impl DefaultMultipartUsecase {
         envelope: RequestEnvelope,
         input: UploadPartCopyWriteInput,
     ) -> S3Result<UploadPartCopyWriteOutput> {
+        self.upload_part_copy_body_boxed(envelope, input).await
+    }
+
+    // Construct the storage future outside the instrumented poll frame. The
+    // bucket fence can open an object reader on the same worker stack.
+    #[inline(never)]
+    fn upload_part_copy_body_boxed(
+        &self,
+        envelope: RequestEnvelope,
+        input: UploadPartCopyWriteInput,
+    ) -> impl std::future::Future<Output = S3Result<UploadPartCopyWriteOutput>> + Send + '_ {
+        Box::pin(self.execute_upload_part_copy_body(envelope, input))
+    }
+
+    async fn execute_upload_part_copy_body(
+        &self,
+        envelope: RequestEnvelope,
+        input: UploadPartCopyWriteInput,
+    ) -> S3Result<UploadPartCopyWriteOutput> {
         reject_presigned_multipart_max_total_object_size_for_other_operation(
             envelope.headers(),
             envelope.uri().query(),
@@ -143,10 +162,10 @@ impl DefaultMultipartUsecase {
         let source_bucket = match &input.copy_source {
             CopySourceValue::AccessPoint { .. } => return Err(s3_error!(NotImplemented)),
             CopySourceValue::Outpost { .. } => return Err(s3_error!(NotImplemented)),
-            CopySourceValue::Bucket { bucket, .. } => bucket.to_string(),
+            CopySourceValue::Bucket { bucket, .. } => bucket.as_str(),
         };
         let mut source_generation_opts = ObjectOptions::default();
-        apply_copy_source_bucket_generation_guard(&envelope, &source_bucket, &mut source_generation_opts)?;
+        apply_copy_source_bucket_generation_guard(&envelope, source_bucket, &mut source_generation_opts)?;
         let expected_source_incarnation_id = source_generation_opts.expected_bucket_incarnation_id;
         let (bucket, key) = input.target.resource();
         let (bucket, key) = (bucket.to_owned(), key.to_owned());
@@ -160,7 +179,7 @@ impl DefaultMultipartUsecase {
             part_number,
             copy_source_if_match,
             copy_source_if_none_match,
-            copy_source_dates,
+            mut copy_source_dates,
             sse_customer_algorithm,
             sse_customer_key,
             sse_customer_key_md5,
@@ -183,11 +202,16 @@ impl DefaultMultipartUsecase {
         let src_version_id = normalize_copy_source_version_id(raw_src_version_id.as_deref())?;
         validate_upload_part_copy_source_key(&src_key)?;
 
-        let rs = if let Some(range_str) = copy_source_range {
-            Some(parse_copy_source_range(&range_str)?)
-        } else {
-            None
+        let headers = envelope.headers();
+        let copy_source_if_match = CopySourceCondition::with_header(copy_source_if_match, headers, "x-amz-copy-source-if-match")?;
+        let copy_source_if_none_match =
+            CopySourceCondition::with_header(copy_source_if_none_match, headers, "x-amz-copy-source-if-none-match")?;
+        copy_source_dates.merge_headers(headers)?;
+        let copy_source_range = match copy_source_range {
+            Some(range) => Some(range),
+            None => crate::app::object::shared::optional_header_string(headers, "x-amz-copy-source-range")?,
         };
+        let rs = copy_source_range.as_deref().map(parse_copy_source_range).transpose()?;
 
         let part_id = parse_upload_part_number(part_number)?;
 
@@ -202,15 +226,14 @@ impl DefaultMultipartUsecase {
             current_source_incarnation_id,
             destination_bucket_lifecycle_guard_storage,
             current_destination_incarnation_id,
-        ) = store
-            .acquire_copy_bucket_incarnation_fences(
-                &src_bucket,
-                expected_source_incarnation_id,
-                &bucket,
-                expected_destination_incarnation_id,
-            )
-            .await
-            .map_err(ApiError::from)?;
+        ) = Box::pin(store.acquire_copy_bucket_incarnation_fences(
+            &src_bucket,
+            expected_source_incarnation_id,
+            &bucket,
+            expected_destination_incarnation_id,
+        ))
+        .await
+        .map_err(ApiError::from)?;
         let destination_bucket_lifecycle_guard = destination_bucket_lifecycle_guard_storage
             .as_ref()
             .unwrap_or(&source_bucket_lifecycle_guard);
@@ -278,10 +301,8 @@ impl DefaultMultipartUsecase {
 
         let src_versioned = BucketVersioningSys::prefix_enabled(&src_bucket, &src_key).await;
         let src_version_suspended = BucketVersioningSys::prefix_suspended(&src_bucket, &src_key).await;
-        let mut src_opts = copy_src_opts(&src_bucket, &src_key, envelope.headers()).map_err(ApiError::from)?;
-        src_opts.version_id = src_version_id.clone();
-        src_opts.versioned = src_versioned;
-        src_opts.version_suspended = src_version_suspended;
+        // Validate copy-source headers for side effects before constructing get_opts.
+        let _ = copy_src_opts(&src_bucket, &src_key, envelope.headers()).map_err(ApiError::from)?;
 
         let h = build_ssec_read_headers(
             copy_source_sse_customer_algorithm.as_ref(),
@@ -289,9 +310,9 @@ impl DefaultMultipartUsecase {
             copy_source_sse_customer_key_md5.as_ref(),
         );
         let get_opts = ObjectOptions {
-            version_id: src_opts.version_id.clone(),
-            versioned: src_opts.versioned,
-            version_suspended: src_opts.version_suspended,
+            version_id: src_version_id,
+            versioned: src_versioned,
+            version_suspended: src_version_suspended,
             expected_bucket_incarnation_id: Some(current_source_incarnation_id),
             ..Default::default()
         };
@@ -306,14 +327,13 @@ impl DefaultMultipartUsecase {
             .into());
         }
 
-        let prepared_source = store
-            .prepare_get_object_reader(&src_bucket, &src_key, rs.clone(), h, &get_opts)
+        let prepared_source = Box::pin(store.prepare_get_object_reader(&src_bucket, &src_key, rs.clone(), h, &get_opts))
             .await
             .map_err(map_get_object_reader_error)?;
 
         let src_info = prepared_source.object_info();
         if src_info.delete_marker {
-            let error = if src_opts.version_id.is_none() {
+            let error = if get_opts.version_id.is_none() {
                 StorageError::ObjectNotFound(src_bucket.clone(), src_key.clone())
             } else {
                 StorageError::MethodNotAllowed
@@ -327,10 +347,18 @@ impl DefaultMultipartUsecase {
 
         let resolved_src_version_id = format_copy_source_version_id(src_info.version_id, src_versioned, src_version_suspended);
 
+        // A source condition is compared with the ETag a read of the source
+        // answers with, the only one a client has seen for it. Resolving it
+        // can cost a key unwrap, so a request that names no ETag skips it.
+        let src_answered_etag = if copy_source_if_match.is_some() || copy_source_if_none_match.is_some() {
+            crate::storage::sse::read_response_etag(&src_bucket, &src_key, &src_info.user_defined, src_info.etag.as_deref()).await
+        } else {
+            None
+        };
         if !copy_source_dates.permits_copy(
             copy_source_if_match.as_ref(),
             copy_source_if_none_match.as_ref(),
-            src_info.etag.as_deref(),
+            src_answered_etag.as_deref().or(src_info.etag.as_deref()),
             src_info.mod_time,
         ) {
             return Err(s3_error!(PreconditionFailed));
@@ -372,10 +400,8 @@ impl DefaultMultipartUsecase {
                 ));
             }
         };
-        let (src_reader, _source_cancellation) = prepared_source
-            .into_reader_for_copy()
-            .await
-            .map_err(map_get_object_reader_error)?;
+        let (src_reader, _source_cancellation) =
+            crate::app::object::open_prepared_copy_reader(move || prepared_source.into_reader_for_copy()).await?;
         let src_stream = src_reader.stream;
 
         let is_disk_compressed =
@@ -404,15 +430,15 @@ impl DefaultMultipartUsecase {
                 .map(|s| s.to_string()),
             _ => None,
         };
-        let (requested_sse, requested_kms_key_id, dst_user_defined) = if has_ssec {
-            let ssec_material = sse_decryption(DecryptionRequest {
+        let (requested_sse, requested_kms_key_id) = if has_ssec {
+            let ssec_material = Box::pin(sse_decryption(DecryptionRequest {
                 bucket: &bucket,
                 key: &key,
                 metadata: &mp_info.user_defined,
                 sse_customer_key: sse_customer_key.as_ref(),
                 sse_customer_key_md5: sse_customer_key_md5.as_ref(),
                 principal: None,
-            })
+            }))
             .await?
             .ok_or_else(|| ApiError::from(StorageError::other("Missing SSE-C session material")))?;
             let ssec_write = match ssec_material.key_kind {
@@ -423,18 +449,18 @@ impl DefaultMultipartUsecase {
             };
             write_plan = write_plan.with_encryption(ssec_write);
             // An SSE-C part answers with its customer-key headers only.
-            (None, None, mp_info.user_defined.clone())
+            (None, None)
         } else if let Some(server_side_encryption) = server_side_encryption {
             // Reuse the destination envelope after authorizing this caller against
             // its pinned key above. The source read is separately authorized.
-            let managed_material = sse_decryption(DecryptionRequest {
+            let managed_material = Box::pin(sse_decryption(DecryptionRequest {
                 bucket: &bucket,
                 key: &key,
                 metadata: &mp_info.user_defined,
                 sse_customer_key: None,
                 sse_customer_key_md5: None,
                 principal: None,
-            })
+            }))
             .await?
             .ok_or_else(|| ApiError::from(StorageError::other("Missing managed SSE session material")))?;
             let managed_write = match managed_material.key_kind {
@@ -444,9 +470,9 @@ impl DefaultMultipartUsecase {
                 }
             };
             write_plan = write_plan.with_encryption(managed_write);
-            (Some(server_side_encryption), ssekms_key_id, mp_info.user_defined.clone())
+            (Some(server_side_encryption), ssekms_key_id)
         } else {
-            (None, None, mp_info.user_defined.clone())
+            (None, None)
         };
 
         reader = write_plan.apply(reader, actual_size).map_err(ApiError::from)?;
@@ -475,15 +501,20 @@ impl DefaultMultipartUsecase {
 
         let mut reader = PutObjReader::new(reader);
 
-        dst_opts.user_defined = dst_user_defined;
+        dst_opts.user_defined = mp_info.user_defined;
 
-        let part_info = store
-            .put_object_part(&bucket, &key, &upload_id, part_id, &mut reader, &dst_opts)
+        let part_info = Box::pin(store.put_object_part(&bucket, &key, &upload_id, part_id, &mut reader, &dst_opts))
             .await
             .map_err(ApiError::from)?;
 
-        let copy_checksums = reader.as_hash_reader().content_crc();
-        let checksum_value = |checksum_type: rustfs_rio::ChecksumType| copy_checksums.get(&checksum_type.to_string()).cloned();
+        let mut copy_checksums = reader.as_hash_reader().content_crc();
+        let mut take_checksum = |algorithm_name: &str| {
+            if copy_checksums.is_empty() {
+                None
+            } else {
+                copy_checksums.remove(algorithm_name)
+            }
+        };
 
         Ok(UploadPartCopyWriteOutput {
             e_tag: part_info.etag,
@@ -493,11 +524,11 @@ impl DefaultMultipartUsecase {
             ssekms_key_id: requested_kms_key_id,
             sse_customer_algorithm,
             sse_customer_key_md5,
-            checksum_crc32: checksum_value(rustfs_rio::ChecksumType::CRC32),
-            checksum_crc32c: checksum_value(rustfs_rio::ChecksumType::CRC32C),
-            checksum_sha1: checksum_value(rustfs_rio::ChecksumType::SHA1),
-            checksum_sha256: checksum_value(rustfs_rio::ChecksumType::SHA256),
-            checksum_crc64nvme: checksum_value(rustfs_rio::ChecksumType::CRC64_NVME),
+            checksum_crc32: take_checksum("CRC32"),
+            checksum_crc32c: take_checksum("CRC32C"),
+            checksum_sha1: take_checksum("SHA1"),
+            checksum_sha256: take_checksum("SHA256"),
+            checksum_crc64nvme: take_checksum("CRC64NVME"),
         })
     }
 }

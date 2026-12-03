@@ -140,7 +140,7 @@ impl Served for dto::SelectObjectContent {
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
         let input = crate::app::select_request::select_input_from_gateway(request.into_input());
         let answered = DefaultObjectUsecase::with_context(context)
-            .execute_select_object_content_owned(envelope, input)
+            .execute_select_object_content(envelope, input)
             .await?;
         Ok(resp::<Self>(answered))
     }

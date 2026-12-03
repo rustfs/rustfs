@@ -17,7 +17,7 @@
 
 use super::{
     OpRow, Served,
-    object_write::{request_version_id, retain_until},
+    object_write::{request_version_id, retain_until_with_offset},
     row,
 };
 use crate::app::RequestEnvelope;
@@ -152,6 +152,14 @@ fn list_parts_output(page: ListPartsInfo) -> S3Result<dto::ListPartsOutput> {
             .user_defined
             .keys()
             .any(|key| rustfs_utils::http::is_object_encryption_marker(key));
+    // The upload's checksum contract, recorded at CreateMultipartUpload, is echoed here so a
+    // client resuming from ListParts sees the same algorithm and type.
+    let checksum_algorithm = (!page.checksum_algorithm.is_empty())
+        .then_some(page.checksum_algorithm)
+        .map(dto::ChecksumAlgorithm::custom);
+    let checksum_type = (!page.checksum_type.is_empty())
+        .then_some(page.checksum_type)
+        .map(dto::ChecksumType::custom);
     let parts = page
         .parts
         .into_iter()
@@ -168,12 +176,23 @@ fn list_parts_output(page: ListPartsInfo) -> S3Result<dto::ListPartsOutput> {
                 i64::try_from(part.size)
                     .map_err(|_| s3_error!(InternalError, "a stored part size is outside the ListParts response range"))?
             };
+            let checksums = part.checksums.unwrap_or_default();
+            let checksum = |algorithm: &str| checksums.get(algorithm).cloned();
             Ok(dto::Part {
                 e_tag: dto_values::stored_etag(tag),
                 last_modified: part.last_mod.map(dto_values::timestamp),
                 part_number,
                 size,
-                ..Default::default()
+                checksum_crc32: checksum("CRC32"),
+                checksum_crc32c: checksum("CRC32C"),
+                checksum_crc64nvme: checksum("CRC64NVME"),
+                checksum_sha1: checksum("SHA1"),
+                checksum_sha256: checksum("SHA256"),
+                checksum_sha512: checksum("SHA512"),
+                checksum_md5: checksum("MD5"),
+                checksum_xxhash3: checksum("XXHASH3"),
+                checksum_xxhash64: checksum("XXHASH64"),
+                checksum_xxhash128: checksum("XXHASH128"),
             })
         })
         .collect::<S3Result<_>>()?;
@@ -192,6 +211,8 @@ fn list_parts_output(page: ListPartsInfo) -> S3Result<dto::ListPartsOutput> {
         storage_class: Some(dto::StorageClass::custom(
             effective_class(Some(page.storage_class.as_str()), None).to_owned(),
         )),
+        checksum_algorithm,
+        checksum_type,
         ..Default::default()
     })
 }
@@ -207,7 +228,10 @@ impl Served for dto::CreateMultipartUpload {
             bucket: input.bucket.as_str(),
             key: input.key.as_str(),
             query_version: version.as_deref(),
-            retain_until: retain_until(input.object_lock_retain_until_date.as_ref())?,
+            retain_until: retain_until_with_offset(
+                input.object_lock_retain_until_date.as_ref(),
+                request.context().object_lock_retain_until_offset_seconds(),
+            )?,
             legal_hold_present: input.object_lock_legal_hold_status.is_some(),
             retention_present: input.object_lock_mode.is_some() || input.object_lock_retain_until_date.is_some(),
         };
@@ -216,6 +240,7 @@ impl Served for dto::CreateMultipartUpload {
 
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
         let version = request_version_id(&envelope);
+        let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
         let input = request.into_input();
         let fields = CreateMultipartUploadFields {
             bucket: input.bucket.as_str().to_owned(),
@@ -230,7 +255,10 @@ impl Served for dto::CreateMultipartUpload {
             ssekms_key_id: input.ssekms_key_id,
             object_lock_legal_hold_status: input.object_lock_legal_hold_status.map(|value| value.as_str().to_owned()),
             object_lock_mode: input.object_lock_mode.map(|value| value.as_str().to_owned()),
-            object_lock_retain_until_date: retain_until(input.object_lock_retain_until_date.as_ref())?,
+            object_lock_retain_until_date: retain_until_with_offset(
+                input.object_lock_retain_until_date.as_ref(),
+                retain_until_offset,
+            )?,
         };
         let output = DefaultMultipartUsecase::with_context(context)
             .execute_create_multipart_upload(envelope, fields, version)

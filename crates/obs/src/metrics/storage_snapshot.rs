@@ -17,7 +17,8 @@
 use super::report::{PrometheusMetric, counter_value_from_f64};
 use super::schema::MetricType;
 use opentelemetry::{KeyValue, metrics::Meter};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,9 +42,15 @@ struct Point {
     attributes: Vec<KeyValue>,
 }
 
+struct Series {
+    metric_type: MetricType,
+    help: Cow<'static, str>,
+    points: Vec<Point>,
+}
+
 #[derive(Default)]
 struct Snapshot {
-    points: HashMap<String, Vec<Point>>,
+    series: HashMap<Cow<'static, str>, Series>,
     collected_at: Option<Instant>,
     timestamp_seconds: f64,
     remaining_age: Duration,
@@ -60,7 +67,10 @@ pub(crate) struct StorageSnapshotMetrics {
 
 impl StorageSnapshotMetrics {
     pub(crate) fn new(meter: Meter, scope: &'static str, observer: String, max_age: Duration) -> Self {
-        let labels = vec![KeyValue::new(COLLECTION_SCOPE, scope), KeyValue::new(OBSERVER, observer)];
+        let labels = vec![
+            KeyValue::new(COLLECTION_SCOPE, scope),
+            KeyValue::new(OBSERVER, Arc::<str>::from(observer)),
+        ];
         Self::new_with_labels(meter, labels, max_age, true)
     }
 
@@ -109,6 +119,14 @@ impl StorageSnapshotMetrics {
         }
     }
 
+    pub(crate) fn collection_deadline(&self, started: Instant) -> Option<tokio::time::Instant> {
+        started.checked_add(self.max_age).map(tokio::time::Instant::from_std)
+    }
+
+    pub(crate) fn collection_expired(&self, started: Instant) -> bool {
+        started.elapsed() >= self.max_age
+    }
+
     #[cfg(test)]
     fn replace(&mut self, metrics: Vec<PrometheusMetric>) -> Result<(), SnapshotError> {
         self.replace_collected(metrics, Instant::now())
@@ -119,56 +137,66 @@ impl StorageSnapshotMetrics {
         metrics: Vec<PrometheusMetric>,
         collection_started: Instant,
     ) -> Result<(), SnapshotError> {
-        // Validate the entire update before changing membership or publishing any values.
-        let mut types = self.instruments.clone();
-        for metric in &metrics {
-            match metric.metric_type {
-                MetricType::Gauge if metric.value.is_finite() => (),
-                MetricType::Counter if counter_value_from_f64(metric.value).is_some() => (),
+        let mut series: HashMap<_, Series> = HashMap::new();
+        for metric in metrics {
+            let counter = match metric.metric_type {
+                MetricType::Gauge if metric.value.is_finite() => None,
+                MetricType::Counter => Some(counter_value_from_f64(metric.value).ok_or(SnapshotError::InvalidValue)?),
                 _ => return Err(SnapshotError::InvalidValue),
-            }
-            if types
-                .insert(metric.name.to_string(), metric.metric_type)
-                .is_some_and(|kind| kind != metric.metric_type)
-            {
-                return Err(SnapshotError::ChangedType);
-            }
+            };
+            let group = match series.entry(metric.name) {
+                Entry::Occupied(entry) if entry.get().metric_type == metric.metric_type => entry.into_mut(),
+                Entry::Occupied(_) => return Err(SnapshotError::ChangedType),
+                Entry::Vacant(entry) => {
+                    if self
+                        .instruments
+                        .get(entry.key().as_ref())
+                        .is_some_and(|kind| *kind != metric.metric_type)
+                    {
+                        return Err(SnapshotError::ChangedType);
+                    }
+                    entry.insert(Series {
+                        metric_type: metric.metric_type,
+                        help: metric.help,
+                        points: Vec::new(),
+                    })
+                }
+            };
+
+            let mut attributes = Vec::with_capacity(self.labels.len() + metric.labels.len());
+            attributes.extend_from_slice(&self.labels);
+            attributes.extend(metric.labels.into_iter().map(|(key, value)| KeyValue::new(key, value)));
+            group.points.push(Point {
+                value: metric.value,
+                counter,
+                attributes,
+            });
         }
 
-        let mut points: HashMap<String, Vec<Point>> = HashMap::new();
-        for metric in metrics {
-            let name = metric.name.to_string();
-            if !self.instruments.contains_key(&name) {
-                self.register(&name, metric.metric_type, metric.help.as_ref())?;
-                self.instruments.insert(name.clone(), metric.metric_type);
+        // No SDK registration or published state changes until the batch is valid.
+        for (name, group) in &series {
+            if !self.instruments.contains_key(name.as_ref()) {
+                self.register(name, group.metric_type, &group.help)?;
+                self.instruments.insert(name.to_string(), group.metric_type);
             }
-            let mut attributes = self.labels.clone();
-            attributes.extend(
-                metric
-                    .labels
-                    .iter()
-                    .map(|(key, value)| KeyValue::new(*key, value.to_string())),
-            );
-            let point = Point {
-                value: metric.value,
-                counter: (metric.metric_type == MetricType::Counter)
-                    .then(|| counter_value_from_f64(metric.value))
-                    .flatten(),
-                attributes,
-            };
-            points.entry(name).or_default().push(point);
         }
         let timestamp_seconds = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-        let mut snapshot = self.snapshot.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *snapshot = Snapshot {
-            points,
-            collected_at: Some(collection_started),
-            timestamp_seconds,
-            // The publication timestamp withdraws cached fields from the previous
-            // snapshot. Deduct collection time separately so a slow RPC or usage
-            // read cannot make an old observation fresh merely by completing.
-            remaining_age: self.max_age.saturating_sub(collection_started.elapsed()),
+        let retired = {
+            let mut snapshot = self.snapshot.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::replace(
+                &mut *snapshot,
+                Snapshot {
+                    series,
+                    collected_at: Some(collection_started),
+                    timestamp_seconds,
+                    // The timestamp withdraws cached fields from the previous
+                    // snapshot. A slow collection consumes its validity budget.
+                    remaining_age: self.max_age.saturating_sub(collection_started.elapsed()),
+                },
+            )
         };
+        // Destroying a high-cardinality snapshot must not block export readers.
+        drop(retired);
         Ok(())
     }
 
@@ -187,8 +215,8 @@ impl StorageSnapshotMetrics {
                         if snapshot.collected_at.is_none_or(|when| when.elapsed() > max_age) {
                             return;
                         }
-                        if let Some(points) = snapshot.points.get(&name_owned) {
-                            for point in points {
+                        if let Some(group) = snapshot.series.get(name_owned.as_str()) {
+                            for point in &group.points {
                                 if let Some(value) = point.counter {
                                     observer.observe(value, &point.attributes);
                                 }
@@ -207,8 +235,8 @@ impl StorageSnapshotMetrics {
                         if snapshot.collected_at.is_none_or(|when| when.elapsed() > max_age) {
                             return;
                         }
-                        if let Some(points) = snapshot.points.get(&name_owned) {
-                            for point in points {
+                        if let Some(group) = snapshot.series.get(name_owned.as_str()) {
+                            for point in &group.points {
                                 observer.observe(point.value, &point.attributes);
                             }
                         }
@@ -322,6 +350,54 @@ mod tests {
         exporter.0.lock().unwrap().clear();
         provider.force_flush().unwrap();
         exporter.0.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn rejected_snapshot_does_not_register_new_metrics_or_replace_active_values() {
+        let (provider, exporter, mut snapshot) = setup();
+        snapshot
+            .replace(vec![drive("test_existing", MetricType::Gauge, "drive-a", 7.0)])
+            .expect("publish baseline gauge");
+
+        assert!(matches!(
+            snapshot.replace(vec![
+                drive("test_new", MetricType::Gauge, "drive-a", 8.0),
+                drive("test_existing", MetricType::Counter, "drive-a", 9.0),
+            ]),
+            Err(SnapshotError::ChangedType)
+        ));
+        assert!(matches!(
+            snapshot.replace(vec![
+                drive("test_new", MetricType::Gauge, "drive-a", 8.0),
+                drive("test_new", MetricType::Counter, "drive-b", 9.0),
+            ]),
+            Err(SnapshotError::ChangedType)
+        ));
+        assert!(matches!(
+            snapshot.replace(vec![
+                drive("test_new", MetricType::Gauge, "drive-a", 8.0),
+                drive("test_bad_counter", MetricType::Counter, "drive-a", -1.0),
+            ]),
+            Err(SnapshotError::InvalidValue)
+        ));
+        assert_eq!(snapshot.instruments.len(), 1);
+        let points = flush(&provider, &exporter);
+        assert!(points.iter().any(|point| point.name == "test_existing" && point.value == 7.0));
+        assert!(
+            !points
+                .iter()
+                .any(|point| point.name == "test_new" || point.name == "test_bad_counter")
+        );
+
+        snapshot
+            .replace(vec![drive("test_new", MetricType::Counter, "drive-a", 9.0)])
+            .expect("rejecting a gauge does not reserve its instrument type");
+        assert!(
+            flush(&provider, &exporter)
+                .iter()
+                .any(|point| point.name == "test_new" && point.value == 9.0)
+        );
+        provider.shutdown().expect("shutdown test provider");
     }
 
     #[test]
@@ -472,6 +548,187 @@ mod tests {
     }
 
     #[test]
+    fn actual_sdk_exports_tier_inventory_and_transitions_without_fabricating_zeros() {
+        use crate::metrics::collectors::{
+            TierInventoryEntry, TierTransitionLast24hEntry, TierUsageSnapshot, collect_tier_usage_metrics,
+        };
+
+        let (provider, exporter, mut snapshot) = setup_unscoped();
+
+        let extract_tier_points = |points: &[ExportedPoint], metric_name: &str| {
+            let mut entries = points
+                .iter()
+                .filter(|point| point.name == metric_name)
+                .map(|point| {
+                    let tier = point
+                        .attributes
+                        .iter()
+                        .find(|attr| attr.key.as_str() == "tier")
+                        .expect("tier metric must carry tier attribute")
+                        .value
+                        .to_string();
+                    let tier_type = point
+                        .attributes
+                        .iter()
+                        .find(|attr| attr.key.as_str() == "tier_type")
+                        .expect("tier metric must carry tier_type attribute")
+                        .value
+                        .to_string();
+                    (tier, tier_type, point.value)
+                })
+                .collect::<Vec<_>>();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+
+        // 1. Accounted snapshot with two configured remote tiers.
+        let initial = TierUsageSnapshot {
+            inventory_accounted: true,
+            inventory: vec![
+                TierInventoryEntry {
+                    tier: "ARCHIVE".into(),
+                    tier_type: "s3".into(),
+                    total_bytes: 8192,
+                    objects_count: 4,
+                    versions_count: 6,
+                },
+                TierInventoryEntry {
+                    tier: "COLD".into(),
+                    tier_type: "rustfs".into(),
+                    total_bytes: 4096,
+                    objects_count: 2,
+                    versions_count: 3,
+                },
+            ],
+            transitions_last24h: vec![
+                TierTransitionLast24hEntry {
+                    tier: "ARCHIVE".into(),
+                    tier_type: "s3".into(),
+                    total_bytes: 2048,
+                    objects_count: 1,
+                },
+                TierTransitionLast24hEntry {
+                    tier: "COLD".into(),
+                    tier_type: "rustfs".into(),
+                    total_bytes: 0,
+                    objects_count: 0,
+                },
+            ],
+        };
+        snapshot
+            .replace(collect_tier_usage_metrics(&initial))
+            .expect("publish initial tier snapshot");
+        let points = flush(&provider, &exporter);
+        assert_eq!(
+            points
+                .iter()
+                .find(|point| point.name == "rustfs_tier_inventory_accounted")
+                .expect("accounted gauge must be exported")
+                .value,
+            1.0
+        );
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_inventory_bytes"),
+            vec![
+                ("ARCHIVE".into(), "s3".into(), 8192.0),
+                ("COLD".into(), "rustfs".into(), 4096.0),
+            ]
+        );
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_inventory_objects_count"),
+            vec![("ARCHIVE".into(), "s3".into(), 4.0), ("COLD".into(), "rustfs".into(), 2.0),]
+        );
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_inventory_versions_count"),
+            vec![("ARCHIVE".into(), "s3".into(), 6.0), ("COLD".into(), "rustfs".into(), 3.0),]
+        );
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_transitions_last24h_bytes"),
+            vec![("ARCHIVE".into(), "s3".into(), 2048.0), ("COLD".into(), "rustfs".into(), 0.0),]
+        );
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_transitions_last24h_objects_count"),
+            vec![("ARCHIVE".into(), "s3".into(), 1.0), ("COLD".into(), "rustfs".into(), 0.0),]
+        );
+
+        // 2. Removing COLD and decreasing ARCHIVE inventory stops exporting COLD immediately.
+        let decreased = TierUsageSnapshot {
+            inventory_accounted: true,
+            inventory: vec![TierInventoryEntry {
+                tier: "ARCHIVE".into(),
+                tier_type: "s3".into(),
+                total_bytes: 1024,
+                objects_count: 1,
+                versions_count: 1,
+            }],
+            transitions_last24h: vec![TierTransitionLast24hEntry {
+                tier: "ARCHIVE".into(),
+                tier_type: "s3".into(),
+                total_bytes: 1024,
+                objects_count: 1,
+            }],
+        };
+        snapshot
+            .replace(collect_tier_usage_metrics(&decreased))
+            .expect("publish decreased tier snapshot");
+        let points = flush(&provider, &exporter);
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_inventory_bytes"),
+            vec![("ARCHIVE".into(), "s3".into(), 1024.0)]
+        );
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_transitions_last24h_bytes"),
+            vec![("ARCHIVE".into(), "s3".into(), 1024.0)]
+        );
+
+        // 3. Becoming unaccounted flips accounted to 0 and withdraws inventory gauges without emitting zeros.
+        let unaccounted = TierUsageSnapshot {
+            inventory_accounted: false,
+            inventory: Vec::new(),
+            transitions_last24h: vec![TierTransitionLast24hEntry {
+                tier: "ARCHIVE".into(),
+                tier_type: "s3".into(),
+                total_bytes: 512,
+                objects_count: 1,
+            }],
+        };
+        snapshot
+            .replace(collect_tier_usage_metrics(&unaccounted))
+            .expect("publish unaccounted tier snapshot");
+        let points = flush(&provider, &exporter);
+        assert_eq!(
+            points
+                .iter()
+                .find(|point| point.name == "rustfs_tier_inventory_accounted")
+                .expect("accounted gauge must stay exported with value 0")
+                .value,
+            0.0
+        );
+        for metric_name in [
+            "rustfs_tier_inventory_bytes",
+            "rustfs_tier_inventory_objects_count",
+            "rustfs_tier_inventory_versions_count",
+        ] {
+            assert!(
+                extract_tier_points(&points, metric_name).is_empty(),
+                "{metric_name} must be withdrawn when inventory is unaccounted"
+            );
+        }
+        assert_eq!(
+            extract_tier_points(&points, "rustfs_tier_transitions_last24h_bytes"),
+            vec![("ARCHIVE".into(), "s3".into(), 512.0)]
+        );
+
+        // 4. Removing the last configured tier withdraws all tier gauges cleanly.
+        snapshot
+            .replace(Vec::new())
+            .expect("clear tier snapshot when no remote tiers remain");
+        assert!(flush(&provider, &exporter).is_empty());
+
+        provider.shutdown().expect("shut down tier usage test provider");
+    }
+
+    #[test]
     fn failed_or_stalled_collection_cannot_refresh_last_success_or_export_old_points() {
         let (provider, exporter, mut snapshot) = setup();
         snapshot
@@ -507,6 +764,17 @@ mod tests {
         drop(snapshot);
         assert!(flush(&provider, &exporter).is_empty());
         provider.shutdown().unwrap();
+    }
+
+    #[test]
+    fn queued_storage_observation_keeps_its_original_validity_budget() {
+        let (provider, _, snapshot) = setup();
+        assert!(!snapshot.collection_expired(Instant::now()));
+        let expired = Instant::now()
+            .checked_sub(snapshot.max_age)
+            .expect("clock supports snapshot age");
+        assert!(snapshot.collection_expired(expired));
+        provider.shutdown().expect("shutdown test provider");
     }
 
     #[test]

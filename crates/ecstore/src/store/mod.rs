@@ -458,6 +458,7 @@ pub use object::{
 };
 mod peer;
 mod rebalance;
+pub mod reload;
 #[cfg(test)]
 mod usage_watch_tests;
 #[cfg(all(test, feature = "test-util"))]
@@ -471,6 +472,12 @@ pub use peer::{
     BootstrapLocalTarget, all_local_disk, all_local_disk_path, find_local_disk_by_ref, find_local_disk_by_ref_for_rpc,
     find_local_disk_by_ref_for_scanner_rpc, get_disk_infos, init_local_disks, init_local_disks_with_instance_ctx,
     init_lock_clients, prewarm_local_disk_id_map, prewarm_local_disk_id_map_with_instance_ctx,
+    refresh_local_disks_for_topology_reload, refresh_lock_clients,
+};
+pub use reload::{
+    CandidateDiskFormatState, CandidateDiskProbe, CandidateDiskProbeReport, DynamicECStoreHandle, PoolGeometrySummary,
+    TopologyDiff, TopologyReloadMode, TopologyReloadOutcome, TopologyTransitionKind, analyze_topology_transition,
+    summarize_endpoint_pools, summarize_pool_geometry,
 };
 
 pub struct ECStore {
@@ -950,6 +957,8 @@ impl ECStore {
                 disk.as_ref().is_some_and(|disk| match disk.as_ref() {
                     crate::disk::Disk::Local(wrapper) => wrapper.get_disk().usage_watch_binding.matches(&self.ctx.usage_watches),
                     crate::disk::Disk::Remote(_) => false,
+                    #[cfg(feature = "dst")]
+                    crate::disk::Disk::Sim(_) => false,
                 })
             });
         drop(local_disks);
@@ -1560,7 +1569,7 @@ impl ECStore {
             self.handle_copy_object(src_bucket, src_object, dst_bucket, dst_object, src_info, src_opts, dst_opts)
         })
         .await?;
-        let result = enqueue_transition_after_write(self, Ok(oi), LcEventSrc::S3CopyObject, dst_opts)
+        let result = Box::pin(enqueue_transition_after_write(self, Ok(oi), LcEventSrc::S3CopyObject, dst_opts))
             .await
             .map(|oi| (oi, old_current_size));
         if result.is_ok() {
@@ -1585,20 +1594,20 @@ lazy_static! {
 impl BucketOperations for ECStore {
     type Error = Error;
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
         Box::pin(self.handle_make_bucket(bucket, opts)).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn get_bucket_info(&self, bucket: &str, opts: &BucketOptions) -> Result<BucketInfo> {
         self.handle_get_bucket_info(bucket, opts).await
     }
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn list_bucket(&self, opts: &BucketOptions) -> Result<Vec<BucketInfo>> {
         self.handle_list_bucket(opts).await
     }
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn delete_bucket(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
         Box::pin(self.handle_delete_bucket(bucket, opts)).await
     }
@@ -1634,7 +1643,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
         self.handle_verify_object_integrity(bucket, object, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn copy_object(
         &self,
         src_bucket: &str,
@@ -1650,7 +1659,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
             .map(|(oi, _)| oi)
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn delete_object_version(&self, bucket: &str, object: &str, fi: &FileInfo, force_del_marker: bool) -> Result<()> {
         let result = self.handle_delete_object_version(bucket, object, fi, force_del_marker).await;
         if result.is_ok() {
@@ -1659,7 +1668,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
         result
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn delete_object(&self, bucket: &str, object: &str, opts: ObjectOptions) -> Result<ObjectInfo> {
         let result = self.handle_delete_object(bucket, object, opts).await;
         if result.is_ok() {
@@ -1668,7 +1677,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
         result
     }
 
-    #[instrument(skip(self, objects, opts))]
+    #[instrument(level = "trace", skip(self, objects, opts))]
     async fn delete_objects(
         &self,
         bucket: &str,
@@ -1683,11 +1692,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
         result
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn put_object_metadata(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         self.handle_put_object_metadata(bucket, object, opts).await
     }
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn get_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<String> {
         self.handle_get_object_tags(bucket, object, opts).await
     }
@@ -1697,21 +1706,21 @@ impl crate::storage_api_contracts::object::ObjectOperations for ECStore {
         self.handle_put_object_tags(bucket, object, tags, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn delete_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         self.handle_delete_object_tags(bucket, object, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn add_partial(&self, bucket: &str, object: &str, version_id: &str) -> Result<()> {
         self.handle_add_partial(bucket, object, version_id).await
     }
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn transition_object(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<()> {
         self.handle_transition_object(bucket, object, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn restore_transitioned_object(self: Arc<Self>, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<()> {
         self.handle_restore_transitioned_object(bucket, object, opts).await
     }
@@ -1756,7 +1765,7 @@ impl crate::storage_api_contracts::list::ListOperations for ECStore {
         .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn list_object_versions(
         self: Arc<Self>,
         bucket: &str,
@@ -1795,7 +1804,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
     type MultipartInfo = MultipartInfo;
     type ListPartsInfo = ListPartsInfo;
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn list_multipart_uploads(
         &self,
         bucket: &str,
@@ -1819,12 +1828,12 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
         .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn new_multipart_upload(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<MultipartUploadResult> {
         self.handle_new_multipart_upload(bucket, object, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn copy_object_part(
         &self,
         src_bucket: &str,
@@ -1854,7 +1863,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
         )
         .await
     }
-    #[instrument(skip(self, data))]
+    #[instrument(level = "trace", skip(self, data))]
     async fn put_object_part(
         &self,
         bucket: &str,
@@ -1868,7 +1877,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
             .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn get_multipart_info(
         &self,
         bucket: &str,
@@ -1879,7 +1888,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
         self.handle_get_multipart_info(bucket, object, upload_id, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn list_object_parts(
         &self,
         bucket: &str,
@@ -1893,12 +1902,12 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
             .await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn abort_multipart_upload(&self, bucket: &str, object: &str, upload_id: &str, opts: &ObjectOptions) -> Result<()> {
         self.handle_abort_multipart_upload(bucket, object, upload_id, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn complete_multipart_upload(
         self: Arc<Self>,
         bucket: &str,
@@ -1944,12 +1953,12 @@ impl crate::storage_api_contracts::heal::HealOperations for ECStore {
         self.handle_heal_object(bucket, object, version_id, opts).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn get_pool_and_set(&self, id: &str) -> Result<(Option<usize>, Option<usize>, Option<usize>)> {
         self.handle_get_pool_and_set(id).await
     }
 
-    #[instrument(skip(self))]
+    #[instrument(level = "trace", skip(self))]
     async fn check_abandoned_parts(&self, bucket: &str, object: &str, opts: &HealOpts) -> Result<()> {
         self.handle_check_abandoned_parts(bucket, object, opts).await
     }

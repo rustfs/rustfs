@@ -95,7 +95,8 @@ impl ProxyChainAnalyzer {
         self.validate_ip_addresses(proxy_chain)?;
 
         // Construct the full chain including the direct peer.
-        let mut full_chain = proxy_chain.to_vec();
+        let mut full_chain = Vec::with_capacity(proxy_chain.len() + 1);
+        full_chain.extend_from_slice(proxy_chain);
         full_chain.push(current_proxy_ip);
 
         // Enforce maximum hop limit.
@@ -163,31 +164,21 @@ impl ProxyChainAnalyzer {
             return (IpAddr::from([0, 0, 0, 0]), Vec::new(), 0);
         }
 
-        let mut trusted_chain = Vec::new();
-        let mut validated_hops = 0;
-
         // Traverse from the most recent proxy back towards the client.
-        for ip in chain.iter().rev() {
-            if self.is_ip_trusted(ip) {
-                trusted_chain.insert(0, *ip);
-                validated_hops += 1;
-            } else {
-                break;
-            }
-        }
+        let validated_hops = chain.iter().rev().take_while(|ip| self.is_ip_trusted(ip)).count();
 
-        if trusted_chain.is_empty() {
+        if validated_hops == 0 {
             let client_ip = *chain.last().unwrap();
             (client_ip, vec![client_ip], 0)
         } else {
-            let client_ip_index = chain.len().saturating_sub(trusted_chain.len());
+            let client_ip_index = chain.len().saturating_sub(validated_hops);
             let client_ip = if client_ip_index > 0 {
                 chain[client_ip_index - 1]
             } else {
                 chain[0]
             };
 
-            (client_ip, trusted_chain, validated_hops)
+            (client_ip, chain[client_ip_index..].to_vec(), validated_hops)
         }
     }
 
@@ -241,11 +232,20 @@ impl ProxyChainAnalyzer {
             warnings.push("No proxy headers found for request from trusted proxy".to_string());
         }
 
-        let mut seen_ips = HashSet::new();
-        for ip in full_chain {
-            if !seen_ips.insert(ip) {
-                warnings.push(format!("Duplicate IP address detected in proxy chain: {}", ip));
-                break;
+        if full_chain.len() <= 8 {
+            for (i, ip) in full_chain.iter().enumerate().skip(1) {
+                if full_chain[..i].contains(ip) {
+                    warnings.push(format!("Duplicate IP address detected in proxy chain: {}", ip));
+                    break;
+                }
+            }
+        } else {
+            let mut seen_ips = HashSet::with_capacity(full_chain.len());
+            for ip in full_chain {
+                if !seen_ips.insert(ip) {
+                    warnings.push(format!("Duplicate IP address detected in proxy chain: {}", ip));
+                    break;
+                }
             }
         }
 

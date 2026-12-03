@@ -35,6 +35,12 @@ on:
 permissions:
   contents: read
 
+# Artifact-only manual packaging; cancel superseded runs of the identical
+# (ref, architecture, version) tuple while keeping distinct targets independent.
+concurrency:
+  group: manual-linux-packages-${{ inputs.ref || 'main' }}-${{ inputs.architecture }}-${{ inputs.version || 'auto' }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1

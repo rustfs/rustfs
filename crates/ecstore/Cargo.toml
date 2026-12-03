@@ -41,7 +41,7 @@ diagnostic-read-version-caller = ["rustfs-io-metrics/diagnostic-read-version-cal
 # Sampled wall/CPU diagnostics only; does not change the read backend.
 diagnostic-local-batch = ["rustix/time"]
 gcs = ["dep:google-cloud-storage", "dep:google-cloud-auth"]
-rio-v2 = ["dep:rustfs-rio-v2"]
+m-compatible = ["dep:rustfs-rio-v2", "rustfs-replication/m-compatible", "rustfs-utils/m-compatible"]
 hotpath = [
     "hotpath/hotpath",
     "hotpath/tokio",
@@ -122,6 +122,11 @@ hotpath-cpu = [
 # injection, xl.meta transition assertions) via `api::tier::test_util`.
 # Enable only from `[dev-dependencies]` (rustfs/backlog#1148 ilm-6).
 test-util = []
+# Deterministic Simulation Testing backend (`DstSimDisk` over `SimDiskIo`).
+# Off by default so production builds carry zero extra dependencies or branches.
+dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults"]
+# Exposes internal bitrot/shard framing types to `fuzz/` targets only.
+fuzzing = []
 # Observes real startup CAS only in the dedicated E2E binary.
 e2e-test-hooks = []
 
@@ -133,6 +138,8 @@ rustfs-filemeta.workspace = true
 rustfs-utils = { workspace = true, features = ["full"] }
 rustfs-rio.workspace = true
 rustfs-rio-v2 = { workspace = true, optional = true }
+rustfs-dst-runtime = { workspace = true, optional = true }
+rustfs-dst-faults = { workspace = true, optional = true }
 rustfs-storage-api.workspace = true
 rustfs-config = { workspace = true, features = ["notify", "audit", "server-config-model"] }
 rustfs-concurrency.workspace = true
@@ -235,10 +242,10 @@ metrics = { workspace = true }
 # io-uring integration; only the tokio "io-uring" runtime feature is banned.
 [target.'cfg(target_os = "linux")'.dependencies]
 # Native completion owners keep physical I/O leases alive after cancellation.
-rustfs-uring = { git = "https://github.com/rustfs/uring.git", rev = "eb8fc160e71d804427de1e905f5c226d580f71bf" }
+rustfs-uring = "0.4.0"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustfs-uring = { git = "https://github.com/rustfs/uring.git", rev = "eb8fc160e71d804427de1e905f5c226d580f71bf", features = ["fault-injection"] }
+rustfs-uring = { version = "0.4.0", features = ["fault-injection"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util.workspace = true

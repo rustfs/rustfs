@@ -46,6 +46,15 @@ impl BootstrapLocalTarget {
         Arc::ptr_eq(&self.ctx, &store.ctx)
     }
 
+    pub fn is_startup_formats_ready(&self) -> bool {
+        self.ctx.is_startup_formats_ready()
+    }
+
+    /// Wake the standby pool-join loop immediately once `pool.bin` has been committed.
+    pub fn notify_pool_join_wakeup(&self) {
+        self.ctx.notify_pool_join_wakeup();
+    }
+
     /// Atomically publish a format control file on this bootstrap instance.
     ///
     /// # Errors
@@ -676,7 +685,16 @@ pub async fn init_local_disks_with_instance_ctx(
     runtime_sources::initialize_local_disk_maps(instance_ctx, endpoint_pools, opt).await
 }
 
-pub fn init_lock_clients(endpoint_pools: EndpointServerPools) {
+/// Refresh local disks for a live topology hot-reload without running
+/// destructive startup cleanup on active disks.
+pub async fn refresh_local_disks_for_topology_reload(
+    instance_ctx: &Arc<InstanceContext>,
+    endpoint_pools: EndpointServerPools,
+) -> Result<()> {
+    runtime_sources::refresh_local_disk_maps_for_reload(instance_ctx, endpoint_pools).await
+}
+
+fn build_lock_clients_map(endpoint_pools: &EndpointServerPools) -> HashMap<String, Arc<dyn LockClient>> {
     let mut unique_endpoints: HashMap<String, &Endpoint> = HashMap::new();
 
     for pool_eps in endpoint_pools.as_ref().iter() {
@@ -686,34 +704,48 @@ pub fn init_lock_clients(endpoint_pools: EndpointServerPools) {
     }
 
     let mut clients = HashMap::new();
-    let mut first_local_client_set = false;
+    let existing_map = runtime_sources::global_lock_clients();
+    let existing_local = runtime_sources::global_lock_client();
+    let mut local_client_handle = existing_local.clone();
 
     for (key, endpoint) in unique_endpoints {
         if endpoint.is_local {
-            let local_client = Arc::new(LocalClient::new()) as Arc<dyn LockClient>;
+            let local_client = local_client_handle
+                .get_or_insert_with(|| Arc::new(LocalClient::new()) as Arc<dyn LockClient>)
+                .clone();
 
-            // Store the first LocalClient globally for use by other modules
-            if !first_local_client_set {
-                if let Err(e) = runtime_sources::set_primary_lock_client(local_client.clone()) {
-                    // If already set, ignore the error (another thread may have set it)
-                    debug!(
-                        event = EVENT_LOCK_CLIENT_INITIALIZATION_FAILED,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_DISK_STARTUP,
-                        error = ?e,
-                        reason = "global_lock_client_already_set",
-                        "Skipped global lock client publication"
-                    );
-                } else {
-                    first_local_client_set = true;
-                }
+            if existing_local.is_none()
+                && let Err(e) = runtime_sources::set_primary_lock_client(local_client.clone())
+            {
+                debug!(
+                    event = EVENT_LOCK_CLIENT_INITIALIZATION_FAILED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_DISK_STARTUP,
+                    error = ?e,
+                    reason = "global_lock_client_already_set",
+                    "Skipped global lock client publication"
+                );
             }
 
             clients.insert(key, local_client);
+        } else if let Some(existing_remote) = existing_map.as_ref().and_then(|map| map.get(&key)).cloned() {
+            clients.insert(key, existing_remote);
         } else {
             clients.insert(key, Arc::new(RemoteClient::new(endpoint.url.to_string())) as Arc<dyn LockClient>);
         }
     }
+
+    clients
+}
+
+/// Build a staged lock-client map for `endpoint_pools` without mutating
+/// the active lock-client registry until atomic hot-reload cutover.
+pub(super) fn build_staged_lock_clients_map(endpoint_pools: &EndpointServerPools) -> HashMap<String, Arc<dyn LockClient>> {
+    build_lock_clients_map(endpoint_pools)
+}
+
+pub fn init_lock_clients(endpoint_pools: EndpointServerPools) {
+    let clients = build_lock_clients_map(&endpoint_pools);
 
     // Store the lock clients map globally
     if runtime_sources::set_lock_clients(clients).is_err() {
@@ -725,6 +757,14 @@ pub fn init_lock_clients(endpoint_pools: EndpointServerPools) {
             "Failed to initialize lock clients"
         );
     }
+}
+
+/// Atomically refresh the global lock clients map during a live topology reload,
+/// preserving the existing primary `LocalClient` so active local locks remain
+/// visible across the topology transition.
+pub fn refresh_lock_clients(endpoint_pools: EndpointServerPools) {
+    let clients = build_lock_clients_map(&endpoint_pools);
+    runtime_sources::replace_lock_clients(clients);
 }
 
 fn endpoint_rpc_authority(endpoint: &Endpoint) -> Option<String> {
@@ -740,30 +780,28 @@ fn endpoint_rpc_authority(endpoint: &Endpoint) -> Option<String> {
     })
 }
 
-pub(super) async fn init_local_peer(endpoint_pools: &EndpointServerPools, host: &String, port: &String) {
-    let mut peer_set = Vec::new();
-    endpoint_pools.as_ref().iter().for_each(|endpoints| {
-        endpoints.endpoints.as_ref().iter().for_each(|endpoint| {
+pub(super) fn resolve_local_peer_name(endpoint_pools: &EndpointServerPools, host: &str, port: &str) -> String {
+    for endpoints in endpoint_pools.as_ref() {
+        for endpoint in endpoints.endpoints.as_ref() {
             if endpoint.get_type() == EndpointType::Url
                 && endpoint.is_local
                 && let Some(authority) = endpoint_rpc_authority(endpoint)
             {
-                peer_set.push(authority);
+                return authority;
             }
-        });
-    });
-
-    if peer_set.is_empty() {
-        if !host.is_empty() {
-            runtime_sources::set_local_node_name(format!("{host}:{port}")).await;
-            return;
         }
-
-        runtime_sources::set_local_node_name(format!("127.0.0.1:{port}")).await;
-        return;
     }
 
-    runtime_sources::set_local_node_name(peer_set[0].clone()).await;
+    if !host.is_empty() {
+        return format!("{host}:{port}");
+    }
+
+    format!("127.0.0.1:{port}")
+}
+
+pub(super) async fn init_local_peer(endpoint_pools: &EndpointServerPools, host: &str, port: &str) {
+    let resolved = resolve_local_peer_name(endpoint_pools, host, port);
+    runtime_sources::set_local_node_name(resolved).await;
 }
 
 pub async fn get_disk_infos(disks: &[Option<DiskStore>]) -> Vec<Option<DiskInfo>> {

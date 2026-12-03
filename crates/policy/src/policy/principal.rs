@@ -140,6 +140,11 @@ impl Principal {
     pub fn is_public(&self) -> bool {
         self.is_match("*") || self.is_match("")
     }
+
+    /// Whether an AWS entry is empty or uses a wildcard in a name or ARN.
+    pub fn has_non_exact_aws_principal(&self) -> bool {
+        self.aws.iter().any(|entry| entry.is_empty() || entry.contains(['*', '?']))
+    }
 }
 
 impl Validator for Principal {
@@ -264,5 +269,19 @@ mod test {
         // Unauthenticated requests are evaluated under the empty account; any principal
         // matching it must be classified as public.
         assert!(!principal.is_match("") || principal.is_public(), "input: {json}");
+    }
+
+    #[test_case(r#""*""#, true ; "wildcard_root")]
+    #[test_case(r#"{"AWS": ""}"#, true ; "empty_aws_string")]
+    #[test_case(r#"{"AWS": [""]}"#, true ; "empty_aws_array")]
+    #[test_case(r#"{"AWS": "?"}"#, true ; "question_mark")]
+    #[test_case(r#"{"AWS": ["alice*"]}"#, true ; "prefix_wildcard")]
+    #[test_case(r#"{"AWS": ["user-?"]}"#, true ; "single_char_pattern")]
+    #[test_case(r#"{"AWS": ["alice", "arn:aws:iam::123456789012:user/*"]}"#, true ; "mixed_exact_and_arn_pattern")]
+    #[test_case(r#"{"AWS": ["alice"]}"#, false ; "exact_user")]
+    #[test_case(r#"{"Service": "logging.s3.amazonaws.com"}"#, false ; "exact_service")]
+    fn test_principal_has_non_exact_aws_principal(json: &str, expected: bool) {
+        let principal: Principal = serde_json::from_str(json).expect("Should parse");
+        assert_eq!(principal.has_non_exact_aws_principal(), expected, "input: {json}");
     }
 }

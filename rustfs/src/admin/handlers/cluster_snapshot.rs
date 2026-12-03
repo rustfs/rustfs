@@ -714,44 +714,21 @@ fn summarize_storage_readiness(snapshot: &ClusterReadOnlySnapshot) -> Capability
     }
 }
 
-fn summarize_listing_readiness(snapshot: &ClusterReadOnlySnapshot) -> CapabilityStatus {
-    match snapshot
-        .workload_admission
-        .entries()
-        .iter()
-        .find(|entry| entry.class == WorkloadClass::ForegroundRead)
-    {
-        Some(entry) if entry.state == AdmissionState::Open => {
-            CapabilityStatus::supported().with_reason("foreground read admission is open")
-        }
-        Some(entry) => {
-            let mut reason = format!("foreground read admission is {}", admission_state_label(entry.state));
-            if let Some(detail) = entry.reason.as_deref() {
-                reason.push_str(": ");
-                reason.push_str(detail);
-            }
-            CapabilityStatus::unknown().with_reason(reason)
-        }
-        None => CapabilityStatus::unknown().with_reason("foreground read admission is not reported"),
-    }
-}
-
 fn summarize_listing_metacache(snapshot: &ClusterReadOnlySnapshot) -> ClusterListingMetacacheStatus {
     const HINT: &str = "bucket and prefix attribution is emitted through metacache quorum logs; inspect operation-labelled walk_dir metrics for internode traffic";
 
-    let admission = summarize_listing_readiness(snapshot);
-    let stalls = snapshot.listing_diagnostics.internode_stall_timeouts_total;
-    let (condition, status) = if admission.state == CapabilityState::Supported {
-        ("healthy", admission)
-    } else {
-        (condition_from_capability(&admission), admission)
+    let diagnostics = snapshot.listing_diagnostics;
+    let status = match diagnostics.local_budget_has_capacity {
+        Some(true) => CapabilityStatus::supported().with_reason("local listing budget has capacity"),
+        Some(false) => CapabilityStatus::unknown().with_reason("local listing budget cannot admit a full walk"),
+        None => CapabilityStatus::unknown().with_reason("local listing budget is not reported"),
     };
 
     ClusterListingMetacacheStatus {
-        source: "workload_admission+internode_metrics",
-        condition,
+        source: "local_listing_budget+internode_metrics",
+        condition: condition_from_capability(&status),
         status,
-        internode_stall_timeouts_total: stalls,
+        internode_stall_timeouts_total: diagnostics.internode_stall_timeouts_total,
         hint: HINT,
     }
 }
@@ -1213,6 +1190,7 @@ mod tests {
                 ..Default::default()
             },
             listing_diagnostics: ClusterListingDiagnosticsSnapshot {
+                local_budget_has_capacity: None,
                 internode_stall_timeouts_total: 2,
             },
             pool_meta_write_gate: ClusterPoolMetaWriteGateSnapshot {
@@ -1233,7 +1211,7 @@ mod tests {
         assert_eq!(value["components"]["storage"]["source"], "runtime_readiness");
         assert_eq!(value["components"]["storage"]["condition"], "degraded");
         assert_eq!(value["components"]["peer_health"]["source"], "cluster_peer_health");
-        assert_eq!(value["components"]["listing"]["source"], "workload_admission+internode_metrics");
+        assert_eq!(value["components"]["listing"]["source"], "local_listing_budget+internode_metrics");
         assert_eq!(value["components"]["listing"]["condition"], "unknown");
         assert_eq!(value["components"]["listing"]["internode_stall_timeouts_total"], 2);
         assert_eq!(value["pool_meta_write_gate"]["writesReady"], false);
@@ -1309,8 +1287,8 @@ mod tests {
         assert_eq!(summary.storage.state, CapabilityState::Supported);
         assert_eq!(summary.storage.reason.as_deref(), Some("storage readiness reports ready"));
         assert_eq!(summary.peer_health.state, CapabilityState::Unknown);
-        assert_eq!(summary.listing.state, CapabilityState::Supported);
-        assert_eq!(summary.listing.reason.as_deref(), Some("foreground read admission is open"));
+        assert_eq!(summary.listing.state, CapabilityState::Unknown);
+        assert_eq!(summary.listing.reason.as_deref(), Some("local listing budget is not reported"));
         assert_eq!(summary.usage.state, CapabilityState::Unknown);
         assert_eq!(summary.usage.reason.as_deref(), Some("no usage cache save result has been reported"));
         assert_eq!(summary.rpc_boundary.state, CapabilityState::Supported);
@@ -1342,11 +1320,10 @@ mod tests {
             },
             rpc_boundary: sample_rpc_boundary_snapshot(),
             observability: ObservabilitySnapshot::default(),
-            workload_admission: WorkloadAdmissionRegistrySnapshot::new(vec![
-                WorkloadAdmissionSnapshot::new(WorkloadClass::ForegroundRead, AdmissionState::Throttled)
-                    .with_counts(Some(4), Some(8), Some(4))
-                    .with_reason("metacache listing backpressure"),
-            ]),
+            workload_admission: WorkloadAdmissionRegistrySnapshot::new(vec![WorkloadAdmissionSnapshot::new(
+                WorkloadClass::ForegroundRead,
+                AdmissionState::Open,
+            )]),
             runtime_status: ClusterRuntimeStatusSnapshot {
                 readiness: DependencyReadiness {
                     storage_ready: false,
@@ -1365,6 +1342,7 @@ mod tests {
                 ..Default::default()
             },
             listing_diagnostics: ClusterListingDiagnosticsSnapshot {
+                local_budget_has_capacity: Some(false),
                 internode_stall_timeouts_total: 0,
             },
             pool_meta_write_gate: ClusterPoolMetaWriteGateSnapshot::default(),
@@ -1383,7 +1361,7 @@ mod tests {
         assert_eq!(view.components.listing.status.state, CapabilityState::Unknown);
         assert_eq!(
             view.components.listing.status.reason.as_deref(),
-            Some("foreground read admission is throttled: metacache listing backpressure")
+            Some("local listing budget cannot admit a full walk")
         );
         assert_eq!(view.components.listing.condition, "unknown");
         assert_eq!(view.components.usage.status.state, CapabilityState::Unknown);
@@ -1433,7 +1411,7 @@ mod tests {
     }
 
     #[test]
-    fn cluster_snapshot_listing_component_keeps_historical_stalls_as_evidence() {
+    fn cluster_snapshot_listing_uses_its_own_budget_while_get_is_saturated() {
         let snapshot = ClusterReadOnlySnapshot {
             topology: TopologySnapshot::default(),
             membership: ClusterMembershipSnapshot::default(),
@@ -1444,7 +1422,7 @@ mod tests {
             observability: ObservabilitySnapshot::default(),
             workload_admission: WorkloadAdmissionRegistrySnapshot::new(vec![WorkloadAdmissionSnapshot::new(
                 WorkloadClass::ForegroundRead,
-                AdmissionState::Open,
+                AdmissionState::Saturated,
             )]),
             runtime_status: ClusterRuntimeStatusSnapshot {
                 readiness: DependencyReadiness::default(),
@@ -1453,6 +1431,7 @@ mod tests {
             },
             usage_freshness: ClusterUsageFreshnessSnapshot::default(),
             listing_diagnostics: ClusterListingDiagnosticsSnapshot {
+                local_budget_has_capacity: Some(true),
                 internode_stall_timeouts_total: 2,
             },
             pool_meta_write_gate: ClusterPoolMetaWriteGateSnapshot::default(),
@@ -1461,7 +1440,7 @@ mod tests {
         let component = super::summarize_listing_metacache(&snapshot);
 
         assert_eq!(component.status.state, CapabilityState::Supported);
-        assert_eq!(component.status.reason.as_deref(), Some("foreground read admission is open"));
+        assert_eq!(component.status.reason.as_deref(), Some("local listing budget has capacity"));
         assert_eq!(component.condition, "healthy");
         assert_eq!(component.internode_stall_timeouts_total, 2);
     }

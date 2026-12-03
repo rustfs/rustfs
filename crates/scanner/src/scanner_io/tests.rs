@@ -876,7 +876,11 @@ async fn checkpoint_uses_global_cycle_fence_with_set_scoped_cache_revisions() {
 struct CheckpointFaultStore {
     set: Arc<SetDisks>,
     fail_put: AtomicBool,
-    fail_revision_read: AtomicBool,
+    lose_primary_response: AtomicBool,
+    omit_primary_etag: AtomicBool,
+    backup_unavailable: AtomicBool,
+    reads: std::sync::atomic::AtomicUsize,
+    backup_puts: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -897,11 +901,9 @@ impl crate::storage_api::owner::ObjectIO for CheckpointFaultStore {
         headers: Self::HeaderMap,
         opts: &Self::ObjectOptions,
     ) -> crate::EcstoreResult<Self::GetObjectReader> {
-        if self.fail_revision_read.swap(false, Ordering::SeqCst) {
-            return Err(StorageError::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "injected revision read failure",
-            )));
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if object.ends_with(".bkp") && self.backup_unavailable.load(Ordering::SeqCst) {
+            return Err(StorageError::InsufficientReadQuorum(bucket.to_string(), object.to_string()));
         }
         self.set.get_object_reader(bucket, object, range, headers, opts).await
     }
@@ -919,7 +921,25 @@ impl crate::storage_api::owner::ObjectIO for CheckpointFaultStore {
                 timeout: Duration::from_secs(5),
             }));
         }
-        self.set.put_object(bucket, object, data, opts).await
+        if object.ends_with(".bkp") {
+            self.backup_puts.fetch_add(1, Ordering::SeqCst);
+            if self.backup_unavailable.load(Ordering::SeqCst) {
+                return Err(StorageError::PreconditionFailed);
+            }
+        }
+        let mut committed = self.set.put_object(bucket, object, data, opts).await?;
+        if !object.ends_with(".bkp") {
+            if self.lose_primary_response.swap(false, Ordering::SeqCst) {
+                return Err(StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "injected lost primary PUT response",
+                )));
+            }
+            if self.omit_primary_etag.swap(false, Ordering::SeqCst) {
+                committed.etag = None;
+            }
+        }
+        Ok(committed)
     }
 }
 
@@ -941,7 +961,7 @@ impl crate::ScannerConfigObjectDelete for CheckpointFaultStore {
 
 #[tokio::test]
 #[serial]
-async fn checkpoint_retries_next_snapshot_after_lock_failure_and_reloads_after_revision_failure() {
+async fn checkpoint_advances_only_with_confirmed_commit_revisions() {
     let (_temp_dir, fence_store) = setup_local_scanner_store(1, 4).await;
     let cycle = 8457;
     let leader_epoch = 19;
@@ -966,7 +986,11 @@ async fn checkpoint_retries_next_snapshot_after_lock_failure_and_reloads_after_r
     let store = Arc::new(CheckpointFaultStore {
         set: set.clone(),
         fail_put: AtomicBool::new(true),
-        fail_revision_read: AtomicBool::new(false),
+        lose_primary_response: AtomicBool::new(false),
+        omit_primary_etag: AtomicBool::new(false),
+        backup_unavailable: AtomicBool::new(false),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+        backup_puts: std::sync::atomic::AtomicUsize::new(0),
     });
     let ctx = CancellationToken::new();
     let context = || ScannerCheckpointPersistContext {
@@ -1000,16 +1024,87 @@ async fn checkpoint_retries_next_snapshot_after_lock_failure_and_reloads_after_r
         .as_mut()
         .expect("checkpoint cursor")
         .resume_after = "checkpoint-recovery/second".to_string();
+    let reads = store.reads.load(Ordering::SeqCst);
     assert!(matches!(
         persist_scanner_checkpoint(store.clone(), fence_store.clone(), context(), cache_name, &checkpoint, &mut revisions).await,
         ScannerCheckpointPersistResult::Saved
     ));
+    assert_eq!(store.reads.load(Ordering::SeqCst), reads, "successful PUTs supply both revisions");
     assert_ne!(revisions, initial_revisions);
     let mut loaded = DataUsageCache::default();
     loaded.load(set.clone(), cache_name).await.expect("load recovered checkpoint");
     assert_eq!(
         loaded.info.scan_checkpoint, checkpoint.info.scan_checkpoint,
         "next snapshot must become durable"
+    );
+
+    let path = path_join_buf(&[crate::BUCKET_META_PREFIX, cache_name]);
+    let backup_path = format!("{path}.bkp");
+    let backup_before = crate::data_usage_define::read_config_revision(set.clone(), &backup_path)
+        .await
+        .expect("read backup before losing quorum");
+    let backup_puts_before = store.backup_puts.load(Ordering::SeqCst);
+    for (cursor, backup_unavailable, expected_puts) in [
+        ("degraded", true, backup_puts_before + 1),
+        ("quorum-restored", false, backup_puts_before + 1),
+        ("backup-updated", false, backup_puts_before + 2),
+    ] {
+        checkpoint.info.scan_checkpoint = Some(crate::DataUsageScanCheckpoint::new(
+            format!("checkpoint-recovery/{cursor}"),
+            crate::DataUsageScanCheckpointReason::Objects,
+        ));
+        store.backup_unavailable.store(backup_unavailable, Ordering::SeqCst);
+        if cursor == "quorum-restored" {
+            assert!(
+                revisions
+                    .matches_current_for_resume(store.clone(), cache_name)
+                    .await
+                    .expect("revalidate the primary with a now-readable backup"),
+                "backup recovery must allow the same walk to resume after yielding the cache lease"
+            );
+        }
+        let result =
+            persist_scanner_checkpoint(store.clone(), fence_store.clone(), context(), cache_name, &checkpoint, &mut revisions)
+                .await;
+        assert!(matches!(result, ScannerCheckpointPersistResult::Saved), "{cursor}: {result:?}");
+        assert_eq!(
+            store.backup_puts.load(Ordering::SeqCst),
+            expected_puts,
+            "{cursor}: only attempt a backup write with a known revision"
+        );
+        loaded
+            .load(set.clone(), cache_name)
+            .await
+            .expect("load latest durable cursor");
+        assert_eq!(loaded.info.scan_checkpoint, checkpoint.info.scan_checkpoint, "{cursor}");
+    }
+    let backup_after = crate::data_usage_define::read_config_revision(set.clone(), &backup_path)
+        .await
+        .expect("read backup after it becomes writable again");
+    assert_ne!(backup_before, backup_after);
+
+    checkpoint
+        .info
+        .scan_checkpoint
+        .as_mut()
+        .expect("checkpoint cursor")
+        .resume_after = "checkpoint-recovery/lost-response".to_string();
+    let reads = store.reads.load(Ordering::SeqCst);
+    store.lose_primary_response.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        persist_scanner_checkpoint(store.clone(), fence_store.clone(), context(), cache_name, &checkpoint, &mut revisions).await,
+        ScannerCheckpointPersistResult::Saved
+    ));
+    assert_eq!(
+        store.reads.load(Ordering::SeqCst),
+        reads + 1,
+        "reconciliation supplies the matching object's ETag"
+    );
+    assert_eq!(
+        revisions,
+        DataUsageCache::read_revisions(set.clone(), cache_name)
+            .await
+            .expect("committed revisions")
     );
 
     let saved_revisions = revisions.clone();
@@ -1019,12 +1114,18 @@ async fn checkpoint_retries_next_snapshot_after_lock_failure_and_reloads_after_r
         .as_mut()
         .expect("checkpoint cursor")
         .resume_after = "checkpoint-recovery/third".to_string();
-    store.fail_revision_read.store(true, Ordering::SeqCst);
+    let reads = store.reads.load(Ordering::SeqCst);
+    store.omit_primary_etag.store(true, Ordering::SeqCst);
     assert!(matches!(
-        persist_scanner_checkpoint(store, fence_store, context(), cache_name, &checkpoint, &mut revisions).await,
-        ScannerCheckpointPersistResult::RetryBucket(StorageError::Io(_))
+        persist_scanner_checkpoint(store.clone(), fence_store, context(), cache_name, &checkpoint, &mut revisions).await,
+        ScannerCheckpointPersistResult::RetryBucket(_)
     ));
-    assert_eq!(revisions, saved_revisions, "indeterminate revision refresh must not rebase the writer");
+    assert_eq!(
+        store.reads.load(Ordering::SeqCst),
+        reads,
+        "do not adopt a primary revision from a later read"
+    );
+    assert_eq!(revisions, saved_revisions, "a missing commit revision must not rebase the writer");
     loaded
         .load(set.clone(), cache_name)
         .await
@@ -1457,6 +1558,7 @@ async fn scoped_scan_production_entry_preserves_deep_and_full_maintenance_work()
                     scan_mode,
                     scan_scope: requested_scope,
                     persisted_usage_baseline: baseline,
+                    completed_bucket_baseline: Ok(None),
                     observed_usage_candidate: None,
                     requires_full_scan,
                     resolved_scope_observer: Some(observer),
@@ -1551,6 +1653,7 @@ async fn scoped_scan_same_cycle_maintenance_rewalks_after_root_delivery_failure(
                     scan_mode: HealScanMode::Normal,
                     scan_scope: ScannerBucketScanScope::default(),
                     persisted_usage_baseline: None,
+                    completed_bucket_baseline: Ok(None),
                     observed_usage_candidate: None,
                     requires_full_scan: false,
                     resolved_scope_observer: None,
@@ -1608,6 +1711,7 @@ async fn scoped_scan_same_cycle_maintenance_rewalks_after_root_delivery_failure(
                     scan_mode,
                     scan_scope: ScannerBucketScanScope::default(),
                     persisted_usage_baseline: None,
+                    completed_bucket_baseline: Ok(None),
                     observed_usage_candidate: None,
                     requires_full_scan,
                     resolved_scope_observer: None,
@@ -5775,6 +5879,7 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
                 scan_mode: HealScanMode::Normal,
                 scan_scope: ScannerBucketScanScope::default(),
                 persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
                 observed_usage_candidate: None,
                 requires_full_scan: true,
                 service_cohort: None,
@@ -5885,6 +5990,7 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
                 scan_mode: HealScanMode::Normal,
                 scan_scope: ScannerBucketScanScope::default(),
                 persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
                 observed_usage_candidate: None,
                 requires_full_scan: true,
                 service_cohort: None,
@@ -6071,6 +6177,7 @@ async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> ScannerCycleStatus 
                 scan_mode: HealScanMode::Normal,
                 scan_scope: ScannerBucketScanScope::default(),
                 persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
                 observed_usage_candidate: None,
                 requires_full_scan: true,
                 resolved_scope_observer: None,

@@ -28,12 +28,12 @@ use metrics::{counter, describe_counter, describe_histogram, histogram};
 #[cfg(test)]
 use rustfs_config::ENV_SCANNER_CACHE_SAVE_TIMEOUT_SECS;
 pub use rustfs_data_usage::{
-    AllTierStats, BucketTargetUsageInfo, BucketUsageInfo, DATA_USAGE_OBJECT_NAME, DATA_USAGE_OBSERVED_OBJECT_NAME,
-    DataUsageEntry, DataUsageHash, DataUsageHashMap, DataUsageInfo, DataUsageSegmentInvalidationProof, DataUsageSnapshotSetState,
-    LEGACY_DATA_USAGE_OBJECT_NAME, PrefixUsageEntry, PrefixUsageQuery, PrefixUsageSummary, ReplTargetSizeSummary,
-    SizeReconciliationEntry, SizeReconciliationScope, SizeSummary, TierAccountingProof, TierStats, UNKNOWN_TIER,
-    UNKNOWN_TIER_DIAGNOSTIC_BYTE_CAP, UNKNOWN_TIER_DIAGNOSTIC_ENTRY_CAP, UnknownTierStats, clone_cache_value, hash_path,
-    prefix_usage_in_cache,
+    AllTierStats, BucketTargetUsageInfo, BucketUsageInfo, DATA_USAGE_CERTIFIED_BUCKETS_OBJECT_NAME, DATA_USAGE_OBJECT_NAME,
+    DATA_USAGE_OBSERVED_OBJECT_NAME, DataUsageEntry, DataUsageHash, DataUsageHashMap, DataUsageInfo,
+    DataUsageSegmentInvalidationProof, DataUsageSnapshotSetState, LEGACY_DATA_USAGE_OBJECT_NAME, PrefixUsageEntry,
+    PrefixUsageQuery, PrefixUsageSummary, ReplTargetSizeSummary, SizeReconciliationEntry, SizeReconciliationScope, SizeSummary,
+    TierAccountingProof, TierStats, UNKNOWN_TIER, UNKNOWN_TIER_DIAGNOSTIC_BYTE_CAP, UNKNOWN_TIER_DIAGNOSTIC_ENTRY_CAP,
+    UnknownTierStats, clone_cache_value, hash_path, prefix_usage_in_cache,
 };
 use rustfs_heal_contracts::heal_channel::HealScanMode;
 use rustfs_utils::path::{SLASH_SEPARATOR, path_join_buf};
@@ -86,6 +86,10 @@ pub(crate) enum DataUsageCacheRevision {
 }
 
 impl DataUsageCacheRevision {
+    fn from_etag(etag: Option<String>) -> Option<Self> {
+        etag.filter(|etag| !etag.is_empty()).map(Self::Etag)
+    }
+
     pub(crate) fn preconditions(&self) -> HTTPPreconditions {
         match self {
             Self::Missing => HTTPPreconditions {
@@ -183,11 +187,7 @@ pub(crate) async fn read_config_revision<S: ScannerObjectIO>(store: Arc<S>, path
         read,
     );
     match read.await {
-        Ok(reader) => reader
-            .object_info
-            .etag
-            .filter(|etag| !etag.is_empty())
-            .map(DataUsageCacheRevision::Etag)
+        Ok(reader) => DataUsageCacheRevision::from_etag(reader.object_info.etag)
             .ok_or_else(|| StorageError::other(format!("scanner config object {path} has no ETag"))),
         Err(
             Error::ConfigNotFound
@@ -261,6 +261,9 @@ pub static DATA_USAGE_RECOVERY_PATH: LazyLock<String> =
 pub static DATA_USAGE_OBSERVED_OBJ_NAME_PATH: LazyLock<String> =
     LazyLock::new(|| format!("{BUCKET_META_PREFIX}{SLASH_SEPARATOR}{DATA_USAGE_OBSERVED_OBJECT_NAME}"));
 
+pub static DATA_USAGE_CERTIFIED_BUCKETS_OBJ_NAME_PATH: LazyLock<String> =
+    LazyLock::new(|| format!("{BUCKET_META_PREFIX}{SLASH_SEPARATOR}{DATA_USAGE_CERTIFIED_BUCKETS_OBJECT_NAME}"));
+
 pub static LEGACY_DATA_USAGE_OBJ_NAME_PATH: LazyLock<String> =
     LazyLock::new(|| format!("{BUCKET_META_PREFIX}{SLASH_SEPARATOR}{LEGACY_DATA_USAGE_OBJECT_NAME}"));
 
@@ -302,7 +305,11 @@ impl ScannerSizeSummaryExt for SizeSummary {
             self.versions = self.versions.saturating_add(1);
         }
 
-        let logical_size = size.max(0);
+        let logical_size = if crate::storage_api::is_vector_pagination_session(&oi.bucket, &oi.name) {
+            0
+        } else {
+            size.max(0)
+        };
         let size = usize::try_from(logical_size).unwrap_or(usize::MAX);
         self.total_size = self.total_size.saturating_add(size);
         let logical_bytes = u64::try_from(logical_size).unwrap_or(u64::MAX);
@@ -524,6 +531,22 @@ impl DataUsageScanIdentity {
             && !self.bucket_incarnation.is_nil()
             && matches!(self.scan_mode, HealScanMode::Normal | HealScanMode::Deep)
     }
+
+    /// Whether two identities fence the same bucket checkpoint scope.
+    ///
+    /// `publication_epoch` is a process-local data-movement counter. It moves
+    /// on leader handoff and cold restart without changing the namespace a
+    /// checkpoint traverses, so it must not decide whether a durable cursor is
+    /// adoptable. The bucket incarnation, set layout, tier generation and scan
+    /// mode all describe the namespace or the way it is walked and still fence
+    /// a checkpoint exactly.
+    pub(crate) fn same_checkpoint_scope(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.bucket_incarnation == other.bucket_incarnation
+            && self.set_layout == other.set_layout
+            && self.tier_registry_generation == other.tier_registry_generation
+            && self.scan_mode == other.scan_mode
+    }
 }
 
 /// A forward coverage sweep may span budgets, but not authorize mixed mutation generations.
@@ -628,6 +651,19 @@ pub(crate) struct DataUsageDurableProgress {
     active_source: Option<String>,
 }
 
+fn directory_progress_for<'a, T>(
+    progress: &'a [T],
+    parent: &'a str,
+    path: impl Fn(&T) -> &str + 'a,
+) -> impl Iterator<Item = &'a T> {
+    let start = if progress.len() > 1 {
+        progress.partition_point(|entry| path(entry) < parent)
+    } else {
+        0
+    };
+    progress[start..].iter().take_while(move |entry| path(entry) == parent)
+}
+
 impl DataUsageDurableProgress {
     fn source_frontier(&self, source: Option<&str>) -> Option<&str> {
         if source == self.active_source.as_deref() {
@@ -638,12 +674,20 @@ impl DataUsageDurableProgress {
     }
 
     fn covers_on(&self, source: Option<&str>, path: &str) -> bool {
-        self.source_frontier(source)
+        if self
+            .source_frontier(source)
             .is_some_and(|frontier| scan_frontier_covers_path(path, frontier))
-            || self
-                .compacted
-                .iter()
-                .any(|done| Some(done.physical.endpoint.as_str()) == source && done.covers(path))
+        {
+            return true;
+        }
+        let covers = |done: &crate::scanner_folder::DirectoryProgress| {
+            Some(done.physical.endpoint.as_str()) == source && done.covers(path)
+        };
+        if self.compacted.len() <= 1 {
+            return self.compacted.iter().any(covers);
+        }
+        path.match_indices('/')
+            .any(|(separator, _)| directory_progress_for(&self.compacted, &path[..separator], |entry| &entry.parent).any(covers))
     }
 
     pub(crate) fn advanced_from(&self, previous: &Self) -> bool {
@@ -651,7 +695,13 @@ impl DataUsageDurableProgress {
             || self.source.is_none()
             || self.source != previous.source
             || !self.identity.is_some_and(|identity| identity.is_valid())
-            || self.identity != previous.identity
+            // A leader handoff or cold restart changes only the process-local
+            // publication epoch. Cursor movement remains durable progress under
+            // the same bucket scope, so compare the stable checkpoint fields.
+            || !self
+                .identity
+                .zip(previous.identity)
+                .is_some_and(|(current, previous)| current.same_checkpoint_scope(&previous))
             || self.started_plan.is_none()
             || self.started_plan != previous.started_plan
         {
@@ -679,10 +729,10 @@ impl DataUsageDurableProgress {
             // Legacy raw-name pages are local to their writer. The physical
             // root position must still exist for that writer across rotation.
             if !previous.raw.is_empty()
-                && !previous.listings.iter().any(|before| {
-                    before.parent == self.bucket
-                        && Some(before.physical.endpoint.as_str()) == old
-                        && self.listings.iter().any(|after| after.extends(before))
+                && !directory_progress_for(&previous.listings, &self.bucket, |entry| &entry.parent).any(|before| {
+                    Some(before.physical.endpoint.as_str()) == old
+                        && directory_progress_for(&self.listings, &before.parent, |entry| &entry.parent)
+                            .any(|after| after.extends(before))
                 })
             {
                 return false;
@@ -695,32 +745,36 @@ impl DataUsageDurableProgress {
                     _ => return false,
                 }
             }
-            advanced |= self.raw.iter().any(|(parent, after)| {
-                after.committed_entries() > previous.raw.get(parent).map_or(0, |before| before.committed_entries())
-            });
+            advanced = advanced
+                || self.raw.iter().any(|(parent, after)| {
+                    after.committed_entries() > previous.raw.get(parent).map_or(0, |before| before.committed_entries())
+                });
         }
         for before in &previous.listings {
-            if !self.listings.iter().any(|after| after.extends(before))
+            if !directory_progress_for(&self.listings, &before.parent, |entry| &entry.parent).any(|after| after.extends(before))
                 && !self.covers_on(Some(&before.physical.endpoint), &before.parent)
             {
                 return false;
             }
         }
         for before in &previous.compacted {
-            if !self.compacted.iter().any(|after| after.extends(before))
+            if !directory_progress_for(&self.compacted, &before.parent, |entry| &entry.parent).any(|after| after.extends(before))
                 && !self.covers_on(Some(&before.physical.endpoint), &before.parent)
             {
                 return false;
             }
         }
-        advanced |= self.listings.iter().any(|after| {
-            Some(after.physical.endpoint.as_str()) == active && !previous.listings.iter().any(|before| before.extends(after))
-        });
-        advanced |= self.compacted.iter().any(|after| {
-            Some(after.physical.endpoint.as_str()) == active && !previous.compacted.iter().any(|before| before.extends(after))
-        });
-
         advanced
+            || self.listings.iter().any(|after| {
+                Some(after.physical.endpoint.as_str()) == active
+                    && !directory_progress_for(&previous.listings, &after.parent, |entry| &entry.parent)
+                        .any(|before| before.extends(after))
+            })
+            || self.compacted.iter().any(|after| {
+                Some(after.physical.endpoint.as_str()) == active
+                    && !directory_progress_for(&previous.compacted, &after.parent, |entry| &entry.parent)
+                        .any(|before| before.extends(after))
+            })
     }
 }
 
@@ -1361,6 +1415,18 @@ impl DataUsageCache {
     }
 
     pub(crate) fn durable_scan_progress(&self) -> DataUsageDurableProgress {
+        let mut listings = Vec::new();
+        let mut compacted = Vec::new();
+        for directory in &self.info.scan_directory_work {
+            let (listing, aggregate) = directory.scheduling_progress(&self.info);
+            listings.extend(listing);
+            compacted.extend(aggregate);
+        }
+        // Cache readers can restore receipts in a different order from the producer.
+        if self.info.scan_directory_work.len() > 1 {
+            listings.sort_unstable_by(|left, right| left.parent.cmp(&right.parent));
+            compacted.sort_unstable_by(|left, right| left.parent.cmp(&right.parent));
+        }
         DataUsageDurableProgress {
             bucket: self.info.name.clone(),
             source: self.info.source,
@@ -1374,18 +1440,8 @@ impl DataUsageCache {
                 .filter_map(|(source, tree)| tree.frontier(&self.info).map(|last| (source.clone(), last.to_owned())))
                 .collect(),
             active_source: self.info.scan_directory_source.clone(),
-            listings: self
-                .info
-                .scan_directory_work
-                .iter()
-                .filter_map(|d| d.read_progress(&self.info))
-                .collect(),
-            compacted: self
-                .info
-                .scan_directory_work
-                .iter()
-                .filter_map(|d| d.progress(&self.info))
-                .collect(),
+            listings,
+            compacted,
             raw: self
                 .info
                 .scan_raw_enumeration_page_index
@@ -1458,39 +1514,53 @@ impl DataUsageCache {
             .into_iter()
             .filter(|(bucket, observation)| bucket == name && observation.matches(source, identity))
             .collect();
-        // A checkpoint is a durable traversal frontier, not a publication
-        // result.  A newer leader may adopt it only when the frontier is
-        // independently fenced by the bucket identity and has a validated
-        // cursor/coverage receipt.  Caches without that proof still take the
-        // normal rebuild path; this keeps an old, incomplete writer from
-        // authorizing a new leader to skip namespace coverage.
-        // Cycle deadlines advance both counters, so a validated frontier from
-        // an earlier cycle must remain eligible for adoption.
+        // The durable cursor is scoped to the bucket and its layout. The
+        // local publication epoch still fences writes, but can change on restart.
+        let saved_identity = self.info.scan_identity;
+        let checkpoint_identity_matches =
+            saved_identity.is_some_and(|saved| saved.is_valid() && saved.same_checkpoint_scope(&identity));
+        let frontier_receipt = checkpoint_identity_matches
+            .then(|| self.validated_scan_frontier_receipt())
+            .flatten()
+            .map(|(path, digest)| (clone_cache_value(path), digest));
+        let bare_cursor = self.validated_bare_scan_cursor().is_some();
+        let valid_cursor = frontier_receipt.is_some() || bare_cursor;
         let cross_epoch_checkpoint = self.info.leader_epoch < leader_epoch
-            && self.info.scan_identity == Some(identity)
-            && (self.validated_scan_frontier().is_some()
-                || self.validated_raw_enumeration_cursor().is_some()
-                || self.validated_raw_enumeration_page_index().is_some()
-                || self.info.scan_directory_work.iter().any(|d| d.is_bound_to(&self.info)));
-        let handoff_frontier = cross_epoch_checkpoint
-            .then(|| self.validated_scan_frontier().map(clone_cache_value))
-            .flatten();
+            && checkpoint_identity_matches
+            && (valid_cursor || self.has_validated_directory_position());
         let reusable = identity.is_valid()
             && name != DATA_USAGE_ROOT
             && self.info.name == name
             && self.info.source == Some(source)
             && (self.info.leader_epoch == leader_epoch || cross_epoch_checkpoint)
             && self.info.cache_key_format == DATA_USAGE_CACHE_KEY_FORMAT
-            && self.info.scan_identity == Some(identity)
+            && checkpoint_identity_matches
             && self.info.tier_registry_generation == Some(identity.tier_registry_generation)
             && (self.cache.is_empty() || self.checked_flatten_complete_scope(name).is_some());
         if reusable
+            && saved_identity == Some(identity)
             && self.info.snapshot_complete
             && self.info.scan_progress.is_none()
             && !self.has_scan_position()
             && self.info.scan_plan_digest == Some(scan_plan_digest)
         {
             return self.prepare_for_scan(name, next_cycle, leader_epoch, source, scan_plan_digest, true);
+        }
+        if reusable && (valid_cursor || self.has_validated_directory_position()) {
+            let reason = if self
+                .info
+                .scan_progress
+                .is_some_and(|progress| progress.started_plan != checkpoint_plan_digest)
+            {
+                "plan_changed"
+            } else if bare_cursor {
+                "cursor_without_receipt"
+            } else if cross_epoch_checkpoint || saved_identity != Some(identity) {
+                "cross_epoch"
+            } else {
+                "same_epoch"
+            };
+            counter!("rustfs_scanner_checkpoint_decisions_total", "decision" => "adopted", "reason" => reason).increment(1);
         }
         if !reusable {
             if self.has_scan_position() {
@@ -1504,15 +1574,23 @@ impl DataUsageCache {
                     "source_mismatch"
                 } else if self.info.cache_key_format != DATA_USAGE_CACHE_KEY_FORMAT {
                     "key_format_mismatch"
-                } else if self.info.scan_identity != Some(identity)
-                    || self.info.tier_registry_generation != Some(identity.tier_registry_generation)
-                {
+                } else if self.info.tier_registry_generation != Some(identity.tier_registry_generation) {
+                    "tier_generation_mismatch"
+                } else if !checkpoint_identity_matches {
                     "identity_mismatch"
                 } else if self.info.leader_epoch != leader_epoch && !cross_epoch_checkpoint {
                     "unvalidated_handoff"
+                } else if !valid_cursor && !self.has_validated_directory_position() {
+                    "invalid_cursor"
                 } else {
                     "incomplete_cache_scope"
                 };
+                counter!(
+                    "rustfs_scanner_checkpoint_decisions_total",
+                    "decision" => "reset",
+                    "reason" => reason
+                )
+                .increment(1);
                 warn!(
                     target: "rustfs::scanner::data_usage",
                     event = EVENT_SCANNER_CACHE_LOAD_STATE,
@@ -1560,9 +1638,9 @@ impl DataUsageCache {
         self.info.scan_directory_work = directory_work.into_iter().filter(|d| d.is_bound_to(&self.info)).collect();
         let cursor_is_valid = !self.has_scan_position()
             || !self.info.scan_directory_work.is_empty()
-            || self.validated_scan_frontier().is_some()
             || self.info.scan_raw_enumeration_cursor.is_some()
-            || self.info.scan_raw_enumeration_page_index.is_some();
+            || self.info.scan_raw_enumeration_page_index.is_some()
+            || (reusable && valid_cursor);
         if !cursor_is_valid {
             self.info.scan_progress = None;
         }
@@ -1574,14 +1652,14 @@ impl DataUsageCache {
         self.info.tier_registry_generation = Some(identity.tier_registry_generation);
         self.info.scan_identity = Some(identity);
         self.info.snapshot_complete = false;
-        if let Some(frontier) = handoff_frontier
-            && let Ok(digest) = self.coverage_prefix_digest(&frontier)
-            && let Some(receipt) = self.info.scan_coverage_receipt.as_mut()
-        {
-            // Migrate a legacy epoch-bound receipt while the old epoch is
-            // still available for validation.  New receipts deliberately do
-            // not bind to the process-local leader epoch.
-            receipt.digest = digest;
+        if reusable && let Some((frontier, digest)) = frontier_receipt {
+            if saved_identity != Some(identity) {
+                if self.seal_scan_frontier(Some(&frontier)).is_err() {
+                    self.info.scan_progress = None;
+                }
+            } else if cross_epoch_checkpoint && let Some(receipt) = self.info.scan_coverage_receipt.as_mut() {
+                receipt.digest = digest;
+            }
         }
         // A sweep without a durable position restarts from the first entry,
         // so it observes nothing under the plan that finished the previous
@@ -1719,24 +1797,64 @@ impl DataUsageCache {
     }
 
     pub(crate) fn validated_scan_frontier(&self) -> Option<&str> {
+        self.validated_scan_frontier_receipt().map(|(frontier, _)| frontier)
+    }
+
+    /// Verify the saved frontier and return the digest to retain at handoff.
+    fn validated_scan_frontier_receipt(&self) -> Option<(&str, [u8; 32])> {
         let receipt = self.info.scan_coverage_receipt.as_ref()?;
         let checkpoint = self.info.scan_checkpoint.as_ref()?;
-        (self.info.scan_progress.is_some()
+        let through = receipt.through.as_str();
+        if self.info.scan_progress.is_none()
+            || self.info.scan_identity.is_none_or(|identity| !identity.is_valid())
+            || self.info.source.is_none()
+            || through.len() > 16 * 1024
+            || checkpoint.version != DATA_USAGE_SCAN_CHECKPOINT_VERSION
+            || checkpoint.resume_after != through
+            || self.info.scan_resume_after.as_deref() != Some(through)
+            || through
+                .strip_prefix(&self.info.name)
+                .is_none_or(|suffix| !suffix.starts_with('/'))
+            || self.find(through).is_none()
+        {
+            return None;
+        }
+        let current = self.coverage_prefix_digest(through).ok();
+        // If a legacy proof validates but cannot be migrated, retain its bytes.
+        (current == Some(receipt.digest)
+            || self.v2_coverage_prefix_digest(through).ok() == Some(receipt.digest)
+            || self.legacy_coverage_prefix_digest(through).ok() == Some(receipt.digest))
+        .then_some((through, current.unwrap_or(receipt.digest)))
+    }
+
+    /// A legacy cursor can preserve a scheduling position. Only a validated
+    /// coverage receipt can authorize skipping a prefix.
+    pub(crate) fn validated_bare_scan_cursor(&self) -> Option<&str> {
+        let cursor = self.info.scan_resume_after.as_deref()?;
+        (self.info.scan_coverage_receipt.is_none()
+            && self.info.scan_progress.is_some()
             && self.info.scan_identity.is_some_and(|identity| identity.is_valid())
             && self.info.source.is_some()
-            && receipt.through.len() <= 16 * 1024
-            && checkpoint.version == DATA_USAGE_SCAN_CHECKPOINT_VERSION
-            && checkpoint.resume_after == receipt.through
-            && self.info.scan_resume_after.as_deref() == Some(receipt.through.as_str())
-            && receipt
-                .through
-                .strip_prefix(&self.info.name)
-                .is_some_and(|suffix| suffix.starts_with('/'))
-            && self.find(&receipt.through).is_some()
-            && (self.coverage_prefix_digest(&receipt.through).ok() == Some(receipt.digest)
-                || self.v2_coverage_prefix_digest(&receipt.through).ok() == Some(receipt.digest)
-                || self.legacy_coverage_prefix_digest(&receipt.through).ok() == Some(receipt.digest)))
-        .then_some(receipt.through.as_str())
+            && self.info.name != DATA_USAGE_ROOT
+            && cursor.len() <= DATA_USAGE_SCAN_CURSOR_MAX_BYTES
+            && !cursor.is_empty()
+            && path_is_in_bucket_scope(&self.info.name, cursor)
+            && self.find(cursor).is_some()
+            && self.info.scan_checkpoint.as_ref().is_none_or(|checkpoint| {
+                checkpoint.version == DATA_USAGE_SCAN_CHECKPOINT_VERSION && checkpoint.resume_after == cursor
+            }))
+        .then_some(cursor)
+    }
+
+    pub(crate) fn has_validated_directory_position(&self) -> bool {
+        self.validated_bare_scan_cursor().is_some()
+            || self.validated_raw_enumeration_cursor().is_some()
+            || self.validated_raw_enumeration_page_index().is_some()
+            || self
+                .info
+                .scan_directory_work
+                .iter()
+                .any(|receipt| receipt.is_bound_to(&self.info))
     }
 
     pub(crate) fn validated_raw_enumeration_cursor(&self) -> Option<&DataUsageRawEnumerationCursor> {

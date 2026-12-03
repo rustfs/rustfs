@@ -18,7 +18,7 @@ use crate::error::{KmsError, Result};
 use crate::types::EncryptionAlgorithm;
 use aes_gcm::{
     Aes256Gcm, Key, Nonce,
-    aead::{Aead, KeyInit},
+    aead::{Aead, AeadInOut, KeyInit},
 };
 use chacha20poly1305::ChaCha20Poly1305;
 use rand::RngExt;
@@ -83,20 +83,20 @@ impl ObjectCipher for AesCipher {
         let nonce = Nonce::try_from(iv).map_err(|_| KmsError::cryptographic_error("nonce", "Invalid nonce length"))?;
 
         // AES-GCM includes the tag in the ciphertext
-        let ciphertext_with_tag = self
+        let mut ciphertext_with_tag = self
             .cipher
             .encrypt(&nonce, aes_gcm::aead::Payload { msg: plaintext, aad })
             .map_err(KmsError::from_aes_gcm_error)?;
 
-        // Split ciphertext and tag
+        // Split ciphertext and tag without re-copying the ciphertext buffer
         let tag_size = self.tag_size();
         if ciphertext_with_tag.len() < tag_size {
             return Err(KmsError::cryptographic_error("AES-GCM encrypt", "Ciphertext too short for tag"));
         }
 
-        let (ciphertext, tag) = ciphertext_with_tag.split_at(ciphertext_with_tag.len() - tag_size);
+        let tag = ciphertext_with_tag.split_off(ciphertext_with_tag.len() - tag_size);
 
-        Ok((ciphertext.to_vec(), tag.to_vec()))
+        Ok((ciphertext_with_tag, tag))
     }
 
     fn decrypt(&self, ciphertext: &[u8], iv: &[u8], tag: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
@@ -109,20 +109,12 @@ impl ObjectCipher for AesCipher {
         }
 
         let nonce = Nonce::try_from(iv).map_err(|_| KmsError::cryptographic_error("nonce", "Invalid nonce length"))?;
+        let tag =
+            aes_gcm::Tag::try_from(tag).map_err(|_| KmsError::cryptographic_error("tag", "Invalid authentication tag length"))?;
 
-        // Combine ciphertext and tag for AES-GCM
-        let mut ciphertext_with_tag = ciphertext.to_vec();
-        ciphertext_with_tag.extend_from_slice(tag);
-
-        let plaintext = self
-            .cipher
-            .decrypt(
-                &nonce,
-                aes_gcm::aead::Payload {
-                    msg: &ciphertext_with_tag,
-                    aad,
-                },
-            )
+        let mut plaintext = ciphertext.to_vec();
+        self.cipher
+            .decrypt_inout_detached(&nonce, aad, plaintext.as_mut_slice().into(), &tag)
             .map_err(KmsError::from_aes_gcm_error)?;
 
         Ok(plaintext)
@@ -184,20 +176,20 @@ impl ObjectCipher for ChaCha20Cipher {
             chacha20poly1305::Nonce::try_from(iv).map_err(|_| KmsError::cryptographic_error("nonce", "Invalid nonce length"))?;
 
         // ChaCha20-Poly1305 includes the tag in the ciphertext
-        let ciphertext_with_tag = self
+        let mut ciphertext_with_tag = self
             .cipher
             .encrypt(&nonce, chacha20poly1305::aead::Payload { msg: plaintext, aad })
             .map_err(KmsError::from_chacha20_error)?;
 
-        // Split ciphertext and tag
+        // Split ciphertext and tag without re-copying the ciphertext buffer
         let tag_size = self.tag_size();
         if ciphertext_with_tag.len() < tag_size {
             return Err(KmsError::cryptographic_error("ChaCha20-Poly1305 encrypt", "Ciphertext too short for tag"));
         }
 
-        let (ciphertext, tag) = ciphertext_with_tag.split_at(ciphertext_with_tag.len() - tag_size);
+        let tag = ciphertext_with_tag.split_off(ciphertext_with_tag.len() - tag_size);
 
-        Ok((ciphertext.to_vec(), tag.to_vec()))
+        Ok((ciphertext_with_tag, tag))
     }
 
     fn decrypt(&self, ciphertext: &[u8], iv: &[u8], tag: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
@@ -211,20 +203,12 @@ impl ObjectCipher for ChaCha20Cipher {
 
         let nonce =
             chacha20poly1305::Nonce::try_from(iv).map_err(|_| KmsError::cryptographic_error("nonce", "Invalid nonce length"))?;
+        let tag = chacha20poly1305::Tag::try_from(tag)
+            .map_err(|_| KmsError::cryptographic_error("tag", "Invalid authentication tag length"))?;
 
-        // Combine ciphertext and tag for ChaCha20-Poly1305
-        let mut ciphertext_with_tag = ciphertext.to_vec();
-        ciphertext_with_tag.extend_from_slice(tag);
-
-        let plaintext = self
-            .cipher
-            .decrypt(
-                &nonce,
-                chacha20poly1305::aead::Payload {
-                    msg: &ciphertext_with_tag,
-                    aad,
-                },
-            )
+        let mut plaintext = ciphertext.to_vec();
+        self.cipher
+            .decrypt_inout_detached(&nonce, aad, plaintext.as_mut_slice().into(), &tag)
             .map_err(KmsError::from_chacha20_error)?;
 
         Ok(plaintext)

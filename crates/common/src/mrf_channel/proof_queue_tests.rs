@@ -15,6 +15,25 @@
 use super::*;
 use std::collections::VecDeque;
 
+fn consume_verified_mrf_repair_events_from_queue(
+    bucket: &str,
+    anchors: &mut Vec<MrfDurableRepairAnchor>,
+    events: &mut VecDeque<MrfVerifiedRepairEvent>,
+) -> usize {
+    let proved = {
+        let pending = anchors
+            .iter()
+            .filter(|anchor| anchor.bucket.as_ref() == bucket)
+            .map(|anchor| (anchor.proof_identity(), anchor))
+            .collect();
+        match_recorded_verified_mrf_repairs(events, &pending)
+            .into_iter()
+            .cloned()
+            .collect()
+    };
+    remove_proved_anchors(anchors, &proved)
+}
+
 fn proof_fixture() -> (MrfDurableRepairAnchor, MrfVerifiedRepairEvent) {
     let anchor = MrfDurableRepairAnchor {
         kind: MrfKind::PartialWrite,

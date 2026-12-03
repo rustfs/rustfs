@@ -15,7 +15,7 @@
 use crate::{
     GlobalLockManager, ObjectKey,
     error::Result,
-    fast_lock::{FastLockGuard, LockManager, LockMode, LockResult, ObjectLockRequest},
+    fast_lock::{FastLockGuard, LockMode, LockResult, ObjectLockRequest},
     types::{LockPriority, LockRequest, LockType},
 };
 use std::sync::Arc;
@@ -23,7 +23,7 @@ use std::time::Duration;
 
 /// Local lock handler using GlobalLockManager
 /// Directly uses FastObjectLockManager for high-performance local locking
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LocalLock {
     /// Global lock manager for fast local locks
     manager: Arc<GlobalLockManager>,
@@ -32,6 +32,14 @@ pub struct LocalLock {
 }
 
 impl LocalLock {
+    pub(crate) fn shares_write_backend(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.manager, &other.manager)
+    }
+
+    pub(crate) fn holds_guard(&self, guard: &FastLockGuard) -> bool {
+        matches!(self.manager.as_ref(), GlobalLockManager::Enabled(manager) if guard.is_held_on(manager.get_shard(guard.key())))
+    }
+
     /// Create new local lock
     pub fn new(namespace: String, manager: Arc<GlobalLockManager>) -> Self {
         Self::new_shared(namespace.into(), manager)
@@ -60,7 +68,7 @@ impl LocalLock {
             LockType::Exclusive => LockMode::Exclusive,
             LockType::Shared => LockMode::Shared,
         };
-        let owner: Arc<str> = request.owner.clone().into();
+        let owner: Arc<str> = Arc::from(request.owner.as_str());
 
         // Convert LockPriority from types::LockPriority to fast_lock::types::LockPriority
         let fast_priority = match request.priority {
@@ -79,7 +87,7 @@ impl LocalLock {
             priority: fast_priority,
         };
 
-        match self.manager.as_ref().acquire_lock(object_request).await {
+        match self.manager.acquire_lock_fast(object_request).await {
             Ok(guard) => Ok(Some(guard)),
             Err(_) => Ok(None),
         }
@@ -93,10 +101,13 @@ impl LocalLock {
         timeout: Duration,
         ttl: Duration,
     ) -> Result<Option<FastLockGuard>> {
-        let req = LockRequest::new(resource, LockType::Exclusive, owner)
+        let object_request = ObjectLockRequest::new_write(resource, owner)
             .with_acquire_timeout(timeout)
-            .with_ttl(ttl);
-        self.acquire_guard(&req).await
+            .with_lock_timeout(ttl);
+        match self.manager.acquire_lock_fast(object_request).await {
+            Ok(guard) => Ok(Some(guard)),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Convenience: acquire shared lock as a guard
@@ -107,10 +118,13 @@ impl LocalLock {
         timeout: Duration,
         ttl: Duration,
     ) -> Result<Option<FastLockGuard>> {
-        let req = LockRequest::new(resource, LockType::Shared, owner)
+        let object_request = ObjectLockRequest::new_read(resource, owner)
             .with_acquire_timeout(timeout)
-            .with_ttl(ttl);
-        self.acquire_guard(&req).await
+            .with_lock_timeout(ttl);
+        match self.manager.acquire_lock_fast(object_request).await {
+            Ok(guard) => Ok(Some(guard)),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Acquire exclusive locks for many independent resources in one batched
@@ -140,7 +154,7 @@ impl LocalLock {
             owner: owner.into(),
             all_or_nothing: false,
         };
-        let outcome = self.manager.acquire_locks_batch(batch).await;
+        let outcome = self.manager.acquire_locks_batch_fast(batch).await;
         let mut guards = outcome
             .successful_locks
             .into_iter()

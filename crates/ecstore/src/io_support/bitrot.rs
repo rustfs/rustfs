@@ -213,11 +213,9 @@ fn buffer_local_shard_stream(reader: ShardReader, length: usize) -> disk::error:
         // enlarge that reservation and allocate a second, unaccounted buffer.
         return Ok(ShardReader::Stream(Box::new(reader.take(limit))));
     }
-    // Small layout stripes otherwise dispatch a blocking file read per frame.
-    // Short ranges keep direct reads: the caller's conservative stream span
-    // can include an extra stripe beyond the final requested block. Long
-    // streams stay bounded to that span; prefetched frames still authenticate
-    // individually when consumed by the bitrot reader.
+    // Buffer long reads of small frames to avoid a blocking dispatch per frame.
+    // Prefetch stays within the requested span, and each frame authenticates
+    // when consumed by the bitrot reader.
     Ok(ShardReader::Stream(Box::new(tokio::io::BufReader::with_capacity(
         256 * 1024,
         reader.take(limit),
@@ -1135,15 +1133,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buffered_local_shard_stream_does_not_prefetch_conservative_short_range_tail() {
+    async fn buffered_local_shard_stream_keeps_short_range_reads_direct() {
         const BLOCK: usize = 256 * 1024;
         const SHARD: usize = BLOCK / 2;
         let algo = HashAlgorithm::HighwayHash256S;
-        let erasure = crate::erasure::coding::Erasure::new(2, 2, BLOCK);
-        // An aligned 1 MiB Range consumes four data-shard frames, while the
-        // existing reader planner conservatively opens five logical shards.
-        let logical_window = erasure.shard_file_offset(0, 4 * BLOCK, 6 * BLOCK);
-        assert_eq!(logical_window, 5 * SHARD);
+        // A short stream may be consumed only in part before cancellation.
+        let logical_window = 5 * SHARD;
         let (_, wire_window) = adjust_shard_read_params(0, logical_window, SHARD, &algo);
         let payload = vec![73; SHARD];
         let mut encoded = Vec::new();
@@ -1152,10 +1147,7 @@ mod tests {
             for _ in 0..4 {
                 writer.write(&payload).await.expect("encode requested range frames");
             }
-            writer
-                .write(&vec![99; SHARD])
-                .await
-                .expect("encode unrequested conservative tail frame");
+            writer.write(&vec![99; SHARD]).await.expect("encode unread tail frame");
         }
         assert_eq!(encoded.len(), wire_window);
         let reads = Arc::new(AtomicUsize::new(0));
@@ -1168,7 +1160,7 @@ mod tests {
             })),
             wire_window,
         )
-        .expect("open conservative short range stream");
+        .expect("open short range stream");
         let mut reader = BitrotReader::new(source, SHARD, algo.clone(), false);
         let mut output = Vec::new();
         for _ in 0..4 {

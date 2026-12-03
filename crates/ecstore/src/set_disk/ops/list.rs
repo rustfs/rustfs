@@ -27,7 +27,7 @@ use super::super::{
 use crate::disk::DiskAPI;
 
 impl SetDisks {
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     pub async fn delete_all(&self, bucket: &str, prefix: &str) -> Result<()> {
         let (result, disks) = ListOperations::new(self.ctx())
             .delete_all_observed(bucket, prefix, None)

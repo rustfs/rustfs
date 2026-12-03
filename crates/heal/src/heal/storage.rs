@@ -30,8 +30,8 @@ use super::outcome::{HealObjectDisposition, HealObjectIdentity, HealObjectKind, 
 use super::progress::stable_generation;
 pub use super::replacement_execution::ReplacementExecution;
 use super::storage_api::owner::{
-    EcstoreHealLifecycleExpiryContext, PhysicalResourcePlan, ecstore_load_admin_data_usage_from_backend_cached,
-    ecstore_with_background_resource_set,
+    EcstoreDynamicStoreHandle, EcstoreHealLifecycleExpiryContext, PhysicalResourcePlan,
+    ecstore_load_admin_data_usage_from_backend_cached, ecstore_with_background_resource_set,
 };
 use super::storage_api::storage::{
     BucketInfo, BucketOperations, DiskSetSelector, EcstoreHealObjectStorageResult, HealOperations as _, ListOperations as _,
@@ -582,6 +582,10 @@ pub trait HealStorageAPI: Send + Sync {
             .await
     }
 
+    async fn probe_mrf_unversioned_absence(&self, _anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Heal object using ecstore
     async fn heal_object(
         &self,
@@ -982,14 +986,14 @@ async fn await_admitted_object<T>(
 
 /// ECStore Heal storage layer implementation
 pub struct ECStoreHealStorage {
-    ecstore: Arc<ECStore>,
+    store_handle: EcstoreDynamicStoreHandle,
     admission: Option<Arc<NodeAdmission>>,
 }
 
 impl ECStoreHealStorage {
     pub fn new(ecstore: Arc<ECStore>) -> Self {
         Self {
-            ecstore,
+            store_handle: ecstore.dynamic_handle(),
             admission: None,
         }
     }
@@ -999,6 +1003,12 @@ impl ECStoreHealStorage {
     pub fn with_admission(mut self, admission: Option<Arc<NodeAdmission>>) -> Self {
         self.admission = admission;
         self
+    }
+
+    /// Resolve the live hot-reloaded `ECStore` generation for this instance
+    /// context without pinning retired generations in memory.
+    fn live_ecstore(&self) -> Arc<ECStore> {
+        self.store_handle.current()
     }
 
     async fn heal_object_admitted(
@@ -1011,7 +1021,7 @@ impl ECStoreHealStorage {
     ) -> Result<(HealResultItem, Option<Error>)> {
         run_background_object_inner(
             self.admission.as_ref(),
-            || self.ecstore.physical_heal_plan(object, opts).map_err(Error::Storage),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
             opts,
             task_cancel,
             |result: &(HealResultItem, Option<Error>)| result.1.is_none(),
@@ -1038,7 +1048,7 @@ impl ECStoreHealStorage {
                     object,
                     version_id,
                     opts,
-                    self.ecstore.heal_object(bucket, object, version_id_str, opts).await,
+                    self.live_ecstore().heal_object(bucket, object, version_id_str, opts).await,
                 )
             }),
         )
@@ -1094,7 +1104,7 @@ impl ECStoreHealStorage {
 
     async fn resume_disk_inventory(&self, set_disk_id: &str) -> Result<Vec<DiskStore>> {
         let (pool_idx, set_idx) = crate::heal::utils::parse_set_disk_id(set_disk_id)?;
-        let disks = StorageAdminApi::disk_set_inventory(self.ecstore.as_ref(), DiskSetSelector::new(pool_idx, set_idx))
+        let disks = StorageAdminApi::disk_set_inventory(self.live_ecstore().as_ref(), DiskSetSelector::new(pool_idx, set_idx))
             .await
             .map_err(|e| Error::TaskExecutionFailed {
                 message: format!("Failed to get disks for pool {pool_idx} set {set_idx}: {e}"),
@@ -1157,7 +1167,7 @@ impl ECStoreHealStorage {
         {
             let bucket_incarnation_id = match expected {
                 Some(expected) => Some(expected),
-                None => self.ecstore.bucket_incarnation_id(bucket).await.ok(),
+                None => self.live_ecstore().bucket_incarnation_id(bucket).await.ok(),
             };
             bucket_incarnation_id
                 .and_then(|incarnation| verified_object_receipt(bucket, object, version_id, opts, &item, incarnation))
@@ -1183,7 +1193,7 @@ impl ECStoreHealStorage {
             "Heal storage request started"
         );
 
-        let reader = match (*self.ecstore)
+        let reader = match (*self.live_ecstore())
             .get_object_reader(bucket, object, None, Default::default(), &Default::default())
             .await
         {
@@ -1280,7 +1290,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         opts: &HealOpts,
     ) -> Result<HealStorageObjectResult> {
         let removed = self
-            .ecstore
+            .live_ecstore()
             .purge_delete_marker_with_proof(bucket, object, version_id, purge, opts)
             .await
             .map_err(Error::Storage)?;
@@ -1309,7 +1319,7 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn admit_bucket_incarnation(&self, bucket: &str) -> Result<Uuid> {
-        match self.ecstore.bucket_incarnation_id_from_disk(bucket).await {
+        match self.live_ecstore().bucket_incarnation_id_from_disk(bucket).await {
             Ok(id) if !id.is_nil() => Ok(id),
             Ok(_) | Err(StorageError::BucketNotFound(_)) => Err(Error::StaleBucketIncarnation {
                 bucket: bucket.to_owned(),
@@ -1320,7 +1330,7 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn heal_bucket_at_incarnation(&self, bucket: &str, expected: Uuid, opts: &HealOpts) -> Result<HealResultItem> {
-        self.ecstore
+        self.live_ecstore()
             .heal_bucket_at_incarnation(bucket, expected, opts)
             .await
             .map_err(|error| incarnation_storage_error(bucket, expected, error))
@@ -1336,12 +1346,12 @@ impl HealStorageAPI for ECStoreHealStorage {
     ) -> Result<HealStorageObjectResult> {
         run_background_object(
             self.admission.as_ref(),
-            || self.ecstore.physical_heal_plan(object, opts).map_err(Error::Storage),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
             opts,
             |result: &HealStorageObjectResult| result.error.is_none(),
             boxed_object_operation(|| async {
                 let result = self
-                    .ecstore
+                    .live_ecstore()
                     .heal_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
                     .await
                     .map_err(|error| incarnation_storage_error(bucket, expected, error))?;
@@ -1364,13 +1374,13 @@ impl HealStorageAPI for ECStoreHealStorage {
     ) -> Result<HealStorageObjectResult> {
         run_background_object_inner(
             self.admission.as_ref(),
-            || self.ecstore.physical_heal_plan(object, opts).map_err(Error::Storage),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
             opts,
             Some(task_cancel),
             |result: &HealStorageObjectResult| result.error.is_none(),
             boxed_object_operation(|| async {
                 let result = self
-                    .ecstore
+                    .live_ecstore()
                     .heal_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
                     .await
                     .map_err(|error| incarnation_storage_error(bucket, expected, error))?;
@@ -1392,12 +1402,12 @@ impl HealStorageAPI for ECStoreHealStorage {
     ) -> Result<HealStorageObjectResult> {
         run_background_object(
             self.admission.as_ref(),
-            || self.ecstore.physical_heal_plan(object, opts).map_err(Error::Storage),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
             opts,
             |result: &HealStorageObjectResult| result.error.is_none(),
             boxed_object_operation(|| async {
                 let result = self
-                    .ecstore
+                    .live_ecstore()
                     .heal_mrf_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
                     .await
                     .map_err(|error| incarnation_storage_error(bucket, expected, error))?;
@@ -1405,6 +1415,26 @@ impl HealStorageAPI for ECStoreHealStorage {
                     .object_result_with_receipt(bucket, object, version_id, opts, result, Some(expected))
                     .await)
             }),
+        )
+        .await
+    }
+
+    async fn probe_mrf_unversioned_absence(&self, anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> Result<bool> {
+        let Some(scope) = anchor.scope else {
+            return Ok(false);
+        };
+        let opts = HealOpts {
+            pool: Some(scope.pool_index as usize),
+            set: Some(scope.set_index as usize),
+            ..Default::default()
+        };
+        let store = self.live_ecstore();
+        run_background_object(
+            self.admission.as_ref(),
+            || store.physical_heal_plan(&anchor.object, &opts).map_err(Error::Storage),
+            &opts,
+            |_| true,
+            boxed_object_operation(|| async { store.probe_mrf_unversioned_absence(anchor).await.map_err(Error::Storage) }),
         )
         .await
     }
@@ -1421,7 +1451,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             "Heal storage request started"
         );
 
-        match self.ecstore.get_object_info(bucket, object, &Default::default()).await {
+        match self.live_ecstore().get_object_info(bucket, object, &Default::default()).await {
             Ok(info) => Ok(Some(info)),
             Err(e) => {
                 // Map ObjectNotFound to None to align with Option return type
@@ -1557,8 +1587,9 @@ impl HealStorageAPI for ECStoreHealStorage {
             "Heal storage admin operation started"
         );
 
-        match self.ecstore.get_bucket_info(bucket, &Default::default()).await {
+        match self.live_ecstore().get_bucket_info(bucket, &Default::default()).await {
             Ok(info) => Ok(Some(info)),
+            Err(StorageError::VolumeNotFound | StorageError::BucketNotFound(_)) => Ok(None),
             Err(e) => {
                 error!(
                     target: "rustfs::heal::storage",
@@ -1577,24 +1608,19 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn mrf_bucket_incarnation_id(&self, bucket: &str) -> Result<Option<Uuid>> {
-        match self.ecstore.bucket_incarnation_id(bucket).await {
-            Ok(incarnation) => Ok(Some(incarnation)),
-            // A missing bucket leaves the current identity unresolved. It is
-            // not a retirement receipt for an unknown source generation.
-            Err(StorageError::BucketNotFound(_)) => Ok(None),
-            Err(error) => Err(Error::Storage(error)),
-        }
+        // A missing identity leaves the source generation unresolved for MRF replay.
+        self.bucket_incarnation_id(bucket).await
     }
 
     async fn replacement_bucket_incarnation(&self, bucket: &str) -> Result<Option<Uuid>> {
-        self.ecstore
+        self.live_ecstore()
             .replacement_bucket_incarnation_from_disk(bucket)
             .await
             .map_err(Error::Storage)
     }
 
     async fn mrf_bucket_incarnation_retired(&self, bucket: &str, expected: Uuid) -> Result<bool> {
-        self.ecstore
+        self.live_ecstore()
             .is_bucket_incarnation_retired(bucket, expected)
             .await
             .map_err(Error::Storage)
@@ -1605,7 +1631,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             return Ok(None);
         }
 
-        let info = match ecstore_load_admin_data_usage_from_backend_cached(self.ecstore.clone()).await {
+        let info = match ecstore_load_admin_data_usage_from_backend_cached(self.live_ecstore()).await {
             Ok(info) if info.is_complete_bucket_usage_snapshot() => info,
             Ok(_) | Err(_) => return Ok(None),
         };
@@ -1663,7 +1689,7 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn load_heal_lifecycle_expiry_context(&self, bucket: &str) -> Result<Option<HealLifecycleExpiryContext>> {
-        match self.ecstore.load_heal_lifecycle_expiry_context(bucket).await {
+        match self.live_ecstore().load_heal_lifecycle_expiry_context(bucket).await {
             Ok(Some(context)) => Ok(Some(HealLifecycleExpiryContext::ecstore(context))),
             Ok(None) => Ok(None),
             Err(err) => {
@@ -1696,7 +1722,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             HealLifecycleExpiryContextInner::Test => return Ok(false),
         };
         match self
-            .ecstore
+            .live_ecstore()
             .enqueue_heal_lifecycle_expiry(context, bucket, object, version_id, object_info)
             .await
         {
@@ -1721,7 +1747,7 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn list_buckets_for_admin_heal(&self, selector: Option<DiskSetSelector>) -> Result<Vec<BucketInfo>> {
-        let listing = self.ecstore.list_buckets_for_admin_heal(selector).await?;
+        let listing = self.live_ecstore().list_buckets_for_admin_heal(selector).await?;
         if !listing.topology_complete {
             return Err(Error::BucketDiscoveryIncomplete);
         }
@@ -1739,7 +1765,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             "Heal storage admin operation started"
         );
 
-        match self.ecstore.list_bucket(&Default::default()).await {
+        match self.live_ecstore().list_bucket(&Default::default()).await {
             Ok(buckets) => Ok(buckets),
             Err(e) => {
                 error!(
@@ -1776,7 +1802,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             ..Default::default()
         };
 
-        match self.ecstore.get_object_info(bucket, object, &opts).await {
+        match self.live_ecstore().get_object_info(bucket, object, &opts).await {
             Ok(_) => Ok(true), // Object exists
             Err(e) => {
                 if matches!(e, StorageError::ObjectNotFound(_, _)) {
@@ -1828,11 +1854,11 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn bucket_incarnation_id(&self, bucket: &str) -> Result<Option<Uuid>> {
-        self.ecstore
-            .bucket_incarnation_id(bucket)
-            .await
-            .map(Some)
-            .map_err(Error::Storage)
+        match self.live_ecstore().bucket_incarnation_id(bucket).await {
+            Ok(id) => Ok(Some(id)),
+            Err(StorageError::BucketNotFound(_)) => Ok(None),
+            Err(error) => Err(Error::Storage(error)),
+        }
     }
 
     async fn heal_object(
@@ -1866,12 +1892,12 @@ impl HealStorageAPI for ECStoreHealStorage {
     ) -> Result<HealStorageObjectResult> {
         run_background_object(
             self.admission.as_ref(),
-            || self.ecstore.physical_heal_plan(object, opts).map_err(Error::Storage),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
             opts,
             |result: &HealStorageObjectResult| result.error.is_none(),
             boxed_object_operation(|| async {
                 let result = self
-                    .ecstore
+                    .live_ecstore()
                     .heal_object_with_proof(bucket, object, version_id.unwrap_or(""), opts)
                     .await
                     .map_err(Error::Storage)?;
@@ -1890,10 +1916,13 @@ impl HealStorageAPI for ECStoreHealStorage {
         expected: Option<Uuid>,
         opts: &HealOpts,
     ) -> Result<Option<HealResultItem>> {
-        self.ecstore
+        self.live_ecstore()
             .recover_delete_transactions_at_incarnation(bucket, object, expected, opts)
             .await
-            .map_err(Error::Storage)
+            .map_err(|error| match expected {
+                Some(expected) => incarnation_storage_error(bucket, expected, error),
+                None => Error::Storage(error),
+            })
     }
 
     async fn recover_delete_prefix_transactions(
@@ -1903,10 +1932,13 @@ impl HealStorageAPI for ECStoreHealStorage {
         expected: Option<Uuid>,
         opts: &HealOpts,
     ) -> Result<Option<HealResultItem>> {
-        self.ecstore
+        self.live_ecstore()
             .recover_delete_prefix_at_incarnation(bucket, prefix, expected, opts)
             .await
-            .map_err(Error::Storage)
+            .map_err(|error| match expected {
+                Some(expected) => incarnation_storage_error(bucket, expected, error),
+                None => Error::Storage(error),
+            })
     }
 
     async fn heal_bucket(&self, bucket: &str, opts: &HealOpts) -> Result<HealResultItem> {
@@ -1923,7 +1955,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             "Heal storage repair started"
         );
 
-        match self.ecstore.heal_bucket(bucket, opts).await {
+        match self.live_ecstore().heal_bucket(bucket, opts).await {
             Ok(result) => {
                 debug!(
                     target: "rustfs::heal::storage",
@@ -1967,7 +1999,7 @@ impl HealStorageAPI for ECStoreHealStorage {
             "Heal storage repair started"
         );
 
-        match self.ecstore.heal_format(dry_run).await {
+        match self.live_ecstore().heal_format(dry_run).await {
             Ok((result, ecstore_error)) => {
                 let error = ecstore_error.map(Error::Storage);
                 debug!(
@@ -2006,7 +2038,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         set_index: usize,
         targets: &[String],
     ) -> Result<(HealResultItem, Option<Error>)> {
-        self.ecstore
+        self.live_ecstore()
             .heal_replacement_format(dry_run, pool_index, set_index, targets)
             .await
             .map(|(result, error)| (result, error.map(Error::Storage)))
@@ -2020,13 +2052,13 @@ impl HealStorageAPI for ECStoreHealStorage {
         let set_index = opts
             .set
             .ok_or_else(|| Error::other("replacement pool metadata placement is missing set scope"))?;
-        self.ecstore
+        self.live_ecstore()
             .replacement_pool_metadata_required(pool_index, set_index)
             .map_err(Error::Storage)
     }
 
     async fn heal_replacement_bucket_metadata(&self, bucket: &str, opts: &HealOpts, targets: &[String]) -> Result<()> {
-        self.ecstore
+        self.live_ecstore()
             .heal_replacement_bucket_metadata(bucket, opts, targets)
             .await
             .map_err(Error::Storage)
@@ -2039,7 +2071,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         opts: &HealOpts,
         targets: &[String],
     ) -> Result<()> {
-        self.ecstore
+        self.live_ecstore()
             .heal_replacement_bucket_metadata_at_incarnation(bucket, expected, opts, targets)
             .await
             .map_err(|error| incarnation_storage_error(bucket, expected, error))
@@ -2059,7 +2091,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         let set_index = opts
             .set
             .ok_or_else(|| Error::other("replacement target readback is missing set scope"))?;
-        self.ecstore
+        self.live_ecstore()
             .replacement_targets_have_version(bucket, object, version_id.unwrap_or(""), pool_index, set_index, targets)
             .await
             .map_err(Error::Storage)
@@ -2094,8 +2126,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         // Enumerate EVERY version (not just the latest) so old versions and
         // delete-marker-latest objects are healed too.
         let list_info = match self
-            .ecstore
-            .clone()
+            .live_ecstore()
             .list_object_versions(bucket, prefix, marker, version_marker, None, MAX_KEYS)
             .await
         {
@@ -2175,7 +2206,7 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn heal_erasure_set_scopes(&self, opts: &HealOpts) -> Result<Option<Vec<(usize, usize)>>> {
-        self.ecstore
+        self.live_ecstore()
             .heal_erasure_set_scopes(opts)
             .await
             .map(Some)
@@ -2216,7 +2247,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         let forward_to = decode_disk_walk_token(continuation_token.unwrap_or(""));
 
         let (versions, next_forward, is_truncated) = self
-            .ecstore
+            .live_ecstore()
             .heal_walk_versions_page(
                 pool_idx,
                 set_idx,
@@ -2499,7 +2530,7 @@ impl HealStorageAPI for ECStoreHealStorage {
 
     async fn replacement_preformat_retry_is_safe(&self, set_disk_id: &str, targets: &[String]) -> Result<bool> {
         let (pool_index, set_index) = crate::heal::utils::parse_set_disk_id(set_disk_id)?;
-        self.ecstore
+        self.live_ecstore()
             .replacement_preformat_retry_is_safe(pool_index, set_index, targets)
             .await
             .map_err(Error::Storage)

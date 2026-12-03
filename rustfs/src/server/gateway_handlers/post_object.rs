@@ -202,7 +202,7 @@ impl PostObjectHandler for GatewayBackend {
                 .await
                 .map_err(handler_error)?;
             let output = DefaultObjectUsecase::with_context(self.server_ctx.app_context())
-                .execute_put_object_owned(envelope, input)
+                .execute_put_object(envelope, input)
                 .await
                 .map_err(handler_error)?;
             let dto = dto::PostObjectOutput {

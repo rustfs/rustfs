@@ -16,7 +16,8 @@ collection:
 - [Read-only BTF declaration inspection](operations/btf-prototype-inspection.md) — bounded prototypes and scalar member layouts, explicit void handling, and independent native references.
 
 - [Internode HTTP streaming transport](operations/internode-http-transport.md) — protocol selection, pooled connection isolation, and distributed read validation.
-- [cuObject S3-over-RDMA GET](operations/cuobject-s3-over-rdma.md) — optional `cuobject` feature: GET straight into client GPU/host memory via `x-amz-rdma-token`; build, settings, wire contract.
+- [S3-over-RDMA on NIXL/UCX](operations/nixl-s3-over-rdma.md) — optional `nixl` feature: GET, PUT, UploadPart, and internode shard traffic over NIXL/UCX into client GPU or host memory; build, settings, wire contract, and large-PUT tuning.
+- [cuObject S3-over-RDMA](operations/cuobject-s3-over-rdma.md) — optional `cuobject` feature: GET, PUT, and UploadPart straight into client GPU/host memory via `x-amz-rdma-token` and GDS `cufile.json`; build, settings, wire contract.
 - [Erasure shard size](operations/erasure-shard-size.md) — `RUSTFS_ERASURE_SHARD_BYTES`: larger, aligned shards for new objects; rules and memory cost.
 - [Object data cache fill on PUT](operations/object-data-cache-fill-on-put.md) — `RUSTFS_OBJECT_DATA_CACHE_FILL_ON_PUT`: insert plain streaming PUT bodies so the first GET hits.
 
@@ -25,6 +26,8 @@ collection:
 - [Table maintenance periodic queueing](operations/s3-tables-maintenance-scheduler.md) — opt-in scheduling, limits, worker handoff, and recovery.
 
 - [S3 Tables catalog lifecycle](operations/s3-tables-catalog-lifecycle.md) — disablement, fenced empty-table cleanup, and registration-cache boundaries.
+
+- [S3 Vectors maintenance](operations/s3-vectors-maintenance.md) — background IAM identity, Catalog publications, exact cleanup, shutdown and upgrade requirements.
 
 For PUT cleanup admission, blocking-pool isolation, and optional CPU affinity,
 see [PUT cleanup isolation](operations/put-cleanup-isolation.md).

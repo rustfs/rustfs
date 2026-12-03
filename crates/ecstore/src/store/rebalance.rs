@@ -876,6 +876,25 @@ impl ECStore {
             .await
     }
 
+    /// Completed sources have passed the terminal empty-pool verification and can
+    /// be removed from the deployment. Active, failed and canceled sources remain readable.
+    pub(super) async fn completed_decommission_pools(&self) -> Vec<usize> {
+        self.pool_meta
+            .read()
+            .await
+            .pools
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, status)| {
+                status
+                    .decommission
+                    .as_ref()
+                    .filter(|info| info.complete && !info.failed && !info.canceled && info.unresolved_entries.is_empty())
+                    .map(|_| idx)
+            })
+            .collect()
+    }
+
     /// Observe every pool for a conditional-write preflight. This does not
     /// hold the namespace locks needed to prove a condition at publication.
     pub(super) async fn get_latest_object_info_for_conditional_write(
@@ -904,9 +923,14 @@ impl ECStore {
         } else {
             None
         };
+        let completed = if require_all_pools && !is_meta_bucketname(bucket) {
+            self.completed_decommission_pools().await
+        } else {
+            Vec::new()
+        };
         let mut futures = Vec::with_capacity(self.pools.len());
         for (idx, pool) in self.pools.iter().enumerate() {
-            if suspended_pools.as_ref().is_some_and(|pools| pools[idx]) {
+            if completed.contains(&idx) || suspended_pools.as_ref().is_some_and(|pools| pools[idx]) {
                 continue;
             }
 

@@ -855,6 +855,10 @@ fn classify_transport_error(
         return InternodeHttpErrorKind::BodyStreamAborted;
     }
 
+    if let Some(kind) = find_request_phase_close_in_chain(err) {
+        return kind;
+    }
+
     InternodeHttpErrorKind::Unknown
 }
 
@@ -864,8 +868,13 @@ fn find_transport_error_kind_in_chain(err: &(dyn std::error::Error + 'static)) -
     while let Some(current) = source {
         if let Some(io_err) = current.downcast_ref::<io::Error>() {
             match io_err.kind() {
-                io::ErrorKind::ConnectionRefused => return Some(InternodeHttpErrorKind::ConnectionRefused),
-                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted => {
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::AddrNotAvailable => {
+                    return Some(InternodeHttpErrorKind::ConnectionRefused);
+                }
+                io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NotConnected => {
                     return Some(InternodeHttpErrorKind::ConnectionReset);
                 }
                 io::ErrorKind::TimedOut => return Some(InternodeHttpErrorKind::ConnectTimeout),
@@ -875,9 +884,31 @@ fn find_transport_error_kind_in_chain(err: &(dyn std::error::Error + 'static)) -
                 _ => {}
             }
         }
-        if current
-            .downcast_ref::<hyper::Error>()
-            .is_some_and(hyper::Error::is_incomplete_message)
+        if let Some(hyper_err) = current.downcast_ref::<hyper::Error>() {
+            if hyper_err.is_body_write_aborted() {
+                return Some(InternodeHttpErrorKind::BodyStreamAborted);
+            }
+            if hyper_err.is_incomplete_message() {
+                return Some(InternodeHttpErrorKind::ConnectionReset);
+            }
+        }
+        source = current.source();
+    }
+    None
+}
+
+/// Map pooled HTTP/1.1 request-dispatch closes (`is_closed` / `is_canceled` / `UnexpectedEof`)
+/// after `is_body` has been checked so response-body truncations retain `BodyStreamAborted`.
+fn find_request_phase_close_in_chain(err: &(dyn std::error::Error + 'static)) -> Option<InternodeHttpErrorKind> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(current) = source {
+        if let Some(io_err) = current.downcast_ref::<io::Error>()
+            && io_err.kind() == io::ErrorKind::UnexpectedEof
+        {
+            return Some(InternodeHttpErrorKind::ConnectionReset);
+        }
+        if let Some(hyper_err) = current.downcast_ref::<hyper::Error>()
+            && (hyper_err.is_closed() || hyper_err.is_canceled())
         {
             return Some(InternodeHttpErrorKind::ConnectionReset);
         }
@@ -1004,6 +1035,7 @@ pub type ChunkReaderBox = Box<dyn ChunkReader>;
 
 struct HttpReaderInit {
     stream: HttpByteStream,
+    response_headers: HeaderMap,
     track_internode_metrics: bool,
     internode_operation: Option<&'static str>,
     stall_timeout: Option<Duration>,
@@ -1015,6 +1047,7 @@ pin_project! {
         url:String,
         method: Method,
         headers: HeaderMap,
+        response_headers: HeaderMap,
         track_internode_metrics: bool,
         internode_operation: Option<&'static str>,
         stall_timeout: Option<Duration>,
@@ -1028,6 +1061,7 @@ pin_project! {
 
 pin_project! {
     pub struct HttpChunkReader {
+        response_headers: HeaderMap,
         track_internode_metrics: bool,
         internode_operation: Option<&'static str>,
         stall_timeout: Option<Duration>,
@@ -1085,6 +1119,7 @@ impl HttpReader {
             url,
             method,
             headers,
+            response_headers: init.response_headers,
             track_internode_metrics: init.track_internode_metrics,
             internode_operation: init.internode_operation,
             stall_timer: None,
@@ -1191,6 +1226,7 @@ impl HttpReader {
 
         record_internode_outgoing_request(track_internode_metrics, internode_operation);
 
+        let response_headers = resp.headers().clone();
         let stream_error_url = url.to_owned();
         let stream_error_method = method.clone();
         let stream = resp.bytes_stream().map_err(move |e| {
@@ -1202,6 +1238,7 @@ impl HttpReader {
 
         Ok(HttpReaderInit {
             stream: Box::pin(stream),
+            response_headers,
             track_internode_metrics,
             internode_operation,
             stall_timeout,
@@ -1216,6 +1253,9 @@ impl HttpReader {
     }
     pub fn headers(&self) -> &HeaderMap {
         &self.headers
+    }
+    pub fn response_headers(&self) -> &HeaderMap {
+        &self.response_headers
     }
 }
 
@@ -1282,6 +1322,7 @@ impl HttpChunkReader {
         let init = HttpReader::open(&url, &method, &headers, body, stall_timeout, ReaderConnection::Pooled).await?;
         Ok(Self {
             inner: init.stream,
+            response_headers: init.response_headers,
             current: None,
             track_internode_metrics: init.track_internode_metrics,
             internode_operation: init.internode_operation,
@@ -1303,6 +1344,7 @@ impl HttpChunkReader {
         let init = HttpReader::open(&url, &method, &headers, body, stall_timeout, ReaderConnection::Fresh).await?;
         Ok(Self {
             inner: init.stream,
+            response_headers: init.response_headers,
             current: None,
             track_internode_metrics: init.track_internode_metrics,
             internode_operation: init.internode_operation,
@@ -1312,6 +1354,10 @@ impl HttpChunkReader {
             duration_recorded: false,
             consecutive_empty_chunks: 0,
         })
+    }
+
+    pub fn response_headers(&self) -> &HeaderMap {
+        &self.response_headers
     }
 }
 
@@ -2172,6 +2218,8 @@ mod tests {
             io::ErrorKind::ConnectionReset,
             io::ErrorKind::BrokenPipe,
             io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::NotConnected,
         ] {
             let err = WrapperError::new("transport", Some(io_source(io_kind)));
             assert_eq!(
@@ -2180,6 +2228,57 @@ mod tests {
                 "{io_kind:?} should map to ConnectionReset"
             );
         }
+    }
+
+    #[test]
+    fn classify_io_addr_not_available_maps_to_refused() {
+        let err = WrapperError::new("ephemeral port exhausted", Some(io_source(io::ErrorKind::AddrNotAvailable)));
+        assert_eq!(
+            classify_transport_error(&err, false, false, false),
+            InternodeHttpErrorKind::ConnectionRefused
+        );
+    }
+
+    #[tokio::test]
+    async fn early_503_during_streaming_upload_remains_retryable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("peer listener should bind");
+        let address = listener.local_addr().expect("peer address should be available");
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("peer should accept");
+            let mut buf = [0_u8; 1024];
+            let _ = socket.read(&mut buf).await.expect("peer should read initial headers");
+            let _ = socket
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = socket.shutdown().await;
+        });
+
+        let mut writer =
+            HttpWriter::new(format!("http://{address}/rustfs/rpc/put_file_stream_v1"), Method::PUT, HeaderMap::new())
+                .await
+                .expect("internode writer should be created");
+        let payload = vec![b'x'; 4 * 1024 * 1024];
+        let mut final_err = None;
+        if let Err(err) = writer.write_all(&payload).await {
+            final_err = Some(err);
+        } else if let Err(err) = writer.shutdown().await {
+            final_err = Some(err);
+        }
+        let error = final_err.expect("early 503 close must fail streaming upload");
+        let source = error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<InternodeHttpError>())
+            .expect("streaming failure must preserve InternodeHttpError");
+        assert!(
+            source.kind().is_retryable(),
+            "expected retryable classification on early 503 body abort, got {:?}",
+            source.kind()
+        );
+        peer.await.expect("peer should finish");
     }
 
     #[test]
@@ -2846,6 +2945,7 @@ mod tests {
             request_started: Instant::now(),
             duration_recorded: false,
             consecutive_empty_chunks: 0,
+            response_headers: HeaderMap::new(),
             inner,
             current: None,
         };

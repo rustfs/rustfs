@@ -40,6 +40,36 @@ use rustfs_gateway::{
 use rustfs_gateway_types::{ETag, ErrorCode, Timestamp, TimestampFormat};
 use rustfs_s3_types::S3Error;
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::future::Future;
+
+tokio::task_local! {
+    static CURRENT_503_SUBCAUSE: Cell<Option<&'static str>>;
+}
+
+/// Runs `future` with a task-local slot that captures the fine-grained subcause of any HTTP 503
+/// rendered by [`handler_error`] so [`crate::server::gateway_stack::GatewayStack::call`] can
+/// emit `x-rustfs-503-subcause` on the outer response without widening the gateway's closed
+/// inner `x-rustfs-error-cause` set.
+pub(in crate::server) async fn scope_503_subcause<F: Future>(future: F) -> (F::Output, Option<&'static str>) {
+    CURRENT_503_SUBCAUSE
+        .scope(Cell::new(None), async move {
+            let out = future.await;
+            let subcause = CURRENT_503_SUBCAUSE.try_with(Cell::get).ok().flatten();
+            (out, subcause)
+        })
+        .await
+}
+
+fn s3_code_metric_label(code: &rustfs_s3_types::S3ErrorCode) -> &'static str {
+    match code.as_str() {
+        "ServiceUnavailable" => "ServiceUnavailable",
+        "SlowDown" => "SlowDown",
+        "SlowDownRead" => "SlowDownRead",
+        "Busy" => "Busy",
+        _ => "Other503",
+    }
+}
 
 const LOG_COMPONENT_STORAGE: &str = "storage";
 const LOG_SUBSYSTEM_OBJECT: &str = "object";
@@ -105,6 +135,43 @@ const LEGACY_SHAPED: [&str; 11] = [
 const DELETE_MARKER: &str = "x-amz-delete-marker";
 const VERSION_ID: &str = "x-amz-version-id";
 
+/// Gateway's maximum accepted error message length (`rustfs_gateway_core::error_resolution::MAX_MESSAGE_BYTES`).
+const MAX_GATEWAY_ERROR_MESSAGE_BYTES: usize = 1024;
+const TRUNCATED_MESSAGE_SUFFIX: &str = "...";
+
+/// Returns whether `ch` is representable in XML 1.0 text (matching `rustfs-gateway`'s validation).
+fn is_xml_1_0_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
+/// Ensures an S3 error message satisfies `rustfs-gateway`'s XML-1.0 and byte-length contract
+/// so client `4xx` errors are never downgraded to `500 InternalError` during rendering.
+fn sanitize_gateway_error_message(message: Cow<'static, str>) -> Cow<'static, str> {
+    if message.len() <= MAX_GATEWAY_ERROR_MESSAGE_BYTES && message.chars().all(is_xml_1_0_char) {
+        return message;
+    }
+    let sanitized: String = message.chars().map(|ch| if is_xml_1_0_char(ch) { ch } else { ' ' }).collect();
+    if sanitized.len() <= MAX_GATEWAY_ERROR_MESSAGE_BYTES {
+        return Cow::Owned(sanitized);
+    }
+    let max_prefix = MAX_GATEWAY_ERROR_MESSAGE_BYTES - TRUNCATED_MESSAGE_SUFFIX.len();
+    let mut end = 0;
+    for (idx, ch) in sanitized.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_prefix {
+            break;
+        }
+        end = next;
+    }
+    let mut bounded = String::with_capacity(end + TRUNCATED_MESSAGE_SUFFIX.len());
+    bounded.push_str(&sanitized[..end]);
+    bounded.push_str(TRUNCATED_MESSAGE_SUFFIX);
+    Cow::Owned(bounded)
+}
+
 /// Converts a use-case error into the error the gateway answers with: the same code, status and
 /// message (the code's legacy default when the error carries none), and every response header it
 /// carries. A custom code without a status is answered `500`, as the legacy writer answers it.
@@ -117,11 +184,24 @@ pub(crate) fn handler_error(error: S3Error) -> HandlerError {
         .status
         .or_else(|| parts.code.status_code())
         .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+    if status == http::StatusCode::SERVICE_UNAVAILABLE {
+        let subcause = crate::error::classify_s3_503_subcause(
+            &parts.code,
+            parts.message.as_deref(),
+            parts.headers.as_ref(),
+            parts.source.as_deref().map(|err| err as &(dyn std::error::Error + 'static)),
+        );
+        rustfs_io_metrics::s3_http_metrics::record_s3_http_503_response(s3_code_metric_label(&parts.code), subcause);
+        let _ = CURRENT_503_SUBCAUSE.try_with(|slot| slot.set(Some(subcause)));
+    }
     // A declared code compares equal to the custom code of the same spelling and status.
     let code = ErrorCode::custom(parts.code.as_str().to_owned(), status);
     let headers = parts.headers.unwrap_or_default();
     // A message-less error carries the text legacy RustFS writes for its code; a custom code has none.
-    let message = parts.message.or_else(|| parts.code.default_message().map(Cow::Borrowed));
+    let message = parts
+        .message
+        .or_else(|| parts.code.default_message().map(Cow::Borrowed))
+        .map(sanitize_gateway_error_message);
     if LEGACY_SHAPED.contains(&code.as_str()) {
         return legacy_refusal(code, message, &headers).unwrap_or_else(HandlerError::internal_error);
     }
@@ -873,5 +953,34 @@ mod tests {
 
             assert_eq!(mapped.code(), &ErrorCode::INTERNAL_ERROR, "{code:?} {headers:?}");
         }
+    }
+
+    #[test]
+    fn overlong_and_non_xml_error_messages_stay_admissible_to_gateway() {
+        let long_ascii = S3Error::with_message(S3ErrorCode::InvalidArgument, "a".repeat(1500));
+        let answer = answered(long_ascii).expect("overlong ASCII message must stay admissible");
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(answer.code().expect("error code").as_str(), "InvalidArgument");
+        let msg = answer.message().expect("error message");
+        assert!(msg.len() <= MAX_GATEWAY_ERROR_MESSAGE_BYTES);
+        assert!(msg.ends_with(TRUNCATED_MESSAGE_SUFFIX));
+
+        let long_utf8 = S3Error::with_message(S3ErrorCode::InvalidArgument, "界".repeat(400));
+        let answer = answered(long_utf8).expect("overlong UTF-8 message must truncate on char boundary");
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(answer.code().expect("error code").as_str(), "InvalidArgument");
+        assert!(answer.message().expect("error message").len() <= MAX_GATEWAY_ERROR_MESSAGE_BYTES);
+
+        let with_controls = S3Error::with_message(S3ErrorCode::InvalidArgument, "bad\0path\x0Bwith\x1Fcontrols");
+        let answer = answered(with_controls).expect("control characters must be sanitized for XML 1.0");
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(answer.code().expect("error code").as_str(), "InvalidArgument");
+        assert!(answer.message().expect("error message").chars().all(is_xml_1_0_char));
+
+        let long_legacy = S3Error::with_message(S3ErrorCode::NoSuchKey, "k".repeat(1400));
+        let answer = answered(long_legacy).expect("overlong legacy-shaped message must stay admissible");
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+        assert_eq!(answer.code().expect("error code").as_str(), "NoSuchKey");
+        assert!(answer.message().expect("error message").len() <= MAX_GATEWAY_ERROR_MESSAGE_BYTES);
     }
 }

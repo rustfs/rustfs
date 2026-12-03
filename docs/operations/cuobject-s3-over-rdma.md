@@ -1,11 +1,6 @@
-# cuObject S3-over-RDMA GET (last hop into client memory)
+# cuObject S3-over-RDMA (GPUDirect Storage object transport)
 
-RustFS can serve `GetObject` over NVIDIA's cuObject protocol: the client
-(for example the NIXL `OBJ` plugin used by the SGLang `--load-format rdma`
-loader) registers its GPU or host buffer with the cuObject client library,
-puts the resulting RDMA token in the `x-amz-rdma-token` request header, and
-RustFS writes the object bytes straight into that buffer with one-sided RDMA
-writes. The HTTP response carries no body.
+RustFS can serve `GetObject`, `PutObject`, and `UploadPart` over NVIDIA's GPUDirect Storage (GDS) cuObject protocol: the client (for example the NIXL `OBJ` plugin used by the SGLang `--load-format rdma` loader, or `rc --rdma-backend cuobject`) registers its GPU (`VRAM`) or host buffer with the cuObject client library, puts the resulting RDMA descriptor in the `x-amz-rdma-token` request header, and RustFS moves the object bytes directly to or from that buffer with one-sided RDMA operations. The HTTP message carries no payload body.
 
 This is the Phase 1 "last hop" of the S3-over-RDMA plan. It is independent of
 the internode shard transport selected by `RUSTFS_INTERNODE_DATA_TRANSPORT`;
@@ -22,9 +17,7 @@ architecture. A default build does not require the NVIDIA SDK.
 CUOBJSERVER_ROOT=/usr cargo build --release -p rustfs --features cuobject
 ```
 
-The binary dynamically links `libcuobjserver.so.2`; keep it on the library
-path at run time. Without the feature every setting below is ignored and
-tokens are left untouched, so the client falls back to a normal HTTP GET.
+The binary dynamically links `libcuobjserver.so.2`; keep it on the library path at run time and raise the locked-memory limit (`ulimit -l unlimited` or systemd `LimitMEMLOCK=infinity`) so the server can pin `RUSTFS_CUOBJECT_POOL_BYTES` and any shard arena. Without the feature (or when both `nixl` and `cuobject` features are compiled together, in which case `nixl` takes precedence) every `cuobject` setting below is ignored and `x-amz-rdma-token` is left untouched.
 
 ## Settings
 
@@ -33,8 +26,13 @@ tokens are left untouched, so the client falls back to a normal HTTP GET.
 | `RUSTFS_CUOBJECT_ENABLE` | `false` | Start the cuObject servers and honour `x-amz-rdma-token`. |
 | `RUSTFS_CUOBJECT_ADDRS` | local endpoint hosts | Comma-separated RDMA (RoCE/IB) IPs to serve from; one cuObject server per address. |
 | `RUSTFS_CUOBJECT_PORT` | `18515` | cuObject control port; the client never dials it directly with the DC transport. |
-| `RUSTFS_CUOBJECT_CHUNK_BYTES` | `16 MiB` | Staging chunk: the object is streamed into registered host memory in chunks of this size and each chunk is written to the client with one RDMA operation. Max 1 GiB. |
+| `RUSTFS_CUOBJECT_CHUNK_BYTES` | `16 MiB` | Staging chunk: the object is streamed into registered host memory in chunks of this size and each chunk is moved with one RDMA operation. Max 1 GiB. |
 | `RUSTFS_CUOBJECT_INFLIGHT_WRITES` | `3` | Staging chunks per GET: while one chunk is being RDMA-written the decoder keeps filling the next ones, so the stripe loop never waits for a write. Each costs one chunk of the pool; a busy pool degrades to fewer chunks rather than failing the GET. |
+| `RUSTFS_CUOBJECT_PUT_READ_AHEAD` | `4` | Staging chunks RDMA-read ahead of the consumer per PUT or UploadPart; each holds one chunk of the pool. |
+| `RUSTFS_CUOBJECT_GET_FANOUT` | `8` | Concurrent erasure-block-aligned segments one plain GET can split into on the server (`1` disables fan-out). Compressed and encrypted objects stream sequentially over RDMA. |
+| `RUSTFS_CUOBJECT_GET_FANOUT_MIN_BYTES` | `192 MiB` | Smallest segment size (in bytes, rounded up to whole erasure blocks) eligible for its own segment producer. |
+| `RUSTFS_CUOBJECT_GET_FANOUT_BUDGET` | `16` | Total extra segment producers shared across concurrent RDMA GETs on the node. |
+| `RUSTFS_CUOBJECT_SHARD_ARENA_BYTES` | `0` | Registered host memory (in bytes, `0` disables; otherwise at least `RUSTFS_ERASURE_SHARD_BYTES`, default `4 MiB`) for zero-copy erasure shard emission. Registered on the first configured cuObject server; requests routed to additional `RUSTFS_CUOBJECT_ADDRS` fall back to staging chunks. |
 | `RUSTFS_CUOBJECT_POOL_BYTES` | `1 GiB` | Registered staging pool per server; bounds concurrent RDMA GETs to about `pool / (chunk x inflight)`. |
 | `RUSTFS_CUOBJECT_NUM_DCIS` | `128` | DC initiators the server library opens. |
 | `RUSTFS_CUOBJECT_ASYNC_TRANSFERS` | `true` | Complete transfers through the library's asynchronous mode: the write is submitted with a handle and the task waits on the channel's completion descriptor, so no blocking thread is held per transfer. `false` keeps one blocking library call per transfer. |
@@ -45,9 +43,7 @@ state=skipped` and serves plain HTTP.
 
 ## Wire contract
 
-Request: a normal SigV4-signed `GET` with `x-amz-content-sha256:
-UNSIGNED-PAYLOAD`, a `Range` header covering the client buffer, and
-`x-amz-rdma-token: <addr>:<size>:<rkey>:<lid>:<dctn>:<gidpresent>:<gid>`.
+Request: a normal SigV4-signed `GET` with `x-amz-content-sha256: UNSIGNED-PAYLOAD`, an optional `Range` header, and `x-amz-rdma-token: <addr>:<size>:<rkey>:<lid>:<dctn>:<gidpresent>[:<gid>][:<gidpresent2>[:<gid2>]]` (colon-separated hex fields without `0x` prefixes, positive `size`, and a 32-hex-digit GID whenever `gidpresent` is `1`).
 
 Response: the usual `GetObject` headers (ETag included) with an empty body
 and `Content-Length: 0`, plus:
@@ -91,14 +87,29 @@ keeps its retained bytes independently of the staging pool.
 
 ## Validation
 
-1. `RUSTFS_CUOBJECT_ENABLE=true RUSTFS_CUOBJECT_ADDRS=<roce ip>` on each node
-   and confirm `cuobject_service_state state=started` in the log.
-2. On the client, point `CUFILE_ENV_PATH_JSON` at a `cufile.json` whose
-   `rdma_dev_addr_list` names the client's RDMA IP.
-3. Run the SGLang loader with `--load-format rdma` and
-   `"accelerated": true` in `--model-loader-extra-config`; the NIXL `OBJ`
-   backend then advertises `VRAM_SEG` and every tensor arrives in GPU memory
-   without an HTTP body.
+1. Set `RUSTFS_CUOBJECT_ENABLE=true` and `RUSTFS_CUOBJECT_ADDRS=<roce ip>` on each node and confirm `cuobject_service_state state=started` in the log.
+2. On the client, write a GDS `cufile.json` naming the client's RDMA IP(s) and GPUDirect peer mode, then export `CUFILE_ENV_PATH_JSON` (and `CUOBJ_ENV_PATH_JSON` for direct `libcuobjclient` consumers such as `rc --rdma-backend cuobject`):
+
+```json
+{
+  "execution": {
+    "parallel_io": false
+  },
+  "properties": {
+    "allow_compat_mode": true,
+    "use_pci_p2pdma": true,
+    "rdma_peer_type": "dmabuf",
+    "rdma_dev_addr_list": ["10.0.1.20"]
+  }
+}
+```
+
+```bash
+export CUFILE_ENV_PATH_JSON=/etc/cufile.json
+export CUOBJ_ENV_PATH_JSON=/etc/cufile.json
+```
+
+3. Run the SGLang loader with `--load-format rdma` and `"accelerated": true` in `--model-loader-extra-config` (or `rc --data-transport rdma --rdma-backend cuobject` from `rustfs/cli`); the NIXL `OBJ` backend then advertises `VRAM_SEG` and every tensor arrives in GPU memory without an HTTP body.
 
 The generic `x-amz-rdma-token` client lives in NIXL 1.6.0 (git `2ff2509f`,
 2026-11-02) or newer. The published `nixl-cu13` 1.5.2 wheel ships only the

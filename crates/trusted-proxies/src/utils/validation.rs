@@ -51,19 +51,15 @@ impl ValidationUtils {
             return false;
         }
 
-        let ips: Vec<&str> = header_value.split(',').map(|s| s.trim()).collect();
-
-        for ip_str in ips {
+        for ip_str in header_value.split(',').map(str::trim) {
             if ip_str.is_empty() {
                 return false;
             }
 
-            if let Some(ip_part) = Self::extract_ip_part(ip_str) {
-                if IpAddr::from_str(ip_part).is_err() {
-                    return false;
-                }
-            } else {
-                continue;
+            if let Some(ip_part) = Self::extract_ip_part(ip_str)
+                && IpAddr::from_str(ip_part).is_err()
+            {
+                return false;
             }
         }
 
@@ -90,20 +86,7 @@ impl ValidationUtils {
             return false;
         }
 
-        let parts: Vec<&str> = header_value.split(';').collect();
-
-        if parts.is_empty() {
-            return false;
-        }
-
-        for part in parts {
-            let part = part.trim();
-            if !part.contains('=') {
-                return false;
-            }
-        }
-
-        true
+        header_value.split(';').all(|part| part.trim().contains('='))
     }
 
     /// Checks if an IP address is within any of the specified CIDR ranges.
@@ -121,13 +104,17 @@ impl ValidationUtils {
 
     /// Validates a header value for security (length and control characters).
     pub fn validate_header_value(value: &str) -> bool {
+        if value.len() > 8192 {
+            return false;
+        }
+
         for c in value.chars() {
             if c.is_control() && c != '\t' {
                 return false;
             }
         }
 
-        value.len() <= 8192
+        true
     }
 
     /// Validates an entire HeaderMap for security.

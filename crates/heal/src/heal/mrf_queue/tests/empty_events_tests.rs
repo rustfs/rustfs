@@ -537,3 +537,42 @@ fn empty_events_real_consumer_stop_retains_unresolved_journal() {
             );
         });
 }
+
+#[test]
+fn lifecycle_encoding_failure_preserves_the_previous_checkpoint_and_mirrors() {
+    if isolated("lifecycle_encoding_failure_preserves_the_previous_checkpoint_and_mirrors") {
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(async {
+            let (_env, _manager, mut runtime, anchor) = bound_runtime().await;
+            let previous = runtime.runtime_checkpoint;
+            let authoritative = read_journal(MRF_SCOPED_JOURNAL_PATH).await;
+            let legacy = read_journal(MRF_JOURNAL_PATH).await;
+            assert!(authoritative.is_some(), "fixture has a published authoritative mirror");
+
+            let mut hint = partial_intent("next-bucket");
+            hint.kind = MrfKind::DecodeFailure;
+            hint.scope = None;
+            runtime.admit_best_effort(hint);
+            runtime
+                .admit_partial_write(partial_intent("next-bucket"), Some(anchor.bucket_incarnation_id))
+                .expect("admit a new durable responsibility");
+            let original_limit = runtime.config.journal_max_bytes;
+            runtime.config.journal_max_bytes = 1;
+            assert!(!runtime.flush().await, "an oversized companion cannot acknowledge publication");
+            assert_eq!(runtime.runtime_checkpoint, previous);
+            assert_eq!(read_journal(MRF_SCOPED_JOURNAL_PATH).await, authoritative);
+            assert_eq!(read_journal(MRF_JOURNAL_PATH).await, legacy);
+            assert!(runtime.dirty, "the next flush must retain pending work");
+
+            runtime.config.journal_max_bytes = original_limit;
+            assert!(runtime.flush().await, "the prior state remains retryable");
+            assert_ne!(runtime.runtime_checkpoint, previous);
+            assert_ne!(read_journal(MRF_SCOPED_JOURNAL_PATH).await, authoritative);
+            assert_ne!(read_journal(MRF_JOURNAL_PATH).await, legacy);
+        });
+}

@@ -14,9 +14,9 @@
 
 use crate::backend::ObjectDataCacheBackendKind;
 use crate::config::ObjectDataCacheConfig;
-use crate::entry::projected_weight;
+use crate::entry::projected_weight_from_lengths;
 use crate::error::ObjectDataCacheConfigError;
-use crate::key::{ObjectDataCacheBodyVariant, ObjectDataCacheIdentity, ObjectDataCacheKey};
+use crate::key::{NULL_VERSION_ID, ObjectDataCacheBodyVariant, ObjectDataCacheIdentity, ObjectDataCacheKey};
 use crate::memory::ObjectDataCacheMemoryReservation;
 use crate::metrics::{
     describe_metrics_once, publish_cache_state, record_fill_result, record_hit_bytes, record_invalidation, record_lookup_result,
@@ -216,6 +216,21 @@ impl ObjectDataCache {
             return ObjectDataCacheGetPlan::SkipTooLarge;
         }
 
+        let version_id_len = request.version_id.as_deref().unwrap_or(NULL_VERSION_ID).len();
+        if projected_weight_from_lengths(
+            request.bucket.len(),
+            request.object.len(),
+            version_id_len,
+            request.etag.len(),
+            request.size,
+        ) > self.max_capacity
+        {
+            if record_metric {
+                record_plan_decision(self.backend.as_metric_label(), self.config.mode, "skip", "too_large", request.size);
+            }
+            return ObjectDataCacheGetPlan::SkipTooLarge;
+        }
+
         let key = ObjectDataCacheKey::with_write_anchors(
             request.bucket,
             request.object,
@@ -226,12 +241,6 @@ impl ObjectDataCache {
             request.mod_time_unix_nanos,
             request.body_variant,
         );
-        if projected_weight(&key, request.size) > self.max_capacity {
-            if record_metric {
-                record_plan_decision(self.backend.as_metric_label(), self.config.mode, "skip", "too_large", request.size);
-            }
-            return ObjectDataCacheGetPlan::SkipTooLarge;
-        }
 
         if record_metric {
             record_plan_decision(self.backend.as_metric_label(), self.config.mode, "cacheable", "eligible", request.size);

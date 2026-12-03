@@ -19,7 +19,13 @@
 /// - If a suffix is provided and does not start with '*', then prefix '*'.
 /// - Replace "**" with "*".
 pub fn new_pattern(prefix: Option<&str>, suffix: Option<&str>) -> String {
-    let mut pattern = String::new();
+    let prefix_len = prefix.map_or(0, str::len);
+    let suffix_len = suffix.map_or(0, str::len);
+    if prefix_len == 0 && suffix_len == 0 {
+        return String::new();
+    }
+
+    let mut pattern = String::with_capacity(prefix_len + suffix_len + 2);
 
     // Process the prefix part
     if let Some(p) = prefix
@@ -35,22 +41,20 @@ pub fn new_pattern(prefix: Option<&str>, suffix: Option<&str>) -> String {
     if let Some(s) = suffix
         && !s.is_empty()
     {
-        let mut s_to_append = s.to_string();
-        if !s.starts_with('*') {
-            s_to_append.insert(0, '*');
+        if !s.starts_with('*') && !pattern.ends_with('*') {
+            pattern.push('*');
         }
-
-        // If the pattern is empty (only suffixes are provided), then the pattern is the suffix
-        // Otherwise, append the suffix to the pattern
-        if pattern.is_empty() {
-            pattern = s_to_append;
+        let s_trimmed = if pattern.ends_with('*') {
+            s.strip_prefix('*').unwrap_or(s)
         } else {
-            pattern.push_str(&s_to_append);
-        }
+            s
+        };
+        pattern.push_str(s_trimmed);
     }
 
-    // Replace "**" with "*"
-    pattern = pattern.replace("**", "*");
+    if pattern.contains("**") {
+        pattern = pattern.replace("**", "*");
+    }
 
     pattern
 }
@@ -82,29 +86,29 @@ pub fn match_simple(pattern_str: &str, object_name: &str) -> bool {
 /// prefix/suffix filter (or object key) over-match and misroute events
 /// (backlog#979), so this matcher is hand-rolled to keep `?` literal.
 fn glob_match_star_only(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
+    let pat_bytes = pattern.as_bytes();
+    let txt_bytes = text.as_bytes();
 
-    let mut p = 0usize; // cursor into `pattern`
-    let mut t = 0usize; // cursor into `text`
+    let mut p = 0usize; // byte cursor into `pattern`
+    let mut t = 0usize; // byte cursor into `text`
     // Backtracking state: the last `*` we saw and where in `text` we matched it.
     let mut star_at: Option<usize> = None;
     let mut star_match_t = 0usize;
 
-    while t < text.len() {
-        if p < pattern.len() && pattern[p] == '*' {
+    while t < txt_bytes.len() {
+        if p < pat_bytes.len() && pat_bytes[p] == b'*' {
             // Record the star and tentatively let it consume nothing.
             star_at = Some(p);
             star_match_t = t;
             p += 1;
-        } else if p < pattern.len() && pattern[p] == text[t] {
-            // Literal match (any non-`*` char, including `?`).
+        } else if p < pat_bytes.len() && pat_bytes[p] == txt_bytes[t] {
+            // Literal byte match (any non-`*` char, including `?` and UTF-8 sequences).
             p += 1;
             t += 1;
         } else if let Some(star_p) = star_at {
-            // Mismatch: let the previous `*` absorb one more character and retry.
+            // Mismatch: let the previous `*` absorb one more UTF-8 character and retry.
             p = star_p + 1;
-            star_match_t += 1;
+            star_match_t += text[star_match_t..].chars().next().map_or(1, char::len_utf8);
             t = star_match_t;
         } else {
             return false;
@@ -112,11 +116,11 @@ fn glob_match_star_only(pattern: &str, text: &str) -> bool {
     }
 
     // Consume any trailing `*` in the pattern.
-    while p < pattern.len() && pattern[p] == '*' {
+    while p < pat_bytes.len() && pat_bytes[p] == b'*' {
         p += 1;
     }
 
-    p == pattern.len()
+    p == pat_bytes.len()
 }
 
 #[cfg(test)]

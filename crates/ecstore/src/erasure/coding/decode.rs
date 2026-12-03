@@ -4397,6 +4397,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zero_parity_full_and_prefix_reads_reject_an_incomplete_stripe_before_output() {
+        let block_size = 64;
+        for data_shards in [1, 4] {
+            let erasure = Erasure::new(data_shards, 0, block_size);
+            let shard_size = erasure.shard_size();
+            for length in [block_size, shard_size / 2] {
+                let mut output = Vec::new();
+                let readers = make_test_readers(data_shards, shard_size, 1, &HashAlgorithm::HighwayHash256, &[], &[]).await;
+                let (written, error) = erasure.decode(&mut output, readers, 0, length, block_size).await;
+                assert!(error.is_none(), "complete stripe: {error:?}");
+                assert_eq!(written, length);
+                assert_eq!(output.len(), length);
+
+                let last = [data_shards - 1];
+                for (missing, corrupt) in [(&last[..], &[][..]), (&[][..], &last[..])] {
+                    output.clear();
+                    let readers =
+                        make_test_readers(data_shards, shard_size, 1, &HashAlgorithm::HighwayHash256, missing, corrupt).await;
+                    let (written, error) = erasure.decode(&mut output, readers, 0, length, block_size).await;
+                    assert_eq!(
+                        error.expect("incomplete stripe must fail").to_string(),
+                        Error::ErasureReadQuorum.to_string()
+                    );
+                    assert_eq!(written, 0);
+                    assert!(output.is_empty());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     #[serial_test::serial]
     async fn copy_source_below_read_quorum_fails_before_output() {
         const BLOCK_SIZE: usize = 768;
@@ -5293,7 +5324,7 @@ mod tests {
         assert!(err.to_string().contains("inconsistent read source shards"), "{context}: {err}");
     }
 
-    #[cfg(feature = "rio-v2")]
+    #[cfg(feature = "m-compatible")]
     #[tokio::test]
     async fn test_erasure_decode_preserves_compressed_stream_near_block_boundary() {
         const DATA_SHARDS: usize = 2;

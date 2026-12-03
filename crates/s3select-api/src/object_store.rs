@@ -28,7 +28,7 @@ use crate::{
     },
     query::{
         ast::{JsonPathSegment, JsonSource},
-        parser::{BoundedRustFsDialect, validate_set_operator_budget},
+        parser::{BoundedRustFsDialect, validate_compound_identifier_depth, validate_set_operator_budget},
         session::QueryExecutionTracker,
     },
     resolve_select_object_store_handle, select_is_err_bucket_not_found, select_is_err_object_not_found,
@@ -566,13 +566,16 @@ pub(crate) fn legacy_json_source_from_input(input: &SelectObjectContentInput) ->
     if validate_set_operator_budget(&tokens).is_err() {
         return JsonSource::default();
     }
-    let Ok(mut statements) = SqlParser::new(&dialect).with_tokens(tokens).parse_statements() else {
+    let Ok(statements) = SqlParser::new(&dialect).with_tokens(tokens).parse_statements() else {
         return JsonSource::default();
     };
-    if statements.len() != 1 {
+    let [statement] = statements.as_slice() else {
+        return JsonSource::default();
+    };
+    if validate_compound_identifier_depth(statement).is_err() {
         return JsonSource::default();
     }
-    let Some(Statement::Query(query)) = statements.pop() else {
+    let Statement::Query(query) = statement else {
         return JsonSource::default();
     };
     let SetExpr::Select(select) = query.body.as_ref() else {
@@ -940,6 +943,7 @@ impl ObjectStore for EcObjectStore {
                 meta,
                 range: result_range,
                 attributes: Attributes::default(),
+                extensions: Default::default(),
             });
         }
 
@@ -1104,6 +1108,7 @@ impl ObjectStore for EcObjectStore {
             meta,
             range: result_range,
             attributes: Attributes::default(),
+            extensions: Default::default(),
         })
     }
 
@@ -1686,11 +1691,17 @@ mod test {
     }
 
     #[test]
-    fn legacy_source_adapter_bounds_operator_and_set_chains_on_small_stack() {
+    fn legacy_source_adapter_bounds_sql_chains_on_small_stack() {
+        use crate::query::parser::MAX_SELECT_FIELD_ACCESS_DEPTH;
+
         let plus_chain = format!("SELECT {} FROM S3Object.employees", vec!["1"; 64 * 1024].join("+"));
         let trailing_err = format!("SELECT {}+) FROM S3Object.employees", vec!["1"; 64 * 1024].join("+"));
         let union_chain = vec!["SELECT 1"; 16 * 1024].join(" UNION ");
-        for expression in [plus_chain, trailing_err, union_chain] {
+        let dotted_chain = format!(
+            "SELECT {} FROM S3Object.employees",
+            vec!["a"; MAX_SELECT_FIELD_ACCESS_DEPTH + 1].join(".")
+        );
+        for expression in [plus_chain, trailing_err, union_chain, dotted_chain] {
             let input = json_document_input("bucket", "input.json", &expression);
             let source = std::thread::Builder::new()
                 .stack_size(1024 * 1024)

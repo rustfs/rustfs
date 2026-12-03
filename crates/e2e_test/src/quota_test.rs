@@ -613,6 +613,130 @@ mod integration_tests {
         Ok(())
     }
 
+    /// A recount must still reclaim deleted bytes while other writes keep landing.
+    ///
+    /// Same-size overwrites admit no growth, but each one reserves and saves the
+    /// durable ledger. A recount that discards its scan whenever another write
+    /// overlaps it never publishes under this load, so deleted bytes stay charged.
+    #[tokio::test]
+    async fn test_quota_admits_fitting_put_while_overwrites_continue() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        const KIB: usize = 1024;
+        const HOT_KEYS: usize = 4;
+
+        init_logging();
+        let env = QuotaTestEnv::new().await?;
+        env.create_bucket().await?;
+        env.set_bucket_quota(100 * KIB as u64).await?;
+
+        for index in 0..8 {
+            env.upload_object(&format!("fill-{index}"), 10 * KIB).await?;
+        }
+        for index in 0..HOT_KEYS {
+            env.upload_object(&format!("hot-{index}"), KIB).await?;
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let overwrites = Arc::new(AtomicU64::new(0));
+        let mut writers = Vec::with_capacity(HOT_KEYS);
+        for index in 0..HOT_KEYS {
+            let client = env.client.clone();
+            let bucket = env.bucket_name.clone();
+            let stop = Arc::clone(&stop);
+            let overwrites = Arc::clone(&overwrites);
+            writers.push(tokio::spawn(async move {
+                let key = format!("hot-{index}");
+                while !stop.load(Ordering::Relaxed) {
+                    client
+                        .put_object()
+                        .bucket(&bucket)
+                        .key(&key)
+                        .body(aws_sdk_s3::primitives::ByteStream::from(vec![0u8; KIB]))
+                        .send()
+                        .await
+                        .map_err(|error| format!("overwrite of {key} failed: {error:?}"))?;
+                    overwrites.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok::<(), String>(())
+            }));
+        }
+
+        // Deletes give no immediate credit: 34 KiB stays live, the ledger keeps 84 KiB.
+        for index in 0..5 {
+            env.client
+                .delete_object()
+                .bucket(&env.bucket_name)
+                .key(format!("fill-{index}"))
+                .send()
+                .await?;
+        }
+
+        let overwrites_before = overwrites.load(Ordering::Relaxed);
+        let admission = async {
+            loop {
+                let result = env
+                    .client
+                    .put_object()
+                    .bucket(&env.bucket_name)
+                    .key("fit")
+                    .body(aws_sdk_s3::primitives::ByteStream::from(vec![0u8; 30 * KIB]))
+                    .send()
+                    .await;
+                match result {
+                    Ok(_) => break,
+                    Err(error) => assert_quota_rejection(
+                        error.raw_response().map(|response| response.status().as_u16()),
+                        error.as_service_error(),
+                        &error,
+                    ),
+                }
+                sleep(Duration::from_secs(1)).await;
+            }
+        };
+        // Allow the 30-second reconciliation cooldown to elapse more than once.
+        let admitted = timeout(Duration::from_secs(90), admission).await;
+        let overwrites_during = overwrites.load(Ordering::Relaxed) - overwrites_before;
+
+        // 64 KiB is live now; 40 KiB more exceeds the 100 KiB limit even with an exact count.
+        let over_limit = if admitted.is_ok() {
+            Some(
+                env.client
+                    .put_object()
+                    .bucket(&env.bucket_name)
+                    .key("over")
+                    .body(aws_sdk_s3::primitives::ByteStream::from(vec![0u8; 40 * KIB]))
+                    .send()
+                    .await,
+            )
+        } else {
+            None
+        };
+
+        stop.store(true, Ordering::Relaxed);
+        for writer in writers {
+            writer.await??;
+        }
+
+        assert!(
+            admitted.is_ok(),
+            "a 30 KiB PUT was not admitted within 90 seconds while overwrites continued ({overwrites_during} overwrites)"
+        );
+        assert!(overwrites_during > 0, "overwrites must stay active while the fitting PUT is retried");
+        let error = over_limit
+            .expect("over-limit PUT runs after admission")
+            .expect_err("PUT above the remaining quota must be rejected");
+        assert_quota_rejection(
+            error.raw_response().map(|response| response.status().as_u16()),
+            error.as_service_error(),
+            &error,
+        );
+
+        env.cleanup_bucket().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_quota_usage_tracking() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         init_logging();

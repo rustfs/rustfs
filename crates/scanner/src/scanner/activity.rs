@@ -225,6 +225,21 @@ pub(super) fn scanner_scope_fallback_retry_interval(
     Some(retry_interval)
 }
 
+/// Prompt convergence pacing when a completed cycle still left remote dirty
+/// usage or maintenance work pending acknowledgement. Retries start at 1s and
+/// back off exponentially up to the configured cycle interval so peer dirty
+/// buckets clear quickly after bursts or restarts without spinning indefinitely.
+pub(super) fn scanner_pending_maintenance_retry_interval(
+    backoff: ScannerRetryBackoff,
+    runtime_config: &ScannerRuntimeConfig,
+) -> Option<Duration> {
+    let exponent = backoff.consecutive_cycles.checked_sub(1)?.min(31);
+    let multiplier = 1u32.checked_shl(exponent).unwrap_or(u32::MAX);
+    let cycle_interval = runtime_config.cycle_interval.max(Duration::from_secs(1));
+    let retry_interval = Duration::from_secs(1).saturating_mul(multiplier).min(cycle_interval);
+    Some(retry_interval)
+}
+
 const SCANNER_PUBLICATION_PROOF_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) fn scanner_publication_proof_retry_delay(consecutive_failures: u32) -> Duration {

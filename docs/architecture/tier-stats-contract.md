@@ -1,7 +1,7 @@
 # Tier Stats Contract
 
-**Use this when:** changing what `GET /rustfs/admin/v3/tier-stats` returns, adding a tier accounting source, or wiring a metric to a remote tier request.
-**Source of truth:** `rustfs/src/admin/handlers/tier.rs` (`GetTierInfo`, `tier_stats_body`), `crates/ecstore/src/services/notification_sys.rs` (`ClusterTierDailyStats`), `crates/ecstore/src/bucket/lifecycle/tier_last_day_stats.rs` (`LastDayTierStats`), `crates/ecstore/src/services/tier/warm_backend.rs` (`MeteredWarmBackend`), `crates/obs/src/metrics/schema/tier.rs`.
+**Use this when:** changing what `GET /rustfs/admin/v3/tier-stats` returns, adding a tier accounting source, or wiring a metric to a remote tier request, inventory snapshot, or rolling transition counter.
+**Source of truth:** `rustfs/src/admin/handlers/tier.rs` (`GetTierInfo`, `tier_stats_body`), `crates/ecstore/src/services/notification_sys.rs` (`ClusterTierDailyStats`), `crates/ecstore/src/bucket/lifecycle/tier_last_day_stats.rs` (`LastDayTierStats`), `crates/ecstore/src/services/tier/warm_backend.rs` (`MeteredWarmBackend`), `crates/obs/src/metrics/schema/tier.rs`, `crates/obs/src/metrics/collectors/tier.rs`, `crates/obs/src/metrics/stats_collector.rs`, `crates/obs/src/metrics/scheduler.rs`.
 
 ## Two quantities, never one
 
@@ -41,3 +41,15 @@ The label set is closed by two enums in `crates/scanner-metrics/src/metrics.rs`:
 `timeout` and `cancelled` are recognised from `std::io::ErrorKind`, never from an error message, so a message that mentions an endpoint cannot reach a label. Until the transition client grows bounded deadlines (rustfs/backlog#2204), few failures actually carry `TimedOut`, so most land in `backend_error`; the classification is the seam that work extends, not a claim that timeouts are already distinguishable.
 
 The outcome classifies the request only. A transition whose remote PUT succeeded and whose local commit then failed is a `success` here: the remote service did perform the request, and recording it as a tier failure would hide a leaked remote object behind an apparent backend outage. Local commit failure is observable through the ILM task-event metrics instead.
+
+## Tier inventory and transition metrics
+
+Periodic OTLP gauges in `crates/obs/src/metrics/schema/tier.rs` expose the same two quantities as `GET /rustfs/admin/v3/tier-stats` whenever at least one remote tier is configured:
+
+- **Cluster-wide stored inventory** — `rustfs_tier_inventory_bytes`, `rustfs_tier_inventory_objects_count`, and `rustfs_tier_inventory_versions_count` carry `tier` and `tier_type` labels for configured remote tiers present in `DataUsageInfo::tier_stats`. Local storage classes (`STANDARD`, `REDUCED_REDUNDANCY`) and unconfigured tiers are excluded so summing cold-tier inventory does not include hot local data.
+- **Inventory accounting status** — `rustfs_tier_inventory_accounted` (unlabeled, snapshot-wide) reports `1` when the persisted usage snapshot carries `tier_stats` and `0` when it is `not-accounted` or `unavailable`. Whenever status is `0` or a configured tier is absent from `DataUsageInfo::tier_stats`, per-tier inventory gauges are omitted and never fabricated as `0`.
+- **Node-local rolling 24h activity** — `rustfs_tier_transitions_last24h_bytes` and `rustfs_tier_transitions_last24h_objects_count` carry `tier` and `tier_type` labels and export each node's local `LastDayTierStats` ring aged forward to the current UTC hour (`merge(LastDayTierStats::default())`). Exporting node-local values avoids periodic all-to-all internode RPCs during metric scrapes; Prometheus/OTLP consumers sum across reporting nodes (`sum by (rustfs_cluster_id, tier, tier_type)`).
+
+Unlike hot-path request counters (`rustfs_tier_requests_*`), these periodic snapshot gauges carry configured remote tier names (`tier`) and lowercase provider types (`tier_type`), matching the bounded cardinality of configured tiers. Endpoints, credentials, and object keys remain strictly forbidden as labels.
+
+Inventory and transition gauges are published through an unscoped `StorageSnapshotMetrics` instance without zero tombstones: removing a tier or losing inventory accounting withdraws the series immediately rather than emitting synthetic zeros. See [bucket usage metrics](../operations/bucket-usage-metrics.md#remote-tier-inventory-and-transition-metrics) for query examples and the relationship to `rustfs_cluster_usage_buckets_total_bytes`.

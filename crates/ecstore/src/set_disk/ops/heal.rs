@@ -31,11 +31,37 @@ use std::sync::Arc;
 #[path = "heal_lock_wait_tests.rs"]
 mod heal_lock_wait_tests;
 
+struct ExternalHealCommit {
+    namespace: Option<crate::store::ObjectLockDiagGuard>,
+    capacity: rustfs_lock::NamespaceLockGuard,
+}
+
+impl ExternalHealCommit {
+    fn is_lock_lost(&self) -> bool {
+        self.capacity.is_lock_lost() || self.namespace.as_ref().is_some_and(|owner| owner.is_lock_lost())
+    }
+}
+
+enum ReadRepairWriteGuard {
+    Set(Box<ObjectLockDiagGuard>),
+    External(Arc<ExternalHealCommit>),
+}
+
+impl ReadRepairWriteGuard {
+    fn is_lock_lost(&self) -> bool {
+        match self {
+            Self::Set(guard) => guard.is_lock_lost(),
+            Self::External(guard) => guard.is_lock_lost(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ExplicitVersionHeal<'a> {
     opts: &'a HealOpts,
     allow_regeneration: bool,
     preserve_unrepairable: bool,
+    capacity_store: Option<&'a crate::store::ECStore>,
     commit_fence: Option<&'a (dyn Fn() -> bool + Sync)>,
     namespace_owner: Option<&'a Arc<dyn Send + Sync>>,
     retirement: Option<&'a MarkerRetirementContext<'a>>,
@@ -938,6 +964,7 @@ impl SetDisks {
                 opts,
                 allow_regeneration: true,
                 preserve_unrepairable: false,
+                capacity_store: None,
                 commit_fence: None,
                 namespace_owner: None,
                 retirement: None,
@@ -1023,6 +1050,29 @@ impl SetDisks {
         .with_attempt(attempt))
     }
 
+    async fn admit_external_heal_commit(
+        &self,
+        store: &crate::store::ECStore,
+        bucket: &str,
+        object: &str,
+        no_lock: bool,
+    ) -> Result<Arc<ExternalHealCommit>> {
+        let namespace = if no_lock {
+            None
+        } else {
+            #[cfg(test)]
+            crate::core::pools::notify_decommission_external_heal_target_lock_attempted();
+            Some(store.acquire_external_commit_namespace(bucket, object, self).await?)
+        };
+        let capacity = store
+            .acquire_external_decommission_capacity_fence(
+                &[self.pool_index],
+                crate::core::pools::DecommissionCapacityAdmission::Heal,
+            )
+            .await?;
+        Ok(Arc::new(ExternalHealCommit { namespace, capacity }))
+    }
+
     async fn acquire_revalidated_read_repair_commit_lock(
         &self,
         disks: &[Option<DiskStore>],
@@ -1030,14 +1080,24 @@ impl SetDisks {
         object: &str,
         version_id: &str,
         expected_fingerprint: ReadRepairCommitFingerprint,
-    ) -> disk::error::Result<Option<ObjectLockDiagGuard>> {
+        capacity_store: Option<&crate::store::ECStore>,
+    ) -> disk::error::Result<Option<ReadRepairWriteGuard>> {
         #[cfg(test)]
         pause_read_repair(bucket, object, ReadRepairPausePhase::Commit).await;
 
         let write_lock_wait_start = std::time::Instant::now();
-        let guard = self
-            .acquire_heal_object_lock(bucket, object, version_id, HealObjectLockKind::Write, "read_repair_commit")
-            .await?;
+        let guard = if let Some(store) = capacity_store {
+            ReadRepairWriteGuard::External(
+                self.admit_external_heal_commit(store, bucket, object, false)
+                    .await
+                    .map_err(|error| error.narrow_to_disk().unwrap_or_else(DiskError::other))?,
+            )
+        } else {
+            ReadRepairWriteGuard::Set(Box::new(
+                self.acquire_heal_object_lock(bucket, object, version_id, HealObjectLockKind::Write, "read_repair_commit")
+                    .await?,
+            ))
+        };
         let write_lock_wait_ms = u64::try_from(write_lock_wait_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let revalidation_start = std::time::Instant::now();
@@ -1088,6 +1148,7 @@ impl SetDisks {
             opts,
             allow_regeneration: allow_explicit_version_regen,
             preserve_unrepairable,
+            capacity_store,
             commit_fence,
             namespace_owner,
             retirement,
@@ -1813,7 +1874,14 @@ impl SetDisks {
                                         .integrity
                                         .as_ref()
                                         .map(|part| {
-                                            PartProofReader::new(part.clone(), &parts_metadata, &latest_disks, bucket, object)
+                                            PartProofReader::new(
+                                                part.clone(),
+                                                &parts_metadata,
+                                                &latest_disks,
+                                                bucket,
+                                                object,
+                                                None,
+                                            )
                                         })
                                         .transpose()?;
                                     // Cover the complete encoded shard, including a logical
@@ -2060,6 +2128,7 @@ impl SetDisks {
                                     object,
                                     version_id,
                                     expected_fingerprint,
+                                    capacity_store,
                                 )
                                 .await
                             {
@@ -3730,6 +3799,7 @@ impl SetDisks {
                 opts: &opts,
                 allow_regeneration: false,
                 preserve_unrepairable: true,
+                capacity_store: None,
                 commit_fence: Some(can_commit),
                 namespace_owner,
                 retirement: None,
@@ -3768,16 +3838,37 @@ impl SetDisks {
         absence: &mut Option<HealedObjectAbsence>,
         proof: AbsenceProofRequest<'_>,
     ) -> Result<(HealResultItem, Option<Error>)> {
+        self.heal_object_for_store(bucket, object, version_id, opts, absence, proof, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn heal_object_for_store(
+        &self,
+        bucket: &str,
+        object: &str,
+        version_id: &str,
+        opts: &HealOpts,
+        absence: &mut Option<HealedObjectAbsence>,
+        proof: AbsenceProofRequest<'_>,
+        capacity_store: Option<&crate::store::ECStore>,
+    ) -> Result<(HealResultItem, Option<Error>)> {
         *absence = None;
-        if opts.read_repair
-            && !opts.no_lock
-            && !opts.dry_run
-            && !opts.remove
-            && !has_suffix(object, SLASH_SEPARATOR)
-            && !crate::bucket::utils::is_meta_bucketname(bucket)
-        {
-            // Read repair may stage under a shared lock, but must not perform
-            // destructive cleanup or produce an authoritative absence proof.
+        if opts.read_repair && !opts.no_lock && !opts.dry_run && !opts.remove && !has_suffix(object, SLASH_SEPARATOR) {
+            // Read repair may stage under a shared lock (including `.rustfs.sys`
+            // metadata like `.bucket-incarnation` and `config.json` so a hung
+            // peer cannot hold an exclusive write lock across read-repair timeouts
+            // and stall foreground bucket reads), without performing destructive
+            // cleanup or producing an authoritative absence proof.
+            if let Some(store) = capacity_store {
+                let probe = store
+                    .acquire_external_decommission_capacity_fence(
+                        &[self.pool_index],
+                        crate::core::pools::DecommissionCapacityAdmission::Heal,
+                    )
+                    .await?;
+                drop(probe);
+            }
             let can_commit = || proof.retirement.is_none_or(|context| !context.lifecycle_guard.is_lock_lost());
             let mut read_opts = *opts;
             loop {
@@ -3790,6 +3881,7 @@ impl SetDisks {
                             opts: &read_opts,
                             allow_regeneration: false,
                             preserve_unrepairable: true,
+                            capacity_store,
                             commit_fence: Some(&can_commit),
                             namespace_owner: None,
                             retirement: None,
@@ -3809,7 +3901,22 @@ impl SetDisks {
                 return Ok((result, error.map(Into::into)));
             }
         }
-        let _write_lock_guard = if !opts.no_lock {
+        let external = match capacity_store {
+            Some(store) => {
+                let guard = self.admit_external_heal_commit(store, bucket, object, opts.no_lock).await?;
+                #[cfg(test)]
+                crate::core::pools::notify_decommission_external_heal_operation_started(store.id);
+                Some(guard)
+            }
+            None => None,
+        };
+        let _write_lock_guard = if let Some(external) = &external {
+            external
+                .namespace
+                .as_ref()
+                .and_then(|guard| guard.target_write_guard())
+                .cloned()
+        } else if !opts.no_lock {
             let ns_lock = self
                 .new_ns_lock(bucket, object)
                 .await
@@ -3845,10 +3952,12 @@ impl SetDisks {
                 None
             };
         let locks_lost = || {
-            _write_lock_guard.as_deref().is_some_and(|guard| guard.is_lock_lost())
+            external.as_ref().is_some_and(|guard| guard.is_lock_lost())
+                || _write_lock_guard.as_deref().is_some_and(|guard| guard.is_lock_lost())
                 || transaction_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
         };
         let mut recovery_removed_version = false;
+        let mut superseded_write_backups = false;
         if !opts.read_repair
             && _write_lock_guard.is_some()
             && let Some(scope) = crate::store::bucket_heal_scope_for_object(bucket, object)
@@ -3870,6 +3979,7 @@ impl SetDisks {
                         explicit_delete,
                         classify_generation_conflicts: true,
                         repair_marker_source: true,
+                        discard_superseded_write_backups: true,
                         transaction_guard: transaction_guard.clone(),
                         namespace_owner: (!opts.dry_run).then(|| {
                             Arc::new((
@@ -3917,13 +4027,28 @@ impl SetDisks {
                 ));
             }
             if let Some(error) = recovery.unresolved_heal_error(bucket, object) {
-                return Err(error);
+                if !recovery.blocked_only_by_superseded_write_backups() {
+                    return Err(error);
+                }
+                superseded_write_backups = true;
             }
         }
 
         // The inner heal and missing-object report read the registry again;
         // release this snapshot guard before a topology writer can queue between reads.
         let disks = self.get_disks_internal().await;
+        if superseded_write_backups {
+            // The backup may be the only remaining copy of the generation this
+            // heal would have to restore. It stops blocking only once the
+            // generation that replaced it is committed.
+            let (metadata, errs, _) = Self::read_metadata(&disks, "", bucket, object, version_id, false, true, false)
+                .await
+                .map_err(|e| to_object_err(e.into(), vec![bucket, object]))?
+                .into_legacy();
+            if !Self::newest_unversioned_generation_is_committed(&metadata, &errs, self.default_parity_count) {
+                return Err(Error::DeleteRecoveryLegacyAmbiguous);
+            }
+        }
         let (_, errs, _) = Self::read_metadata(&disks, "", bucket, object, version_id, false, false, false)
             .await
             .map_err(|e| to_object_err(e.into(), vec![bucket, object]))?
@@ -3990,7 +4115,7 @@ impl SetDisks {
         let commit_fence = || !locks_lost();
         let namespace_owner = _write_lock_guard
             .as_ref()
-            .map(|guard| Arc::new((Arc::clone(guard), transaction_guard.clone())) as Arc<dyn Send + Sync>);
+            .map(|guard| Arc::new((Arc::clone(guard), transaction_guard.clone(), external.clone())) as Arc<dyn Send + Sync>);
         let (result, err) = pin_object_heal_future(|| {
             self.heal_object_with_explicit_version_regen(
                 bucket,
@@ -4000,6 +4125,7 @@ impl SetDisks {
                     opts: &inner_opts,
                     allow_regeneration: true,
                     preserve_unrepairable: false,
+                    capacity_store: None,
                     commit_fence: Some(&commit_fence),
                     namespace_owner: namespace_owner.as_ref(),
                     retirement: proof.retirement,
@@ -4024,6 +4150,7 @@ impl SetDisks {
                                 opts: &inner_opts,
                                 allow_regeneration: true,
                                 preserve_unrepairable: false,
+                                capacity_store: None,
                                 commit_fence: Some(&commit_fence),
                                 namespace_owner: namespace_owner.as_ref(),
                                 retirement: proof.retirement,
@@ -4033,6 +4160,14 @@ impl SetDisks {
                     })
                     .await
                     .map_err(|e| to_object_err(e.into(), vec![bucket, object]))?;
+                    if superseded_write_backups
+                        && !opts.dry_run
+                        && err.is_none()
+                        && let Some(guard) = transaction_guard.clone()
+                    {
+                        self.discard_superseded_write_backups(bucket, object, guard, namespace_owner.clone(), &commit_fence)
+                            .await;
+                    }
                     return Ok(finalize_object_heal_result(
                         result,
                         err.map(Into::into),
@@ -4044,6 +4179,14 @@ impl SetDisks {
                 }
                 _ => {}
             }
+        }
+        if superseded_write_backups
+            && !opts.dry_run
+            && err.is_none()
+            && let Some(guard) = transaction_guard.clone()
+        {
+            self.discard_superseded_write_backups(bucket, object, guard, namespace_owner.clone(), &commit_fence)
+                .await;
         }
         Ok(finalize_object_heal_result(
             result,
@@ -4057,6 +4200,97 @@ impl SetDisks {
 }
 
 impl SetDisks {
+    /// Whether the newest generation any drive holds is an unversioned object
+    /// whose metadata reached write quorum. Older generations, and the backups
+    /// taken of them, can then no longer be the committed state of the key.
+    fn newest_unversioned_generation_is_committed(
+        metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+        default_parity_count: usize,
+    ) -> bool {
+        let Ok((_, write_quorum)) = Self::object_quorum_from_meta(metadata, errs, default_parity_count) else {
+            return false;
+        };
+        let Ok(write_quorum) = usize::try_from(write_quorum) else {
+            return false;
+        };
+        let readable = || {
+            metadata
+                .iter()
+                .zip(errs)
+                .filter_map(|(info, err)| err.is_none().then_some(info))
+        };
+        let Some(newest) = readable().max_by_key(|info| info.mod_time) else {
+            return false;
+        };
+        if newest.mod_time.is_none() || newest.deleted || newest.version_id.is_some_and(|id| !id.is_nil()) {
+            return false;
+        }
+        let Ok(generation) = crate::disk::DeleteRecoveryVersionIdentity::from_file_info(newest.clone()) else {
+            return false;
+        };
+        readable()
+            .filter(|info| {
+                crate::disk::DeleteRecoveryVersionIdentity::from_file_info((*info).clone())
+                    .is_ok_and(|identity| identity == generation)
+            })
+            .count()
+            >= write_quorum
+    }
+
+    /// Once a heal has converged the live generation onto every drive, the
+    /// backups of the generation it replaced are no longer ambiguous. Best
+    /// effort: the heal already succeeded, and a later heal retries.
+    async fn discard_superseded_write_backups(
+        &self,
+        bucket: &str,
+        object: &str,
+        transaction_guard: Arc<rustfs_lock::NamespaceLockGuard>,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        can_commit: &(dyn Fn() -> bool + Sync),
+    ) {
+        let Some(scope) = crate::store::bucket_heal_scope_for_object(bucket, object) else {
+            return;
+        };
+        let recovery = self
+            .recover_delete_key(
+                bucket,
+                object,
+                crate::set_disk::DeleteRecoveryContext {
+                    discard_superseded_write_backups: true,
+                    transaction_guard: Some(transaction_guard),
+                    namespace_owner: Some(Arc::new((
+                        scope.clone(),
+                        self.ctx.begin_namespace_commit_for_bucket(bucket),
+                        namespace_owner,
+                    ))),
+                    ..crate::set_disk::DeleteRecoveryContext::new(Some(scope.incarnation), &|| {
+                        scope.check().is_ok() && can_commit()
+                    })
+                },
+            )
+            .await;
+        match recovery {
+            // The replaced generation's parts are plain orphans from here on.
+            Ok(summary) if summary.discarded_write_backups > 0 => {
+                self.reclaim_orphan_data_dirs_best_effort(bucket, object).await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(
+                    event = EVENT_SET_DISK_HEAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_SET_DISK,
+                    bucket,
+                    object,
+                    error = %error,
+                    state = "superseded_write_backup_discard_failed",
+                    "Set disk superseded write backup discard failed"
+                );
+            }
+        }
+    }
+
     async fn dangling_heal_result(
         &self,
         metadata: FileInfo,
@@ -5857,6 +6091,127 @@ mod heal_result_report_tests {
         );
     }
 
+    #[tokio::test]
+    async fn deep_heal_restores_part_flip_tail_truncation_and_xl_meta_byte_for_byte() {
+        let (temp_dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "deep-heal-triple-bitrot";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+
+        // Write 3 non-inline objects so we can independently inject:
+        // (1) byte-0 flip on part.1, (2) 1-byte tail truncation on part.1,
+        // and (3) 4-byte mid-file corruption (\xde\xad\xbe\xef) on xl.meta,
+        // matching Jepsen `inject-bitrot-on-node!` on disk 0.
+        let mut payloads = Vec::new();
+        let mut target_paths = Vec::new();
+        let mut original_bytes = Vec::new();
+        for (idx, object) in ["obj-flip.bin", "obj-trunc.bin", "obj-meta.bin"].iter().enumerate() {
+            let mut payload = vec![0u8; 512 * 1024];
+            for (pos, byte) in payload.iter_mut().enumerate() {
+                *byte = ((pos.wrapping_mul(31) + idx * 17) & 0xff) as u8;
+            }
+            let mut user_defined = std::collections::HashMap::new();
+            user_defined.insert("x-amz-meta-z".to_string(), "zeta".to_string());
+            user_defined.insert("x-amz-meta-a".to_string(), "alpha".to_string());
+            user_defined.insert("x-amz-meta-m".to_string(), "mid".to_string());
+            set.put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(payload.clone()),
+                &ObjectOptions {
+                    no_lock: true,
+                    user_defined,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("source object should be written");
+            let source = disks[2]
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("source metadata should be readable");
+            let data_dir = source.data_dir.expect("non-inline object should have data_dir");
+            let path = if idx == 2 {
+                temp_dirs[0].path().join(bucket).join(object).join("xl.meta")
+            } else {
+                temp_dirs[0]
+                    .path()
+                    .join(bucket)
+                    .join(object)
+                    .join(data_dir.to_string())
+                    .join("part.1")
+            };
+            let bytes = tokio::fs::read(&path).await.expect("original on-disk file should exist");
+            payloads.push((*object, payload));
+            target_paths.push(path);
+            original_bytes.push(bytes);
+        }
+
+        // Fault 1: flip byte 0 of obj-flip/part.1 to 0xff (or xor if already 0xff)
+        {
+            let mut corrupted = original_bytes[0].clone();
+            corrupted[0] = if corrupted[0] == 0xff { 0x00 } else { 0xff };
+            tokio::fs::write(&target_paths[0], &corrupted)
+                .await
+                .expect("write byte-0 flip");
+        }
+        // Fault 2: 1-byte tail truncation on obj-trunc/part.1
+        {
+            let file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&target_paths[1])
+                .await
+                .expect("open part for truncation");
+            file.set_len((original_bytes[1].len() - 1) as u64)
+                .await
+                .expect("truncate 1 byte from tail");
+        }
+        // Fault 3: 4-byte mid-file corruption (\xde\xad\xbe\xef) on obj-meta/xl.meta
+        {
+            let mut corrupted = original_bytes[2].clone();
+            let mid = corrupted.len() / 2;
+            corrupted[mid..mid + 4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+            tokio::fs::write(&target_paths[2], &corrupted)
+                .await
+                .expect("corrupt xl.meta mid-file");
+        }
+
+        for (idx, (object, expected_payload)) in payloads.iter().enumerate() {
+            let (result, error) = set
+                .heal_object(
+                    bucket,
+                    object,
+                    "",
+                    &HealOpts {
+                        no_lock: true,
+                        scan_mode: HealScanMode::Deep,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("deep heal should complete");
+            assert!(error.is_none(), "deep heal failed for {object}: {error:?}");
+            assert_eq!(result.drives_healed(), Some(1), "expected 1 drive healed for {object}");
+
+            let restored = tokio::fs::read(&target_paths[idx])
+                .await
+                .expect("healed file should exist on disk");
+            assert_eq!(
+                restored, original_bytes[idx],
+                "on-disk file for {object} (including xl.meta) must be restored byte-for-byte"
+            );
+
+            let mut reader = set
+                .get_object_reader(bucket, object, None, Default::default(), &ObjectOptions::default())
+                .await
+                .expect("GET after deep heal must succeed");
+            let mut got = Vec::new();
+            tokio::io::copy(&mut reader, &mut got).await.expect("read healed payload");
+            assert_eq!(&got, expected_payload, "GET payload mismatch after deep heal for {object}");
+        }
+    }
+
     #[derive(Debug)]
     struct FailedIntegrityReadTransport {
         error: DiskError,
@@ -6651,6 +7006,7 @@ mod heal_result_report_tests {
                     opts: &opts,
                     allow_regeneration: true,
                     preserve_unrepairable: false,
+                    capacity_store: None,
                     commit_fence: Some(&can_commit),
                     namespace_owner: None,
                     retirement: None,
@@ -11100,6 +11456,50 @@ mod heal_result_report_tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn multipool_read_repair_stages_with_shared_ownership() {
+        let (_dirs, store, _peer) = crate::services::rebalance::test_two_pool_stores(None).await;
+        let bucket = "multipool-shared-read-repair";
+        let key = "entry";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let target = store.pools[1].get_disks_by_key(key);
+        let seeded = target
+            .put_object(bucket, key, &mut PutObjReader::from_vec(b"body".to_vec()), &ObjectOptions::default())
+            .await
+            .unwrap();
+        let (_pause, started, release) = ReadRepairPauseScope::install_at(bucket, key, super::ReadRepairPausePhase::Data);
+        let repair = tokio::spawn(async move {
+            store
+                .heal_object_with_proof(
+                    bucket,
+                    key,
+                    "",
+                    &HealOpts {
+                        pool: Some(1),
+                        read_repair: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+            .await
+            .expect("enter read repair under the shared object lock");
+        let visible = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            target.get_object_info(bucket, key, &ObjectOptions::default()),
+        )
+        .await
+        .expect("read while repair is staging")
+        .unwrap();
+        assert_eq!(visible.etag, seeded.etag);
+        release.notify_one();
+        let outcome = repair.await.unwrap().unwrap();
+        assert!(outcome.error.is_none());
+        assert!(outcome.absence.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn read_repair_storage_entry_keeps_readers_available_during_reconstruction() {
         use crate::object_api::WriteCompletion;
         use std::time::Duration;
@@ -11585,32 +11985,51 @@ mod shard_identity_tests {
 
     #[tokio::test]
     async fn shard_integrity_heal_rejects_complete_donor_shards_ec12_4() {
-        let (dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity_isolated(16, 0, 4).await;
+        assert_complete_donor_shards_rejected(
+            12,
+            4,
+            5 * 1024 * 1024 + 123,
+            &[
+                (&[1], false),
+                (&[6], false),
+                (&[12], false),
+                (&[13], false),
+                (&[16], false),
+                (&[1, 2, 3, 4], false),
+                (&[1, 2, 3, 4, 5], false),
+                (&[1], true),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn shard_integrity_heal_rejects_complete_donor_shards_ec3_3() {
+        assert_complete_donor_shards_rejected(3, 3, 128 * 1024, &[(&[1], false), (&[1, 2, 3, 4], false)]).await;
+    }
+
+    async fn assert_complete_donor_shards_rejected(
+        data_shards: usize,
+        parity_shards: usize,
+        size: usize,
+        cases: &[(&[usize], bool)],
+    ) {
+        let (dirs, disks, set) =
+            hermetic_set_disks_for_pool_with_default_parity_isolated(data_shards + parity_shards, 0, parity_shards).await;
         let bucket = "donor-shard-identity";
         for disk in &disks {
             disk.make_volume(bucket).await.expect("create fixture bucket");
         }
-        let expected = vec![0x5a; 5 * 1024 * 1024 + 123];
+        let expected = vec![0x5a; size];
         let donor_body = vec![0xa6; expected.len()];
         let options = ObjectOptions {
             shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Protected),
             no_lock: true,
             versioned: true,
+            suppress_read_repair: true,
             ..Default::default()
         };
-        for (case, (coding_indexes, replace_descriptor)) in [
-            (vec![1], false),
-            (vec![6], false),
-            (vec![12], false),
-            (vec![13], false),
-            (vec![16], false),
-            (vec![1, 2, 3, 4], false),
-            (vec![1, 2, 3, 4, 5], false),
-            (vec![1], true),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (case, &(coding_indexes, replace_descriptor)) in cases.iter().enumerate() {
             let target = format!("target-{case}");
             let donor = format!("donor-{case}");
             set.put_object(bucket, &target, &mut PutObjReader::from_vec(expected.clone()), &options)
@@ -11633,7 +12052,10 @@ mod shard_identity_tests {
                         .expect("donor metadata"),
                 );
             }
-            assert_eq!((target_meta[0].erasure.data_blocks, target_meta[0].erasure.parity_blocks), (12, 4));
+            assert_eq!(
+                (target_meta[0].erasure.data_blocks, target_meta[0].erasure.parity_blocks),
+                (data_shards, parity_shards)
+            );
             let mut before = Vec::new();
             let mut paths = Vec::new();
             let mut meta_before = Vec::new();
@@ -11646,7 +12068,7 @@ mod shard_identity_tests {
                 meta_before.push(tokio::fs::read(object_path.join("xl.meta")).await.expect("original xl.meta"));
                 paths.push(path);
             }
-            for index in &coding_indexes {
+            for index in coding_indexes {
                 let target_slot = target_meta
                     .iter()
                     .position(|m| m.erasure.index == *index)
@@ -11684,18 +12106,42 @@ mod shard_identity_tests {
                 }
             }
             let version = target_meta[0].version_id.expect("versioned fixture").to_string();
-            if coding_indexes.len() <= 4 {
-                let mut reader = set
-                    .get_object_reader(bucket, &target, None, Default::default(), &options)
-                    .await
-                    .expect("recoverable GET before explicit heal");
-                let mut body = Vec::new();
-                reader
-                    .stream
-                    .read_to_end(&mut body)
-                    .await
-                    .expect("verify and reconstruct every GET block");
-                assert_eq!(body, expected, "GET must not expose donor data before explicit heal");
+            if coding_indexes.len() <= parity_shards {
+                let explicit_version = ObjectOptions {
+                    version_id: Some(version.clone()),
+                    ..options.clone()
+                };
+                let range_start = size / 5 + 17;
+                let block_size = target_meta[0].erasure.block_size;
+                let range_end = if size > 2 * block_size {
+                    2 * block_size - 1
+                } else {
+                    size / 2 + 99
+                };
+                for (range, expected_body, options) in [
+                    (None, expected.as_slice(), &options),
+                    (
+                        Some(HTTPRangeSpec {
+                            start: i64::try_from(range_start).expect("fixture range start"),
+                            end: i64::try_from(range_end).expect("fixture range end"),
+                            is_suffix_length: false,
+                        }),
+                        &expected[range_start..=range_end],
+                        &explicit_version,
+                    ),
+                ] {
+                    let mut reader = set
+                        .get_object_reader(bucket, &target, range, Default::default(), options)
+                        .await
+                        .expect("recoverable GET before explicit heal");
+                    let mut body = Vec::new();
+                    reader
+                        .stream
+                        .read_to_end(&mut body)
+                        .await
+                        .expect("complete verified GET body");
+                    assert_eq!(body, expected_body, "GET must not expose donor data before explicit heal");
+                }
             }
             let heal = set
                 .heal_object(
@@ -11709,7 +12155,7 @@ mod shard_identity_tests {
                     },
                 )
                 .await;
-            if coding_indexes.len() <= 4 {
+            if coding_indexes.len() <= parity_shards {
                 let (result, error) = heal.expect("recoverable donor mismatch");
                 assert!(error.is_none(), "{error:?}");
                 assert_eq!(
@@ -11724,42 +12170,10 @@ mod shard_identity_tests {
                         "reconstruct exact original bytes at slot {slot}"
                     );
                 }
-                for (range, expected_range) in [
-                    (None, expected.as_slice()),
-                    (
-                        Some(HTTPRangeSpec {
-                            start: 1024 * 1024 + 17,
-                            end: 2 * 1024 * 1024 + 99,
-                            is_suffix_length: false,
-                        }),
-                        &expected[1024 * 1024 + 17..2 * 1024 * 1024 + 100],
-                    ),
-                ] {
-                    let mut reader = set
-                        .get_object_reader(
-                            bucket,
-                            &target,
-                            range,
-                            Default::default(),
-                            &ObjectOptions {
-                                version_id: Some(version.clone()),
-                                ..options.clone()
-                            },
-                        )
-                        .await
-                        .expect("read repaired version");
-                    let mut body = Vec::new();
-                    reader
-                        .stream
-                        .read_to_end(&mut body)
-                        .await
-                        .expect("complete verified GET body");
-                    assert_eq!(body, expected_range, "full and range GET must match original bytes");
-                }
             } else {
                 assert!(
                     heal.as_ref().map_or(true, |(_, error)| error.is_some()),
-                    "eleven authoritative sources must not produce a successful heal"
+                    "read quorum minus one authoritative sources must not produce a successful heal"
                 );
                 let read = set
                     .get_object_reader(bucket, &target, None, Default::default(), &options)
@@ -11781,6 +12195,97 @@ mod shard_identity_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn shard_integrity_aligned_range_reads_before_truncated_suffix() {
+        let (dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity_isolated(6, 0, 3).await;
+        let bucket = "protected-range-boundary";
+        let object = "truncated-suffix";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let mut expected = vec![0; 3 * 1024 * 1024 + 17];
+        for (index, block) in expected.chunks_mut(4096).enumerate() {
+            block.fill(u8::try_from(index % 251).expect("fixture byte"));
+        }
+        let options = ObjectOptions {
+            shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Protected),
+            no_lock: true,
+            versioned: true,
+            suppress_read_repair: true,
+            ..Default::default()
+        };
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(expected.clone()), &options)
+            .await
+            .expect("write protected fixture");
+
+        let mut read_range = None;
+        for (disk, dir) in disks.iter().zip(&dirs) {
+            let info = disk
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("read committed version");
+            let part = info.parts[0].integrity.as_ref().expect("independent commitment");
+            assert!(part.stripes > 2);
+            let codec = crate::erasure::coding::Erasure::try_new_with_options(
+                info.erasure.data_blocks,
+                info.erasure.parity_blocks,
+                info.erasure.block_size,
+                info.uses_legacy_checksum,
+            )
+            .expect("committed layout");
+            let range = codec.block_size + 7..2 * codec.block_size;
+            let hash_size = info.erasure.get_checksum_info(1).algorithm.size();
+            let valid_len = u64::try_from(2 * (codec.shard_size() + hash_size)).expect("test shard length");
+            let path = dir
+                .path()
+                .join(bucket)
+                .join(object)
+                .join(info.data_dir.expect("external part").to_string())
+                .join("part.1");
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .await
+                .expect("open committed shard")
+                .set_len(valid_len)
+                .await
+                .expect("remove only the unrequested suffix");
+            read_range = Some(range);
+        }
+        let range = read_range.expect("fixture has disks");
+        let mut reader = set
+            .get_object_reader(
+                bucket,
+                object,
+                Some(HTTPRangeSpec {
+                    start: i64::try_from(range.start).expect("fixture range start"),
+                    end: i64::try_from(range.end - 1).expect("fixture range end"),
+                    is_suffix_length: false,
+                }),
+                Default::default(),
+                &options,
+            )
+            .await
+            .expect("aligned protected Range must ignore the truncated suffix");
+        let mut body = Vec::new();
+        reader
+            .stream
+            .read_to_end(&mut body)
+            .await
+            .expect("read the verified aligned range");
+        assert_eq!(body, expected[range]);
+
+        if let Ok(mut full) = set
+            .get_object_reader(bucket, object, None, Default::default(), &options)
+            .await
+        {
+            assert!(
+                full.stream.read_to_end(&mut Vec::new()).await.is_err(),
+                "a full GET must reject the truncated object"
+            );
         }
     }
 

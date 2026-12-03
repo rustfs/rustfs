@@ -132,6 +132,7 @@ impl AuthTypeCondition {
 pub(crate) enum SignatureVersionCondition {
     V2,
     V4,
+    V4a,
 }
 
 impl SignatureVersionCondition {
@@ -139,6 +140,7 @@ impl SignatureVersionCondition {
         match self {
             Self::V2 => "AWS2",
             Self::V4 => "AWS4-HMAC-SHA256",
+            Self::V4a => "AWS4-ECDSA-P256-SHA256",
         }
     }
 }
@@ -147,7 +149,7 @@ impl SignatureVersionCondition {
 /// edge classified; `None` is a key the condition values leave out.
 fn scheme_conditions(auth_type: &AuthType) -> (Option<AuthTypeCondition>, Option<SignatureVersionCondition>) {
     use AuthTypeCondition::{Anonymous, Jwt, Post, RestHeader, RestQueryString, Sts};
-    use SignatureVersionCondition::{V2, V4};
+    use SignatureVersionCondition::{V2, V4, V4a};
     match auth_type {
         AuthType::JWT => (Some(Jwt), None),
         AuthType::SignedV2 => (Some(RestHeader), Some(V2)),
@@ -156,6 +158,11 @@ fn scheme_conditions(auth_type: &AuthType) -> (Option<AuthTypeCondition>, Option
             (Some(RestHeader), Some(V4))
         }
         AuthType::Presigned => (Some(RestQueryString), Some(V4)),
+        AuthType::StreamingSignedV4a
+        | AuthType::StreamingSignedTrailerV4a
+        | AuthType::StreamingUnsignedTrailerV4a
+        | AuthType::SignedV4a => (Some(RestHeader), Some(V4a)),
+        AuthType::PresignedV4a => (Some(RestQueryString), Some(V4a)),
         AuthType::PostPolicy => (Some(Post), None),
         AuthType::STS => (Some(Sts), None),
         AuthType::Anonymous => (Some(Anonymous), None),
@@ -350,9 +357,13 @@ impl fmt::Debug for AuthzFacts {
 /// age. POST Object forms are authenticated by form fields and drop any derived
 /// age in `authorization_conditions_with_internal`.
 pub(super) fn presigned_signature_age_millis(headers: &HeaderMap, raw_query: Option<&str>, now: OffsetDateTime) -> Option<i64> {
+    let raw_query = raw_query?;
+    if !raw_query.contains("X-Amz-Signature") && !raw_query.contains('%') {
+        return None;
+    }
     let mut is_presigned_v4 = false;
     let mut amz_dates = Vec::new();
-    for (name, value) in form_urlencoded::parse(raw_query?.as_bytes()) {
+    for (name, value) in form_urlencoded::parse(raw_query.as_bytes()) {
         match name.as_ref() {
             "Signature" => return None,
             "X-Amz-Signature" => is_presigned_v4 = true,
@@ -411,6 +422,13 @@ pub(crate) fn list_query_pairs(raw_query: Option<&str>) -> Vec<(String, String)>
     let Some(raw_query) = raw_query else {
         return Vec::new();
     };
+    if !raw_query.contains("prefix")
+        && !raw_query.contains("delimiter")
+        && !raw_query.contains("max-keys")
+        && !raw_query.contains('%')
+    {
+        return Vec::new();
+    }
     form_urlencoded::parse(raw_query.as_bytes())
         .filter(|(key, _)| LIST_QUERY_KEYS.contains(&key.as_ref()))
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
@@ -538,7 +556,7 @@ static NO_CLAIMS: LazyLock<HashMap<String, Value>> = LazyLock::new(HashMap::new)
 /// caller wants [`build_conditions`].
 pub(crate) fn base_conditions(principal: &AuthzPrincipal<'_>, facts: &AuthzFacts) -> HashMap<String, Vec<String>> {
     let headers = &facts.headers;
-    let mut args = HashMap::new();
+    let mut args = HashMap::with_capacity(headers.keys_len() + 12);
 
     args.insert("CurrentTime".to_owned(), vec![facts.now.format(&Rfc3339).unwrap_or_default()]);
     args.insert("EpochTime".to_owned(), vec![facts.now.unix_timestamp().to_string()]);

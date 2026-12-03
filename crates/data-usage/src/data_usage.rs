@@ -54,6 +54,9 @@ pub const DATA_USAGE_OBJECT_NAME: &str = ".usage.v2.json";
 /// [`DATA_USAGE_OBJECT_NAME`], this object is never authoritative for quota
 /// admission because namespace activity may have raced the scan.
 pub const DATA_USAGE_OBSERVED_OBJECT_NAME: &str = ".usage.observed.json";
+/// Completed bucket measurements between full namespace snapshots. Older
+/// leaders keep reading the unchanged authoritative object during rollout.
+pub const DATA_USAGE_CERTIFIED_BUCKETS_OBJECT_NAME: &str = ".usage.buckets.json";
 
 /// Usage snapshot written by scanner implementations predating distributed
 /// leadership fencing. It is read only when neither authoritative snapshot
@@ -341,6 +344,7 @@ impl UnknownTierStats {
             self.diagnostics_at = None;
         }
         if !other.diagnostics_at.is_some_and(|at| diagnostics_expired(at, now)) {
+            let mut current_bytes: usize = self.diagnostics.iter().map(String::len).sum();
             for diagnostic in &other.diagnostics {
                 if !is_redacted_tier_diagnostic(diagnostic) {
                     self.diagnostics_dropped = checked_saturating_add(1, self.diagnostics_dropped, &mut self.counter_overflowed);
@@ -349,13 +353,13 @@ impl UnknownTierStats {
                 if self.diagnostics.iter().any(|entry| entry == diagnostic) {
                     continue;
                 }
-                let current_bytes: usize = self.diagnostics.iter().map(String::len).sum();
                 if self.diagnostics.len() >= UNKNOWN_TIER_DIAGNOSTIC_ENTRY_CAP
                     || current_bytes.saturating_add(diagnostic.len()) > UNKNOWN_TIER_DIAGNOSTIC_BYTE_CAP
                 {
                     self.diagnostics_dropped = checked_saturating_add(1, self.diagnostics_dropped, &mut self.counter_overflowed);
                     continue;
                 }
+                current_bytes = current_bytes.saturating_add(diagnostic.len());
                 self.diagnostics.push(clone_cache_value(diagnostic));
             }
         }
@@ -421,8 +425,11 @@ impl AllTierStats {
             if st.is_empty() {
                 continue;
             }
-            let entry = self.tiers.entry(clone_cache_value(tier)).or_default();
-            *entry = entry.add(st);
+            if let Some(entry) = self.tiers.get_mut(tier.as_str()) {
+                *entry = entry.add(st);
+            } else {
+                self.tiers.insert(clone_cache_value(tier), *st);
+            }
         }
     }
 
@@ -445,19 +452,18 @@ impl AllTierStats {
     where
         I: IntoIterator<Item = &'a str>,
     {
+        if self.tiers.is_empty() {
+            return;
+        }
         let known: HashSet<&str> = known_tiers.into_iter().collect();
         let mut unknown = self.tiers.remove(UNKNOWN_TIER).unwrap_or_default();
-        let retired_tiers: Vec<String> = self
-            .tiers
-            .keys()
-            .filter(|tier| tier.as_str() != "STANDARD" && tier.as_str() != "REDUCED_REDUNDANCY" && !known.contains(tier.as_str()))
-            .map(clone_cache_value)
-            .collect();
-        for tier in retired_tiers {
-            if let Some(stats) = self.tiers.remove(&tier) {
-                unknown = unknown.add(&stats);
+        self.tiers.retain(|tier, stats| {
+            let keep = tier.as_str() == "STANDARD" || tier.as_str() == "REDUCED_REDUNDANCY" || known.contains(tier.as_str());
+            if !keep {
+                unknown = unknown.add(stats);
             }
-        }
+            keep
+        });
         if !unknown.is_empty() {
             self.tiers.insert(UNKNOWN_TIER.to_string(), unknown);
         }
@@ -631,6 +637,21 @@ pub struct DataUsageInfo {
     /// authoritative usage snapshot yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_snapshot_bootstrap_pending: bool,
+    /// Only an initial bootstrap can authorize display of first-scan progress.
+    /// Recovery, reset and older markers leave this false across restarts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usage_snapshot_initial_bootstrap: bool,
+    /// Present only on the independent completed-bucket snapshot object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_snapshot_certified_buckets: Option<CertifiedBucketsScope>,
+    /// An older writer drops this opt-in, disabling initial fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_snapshot_initial_view_version: Option<u16>,
+    /// Non-first barriers are durable before bucket-sidecar publication.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub usage_snapshot_noninitial_buckets: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_snapshot_rebuild_generation: Option<String>,
     /// Deprecated kept here for backward compatibility reasons
     pub bucket_sizes: HashMap<String, u64>,
     /// Per-disk snapshot information when available
@@ -649,6 +670,25 @@ pub struct DataUsageSnapshotIdentity {
     pub last_update: Option<SystemTime>,
     pub scanner_cycle: Option<u64>,
     pub scanner_epoch: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CertifiedBucketsScope {
+    pub version: u16,
+    pub baseline_initial_bootstrap: bool,
+    pub baseline_bootstrap_pending: bool,
+    pub movement_generation: u64,
+    pub sources: Vec<CertifiedBucketsSource>,
+    pub bucket_incarnations: HashMap<String, String>,
+    pub baseline: DataUsageSnapshotIdentity,
+    pub baseline_rebuild_generation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CertifiedBucketsSource {
+    pub pool_index: u64,
+    pub set_index: u64,
+    pub layout: [u8; 32],
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -684,6 +724,149 @@ pub struct DataUsageSnapshotSetState {
 }
 
 impl DataUsageInfo {
+    /// Whether the canonical root can supply completed values to a persisted usage view.
+    pub fn is_completed_usage_baseline(&self) -> bool {
+        self.is_complete_bucket_usage_snapshot()
+            && !self.usage_snapshot_observational
+            && !self.usage_snapshot_partial
+            && self.usage_snapshot_certified_buckets.is_none()
+    }
+
+    /// A bootstrap marker records ownership and history before a namespace baseline exists.
+    /// It cannot contain measurements, observations or partial coverage.
+    pub fn has_usage_bootstrap_marker_shape(&self) -> bool {
+        self.usage_snapshot_bootstrap_pending
+            && self.last_update.is_some()
+            && self
+                == &Self {
+                    last_update: self.last_update,
+                    scanner_epoch: self.scanner_epoch,
+                    usage_snapshot_converged: Some(false),
+                    usage_snapshot_bootstrap_pending: true,
+                    usage_snapshot_rebuild_generation: self.usage_snapshot_rebuild_generation.clone(),
+                    usage_snapshot_initial_bootstrap: self.usage_snapshot_initial_bootstrap,
+                    usage_snapshot_initial_view_version: self.usage_snapshot_initial_view_version,
+                    usage_snapshot_noninitial_buckets: self.usage_snapshot_noninitial_buckets.clone(),
+                    ..Default::default()
+                }
+    }
+
+    /// Ownership fencing alone does not refresh a completed measurement.
+    pub fn certified_buckets_match_baseline(&self, baseline: &Self) -> bool {
+        let Some(scope) = &self.usage_snapshot_certified_buckets else { return false };
+        (baseline.is_completed_usage_baseline() || baseline.has_usage_bootstrap_marker_shape())
+            && self.is_certified_buckets_snapshot()
+            && scope.baseline.last_update == baseline.last_update
+            && scope.baseline.scanner_cycle == baseline.scanner_cycle
+            && baseline.scanner_epoch >= scope.baseline.scanner_epoch
+            && scope.baseline_initial_bootstrap == baseline.usage_snapshot_initial_bootstrap
+            && scope.baseline_bootstrap_pending == baseline.usage_snapshot_bootstrap_pending
+            && scope.baseline_rebuild_generation == baseline.usage_snapshot_rebuild_generation
+    }
+    /// Keep earlier complete bucket values under the same persisted scope.
+    pub fn retain_prior_certified_buckets(&mut self, previous: &Self) -> bool {
+        let (Some(current), Some(old)) = (&self.usage_snapshot_certified_buckets, &previous.usage_snapshot_certified_buckets)
+        else {
+            return true;
+        };
+        if !previous.is_certified_buckets_snapshot()
+            || current.baseline.last_update != old.baseline.last_update
+            || current.baseline.scanner_cycle != old.baseline.scanner_cycle
+            || current.baseline.scanner_epoch < old.baseline.scanner_epoch
+            || current.baseline_rebuild_generation != old.baseline_rebuild_generation
+            || current.baseline_initial_bootstrap != old.baseline_initial_bootstrap
+            || current.baseline_bootstrap_pending != old.baseline_bootstrap_pending
+            || current.movement_generation != old.movement_generation
+            || current.sources != old.sources
+        {
+            return true;
+        }
+        for (bucket, usage) in &previous.buckets_usage {
+            if usage.bucket_incarnation.as_ref() == current.bucket_incarnations.get(bucket) {
+                let replace = self.buckets_usage.get(bucket).is_none_or(|current| {
+                    match (usage.usage_certification, current.usage_certification) {
+                        (Some(old), Some(next)) => {
+                            (old.epoch, old.cycle, old.certified_at) > (next.epoch, next.cycle, next.certified_at)
+                        }
+                        (Some(_), None) => true,
+                        _ => false,
+                    }
+                });
+                if replace {
+                    self.buckets_usage.insert(bucket.clone(), usage.clone());
+                }
+            }
+        }
+        self.buckets_count = u64::try_from(self.buckets_usage.len()).unwrap_or(u64::MAX);
+        self.checked_calculate_totals() && self.is_certified_buckets_snapshot()
+    }
+
+    /// Validate the independent bucket snapshot without granting whole-cycle
+    /// convergence, namespace completeness or dirty-usage acknowledgement.
+    pub fn is_certified_buckets_snapshot(&self) -> bool {
+        let Some(scope) = &self.usage_snapshot_certified_buckets else { return false };
+        let (Some(epoch), Some(cycle), Some(updated_at)) = (self.scanner_epoch, self.scanner_cycle, self.last_update) else {
+            return false;
+        };
+        if scope.version != 1
+            || scope.sources.is_empty()
+            || !scope
+                .sources
+                .windows(2)
+                .all(|pair| (pair[0].pool_index, pair[0].set_index) < (pair[1].pool_index, pair[1].set_index))
+            || scope.sources.iter().any(|source| source.layout == [0; 32])
+            || self.usage_snapshot_authoritative_baseline != Some(scope.baseline)
+            || scope.baseline.last_update.is_none()
+            || self.usage_snapshot_complete
+            || self.usage_snapshot_converged == Some(true)
+            || !self.usage_snapshot_partial
+            || self.usage_snapshot_observational
+            || self.usage_snapshot_admin_projection
+            || self.usage_snapshot_bootstrap_pending
+            || self.buckets_usage.is_empty()
+            || u64::try_from(self.buckets_usage.len()).ok() != Some(self.buckets_count)
+        {
+            return false;
+        }
+        let mut objects = 0_u64;
+        let mut bytes = 0_u64;
+        let mut versions = 0_u64;
+        let mut markers = 0_u64;
+        for (bucket, usage) in &self.buckets_usage {
+            let Some(certificate) = usage.usage_certification else { return false };
+            if usage.bucket_incarnation.as_ref() != scope.bucket_incarnations.get(bucket)
+                || usage.bucket_incarnation.is_none()
+                || !matches!(
+                    usage.usage_value_state,
+                    Some(crate::BucketUsageValueState::Certified | crate::BucketUsageValueState::Carried)
+                )
+                || (certificate.epoch, certificate.cycle) > (epoch, cycle)
+                || certificate.certified_at > updated_at
+            {
+                return false;
+            }
+            let (Some(next_objects), Some(next_bytes)) =
+                (objects.checked_add(usage.objects_count), bytes.checked_add(usage.size))
+            else {
+                return false;
+            };
+            objects = next_objects;
+            bytes = next_bytes;
+            let (Some(next_versions), Some(next_markers)) = (
+                versions.checked_add(usage.versions_count),
+                markers.checked_add(usage.delete_markers_count),
+            ) else {
+                return false;
+            };
+            versions = next_versions;
+            markers = next_markers;
+        }
+        objects == self.objects_total_count
+            && bytes == self.objects_total_size
+            && versions == self.versions_total_count
+            && markers == self.delete_markers_total_count
+    }
+
     pub fn snapshot_identity(&self) -> DataUsageSnapshotIdentity {
         DataUsageSnapshotIdentity {
             last_update: self.last_update,
@@ -1030,7 +1213,7 @@ impl SizeHistogram {
             .map(|((count, _), _)| *count)
             .fold(0, u64::saturating_add);
 
-        let mut res = HashMap::new();
+        let mut res = HashMap::with_capacity(SIZE_HISTOGRAM_LEN);
         for (count, name) in self.0.iter().zip(names.iter()) {
             if name == &"BETWEEN_1024B_AND_1_MB" {
                 res.insert(name.to_string(), compat_rollup);
@@ -1111,7 +1294,7 @@ impl VersionsHistogram {
             "GREATER_THAN_10000",
         ];
 
-        let mut res = HashMap::new();
+        let mut res = HashMap::with_capacity(VERSIONS_HISTOGRAM_LEN);
         for (count, name) in self.0.iter().zip(names.iter()) {
             res.insert(name.to_string(), *count);
         }
@@ -1325,10 +1508,9 @@ impl DataUsageEntry {
     }
 
     pub fn add_child(&mut self, hash: &DataUsageHash) {
-        if self.children.contains(&clone_cache_value(&hash.0)) {
-            return;
+        if !self.children.contains(hash.0.as_str()) {
+            self.children.insert(clone_cache_value(&hash.0));
         }
-        self.children.insert(clone_cache_value(&hash.0));
     }
 
     pub fn merge(&mut self, other: &DataUsageEntry) {
@@ -1345,7 +1527,11 @@ impl DataUsageEntry {
             s_rep.replica_size += o_rep.replica_size;
             s_rep.replica_count += o_rep.replica_count;
             for (arn, stat) in o_rep.targets.iter() {
-                let st = s_rep.targets.entry(clone_cache_value(arn)).or_default();
+                let st = if let Some(existing) = s_rep.targets.get_mut(arn.as_str()) {
+                    existing
+                } else {
+                    s_rep.targets.entry(clone_cache_value(arn)).or_default()
+                };
                 st.pending_size += stat.pending_size;
                 st.replicated_size += stat.replicated_size;
                 st.failed_size += stat.failed_size;
@@ -1682,31 +1868,34 @@ pub struct DataUsageCache {
 impl DataUsageCache {
     pub fn replace(&mut self, path: &str, parent: &str, e: DataUsageEntry) {
         let hash = hash_path(path);
-        self.cache.insert(clone_cache_value(&hash.0), e);
         if !parent.is_empty() {
             let phash = hash_path(parent);
-            let p = {
-                let p = self.cache.entry(clone_cache_value(&phash.0)).or_default();
+            if let Some(p) = self.cache.get_mut(phash.0.as_str()) {
                 p.add_child(&hash);
-                clone_cache_value(p)
-            };
-            self.cache.insert(clone_cache_value(&phash.0), p);
+            } else {
+                self.cache.entry(phash.0).or_default().add_child(&hash);
+            }
         }
+        self.cache.insert(hash.0, e);
     }
 
     pub fn replace_hashed(&mut self, hash: &DataUsageHash, parent: &Option<DataUsageHash>, e: &DataUsageEntry) {
         self.cache.insert(clone_cache_value(&hash.0), clone_cache_value(e));
         if let Some(parent) = parent {
-            self.cache.entry(clone_cache_value(&parent.0)).or_default().add_child(hash);
+            if let Some(p) = self.cache.get_mut(parent.0.as_str()) {
+                p.add_child(hash);
+            } else {
+                self.cache.entry(clone_cache_value(&parent.0)).or_default().add_child(hash);
+            }
         }
     }
 
     pub fn find(&self, path: &str) -> Option<DataUsageEntry> {
-        self.cache.get(&clone_cache_value(&hash_path(path).0)).map(clone_cache_value)
+        self.cache.get(&hash_path(path).0).map(clone_cache_value)
     }
 
     pub fn find_children_copy(&mut self, h: DataUsageHash) -> DataUsageHashMap {
-        clone_cache_value(&self.cache.entry(clone_cache_value(&h.0)).or_default().children)
+        clone_cache_value(&self.cache.entry(h.0).or_default().children)
     }
 
     pub fn flatten(&self, root: &DataUsageEntry) -> DataUsageEntry {
@@ -1819,17 +2008,20 @@ impl DataUsageCache {
     }
 
     pub fn search_parent(&self, hash: &DataUsageHash) -> Option<DataUsageHash> {
-        let want = clone_cache_value(&hash.0);
-        if let Some(last_index) = want.rfind('/')
-            && let Some(v) = self.find(&want[0..last_index])
-            && v.children.contains(&want)
-        {
-            let found = hash_path(&want[0..last_index]);
-            return Some(found);
+        let want = hash.0.as_str();
+        if let Some(last_index) = want.rfind('/') {
+            let parent_hash = hash_path(&want[0..last_index]);
+            if self
+                .cache
+                .get(parent_hash.0.as_str())
+                .is_some_and(|v| v.children.contains(want))
+            {
+                return Some(parent_hash);
+            }
         }
 
         for (k, v) in self.cache.iter() {
-            if v.children.contains(&want) {
+            if v.children.contains(want) {
                 let found = DataUsageHash(clone_cache_value(k));
                 return Some(found);
             }
@@ -1838,10 +2030,7 @@ impl DataUsageCache {
     }
 
     pub fn is_compacted(&self, hash: &DataUsageHash) -> bool {
-        match self.cache.get(&clone_cache_value(&hash.0)) {
-            Some(due) => due.compacted,
-            None => false,
-        }
+        self.cache.get(hash.0.as_str()).is_some_and(|due| due.compacted)
     }
 
     /// Prefix-level usage for one bucket subtree, plus the one-level
@@ -1885,7 +2074,7 @@ impl DataUsageCache {
     }
 
     pub fn reduce_children_of(&mut self, path: &DataUsageHash, limit: usize, compact_self: bool) {
-        let e = match self.cache.get(&clone_cache_value(&path.0)) {
+        let e = match self.cache.get(path.0.as_str()) {
             Some(e) => e,
             None => return,
         };
@@ -1895,13 +2084,13 @@ impl DataUsageCache {
         }
 
         if e.children.len() > limit && compact_self {
-            let mut flat = self.size_recursive(&clone_cache_value(&path.0)).unwrap_or_default();
+            let mut flat = self.size_recursive(&path.0).unwrap_or_default();
             flat.compacted = true;
             self.delete_recursive(path);
             self.replace_hashed(path, &None, &flat);
             return;
         }
-        let total = self.total_children_rec(&clone_cache_value(&path.0));
+        let total = self.total_children_rec(&path.0);
         if total < limit {
             return;
         }
@@ -1918,8 +2107,8 @@ impl DataUsageCache {
             if candidate == *path && !compact_self {
                 break;
             }
-            let removing = self.total_children_rec(&clone_cache_value(&candidate.0));
-            let mut flat = match self.size_recursive(&clone_cache_value(&candidate.0)) {
+            let removing = self.total_children_rec(&candidate.0);
+            let mut flat = match self.size_recursive(&candidate.0) {
                 Some(flat) => flat,
                 None => {
                     candidate_index += 1;
@@ -1948,7 +2137,7 @@ impl DataUsageCache {
         if !visited.insert(clone_cache_value(path)) {
             return 0;
         }
-        let Some(root) = self.find(path) else {
+        let Some(root) = self.cache.get(&hash_path(path).0) else {
             return 0;
         };
         if root.children.is_empty() {
@@ -2079,7 +2268,7 @@ struct Inner {
 }
 
 fn add(data_usage_cache: &DataUsageCache, path: &DataUsageHash, candidates: &mut Vec<Inner>) -> usize {
-    let e = match data_usage_cache.cache.get(&clone_cache_value(&path.0)) {
+    let e = match data_usage_cache.cache.get(path.0.as_str()) {
         Some(e) => e,
         None => return 0,
     };
@@ -2107,7 +2296,27 @@ fn mark(duc: &DataUsageCache, entry: &DataUsageEntry, found: &mut HashSet<String
     }
 }
 
+fn is_already_clean_data_usage_path(data: &str) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    if data == "/" {
+        return true;
+    }
+    if data.ends_with('/') || data.contains("//") {
+        return false;
+    }
+    if !data.contains('.') {
+        return true;
+    }
+    !data.split('/').any(|part| part == "." || part == "..")
+}
+
 fn clean_data_usage_path(data: &str) -> String {
+    if is_already_clean_data_usage_path(data) {
+        return data.to_string();
+    }
+
     let rooted = data.starts_with('/');
     let mut parts = Vec::new();
 
@@ -2428,6 +2637,24 @@ impl DataUsageInfo {
         }
     }
 
+    /// Update all scalar totals atomically, rejecting overflow without wrapping.
+    pub fn checked_calculate_totals(&mut self) -> bool {
+        let totals = self.buckets_usage.values().try_fold([0_u64; 4], |total, usage| {
+            Some([
+                total[0].checked_add(usage.objects_count)?,
+                total[1].checked_add(usage.size)?,
+                total[2].checked_add(usage.versions_count)?,
+                total[3].checked_add(usage.delete_markers_count)?,
+            ])
+        });
+        let Some([objects, size, versions, markers]) = totals else { return false };
+        self.objects_total_count = objects;
+        self.objects_total_size = size;
+        self.versions_total_count = versions;
+        self.delete_markers_total_count = markers;
+        true
+    }
+
     /// Merge another DataUsageInfo into this one
     pub fn merge(&mut self, other: &DataUsageInfo) {
         // Merge bucket usage
@@ -2623,6 +2850,117 @@ pub struct CompressionTotalInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn complete_bucket_sidecar() -> (DataUsageInfo, DataUsageInfo) {
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let baseline = DataUsageInfo {
+            last_update: Some(time),
+            scanner_epoch: Some(1),
+            scanner_cycle: Some(2),
+            usage_snapshot_complete: true,
+            ..Default::default()
+        };
+        let id = "00000000-0000-0000-0000-000000000001".to_owned();
+        let mut usage = BucketUsageInfo {
+            size: 71,
+            objects_count: 7,
+            versions_count: 8,
+            bucket_incarnation: Some(id.clone()),
+            ..Default::default()
+        };
+        usage.certify(crate::BucketUsageCertification {
+            epoch: 3,
+            cycle: 4,
+            certified_at: time,
+        });
+        let mut data = DataUsageInfo {
+            last_update: Some(time),
+            scanner_epoch: Some(3),
+            scanner_cycle: Some(4),
+            usage_snapshot_partial: true,
+            buckets_count: 1,
+            buckets_usage: HashMap::from([("bucket".into(), usage)]),
+            usage_snapshot_authoritative_baseline: Some(baseline.snapshot_identity()),
+            usage_snapshot_certified_buckets: Some(CertifiedBucketsScope {
+                version: 1,
+                baseline: baseline.snapshot_identity(),
+                baseline_initial_bootstrap: false,
+                baseline_bootstrap_pending: false,
+                baseline_rebuild_generation: None,
+                movement_generation: 0,
+                sources: vec![CertifiedBucketsSource {
+                    pool_index: 0,
+                    set_index: 0,
+                    layout: [1; 32],
+                }],
+                bucket_incarnations: HashMap::from([("bucket".into(), id)]),
+            }),
+            ..Default::default()
+        };
+        data.calculate_totals();
+        (baseline, data)
+    }
+
+    #[test]
+    fn completed_bucket_snapshot_is_not_whole_namespace_or_observational_usage() {
+        let (mut baseline, data) = complete_bucket_sidecar();
+        assert!(data.is_certified_buckets_snapshot());
+        assert!(!data.is_complete_bucket_usage_snapshot());
+        assert!(data.certified_buckets_match_baseline(&baseline));
+        baseline.scanner_epoch = Some(5);
+        assert!(
+            data.certified_buckets_match_baseline(&baseline),
+            "owner fencing must retain the original complete bucket value"
+        );
+        baseline.usage_snapshot_rebuild_generation = Some("reset".into());
+        assert!(!data.certified_buckets_match_baseline(&baseline));
+        let mut bad = data.clone();
+        bad.versions_total_count += 1;
+        assert!(!bad.is_certified_buckets_snapshot());
+        let mut bad = data.clone();
+        bad.buckets_usage.get_mut("bucket").expect("bucket").usage_certification = None;
+        assert!(!bad.is_certified_buckets_snapshot());
+        let mut bad = data;
+        bad.usage_snapshot_observational = true;
+        assert!(!bad.is_certified_buckets_snapshot());
+    }
+
+    #[test]
+    fn completed_bucket_snapshot_retains_newer_sidecar_value_over_carried_primary_value() {
+        let (_, previous) = complete_bucket_sidecar();
+        let mut candidate = previous.clone();
+        candidate.scanner_cycle = Some(5);
+        let carried = candidate.buckets_usage.get_mut("bucket").expect("carried bucket");
+        carried.objects_count = 1;
+        carried.usage_certification.as_mut().expect("certificate").cycle = 3;
+        let id = "00000000-0000-0000-0000-000000000002".to_owned();
+        let mut next = BucketUsageInfo {
+            size: 20,
+            objects_count: 2,
+            bucket_incarnation: Some(id.clone()),
+            ..Default::default()
+        };
+        next.certify(crate::BucketUsageCertification {
+            epoch: 3,
+            cycle: 5,
+            certified_at: candidate.last_update.expect("timestamp"),
+        });
+        candidate
+            .usage_snapshot_certified_buckets
+            .as_mut()
+            .expect("scope")
+            .bucket_incarnations
+            .insert("new".into(), id);
+        candidate.buckets_usage.insert("new".into(), next);
+        assert!(candidate.retain_prior_certified_buckets(&previous));
+        assert_eq!(candidate.buckets_usage["bucket"].objects_count, 7);
+        assert_eq!(
+            candidate.buckets_usage["bucket"].usage_certification,
+            previous.buckets_usage["bucket"].usage_certification
+        );
+        assert_eq!((candidate.objects_total_count, candidate.objects_total_size), (9, 91));
+        assert_eq!(candidate.buckets_usage["new"].objects_count, 2);
+    }
 
     #[derive(Deserialize)]
     struct LegacyUsageReader {

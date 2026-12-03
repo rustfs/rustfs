@@ -194,6 +194,7 @@ pub enum WalkVersionsSortOrder {
 /// the reusable null version ID in versioning-suspended buckets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObjectToDeleteIdentity {
+    /// Body revision observed before queuing. Older callers may supply the current physical data directory.
     pub data_dir: Option<Uuid>,
     pub mod_time: Option<OffsetDateTime>,
     pub delete_marker: bool,

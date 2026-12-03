@@ -202,6 +202,7 @@ async fn run_full_cycle_at_epoch(
                 scan_mode: HealScanMode::Normal,
                 scan_scope: ScannerBucketScanScope::default(),
                 persisted_usage_baseline,
+                completed_bucket_baseline: Ok(None),
                 observed_usage_candidate: None,
                 requires_full_scan: true,
                 service_cohort: None,

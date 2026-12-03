@@ -15,8 +15,41 @@
 use http::{HeaderMap, HeaderValue};
 use opentelemetry::{global, propagation::Injector, trace::TraceContextExt};
 pub(crate) use rustfs_utils::http::headers::REQUEST_ID_HEADER;
+use std::future::Future;
+use std::sync::Arc;
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+tokio::task_local! {
+    static PROPAGATED_REQUEST_ID: Option<Arc<str>>;
+}
+
+pub fn in_propagated_request_id<T>(request_id: Option<&Arc<str>>, operation: impl FnOnce() -> T) -> T {
+    PROPAGATED_REQUEST_ID.sync_scope(request_id.cloned(), operation)
+}
+
+pub fn current_propagated_request_id() -> Option<Arc<str>> {
+    PROPAGATED_REQUEST_ID.try_with(Clone::clone).ok().flatten()
+}
+
+pub fn with_captured_request_id<F>(future: F) -> impl Future<Output = F::Output>
+where
+    F: Future,
+{
+    let captured = current_propagated_request_id();
+    async move {
+        match captured {
+            Some(request_id) => PROPAGATED_REQUEST_ID.scope(Some(request_id), future).await,
+            None => future.await,
+        }
+    }
+}
+
+pub(crate) fn current_request_id_or_fallback(fallback: impl FnOnce() -> String) -> String {
+    current_propagated_request_id()
+        .map(|id| id.to_string())
+        .unwrap_or_else(fallback)
+}
 
 struct HttpHeaderInjector<'a> {
     headers: &'a mut HeaderMap,
@@ -50,7 +83,7 @@ impl Injector for MetadataInjector<'_> {
     }
 }
 
-fn current_trace_id() -> Option<String> {
+pub(crate) fn current_trace_id() -> Option<String> {
     let current_context = Span::current().context();
     let current_span = current_context.span();
     let span_context = current_span.span_context();
@@ -64,9 +97,10 @@ fn fallback_request_id() -> String {
     format!("req-{}", &uuid::Uuid::new_v4().to_string()[..8])
 }
 
-fn propagated_request_id() -> String {
-    current_trace_id()
-        .map(|trace_id| format!("trace-{trace_id}"))
+pub(crate) fn propagated_request_id() -> String {
+    current_propagated_request_id()
+        .map(|id| id.to_string())
+        .or_else(|| current_trace_id().map(|trace_id| format!("trace-{trace_id}")))
         .unwrap_or_else(fallback_request_id)
 }
 
@@ -149,6 +183,23 @@ mod tests {
         });
 
         assert_eq!(headers.get(REQUEST_ID_HEADER).and_then(|v| v.to_str().ok()), Some("req-upstream-123"));
+    }
+
+    #[tokio::test]
+    async fn test_propagated_request_id_prefers_scoped_s3_request_id_across_spawns() {
+        let s3_req_id: Arc<str> = Arc::from("s3-req-3390-abcd");
+        let (hdr_id, spawned_id) = in_propagated_request_id(Some(&s3_req_id), || {
+            let mut headers = HeaderMap::new();
+            inject_request_id_into_http_headers(&mut headers);
+            let hdr_id = headers
+                .get(REQUEST_ID_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            let handle = tokio::spawn(with_captured_request_id(async { propagated_request_id() }));
+            (hdr_id, handle)
+        });
+        assert_eq!(hdr_id.as_deref(), Some("s3-req-3390-abcd"));
+        assert_eq!(spawned_id.await.expect("spawned task"), "s3-req-3390-abcd");
     }
 
     #[test]

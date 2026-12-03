@@ -18,7 +18,7 @@ use super::*;
 use crate::app::RequestEnvelope;
 use crate::app::dto_values::stored_etag;
 use crate::app::object::quota_accounting_object_size;
-use crate::app::storage_api::multipart_usecase::EC_BLOCK_SIZE_RESPONSE_HEADER;
+use crate::app::storage_api::multipart_usecase::{EC_BLOCK_SIZE_RESPONSE_HEADER, StorageObjectInfo};
 use http::HeaderValue;
 use http::StatusCode;
 use rustfs_gateway_types::dto::{
@@ -48,6 +48,16 @@ fn validate_complete_multipart_parts(parts: &[CompletePart]) -> S3Result<()> {
 }
 
 fn normalize_complete_multipart_parts(parts: Vec<CompletePart>) -> S3Result<Vec<CompletePart>> {
+    // Fast path: when all part numbers are valid and strictly increasing,
+    // there are no duplicates and no out-of-order entries.
+    if parts
+        .iter()
+        .all(|part| (1..=MAX_MULTIPART_PART_NUMBER as usize).contains(&part.part_num))
+        && parts.windows(2).all(|window| window[0].part_num < window[1].part_num)
+    {
+        return Ok(parts);
+    }
+
     // For duplicate part numbers, keep the last occurrence from the request.
     // This matches retry/resend semantics where later uploads override earlier ones.
     let mut seen = HashSet::with_capacity(parts.len());
@@ -128,47 +138,54 @@ fn validate_complete_multipart_checksum_type(headers: &HeaderMap, upload_metadat
     Ok(())
 }
 
-fn encode_s3_path(path: &str) -> String {
-    path.split('/')
-        .map(|part| encode(part).to_string())
-        .collect::<Vec<_>>()
-        .join("/")
+fn append_encoded_s3_path(out: &mut String, path: &str) {
+    for (idx, part) in path.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        out.push_str(&encode(part));
+    }
 }
 
-fn extract_request_scheme(headers: &HeaderMap, uri: &Uri) -> String {
-    get_source_scheme(headers)
-        .and_then(|value| {
-            value
-                .split(',')
-                .next()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToOwned::to_owned)
-        })
-        .or_else(|| uri.scheme_str().map(str::to_owned))
-        .unwrap_or_else(|| "http".to_string())
-        .to_ascii_lowercase()
-}
-
-fn extract_request_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+fn extract_request_host<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<&'a str> {
     headers
         .get(http::header::HOST)
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| uri.authority().map(|authority| authority.as_str().to_string()))
+        .or_else(|| uri.authority().map(|authority| authority.as_str()))
 }
 
 fn build_complete_multipart_location(headers: &HeaderMap, uri: &Uri, bucket: &str, key: &str) -> String {
-    let object_path = format!("/{}/{}", encode(bucket), encode_s3_path(key));
-
+    let encoded_bucket = encode(bucket);
     match extract_request_host(headers, uri) {
         Some(host) => {
-            let scheme = extract_request_scheme(headers, uri);
-            format!("{scheme}://{host}{object_path}")
+            let forwarded = get_source_scheme(headers);
+            let scheme = forwarded
+                .as_deref()
+                .and_then(|value| value.split(',').next().map(str::trim).filter(|value| !value.is_empty()))
+                .or_else(|| uri.scheme_str())
+                .unwrap_or("http");
+            let mut out = String::with_capacity(scheme.len() + 3 + host.len() + 1 + encoded_bucket.len() + 1 + key.len());
+            for ch in scheme.chars() {
+                out.push(ch.to_ascii_lowercase());
+            }
+            out.push_str("://");
+            out.push_str(host);
+            out.push('/');
+            out.push_str(&encoded_bucket);
+            out.push('/');
+            append_encoded_s3_path(&mut out, key);
+            out
         }
-        None => object_path,
+        None => {
+            let mut out = String::with_capacity(1 + encoded_bucket.len() + 1 + key.len());
+            out.push('/');
+            out.push_str(&encoded_bucket);
+            out.push('/');
+            append_encoded_s3_path(&mut out, key);
+            out
+        }
     }
 }
 
@@ -234,9 +251,21 @@ impl DefaultMultipartUsecase {
         input: CompleteMultipartUploadInput,
         multipart_upload: Option<rustfs_gateway_types::dto::CompletedMultipartUpload>,
     ) -> S3Result<CompleteMultipartUploadOutput> {
+        self.complete_multipart_with_origin(envelope, input, multipart_upload, MultipartOrigin::Request)
+            .await
+            .map(|(output, _)| output)
+    }
+
+    pub(crate) async fn complete_multipart_with_origin(
+        &self,
+        envelope: RequestEnvelope,
+        input: CompleteMultipartUploadInput,
+        multipart_upload: Option<rustfs_gateway_types::dto::CompletedMultipartUpload>,
+        origin: MultipartOrigin,
+    ) -> S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)> {
         let owner = self.clone();
         run_owned_mutation(async move {
-            Box::pin(owner.execute_complete_multipart_upload_owned(envelope, input, multipart_upload)).await
+            Box::pin(owner.execute_complete_multipart_upload_owned(envelope, input, multipart_upload, origin)).await
         })
         .await
     }
@@ -246,25 +275,39 @@ impl DefaultMultipartUsecase {
         envelope: RequestEnvelope,
         input: CompleteMultipartUploadInput,
         multipart_upload: Option<rustfs_gateway_types::dto::CompletedMultipartUpload>,
-    ) -> S3Result<CompleteMultipartUploadOutput> {
-        let headers = envelope.headers();
+        mut origin: MultipartOrigin,
+    ) -> S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)> {
+        static MANAGED_COMPLETE_HEADERS: std::sync::LazyLock<HeaderMap> = std::sync::LazyLock::new(|| {
+            let mut h = HeaderMap::with_capacity(1);
+            h.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+            h
+        });
+        let headers = if origin.is_managed() {
+            &*MANAGED_COMPLETE_HEADERS
+        } else {
+            envelope.headers()
+        };
         validate_new_object_key(input.key.as_str(), "CompleteMultipartUpload")?;
-        reject_presigned_multipart_max_total_object_size_for_other_operation(
-            headers,
-            envelope.uri().query(),
-            envelope.verified_sigv4().is_some(),
-        )?;
-        reject_presigned_put_max_content_length_for_other_operation(
-            headers,
-            envelope.uri().query(),
-            envelope.verified_presigned().is_some(),
-        )?;
-        let mut helper = OperationHelper::from_view(
-            &envelope.audit_view(),
-            EventName::ObjectCreatedCompleteMultipartUpload,
-            S3Operation::CompleteMultipartUpload,
-        );
-        let replication_authorized = replication_request_authorized(&envelope);
+        if !origin.is_managed() {
+            reject_presigned_multipart_max_total_object_size_for_other_operation(
+                headers,
+                envelope.uri().query(),
+                envelope.verified_sigv4().is_some(),
+            )?;
+            reject_presigned_put_max_content_length_for_other_operation(
+                headers,
+                envelope.uri().query(),
+                envelope.verified_presigned().is_some(),
+            )?;
+        }
+        let mut helper = origin.take_completion().unwrap_or_else(|| {
+            OperationHelper::from_view(
+                &envelope.audit_view(),
+                EventName::ObjectCreatedCompleteMultipartUpload,
+                S3Operation::CompleteMultipartUpload,
+            )
+        });
+        let replication_authorized = !origin.is_managed() && replication_request_authorized(&envelope);
         let CompleteMultipartUploadInput {
             bucket: bucket_name,
             key: object_key,
@@ -282,19 +325,23 @@ impl DefaultMultipartUsecase {
         let sse_customer_key = sse_customer_key.map(|key| key.expose_secret().to_owned());
 
         let customer_key_provided = sse_customer_key.is_some();
-        reject_veeam_sosapi_mutation(|| self.object_store(), &bucket, &key).await?;
+        if !origin.is_managed() {
+            reject_veeam_sosapi_mutation(|| self.object_store(), &bucket, &key).await?;
+        }
         // The input member and the header are one value on the wire; both are checked, as the
         // legacy guard checks both.
         let specific_if_none_match = if_none_match.as_deref().is_some_and(|condition| condition.trim() != "*");
         reject_non_wildcard_write_if_none_match(specific_if_none_match, headers)?;
-        validate_table_catalog_object_mutation(&bucket, &key).await?;
+        if !origin.is_managed() {
+            validate_table_catalog_object_mutation(&bucket, &key).await?;
+        }
 
-        if if_match.is_some() || if_none_match.is_some() {
+        if !origin.is_managed() && (if_match.is_some() || if_none_match.is_some()) {
             let Some(store) = self.object_store() else {
                 return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
             };
 
-            match store.get_object_info(&bucket, &key, &ObjectOptions::default()).await {
+            match Box::pin(store.get_object_info(&bucket, &key, &ObjectOptions::default())).await {
                 Ok(info) => {
                     if info.delete_marker {
                         if if_match.is_some() {
@@ -334,10 +381,18 @@ impl DefaultMultipartUsecase {
 
         let mut opts = get_complete_multipart_upload_opts_with_replication_authorization(headers, replication_authorized)
             .map_err(ApiError::from)?;
-        apply_bucket_generation_guard(&envelope, &bucket, &mut opts)?;
-        let (versioned, version_suspended) = BucketVersioningSys::write_state(&bucket, &key)
-            .await
-            .map_err(ApiError::from)?;
+        origin.apply_bucket_guard(&envelope, &bucket, &mut opts)?;
+        if origin.is_managed() {
+            opts.preserve_delete_marker = true;
+            opts.write_completion = crate::app::storage_api::object_usecase::WriteCompletion::TailDrained;
+        }
+        let (versioned, version_suspended) = if origin.is_managed() {
+            (false, false)
+        } else {
+            BucketVersioningSys::write_state(&bucket, &key)
+                .await
+                .map_err(ApiError::from)?
+        };
         opts.versioned = versioned;
         opts.version_suspended = version_suspended;
         let capacity_scope_token = Uuid::new_v4();
@@ -396,7 +451,7 @@ impl DefaultMultipartUsecase {
             },
         };
 
-        let completion_principal = SseKmsPrincipal::from_request(&envelope);
+        let completion_principal = origin.principal(&envelope);
         let completion_authorization = multipart_completion_authorization(
             EncryptionRequest {
                 bucket: &bucket,
@@ -414,6 +469,9 @@ impl DefaultMultipartUsecase {
         );
         opts.multipart_completion_authorization = Some(completion_authorization.clone());
         if let Some(user_defined) = upload_user_defined.as_ref() {
+            origin
+                .validate_encryption(&key, user_defined, completion_principal.as_ref())
+                .await?;
             completion_authorization
                 .authorize(user_defined)
                 .await
@@ -432,14 +490,22 @@ impl DefaultMultipartUsecase {
             apply_quota_admission(&mut opts, &check_result)?;
         }
 
-        let object_lock_config_state = Box::pin(load_bucket_object_lock_config_state(&bucket)).await?;
+        let object_lock_config_state = if origin.is_managed() {
+            metadata_sys::ObjectLockConfigState::ConfirmedAbsent
+        } else {
+            Box::pin(load_bucket_object_lock_config_state(&bucket)).await?
+        };
         let prelookup_required = quota_enabled
             || (!super::super::object::shared::put_like_write_creates_new_version(&opts)
                 && super::super::object::shared::object_lock_checks_required_for_state(&object_lock_config_state));
         let prelookup_previous_current_size: Option<Option<u64>> = if prelookup_required {
-            let current_opts =
-                internal_object_info_lookup_opts(get_opts(&bucket, &key, None, None, headers).await.map_err(ApiError::from)?);
-            match store.get_object_info(&bucket, &key, &current_opts).await {
+            let mut current_opts = if origin.is_managed() {
+                ObjectOptions::default()
+            } else {
+                internal_object_info_lookup_opts(get_opts(&bucket, &key, None, None, headers).await.map_err(ApiError::from)?)
+            };
+            origin.apply_bucket_guard(&envelope, &bucket, &mut current_opts)?;
+            match Box::pin(store.get_object_info(&bucket, &key, &current_opts)).await {
                 Ok(existing_obj_info) => {
                     validate_existing_object_lock_for_write(&object_lock_config_state, &existing_obj_info, &current_opts)?;
                     Some(Some(if quota_enabled {
@@ -470,55 +536,59 @@ impl DefaultMultipartUsecase {
         // generation and PENDING set atomically with the completed object and
         // reuse the same decision for scheduling below. A retry whose upload
         // is already gone must not re-evaluate or rewrite that decision.
-        let completion_replication_decision = if let Some(user_defined) = upload_user_defined.as_ref() {
-            let completion_replication_decision = must_replicate_object(
-                &bucket,
-                &key,
-                user_defined,
-                "".to_string(),
-                opts.delete_marker_replication_status(),
-                opts.clone(),
-            )
-            .await;
-            let mut completion_replication_metadata = HashMap::new();
-            if completion_replication_decision.replicate_any() {
-                insert_str(
-                    &mut completion_replication_metadata,
-                    SUFFIX_REPLICATION_GENERATION,
-                    Uuid::new_v4().to_string(),
-                );
-                insert_str(
-                    &mut completion_replication_metadata,
-                    SUFFIX_REPLICATION_TIMESTAMP,
-                    jiff::ZonedDateTime::now().to_string(),
-                );
-                insert_str(
-                    &mut completion_replication_metadata,
-                    SUFFIX_REPLICATION_STATUS,
-                    completion_replication_decision.pending_status().unwrap_or_default(),
-                );
-            }
-            // `Some(empty)` deliberately means that completion re-evaluated the
-            // session as not admitted; storage removes stale Create-MPU admission
-            // metadata in the same final-object commit.
-            opts.eval_metadata = Some(completion_replication_metadata);
-            Some(completion_replication_decision)
-        } else {
-            None
-        };
+        let completion_replication_decision =
+            if let Some(user_defined) = upload_user_defined.as_ref().filter(|_| !origin.is_managed()) {
+                let completion_replication_decision = Box::pin(must_replicate_object(
+                    &bucket,
+                    &key,
+                    user_defined,
+                    "".to_string(),
+                    opts.delete_marker_replication_status(),
+                    opts.replication_request,
+                ))
+                .await;
+                let mut completion_replication_metadata = HashMap::new();
+                if completion_replication_decision.replicate_any() {
+                    insert_str(
+                        &mut completion_replication_metadata,
+                        SUFFIX_REPLICATION_GENERATION,
+                        Uuid::new_v4().to_string(),
+                    );
+                    insert_str(
+                        &mut completion_replication_metadata,
+                        SUFFIX_REPLICATION_TIMESTAMP,
+                        jiff::ZonedDateTime::now().to_string(),
+                    );
+                    insert_str(
+                        &mut completion_replication_metadata,
+                        SUFFIX_REPLICATION_STATUS,
+                        completion_replication_decision.pending_status().unwrap_or_default(),
+                    );
+                }
+                // `Some(empty)` deliberately means that completion re-evaluated the
+                // session as not admitted; storage removes stale Create-MPU admission
+                // metadata in the same final-object commit.
+                opts.eval_metadata = Some(completion_replication_metadata);
+                Some(completion_replication_decision)
+            } else {
+                None
+            };
 
+        let requested_part_number = opts.part_number.unwrap_or(0);
         let complete_commit = spawn_traced_join({
             let store = Arc::clone(&store);
             let bucket = bucket.clone();
             let key = key.clone();
-            let upload_id = upload_id.clone();
-            let opts = opts.clone();
             let table_data_plane_publication_guards = table_data_plane_publication_guards;
-            async move {
+            Box::pin(async move {
+                let _origin = origin;
                 let _table_data_plane_publication_guards = table_data_plane_publication_guards;
-                let obj_info = store
-                    .clone()
-                    .complete_multipart_upload(&bucket, &key, &upload_id, uploaded_parts, &opts)
+                let obj_info =
+                    Box::pin(
+                        store
+                            .clone()
+                            .complete_multipart_upload(&bucket, &key, &upload_id, uploaded_parts, &opts),
+                    )
                     .await
                     .map_err(map_get_object_reader_error)?;
                 let _ = invalidate_object_data_cache_after_complete_multipart_success(&cache_adapter, &bucket, &key).await;
@@ -531,21 +601,15 @@ impl DefaultMultipartUsecase {
                 if !obj_info.multipart_completion_replayed {
                     if quota_tracking {
                         let committed_size = quota_accounting_object_size(&obj_info, quota_enabled)?;
-                        match prelookup_previous_current_size.or_else(|| {
-                            super::super::object::previous_current_size_from_backfill(obj_info.backfilled_old_current_size)
-                        }) {
-                            Some(previous_current_size) => {
-                                if versioned {
-                                    record_bucket_object_version_write_memory(&bucket, previous_current_size, committed_size)
-                                        .await;
-                                } else {
-                                    record_bucket_object_write_memory(&bucket, previous_current_size, committed_size).await;
-                                }
-                            }
-                            None => {
-                                record_bucket_object_write_unknown_previous_memory(&bucket, committed_size, versioned).await;
-                            }
-                        }
+                        super::super::object::record_committed_usage(
+                            &bucket,
+                            &obj_info,
+                            prelookup_previous_current_size,
+                            obj_info.backfilled_old_current_size,
+                            committed_size,
+                            versioned,
+                        )
+                        .await;
                     }
 
                     enqueue_transition_immediate(
@@ -559,7 +623,13 @@ impl DefaultMultipartUsecase {
                         && decision.replicate_any()
                     {
                         warn!("need multipart replication");
-                        schedule_object_replication(obj_info.clone(), store, decision, opts.expected_bucket_incarnation_id).await;
+                        Box::pin(schedule_object_replication(
+                            obj_info.clone(),
+                            store,
+                            decision,
+                            opts.expected_bucket_incarnation_id,
+                        ))
+                        .await;
                     }
 
                     rustfs_scanner::record_dirty_usage_object_from_producer(
@@ -569,7 +639,7 @@ impl DefaultMultipartUsecase {
                     );
                 }
                 Ok::<_, S3Error>(obj_info)
-            }
+            })
         });
         let obj_info = complete_commit.await.map_err(|err| {
             S3Error::with_message(
@@ -610,7 +680,9 @@ impl DefaultMultipartUsecase {
         } else {
             None
         };
-        let mpu_version_for_event = mpu_version.clone();
+        let mpu_version_for_event = (!replayed && helper.wants_object_info())
+            .then(|| mpu_version.clone())
+            .flatten();
         // checksum: stored (decrypted) values take precedence over the request's;
         // additional algorithms (XXHash3/64/128, SHA-512, MD5) are echoed as
         // response headers, not as body members (#1261).
@@ -622,7 +694,7 @@ impl DefaultMultipartUsecase {
         let disclose_checksums = (ssec_algorithm.is_none() && ssec_key_md5.is_none()) || customer_key_provided;
         let classified = if disclose_checksums {
             let (checksums, is_multipart) = obj_info
-                .decrypt_checksums(opts.part_number.unwrap_or(0), headers)
+                .decrypt_checksums(requested_part_number, headers)
                 .map_err(ApiError::from)?;
             crate::app::object_usecase::classify_response_checksums(checksums, is_multipart)
         } else {
@@ -718,19 +790,20 @@ impl DefaultMultipartUsecase {
             checksum_header_xxhash128: header("x-amz-checksum-xxhash128"),
             ..Default::default()
         };
-        // Set object info for event notification
-        helper = helper.object(obj_info);
-        if let Some(version_id) = &mpu_version_for_event {
-            helper = helper.version_id(version_id.clone());
-        }
+        // Set object info for event notification only when an event will be emitted.
         if replayed {
             // The object-created event was emitted by the commit that published
             // the version. The retry is still a successful API call.
             helper = helper.suppress_event();
+        } else if helper.wants_object_info() {
+            helper = helper.object(obj_info.clone());
+            if let Some(version_id) = mpu_version_for_event {
+                helper = helper.version_id(version_id);
+            }
         }
         let result = Ok(output);
         let _ = helper.complete_owned(&result, StatusCode::OK, &answer_headers);
-        result
+        result.map(|output| (output, obj_info))
     }
 }
 
@@ -907,6 +980,15 @@ mod tests {
         );
 
         assert_eq!(location, "https://storage.example.com:9000/bucket/dir/file%20name.txt");
+
+        headers.insert("x-forwarded-proto", HeaderValue::from_static(" HTTPS , http"));
+        let location_multi = build_complete_multipart_location(
+            &headers,
+            &Uri::from_static("/bucket/object?uploadId=1"),
+            "bucket",
+            "dir/file name.txt",
+        );
+        assert_eq!(location_multi, "https://storage.example.com:9000/bucket/dir/file%20name.txt");
     }
 
     #[test]
@@ -2178,7 +2260,7 @@ mod tests {
                         S3ErrorCode::InvalidRequest,
                         400,
                         "Bucket quota exceeded. Current usage: 2 bytes, limit: 1 bytes",
-                        false,
+                        true,
                     )
                 } else if locked {
                     (
@@ -2206,6 +2288,14 @@ mod tests {
                     storage_cause,
                     "{label}"
                 );
+                let quota_cause = error
+                    .source()
+                    .and_then(|cause| cause.downcast_ref::<StorageError>())
+                    .and_then(|cause| match cause {
+                        StorageError::QuotaExceeded { current, limit } => Some((*current, *limit)),
+                        _ => None,
+                    });
+                assert_eq!(quota_cause, (raw_id.is_none() && full_quota).then_some((2, 1)), "{shape}/{label}");
             }
         }
     }

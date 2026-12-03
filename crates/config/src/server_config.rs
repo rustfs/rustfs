@@ -66,16 +66,13 @@ impl KVS {
     /// If the "comment" key does not exist, it will be added.
     pub fn keys(&self) -> Vec<String> {
         let mut found_comment = false;
-        let mut keys: Vec<String> = self
-            .0
-            .iter()
-            .map(|kv| {
-                if kv.key == COMMENT_KEY {
-                    found_comment = true;
-                }
-                kv.key.clone()
-            })
-            .collect();
+        let mut keys = Vec::with_capacity(self.0.len() + 1);
+        for kv in &self.0 {
+            if kv.key == COMMENT_KEY {
+                found_comment = true;
+            }
+            keys.push(kv.key.clone());
+        }
 
         if !found_comment {
             keys.push(COMMENT_KEY.to_owned());
@@ -149,14 +146,14 @@ impl Config {
     pub fn set_defaults(&mut self) {
         if let Some(defaults) = DEFAULT_KVS.get() {
             for (k, v) in defaults.iter() {
-                if !self.0.contains_key(k) {
-                    let mut default = HashMap::new();
+                if let Some(m) = self.0.get_mut(k.as_str()) {
+                    if !m.contains_key(DEFAULT_DELIMITER) {
+                        m.insert(DEFAULT_DELIMITER.to_owned(), v.clone());
+                    }
+                } else {
+                    let mut default = HashMap::with_capacity(1);
                     default.insert(DEFAULT_DELIMITER.to_owned(), v.clone());
                     self.0.insert(k.clone(), default);
-                } else if !self.0[k].contains_key(DEFAULT_DELIMITER)
-                    && let Some(m) = self.0.get_mut(k)
-                {
-                    m.insert(DEFAULT_DELIMITER.to_owned(), v.clone());
                 }
             }
         }
@@ -186,8 +183,16 @@ impl Config {
         let mut cfg = self.clone();
 
         for (sub_sys, default_kvs) in defaults {
-            let targets = cfg.0.entry(sub_sys.clone()).or_default();
-            let default_target = targets.entry(DEFAULT_DELIMITER.to_owned()).or_default();
+            let targets = if let Some(existing) = cfg.0.get_mut(sub_sys.as_str()) {
+                existing
+            } else {
+                cfg.0.entry(sub_sys.clone()).or_default()
+            };
+            let default_target = if let Some(existing) = targets.get_mut(DEFAULT_DELIMITER) {
+                existing
+            } else {
+                targets.entry(DEFAULT_DELIMITER.to_owned()).or_default()
+            };
             *default_target = default_target.merged_with_defaults(default_kvs);
         }
 
@@ -196,12 +201,7 @@ impl Config {
 }
 
 pub fn register_default_kvs(kvs: HashMap<String, KVS>) {
-    let mut p = HashMap::new();
-    for (k, v) in kvs {
-        p.insert(k, v);
-    }
-
-    let _ = DEFAULT_KVS.set(p);
+    let _ = DEFAULT_KVS.set(kvs);
 }
 
 pub fn get_global_server_config() -> Option<Config> {

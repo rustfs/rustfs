@@ -16,7 +16,7 @@ use crate::app::RequestEnvelope;
 use crate::app::object_usecase::{DefaultObjectUsecase, PutObjectWriteInput, PutObjectWriteOutput};
 use std::future::Future;
 
-/// Calls `DefaultObjectUsecase::execute_put_object_owned`, the entry point the gateway handler calls.
+/// Calls `DefaultObjectUsecase::execute_put_object`, the entry point the gateway handler calls.
 ///
 /// Owned by the PutObject batch (D). Tests outside that batch's files call this seam instead of the use-case method;
 /// when batch D changes the use-case signature it changes only this body.
@@ -25,5 +25,5 @@ pub(crate) fn put_object(
     envelope: RequestEnvelope,
     input: PutObjectWriteInput,
 ) -> impl Future<Output = rustfs_s3_types::S3Result<PutObjectWriteOutput>> + '_ {
-    Box::pin(usecase.execute_put_object_owned(envelope, input))
+    Box::pin(usecase.execute_put_object(envelope, input))
 }

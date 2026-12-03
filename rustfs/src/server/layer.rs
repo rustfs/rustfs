@@ -29,7 +29,9 @@ use crate::shared_types::ReadinessDegradedReason;
 use crate::storage_api::server::layer::apply_cors_headers;
 #[cfg(feature = "diagnostic-local-batch")]
 use crate::storage_api::server::layer::batch_diagnostic;
-use crate::storage_api::server::layer::request_context::{RequestContext, extract_request_id_from_headers, spawn_traced};
+use crate::storage_api::server::layer::request_context::{
+    RequestContext, extract_request_id_from_headers, in_propagated_request_id, spawn_traced,
+};
 use bytes::Bytes;
 use futures::future::{BoxFuture, Either};
 use http::{HeaderMap, HeaderValue, Method, Request as HttpRequest, Response, StatusCode, Uri};
@@ -282,6 +284,8 @@ where
         } else {
             req.headers().get(REQUEST_ID_HEADER).cloned()
         };
+        let propagated_request_id: Option<Arc<str>> =
+            (!request_context.request_id.is_empty()).then(|| Arc::from(request_context.request_id.as_str()));
         #[cfg(feature = "diagnostic-local-batch")]
         let diagnostic_request = is_s3
             .then(|| batch_diagnostic::request_context(&request_context.request_id))
@@ -304,20 +308,23 @@ where
         let head_request = req.method() == Method::HEAD;
         let mut metrics = is_s3.then(|| s3_http_request_guard(req.method().as_str()));
         #[cfg(feature = "diagnostic-local-batch")]
-        let inner = batch_diagnostic::in_request_context(diagnostic_request.as_ref(), || match metrics.as_mut() {
+        let inner = in_propagated_request_id(propagated_request_id.as_ref(), || {
+            batch_diagnostic::in_request_context(diagnostic_request.as_ref(), || match metrics.as_mut() {
+                Some(metrics) => metrics.in_scope(|| self.inner.call(req)),
+                None => self.inner.call(req),
+            })
+        });
+        #[cfg(not(feature = "diagnostic-local-batch"))]
+        let inner = in_propagated_request_id(propagated_request_id.as_ref(), || match metrics.as_mut() {
             Some(metrics) => metrics.in_scope(|| self.inner.call(req)),
             None => self.inner.call(req),
         });
-        #[cfg(not(feature = "diagnostic-local-batch"))]
-        let inner = match metrics.as_mut() {
-            Some(metrics) => metrics.in_scope(|| self.inner.call(req)),
-            None => self.inner.call(req),
-        };
         if let Some(feedback) = feedback.as_mut() {
             feedback.set_class(foreground_class(metrics.as_ref().and_then(S3HttpRequestGuard::operation)));
         }
         ExternalRequestContextFuture {
             inner,
+            propagated_request_id,
             diagnostic_request,
             request_id,
             is_s3,
@@ -368,6 +375,7 @@ pin_project! {
     pub struct ExternalRequestContextFuture<F> {
         #[pin]
         inner: F,
+        propagated_request_id: Option<Arc<str>>,
         diagnostic_request: BatchDiagnosticRequest,
         request_id: Option<HeaderValue>,
         is_s3: bool,
@@ -386,15 +394,17 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         #[cfg(feature = "diagnostic-local-batch")]
-        let result = batch_diagnostic::in_request_context(this.diagnostic_request.as_ref(), || match this.metrics.as_mut() {
+        let result = in_propagated_request_id(this.propagated_request_id.as_ref(), || {
+            batch_diagnostic::in_request_context(this.diagnostic_request.as_ref(), || match this.metrics.as_mut() {
+                Some(metrics) => metrics.in_scope(|| this.inner.poll(cx)),
+                None => this.inner.poll(cx),
+            })
+        });
+        #[cfg(not(feature = "diagnostic-local-batch"))]
+        let result = in_propagated_request_id(this.propagated_request_id.as_ref(), || match this.metrics.as_mut() {
             Some(metrics) => metrics.in_scope(|| this.inner.poll(cx)),
             None => this.inner.poll(cx),
         });
-        #[cfg(not(feature = "diagnostic-local-batch"))]
-        let result = match this.metrics.as_mut() {
-            Some(metrics) => metrics.in_scope(|| this.inner.poll(cx)),
-            None => this.inner.poll(cx),
-        };
         if let Some(feedback) = this.feedback.as_mut() {
             feedback.set_class(foreground_class(this.metrics.as_ref().and_then(S3HttpRequestGuard::operation)));
         }
@@ -2960,6 +2970,37 @@ pub(in crate::server) mod tests {
                         .to_bytes()
                         .is_empty()
                 );
+
+                let response = service
+                    .call(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(MINIO_HEALTH_CLUSTER_READ_PATH)
+                            .body(Full::<Bytes>::from(Bytes::new()))
+                            .expect("cluster read request"),
+                    )
+                    .await
+                    .expect("cluster read response");
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let body = BodyExt::collect(response.into_body())
+                    .await
+                    .expect("cluster read body")
+                    .to_bytes();
+                let payload: serde_json::Value = serde_json::from_slice(&body).expect("cluster read JSON");
+                assert_eq!(payload["ready"], false);
+                assert_eq!(payload["degradedReasons"], serde_json::json!(["object_read_stalled"]));
+
+                let response = service
+                    .call(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(MINIO_HEALTH_CLUSTER_PATH)
+                            .body(Full::<Bytes>::from(Bytes::new()))
+                            .expect("cluster write request"),
+                    )
+                    .await
+                    .expect("cluster write response");
+                assert_eq!(response.status(), StatusCode::OK);
 
                 let response = service
                     .call(

@@ -23,8 +23,8 @@ const LOG_SUBSYSTEM_AUTH: &str = "auth";
 const EVENT_OIDC_BROWSER_REDIRECT_FALLBACK: &str = "oidc_browser_redirect_fallback";
 
 pub(crate) use context::{
-    AppContext, NotifyInterface, ServerContextSlot, default_notify_interface as fallback_notify_interface,
-    default_object_data_cache_handle as fallback_object_data_cache_handle,
+    AppContext, HealTopologyFingerprintCache, NotifyInterface, ServerContextSlot,
+    default_notify_interface as fallback_notify_interface, default_object_data_cache_handle as fallback_object_data_cache_handle,
     default_outbound_tls_runtime_interface as fallback_outbound_tls_runtime_interface,
     default_s3select_db_interface as fallback_s3select_db_interface,
     default_scanner_metrics_interface as fallback_scanner_metrics_interface,
@@ -98,6 +98,10 @@ pub(crate) use context::{IamInterface, KmsInterface, NotificationSystemInterface
 
 pub(crate) fn current_app_context() -> Option<Arc<AppContext>> {
     context::get_global_app_context()
+}
+
+pub(crate) fn replace_global_app_context(app_context: Arc<AppContext>) -> Option<Arc<AppContext>> {
+    context::replace_global_app_context(app_context)
 }
 
 #[cfg(test)]

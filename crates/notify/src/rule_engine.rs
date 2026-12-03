@@ -169,15 +169,11 @@ impl NotifyRuleEngine {
         if rules_map.is_empty() {
             self.bucket_rules_map.remove(&key).await;
         } else {
-            let refresh_state = self
-                .bucket_rules_map
-                .get(&key)
-                .await
-                .map_or_else(|| Arc::new(RefreshState::default()), |current| current.refresh_state);
-            let refresh_requested = self
-                .bucket_rules_map
-                .get(&key)
-                .await
+            let existing = self.bucket_rules_map.get(&key).await;
+            let refresh_state = existing
+                .as_ref()
+                .map_or_else(|| Arc::new(RefreshState::default()), |current| Arc::clone(&current.refresh_state));
+            let refresh_requested = existing
                 .filter(|current| current.incarnation_id == incarnation_id)
                 .map_or_else(|| Arc::new(AtomicBool::new(false)), |current| current.refresh_requested);
             self.bucket_rules_map

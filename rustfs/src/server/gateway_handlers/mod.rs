@@ -55,6 +55,7 @@ pub(crate) mod test_support;
 
 pub(super) use self::access::verified_signature;
 pub(crate) use self::error::handler_error;
+pub(in crate::server) use self::error::scope_503_subcause;
 use crate::app::{Answered, RequestEnvelope};
 use crate::runtime_sources::{AppContext, ServerContextSlot};
 use rustfs_gateway::{Handler, HandlerError, HandlerResult, OperationCodec, Req, Resp, ServiceBuilder};
@@ -133,6 +134,18 @@ fn resp<O: Served>(answered: Answered<O::Output>) -> Resp<O> {
         None => Resp::new(output),
     }
     .with_extra_headers(headers)
+}
+
+// RUSTFS_COMPAT_TODO(http-opaque-response-headers): Preserve UTF-8 response values. Remove after the gateway codec emits opaque bytes.
+fn preserve_opaque_header(headers: &mut http::HeaderMap, name: impl http::header::IntoHeaderName, field: Option<&str>) {
+    // Keep the typed field so the encoder does not write a default Content-Type.
+    // Its ASCII constructor skips the opaque value, leaving the extra header to supply it.
+    if let Some(value) = field
+        && !value.is_ascii()
+        && let Ok(value) = http::HeaderValue::from_bytes(value.as_bytes())
+    {
+        headers.insert(name, value);
+    }
 }
 
 impl<O: Served> Handler<O> for GatewayBackend {
@@ -268,6 +281,17 @@ mod tests {
         let registered: BTreeSet<&str> = register(OPERATIONS, ServiceBuilder::new(), &backend).registered().collect();
 
         assert_eq!(registered, rows(OPERATIONS).map(|row| row.name).collect());
+    }
+
+    #[test]
+    fn expiration_projection_preserves_utf8_without_accepting_controls() {
+        let mut headers = http::HeaderMap::new();
+        preserve_opaque_header(&mut headers, rustfs_utils::http::AMZ_EXPIRATION, Some("rule-id=\"保留策略\""));
+        assert_eq!(headers[rustfs_utils::http::AMZ_EXPIRATION].as_bytes(), "rule-id=\"保留策略\"".as_bytes());
+
+        headers.clear();
+        preserve_opaque_header(&mut headers, rustfs_utils::http::AMZ_EXPIRATION, Some("rule-id=\"保留\n策略\""));
+        assert!(headers.is_empty());
     }
 
     /// An invalid header value does not alter the response status or other headers.

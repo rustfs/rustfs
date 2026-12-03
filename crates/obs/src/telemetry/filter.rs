@@ -73,15 +73,18 @@ pub(super) fn s3_dependency_log_filter() -> FilterFn {
 /// # Returns
 /// A configured `EnvFilter` ready to be attached to a `tracing_subscriber` registry.
 fn is_verbose_level(level: &str) -> bool {
-    let s = level.trim().to_ascii_lowercase();
-    s.contains("trace") || s.contains("debug")
+    level
+        .trim()
+        .as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"trace") || w.eq_ignore_ascii_case(b"debug"))
 }
 
 fn is_level_token(level: &str) -> bool {
-    matches!(
-        level.trim().to_ascii_lowercase().as_str(),
-        "trace" | "debug" | "info" | "warn" | "error" | "off"
-    )
+    let s = level.trim();
+    ["trace", "debug", "info", "warn", "error", "off"]
+        .iter()
+        .any(|tok| s.eq_ignore_ascii_case(tok))
 }
 
 fn rust_log_requests_verbose(rust_log: &str) -> bool {
@@ -180,22 +183,24 @@ fn effective_level_for_target<'a>(rust_log: &'a str, target: &str) -> Option<&'a
 }
 
 fn should_demote_target(target: &str, logger_level: &str, default_level: Option<&str>, rust_log: Option<&str>) -> bool {
+    let is_info_or_warn = |s: &str| {
+        let s = s.trim();
+        s.eq_ignore_ascii_case("info") || s.eq_ignore_ascii_case("warn")
+    };
+
     if let Some(level) = default_level {
-        let level = level.trim().to_ascii_lowercase();
-        return matches!(level.as_str(), "info" | "warn");
+        return is_info_or_warn(level);
     }
 
     if let Some(rust_log) = rust_log {
         if let Some(level) = effective_level_for_target(rust_log, target) {
-            let level = level.trim().to_ascii_lowercase();
-            return matches!(level.as_str(), "info" | "warn");
+            return is_info_or_warn(level);
         }
 
         return false;
     }
 
-    let level = logger_level.trim().to_ascii_lowercase();
-    matches!(level.as_str(), "info" | "warn")
+    is_info_or_warn(logger_level)
 }
 
 fn rust_log_explicitly_names_target(rust_log: &str, target: &str) -> bool {

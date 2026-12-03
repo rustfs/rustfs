@@ -443,6 +443,8 @@ pub(crate) fn start(
     provider: Arc<dyn WorkloadAdmissionSnapshotProvider + Send + Sync>,
 ) {
     let lifetime = Lifetime(owner, memory);
+    let dynamic_store = store.dynamic_handle();
+    drop(store);
     tokio::spawn(async move {
         let lifetime = lifetime;
         let mut policy = Policy::default();
@@ -454,7 +456,9 @@ pub(crate) fn start(
             tokio::select! { biased; _ = cancel.cancelled() => break, _ = tick.tick() => {} }
             // One blocking sample at a time. A stuck reader cannot create an
             // unbounded worker queue; the previous admission lease expires.
-            let disks = PhysicalDiskSample::collect(&store);
+            let live_store = dynamic_store.current();
+            let disks = PhysicalDiskSample::collect(&live_store);
+            drop(live_store);
             let samples = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,

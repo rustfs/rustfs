@@ -133,11 +133,42 @@ struct Observation {
     expected_nodes: usize,
     /// Completeness is only for this response. Pages are not a frozen cluster snapshot.
     page_complete: bool,
+    #[serde(rename = "pending_count", skip_serializing_if = "Option::is_none")]
+    pending_count: Option<usize>,
+    #[serde(rename = "total_pending", skip_serializing_if = "Option::is_none")]
+    total_pending: Option<usize>,
+    #[serde(rename = "recreate_failed_loops", skip_serializing_if = "Option::is_none")]
+    recreate_failed_loops: Option<u64>,
+    #[serde(rename = "scanner_heal_executed", skip_serializing_if = "Option::is_none")]
+    scanner_heal_executed: Option<u64>,
+    #[serde(rename = "read_repair_executed", skip_serializing_if = "Option::is_none")]
+    read_repair_executed: Option<u64>,
     nodes: Vec<NodeObservation>,
     next_cursor: Option<String>,
 }
 
+fn summarize_cluster_mrf(nodes: &[NodeObservation]) -> Option<(usize, u64, u64, u64)> {
+    let mut saw_summary = false;
+    let mut pending = 0usize;
+    let mut recreate_failed_loops = 0u64;
+    let mut scanner_heal_executed = 0u64;
+    let mut read_repair_executed = 0u64;
+    for node in nodes {
+        if let Some(MrfReply::Summary { summary }) = &node.reply {
+            saw_summary = true;
+            pending = pending
+                .saturating_add(summary.active_responsibility_count)
+                .saturating_add(summary.best_effort_queue_depth);
+            recreate_failed_loops = recreate_failed_loops.saturating_add(summary.recreate_failed_loops);
+            scanner_heal_executed = scanner_heal_executed.saturating_add(summary.scanner_heal_executed);
+            read_repair_executed = read_repair_executed.saturating_add(summary.read_repair_executed);
+        }
+    }
+    saw_summary.then_some((pending, recreate_failed_loops, scanner_heal_executed, read_repair_executed))
+}
+
 fn response(route: &Route, started: u64, nodes: Vec<NodeObservation>, next_cursor: Option<String>) -> S3Result<AdminResponse> {
+    let summary_totals = summarize_cluster_mrf(&nodes);
     let observation = Observation {
         contract_version: 1,
         topology_fingerprint: route.fingerprint.clone(),
@@ -145,6 +176,11 @@ fn response(route: &Route, started: u64, nodes: Vec<NodeObservation>, next_curso
         observation_finished_at_ms: mrf::now_ms(),
         expected_nodes: route.nodes.len(),
         page_complete: !nodes.is_empty() && nodes.iter().all(|node| node.state == "ok"),
+        pending_count: summary_totals.map(|(pending, _, _, _)| pending),
+        total_pending: summary_totals.map(|(pending, _, _, _)| pending),
+        recreate_failed_loops: summary_totals.map(|(_, loops, _, _)| loops),
+        scanner_heal_executed: summary_totals.map(|(_, _, scanner, _)| scanner),
+        read_repair_executed: summary_totals.map(|(_, _, _, read_repair)| read_repair),
         nodes,
         next_cursor,
     };
@@ -541,6 +577,9 @@ mod tests {
             operator_accepted_count: 0,
             best_effort_queue_depth: 0,
             responsibility_bytes: 128,
+            scanner_heal_executed: 0,
+            read_repair_executed: 0,
+            recreate_failed_loops: 0,
         }
     }
 
@@ -983,5 +1022,38 @@ mod tests {
     fn forwarded_actor_cannot_be_supplied_by_admin_client() {
         let body = r#"{"nodeId":"node","actor":"root","request":{"action":"refresh","responsibilityId":"00000000-0000-4000-8000-000000000001"}}"#;
         assert!(serde_json::from_str::<RoutedAction>(body).is_err());
+    }
+
+    #[test]
+    fn summary_observation_aggregates_pending_and_execution_counters() {
+        let mut s1 = summary();
+        s1.active_responsibility_count = 2;
+        s1.best_effort_queue_depth = 1;
+        s1.scanner_heal_executed = 5;
+        s1.read_repair_executed = 3;
+        s1.recreate_failed_loops = 0;
+
+        let mut s2 = summary();
+        s2.active_responsibility_count = 1;
+        s2.best_effort_queue_depth = 0;
+        s2.scanner_heal_executed = 7;
+        s2.read_repair_executed = 4;
+        s2.recreate_failed_loops = 1;
+
+        let nodes = vec![
+            NodeObservation {
+                node_id: "n1".into(),
+                host: "n1:9000".into(),
+                state: "ok".into(),
+                reply: Some(MrfReply::Summary { summary: s1 }),
+            },
+            NodeObservation {
+                node_id: "n2".into(),
+                host: "n2:9000".into(),
+                state: "ok".into(),
+                reply: Some(MrfReply::Summary { summary: s2 }),
+            },
+        ];
+        assert_eq!(summarize_cluster_mrf(&nodes), Some((4, 1, 12, 7)));
     }
 }

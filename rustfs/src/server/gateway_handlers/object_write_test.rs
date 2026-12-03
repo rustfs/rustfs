@@ -284,9 +284,16 @@ impl PayloadStream for Frames {
     }
 }
 
-#[tokio::test]
+#[test]
 #[serial]
-async fn native_put_frames_reach_checksum_validation_and_storage() {
+fn native_put_frames_reach_checksum_validation_and_storage() {
+    crate::app::gating_test_env::run_large_stack_test(
+        "native_put_frames_reach_checksum_validation_and_storage",
+        exercise_native_put_frames,
+    );
+}
+
+async fn exercise_native_put_frames() {
     let (server, bucket) = fixture(&["s3:PutObject"]).await;
     for (case, length, checksum, producer_error, expected) in [
         ("valid", 3, "NSRBwg==", false, None),

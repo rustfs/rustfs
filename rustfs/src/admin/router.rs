@@ -846,7 +846,7 @@ async fn handle_object_lambda_request(mut req: RequestEnvelope, bucket: &str, ob
     let slot = req.server_context().ok_or_else(server_context_not_ready_error)?;
     let usecase = crate::app::object_usecase::DefaultObjectUsecase::with_context(slot.app_context());
     rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::GetObject);
-    let get_resp = usecase.execute_get_object_fields(envelope, get_input).await?;
+    let get_resp = usecase.execute_get_object(envelope, get_input).await?;
     invoke_object_lambda_target(&req, bucket, object, get_resp).await
 }
 

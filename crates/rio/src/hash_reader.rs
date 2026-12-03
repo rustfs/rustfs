@@ -211,6 +211,7 @@ impl HashReader {
             boxed_reader(inner)
         };
 
+        let content_sha256_hasher = sha256hex.as_ref().map(|_| Sha256Hasher::new());
         Ok(Self {
             inner,
             size,
@@ -220,8 +221,8 @@ impl HashReader {
             bytes_read: 0,
             content_hash: None,
             content_hasher: None,
-            content_sha256: sha256hex.clone(),
-            content_sha256_hasher: sha256hex.map(|_| Sha256Hasher::new()),
+            content_sha256: sha256hex,
+            content_sha256_hasher,
             checksum_on_finish: false,
             encrypted_etag: false,
             trailer: None,
@@ -269,6 +270,7 @@ impl HashReader {
             boxed_reader(inner)
         };
 
+        let content_sha256_hasher = sha256hex.as_ref().map(|_| Sha256Hasher::new());
         Ok(Self {
             inner,
             size,
@@ -278,8 +280,8 @@ impl HashReader {
             bytes_read: 0,
             content_hash: None,
             content_hasher: None,
-            content_sha256: sha256hex.clone(),
-            content_sha256_hasher: sha256hex.map(|_| Sha256Hasher::new()),
+            content_sha256: sha256hex,
+            content_sha256_hasher,
             checksum_on_finish: false,
             encrypted_etag: false,
             trailer: None,
@@ -332,12 +334,11 @@ impl HashReader {
             let size = existing_hash_reader.size();
             let actual_size = existing_hash_reader.actual_size();
             let content_hash = existing_hash_reader.content_hash().clone();
-            let content_hasher = existing_hash_reader
-                .content_hash()
-                .clone()
+            let content_hasher = content_hash
+                .as_ref()
                 .map(|hash| hash.checksum_type.hasher().expect("operation should succeed"));
             let content_sha256 = existing_hash_reader.content_sha256().clone();
-            let content_sha256_hasher = existing_hash_reader.content_sha256().clone().map(|_| Sha256Hasher::new());
+            let content_sha256_hasher = content_sha256.as_ref().map(|_| Sha256Hasher::new());
             let inner = existing_hash_reader.take_inner();
 
             Ok(Self {
@@ -369,6 +370,7 @@ impl HashReader {
                 inner = Box::new(er);
             }
 
+            let content_sha256_hasher = sha256hex.as_ref().map(|_| Sha256Hasher::new());
             Ok(Self {
                 inner,
                 size,
@@ -378,8 +380,8 @@ impl HashReader {
                 bytes_read: 0,
                 content_hash: None,
                 content_hasher: None,
-                content_sha256: sha256hex.clone(),
-                content_sha256_hasher: sha256hex.map(|_| Sha256Hasher::new()),
+                content_sha256: sha256hex,
+                content_sha256_hasher,
                 checksum_on_finish: false,
                 encrypted_etag: false,
                 trailer: None,
@@ -432,8 +434,6 @@ impl HashReader {
                 self.trailer = trailer;
             }
 
-            self.content_hash = Some(checksum.clone());
-
             return self.add_non_trailing_checksum(Some(checksum), ignore_value);
         }
 
@@ -444,8 +444,6 @@ impl HashReader {
         let cs = get_content_checksum(header)?;
 
         if let Some(checksum) = cs {
-            self.content_hash = Some(checksum.clone());
-
             return self.add_non_trailing_checksum(Some(checksum), ignore_value);
         }
         Ok(())
@@ -453,19 +451,20 @@ impl HashReader {
 
     pub fn add_non_trailing_checksum(&mut self, checksum: Option<Checksum>, ignore_value: bool) -> Result<(), std::io::Error> {
         if let Some(checksum) = checksum {
-            self.content_hash = Some(checksum.clone());
+            let checksum_type = checksum.checksum_type;
+            self.content_hash = Some(checksum);
 
             if ignore_value {
                 return Ok(());
             }
 
-            if let Some(hasher) = checksum.checksum_type.hasher() {
+            if let Some(hasher) = checksum_type.hasher() {
                 self.content_hasher = Some(hasher);
             } else {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid checksum type"));
             }
 
-            tracing::debug!("add_non_trailing_checksum checksum={checksum:?}");
+            tracing::debug!("add_non_trailing_checksum checksum={:?}", self.content_hash);
         }
         Ok(())
     }

@@ -14,7 +14,7 @@
 
 //! PutObject gateway registration and native request/response projection.
 
-use super::{OpRow, Served, row};
+use super::{OpRow, Served, preserve_opaque_header, row};
 use crate::app::RequestEnvelope;
 use crate::app::multipart_usecase::{DefaultMultipartUsecase, UploadPartTarget, UploadPartWriteInput, UploadPartWriteOutput};
 use crate::app::object::FrameTrailers;
@@ -71,7 +71,7 @@ impl Served for dto::PutObject {
             input.capture_frame_trailers();
         }
         let output = DefaultObjectUsecase::with_context(context)
-            .execute_put_object_owned(envelope, input)
+            .execute_put_object(envelope, input)
             .await?;
         native_output(output)
     }
@@ -195,10 +195,6 @@ fn put_object_retain_until(request: &Req<dto::PutObject>) -> S3Result<Option<tim
     )
 }
 
-pub(super) fn retain_until(value: Option<&Timestamp>) -> S3Result<Option<time::OffsetDateTime>> {
-    retain_until_with_offset(value, None)
-}
-
 pub(super) fn retain_until_with_offset(
     value: Option<&Timestamp>,
     offset_seconds: Option<i32>,
@@ -279,6 +275,7 @@ fn native_output(output: PutObjectWriteOutput) -> S3Result<Resp<dto::PutObject>>
             output.checksum_crc64nvme,
         ],
     )?;
+    preserve_opaque_header(&mut headers, rustfs_utils::http::AMZ_EXPIRATION, output.expiration.as_deref());
     let dto = dto::PutObjectOutput {
         e_tag: crate::app::dto_values::stored_etag(
             output

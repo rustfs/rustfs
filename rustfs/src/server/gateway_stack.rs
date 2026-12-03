@@ -350,6 +350,7 @@ impl GatewayStack {
         let extensions = request.extensions_mut();
         extensions.remove::<KeystoneEstablished>();
         extensions.remove::<OwnedKeystoneIdentity>();
+        extensions.remove::<EarlyAuthHandoff>();
         let validation = extensions.remove::<rustfs_keystone::KeystoneRequestIdentity>();
         let valid = match (validation, self.keystone_auth.as_ref()) {
             (Some(validation), Some(provider)) => {
@@ -370,6 +371,7 @@ impl GatewayStack {
             (Some(_), None) => false,
             (None, _) => true,
         };
+        extensions.insert(EarlyAuthHandoff::new());
         let secure_transport = attach_host_facts(extensions);
         let refusal_request_id = unsigned_extension_refusal.as_ref().map(|_| {
             extensions
@@ -403,7 +405,16 @@ impl GatewayStack {
             // left unread in a detached task of its own, which takes the body away from
             // `EarlyResponseBodyService`, the drain the HTTP/1-2 shutdown accounting owns. The
             // adapter's connection verdict is kept.
-            let mut response = service.call(request).await;
+            let (mut response, subcause_503) =
+                crate::server::gateway_handlers::scope_503_subcause(async move { service.call(request).await }).await;
+            if response.status() == http::StatusCode::SERVICE_UNAVAILABLE
+                && let Some(subcause) = subcause_503
+            {
+                response.headers_mut().insert(
+                    http::HeaderName::from_static("x-rustfs-503-subcause"),
+                    http::HeaderValue::from_static(subcause),
+                );
+            }
             if track_plaintext_post_ssec && is_plaintext_ssec_refusal_response(&response) {
                 report_plaintext_ssec();
             }
@@ -460,7 +471,7 @@ impl TestGateway {
     pub(crate) const SECRET_KEY: &str = "gateway-test-root-secret";
 
     pub(crate) async fn call(&self, request: Request<rustfs_gateway::Body>) -> Response<rustfs_gateway::Body> {
-        self.0.call(request).await
+        Box::pin(self.0.call(request)).await
     }
 
     /// Publishes the root on `context` and assembles the stack over `slot`, which holds `context`.
@@ -528,7 +539,7 @@ impl TestGateway {
         request
             .headers_mut()
             .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(body.len()));
-        Ok(self.0.call(request).await)
+        Ok(Box::pin(self.0.call(request)).await)
     }
 }
 
@@ -545,7 +556,7 @@ fn early_gate(table: OperationTable, server_ctx: Arc<ServerContextSlot>) -> impl
 /// large transfer must not be cut off for its duration. A committed answer is not bounded either.
 /// The request body keeps RustFS's own idle bound and no throughput floor, and at most
 /// `max_buffered_body_bytes` of it is held.
-fn service_config(body_read_timeout: Duration, max_buffered_body_bytes: u64) -> ServiceConfig {
+pub(super) fn service_config(body_read_timeout: Duration, max_buffered_body_bytes: u64) -> ServiceConfig {
     let handlers = HandlerDeadlineConfig::default()
         .without_deadline(HandlerDeadlineClass::Standard)
         .without_deadline(HandlerDeadlineClass::Extended)
@@ -592,7 +603,7 @@ fn is_plaintext_ssec_refusal_response(response: &Response<rustfs_gateway::Body>)
 /// Attaches what the gateway reads about a request from its host: whether the transport was
 /// secure, the client address after RustFS's trusted-proxy correction, and RustFS's request
 /// identifier. Each is derived from what RustFS's own layers already attached; no header is read.
-fn attach_host_facts(extensions: &mut Extensions) -> bool {
+pub(super) fn attach_host_facts(extensions: &mut Extensions) -> bool {
     let client_info = extensions.get::<ClientInfo>();
     let native_tls = extensions.get::<NativeTlsTransport>().is_some_and(|transport| transport.0);
     let secure = is_secure_transport(native_tls, client_info);
@@ -626,18 +637,130 @@ impl RequestIdCarrier for RequestContext {
     }
 }
 
+/// One-shot per-request handoff from [`super::gateway_authorizer::EarlyAuthorizer`] to
+/// [`super::gateway_handlers`], installed fresh on every request in [`GatewayStack::call`].
+/// Avoids repeating identical credential resolution and policy evaluation on the hot read path
+/// while requiring exact binding to `server_ctx`, caller identity, and operation target.
+#[derive(Clone, Default)]
+pub(in crate::server) struct EarlyAuthHandoff {
+    slot: Arc<parking_lot::Mutex<Option<EarlyAuthHandoffState>>>,
+}
+
+struct EarlyAuthHandoffState {
+    server_ctx_ptr: usize,
+    access_key: Option<String>,
+    session_token: Option<String>,
+    req_info: Option<crate::storage_api::server::http::access::ReqInfo>,
+    headers: Option<http::HeaderMap>,
+    authorized_read: Option<AuthorizedReadProof>,
+}
+
+pub(in crate::server) struct AuthorizedReadProof {
+    pub(in crate::server) operation: &'static str,
+    pub(in crate::server) bucket: String,
+    pub(in crate::server) key: String,
+    pub(in crate::server) version_id: Option<String>,
+    /// Migration source generation captured prior to early policy evaluation so recreating the
+    /// bucket between early authorization and handler entry cannot rebind the read to a new bucket.
+    pub(in crate::server) odm_read_generation: crate::storage_api::server::http::access::OdmReadGenerationGuard,
+}
+
+impl EarlyAuthHandoff {
+    pub(in crate::server) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(in crate::server) fn store(
+        &self,
+        server_ctx_ptr: usize,
+        access_key: Option<String>,
+        session_token: Option<String>,
+        req_info: crate::storage_api::server::http::access::ReqInfo,
+        headers: Option<http::HeaderMap>,
+        authorized_read: Option<AuthorizedReadProof>,
+    ) {
+        *self.slot.lock() = Some(EarlyAuthHandoffState {
+            server_ctx_ptr,
+            access_key,
+            session_token,
+            req_info: Some(req_info),
+            headers,
+            authorized_read,
+        });
+    }
+
+    pub(in crate::server) fn take_headers(&self, server_ctx_ptr: usize) -> Option<http::HeaderMap> {
+        let mut guard = self.slot.lock();
+        let state = guard.as_mut()?;
+        if state.server_ctx_ptr != server_ctx_ptr {
+            return None;
+        }
+        state.headers.take()
+    }
+
+    pub(in crate::server) fn take_caller(
+        &self,
+        server_ctx_ptr: usize,
+        access_key: Option<&str>,
+        session_token: &str,
+    ) -> Option<crate::storage_api::server::http::access::ReqInfo> {
+        let mut guard = self.slot.lock();
+        let state = guard.as_mut()?;
+        let token_matches = state.session_token.as_deref().unwrap_or("") == session_token;
+        if state.server_ctx_ptr != server_ctx_ptr || state.access_key.as_deref() != access_key || !token_matches {
+            *guard = None;
+            return None;
+        }
+        state.req_info.take()
+    }
+
+    pub(in crate::server) fn take_authorized_read(
+        &self,
+        server_ctx_ptr: usize,
+        operation: &'static str,
+        bucket: &str,
+        key: &str,
+        version_id: Option<&str>,
+    ) -> Option<crate::storage_api::server::http::access::OdmReadGenerationGuard> {
+        let mut guard = self.slot.lock();
+        let state = guard.take()?;
+        if state.server_ctx_ptr != server_ctx_ptr {
+            return None;
+        }
+        let proof = state.authorized_read?;
+        if proof.operation == operation && proof.bucket == bucket && proof.key == key && proof.version_id.as_deref() == version_id
+        {
+            Some(proof.odm_read_generation)
+        } else {
+            None
+        }
+    }
+}
+
 /// The root credentials of one server as they are now, read strictly from this server's installed
 /// `AppContext` (never falling back to process-global credentials or token-signing keys). `None`
 /// while this server context is uninstalled, lacks root credentials, or cannot verify a signature,
 /// which the adapters answer as unavailable.
-fn live_root(server_ctx: Arc<ServerContextSlot>) -> impl Fn() -> Option<Arc<RootCredentials>> + Send + Sync + 'static {
+pub(super) fn live_root(server_ctx: Arc<ServerContextSlot>) -> impl Fn() -> Option<Arc<RootCredentials>> + Send + Sync + 'static {
+    let cached: parking_lot::RwLock<Option<(String, String, Arc<RootCredentials>)>> = parking_lot::RwLock::new(None);
     move || {
         let root = server_ctx.installed_app_context()?.action_credentials().get()?;
+        {
+            let guard = cached.read();
+            if let Some((ak, sk, creds)) = guard.as_ref()
+                && crate::auth::constant_time_eq(ak, &root.access_key)
+                && crate::auth::constant_time_eq(sk, &root.secret_key)
+            {
+                return Some(Arc::clone(creds));
+            }
+        }
         // Match `check_claims_from_token_with_context`: STS session tokens are signed with this
         // server context's root secret rather than a process-global key.
-        RootCredentials::new(&root.access_key, &root.secret_key, &root.secret_key)
+        let built = RootCredentials::new(&root.access_key, &root.secret_key, &root.secret_key)
             .ok()
-            .map(Arc::new)
+            .map(Arc::new)?;
+        *cached.write() = Some((root.access_key, root.secret_key, Arc::clone(&built)));
+        Some(built)
     }
 }
 
@@ -653,8 +776,8 @@ impl BucketOwnerSource for ReportedOwner {
 
 /// The IAM system of one server, looked up when a credential is: IAM is installed after the
 /// listener starts, so the assembly cannot hold a handle.
-struct ServerIam {
-    server_ctx: Arc<ServerContextSlot>,
+pub(super) struct ServerIam {
+    pub(super) server_ctx: Arc<ServerContextSlot>,
 }
 
 impl ServerIam {
@@ -694,9 +817,26 @@ mod snowball_tests {
     use tokio_tar::Header;
     use uuid::Uuid;
 
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn snowball_extract_preserves_sha256_failure_after_sniffing() {
+    fn snowball_extract_preserves_sha256_failure_after_sniffing() {
+        let handle = std::thread::Builder::new()
+            .name("snowball-sha256".to_string())
+            .stack_size(8 * rustfs_config::DEFAULT_THREAD_STACK_SIZE)
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("snowball test runtime");
+                runtime.block_on(snowball_extract_preserves_sha256_failure_after_sniffing_case());
+            })
+            .expect("snowball test thread");
+        if let Err(payload) = handle.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    async fn snowball_extract_preserves_sha256_failure_after_sniffing_case() {
         let store = crate::app::gating_test_env::shared_gating_ecstore().await;
         if crate::runtime_sources::current_app_context().is_none() {
             crate::runtime_sources::install_test_app_context(Arc::clone(&store)).await;

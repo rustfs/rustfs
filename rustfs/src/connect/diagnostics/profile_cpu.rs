@@ -649,7 +649,9 @@ pub async fn export_cpu_profile(
     )
 ))]
 mod local_cpu {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -662,6 +664,7 @@ mod local_cpu {
     use super::{CpuProfileData, CpuProfileSample, ProfileCaptureRequest, ProfileError, check_cancel, hex_lower};
 
     const SYMBOL_DOMAIN: &[u8] = b"rustfs-connect-cpu-symbol-v1\0";
+    const REVIEWED_SYMBOL_DOMAIN: &[u8] = b"rustfs-connect-cpu-reviewed-symbol-v1\0";
     const MAX_SAMPLE_RATE_HZ: u32 = 100;
     const MAX_STACK_RECORDS: usize = 65_536;
     const MAX_SAMPLES: u64 = 65_536;
@@ -669,9 +672,37 @@ mod local_cpu {
     const MAX_OUTPUT_SYMBOLS: usize = 256;
     const MAX_SYMBOL_BYTES: usize = 4_096;
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    const MAX_CATALOG_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_CATALOG_BYTES: usize = 128 * 1024 * 1024;
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    const MAX_CATALOG_SYMBOLS: usize = 200_000;
+    const MAX_CATALOG_SYMBOLS: usize = 500_000;
+
+    /// Compact, bounded set of reviewed executable symbols represented as sorted SHA-256 digests
+    /// (~8.6 MiB for 270k symbols instead of >100 MiB for retained strings), safe on 1 GiB nodes.
+    struct ReviewedSymbolSet {
+        digests: Vec<[u8; 32]>,
+    }
+
+    impl ReviewedSymbolSet {
+        fn digest(symbol: &str) -> [u8; 32] {
+            let mut hasher = Sha256::new();
+            hasher.update(REVIEWED_SYMBOL_DOMAIN);
+            hasher.update(symbol.as_bytes());
+            hasher.finalize().into()
+        }
+
+        #[cfg(test)]
+        fn from_symbols<'a>(symbols: impl IntoIterator<Item = &'a str>) -> Self {
+            let mut digests: Vec<[u8; 32]> = symbols.into_iter().map(Self::digest).collect();
+            digests.sort_unstable();
+            digests.dedup();
+            Self { digests }
+        }
+
+        fn contains(&self, symbol: &str) -> bool {
+            let target = Self::digest(symbol);
+            self.digests.binary_search(&target).is_ok()
+        }
+    }
 
     pub(super) fn collect(
         request: &ProfileCaptureRequest,
@@ -730,7 +761,7 @@ mod local_cpu {
     // The packaged Connect catalog is derived from this executable's ELF text symbols.
     // Match that exact symbol set before signing; shared-library and runtime frames
     // cannot be reviewed by a catalog bound to the RustFS executable alone.
-    fn reviewed_executable_symbols(cancel: &CancellationToken) -> Result<Option<HashSet<String>>, ProfileError> {
+    fn reviewed_executable_symbols(cancel: &CancellationToken) -> Result<Option<ReviewedSymbolSet>, ProfileError> {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         {
             return load_executable_symbols(cancel).map(Some);
@@ -743,12 +774,14 @@ mod local_cpu {
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    fn load_executable_symbols(cancel: &CancellationToken) -> Result<HashSet<String>, ProfileError> {
+    fn load_executable_symbols(cancel: &CancellationToken) -> Result<ReviewedSymbolSet, ProfileError> {
+        const MAX_EXECUTABLE_BYTES: u64 = 8_589_934_592;
+
         check_cancel(cancel)?;
         let path = std::env::current_exe().map_err(|_| ProfileError::SourceUnavailable)?;
         let executable = std::fs::File::open(path).map_err(|_| ProfileError::SourceUnavailable)?;
         let size = executable.metadata().map_err(|_| ProfileError::SourceUnavailable)?.len();
-        if size == 0 || size > 1_073_741_824 {
+        if size == 0 || size > MAX_EXECUTABLE_BYTES {
             return Err(ProfileError::SourceUnavailable);
         }
         let cache = object::read::ReadCache::new(executable);
@@ -756,7 +789,7 @@ mod local_cpu {
         if file.format() != object::BinaryFormat::Elf || file.symbol_table().is_none() {
             return Err(ProfileError::SourceUnavailable);
         }
-        let mut symbols = HashSet::new();
+        let mut seen: HashSet<[u8; 32]> = HashSet::new();
         let mut symbol_bytes = 0_usize;
         for (index, symbol) in file.symbols().chain(file.dynamic_symbols()).enumerate() {
             if index % 1_024 == 0 {
@@ -765,22 +798,26 @@ mod local_cpu {
             if symbol.kind() != object::SymbolKind::Text || symbol.is_undefined() {
                 continue;
             }
-            if let Some(name) = symbol.name_bytes().ok().and_then(catalog_symbol_name)
-                && !symbols.contains(&name)
-            {
-                symbol_bytes = symbol_bytes
-                    .checked_add(name.len() + 3)
-                    .ok_or(ProfileError::SourceUnavailable)?;
-                if symbol_bytes > MAX_CATALOG_BYTES || symbols.len() >= MAX_CATALOG_SYMBOLS {
-                    return Err(ProfileError::SourceUnavailable);
+            if let Some(name) = symbol.name_bytes().ok().and_then(catalog_symbol_name) {
+                let digest = ReviewedSymbolSet::digest(&name);
+                if !seen.contains(&digest) {
+                    symbol_bytes = symbol_bytes
+                        .checked_add(name.len() + 3)
+                        .ok_or(ProfileError::SourceUnavailable)?;
+                    if symbol_bytes > MAX_CATALOG_BYTES || seen.len() >= MAX_CATALOG_SYMBOLS {
+                        return Err(ProfileError::SourceUnavailable);
+                    }
+                    seen.insert(digest);
                 }
-                symbols.insert(name);
             }
         }
-        if symbols.is_empty() {
+        if seen.is_empty() {
             return Err(ProfileError::SourceUnavailable);
         }
-        Ok(symbols)
+        let mut digests: Vec<[u8; 32]> = seen.into_iter().collect();
+        digests.sort_unstable();
+        digests.shrink_to_fit();
+        Ok(ReviewedSymbolSet { digests })
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -798,7 +835,7 @@ mod local_cpu {
 
     struct Accumulator<'a> {
         nonce: [u8; 32],
-        reviewed_symbols: Option<&'a HashSet<String>>,
+        reviewed_symbols: Option<&'a ReviewedSymbolSet>,
         samples: HashMap<String, u64>,
         stack_records: usize,
         accepted_sample_count: u64,
@@ -806,7 +843,7 @@ mod local_cpu {
     }
 
     impl<'a> Accumulator<'a> {
-        fn new(nonce: [u8; 32], reviewed_symbols: Option<&'a HashSet<String>>) -> Self {
+        fn new(nonce: [u8; 32], reviewed_symbols: Option<&'a ReviewedSymbolSet>) -> Self {
             Self {
                 nonce,
                 reviewed_symbols,
@@ -953,7 +990,7 @@ mod local_cpu {
 
         #[test]
         fn unreviewed_symbol_counts_are_dropped_without_exporting_their_ids() {
-            let reviewed = HashSet::from(["rustfs::known".to_owned()]);
+            let reviewed = ReviewedSymbolSet::from_symbols(["rustfs::known"]);
             let mut accumulator = Accumulator::new([4; 32], Some(&reviewed));
             accumulator
                 .record_stack(["rustfs::known"].into_iter(), 3)

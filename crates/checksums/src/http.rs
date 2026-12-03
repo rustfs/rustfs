@@ -49,7 +49,7 @@ pub const CHECKSUM_ALGORITHMS_IN_PRIORITY_ORDER: [&str; 5] =
 
 pub trait HttpChecksum: Checksum + Send + Sync {
     fn headers(self: Box<Self>) -> HeaderMap<HeaderValue> {
-        let mut header_map = HeaderMap::new();
+        let mut header_map = HeaderMap::with_capacity(1);
         header_map.insert(self.header_name(), self.header_value());
 
         header_map
@@ -59,7 +59,9 @@ pub trait HttpChecksum: Checksum + Send + Sync {
 
     fn header_value(self: Box<Self>) -> HeaderValue {
         let hash = self.finalize();
-        HeaderValue::from_str(&base64::encode(&hash[..])).expect("base64 encoded bytes are always valid header values")
+        base64::with_encoded(&hash, |encoded| {
+            HeaderValue::from_str(encoded).expect("base64 encoded bytes are always valid header values")
+        })
     }
 
     fn size(&self) -> u64 {

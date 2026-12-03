@@ -407,6 +407,7 @@ impl From<url::ParseError> for KmsError {
     }
 }
 
+#[cfg(feature = "vault")]
 impl From<reqwest::Error> for KmsError {
     fn from(error: reqwest::Error) -> Self {
         Self::BackendError {

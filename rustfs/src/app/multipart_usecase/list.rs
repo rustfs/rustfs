@@ -20,6 +20,7 @@ use crate::app::dto_values;
 use crate::app::storage_api::multipart_usecase::contract::multipart::ListMultipartsInfo;
 pub(crate) use crate::app::storage_api::multipart_usecase::contract::multipart::ListPartsInfo;
 use crate::app::storage_api::multipart_usecase::contract::multipart::ListPartsOwner;
+use crate::app::storage_api::multipart_usecase::storage_class::effective_class;
 use rustfs_gateway_types::dto as gateway_dto;
 use rustfs_gateway_types::{BucketName, ObjectKey, RecordedUpload, UploadIdClaim, resolve_upload_async};
 use rustfs_s3_types::S3Result;
@@ -229,25 +230,33 @@ fn list_multipart_uploads_output(
     result: ListMultipartsInfo,
     encoding_type: Option<gateway_dto::EncodingType>,
 ) -> rustfs_s3_types::S3Result<gateway_dto::ListMultipartUploadsOutput> {
-    let owner = dto_values::owner();
-    let initiator = gateway_dto::Initiator {
-        id: owner.id.clone(),
-        display_name: owner.display_name.clone(),
-    };
-    let uploads = result
-        .uploads
-        .into_iter()
-        .map(|upload| {
-            Ok(gateway_dto::MultipartUpload {
-                key: Some(dto_values::stored_object_key(&upload.object)?),
+    let mut uploads = Vec::with_capacity(result.uploads.len());
+    if !result.uploads.is_empty() {
+        let owner = dto_values::owner();
+        let initiator = gateway_dto::Initiator {
+            id: owner.id.clone(),
+            display_name: owner.display_name.clone(),
+        };
+        for upload in result.uploads {
+            let key = rustfs_gateway_types::ObjectKey::new(upload.object).map_err(|rejection| {
+                rustfs_s3_types::S3Error::with_message(
+                    rustfs_s3_types::S3ErrorCode::InternalError,
+                    format!("a stored object key the gateway cannot represent: {rejection}"),
+                )
+            })?;
+            uploads.push(gateway_dto::MultipartUpload {
+                key: Some(key),
                 upload_id: Some(upload.upload_id),
                 initiated: upload.initiated.map(dto_values::timestamp),
+                storage_class: Some(gateway_dto::StorageClass::custom(
+                    effective_class(upload.user_defined.get(AMZ_STORAGE_CLASS).map(String::as_str), None).to_owned(),
+                )),
                 owner: Some(owner.clone()),
                 initiator: Some(initiator.clone()),
                 ..Default::default()
-            })
-        })
-        .collect::<rustfs_s3_types::S3Result<_>>()?;
+            });
+        }
+    }
     Ok(gateway_dto::ListMultipartUploadsOutput {
         bucket: dto_values::stored_bucket_name(bucket)?,
         prefix: Some(prefix),

@@ -254,6 +254,21 @@ fn pool_write_quorum(participant_count: usize) -> usize {
 /// dominant error into `ErasureWriteQuorum`.
 ///
 /// `peer_rest_client` carries the same helper over `StorageError` for the same response shape.
+fn decode_bucket_infos(bucket_infos: Vec<String>) -> Result<Vec<BucketInfo>> {
+    bucket_infos
+        .into_iter()
+        .enumerate()
+        .map(|(index, json_str)| {
+            serde_json::from_str::<BucketInfo>(&json_str).map_err(|err| {
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("decode BucketInfo entry {index} failed: {err}"),
+                ))
+            })
+        })
+        .collect()
+}
+
 fn peer_failure_without_details(op: &str, bucket: Option<&str>) -> Error {
     match bucket {
         Some(bucket) => Error::other(format!("{op}({bucket}): peer returned failure without error details")),
@@ -1071,6 +1086,12 @@ pub struct RemotePeerS3Client {
     cancel_token: CancellationToken,
 }
 
+impl Drop for RemotePeerS3Client {
+    fn drop(&mut self) {
+        self.cancel_token.cancel();
+    }
+}
+
 impl RemotePeerS3Client {
     fn encode_delete_bucket_options(opts: &DeleteBucketOptions) -> Result<String> {
         let mut remote_opts = opts.clone();
@@ -1193,9 +1214,11 @@ impl RemotePeerS3Client {
         };
 
         let port = url.port_or_known_default().unwrap_or(80);
+        // URL host strings retain IPv6 brackets; the tuple resolver expects the bare address.
+        let connect_host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
 
         // Try to establish TCP connection
-        match timeout(get_drive_active_check_timeout(), TcpStream::connect((host, port))).await {
+        match timeout(get_drive_active_check_timeout(), TcpStream::connect((connect_host, port))).await {
             Ok(Ok(_)) => Ok(()),
             _ => Err(Error::other(format!("Cannot connect to {host}:{port}"))),
         }
@@ -1329,11 +1352,7 @@ impl PeerS3Client for RemotePeerS3Client {
                         Err(peer_failure_without_details("list_bucket", None))
                     };
                 }
-                let bucket_infos = response
-                    .bucket_infos
-                    .into_iter()
-                    .filter_map(|json_str| serde_json::from_str::<BucketInfo>(&json_str).ok())
-                    .collect();
+                let bucket_infos = decode_bucket_infos(response.bucket_infos)?;
 
                 Ok(bucket_infos)
             },
@@ -1999,6 +2018,84 @@ mod tests {
             health: Arc::new(DiskHealthTracker::new()),
             cancel_token: CancellationToken::new(),
         }
+    }
+
+    async fn assert_peer_connectivity(listener: &tokio::net::TcpListener, url: &str) {
+        let result = RemotePeerS3Client::perform_connectivity_check(url).await;
+        assert!(result.is_ok(), "peer connectivity check for {url} failed: {result:?}");
+        let (accepted, peer) = tokio::time::timeout(get_drive_active_check_timeout(), listener.accept())
+            .await
+            .expect("successful health check must reach the original listener before the deadline")
+            .expect("accept the health-check connection");
+        assert_eq!(
+            accepted.local_addr().expect("accepted socket address"),
+            listener.local_addr().expect("listener socket address"),
+            "the URL must select the original listener port"
+        );
+        assert!(peer.ip().is_loopback(), "health check must use the local test endpoint");
+    }
+
+    #[tokio::test]
+    async fn test_peer_connectivity_ipv6_loopback() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the real IPv6 loopback listener");
+        let address = listener.local_addr().expect("IPv6 listener address");
+        let bare = tokio::time::timeout(
+            get_drive_active_check_timeout(),
+            TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, address.port())),
+        )
+        .await
+        .expect("the bare IPv6 connection must complete before the deadline")
+        .expect("the bare IPv6 address must reach the same listener");
+        let (accepted, _) = tokio::time::timeout(get_drive_active_check_timeout(), listener.accept())
+            .await
+            .expect("accept the bare IPv6 connection before the deadline")
+            .expect("accept the bare IPv6 connection");
+        drop((bare, accepted));
+
+        assert_peer_connectivity(&listener, &format!("http://{address}/test-disk")).await;
+    }
+
+    #[tokio::test]
+    async fn test_peer_connectivity_ipv4_loopback() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the real IPv4 loopback listener");
+        let address = listener.local_addr().expect("IPv4 listener address");
+        assert_peer_connectivity(&listener, &format!("http://{address}/test-disk")).await;
+    }
+
+    #[tokio::test]
+    async fn test_peer_connectivity_localhost() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the localhost test listener");
+        let port = listener.local_addr().expect("localhost listener address").port();
+        assert_peer_connectivity(&listener, &format!("http://localhost:{port}/test-disk?port=1#ignored")).await;
+    }
+
+    #[tokio::test]
+    async fn test_peer_connectivity_rejects_invalid_url_and_unreachable_peer() {
+        for (url, message) in [("not a URL", "Invalid URL:"), ("data:text/plain,peer", "No host in URL")] {
+            let error = RemotePeerS3Client::perform_connectivity_check(url)
+                .await
+                .expect_err("invalid peer URL must remain an error");
+            assert!(error.to_string().contains(message), "unexpected error for {url}: {error:?}");
+        }
+
+        let socket = tokio::net::TcpSocket::new_v6().expect("create an IPv6 socket that will not listen");
+        socket
+            .bind((std::net::Ipv6Addr::LOCALHOST, 0).into())
+            .expect("reserve an unlistened IPv6 port");
+        let address = socket.local_addr().expect("reserved IPv6 socket address");
+        let error = RemotePeerS3Client::perform_connectivity_check(&format!("http://{address}/test-disk"))
+            .await
+            .expect_err("a bound socket without a listener must remain unreachable");
+        assert!(
+            error.to_string().contains(&format!("Cannot connect to {address}")),
+            "connection failure must preserve the URL host and port: {error:?}"
+        );
     }
 
     #[test]
@@ -3066,5 +3163,26 @@ mod tests {
             peer_failure_without_details("delete_bucket", Some("shared")),
             peer_failure_without_details("get_bucket_info", Some("shared"))
         );
+    }
+
+    #[test]
+    fn decode_bucket_infos_rejects_malformed_entry_instead_of_dropping() {
+        let valid = BucketInfo {
+            name: "alpha".to_string(),
+            created: None,
+            deleted: None,
+            versioning: false,
+            object_locking: false,
+        };
+        let encoded = serde_json::to_string(&valid).expect("valid bucket info should serialize");
+
+        let decoded = decode_bucket_infos(vec![encoded.clone()]).expect("valid list should decode");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].name, "alpha");
+
+        let err = decode_bucket_infos(vec![encoded, "{not-valid-json".to_string()])
+            .expect_err("malformed BucketInfo entry must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("entry 1"), "error must identify failing index: {msg}");
     }
 }
