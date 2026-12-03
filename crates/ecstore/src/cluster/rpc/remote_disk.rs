@@ -15886,16 +15886,16 @@ mod tests {
         install_test_cached_channel(peer_b).await;
 
         let barrier = Arc::new(tokio::sync::Barrier::new(3));
-        let ba0 = Arc::clone(&barrier);
+        let first_drive_barrier = Arc::clone(&barrier);
         let a0_task = {
             let a0 = Arc::clone(&a0);
             tokio::spawn(async move {
                 a0.execute_read_with_retry(
                     "read_version",
                     move || {
-                        let ba0 = Arc::clone(&ba0);
+                        let first_drive_barrier = Arc::clone(&first_drive_barrier);
                         async move {
-                            ba0.wait().await;
+                            first_drive_barrier.wait().await;
                             std::future::pending::<Result<()>>().await
                         }
                     },
@@ -15904,16 +15904,16 @@ mod tests {
                 .await
             })
         };
-        let ba1 = Arc::clone(&barrier);
+        let second_drive_barrier = Arc::clone(&barrier);
         let a1_task = {
             let a1 = Arc::clone(&a1);
             tokio::spawn(async move {
                 a1.execute_read_with_retry(
                     "read_version",
                     move || {
-                        let ba1 = Arc::clone(&ba1);
+                        let second_drive_barrier = Arc::clone(&second_drive_barrier);
                         async move {
-                            ba1.wait().await;
+                            second_drive_barrier.wait().await;
                             std::future::pending::<Result<()>>().await
                         }
                     },
