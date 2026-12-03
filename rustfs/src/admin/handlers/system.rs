@@ -34,6 +34,7 @@ use crate::admin::storage_api::bucket::replication::{
 };
 use crate::admin::storage_api::cluster::{
     CapabilityState, CapabilityStatus, ObservabilitySnapshotProvider, TopologySnapshot, TopologySnapshotProvider,
+    get_online_offline_disks_stats,
 };
 use crate::admin::storage_api::contract::bucket::{BucketOperations as _, BucketOptions};
 use crate::admin::storage_api::data_usage::load_admin_usage_snapshot;
@@ -447,7 +448,7 @@ struct StorageInfoDriveCounts {
 
 impl StorageInfoResponse {
     fn new(mut info: StorageInfo, admin_discovery: SystemAdminDiscovery) -> Self {
-        let (online, offline, unknown) = rustfs_ecstore::api::admin::get_online_offline_disks_stats(&info.disks);
+        let (online, offline, unknown) = get_online_offline_disks_stats(&info.disks);
         let backend = StorageInfoDriveCounts {
             online_disks: online.sum(),
             offline_disks: offline.sum(),
