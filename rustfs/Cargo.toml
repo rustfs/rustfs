@@ -272,7 +272,7 @@ rustfs-filemeta.workspace = true
 rustfs-iam = { workspace = true }
 rustfs-keystone = { workspace = true }
 rustfs-license = { workspace = true }
-rustfs-kms = { workspace = true }
+rustfs-kms = { workspace = true, default-features = true }
 rustfs-lock.workspace = true
 rustfs-log-analyzer = { workspace = true }
 rustfs-madmin = { workspace = true }
@@ -296,7 +296,7 @@ rustfs-s3-ops = { workspace = true }
 rustfs-sse = { workspace = true }
 rustfs-security-governance = { workspace = true }
 rustfs-data-usage = { workspace = true }
-rustfs-s3select-api = { workspace = true }
+rustfs-s3select-api = { workspace = true, default-features = true }
 rustfs-s3select-query = { workspace = true }
 rustfs-extension-schema = { workspace = true }
 rustfs-targets = { workspace = true }
