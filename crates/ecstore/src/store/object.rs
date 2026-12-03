@@ -1162,6 +1162,7 @@ impl ObjectLockOwner {
 pub(crate) struct ObjectLockDiagGuard {
     guard: ObjectLockOwner,
     target: Option<Arc<rustfs_lock::NamespaceLockGuard>>,
+    local_queue_guard: Option<crate::set_disk::LocalCommitQueueGuard>,
     write_key: Option<(String, String)>,
     #[cfg(test)]
     test_namespace_lock_fence: Option<NamespaceLockFence>,
@@ -1191,6 +1192,7 @@ impl ObjectLockDiagGuard {
                 ObjectLockDiagMode::Write => ObjectLockOwner::Write(Arc::new(guard)),
             },
             target: None,
+            local_queue_guard: None,
             write_key: None,
             #[cfg(test)]
             test_namespace_lock_fence: None,
@@ -1203,6 +1205,11 @@ impl ObjectLockDiagGuard {
             acquired_at: Instant::now(),
             _attempt: ObjectLockAttempt::default(),
         }
+    }
+
+    fn with_local_queue_guard(mut self, local_queue_guard: Option<crate::set_disk::LocalCommitQueueGuard>) -> Self {
+        self.local_queue_guard = local_queue_guard;
+        self
     }
 
     fn with_attempt(mut self, attempt: ObjectLockAttempt) -> Self {
@@ -3701,10 +3708,17 @@ impl ECStore {
         }
         let timeout = get_lock_acquire_timeout();
         let mut attempt = ObjectLockAttempt::start(op, bucket, object, None, &ns_lock, "write", timeout);
-        let result = if self.single_pool() {
-            ns_lock.get_write_lock(timeout).await
+        let (result, local_queue_guard) = if !self.single_pool() {
+            (ns_lock.get_write_lock_extending(timeout, &[]).await, None)
+        } else if op == "delete_object"
+            && let Some(fixed_set) = self.pools.first().and_then(|pool| pool.disk_set.first())
+        {
+            match fixed_set.acquire_write_lock_with_local_queue(op, &ns_lock, timeout).await {
+                Ok((guard, local_guard, _contended, _wait)) => (Ok(guard), local_guard),
+                Err(err) => (Err(err), None),
+            }
         } else {
-            ns_lock.get_write_lock_extending(timeout, &[]).await
+            (ns_lock.get_write_lock(timeout).await, None)
         };
         attempt.observe(&result);
         let guard = result.map_err(|err| Self::map_namespace_lock_error(bucket, object, "write", err))?;
@@ -3728,6 +3742,7 @@ impl ECStore {
             owner,
             ObjectLockDiagMode::Write,
         )
+        .with_local_queue_guard(local_queue_guard)
         .with_attempt(attempt)
         .with_write_key(bucket, object))
     }

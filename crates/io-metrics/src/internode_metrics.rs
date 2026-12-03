@@ -1157,7 +1157,8 @@ pub fn set_internode_server_label(label: impl Into<String>) {
     let _ = STABLE_SERVER_LABEL.set(label.into());
 }
 
-fn current_server_label() -> &'static str {
+/// Returns the injected stable local node/server label, or `"unset"` before node initialization.
+pub fn current_server_label() -> &'static str {
     STABLE_SERVER_LABEL.get().map(String::as_str).unwrap_or("unset")
 }
 

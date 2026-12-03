@@ -96,9 +96,9 @@ impl FastObjectLockManager {
     /// Acquire object lock
     pub async fn acquire_lock(&self, request: ObjectLockRequest) -> Result<FastLockGuard, LockResult> {
         let shard = self.get_shard(&request.key);
-        match shard.acquire_lock(&request).await {
-            Ok(()) => {
-                let guard = FastLockGuard::new(request.key, request.mode, request.owner, shard.clone());
+        match shard.acquire_lock_with_contended(&request).await {
+            Ok(contended) => {
+                let guard = FastLockGuard::new_with_contended(request.key, request.mode, request.owner, shard.clone(), contended);
                 // Register guard to prevent premature cleanup
                 shard.register_guard_with_info(guard.guard_id(), guard.key(), guard.mode(), guard.owner());
                 Ok(guard)

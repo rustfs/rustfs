@@ -1057,11 +1057,13 @@ pub(crate) fn set_peer_authenticated_boot_epoch_for_addr_for_test(addr: &str, bo
         && old_epoch != new_epoch
     {
         super::internode_data_transport::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+        super::remote_locker::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+        super::remote_disk::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ForceBootEpochProbe;
+pub(crate) struct ForceBootEpochProbe;
 
 const REPLAY_CAPABILITY_REFRESH_TIMEOUT: Duration = Duration::from_millis(1500);
 const REPLAY_CAPABILITY_REFRESH_BACKOFF: Duration = Duration::from_millis(500);
@@ -1310,6 +1312,8 @@ fn apply_peer_capabilities_response_for_connection_inner(
     }
     if let Some((old_epoch, new_epoch)) = changed_boot_epoch {
         super::internode_data_transport::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+        super::remote_locker::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+        super::remote_disk::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
     }
 }
 

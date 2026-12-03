@@ -687,6 +687,7 @@ pub mod cache_config;
 pub mod capacity_metrics;
 pub mod collector;
 pub mod deadlock_metrics;
+pub mod foreground_write_metrics;
 pub mod internode_metrics;
 pub mod io_metrics;
 pub mod list_objects_metrics;
@@ -701,6 +702,11 @@ pub mod timeout_metrics;
 pub mod walk_metrics;
 
 pub use autotuner::{AutoTuner, TunerConfig, TuningResult};
+pub use foreground_write_metrics::{
+    FOREGROUND_WRITE_COMPLETED_BYTES_TOTAL_METRIC, FOREGROUND_WRITE_STAGE_TOTAL_METRIC, ForegroundWriteOp,
+    ForegroundWriteOpSnapshot, ForegroundWriteStageGuard, ForegroundWriteStageOutcome, foreground_write_metrics_snapshot,
+    foreground_write_op_snapshot, record_foreground_write_admitted, record_foreground_write_rejected,
+};
 
 // Cache config exports
 pub use cache_config::{AdaptiveTTL, CacheConfig, CacheConfigError, CacheHealthStatus, CacheStats};
@@ -747,10 +753,11 @@ pub use deadlock_metrics::{
 
 // Lock metrics exports
 pub use lock_metrics::{
-    LockMetricsSummary, record_contention_event, record_early_release, record_lock_hold_time, record_lock_optimization_enabled,
-    record_object_lock_acquire_failure, record_object_lock_diag_acquire_duration, record_object_lock_diag_enabled,
-    record_object_lock_diag_hold_duration, record_object_lock_diag_slow_acquire, record_object_lock_diag_slow_hold,
-    record_spin_attempt, record_spin_count_change,
+    LockMetricsSummary, record_commit_lock_held_rename, record_commit_lock_hold, record_commit_lock_local_queue_canceled,
+    record_commit_lock_local_queue_rejected, record_commit_lock_wait, record_commit_vote_rpcs, record_contention_event,
+    record_early_release, record_lock_hold_time, record_lock_optimization_enabled, record_object_lock_acquire_failure,
+    record_object_lock_diag_acquire_duration, record_object_lock_diag_enabled, record_object_lock_diag_hold_duration,
+    record_object_lock_diag_slow_acquire, record_object_lock_diag_slow_hold, record_spin_attempt, record_spin_count_change,
 };
 
 pub use process_lock_metrics::{
