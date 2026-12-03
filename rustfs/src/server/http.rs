@@ -301,20 +301,33 @@ struct RpcRequestTarget {
     method: Method,
 }
 
+#[derive(Clone, Debug)]
+struct RpcRequestAuthority(Option<String>);
+
 /// Set by `check_auth` once the caller's internode request HMAC has been verified.
 ///
 /// Boot-epoch and capability response proofs are HMACs keyed with the internode RPC secret over
 /// caller-known values, so `RpcRequestPathService` only emits them when this marker is raised.
 #[derive(Clone, Debug, Default)]
-struct RpcSignatureVerified(Arc<AtomicBool>);
+struct RpcSignatureVerified {
+    verified: Arc<AtomicBool>,
+    audience: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 impl RpcSignatureVerified {
-    fn mark_verified(&self) {
-        self.0.store(true, Ordering::Release);
+    fn mark_verified_with_audience(&self, audience: &str) {
+        if let Ok(mut guard) = self.audience.lock() {
+            *guard = Some(audience.to_string());
+        }
+        self.verified.store(true, Ordering::Release);
     }
 
     fn is_verified(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.verified.load(Ordering::Acquire)
+    }
+
+    fn verified_audience(&self) -> Option<String> {
+        self.audience.lock().ok().and_then(|guard| guard.clone())
     }
 }
 
@@ -445,11 +458,22 @@ where
         if resource_context.is_some() {
             req.extensions_mut().insert(RpcBackgroundAdmissionReady);
         }
+        let request_authority = req
+            .uri()
+            .authority()
+            .map(|authority| authority.as_str().to_string())
+            .or_else(|| {
+                req.headers()
+                    .get(http::header::HOST)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string)
+            });
         let target = RpcRequestTarget {
             uri: req.uri().clone(),
             method: req.method().clone(),
         };
         req.extensions_mut().insert(target);
+        req.extensions_mut().insert(RpcRequestAuthority(request_authority));
         let signature_verified = RpcSignatureVerified::default();
         req.extensions_mut().insert(signature_verified.clone());
         let msgpack_manifest_capability_requested = storage::tonic_msgpack_manifest_capability_requested(req.headers());
@@ -470,8 +494,12 @@ where
             // Answer the challenge only after `check_auth` verified the caller's request HMAC.
             // Unauthenticated, forged, or unrouted requests must never receive secret-keyed proofs.
             let response_headers = challenge.filter(|_| signature_verified.is_verified()).and_then(|challenge| {
-                storage::try_current_local_node_name()
-                    .and_then(|node| normalize_tonic_rpc_audience(&node).ok())
+                signature_verified
+                    .verified_audience()
+                    .or_else(|| {
+                        storage::try_current_local_node_name()
+                            .and_then(|node| normalize_tonic_rpc_audience(&node).ok())
+                    })
                     .and_then(|audience| {
                         storage::tonic_boot_epoch_response_headers_with_msgpack_capability(
                             &audience,
@@ -3540,10 +3568,45 @@ fn hyper_body_write_close_kind(debug: &str) -> Option<&'static str> {
     }
 }
 
-fn mark_rpc_signature_verified(req: &Request<()>) {
+fn mark_rpc_signature_verified(req: &Request<()>, audience: &str) {
     if let Some(verified) = req.extensions().get::<RpcSignatureVerified>() {
-        verified.mark_verified();
+        verified.mark_verified_with_audience(audience);
     }
+}
+
+fn parse_wildcard_bind_port(local_node_name: &str) -> Option<u16> {
+    if let Some(port_str) = local_node_name.strip_prefix(":::") {
+        return port_str.parse::<u16>().ok();
+    }
+    if let Ok(sock) = local_node_name.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_unspecified().then_some(sock.port());
+    }
+    None
+}
+
+#[allow(clippy::result_large_err)]
+fn resolve_incoming_rpc_audience(local_node_name: &str, req: &Request<()>, target: &RpcRequestTarget) -> std::result::Result<String, Status> {
+    if let Some(local_port) = parse_wildcard_bind_port(local_node_name) {
+        let incoming = req
+            .extensions()
+            .get::<RpcRequestAuthority>()
+            .and_then(|auth| auth.0.as_deref())
+            .or_else(|| target.uri.authority().map(|auth| auth.as_str()));
+        if let Some(raw_authority) = incoming {
+            let normalized = normalize_tonic_rpc_audience(raw_authority)
+                .map_err(|_| Status::unauthenticated("Invalid RPC request authority"))?;
+            let parsed = normalized
+                .parse::<http::uri::Authority>()
+                .map_err(|_| Status::unauthenticated("Invalid RPC request authority"))?;
+            if parsed.port_u16().is_some_and(|port| port != local_port) {
+                return Err(Status::unauthenticated("Mismatched RPC request authority port"));
+            }
+            return Ok(normalized);
+        }
+        return normalize_tonic_rpc_audience(&format!("[::]:{local_port}"))
+            .map_err(|_| Status::unavailable("Invalid local RPC identity"));
+    }
+    normalize_tonic_rpc_audience(local_node_name).map_err(|_| Status::unavailable("Invalid local RPC identity"))
 }
 
 /// Whether an error from `verify_tonic_rpc_signature_with_bootstrap` was raised only after the
@@ -3582,12 +3645,11 @@ fn rpc_auth_failure_status(error: &std::io::Error) -> Status {
 fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
     let local_node_name =
         storage::try_current_local_node_name().ok_or_else(|| Status::unavailable("RPC identity unavailable"))?;
-    let audience =
-        normalize_tonic_rpc_audience(&local_node_name).map_err(|_| Status::unavailable("Invalid local RPC identity"))?;
     let target = req
         .extensions()
         .get::<RpcRequestTarget>()
         .ok_or_else(|| Status::unauthenticated("Missing RPC request target"))?;
+    let audience = resolve_incoming_rpc_audience(&local_node_name, &req, target)?;
     if target.method != Method::POST {
         return Err(Status::unauthenticated("Invalid RPC request method"));
     }
@@ -3633,7 +3695,7 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
             .unwrap_or_else(|| "unknown".to_string());
         let failure_reason = storage::tonic_rpc_auth_failure_reason(&e);
         if rpc_auth_failure_verified_signature(&e, failure_reason) {
-            mark_rpc_signature_verified(&req);
+            mark_rpc_signature_verified(&req, &audience);
         }
         let operation = match rpc_method {
             "ReadAll" => INTERNODE_OPERATION_GRPC_READ_ALL,
@@ -3691,7 +3753,7 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
             rejection
         }
     })?;
-    mark_rpc_signature_verified(&req);
+    mark_rpc_signature_verified(&req, &audience);
 
     if storage::rpc_background_admission(req.metadata().as_ref())
         .map_err(|_| Status::unauthenticated("Invalid background admission request"))?

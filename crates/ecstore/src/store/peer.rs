@@ -361,13 +361,44 @@ enum RpcDiskAdmission {
     ScannerPreflight,
 }
 
+fn bare_local_path_for_promoted_disk_ref(disk_ref: &str) -> Option<String> {
+    if !(disk_ref.starts_with("http://") || disk_ref.starts_with("https://")) {
+        return None;
+    }
+    let parsed = url::Url::parse(disk_ref).ok()?;
+    let local_port = runtime_sources::rustfs_port();
+    if parsed.port_or_known_default().is_some_and(|port| port != local_port) {
+        return None;
+    }
+    let bare_path = parsed.path();
+    if bare_path.is_empty() || bare_path == "/" {
+        return None;
+    }
+    Some(bare_path.to_string())
+}
+
 async fn local_disk_candidate_with_admission(
     ctx: &Arc<InstanceContext>,
     disk_ref: &str,
     admission: RpcDiskAdmission,
 ) -> DiskResult<(DiskStore, Option<Uuid>)> {
     let map = ctx.local_disk_map();
-    let path_disk = map.read().await.get(disk_ref).and_then(Option::as_ref).cloned();
+    let path_disk = {
+        let guard = map.read().await;
+        guard
+            .get(disk_ref)
+            .and_then(Option::as_ref)
+            .cloned()
+            .or_else(|| {
+                bare_local_path_for_promoted_disk_ref(disk_ref).and_then(|bare_path| {
+                    guard
+                        .get(&bare_path)
+                        .and_then(Option::as_ref)
+                        .filter(|disk| disk.endpoint().get_type() == EndpointType::Path)
+                        .cloned()
+                })
+            })
+    };
     if let Some(disk) = path_disk {
         admit_rpc_disk(&disk, admission).await?;
         return Ok((disk, None));
@@ -571,6 +602,14 @@ pub async fn find_local_disk(disk_path: &str) -> Option<DiskStore> {
 
 pub async fn find_local_disk_by_ref(disk_ref: &str) -> Option<DiskStore> {
     if let Some(disk) = find_local_disk(disk_ref).await {
+        let _ = remember_local_disk_id(&disk).await;
+        return Some(disk);
+    }
+
+    if let Some(bare_path) = bare_local_path_for_promoted_disk_ref(disk_ref)
+        && let Some(disk) = find_local_disk(&bare_path).await
+        && disk.endpoint().get_type() == EndpointType::Path
+    {
         let _ = remember_local_disk_id(&disk).await;
         return Some(disk);
     }
@@ -793,7 +832,12 @@ pub(super) fn resolve_local_peer_name(endpoint_pools: &EndpointServerPools, host
     }
 
     if !host.is_empty() {
-        return format!("{host}:{port}");
+        let formatted_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        return format!("{formatted_host}:{port}");
     }
 
     format!("127.0.0.1:{port}")

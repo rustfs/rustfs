@@ -4633,10 +4633,10 @@ async fn execute_hot_reload_orchestrated(
 
     // Idempotent retry on lost HTTP response: if a prior hot-reload already
     // committed and exited maintenance, and the caller retries the EXACT same
-    // target volumes, verify persisted config matches and return converged OK
-    // instead of failing or double-appending.
-    if require_maintenance
-        && !maintenance_state.active
+    // target volumes (via either `/pools/maintenance/exit` or `/pools/reload`),
+    // verify persisted config matches and return converged OK instead of
+    // failing or double-appending.
+    if !maintenance_state.active
         && maintenance_state.last_reload_generation.is_some()
         && (volumes.is_some() || volumes_spec.as_deref().is_some_and(|s| !s.trim().is_empty()))
         && let Ok(cand) = resolve_candidate_config(runtime, volumes.as_deref(), volumes_spec.as_deref()).await
@@ -4680,6 +4680,38 @@ async fn execute_hot_reload_orchestrated(
                     completed_at: now_rfc3339(),
                 });
             }
+        }
+    }
+
+    // Coordinator crash recovery with staged config: if maintenance is still active
+    // and this coordinator already booted into the staged target topology (different
+    // from `locked_volumes`), drive any lagging peers to converge to the same unique
+    // target topology via `resume_pending_reload_commit` instead of failing as a local Noop.
+    if maintenance_state.active
+        && !maintenance_state.locked_volumes.is_empty()
+        && let Ok(cand) = resolve_candidate_config(runtime, volumes.as_deref(), volumes_spec.as_deref()).await
+    {
+        let current_endpoints = resolve_active_endpoints(&store);
+        let current_cmds: Vec<String> = current_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
+        if cand.volumes == current_cmds && cand.volumes != maintenance_state.locked_volumes {
+            let inferred_mode = mode_override.or(maintenance_state.mode).unwrap_or_else(|| {
+                if cand.volumes.len() < maintenance_state.locked_volumes.len() {
+                    TopologyReloadMode::Decommission
+                } else {
+                    TopologyReloadMode::Expand
+                }
+            });
+            let expected_topologies = build_pool_topology_fingerprints(&current_endpoints, None, None).unwrap_or_default();
+            let synthetic_pending = PendingReloadCommit {
+                target_generation: store.topology_generation().max(1),
+                target_volumes: cand.volumes.clone(),
+                mode: inferred_mode,
+                unacknowledged_peers: Vec::new(),
+                started_at: now_rfc3339(),
+                persist_config: !cand.source.starts_with("config_file"),
+                expected_topologies,
+            };
+            return resume_pending_reload_commit(runtime, &store, maintenance_state, synthetic_pending, actor).await;
         }
     }
 
