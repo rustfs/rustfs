@@ -4565,6 +4565,87 @@ async fn maintenance_native_compaction_has_two_catalog_stages() {
 }
 
 #[tokio::test]
+async fn maintenance_builds_and_refreshes_key_btree_for_ann_ineligible_vectors() {
+    use crate::table_catalog::{CatalogFormat, CatalogResourceIdentity};
+    use lance::index::DatasetIndexExt;
+
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 3).await;
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let initial = adapter.open_current(&access, &resource).await.unwrap();
+    let index = initial.info().index.clone();
+    let build = async |id| {
+        let request = maintenance_request(&fixture, &access, &index, id).await;
+        let base = adapter.maintenance_base(&access, &request).await.unwrap();
+        let handler = Arc::new(adapter.handler(Some(request)));
+        super::dataset::build_ann(base.dataset.clone(), &index, handler, &maintenance_control())
+            .await
+            .unwrap()
+    };
+    let mut previous_uuid = None;
+    for (first, end) in [(0, 10_000), (10_000, 12_500)] {
+        let mut records: Vec<_> = (first..end)
+            .map(|i| dataset_record(&format!("key-{i}"), [i as f32, (i % 7) as f32, 3.0], None))
+            .collect();
+        records[0].data[0] = f32::MAX;
+        let request = maintenance_request(&fixture, &access, &index, 71_000 + first).await;
+        adapter.put_vectors(&access, request, &records).await.unwrap();
+        let built = build(71_001 + first).await.expect("build scalar index independently");
+        let indices = built.load_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
+        let scalar = &indices[0];
+        assert_eq!(scalar.name, super::files::KEY_BTREE_INDEX_NAME);
+        assert_ne!(Some(scalar.uuid), previous_uuid);
+        previous_uuid = Some(scalar.uuid);
+        assert!(
+            built
+                .get_fragments()
+                .iter()
+                .all(|fragment| scalar.fragment_bitmap.as_ref().unwrap().contains(fragment.id() as u32))
+        );
+        let reopened = adapter.open_current(&access, &resource).await.unwrap();
+        let lookup = reopened
+            .get(
+                std::slice::from_ref(&records[0].key),
+                super::VectorProjection {
+                    data: true,
+                    metadata: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(lookup.len(), 1);
+        assert_eq!(lookup[0].data.as_ref(), Some(&records[0].data));
+    }
+    assert!(build(99_990).await.is_none());
+
+    let request = maintenance_request(&fixture, &access, &index, 99_991).await;
+    adapter
+        .delete_vectors(&access, request, &["key-0".into(), "key-10000".into()])
+        .await
+        .unwrap();
+    let with_ann = build(99_992).await.expect("build ANN after both ineligible rows are deleted");
+    let indices = with_ann.load_indices().await.unwrap();
+    let find_index = |indices: &[lance_table::format::IndexMetadata], name: &str| {
+        indices.iter().find(|index| index.name == name).expect("published index").uuid
+    };
+    assert_eq!(Some(find_index(&indices, super::files::KEY_BTREE_INDEX_NAME)), previous_uuid);
+    let ann_uuid = find_index(&indices, super::files::ANN_INDEX_NAME);
+
+    let records: Vec<_> = (12_500..16_000)
+        .map(|i| dataset_record(&format!("key-{i}"), [f32::MAX, 1.0, 2.0], None))
+        .collect();
+    let request = maintenance_request(&fixture, &access, &index, 99_993).await;
+    adapter.put_vectors(&access, request, &records).await.unwrap();
+    let refreshed = build(99_994)
+        .await
+        .expect("refresh BTree while the ANN index has ineligible uncovered rows");
+    let indices = refreshed.load_indices().await.unwrap();
+    assert_ne!(Some(find_index(&indices, super::files::KEY_BTREE_INDEX_NAME)), previous_uuid);
+    assert_eq!(find_index(&indices, super::files::ANN_INDEX_NAME), ann_uuid);
+}
+
+#[tokio::test]
 async fn maintenance_ann_ineligible_snapshots_preserve_catalog_head() {
     use crate::table_catalog::*;
     let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 3).await;

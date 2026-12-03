@@ -140,7 +140,7 @@ fn normalize(values: &KVS) -> Result<KVS> {
         return Err(Error::other("Vector maintenance enable must be on or off"));
     }
     if !account.is_empty()
-        && (account == "sys:vector-maintenance"
+        && (account == rustfs_config::S3VECTORS_MAINTENANCE_SYSTEM_ACCOUNT
             || !rustfs_policy::auth::is_access_key_valid(&account)
             || account.len() > 65_536
             || account.chars().any(char::is_control)

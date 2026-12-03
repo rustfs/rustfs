@@ -6201,13 +6201,27 @@ mod tests {
             Value::String("on".into())
         );
 
-        // Resetting back to defaults on an existing seed that already contains s3vectors_maintenance
-        // must overwrite the existing entry back to "off".
-        let reset_blob = encode_server_config_blob(&default_cfg, Some(&enabled_blob)).expect("encode reset config");
+        let mut disabled_cfg = Config::new();
+        let mut kvs = super::super::vector_maintenance::DEFAULT_KVS.clone();
+        kvs.insert(ENABLE_KEY.into(), "off".into());
+        super::super::vector_maintenance::install(&mut disabled_cfg, kvs);
+        let disabled_blob = encode_server_config_blob(&disabled_cfg, None).expect("encode disabled vector maintenance");
+        let disabled: Value = serde_json::from_slice(&disabled_blob).expect("parse disabled config");
+        assert_eq!(disabled[rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS]["enable"], "off");
+        let decoded = decode_server_config_blob(&disabled_blob).expect("decode disabled vector maintenance");
+        assert_eq!(
+            decoded
+                .get_value(rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS, DEFAULT_DELIMITER)
+                .expect("explicit maintenance configuration")
+                .get(ENABLE_KEY),
+            "off"
+        );
+
+        let reset_blob = encode_server_config_blob(&default_cfg, Some(&disabled_blob)).expect("encode reset config");
         let reset_parsed: serde_json::Map<String, Value> = serde_json::from_slice(&reset_blob).expect("parse reset config");
         assert_eq!(
-            reset_parsed[rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS]["enable"],
-            Value::String("off".into())
+            reset_parsed[rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS],
+            serde_json::json!({"enable": "on", "execution_account": ""})
         );
     }
 }

@@ -17,6 +17,7 @@ use crate::storage_api::table::managed::ManagedTableId;
 use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
+pub(crate) const VECTOR_MAINTENANCE_SYSTEM_GENERATION: [u8; 16] = *b"rustfs-sys-vmnt1";
 pub(crate) const VECTOR_MAINTENANCE_JOB_MAX_BYTES: usize = 65_536;
 pub(crate) const VECTOR_MAINTENANCE_RECORD_MAX_BYTES: usize = 16_777_216;
 pub(crate) const VECTOR_MAINTENANCE_HISTORY_MAX_BYTES: usize = 128 * 1024 * 1024;
@@ -727,6 +728,15 @@ impl VectorMaintenanceRecord for VectorMaintenanceExecutionIdentityV1 {
     }
 }
 impl VectorMaintenanceExecutionIdentityV1 {
+    pub(crate) fn matches_configured_account(&self, account: &str) -> bool {
+        if account.is_empty() {
+            self.account == rustfs_config::S3VECTORS_MAINTENANCE_SYSTEM_ACCOUNT
+                && self.user_generation == VECTOR_MAINTENANCE_SYSTEM_GENERATION
+        } else {
+            self.account == account
+        }
+    }
+
     pub(crate) fn try_new(account: String, user_generation: [u8; 16]) -> TableCatalogStoreResult<Self> {
         let value = Self {
             account,

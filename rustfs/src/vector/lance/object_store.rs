@@ -239,6 +239,15 @@ impl ManagedObjectStore {
         bind_data_identity(&self.data_references, Path::from(reference.key.as_str()), metadata)
     }
 
+    pub(super) fn bind_cached_data_reference(
+        &self,
+        key: &str,
+        metadata: TableCatalogObjectMetadata,
+    ) -> Result<(), LanceManifestError> {
+        self.access.check(key, ManagedObjectOperation::Head)?;
+        bind_data_identity(&self.data_references, Path::from(key), metadata)
+    }
+
     pub(super) fn bound_data_metadata(&self, key: &CatalogObjectKey) -> Result<TableCatalogObjectMetadata, LanceManifestError> {
         self.data_reference(&Path::from(key.as_str()))?
             .ok_or(LanceManifestError::ReferenceMismatch {

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    num::{NonZeroU32, NonZeroUsize},
+    num::{NonZeroU8, NonZeroU32, NonZeroUsize},
     sync::Arc,
     time::Duration,
 };
@@ -549,9 +549,12 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             .filter(|count| (1..=1000).contains(count))
             .ok_or_else(|| ProtocolError::validation("maxResults", "must be between 1 and 1000"))?;
         let (segments, segment) = match (input.segment_count, input.segment_index) {
-            (None, None) => (1_u64, 0_u64),
+            (None, None) => (NonZeroU8::MIN, 0_u64),
             (Some(count), Some(index)) if (1..=16).contains(&count) && (0..count).contains(&index) => (
-                u64::try_from(count).map_err(|_| VectorServiceError::InvalidContext("invalid segment count"))?,
+                u8::try_from(count)
+                    .ok()
+                    .and_then(NonZeroU8::new)
+                    .ok_or(VectorServiceError::InvalidContext("invalid segment count"))?,
                 u64::try_from(index).map_err(|_| VectorServiceError::InvalidContext("invalid segment index"))?,
             ),
             _ => {
@@ -567,13 +570,14 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             }
             (Some(session), snapshot, position)
         } else {
-            (None, bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?, 0)
+            (None, bound.engine.open_catalog_entry(&bound.access, &bound.entry).await?, segment)
         };
         let return_data = input.return_data.unwrap_or(false);
         let return_metadata = input.return_metadata.unwrap_or(false);
         let mut stream = snapshot
             .list_stream(
                 offset,
+                segments,
                 VectorProjection {
                     data: return_data,
                     metadata: return_metadata,
@@ -585,11 +589,6 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         let mut more = false;
         'scan: while let Some(batch) = futures::TryStreamExt::try_next(&mut stream).await? {
             for row in batch {
-                let selected = offset % segments == segment;
-                if !selected {
-                    offset = offset.checked_add(1).ok_or(VectorDatasetError::InvalidOffset)?;
-                    continue;
-                }
                 if vectors.len() == max_results {
                     more = true;
                     break 'scan;
@@ -624,7 +623,9 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     break 'scan;
                 }
                 processed_bytes = next_bytes;
-                offset = offset.checked_add(1).ok_or(VectorDatasetError::InvalidOffset)?;
+                offset = offset
+                    .checked_add(u64::from(segments.get()))
+                    .ok_or(VectorDatasetError::InvalidOffset)?;
                 vectors.push(vector);
             }
         }

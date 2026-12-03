@@ -4,7 +4,7 @@
 //! Strict engine-neutral boundary for S3 Vectors service and pagination layers.
 
 use std::{
-    num::{NonZeroU64, NonZeroUsize},
+    num::{NonZeroU8, NonZeroU64, NonZeroUsize},
     sync::Arc,
 };
 
@@ -63,6 +63,7 @@ pub(crate) trait VectorSnapshotOps: Send + Sync {
     async fn list_stream(
         &self,
         offset: u64,
+        stride: NonZeroU8,
         projection: VectorProjection,
     ) -> Result<BoxStream<'static, Result<Vec<ProjectedVector>, VectorDatasetError>>, VectorDatasetError>;
 
@@ -192,9 +193,10 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
     async fn list_stream(
         &self,
         offset: u64,
+        stride: NonZeroU8,
         projection: VectorProjection,
     ) -> Result<BoxStream<'static, Result<Vec<ProjectedVector>, VectorDatasetError>>, VectorDatasetError> {
-        self.inner.list_stream(offset, projection).await
+        self.inner.list_stream(offset, stride, projection).await
     }
 
     async fn query_matches(

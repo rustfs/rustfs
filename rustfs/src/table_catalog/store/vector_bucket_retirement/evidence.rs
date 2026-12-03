@@ -1206,7 +1206,23 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         {
             covered_by_key.entry(r.object_key.as_str()).or_default().push(r);
         }
+        // Manifests retired while the index was active have their own published
+        // authorization and receipt. The deletion plan covers the remaining live graph.
+        let active_targets: BTreeMap<_, _> = published_chain
+            .iter()
+            .filter(|(_, auth)| auth.delete_intent_ref.is_none())
+            .flat_map(|(_, auth)| &auth.targets)
+            .map(|target| ((target.object_key.as_str(), target.body_revision), target))
+            .collect();
         for version in &history {
+            let metadata = version.metadata();
+            if metadata.body_revision().is_some_and(|body| {
+                active_targets
+                    .get(&(metadata.object_key().as_str(), body.as_uuid()))
+                    .is_some_and(|target| target.matches_metadata(metadata))
+            }) {
+                continue;
+            }
             let expected = CatalogMetadataRefRecordV1::from(version.metadata());
             if !covered_by_key
                 .get(expected.object_key.as_str())

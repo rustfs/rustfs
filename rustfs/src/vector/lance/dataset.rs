@@ -4,7 +4,7 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, BinaryHeap},
-    num::NonZeroUsize,
+    num::{NonZeroU8, NonZeroUsize},
     sync::Arc,
 };
 
@@ -46,11 +46,10 @@ use crate::vector::{
 
 use super::{
     LanceManifestError, VectorIndexManifestSpec,
+    files::KEY_BTREE_INDEX_NAME,
     filter::filter_expr,
     schema::{FILTER_METADATA_COLUMN, KEY_COLUMN, PAYLOAD_METADATA_COLUMN, VECTOR_COLUMN, arrow_vector_schema},
 };
-
-pub(super) const KEY_BTREE_INDEX_NAME: &str = "rustfs_vector_key_btree";
 
 const ANN_MIN_ROWS: u64 = 1_024;
 const KEY_BTREE_MIN_ROWS: u64 = 10_000;
@@ -323,12 +322,12 @@ pub(super) async fn get(
 pub(super) async fn list_stream(
     dataset: &Dataset,
     offset: u64,
+    stride: NonZeroU8,
     projection: VectorProjection,
 ) -> Result<BoxStream<'static, Result<Vec<ProjectedVector>, DatasetError>>, DatasetError> {
     let offset = i64::try_from(offset).map_err(|_| DatasetError::InvalidOffset)?;
     let mut scanner = dataset.scan();
     scanner
-        .project(&projection.columns())?
         .scan_in_order(true)
         .use_scalar_index(false)
         .batch_size(256)
@@ -337,6 +336,36 @@ pub(super) async fn list_stream(
         .fragment_readahead(1)
         .io_buffer_size(8 * 1024 * 1024)
         .limit(None, Some(offset))?;
+    let stride = usize::from(stride.get());
+    if stride > 1 {
+        // Scan live row IDs in snapshot order, then fetch the requested columns only for this segment.
+        let projected_rows = if projection.metadata {
+            8
+        } else if projection.data {
+            64
+        } else {
+            256
+        };
+        scanner.empty_project()?.with_row_id().batch_size(projected_rows * stride);
+        let stream = scanner.try_into_stream().await?;
+        let dataset = dataset.clone();
+        let mut skip = 0;
+        return Ok(stream
+            .map(move |batch| {
+                let batch = batch?;
+                let ids = required_array::<UInt64Array>(&batch, "_rowid")?;
+                let selected: Vec<u64> = (skip..ids.len()).step_by(stride).map(|row| ids.value(row)).collect();
+                skip = (skip + stride - ids.len() % stride) % stride;
+                Ok::<_, DatasetError>(selected)
+            })
+            .try_filter(|ids| std::future::ready(!ids.is_empty()))
+            .and_then(move |ids| {
+                let dataset = dataset.clone();
+                async move { take_rows(&dataset, &ids, projection).await }
+            })
+            .boxed());
+    }
+    scanner.project(&projection.columns())?;
     let stream = scanner.try_into_stream().await?;
     Ok(stream
         .map_err(DatasetError::from)
@@ -730,6 +759,32 @@ impl lance_index::progress::IndexBuildProgress for MaintenanceIndexProgress {
     }
 }
 
+async fn index_needs_refresh(
+    dataset: &Dataset,
+    indices: &[lance_table::format::IndexMetadata],
+    name: &str,
+    min_uncovered_rows: u64,
+) -> Result<bool, DatasetError> {
+    let Some(index) = indices.iter().find(|index| index.name == name) else {
+        return Ok(true);
+    };
+    let covered = index.fragment_bitmap.as_ref().ok_or(DatasetError::InvalidColumn {
+        column: "index coverage",
+    })?;
+    let mut uncovered = 0;
+    for fragment in dataset.get_fragments() {
+        let id = u32::try_from(fragment.id()).map_err(|_| DatasetError::InvalidOffset)?;
+        if !covered.contains(id) {
+            let rows = u64::try_from(fragment.count_rows(None).await?).map_err(|_| DatasetError::InvalidOffset)?;
+            uncovered += rows;
+            if uncovered >= min_uncovered_rows {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) async fn build_ann(
     dataset: Arc<Dataset>,
     index: &VectorIndexManifestSpec,
@@ -744,70 +799,57 @@ pub(super) async fn build_ann(
     };
     use lance_table::transaction::{Operation, TransactionBuilder};
     control.check_admission()?;
-    let Some(rows) = numeric_eligibility(&dataset, index, Some(control)).await? else {
-        return Ok(None);
-    };
+    let rows = u64::try_from(dataset.count_rows(None).await?).map_err(|_| DatasetError::InvalidOffset)?;
     let Some(plan) = plan_adaptive_index(rows)? else {
         return Ok(None);
     };
     let old_indices = dataset.load_indices().await?;
-    let missing_key_btree = plan.build_key_btree && !old_indices.iter().any(|metadata| metadata.name == KEY_BTREE_INDEX_NAME);
-    if !missing_key_btree
-        && let Some(old) = old_indices
-            .iter()
-            .find(|metadata| metadata.name == super::files::ANN_INDEX_NAME)
-    {
-        let coverage = old
-            .fragment_bitmap
-            .as_ref()
-            .ok_or(DatasetError::InvalidColumn { column: "ANN coverage" })?;
-        let uncovered = dataset
-            .get_fragments()
-            .into_iter()
-            .filter(|fragment| !coverage.contains(fragment.id() as u32))
-            .try_fold(0usize, |sum, fragment| {
-                sum.checked_add(fragment.metadata().num_rows().unwrap_or(0))
-                    .ok_or(DatasetError::InvalidOffset)
-            })?;
-        if (uncovered as u64) < ANN_MIN_ROWS.max(rows.div_ceil(5)) {
-            return Ok(None);
+    let refresh_threshold = ANN_MIN_ROWS.max(rows.div_ceil(5));
+    let build_keys =
+        plan.build_key_btree && index_needs_refresh(&dataset, &old_indices, KEY_BTREE_INDEX_NAME, refresh_threshold).await?;
+    let build_vectors = index_needs_refresh(&dataset, &old_indices, super::files::ANN_INDEX_NAME, refresh_threshold).await?
+        && numeric_eligibility(&dataset, index, Some(control)).await?.is_some();
+    if !build_vectors && !build_keys {
+        return Ok(None);
+    }
+    let mut new_indices = Vec::with_capacity(2);
+    if build_vectors {
+        #[cfg(test)]
+        crate::vector::fault_test::ann_input_opened(
+            dataset
+                .get_fragments()
+                .iter()
+                .map(|fragment| fragment.metadata().id)
+                .collect(),
+            rows,
+        )
+        .await;
+        let metric_type = match index.distance_metric {
+            VectorDistanceMetric::Cosine => "cosine",
+            VectorDistanceMetric::Euclidean => "l2",
         }
+        .try_into()?;
+        let ivf_params = IvfBuildParams {
+            max_iters: 20,
+            sample_rate: 64,
+            ..IvfBuildParams::new(plan.partitions)
+        };
+        let params = match plan.index_type {
+            IndexType::IvfSq => VectorIndexParams::with_ivf_sq_params(metric_type, ivf_params, SQBuildParams::default()),
+            _ => VectorIndexParams::with_ivf_flat_params(metric_type, ivf_params),
+        };
+        let mut working = dataset.as_ref().clone();
+        let ann_metadata = CreateIndexBuilder::new(&mut working, &[VECTOR_COLUMN], plan.index_type, &params)
+            .name(super::files::ANN_INDEX_NAME.to_owned())
+            .replace(true)
+            .train(true)
+            .progress(Arc::new(MaintenanceIndexProgress(control.clone())))
+            .execute_uncommitted()
+            .await?;
+        control.check_admission()?;
+        new_indices.push(ann_metadata);
     }
-    #[cfg(test)]
-    crate::vector::fault_test::ann_input_opened(
-        dataset
-            .get_fragments()
-            .iter()
-            .map(|fragment| fragment.metadata().id)
-            .collect(),
-        rows,
-    )
-    .await;
-    let metric_type = match index.distance_metric {
-        VectorDistanceMetric::Cosine => "cosine",
-        VectorDistanceMetric::Euclidean => "l2",
-    }
-    .try_into()?;
-    let ivf_params = IvfBuildParams {
-        max_iters: 20,
-        sample_rate: 64,
-        ..IvfBuildParams::new(plan.partitions)
-    };
-    let params = match plan.index_type {
-        IndexType::IvfSq => VectorIndexParams::with_ivf_sq_params(metric_type, ivf_params, SQBuildParams::default()),
-        _ => VectorIndexParams::with_ivf_flat_params(metric_type, ivf_params),
-    };
-    let mut working = dataset.as_ref().clone();
-    let ann_metadata = CreateIndexBuilder::new(&mut working, &[VECTOR_COLUMN], plan.index_type, &params)
-        .name(super::files::ANN_INDEX_NAME.to_owned())
-        .replace(true)
-        .train(true)
-        .progress(Arc::new(MaintenanceIndexProgress(control.clone())))
-        .execute_uncommitted()
-        .await?;
-    control.check_admission()?;
-    let mut new_indices = vec![ann_metadata];
-    if plan.build_key_btree {
+    if build_keys {
         let mut key_working = dataset.as_ref().clone();
         let btree_metadata =
             CreateIndexBuilder::new(&mut key_working, &[KEY_COLUMN], IndexType::BTree, &ScalarIndexParams::default())
@@ -822,7 +864,7 @@ pub(super) async fn build_ann(
     }
     let removed_indices = old_indices
         .iter()
-        .filter(|metadata| metadata.name == super::files::ANN_INDEX_NAME || metadata.name == KEY_BTREE_INDEX_NAME)
+        .filter(|old| new_indices.iter().any(|new| new.name == old.name))
         .cloned()
         .collect();
     let transaction = TransactionBuilder::new(
@@ -984,6 +1026,59 @@ mod unit_tests {
             non_filterable_metadata_keys: non_filterable.iter().map(|key| (*key).to_owned()).collect(),
             encryption_descriptor_sha256: CatalogContentSha256::digest(b"test-encryption"),
         }
+    }
+
+    #[tokio::test]
+    async fn segmented_list_reads_metadata_only_for_selected_live_rows() {
+        use lance::deps::arrow_array::RecordBatchIterator;
+
+        let spec = test_spec(&[]);
+        let rows: Vec<_> = (0..64)
+            .map(|i| VectorRecord {
+                key: format!("key-{i}"),
+                data: vec![1.0, 2.0, 3.0],
+                metadata: None,
+            })
+            .collect();
+        let batch = record_batch(&rows, &spec).unwrap();
+        let mut columns = batch.columns().to_owned();
+        let json = StringArray::from_iter_values((0..64).map(|i| if i % 3 == 2 { r#"{"selected":true}"# } else { "invalid" }));
+        columns[batch.schema().index_of(FILTER_METADATA_COLUMN).unwrap()] = Arc::new(json);
+        let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let dir = tempfile::tempdir().unwrap();
+        let params = lance::dataset::WriteParams {
+            max_rows_per_file: 17,
+            max_rows_per_group: 17,
+            ..Default::default()
+        };
+        let mut dataset = Dataset::write(reader, dir.path().join("segment.lance").to_str().unwrap(), Some(params))
+            .await
+            .unwrap();
+        dataset.delete("key = 'key-0'").await.unwrap();
+        let projection = VectorProjection {
+            data: true,
+            metadata: true,
+        };
+        let stride = NonZeroU8::new(3).unwrap();
+        let selected = list_stream(&dataset, 1, stride, projection)
+            .await
+            .unwrap()
+            .try_concat()
+            .await
+            .unwrap();
+        assert_eq!(
+            selected.iter().map(|row| &row.key).collect::<Vec<_>>(),
+            rows.iter().skip(2).step_by(3).map(|row| &row.key).collect::<Vec<_>>()
+        );
+        assert!(
+            selected
+                .iter()
+                .all(|row| row.metadata.as_ref().unwrap()["selected"].as_bool() == Some(true))
+        );
+        let invalid = list_stream(&dataset, 0, stride, projection).await.unwrap().try_concat().await;
+        assert!(matches!(invalid, Err(DatasetError::Json(_))));
     }
 
     #[test]

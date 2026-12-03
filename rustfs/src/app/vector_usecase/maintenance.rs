@@ -18,24 +18,19 @@ pub(crate) use runtime::spawn;
 use crate::app::object::ManagedMaintenanceIdentityRef;
 use crate::error::ApiError;
 use crate::runtime_sources::AppContext;
+use crate::table_catalog::VECTOR_MAINTENANCE_SYSTEM_GENERATION;
+use rustfs_config::S3VECTORS_MAINTENANCE_SYSTEM_ACCOUNT as SYSTEM_MAINTENANCE_ACCOUNT;
 use rustfs_credentials::Credentials;
 use rustfs_iam::store::UserType;
 use std::collections::HashMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-/// Restricted built-in internal principal used when `execution_account` is left empty.
-///
-/// The `:` separator is rejected by IAM user creation and `VectorMaintenanceRuntimeConfig::validate`,
-/// so external S3/Vectors callers and custom IAM accounts can never authenticate as or spoof this identity.
-pub(crate) const SYSTEM_MAINTENANCE_ACCOUNT: &str = "sys:vector-maintenance";
-const SYSTEM_MAINTENANCE_GENERATION: [u8; 16] = *b"rustfs-sys-vmnt1";
-
 pub(crate) fn system_maintenance_identity_ref() -> ManagedMaintenanceIdentityRef {
-    ManagedMaintenanceIdentityRef::new(SYSTEM_MAINTENANCE_ACCOUNT.into(), SYSTEM_MAINTENANCE_GENERATION)
+    ManagedMaintenanceIdentityRef::new(SYSTEM_MAINTENANCE_ACCOUNT.into(), VECTOR_MAINTENANCE_SYSTEM_GENERATION)
 }
 
 pub(crate) fn is_system_maintenance_identity(identity: &ManagedMaintenanceIdentityRef) -> bool {
-    identity.account() == SYSTEM_MAINTENANCE_ACCOUNT && identity.user_generation() == &SYSTEM_MAINTENANCE_GENERATION
+    identity.account() == SYSTEM_MAINTENANCE_ACCOUNT && identity.user_generation() == &VECTOR_MAINTENANCE_SYSTEM_GENERATION
 }
 
 fn system_maintenance_credentials() -> Credentials {
@@ -625,19 +620,25 @@ impl crate::table_catalog::VectorMaintenanceExecutor<super::Backend> for Mainten
         action: crate::table_catalog::VectorMaintenancePreparationAction,
         control: VectorMaintenanceControl,
     ) -> Result<(), VectorMaintenanceExecutionError> {
-        let previous = if matches!(action, crate::table_catalog::VectorMaintenancePreparationAction::PrepareGc { .. }) {
-            self.source.gc_scan.lock().clone()
-        } else {
-            None
+        let previous = match &action {
+            crate::table_catalog::VectorMaintenancePreparationAction::PrepareGc {
+                resource,
+                kind,
+                expected_head,
+            } => self
+                .source
+                .gc_scan
+                .lock()
+                .as_ref()
+                .filter(|scan| scan.resource == *resource && scan.kind == *kind && scan.head == **expected_head)
+                .cloned(),
+            _ => None,
         };
         let result = self.prepare_action(catalog, action, control).await;
         if result.is_err()
             && let Some(previous) = previous
         {
-            let mut active = self.source.gc_scan.lock();
-            if active.as_ref().is_some_and(|current| Arc::ptr_eq(current, &previous)) {
-                *active = None;
-            }
+            self.source.replace_gc_continuation(Some(&previous), None);
         }
         result
     }

@@ -129,3 +129,33 @@ async fn admitted_runtime(
     )
     .map_err(Into::into)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn default_vector_worker_starts_and_reports_clean_shutdown() {
+        use crate::table_catalog::{ENV_S3VECTORS_MAINTENANCE_ENABLE, ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT};
+
+        temp_env::with_vars(
+            [
+                (ENV_S3VECTORS_MAINTENANCE_ENABLE, None::<&str>),
+                (ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, None),
+            ],
+            || {
+                crate::app::gating_test_env::run_large_stack_test("default-vector-worker", || async {
+                    let fixture = crate::app::vector_usecase::tests::Fixture::new().await;
+                    let worker = admitted_runtime(fixture.app, fixture.service.server, None, &CancellationToken::new())
+                        .await
+                        .expect("admit the configured maintenance identity")
+                        .expect("default configuration enables the worker");
+                    crate::startup_shutdown::stop_catalog_background_task(Some(worker))
+                        .await
+                        .expect("a default server must receive a successful maintenance shutdown receipt");
+                })
+            },
+        );
+    }
+}

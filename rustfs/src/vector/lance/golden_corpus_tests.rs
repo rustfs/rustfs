@@ -965,6 +965,7 @@ async fn golden_corpus_persisted_byte_snapshot_lifecycle_roundtrip_across_fresh_
             let listed_batches: Vec<Vec<ProjectedVector>> = snap
                 .list_stream(
                     0,
+                    std::num::NonZeroU8::MIN,
                     VectorProjection {
                         data: false,
                         metadata: false,

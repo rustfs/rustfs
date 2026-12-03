@@ -184,6 +184,19 @@ enum Advance {
 }
 
 impl MaintenanceSource {
+    /// Concurrent discovery passes may complete in a different order from admission.
+    pub(super) fn replace_gc_continuation(&self, previous: Option<&Arc<GcContinuation>>, next: Option<Arc<GcContinuation>>) {
+        let mut current = self.gc_scan.lock();
+        let matches = match (current.as_ref(), previous) {
+            (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
+            (None, None) => true,
+            _ => false,
+        };
+        if matches {
+            *current = next;
+        }
+    }
+
     pub(super) async fn authorize_actions(
         &self,
         expected: &VectorMaintenanceExecutionIdentityV1,

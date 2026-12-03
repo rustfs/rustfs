@@ -1673,6 +1673,105 @@ fn object_maintenance_deleted_batches_reuse_published_complete_evidence() {
 }
 
 #[tokio::test]
+async fn object_maintenance_candidate_page_advances_past_a_long_retirement_chain() {
+    let (mut fixture, spec) = maintenance_fixture().await;
+    let resource = spec.resource.identity().unwrap();
+    let prefix = fixture.store.paths.vector_maintenance_prefix(&resource).unwrap();
+    let listed_key = format!("{}data/pending.lance", resource.dataset_prefix());
+    let live_key = format!("{}data/live.lance", resource.dataset_prefix());
+    for key in [&listed_key, &live_key] {
+        fixture.backend.seed_object(resource.storage_bucket_id(), key, vec![1]).await;
+    }
+    let metadata = fixture
+        .backend
+        .object_metadata(resource.storage_bucket_id(), &listed_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut target = VectorRetirementTargetV1::from_object_metadata(
+        &resource,
+        CatalogObjectKey::try_new(listed_key.clone()).unwrap(),
+        &metadata,
+    )
+    .unwrap();
+    let evidence_ref: CatalogMetadataRefRecordV1 = (&fixture.initial).into();
+    for batch in 0..65 {
+        let current = VectorCatalogEntry::from_entry(fixture.entry.clone()).unwrap();
+        let head = VectorMaintenanceHeadV1::from_entry(&current).unwrap();
+        if batch < 64 {
+            target.object_key = format!("{}data/removed-{batch}.lance", resource.dataset_prefix());
+        } else {
+            target.object_key.clone_from(&listed_key);
+        }
+        let binding = fixture.entry.vector_maintenance_binding.as_mut().unwrap();
+        let retirement_id = Uuid::new_v4();
+        let authorization = VectorRetirementAuthorizationV1 {
+            version: 1,
+            retirement_id,
+            retirement_revision: Uuid::new_v4(),
+            created_by_job_id: Uuid::new_v4(),
+            created_by_attempt: 1,
+            resource: spec.resource.clone(),
+            execution_identity: spec.execution_identity.clone(),
+            created_at: maintenance_format_time(OffsetDateTime::now_utc()),
+            previous_ref: binding.retirement_tip.clone(),
+            base_head: head,
+            delete_intent_ref: None,
+            plan_ref: evidence_ref.clone(),
+            reference_evidence_ref: evidence_ref.clone(),
+            targets: vec![target.clone()],
+        };
+        let path = format!("{prefix}authorizations/{}.json", table_catalog_path_hash(&retirement_id.to_string()));
+        let reference = fixture
+            .store
+            .maintenance_write_immutable(
+                &resource,
+                path,
+                encode_vector_maintenance_record(&authorization).unwrap(),
+                &TableCatalogObjectMutationFence::default(),
+            )
+            .await
+            .unwrap();
+        binding.retirement_tip = Some((&reference).into());
+        binding.retirement_count += 1;
+    }
+    let namespace = Namespace::parse(&fixture.entry.namespace).unwrap();
+    let name = CatalogName::parse(&fixture.entry.table).unwrap();
+    let path = fixture
+        .store
+        .paths
+        .table_entry_path(resource.storage_bucket_id(), &namespace, &name);
+    fixture
+        .backend
+        .seed_object(RUSTFS_META_BUCKET, &path, serde_json::to_vec(&fixture.entry).unwrap())
+        .await;
+    let (guard, _) = fixture
+        .store
+        .begin_vector_operation(&fixture.bucket, &namespace, &name)
+        .await
+        .unwrap();
+    let budget = VectorMaintenanceDiscoveryBudget::new(
+        tokio_util::sync::CancellationToken::new(),
+        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        NonZeroUsize::new(64).unwrap(),
+    );
+    let (mut page, next) = fixture
+        .store
+        .list_vector_maintenance_object_candidates(&guard, None, NonZeroU16::new(32).unwrap(), &budget)
+        .await
+        .expect("a full retiring history must not exhaust the LIST page budget")
+        .into_parts();
+    assert!(next.is_none());
+    fixture
+        .store
+        .read_vector_gc_history_with_guard(&guard, &mut page, &VectorHistoryRetentionV1::All)
+        .await
+        .unwrap();
+    assert!(page.iter().any(|(k, _)| k.as_str() == live_key));
+    assert!(page.iter().all(|(k, _)| k.as_str() != listed_key));
+}
+
+#[tokio::test]
 async fn object_maintenance_query_sessions_have_exact_scope_and_expiry_window() {
     let fixture = prepared_v3_fixture().await;
     let (guard, _) = fixture

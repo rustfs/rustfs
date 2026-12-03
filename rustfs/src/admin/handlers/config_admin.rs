@@ -596,13 +596,13 @@ const VECTOR_MAINTENANCE_HELP_KEYS: &[HelpKeyMetadata] = &[
     HelpKeyMetadata {
         key: ENABLE_KEY,
         type_name: "on|off",
-        description: "enable Vector maintenance after restart; disabled by default",
+        description: "enable Vector maintenance after restart (default: on)",
         optional: true,
     },
     HelpKeyMetadata {
         key: rustfs_config::S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT,
         type_name: "string",
-        description: "existing ordinary IAM account used for resource-scoped Vector maintenance",
+        description: "existing ordinary IAM account for Vector maintenance (empty selects the built-in maintenance identity)",
         optional: true,
     },
 ];

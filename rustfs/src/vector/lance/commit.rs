@@ -15,7 +15,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
-    num::NonZeroU64,
+    num::{NonZeroU8, NonZeroU64},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -78,7 +78,6 @@ pub(crate) struct LanceManifestAdapter<B: TableCatalogObjectBackend> {
 struct AdapterState<B: TableCatalogObjectBackend> {
     catalog: Arc<ObjectTableCatalogStore<B>>,
     objects: Arc<ManagedObjectStore>,
-    bind_overrides: Arc<std::sync::RwLock<Option<Arc<CachedHeadMap>>>>,
     resource: CatalogResourceIdentity,
     namespace: Namespace,
     name: CatalogName,
@@ -92,74 +91,6 @@ struct AdapterState<B: TableCatalogObjectBackend> {
     maintenance_publication: Option<Arc<dyn MaintenancePublicationAuthorizer>>,
     #[cfg(test)]
     ann_completions: std::sync::atomic::AtomicUsize,
-}
-
-type CachedHeadMap = std::collections::HashMap<String, crate::table_catalog::TableCatalogObjectMetadata>;
-
-struct SnapshotCachedManifestObjects {
-    inner: Arc<dyn ManagedManifestObjects>,
-    bind_overrides: Arc<std::sync::RwLock<Option<Arc<CachedHeadMap>>>>,
-}
-
-struct BindOverridesGuard(Arc<std::sync::RwLock<Option<Arc<CachedHeadMap>>>>);
-
-impl Drop for BindOverridesGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.0.write() {
-            *guard = None;
-        }
-    }
-}
-
-#[async_trait]
-impl ManagedManifestObjects for SnapshotCachedManifestObjects {
-    #[cfg(test)]
-    fn fault_instance_id(&self) -> Option<uuid::Uuid> {
-        self.inner.fault_instance_id()
-    }
-
-    async fn create_only(
-        &self,
-        access: &ManagedObjectAccess,
-        key: &CatalogObjectKey,
-        content: bytes::Bytes,
-    ) -> Result<crate::table_catalog::TableCatalogObjectMetadata, LanceManifestError> {
-        self.inner.create_only(access, key, content).await
-    }
-
-    async fn create_multipart(
-        &self,
-        access: &ManagedObjectAccess,
-        key: &CatalogObjectKey,
-    ) -> Result<Arc<dyn super::ManagedDatasetMultipart>, LanceManifestError> {
-        self.inner.create_multipart(access, key).await
-    }
-
-    async fn get(
-        &self,
-        access: &ManagedObjectAccess,
-        key: &CatalogObjectKey,
-        range: Option<std::ops::Range<u64>>,
-        expected_body_revision: Option<uuid::Uuid>,
-    ) -> Result<crate::table_catalog::TableCatalogObject, LanceManifestError> {
-        self.inner.get(access, key, range, expected_body_revision).await
-    }
-
-    async fn head(
-        &self,
-        access: &ManagedObjectAccess,
-        key: &CatalogObjectKey,
-    ) -> Result<crate::table_catalog::TableCatalogObjectMetadata, LanceManifestError> {
-        if let Some(metadata) = self
-            .bind_overrides
-            .read()
-            .ok()
-            .and_then(|guard| guard.as_ref().and_then(|map| map.get(key.as_str()).cloned()))
-        {
-            return Ok(metadata);
-        }
-        self.inner.head(access, key).await
-    }
 }
 
 /// Application-owned admission for each maintenance Catalog publication.
@@ -185,33 +116,123 @@ const SHARED_INDEX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const SHARED_METADATA_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const NUMERIC_PROOF_CACHE_CAPACITY: usize = 1024;
 const VALIDATED_SNAPSHOT_CACHE_CAPACITY: usize = 1024;
+// Reserve room for the deque's maximum backing allocation even after entries have been evicted.
+const VALIDATED_SNAPSHOT_BINDING_BYTES: usize =
+    16 * 1024 * 1024 - VALIDATED_SNAPSHOT_CACHE_CAPACITY * size_of::<CachedValidatedSnapshot>();
 
 type SharedSessionCaches = (Arc<dyn CacheBackend>, Arc<dyn CacheBackend>);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ValidatedSnapshotCacheKey {
-    incarnation: uuid::Uuid,
-    table_id: String,
-    encryption_sha256: [u8; 32],
-    manifest_version: u64,
-    head_content_sha256: [u8; 32],
-    head_body_revision: Option<uuid::Uuid>,
+    owner: uuid::Uuid,
+    descriptor_sha256: [u8; 32],
 }
 
-#[derive(Clone)]
+struct CachedSnapshotObject {
+    key: Box<str>,
+    metadata: crate::table_catalog::TableCatalogObjectMetadata,
+}
+
+// The Catalog descriptor binds the resource, schema, encryption and exact manifest identity.
+// Once validated, only the data-object bindings are needed to reopen the snapshot.
 struct CachedValidatedSnapshot {
-    validated: ValidatedLanceManifest,
-    object_references: Arc<Vec<super::files::ManifestObjectReference>>,
-    data_metadata: Arc<CachedHeadMap>,
-    identities: Arc<Vec<crate::table_catalog::CatalogManagedObjectIdentity>>,
+    key: ValidatedSnapshotCacheKey,
+    objects: Arc<[CachedSnapshotObject]>,
+    bytes: usize,
+}
+
+impl CachedValidatedSnapshot {
+    fn try_build(
+        key: ValidatedSnapshotCacheKey,
+        objects: impl ExactSizeIterator<Item = Result<CachedSnapshotObject, LanceManifestError>>,
+        budget: usize,
+    ) -> Result<Option<Self>, LanceManifestError> {
+        // The slice allocation contains the Arc counters and the inline portion of every object.
+        let mut bytes = (2 * size_of::<usize>()).saturating_add(objects.len().saturating_mul(size_of::<CachedSnapshotObject>()));
+        if bytes > budget {
+            return Ok(None);
+        }
+        let mut bindings = Vec::with_capacity(objects.len());
+        for object in objects {
+            let object = object?;
+            bytes = bytes
+                .saturating_add(object.key.len())
+                .saturating_add(object.metadata.etag.as_ref().map_or(0, String::capacity));
+            if bytes > budget {
+                return Ok(None);
+            }
+            bindings.push(object);
+        }
+        Ok(Some(Self {
+            key,
+            objects: bindings.into(),
+            bytes,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct ValidatedSnapshotCache {
+    entries: VecDeque<CachedValidatedSnapshot>,
+    bytes: usize,
+}
+
+// Embedded servers have separate storage owners and share the same process memory budget.
+static VALIDATED_SNAPSHOTS: std::sync::LazyLock<parking_lot::Mutex<ValidatedSnapshotCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl ValidatedSnapshotCache {
+    fn get(&mut self, key: ValidatedSnapshotCacheKey) -> Option<Arc<[CachedSnapshotObject]>> {
+        let position = self.entries.iter().position(|entry| entry.key == key)?;
+        let entry = self.entries.remove(position)?;
+        let objects = entry.objects.clone();
+        self.entries.push_back(entry);
+        Some(objects)
+    }
+
+    fn insert(&mut self, entry: CachedValidatedSnapshot, budget: usize) {
+        if entry.bytes > budget {
+            return;
+        }
+        if let Some(position) = self.entries.iter().position(|existing| existing.key == entry.key)
+            && let Some(previous) = self.entries.remove(position)
+        {
+            self.bytes -= previous.bytes;
+        }
+        while (self.bytes > budget - entry.bytes || self.entries.len() >= VALIDATED_SNAPSHOT_CACHE_CAPACITY)
+            && let Some(oldest) = self.entries.pop_front()
+        {
+            self.bytes -= oldest.bytes;
+        }
+        self.bytes += entry.bytes;
+        self.entries.push_back(entry);
+    }
+
+    fn remove_owner(&mut self, owner: uuid::Uuid) {
+        self.entries.retain(|entry| {
+            if entry.key.owner == owner {
+                self.bytes -= entry.bytes;
+                return false;
+            }
+            true
+        });
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct LanceNumericProofCache {
     entries: Mutex<VecDeque<([u8; 32], Option<usize>)>>,
     base_index_proofs: Mutex<VecDeque<([u8; 32], usize)>>,
-    validated_snapshots: Mutex<VecDeque<(ValidatedSnapshotCacheKey, CachedValidatedSnapshot)>>,
+    snapshot_owner: OnceLock<uuid::Uuid>,
     session_caches: std::sync::OnceLock<SharedSessionCaches>,
+}
+
+impl Drop for LanceNumericProofCache {
+    fn drop(&mut self) {
+        if let Some(owner) = self.snapshot_owner.get() {
+            VALIDATED_SNAPSHOTS.lock().remove_owner(*owner);
+        }
+    }
 }
 
 impl LanceNumericProofCache {
@@ -272,46 +293,6 @@ impl LanceNumericProofCache {
             cache.pop_front();
         }
         cache.push_back((key, partitions));
-        Ok(())
-    }
-
-    fn get_validated_snapshot(
-        &self,
-        key: &ValidatedSnapshotCacheKey,
-    ) -> Result<Option<CachedValidatedSnapshot>, LanceManifestError> {
-        let mut cache = self
-            .validated_snapshots
-            .lock()
-            .map_err(|_| LanceManifestError::ReferenceMismatch {
-                reason: "validated snapshot cache is unavailable",
-            })?;
-        if let Some(pos) = cache.iter().position(|(k, _)| k == key)
-            && let Some(item) = cache.remove(pos)
-        {
-            let snapshot = item.1.clone();
-            cache.push_back(item);
-            return Ok(Some(snapshot));
-        }
-        Ok(None)
-    }
-
-    fn put_validated_snapshot(
-        &self,
-        key: ValidatedSnapshotCacheKey,
-        value: CachedValidatedSnapshot,
-    ) -> Result<(), LanceManifestError> {
-        let mut cache = self
-            .validated_snapshots
-            .lock()
-            .map_err(|_| LanceManifestError::ReferenceMismatch {
-                reason: "validated snapshot cache is unavailable",
-            })?;
-        if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
-            cache.remove(pos);
-        } else if cache.len() >= VALIDATED_SNAPSHOT_CACHE_CAPACITY {
-            cache.pop_front();
-        }
-        cache.push_back((key, value));
         Ok(())
     }
 
@@ -453,12 +434,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 reason: "managed scope must identify exactly one Dataset prefix",
             });
         }
-        let bind_overrides = Arc::new(std::sync::RwLock::new(None));
-        let wrapped_objects: Arc<dyn ManagedManifestObjects> = Arc::new(SnapshotCachedManifestObjects {
-            inner: objects,
-            bind_overrides: bind_overrides.clone(),
-        });
-        let objects = Arc::new(ManagedObjectStore::new(wrapped_objects, access, limits));
+        let objects = Arc::new(ManagedObjectStore::new(objects, access, limits));
         let registry = LanceNumericProofCache::store_registry(&objects, &index);
         let session = Arc::new(Session::new(0, 0, registry));
         let numeric_proofs = Arc::new(LanceNumericProofCache::default());
@@ -475,7 +451,6 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             inner: Arc::new(AdapterState {
                 catalog,
                 objects,
-                bind_overrides,
                 resource,
                 namespace,
                 name,
@@ -1017,11 +992,12 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
     pub(crate) async fn list_stream(
         &self,
         offset: u64,
+        stride: NonZeroU8,
         projection: VectorProjection,
     ) -> Result<BoxStream<'static, Result<Vec<ProjectedVector>, DatasetError>>, DatasetError> {
         self.owner.check_guard()?;
         let owner = self.owner.clone();
-        let stream = dataset::list_stream(&self.dataset, offset, projection).await?;
+        let stream = dataset::list_stream(&self.dataset, offset, stride, projection).await?;
         Ok(stream
             .map(move |batch| {
                 owner.check_guard()?;
@@ -1400,17 +1376,6 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         Err(LanceManifestError::VersionNotCommitted { version: requested })
     }
 
-    fn snapshot_cache_key(&self, reference: &CatalogMetadataRef, version: u64) -> ValidatedSnapshotCacheKey {
-        ValidatedSnapshotCacheKey {
-            incarnation: self.resource.incarnation(),
-            table_id: self.resource.table_id().as_str().to_owned(),
-            encryption_sha256: *self.index.encryption_descriptor_sha256.as_bytes(),
-            manifest_version: version,
-            head_content_sha256: *reference.content_sha256().as_bytes(),
-            head_body_revision: reference.body_revision().map(|revision| revision.as_uuid()),
-        }
-    }
-
     async fn validate_reference_cached(
         &self,
         reference: &CatalogMetadataRef,
@@ -1422,28 +1387,27 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 reason: "Catalog descriptor and selected reference differ",
             });
         }
-        let cache_key = self.snapshot_cache_key(reference, decoded.manifest_version());
-        if !self.objects.has_maintenance_control()
-            && let Some(cached) = self.numeric_proofs.get_validated_snapshot(&cache_key)?
-        {
+        let cache_key = (!self.objects.has_maintenance_control()).then(|| ValidatedSnapshotCacheKey {
+            owner: *self.numeric_proofs.snapshot_owner.get_or_init(uuid::Uuid::new_v4),
+            descriptor_sha256: Sha256::digest(descriptor.payload()).into(),
+        });
+        let cached = cache_key.and_then(|key| VALIDATED_SNAPSHOTS.lock().get(key));
+        if let Some(objects) = cached {
             self.check_guard()?;
-            decoded.verify_manifest(&cached.validated)?;
             self.objects.bind_reference(reference)?;
-            {
-                let mut overrides = self.bind_overrides.write().map_err(|source| LanceManifestError::Storage {
-                    operation: "set cached Dataset head overrides",
-                    source: source.to_string().into(),
-                })?;
-                *overrides = Some(cached.data_metadata.clone());
+            let mut identities = Vec::new();
+            for object in objects.iter() {
+                self.objects
+                    .bind_cached_data_reference(&object.key, object.metadata.clone())?;
+                if self.guard.is_some() {
+                    let key = CatalogObjectKey::try_new(object.key.to_string())?;
+                    identities.push(self.objects.bound_data_identity(&key)?);
+                }
             }
-            let _guard = BindOverridesGuard(self.bind_overrides.clone());
-            for object in cached.object_references.iter() {
-                self.objects.bind_data_reference(object).await?;
-            }
-            drop(_guard);
             if let Some(guard) = &self.guard {
+                let identities = Self::with_manifest_identity(identities, reference)?;
                 self.catalog
-                    .validate_vector_references_with_guard(guard, reference, &cached.identities)
+                    .validate_vector_references_with_guard(guard, reference, &identities)
                     .await?;
             }
             self.check_guard()?;
@@ -1461,30 +1425,24 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         )
         .await?;
         let object_references = self.bind_manifest_file_identities(&mut validated).await?;
-        let identities = self.reference_identities(&validated, reference)?;
         if let Some(guard) = &self.guard {
+            let identities = self.bound_reference_identities(&object_references, reference)?;
             self.catalog
                 .validate_vector_references_with_guard(guard, reference, &identities)
                 .await?;
         }
         self.check_guard()?;
         decoded.verify_manifest(&validated)?;
-        validated.retain_format_version(descriptor.format_version());
-
-        if !self.objects.has_maintenance_control() {
-            let mut data_metadata = CachedHeadMap::with_capacity(object_references.len());
-            for item in &object_references {
-                data_metadata.insert(item.key.as_str().to_owned(), self.objects.bound_data_metadata(&item.key)?);
+        if let Some(key) = cache_key {
+            let bindings = object_references.into_iter().map(|object| {
+                Ok(CachedSnapshotObject {
+                    metadata: self.objects.bound_data_metadata(&object.key)?,
+                    key: object.key.as_str().into(),
+                })
+            });
+            if let Some(snapshot) = CachedValidatedSnapshot::try_build(key, bindings, VALIDATED_SNAPSHOT_BINDING_BYTES)? {
+                VALIDATED_SNAPSHOTS.lock().insert(snapshot, VALIDATED_SNAPSHOT_BINDING_BYTES);
             }
-            self.numeric_proofs.put_validated_snapshot(
-                cache_key,
-                CachedValidatedSnapshot {
-                    validated,
-                    object_references: Arc::new(object_references),
-                    data_metadata: Arc::new(data_metadata),
-                    identities: Arc::new(identities),
-                },
-            )?;
         }
         Ok(())
     }
@@ -1758,10 +1716,25 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
     ) -> Result<Vec<crate::table_catalog::CatalogManagedObjectIdentity>, LanceManifestError> {
         let mut objects = super::files::manifest_objects(validated.manifest(), &self.resource)?;
         objects.extend(super::files::index_references(validated.indices(), &self.resource)?);
-        let mut identities = objects
+        self.bound_reference_identities(&objects, reference)
+    }
+
+    fn bound_reference_identities(
+        &self,
+        objects: &[super::files::ManifestObjectReference],
+        reference: &CatalogMetadataRef,
+    ) -> Result<Vec<crate::table_catalog::CatalogManagedObjectIdentity>, LanceManifestError> {
+        let identities = objects
             .iter()
             .map(|object| self.objects.bound_data_identity(&object.key))
             .collect::<Result<Vec<_>, _>>()?;
+        Self::with_manifest_identity(identities, reference)
+    }
+
+    fn with_manifest_identity(
+        mut identities: Vec<crate::table_catalog::CatalogManagedObjectIdentity>,
+        reference: &CatalogMetadataRef,
+    ) -> Result<Vec<crate::table_catalog::CatalogManagedObjectIdentity>, LanceManifestError> {
         identities.push(crate::table_catalog::CatalogManagedObjectIdentity::try_new(
             reference.object_key().clone(),
             reference.body_revision().ok_or(LanceManifestError::ReferenceMismatch {
@@ -3436,28 +3409,54 @@ fn insert_closure_reference(
     Ok(())
 }
 
+fn compaction_fragment_cost(fragment: &lance_table::format::Fragment) -> Result<(usize, u64), LanceManifestError> {
+    let rows = fragment.num_rows().ok_or(LanceManifestError::CorruptManifest {
+        reason: "compaction source lacks live row count",
+    })?;
+    let bytes = fragment
+        .files
+        .iter()
+        .try_fold(0u64, |sum, file| sum.checked_add(file.file_size_bytes.get()?.get()))
+        .ok_or(LanceManifestError::CorruptManifest {
+            reason: "compaction source byte count is missing or overflowed",
+        })?;
+    Ok((rows, bytes))
+}
+
+fn bounded_compaction_range(
+    fragments: &[lance_table::format::Fragment],
+    options: &lance::dataset::optimize::CompactionOptions,
+) -> Result<Option<std::ops::Range<usize>>, LanceManifestError> {
+    let max_fragments = options.max_source_fragments.unwrap_or(usize::MAX);
+    let max_rows = options.max_source_rows.unwrap_or(usize::MAX);
+    let max_bytes = options.max_source_bytes.unwrap_or(u64::MAX);
+    for start in 0..fragments.len() {
+        let mut rows_left = max_rows;
+        let mut bytes_left = max_bytes;
+        let mut count = 0;
+        for fragment in fragments[start..].iter().take(max_fragments) {
+            let (rows, bytes) = compaction_fragment_cost(fragment)?;
+            if rows > rows_left || bytes > bytes_left {
+                break;
+            }
+            rows_left -= rows;
+            bytes_left -= bytes;
+            count += 1;
+        }
+        if count >= 2 || (count == 1 && (fragments.len() == 1 || fragments[start].deletion_file.is_some())) {
+            return Ok(Some(start..start + count));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) async fn plan_bounded_compaction_task(
     dataset: &Dataset,
 ) -> Result<Option<lance::dataset::optimize::CompactionTask>, crate::table_catalog::VectorMaintenanceExecutionError> {
     use crate::table_catalog::{VectorMaintenanceBudgetError, VectorMaintenanceExecutionError};
     let options = dataset::compaction_options();
-    let fragments = dataset.get_fragments();
-    for fragment in &fragments {
-        let metadata = fragment.metadata();
-        metadata.num_rows().ok_or_else(|| {
-            maintenance_execution_error(LanceManifestError::CorruptManifest {
-                reason: "compaction source lacks live row count",
-            })
-        })?;
-        metadata
-            .files
-            .iter()
-            .try_fold(0u64, |sum, file| sum.checked_add(file.file_size_bytes.get()?.get()))
-            .ok_or_else(|| {
-                maintenance_execution_error(LanceManifestError::CorruptManifest {
-                    reason: "compaction source byte count is missing or overflowed",
-                })
-            })?;
+    for fragment in dataset.get_fragments() {
+        compaction_fragment_cost(fragment.metadata()).map_err(maintenance_execution_error)?;
     }
     let unconstrained = lance::dataset::optimize::CompactionOptions {
         max_source_fragments: None,
@@ -3470,34 +3469,9 @@ pub(super) async fn plan_bounded_compaction_task(
         .map_err(maintenance_execution_error)?;
     let had_candidate_tasks = unconstrained_plan.num_tasks() > 0;
     for mut task in unconstrained_plan.compaction_tasks() {
-        let original_len = task.task.fragments.len();
-        let mut keep = 0usize;
-        let mut rows = 0usize;
-        let mut bytes = 0u64;
-        for frag in task.task.fragments.iter().take(8) {
-            let Some(frag_rows) = frag.num_rows() else {
-                break;
-            };
-            let Some(frag_bytes) = frag
-                .files
-                .iter()
-                .try_fold(0u64, |acc, file| acc.checked_add(file.file_size_bytes.get()?.get()))
-            else {
-                break;
-            };
-            let Some(next_rows) = rows.checked_add(frag_rows).filter(|sum| *sum <= 65_536) else {
-                break;
-            };
-            let Some(next_bytes) = bytes.checked_add(frag_bytes).filter(|sum| *sum <= 67_108_864) else {
-                break;
-            };
-            rows = next_rows;
-            bytes = next_bytes;
-            keep += 1;
-        }
-        let makes_progress = keep >= 2 || (keep == 1 && (original_len == 1 || task.task.fragments[0].deletion_file.is_some()));
-        if makes_progress {
-            task.task.fragments.truncate(keep);
+        if let Some(range) = bounded_compaction_range(&task.task.fragments, &options).map_err(maintenance_execution_error)? {
+            task.task.fragments.truncate(range.end);
+            task.task.fragments.drain(..range.start);
             task.options = options;
             return Ok(Some(task));
         }
@@ -3554,5 +3528,83 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             request.parts.commit_id.as_str(),
             self.inner.successor_version(request)?
         ))?)
+    }
+}
+
+#[cfg(test)]
+mod cache_and_compaction_tests {
+    use super::*;
+
+    #[test]
+    fn validated_snapshot_cache_enforces_byte_budget_across_owners() {
+        let first = ValidatedSnapshotCacheKey {
+            owner: uuid::Uuid::from_u128(1),
+            descriptor_sha256: [0; 32],
+        };
+        let second = ValidatedSnapshotCacheKey {
+            owner: uuid::Uuid::from_u128(2),
+            ..first
+        };
+        let third = ValidatedSnapshotCacheKey {
+            descriptor_sha256: [3; 32],
+            ..first
+        };
+        let build = |key, capacity, budget| {
+            let object = CachedSnapshotObject {
+                key: "data/file.lance".into(),
+                metadata: crate::table_catalog::TableCatalogObjectMetadata {
+                    body_revision: Some(uuid::Uuid::from_u128(4)),
+                    etag: Some(String::with_capacity(capacity)),
+                    mod_time: None,
+                    size: u64::MAX,
+                },
+            };
+            CachedValidatedSnapshot::try_build(key, [Ok(object)].into_iter(), budget).unwrap()
+        };
+        let mut cache = ValidatedSnapshotCache::default();
+        let entry = build(first, 128, usize::MAX).unwrap();
+        let weight = entry.bytes;
+        let budget = weight * 2;
+        cache.insert(entry, budget);
+        assert!(cache.get(second).is_none());
+        cache.insert(build(second, 128, budget).unwrap(), budget);
+        assert!(cache.get(first).is_some());
+        cache.insert(build(third, 128, budget).unwrap(), budget);
+        assert!(cache.get(second).is_none(), "evict the least recently used snapshot");
+        assert!(cache.get(third).is_some());
+        assert!(cache.get(first).is_some());
+        assert_eq!(cache.bytes, budget);
+        assert!(build(second, budget, budget).is_none(), "skip a single oversized snapshot");
+        let small = build(first, 0, budget).unwrap();
+        let small_weight = small.bytes;
+        cache.insert(small, budget);
+        assert_eq!(cache.bytes, weight + small_weight, "release the replaced entry's charge");
+        cache.remove_owner(first.owner);
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn compaction_finds_a_bounded_pair_after_an_oversized_prefix() {
+        use lance_file::version::ConcreteFileVersion;
+        use lance_table::format::{DataFile, Fragment};
+
+        let options = dataset::compaction_options();
+        let fragments = [40u64, 32, 1].map(|mib| {
+            let mut fragment = Fragment::new(mib);
+            fragment.physical_rows = Some(100);
+            fragment.files.push(DataFile::new(
+                format!("{mib}.lance"),
+                vec![0],
+                vec![0],
+                ConcreteFileVersion::V2_2,
+                NonZeroU64::new(mib * 1024 * 1024),
+                None,
+            ));
+            fragment
+        });
+
+        assert_eq!(bounded_compaction_range(&fragments[..2], &options).unwrap(), None);
+        assert_eq!(bounded_compaction_range(&fragments, &options).unwrap(), Some(1..3));
     }
 }

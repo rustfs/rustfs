@@ -117,6 +117,110 @@ fn vector_maintenance_preparation_uses_real_iam_and_preserves_manifest() {
 
 #[test]
 #[serial_test::serial]
+fn vector_gc_stale_discovery_preserves_newer_progress() {
+    use std::num::NonZeroUsize;
+
+    run_large_stack_test("vector-gc-stale-discovery", || async {
+        let (fixture, executor, catalog, initial, control) = fixture().await;
+        let entry = initial.head();
+        let identity = entry.resource_identity();
+        let resource = VectorMaintenanceResourceV1::try_new(identity, entry.namespace(), entry.name()).unwrap();
+        let kind = VectorMaintenanceKind::HistoryGc;
+        let previous = VectorMaintenanceHeadV1::from_entry(&initial).unwrap();
+        executor
+            .prepare(
+                catalog.clone(),
+                VectorMaintenancePreparationAction::EnrollCurrent {
+                    expected: Box::new(initial.clone()),
+                    commit_id: vector_maintenance_enroll_commit_id(identity, &previous).unwrap(),
+                },
+                control.clone(),
+            )
+            .await
+            .unwrap();
+        let current_head = async || {
+            catalog
+                .read_vector_maintenance_resource(identity, entry.namespace(), entry.name())
+                .await
+                .unwrap()
+                .head()
+                .unwrap()
+                .clone()
+        };
+        let cursor = |head| {
+            Arc::new(source::GcContinuation {
+                resource: resource.clone(),
+                kind,
+                head,
+                next_key: format!("{}data/a.lance", identity.dataset_prefix()),
+                _memory: control.reserve_memory(1024).unwrap(),
+            })
+        };
+        let old = cursor(current_head().await);
+        executor.source.replace_gc_continuation(None, Some(old.clone()));
+        let discover = async || {
+            let budget = VectorMaintenanceDiscoveryBudget::new(
+                CancellationToken::new(),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                NonZeroUsize::new(64).unwrap(),
+            );
+            // The resource listing has ended; only a saved GC page can emit another target.
+            executor
+                .source
+                .next_targets(Some(&VectorMaintenanceDiscoveryCursor::default()), NonZeroUsize::new(1).unwrap(), &budget)
+                .await
+                .unwrap()
+                .targets
+        };
+        let mut targets = discover().await;
+        let Some(VectorMaintenanceTarget::PrepareGc { expected_head, .. }) = targets.pop() else {
+            panic!("expected the saved GC page");
+        };
+        assert_eq!(*expected_head, old.head);
+        let prepare = async |head| {
+            executor
+                .prepare(
+                    catalog.clone(),
+                    VectorMaintenancePreparationAction::PrepareGc {
+                        resource: resource.clone(),
+                        kind,
+                        expected_head: Box::new(head),
+                    },
+                    control.clone(),
+                )
+                .await
+        };
+        fixture
+            .execute(Request::PutVectors(
+                serde_json::from_value(json!({
+                    "vectorBucketName":identity.vector_bucket().unwrap().public_name().as_str(),
+                    "indexName":entry.name().as_str(),
+                    "vectors":[{"key":"changed","data":{"float32":[1.0,0.0]}}]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let new = cursor(current_head().await);
+        assert_ne!(old.head, new.head);
+        executor.source.replace_gc_continuation(Some(&old), Some(new.clone()));
+        assert!(prepare(old.head.clone()).await.is_err());
+        assert!(Arc::ptr_eq(executor.source.gc_scan.lock().as_ref().unwrap(), &new));
+        // A previously admitted page must not overwrite the new cursor on completion.
+        executor.source.replace_gc_continuation(Some(&old), None);
+        assert!(Arc::ptr_eq(executor.source.gc_scan.lock().as_ref().unwrap(), &new));
+
+        executor.source.replace_gc_continuation(Some(&new), Some(old.clone()));
+        assert!(prepare(*expected_head).await.is_err());
+        assert!(discover().await.is_empty());
+        prepare(new.head.clone())
+            .await
+            .expect("subsequent discovery can start at the new head");
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn vector_maintenance_preparation_rechecks_explicit_deny_before_manifest_access() {
     run_large_stack_test("vector-maintenance-preparation-denied", || async {
         let (fixture, executor, catalog, before, control) = fixture().await;
@@ -870,8 +974,10 @@ fn vector_maintenance_deleted_discovery_refreshes_enrolled_intent_before_recover
 #[serial_test::serial]
 fn vector_system_maintenance_executes_active_dual_gate_history_gc() {
     use crate::app::storage_api::object_usecase::StorageObjectOptions;
-    use crate::app::storage_api::object_usecase::contract::object::ObjectOperations;
+    use crate::app::storage_api::object_usecase::contract::object::{ListOperations as _, ObjectOperations as _};
+    use crate::app::storage_api::test::RUSTFS_META_BUCKET;
     use crate::app::storage_api::vector_usecase::StorageError;
+    use crate::vector::protocol::Response;
     use std::num::{NonZeroU16, NonZeroUsize};
     use time::{Duration, OffsetDateTime};
 
@@ -880,6 +986,98 @@ fn vector_system_maintenance_executes_active_dual_gate_history_gc() {
         let identity = initial.head().resource_identity().clone();
         let bucket = identity.vector_bucket().unwrap().clone();
         let public_name = bucket.public_name().as_str();
+        let native = fixture.app.object_store();
+        let data_prefix = format!("{}data/", identity.dataset_prefix());
+        let put = async |vectors: serde_json::Value| {
+            fixture
+                .execute(Request::PutVectors(
+                    serde_json::from_value(json!({
+                        "vectorBucketName": public_name, "indexName": "maintenance.index", "vectors": vectors
+                    }))
+                    .unwrap(),
+                ))
+                .await
+                .unwrap();
+        };
+        put(json!([{"key":"removed","data":{"float32":[1.0, 0.0]}}])).await;
+        let files = native
+            .clone()
+            .list_objects_v2(identity.storage_bucket_id(), &data_prefix, None, None, 32, false, None, false)
+            .await
+            .unwrap();
+        assert_eq!(files.objects.len(), 1);
+        let retired_data = files.objects[0].name.clone();
+        fixture
+            .execute(Request::DeleteVectors(
+                serde_json::from_value(json!({
+                    "vectorBucketName":public_name, "indexName":"maintenance.index", "keys":["removed"]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        put(json!([
+            {"key":"cursor-a","data":{"float32":[1.0,0.0]}},
+            {"key":"cursor-b","data":{"float32":[0.0,1.0]}}
+        ]))
+        .await;
+        let (guard, idle) = catalog
+            .begin_vector_operation(&bucket, initial.head().namespace(), initial.head().name())
+            .await
+            .unwrap();
+        let cursor_manifest = idle.head().metadata().object_key().clone();
+        drop(guard);
+        let expired_time = OffsetDateTime::now_utc() - Duration::hours(2);
+        let backdate = async |bucket: &str, key: &str| {
+            native
+                .put_object_metadata(
+                    bucket,
+                    key,
+                    &StorageObjectOptions {
+                        mod_time: Some(expired_time),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("backdate immutable fixture without changing its body revision");
+        };
+        let created = native
+            .clone()
+            .list_objects_v2(
+                identity.storage_bucket_id(),
+                &identity.dataset_prefix(),
+                None,
+                None,
+                1000,
+                false,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!created.is_truncated);
+        for object in created.objects {
+            backdate(identity.storage_bucket_id(), &object.name).await;
+        }
+
+        let list = async |token: Option<String>| {
+            let response = fixture
+                .execute(Request::ListVectors(
+                    serde_json::from_value(json!({
+                        "vectorBucketName":public_name, "indexName":"maintenance.index", "maxResults":1, "nextToken":token
+                    }))
+                    .unwrap(),
+                ))
+                .await
+                .expect("list the same snapshot");
+            let Response::ListVectors(page) = response else {
+                panic!("expected ListVectors response");
+            };
+            page
+        };
+        let first_page = list(None).await;
+        let token = first_page.next_token.expect("a two-row snapshot must paginate");
+        assert_eq!(first_page.vectors.len(), 1);
         for index in 0..18 {
             fixture
                 .execute(Request::PutVectors(
@@ -946,93 +1144,85 @@ fn vector_system_maintenance_executes_active_dual_gate_history_gc() {
         let history = catalog.read_vector_maintenance_history_with_guard(&guard).await.unwrap();
         assert!(history.len() > 18, "fixture must exceed the 16-version count gate");
         let oldest_manifest = history.last().unwrap().metadata().object_key().as_str().to_owned();
-        let young_old_gen_manifest = history[history.len() - 2].metadata().object_key().as_str().to_owned();
+        let cursor_position = history
+            .iter()
+            .position(|version| version.metadata().object_key() == &cursor_manifest)
+            .unwrap();
+        assert!(cursor_position >= 16);
+        let paths = crate::table_catalog::test_support::vector_catalog_paths();
+        for commit in history[cursor_position..].iter().filter_map(|version| version.commit_id()) {
+            let key = paths.commit_log_entry_path(identity.storage_bucket_id(), identity.table_id().as_str(), commit.as_str());
+            backdate(RUSTFS_META_BUCKET, &key).await;
+        }
         drop(guard);
-
-        // Backdate only the very oldest manifest beyond 3,600s while keeping the second-oldest young.
-        let native = fixture.app.object_store();
-        let expired_time = OffsetDateTime::now_utc() - Duration::seconds(7200);
-        let mut info = native
-            .get_object_info(identity.storage_bucket_id(), &oldest_manifest, &StorageObjectOptions::default())
-            .await
-            .unwrap();
-        info.metadata_only = true;
-        info.mod_time = Some(expired_time);
-        native
-            .copy_object(
-                identity.storage_bucket_id(),
-                &oldest_manifest,
-                identity.storage_bucket_id(),
-                &oldest_manifest,
-                &mut info,
-                &StorageObjectOptions::default(),
-                &StorageObjectOptions {
-                    mod_time: Some(expired_time),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
 
         let resource =
             VectorMaintenanceResourceV1::try_new(&identity, initial.head().namespace(), initial.head().name()).unwrap();
-        for _ in 0..4 {
-            let current_snapshot = catalog
-                .read_vector_maintenance_resource(&identity, initial.head().namespace(), initial.head().name())
-                .await
-                .unwrap();
-            let expected_head = current_snapshot.head().unwrap().clone();
-            sys_executor
-                .prepare(
-                    catalog.clone(),
-                    VectorMaintenancePreparationAction::PrepareGc {
-                        resource: resource.clone(),
-                        kind: VectorMaintenanceKind::HistoryGc,
-                        expected_head: Box::new(expected_head),
-                    },
-                    fresh_control(),
-                )
-                .await
-                .unwrap();
-            let budget = VectorMaintenanceDiscoveryBudget::new(
-                CancellationToken::new(),
-                tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-                NonZeroUsize::new(64).unwrap(),
-            );
-            let (jobs, _) = catalog
-                .list_vector_maintenance_jobs(&identity, None, NonZeroU16::new(64).unwrap(), &budget)
-                .await
-                .unwrap()
-                .into_parts();
-            for job in jobs
-                .into_iter()
-                .filter(|job| *job.job().state() == VectorMaintenanceJobState::Queued)
-            {
-                let outcome = execute_vector_maintenance_job(
-                    catalog.as_ref().clone(),
-                    resource.clone(),
-                    *job.job().job_id(),
-                    VectorMaintenanceWorker::try_new(
-                        "sys-history-gc".into(),
-                        uuid::Uuid::new_v4(),
-                        sys_executor.source.identity.clone(),
+        let run_gc = async |kind: VectorMaintenanceKind| {
+            for pass in 0..10 {
+                let current_snapshot = catalog
+                    .read_vector_maintenance_resource(&identity, initial.head().namespace(), initial.head().name())
+                    .await
+                    .unwrap();
+                let expected_head = current_snapshot.head().unwrap().clone();
+                sys_executor
+                    .prepare(
+                        catalog.clone(),
+                        VectorMaintenancePreparationAction::PrepareGc {
+                            resource: resource.clone(),
+                            kind,
+                            expected_head: Box::new(expected_head),
+                        },
+                        fresh_control(),
                     )
-                    .unwrap(),
-                    VectorMaintenanceExecutionContext {
-                        identity: sys_executor.source.identity.clone(),
-                        source: sys_executor.source.clone(),
-                        executor: sys_executor.clone(),
-                    },
-                    fresh_control(),
-                )
-                .await
-                .unwrap();
-                assert!(matches!(
-                    outcome,
-                    VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)
-                ));
+                    .await
+                    .unwrap();
+                let budget = VectorMaintenanceDiscoveryBudget::new(
+                    CancellationToken::new(),
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                    NonZeroUsize::new(64).unwrap(),
+                );
+                let (jobs, _) = catalog
+                    .list_vector_maintenance_jobs(&identity, None, NonZeroU16::new(64).unwrap(), &budget)
+                    .await
+                    .unwrap()
+                    .into_parts();
+                for job in jobs
+                    .into_iter()
+                    .filter(|job| *job.job().state() == VectorMaintenanceJobState::Queued)
+                {
+                    let outcome = execute_vector_maintenance_job(
+                        catalog.as_ref().clone(),
+                        resource.clone(),
+                        *job.job().job_id(),
+                        VectorMaintenanceWorker::try_new(
+                            "sys-history-gc".into(),
+                            uuid::Uuid::new_v4(),
+                            sys_executor.source.identity.clone(),
+                        )
+                        .unwrap(),
+                        VectorMaintenanceExecutionContext {
+                            identity: sys_executor.source.identity.clone(),
+                            source: sys_executor.source.clone(),
+                            executor: sys_executor.clone(),
+                        },
+                        fresh_control(),
+                    )
+                    .await
+                    .unwrap();
+                    assert!(matches!(
+                        outcome,
+                        VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)
+                    ));
+                }
+                if sys_executor.source.gc_scan.lock().is_none() {
+                    assert!(pass > 0, "GC must traverse more than one object page");
+                    return;
+                }
             }
-        }
+            panic!("GC did not finish its bounded pages");
+        };
+        run_gc(VectorMaintenanceKind::HistoryGc).await;
 
         assert!(matches!(
             native
@@ -1040,12 +1230,22 @@ fn vector_system_maintenance_executes_active_dual_gate_history_gc() {
                 .await,
             Err(StorageError::ObjectNotFound(_, _))
         ));
-        assert!(
+        native
+            .get_object_info(identity.storage_bucket_id(), &retired_data, &StorageObjectOptions::default())
+            .await
+            .expect("history cleanup retires manifest roots before their data");
+        run_gc(VectorMaintenanceKind::OrphanGc).await;
+        assert!(matches!(
             native
-                .get_object_info(identity.storage_bucket_id(), &young_old_gen_manifest, &StorageObjectOptions::default(),)
-                .await
-                .is_ok(),
-            "versions younger than 3,600s must stay protected even outside the latest 16 versions"
-        );
+                .get_object_info(identity.storage_bucket_id(), &retired_data, &StorageObjectOptions::default())
+                .await,
+            Err(StorageError::ObjectNotFound(_, _))
+        ));
+        let second_page = list(Some(token)).await;
+        assert!(second_page.next_token.is_none());
+        assert_eq!(second_page.vectors.len(), 1);
+        let mut keys = [first_page.vectors[0].key.as_str(), second_page.vectors[0].key.as_str()];
+        keys.sort_unstable();
+        assert_eq!(keys, ["cursor-a", "cursor-b"]);
     });
 }

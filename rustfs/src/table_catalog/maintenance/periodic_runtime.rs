@@ -901,7 +901,10 @@ mod vector_runtime_tests {
     async fn vector_disabled_spawn_does_not_start_discovery() {
         let source = Source::new(vec![]);
         let runtime = spawn_vector_maintenance(
-            VectorMaintenanceRuntimeConfig::default(),
+            VectorMaintenanceRuntimeConfig {
+                enabled: false,
+                ..Default::default()
+            },
             ServerContextSlot::new(),
             TestCatalogObjectBackend::default(),
             VectorMaintenanceExecutionContext {

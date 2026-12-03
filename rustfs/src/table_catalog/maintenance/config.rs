@@ -195,7 +195,8 @@ impl VectorMaintenanceRuntimeConfig {
     pub(crate) fn validate(&self) -> TableCatalogStoreResult<()> {
         let account = &self.execution_account;
         if !account.is_empty()
-            && (!rustfs_policy::auth::is_access_key_valid(account)
+            && (account == rustfs_config::S3VECTORS_MAINTENANCE_SYSTEM_ACCOUNT
+                || !rustfs_policy::auth::is_access_key_valid(account)
                 || account.len() > 65_536
                 || account.chars().any(char::is_control)
                 || account.contains(['/', '\\'])
@@ -565,10 +566,23 @@ mod vector_tests {
         assert_eq!(config.control_concurrency.get(), 1);
         config.validate().unwrap();
 
+        let other_generation =
+            VectorMaintenanceExecutionIdentityV1::try_new(rustfs_config::S3VECTORS_MAINTENANCE_SYSTEM_ACCOUNT.into(), [1; 16])
+                .unwrap();
+        assert!(!other_generation.matches_configured_account(&config.execution_account));
+        let ordinary = VectorMaintenanceExecutionIdentityV1::try_new("maintenance-user".into(), [1; 16]).unwrap();
+        assert!(!ordinary.matches_configured_account(&config.execution_account));
+
         let disabled = config.clone().apply_env_overrides(Some("off"), None).unwrap();
         assert!(!disabled.enabled);
         assert!(disabled.execution_account.is_empty());
 
+        assert!(
+            config
+                .clone()
+                .apply_env_overrides(None, Some(rustfs_config::S3VECTORS_MAINTENANCE_SYSTEM_ACCOUNT))
+                .is_err()
+        );
         let custom = config.apply_env_overrides(Some("true"), Some("maintenance-user")).unwrap();
         assert!(custom.enabled);
         assert_eq!(custom.execution_account, "maintenance-user");
