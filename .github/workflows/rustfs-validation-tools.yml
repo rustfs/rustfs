@@ -218,6 +218,7 @@ jobs:
           path: |
             native-tools/ecstore-native-tests
             native-tools/ecstore-race-native-tests
+            native-tools/rustfs-race-native-tests
             native-tools/*.json
             native-tools/*.jsonl
             native-tools/*.stderr
