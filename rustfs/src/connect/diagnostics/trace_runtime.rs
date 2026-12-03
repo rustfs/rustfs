@@ -2846,6 +2846,7 @@ mod tests {
         use std::io::Read as _;
         let state = tempfile::tempdir().unwrap();
         std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        prepare_profile_test_provenance().await;
         let (request, key) = runtime_request(state.path());
         let state_root = state.path().to_path_buf();
         let stop = CancellationToken::new();
@@ -2865,11 +2866,10 @@ mod tests {
                 });
         });
         wait.await.unwrap();
-        let export = super::request_local_runtime_profile(state.path(), request.clone(), &CancellationToken::new())
-            .await
-            .unwrap();
+        let export = super::request_local_runtime_profile(state.path(), request.clone(), &CancellationToken::new()).await;
         stop.cancel();
         server.join().unwrap();
+        let export = export.expect("thread profile should succeed after fixture preparation");
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&export.archive_bytes)).unwrap();
         let result: serde_json::Value = serde_json::from_reader(zip.by_name("result.json").unwrap()).unwrap();
         assert_eq!(tokio::runtime::Handle::current().metrics().num_workers(), 1);
