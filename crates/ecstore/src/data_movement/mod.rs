@@ -369,6 +369,14 @@ fn data_movement_user_defined(object_info: &ObjectInfo) -> HashMap<String, Strin
     user_defined.remove(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM);
     user_defined.remove(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE);
     insert_data_movement_checksum(&mut user_defined, object_info);
+    rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX);
+    if let Some(logical_rev) = object_info.logical_body_revision() {
+        rustfs_utils::http::insert_str(
+            &mut user_defined,
+            crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+            logical_rev.to_string(),
+        );
+    }
     if !object_info.user_tags.is_empty() {
         user_defined.insert(AMZ_OBJECT_TAGGING.to_string(), (*object_info.user_tags).clone());
     }
@@ -995,6 +1003,24 @@ fn data_movement_publication_marker_valid(object_info: &ObjectInfo) -> bool {
     .is_ok()
 }
 
+fn data_movement_logical_body_revision_marker_presence(object_info: &ObjectInfo) -> Option<bool> {
+    let mut found: Option<uuid::Uuid> = None;
+    for (key, value) in object_info.user_defined.iter() {
+        if !is_data_movement_internal_metadata(key, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX) {
+            continue;
+        }
+        let parsed = uuid::Uuid::parse_str(value.trim()).ok().filter(|id| !id.is_nil())?;
+        if found.is_some_and(|existing| existing != parsed) {
+            return None;
+        }
+        found = Some(parsed);
+    }
+    if found.is_some() && object_info.data_dir.is_none_or(|dir| dir.is_nil()) {
+        return None;
+    }
+    Some(found.is_some())
+}
+
 fn is_data_movement_rewritten_metadata(object_info: &ObjectInfo, key: &str, normalize_compression_size: bool) -> bool {
     [
         SUFFIX_DATA_MOVED,
@@ -1006,6 +1032,7 @@ fn is_data_movement_rewritten_metadata(object_info: &ObjectInfo, key: &str, norm
         // Inline placement is local to each physical copy, like its data directory.
         rustfs_utils::http::SUFFIX_INLINE_DATA,
         crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX,
+        crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
     ]
     .iter()
     .any(|suffix| is_data_movement_internal_metadata(key, suffix))
@@ -1061,6 +1088,16 @@ pub(crate) fn is_equivalent_data_movement_metadata(
     {
         return false;
     }
+    let source_logical_rev_marker = data_movement_logical_body_revision_marker_presence(source);
+    let target_logical_rev_marker = data_movement_logical_body_revision_marker_presence(target);
+    if !is_compatible_data_movement_marker_presence(source_logical_rev_marker, target_logical_rev_marker) {
+        return false;
+    }
+    if (source_logical_rev_marker == Some(true) || target_logical_rev_marker == Some(true))
+        && source.logical_body_revision() != target.logical_body_revision()
+    {
+        return false;
+    }
 
     source
         .user_defined
@@ -1072,6 +1109,13 @@ pub(crate) fn is_equivalent_data_movement_metadata(
             .iter()
             .filter(|(key, _)| !is_data_movement_rewritten_metadata(target, key, normalize_compression_size))
             .all(|(key, value)| source.user_defined.get(key) == Some(value))
+}
+
+/// A listing can encounter either physical copy first. Migration verification
+/// itself remains directional so it still detects metadata lost on the target.
+pub(crate) fn equivalent_listed_object_versions(left: &ObjectInfo, right: &ObjectInfo) -> bool {
+    is_equivalent_data_movement_object_identity(left, right, true, true)
+        || is_equivalent_data_movement_object_identity(right, left, true, true)
 }
 
 pub(crate) fn is_equivalent_data_movement_object_identity(
@@ -5222,5 +5266,76 @@ mod tests {
             .expect("non-overwrite errors should not query target equivalence");
 
         assert!(!result);
+    }
+
+    #[test]
+    fn test_data_movement_preserves_logical_body_revision_across_hops_and_passes_equivalence() {
+        let d1 = Uuid::from_u128(0x1111);
+        let d2 = Uuid::from_u128(0x2222);
+        let d3 = Uuid::from_u128(0x3333);
+        let source = ObjectInfo {
+            bucket: "vec-bucket".to_string(),
+            name: "manifest.json".to_string(),
+            size: 64,
+            actual_size: 64,
+            etag: Some("etag-1".to_string()),
+            mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+            data_dir: Some(d1),
+            ..Default::default()
+        };
+        assert_eq!(source.logical_body_revision(), Some(d1));
+
+        let hop1 = ObjectInfo {
+            data_dir: Some(d2),
+            user_defined: Arc::new(data_movement_user_defined(&source)),
+            ..source.clone()
+        };
+        assert_eq!(hop1.logical_body_revision(), Some(d1));
+        assert!(is_equivalent_data_movement_object(&source, &hop1));
+
+        let hop2 = ObjectInfo {
+            data_dir: Some(d3),
+            user_defined: Arc::new(data_movement_user_defined(&hop1)),
+            ..hop1.clone()
+        };
+        assert_eq!(hop2.logical_body_revision(), Some(d1));
+        assert!(is_equivalent_data_movement_object(&hop1, &hop2));
+        assert!(is_equivalent_data_movement_object(&source, &hop2));
+
+        // Dropping the marker after the object has already been migrated must fail equivalence.
+        let dropped_marker = ObjectInfo {
+            data_dir: Some(d3),
+            user_defined: Arc::new(HashMap::new()),
+            ..hop1.clone()
+        };
+        assert!(!is_equivalent_data_movement_object(&hop1, &dropped_marker));
+
+        // Mismatched or malformed logical body revision markers must fail equivalence.
+        let mut wrong_meta = data_movement_user_defined(&source);
+        rustfs_utils::http::metadata_compat::remove_str(&mut wrong_meta, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX);
+        rustfs_utils::http::insert_str(
+            &mut wrong_meta,
+            crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+            Uuid::from_u128(0x9999).to_string(),
+        );
+        let wrong_rev = ObjectInfo {
+            data_dir: Some(d2),
+            user_defined: Arc::new(wrong_meta),
+            ..source.clone()
+        };
+        assert!(!is_equivalent_data_movement_object(&source, &wrong_rev));
+
+        let mut malformed_meta = HashMap::new();
+        rustfs_utils::http::insert_str(
+            &mut malformed_meta,
+            crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+            "not-a-valid-uuid".to_string(),
+        );
+        let malformed = ObjectInfo {
+            data_dir: Some(d2),
+            user_defined: Arc::new(malformed_meta),
+            ..source.clone()
+        };
+        assert!(!is_equivalent_data_movement_object(&source, &malformed));
     }
 }

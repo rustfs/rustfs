@@ -1,0 +1,20 @@
+[package]
+name = "metrics"
+version = "0.24.6"
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "RustFS compatibility facade for dependencies requiring metrics 0.24"
+
+[dependencies]
+# Use a distinct extern name when rustdoc also links the facade as metrics.
+metrics_025 = { package = "metrics", version = "0.25.1" }
+
+[dev-dependencies]
+metrics-util = { workspace = true, features = ["debugging"] }
+toml = "1.2.3"
+
+[lints]
+workspace = true

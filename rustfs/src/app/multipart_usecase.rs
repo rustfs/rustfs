@@ -38,10 +38,7 @@ use super::storage_api::multipart_usecase::contract::multipart::{
 use super::storage_api::multipart_usecase::contract::object::ObjectIO as _;
 use super::storage_api::multipart_usecase::contract::object::ObjectOperations as _;
 use super::storage_api::multipart_usecase::contract::range::HTTPRangeSpec;
-use super::storage_api::multipart_usecase::data_usage::{
-    quota_object_size, record_bucket_object_version_write_memory, record_bucket_object_write_memory,
-    record_bucket_object_write_unknown_previous_memory,
-};
+use super::storage_api::multipart_usecase::data_usage::quota_object_size;
 use super::storage_api::multipart_usecase::error::{StorageError, is_err_object_not_found, is_err_version_not_found};
 use super::storage_api::multipart_usecase::helper::{OperationHelper, run_owned_mutation};
 #[cfg(test)]

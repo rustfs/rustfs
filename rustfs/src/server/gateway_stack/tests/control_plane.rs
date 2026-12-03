@@ -1087,9 +1087,26 @@ async fn assert_typed_admin_gets_and_object_lambda_fallback(stack: &GatewayStack
     }
 }
 
-#[tokio::test]
+#[test]
 #[serial_test::serial]
-async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned_object_lambda() {
+fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned_object_lambda() {
+    let handle = std::thread::Builder::new()
+        .name("typed-admin-routes".to_string())
+        .stack_size(8 * rustfs_config::DEFAULT_THREAD_STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("typed admin test runtime");
+            runtime.block_on(typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned_object_lambda_case());
+        })
+        .expect("typed admin test thread");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned_object_lambda_case() {
     use rustfs_gateway_dialect_rustfs_admin::native::{extensions, ops as native_ops};
 
     let (_env, stack) = Box::pin(build_typed_admin_fixture()).await;

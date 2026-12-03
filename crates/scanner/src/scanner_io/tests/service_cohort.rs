@@ -48,6 +48,10 @@ async fn create_cohort_bucket_objects(store: &ECStore, bucket: &str, objects: us
         .make_bucket(bucket, &MakeBucketOptions::default())
         .await
         .expect("fixture bucket");
+    write_cohort_bucket_objects(store, bucket, objects).await;
+}
+
+async fn write_cohort_bucket_objects(store: &ECStore, bucket: &str, objects: usize) {
     for set in store.all_set_disks() {
         for index in 0..objects {
             let object = format!("object-{index:04}");
@@ -98,6 +102,7 @@ async fn run_cohort_cycle(
                 scan_mode: HealScanMode::Normal,
                 scan_scope: ScannerBucketScanScope::default(),
                 persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
                 observed_usage_candidate: None,
                 requires_full_scan: false,
                 service_cohort: Some(cohort),
@@ -195,8 +200,11 @@ async fn service_cohort_production_dispatch_services_waiters_across_sources_case
         "ongoing dirty/new bootstrap must not displace the original cohort"
     );
 
-    // Admission fairness is not completed coverage: the changed hot bucket
-    // produces a complete observation while its primary remains uncertified.
+    // Admission fairness is not completed coverage: once the hot bucket
+    // mutates under an active producer usage watch, cycle 5 produces a
+    // complete observation while its primary remains uncertified.
+    write_cohort_bucket_objects(&store, &hot, 1).await;
+    record_dirty_usage_bucket(&hot);
     let ctx = CancellationToken::new();
     let (result, usage) =
         run_cohort_cycle(&store, cohort, 5, ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default())).await;

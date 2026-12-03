@@ -25,6 +25,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const S3VECTORS_MAINTENANCE_SUB_SYS: &str = "s3vectors_maintenance";
 /// Existing ordinary IAM account selected to execute Vector maintenance.
 pub const S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT: &str = "execution_account";
+/// Environment variable enabling or disabling the external S3 Vectors HTTP service.
+///
+/// Defaults to `true`. Setting `0`, `false`, `off`, or `no` makes S3 Vectors
+/// requests fail closed with `503 ServiceUnavailableException` while keeping
+/// ordinary S3 traffic unaffected.
+pub const ENV_S3VECTORS_ENABLE: &str = "RUSTFS_S3VECTORS_ENABLE";
+/// Default enablement for the external S3 Vectors HTTP service.
+pub const DEFAULT_S3VECTORS_ENABLE: bool = true;
 
 /// Opt in to scanner checkpoint continuity across verified read-only restarts.
 /// Defaults to false. Enable only after all possible writers support receipt

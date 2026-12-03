@@ -797,6 +797,8 @@ fn get_drive_timeout_health_policy() -> TimeoutHealthPolicy {
 pub struct DiskHealthTracker {
     /// Atomic timestamp of last successful operation
     pub last_success: AtomicI64,
+    /// Monotonic count of operations that completed successfully on this handle
+    pub completed_ops: AtomicU64,
     /// Atomic timestamp of last operation start
     pub last_started: AtomicI64,
     /// Atomic disk status (OK or Faulty)
@@ -1239,6 +1241,7 @@ impl DiskHealthTracker {
 
         Self {
             last_success: AtomicI64::new(now_nanos),
+            completed_ops: AtomicU64::new(0),
             last_started: AtomicI64::new(now_nanos),
             status: AtomicU32::new(DISK_HEALTH_OK),
             waiting: AtomicU32::new(0),
@@ -1261,6 +1264,11 @@ impl DiskHealthTracker {
     /// Log a successful operation
     pub fn log_success(&self) {
         self.last_success.store(current_unix_nanos(), Ordering::Relaxed);
+        self.completed_ops.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn completed_ops(&self) -> u64 {
+        self.completed_ops.load(Ordering::Acquire)
     }
 
     pub fn record_capacity_probe(&self, total: u64, used: u64, free: u64) {
@@ -1398,6 +1406,22 @@ impl DiskHealthTracker {
         became_offline
     }
 
+    /// Record a foreground timeout failure only when no sibling operation on this drive
+    /// succeeded while the timed-out operation was in flight. Under heavy queue contention,
+    /// tail-latency timeouts occur while the drive is actively completing other operations;
+    /// marking such a drive `Suspect`/`Offline` cascades into synthetic write-quorum 503s.
+    pub fn mark_failure_unless_progressed(
+        &self,
+        endpoint: &Endpoint,
+        reason: &'static str,
+        completed_before: u64,
+    ) -> Option<bool> {
+        if self.completed_ops() > completed_before {
+            return None;
+        }
+        Some(self.mark_failure(endpoint, reason))
+    }
+
     #[allow(dead_code, reason = "asserted by this file's tests (backlog#1823)")]
     pub fn mark_offline(&self, endpoint: &Endpoint, reason: &'static str) -> bool {
         let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1430,6 +1454,7 @@ impl DiskHealthTracker {
         self.consecutive_successes.store(0, Ordering::Release);
         self.offline_since_unix_secs.store(0, Ordering::Release);
         self.waiting.store(0, Ordering::Release);
+        self.completed_ops.store(0, Ordering::Release);
         self.last_success.store(now_nanos, Ordering::Relaxed);
         self.last_started.store(now_nanos, Ordering::Relaxed);
         self.last_transition_unix_secs.store(now_secs, Ordering::Release);
@@ -1899,6 +1924,38 @@ impl LocalDiskWrapper {
         crate::disk::io_admission::acquire_wrapper_disk_io_permit(&self.io_admission)
             .await
             .map_err(DiskError::Io)
+    }
+
+    pub(crate) async fn advance_background_delete_discovery(
+        &self,
+        volume: String,
+        session: Option<super::local::DiscoverySession>,
+        limit: u32,
+        cancel: CancellationToken,
+    ) -> Result<(Vec<super::DeleteTransactionId>, Option<super::local::DiscoverySession>)> {
+        self.check_scanner_handle()?;
+        let retired = self.retirement_token();
+        // A queued bucket lease must not occupy the only background disk slot.
+        let lease = self.disk.lock_delete_discovery_bucket(&volume).await?;
+        let disk = Arc::clone(&self.disk);
+        super::with_background_disk_io(
+            cancel.clone(),
+            self.track_disk_health_with_op_timeout_action_and_mutation_with_io_permit(
+                "discover_delete_transactions",
+                |permit| async move {
+                    super::io_admission::spawn_blocking_with_disk_io_permit(permit, move || {
+                        let _lease = lease;
+                        disk.advance_background_delete_discovery(&volume, session, limit, &cancel, &retired)
+                    })
+                    .await
+                    .map_err(DiskError::other)?
+                },
+                Duration::ZERO,
+                TimeoutHealthAction::IgnoreFailure,
+                DiskMetricMutation::None,
+            ),
+        )
+        .await
     }
 
     pub fn get_object_path_if_local(&self, volume: &str, path: &str) -> crate::disk::error::Result<std::path::PathBuf> {
@@ -2780,6 +2837,7 @@ impl LocalDiskWrapper {
             .expect("test timeout lock")
             .map_or(timeout_duration, |injected| timeout_duration.min(injected));
         // Execute the operation with timeout
+        let completed_before = self.health.completed_ops();
         let result = tokio::time::timeout(timeout_duration, operation).await;
 
         match result {
@@ -2797,9 +2855,13 @@ impl LocalDiskWrapper {
             Err(_) => {
                 self.metrics.record_operation_latency(op, started.elapsed());
                 self.metrics.record_timeout_error();
-                // Timeout occurred, mark disk as potentially faulty.
+                // Timeout occurred; mark disk as potentially faulty only if no sibling I/O
+                // completed while this operation was waiting.
                 if timeout_health_action == TimeoutHealthAction::MarkFailure
-                    && self.health.mark_failure(&self.endpoint(), "operation_timeout")
+                    && self
+                        .health
+                        .mark_failure_unless_progressed(&self.endpoint(), "operation_timeout", completed_before)
+                        == Some(true)
                 {
                     self.spawn_recovery_monitor_if_needed();
                 }
@@ -6888,6 +6950,36 @@ mod tests {
 
         assert_eq!(result.expect_err("operation should time out"), DiskError::Timeout);
         assert_eq!(wrapper.runtime_state(), RuntimeDriveHealthState::Suspect);
+    }
+
+    #[test]
+    fn concurrent_progress_prevents_false_faulty_on_queue_timeout() {
+        let endpoint = Endpoint::try_from("/tmp/concurrent-progress-disk").expect("endpoint should parse");
+        let health = DiskHealthTracker::new();
+        let before = health.completed_ops();
+
+        // Sibling operation completes while a queued operation is waiting.
+        health.record_operation_success(&endpoint, "operation_success");
+        assert!(health.completed_ops() > before);
+
+        // Timed-out straggler from the earlier batch must not degrade or fault the active drive.
+        assert_eq!(health.mark_failure_unless_progressed(&endpoint, "operation_timeout", before), None);
+        assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Online);
+        assert!(!health.is_faulty());
+
+        // When no sibling operation completes after `stalled_before`, timeouts degrade normally.
+        let stalled_before = health.completed_ops();
+        assert_eq!(
+            health.mark_failure_unless_progressed(&endpoint, "operation_timeout", stalled_before),
+            Some(false)
+        );
+        assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Suspect);
+        assert_eq!(
+            health.mark_failure_unless_progressed(&endpoint, "operation_timeout", stalled_before),
+            Some(true)
+        );
+        assert_eq!(health.runtime_state(), RuntimeDriveHealthState::Offline);
+        assert!(health.is_faulty());
     }
 
     #[test]

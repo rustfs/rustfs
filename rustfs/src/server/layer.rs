@@ -2975,6 +2975,37 @@ pub(in crate::server) mod tests {
                     .call(
                         Request::builder()
                             .method(Method::GET)
+                            .uri(MINIO_HEALTH_CLUSTER_READ_PATH)
+                            .body(Full::<Bytes>::from(Bytes::new()))
+                            .expect("cluster read request"),
+                    )
+                    .await
+                    .expect("cluster read response");
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let body = BodyExt::collect(response.into_body())
+                    .await
+                    .expect("cluster read body")
+                    .to_bytes();
+                let payload: serde_json::Value = serde_json::from_slice(&body).expect("cluster read JSON");
+                assert_eq!(payload["ready"], false);
+                assert_eq!(payload["degradedReasons"], serde_json::json!(["object_read_stalled"]));
+
+                let response = service
+                    .call(
+                        Request::builder()
+                            .method(Method::GET)
+                            .uri(MINIO_HEALTH_CLUSTER_PATH)
+                            .body(Full::<Bytes>::from(Bytes::new()))
+                            .expect("cluster write request"),
+                    )
+                    .await
+                    .expect("cluster write response");
+                assert_eq!(response.status(), StatusCode::OK);
+
+                let response = service
+                    .call(
+                        Request::builder()
+                            .method(Method::GET)
                             .uri(HEALTH_COMPAT_LIVE_PATH)
                             .body(Full::<Bytes>::from(Bytes::new()))
                             .expect("liveness request"),

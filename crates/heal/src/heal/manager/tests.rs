@@ -2176,6 +2176,10 @@ fn only_typed_mrf_result_can_pause_unverified_legacy() {
             Err(Error::TaskExecutionFailed {
                 message: "Missing exact storage proof for durable MRF repair display only".to_owned(),
             }),
+            Err(Error::MrfStorageProofUnavailable {
+                target: "file not found".to_owned(),
+                reason: "storage receipt did not verify the requested identity and disposition",
+            }),
             Err(Error::TaskCancelled),
             Err(Error::TaskTimeout),
         ] {

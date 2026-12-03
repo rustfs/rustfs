@@ -174,6 +174,20 @@ pub(super) fn encode(config: &Config) -> Result<Value> {
     }))
 }
 
+pub(super) fn is_default(config: &Config) -> bool {
+    let Some(targets) = config.0.get(S3VECTORS_MAINTENANCE_SUB_SYS) else {
+        return true;
+    };
+    if targets.len() != 1 || !targets.contains_key(DEFAULT_DELIMITER) {
+        return false;
+    }
+    let Ok(normalized) = normalize(&targets[DEFAULT_DELIMITER]) else {
+        return false;
+    };
+    normalized.get(ENABLE_KEY) == DEFAULT_KVS.get(ENABLE_KEY)
+        && normalized.get(S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT) == DEFAULT_KVS.get(S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT)
+}
+
 pub(super) fn equivalent(lhs: &Config, rhs: &Config) -> bool {
     matches!((encode(lhs), encode(rhs)), (Ok(lhs), Ok(rhs)) if lhs == rhs)
 }

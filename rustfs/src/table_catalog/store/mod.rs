@@ -2526,7 +2526,7 @@ where
     async fn object_metadata(&self, bucket: &str, object: &str) -> TableCatalogStoreResult<Option<TableCatalogObjectMetadata>> {
         match self.store.get_object_info(bucket, object, &ObjectOptions::default()).await {
             Ok(info) => Ok(Some(TableCatalogObjectMetadata {
-                body_revision: info.data_dir.filter(|id| !id.is_nil()),
+                body_revision: info.logical_body_revision(),
                 etag: info.etag,
                 mod_time: info.mod_time,
                 size: u64::try_from(info.size.max(0)).unwrap_or(u64::MAX),
@@ -2554,7 +2554,7 @@ where
             .await
         {
             Ok(info) => Ok(Some(TableCatalogObjectMetadata {
-                body_revision: info.data_dir.filter(|id| !id.is_nil()),
+                body_revision: info.logical_body_revision(),
                 etag: info.etag,
                 mod_time: info.mod_time,
                 size: u64::try_from(info.size.max(0)).unwrap_or(u64::MAX),
@@ -2985,7 +2985,7 @@ where
                 )));
             }
         }
-        let body_revision = reader.object_info.data_dir.filter(|id| !id.is_nil());
+        let body_revision = reader.object_info.logical_body_revision();
         let etag = reader.object_info.etag.clone();
         let mod_time = reader.object_info.mod_time;
         let mut data = Vec::new();
