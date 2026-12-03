@@ -277,6 +277,10 @@ fn native_output(output: PutObjectWriteOutput) -> S3Result<Resp<dto::PutObject>>
     )?;
     preserve_opaque_header(&mut headers, rustfs_utils::http::AMZ_EXPIRATION, output.expiration.as_deref());
     let dto = dto::PutObjectOutput {
+        checksum_type: ChecksumAlgorithm::ALL
+            .iter()
+            .any(|algorithm| headers.contains_key(algorithm.header_name()))
+            .then_some(dto::ChecksumType::FULL_OBJECT),
         e_tag: crate::app::dto_values::stored_etag(
             output
                 .e_tag

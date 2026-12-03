@@ -743,17 +743,17 @@ where
             continue;
         }
         let ct = rustfs_rio::ChecksumType::from_string(key.as_str());
+        let Some(header_name) = ct.key() else { continue };
+        if !is_multipart && !checksum.is_empty() && c.checksum_type.is_none() {
+            c.checksum_type = Some("FULL_OBJECT".to_owned());
+        }
         match ct.base() {
             rustfs_rio::ChecksumType::CRC32 => c.crc32 = Some(checksum),
             rustfs_rio::ChecksumType::CRC32C => c.crc32c = Some(checksum),
             rustfs_rio::ChecksumType::SHA1 => c.sha1 = Some(checksum),
             rustfs_rio::ChecksumType::SHA256 => c.sha256 = Some(checksum),
             rustfs_rio::ChecksumType::CRC64_NVME => c.crc64nvme = Some(checksum),
-            _ => {
-                if let Some(name) = ct.key() {
-                    c.extra.push((name, checksum));
-                }
-            }
+            _ => c.extra.push((header_name, checksum)),
         }
     }
     if is_multipart && c.checksum_type.is_none() {
@@ -1561,6 +1561,28 @@ mod tests {
         // Empty input yields an all-default result.
         let c = classify_response_checksums(Vec::<(String, String)>::new(), false);
         assert!(c.crc32.is_none() && c.extra.is_empty() && c.checksum_type.is_none());
+    }
+
+    #[test]
+    fn checksum_scope_of_stored_single_part_reads() {
+        for (algorithm, digest, scope) in [
+            ("CRC32C", "yZRlqg==", Some("FULL_OBJECT")),
+            ("SHA512", "c2hhNTEy", Some("FULL_OBJECT")),
+            ("CRC32C", "", None),
+            ("unknown-algorithm", "value", None),
+        ] {
+            let stored = classify_response_checksums([(algorithm.to_owned(), digest.to_owned())], false);
+            assert_eq!(stored.checksum_type.as_deref(), scope, "{algorithm} {digest}");
+        }
+        for (pairs, multipart, expected) in [
+            ([(AMZ_CHECKSUM_TYPE, "FULL_OBJECT"), ("CRC32C", "yZRlqg==")], true, "FULL_OBJECT"),
+            ([("CRC32C", "yZRlqg==-2"), (AMZ_CHECKSUM_TYPE, "COMPOSITE")], true, "COMPOSITE"),
+            ([(AMZ_CHECKSUM_TYPE, "LEGACY"), ("CRC32C", "yZRlqg==")], false, "LEGACY"),
+            ([("CRC32C", "yZRlqg=="), (AMZ_CHECKSUM_TYPE, "LEGACY")], false, "LEGACY"),
+        ] {
+            let stored = classify_response_checksums(pairs.map(|(key, value)| (key.to_owned(), value.to_owned())), multipart);
+            assert_eq!(stored.checksum_type.as_deref(), Some(expected));
+        }
     }
 
     #[test]
