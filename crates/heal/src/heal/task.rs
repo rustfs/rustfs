@@ -424,6 +424,7 @@ pub struct HealResultWindow {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BucketHealPass {
+    Pending,
     Running,
     RescanRequested,
     Closed,
@@ -518,7 +519,7 @@ impl HealTask {
     pub fn from_request(request: HealRequest, storage: Arc<dyn HealStorageAPI>) -> Self {
         let bucket_heal_pass = (request.source == HealRequestSource::Admin
             && matches!(&request.heal_type, HealType::Bucket { .. }))
-        .then(|| Arc::new(Mutex::new(BucketHealPass::Running)));
+        .then(|| Arc::new(Mutex::new(BucketHealPass::Pending)));
         Self {
             id: request.id,
             heal_type: request.heal_type,

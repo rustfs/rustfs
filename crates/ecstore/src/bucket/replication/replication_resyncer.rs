@@ -2431,8 +2431,6 @@ pub(crate) enum DeleteReplicationAttempt {
     /// target failure is recorded in the persisted state for the scanner, and
     /// a force delete or delete-marker purge journals its own intent.
     Unfinished,
-    /// The per-object replication lock could not be taken before contacting any target.
-    LockDeferred,
     /// A source-side lock or read kept the attempt from running, or from
     /// persisting its result. Nothing durable records that, so the caller must
     /// keep the delete for a later attempt.
@@ -2449,12 +2447,13 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
     dobj: DeletedObjectReplicationInfo,
     storage: Arc<S>,
 ) -> bool {
-    replicate_delete_attempt(&dobj, storage).await == DeleteReplicationAttempt::Completed
+    replicate_delete_attempt(&dobj, storage, false).await == DeleteReplicationAttempt::Completed
 }
 
 pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
     dobj: &DeletedObjectReplicationInfo,
     storage: Arc<S>,
+    mut retry_lock: bool,
 ) -> DeleteReplicationAttempt {
     if dobj.delete_object.force_delete {
         return DeleteReplicationAttempt::from_finished(replicate_force_delete_to_targets(dobj, storage).await);
@@ -2467,13 +2466,29 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
         dobj.delete_object.version_id
     };
 
+    let notify_untracked = || {
+        send_local_event(EventArgs {
+            bucket_incarnation_id: dobj.notification_bucket_incarnation,
+            event_name: EventName::ObjectReplicationNotTracked.to_string(),
+            bucket_name: bucket.clone(),
+            object: ObjectInfo {
+                bucket: bucket.clone(),
+                name: dobj.delete_object.object_name.clone(),
+                version_id,
+                delete_marker: dobj.delete_object.delete_marker,
+                ..Default::default()
+            },
+            user_agent: "Internal: [Replication]".to_string(),
+            ..Default::default()
+        });
+    };
+
     let dsc = match parse_replicate_decision(
         &bucket,
-        &dobj
-            .delete_object
+        dobj.delete_object
             .replication_state
             .as_ref()
-            .map(|v| v.replicate_decision_str.clone())
+            .map(|v| v.replicate_decision_str.as_str())
             .unwrap_or_default(),
     ) {
         Ok(dsc) => dsc,
@@ -2488,20 +2503,7 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
                 reason = "replicate_decision_parse_failed",
                 "Failed to parse replicate decision"
             );
-            send_local_event(EventArgs {
-                bucket_incarnation_id: dobj.notification_bucket_incarnation,
-                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                bucket_name: bucket.clone(),
-                object: ObjectInfo {
-                    bucket: bucket.clone(),
-                    name: dobj.delete_object.object_name.clone(),
-                    version_id,
-                    delete_marker: dobj.delete_object.delete_marker,
-                    ..Default::default()
-                },
-                user_agent: "Internal: [Replication]".to_string(),
-                ..Default::default()
-            });
+            notify_untracked();
             return DeleteReplicationAttempt::Unfinished;
         }
     };
@@ -2513,144 +2515,102 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
         return DeleteReplicationAttempt::Completed;
     }
 
-    if dobj.delete_object.delete_marker
-        && let Some(delete_marker_version_id) = dobj.delete_object.delete_marker_version_id
-    {
-        let source_marker_state =
-            read_source_delete_marker(&*storage, &bucket, &dobj.delete_object.object_name, delete_marker_version_id).await;
+    let replication_lock_key = format!("/[replicate]/{}", dobj.delete_object.object_name);
+    let mut lock_timeout = ReplicationLockTiming::acquire_timeout();
+    let _lock_guard = loop {
+        if dobj.delete_object.delete_marker
+            && let Some(delete_marker_version_id) = dobj.delete_object.delete_marker_version_id
+        {
+            let source_marker_state =
+                read_source_delete_marker(&*storage, &bucket, &dobj.delete_object.object_name, delete_marker_version_id).await;
 
-        match source_marker_state {
-            Ok(info) if info.delete_marker && info.version_id == Some(delete_marker_version_id) => {}
-            Ok(_) => {
-                debug!(
-                    event = EVENT_REPLICATION_DELETE_SKIPPED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    bucket,
-                    object = dobj.delete_object.object_name,
-                    version_id = %delete_marker_version_id,
-                    reason = "source_not_delete_marker",
-                    "Skipping stale delete-marker replication"
-                );
-                return DeleteReplicationAttempt::Completed;
+            match source_marker_state {
+                Ok(info) if info.delete_marker && info.version_id == Some(delete_marker_version_id) => {}
+                Ok(_) => {
+                    debug!(
+                        event = EVENT_REPLICATION_DELETE_SKIPPED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                        bucket,
+                        object = dobj.delete_object.object_name,
+                        version_id = %delete_marker_version_id,
+                        reason = "source_not_delete_marker",
+                        "Skipping stale delete-marker replication"
+                    );
+                    return DeleteReplicationAttempt::Completed;
+                }
+                Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {
+                    debug!(
+                        event = EVENT_REPLICATION_DELETE_SKIPPED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                        bucket,
+                        object = dobj.delete_object.object_name,
+                        version_id = %delete_marker_version_id,
+                        reason = "source_version_missing",
+                        "Skipping stale delete-marker replication"
+                    );
+                    // The marker is gone at the source, but a replica of it may
+                    // already exist on the targets (a live race, or an MRF
+                    // purge-intent replay landing here on purpose). Purge instead
+                    // of just skipping; the result decides whether an MRF replay
+                    // may acknowledge the entry.
+                    return DeleteReplicationAttempt::from_finished(purge_stale_delete_marker_targets(&bucket, dobj, &dsc).await);
+                }
+                Err(err) => {
+                    // A transient source error (lock timeout, IO error) must not
+                    // fall through to the marker-creation send below: that DELETE
+                    // omits the versionId, so every such retry lets a generic S3
+                    // target mint one more delete marker (rustfs#6823). Fail the
+                    // entry without touching the target; the MRF replay / heal
+                    // scanner retries once the source is readable again.
+                    warn!(
+                        event = EVENT_REPLICATION_DELETE_SKIPPED,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                        bucket,
+                        object = dobj.delete_object.object_name,
+                        version_id = %delete_marker_version_id,
+                        error = %err,
+                        reason = "source_state_verification_failed",
+                        "Failed to verify source delete-marker state before replication"
+                    );
+                    notify_untracked();
+                    return DeleteReplicationAttempt::SourceDeferred;
+                }
             }
-            Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {
-                debug!(
-                    event = EVENT_REPLICATION_DELETE_SKIPPED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    bucket,
-                    object = dobj.delete_object.object_name,
-                    version_id = %delete_marker_version_id,
-                    reason = "source_version_missing",
-                    "Skipping stale delete-marker replication"
-                );
-                // The marker is gone at the source, but a replica of it may
-                // already exist on the targets (a live race, or an MRF
-                // purge-intent replay landing here on purpose). Purge instead
-                // of just skipping; the result decides whether an MRF replay
-                // may acknowledge the entry.
-                return DeleteReplicationAttempt::from_finished(purge_stale_delete_marker_targets(&bucket, dobj).await);
+        }
+
+        let acquired = match storage.new_ns_lock(&bucket, &replication_lock_key).await {
+            Ok(lock) => lock
+                .get_write_lock(lock_timeout)
+                .await
+                .map_err(|error| (Error::from(error), "write_lock_unavailable")),
+            Err(error) => Err((error, "ns_lock_unavailable")),
+        };
+        match acquired {
+            Ok(guard) => break guard,
+            Err(_) if std::mem::take(&mut retry_lock) => {
+                // Revalidate the marker before the retry. It may disappear while
+                // another operation holds the lock. Keep the second lock wait
+                // short so a busy key cannot occupy a worker for two full waits.
+                lock_timeout = lock_timeout.min(TokioDuration::from_millis(500));
+                tokio::time::sleep(TokioDuration::from_millis(250)).await;
             }
-            Err(err) => {
-                // A transient source error (lock timeout, IO error) must not
-                // fall through to the marker-creation send below: that DELETE
-                // omits the versionId, so every such retry lets a generic S3
-                // target mint one more delete marker (rustfs#6823). Fail the
-                // entry without touching the target; the MRF replay / heal
-                // scanner retries once the source is readable again.
+            Err((error, reason)) => {
                 warn!(
                     event = EVENT_REPLICATION_DELETE_SKIPPED,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                    bucket,
-                    object = dobj.delete_object.object_name,
-                    version_id = %delete_marker_version_id,
-                    error = %err,
-                    reason = "source_state_verification_failed",
-                    "Failed to verify source delete-marker state before replication"
+                    bucket = %bucket,
+                    object = %dobj.delete_object.object_name,
+                    error = %error,
+                    reason,
+                    "Skipping replication delete"
                 );
-                send_local_event(EventArgs {
-                    bucket_incarnation_id: dobj.notification_bucket_incarnation,
-                    event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                    bucket_name: bucket.clone(),
-                    object: ObjectInfo {
-                        bucket: bucket.clone(),
-                        name: dobj.delete_object.object_name.clone(),
-                        version_id,
-                        delete_marker: dobj.delete_object.delete_marker,
-                        ..Default::default()
-                    },
-                    user_agent: "Internal: [Replication]".to_string(),
-                    ..Default::default()
-                });
+                notify_untracked();
                 return DeleteReplicationAttempt::SourceDeferred;
             }
-        }
-    }
-
-    let ns_lock = match storage
-        .new_ns_lock(&bucket, format!("/[replicate]/{}", dobj.delete_object.object_name).as_str())
-        .await
-    {
-        Ok(ns_lock) => ns_lock,
-        Err(e) => {
-            warn!(
-                event = EVENT_REPLICATION_DELETE_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                object = %dobj.delete_object.object_name,
-                error = %e,
-                reason = "ns_lock_unavailable",
-                "Skipping replication delete"
-            );
-            send_local_event(EventArgs {
-                bucket_incarnation_id: dobj.notification_bucket_incarnation,
-                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                bucket_name: bucket.clone(),
-                object: ObjectInfo {
-                    bucket: bucket.clone(),
-                    name: dobj.delete_object.object_name.clone(),
-                    version_id,
-                    delete_marker: dobj.delete_object.delete_marker,
-                    ..Default::default()
-                },
-                user_agent: "Internal: [Replication]".to_string(),
-                ..Default::default()
-            });
-            return DeleteReplicationAttempt::LockDeferred;
-        }
-    };
-
-    let _lock_guard = match ns_lock.get_write_lock(ReplicationLockTiming::acquire_timeout()).await {
-        Ok(lock_guard) => lock_guard,
-        Err(e) => {
-            warn!(
-                event = EVENT_REPLICATION_DELETE_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket = %bucket,
-                object = %dobj.delete_object.object_name,
-                error = %e,
-                reason = "write_lock_unavailable",
-                "Skipping replication delete"
-            );
-            send_local_event(EventArgs {
-                bucket_incarnation_id: dobj.notification_bucket_incarnation,
-                event_name: EventName::ObjectReplicationNotTracked.to_string(),
-                bucket_name: bucket.clone(),
-                object: ObjectInfo {
-                    bucket: bucket.clone(),
-                    name: dobj.delete_object.object_name.clone(),
-                    version_id,
-                    delete_marker: dobj.delete_object.delete_marker,
-                    ..Default::default()
-                },
-                user_agent: "Internal: [Replication]".to_string(),
-                ..Default::default()
-            });
-            return DeleteReplicationAttempt::LockDeferred;
         }
     };
 
@@ -3163,41 +3123,19 @@ async fn enqueue_delete_marker_purge_mrf(dobj: &DeletedObjectReplicationInfo, fa
 /// callers run on replication workers where a down target would pin a worker
 /// for the whole window, so they attempt once and lean on the durable intent
 /// entry instead.
-async fn purge_stale_delete_marker_targets(bucket: &str, dobj: &DeletedObjectReplicationInfo) -> bool {
-    let decision_str = dobj
-        .delete_object
-        .replication_state
-        .as_ref()
-        .map(|state| state.replicate_decision_str.clone())
-        .unwrap_or_default();
-    let dsc = match parse_replicate_decision(bucket, &decision_str) {
-        Ok(dsc) => dsc,
-        Err(error) => {
-            warn!(
-                event = EVENT_DELETE_MARKER_PURGE_FAILED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
-                bucket,
-                object = dobj.delete_object.object_name,
-                error = %error,
-                reason = "replicate_decision_parse_failed",
-                "Delete-marker purge attempt failed"
-            );
-            return false;
-        }
-    };
+async fn purge_stale_delete_marker_targets(bucket: &str, dobj: &DeletedObjectReplicationInfo, dsc: &ReplicateDecision) -> bool {
     let rounds = if dobj.op_type == ReplicationType::Heal {
         DELETE_MARKER_PURGE_WATCH_ROUNDS
     } else {
         1
     };
-    let mut failed_arns = replicate_delete_marker_purge_to_targets(bucket, dobj, &dsc, None).await;
+    let mut failed_arns = replicate_delete_marker_purge_to_targets(bucket, dobj, dsc, None).await;
     for _ in 1..rounds {
         if failed_arns.is_empty() {
             break;
         }
         tokio::time::sleep(DELETE_MARKER_PURGE_WATCH_INTERVAL).await;
-        failed_arns = replicate_delete_marker_purge_to_targets(bucket, dobj, &dsc, Some(&failed_arns)).await;
+        failed_arns = replicate_delete_marker_purge_to_targets(bucket, dobj, dsc, Some(&failed_arns)).await;
     }
     if failed_arns.is_empty() {
         return true;

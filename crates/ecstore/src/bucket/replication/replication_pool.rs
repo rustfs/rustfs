@@ -2577,14 +2577,7 @@ async fn process_replication_operation<S: ReplicationStorage>(
             // still held (a bulk delete keeps its key locks until the whole
             // batch commits) must not cost the replication: journal it for
             // the next MRF replay.
-            let mut outcome = replicate_delete_attempt(&del_info, storage.clone()).await;
-            if outcome == DeleteReplicationAttempt::LockDeferred {
-                // Give a competing operation one chance to release the lock.
-                // A retry here cannot repeat a remote delete from this attempt.
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                outcome = replicate_delete_attempt(&del_info, storage).await;
-            }
-            if matches!(outcome, DeleteReplicationAttempt::LockDeferred | DeleteReplicationAttempt::SourceDeferred) {
+            if replicate_delete_attempt(&del_info, storage, true).await == DeleteReplicationAttempt::SourceDeferred {
                 queue_mrf_save_entry(mrf_save_tx, del_info.to_mrf_entry(), "delete_source_deferred").await;
             }
         }
@@ -4593,6 +4586,10 @@ mod tests {
 
     #[tokio::test]
     async fn delete_worker_retries_the_replication_lock_once_before_journaling() {
+        use super::super::replication_event_sink::test_recorder;
+        use rustfs_s3_types::EventName;
+
+        test_recorder::install();
         let arn = "arn:test";
         for (failed_locks, expect_mrf) in [(1, false), (3, true)] {
             let shared = empty_resync_shared_state();
@@ -4600,11 +4597,19 @@ mod tests {
             *shared.delete_error.lock().expect("delete error lock should not be poisoned") =
                 EcstoreError::ObjectNotFound("source".to_string(), "purged".to_string());
             let version_id = Uuid::new_v4();
-            let delete = purged_on_target_delete(arn, version_id, VersionPurgeStatusType::Complete);
+            let mut delete = purged_on_target_delete(arn, version_id, VersionPurgeStatusType::Complete);
+            let bucket = format!("delete-lock-retry-{failed_locks}");
+            delete.bucket.clone_from(&bucket);
             let journaled = run_delete_worker_and_collect_mrf(delete, shared.clone()).await;
 
             assert_eq!(journaled.len(), usize::from(expect_mrf));
             assert_eq!(shared.replication_lock_failures.load(Ordering::SeqCst), failed_locks.saturating_sub(2));
+            let events = test_recorder::recorded_for_bucket(&bucket);
+            let not_tracked_name = EventName::ObjectReplicationNotTracked.to_string();
+            let not_tracked = events
+                .iter()
+                .filter(|event| event.event_name == not_tracked_name && event.version_id == Some(version_id));
+            assert_eq!(not_tracked.count(), usize::from(expect_mrf));
             if let Some(entry) = journaled.first() {
                 assert_eq!(entry.version_id, Some(version_id));
                 assert_eq!(entry.target_arns, [arn]);

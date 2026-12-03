@@ -69,7 +69,7 @@ pub enum SnapshotError {
     Read(#[source] std::io::Error),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Manifest {
     owner: Uuid,
     sequence: u64,
@@ -163,7 +163,10 @@ impl CommittedSnapshot {
     }
 
     fn decode(slot: usize, manifest: &[u8], payload: Vec<u8>, limit: usize) -> Result<Self, SnapshotError> {
-        let manifest = Manifest::decode(manifest, limit)?;
+        Self::from_manifest(slot, Manifest::decode(manifest, limit)?, payload)
+    }
+
+    fn from_manifest(slot: usize, manifest: Manifest, payload: Vec<u8>) -> Result<Self, SnapshotError> {
         let checksum: [u8; 32] = Sha256::digest(&payload).into();
         if payload.len() != manifest.payload_len || checksum != manifest.payload_digest {
             return Err(SnapshotError::Corrupt);
@@ -271,22 +274,23 @@ async fn read_committed_with_stats(
                     return Ok(None);
                 };
                 let header = Manifest::decode(&manifest, limit)?;
+                // A verified replica already supplies the exact payload named by
+                // this manifest. Still inspect every manifest for newer commits,
+                // conflicting histories and unsupported formats.
+                if identities.get(&header.sequence) == Some(&header) {
+                    return Ok(None);
+                }
                 let payload = read_bounded_with_stats(disk, payload_path, header.payload_len, stats.as_deref_mut())
                     .await?
                     .ok_or(SnapshotError::Corrupt)?;
-                CommittedSnapshot::decode(slot, &manifest, payload, limit).map(Some)
+                CommittedSnapshot::from_manifest(slot, header, payload).map(Some)
             }
             .await;
             match candidate {
                 Ok(Some(candidate)) => {
-                    let identity = (
-                        candidate.manifest.owner,
-                        candidate.manifest.payload_len,
-                        candidate.manifest.payload_digest,
-                    );
                     if identities
-                        .insert(candidate.manifest.sequence, identity)
-                        .is_some_and(|previous| previous != identity)
+                        .insert(candidate.manifest.sequence, candidate.manifest)
+                        .is_some_and(|previous| previous != candidate.manifest)
                     {
                         return Err(SnapshotError::Conflict);
                     }
@@ -1061,6 +1065,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_manifest_requires_a_verified_payload_and_cannot_hide_future_format() {
+        let root = TempDir::new().expect("test directory");
+        let first = disk(&root, "first").await;
+        let second = disk(&root, "second").await;
+        let owner = Uuid::new_v4();
+        let bytes = payload("object");
+        let mut corrupt = bytes.clone();
+        corrupt[0] ^= 1;
+        install(&first, PAYLOAD_PATHS[0], &corrupt).await;
+        install(&first, MANIFEST_PATHS[0], &manifest(owner, 2, &bytes)).await;
+        commit(&second, 1, owner, 2, &bytes).await;
+
+        let recovered = read_committed(&[first.clone(), second.clone()], 4096)
+            .await
+            .expect("one failed payload must leave the other replica eligible")
+            .expect("healthy replica supplies the commit");
+        assert_eq!(recovered.slot(), 1);
+        assert_eq!(recovered.payload(), bytes);
+
+        let mut future = manifest(owner, 3, &bytes);
+        future[8] = VERSION + 1;
+        install(&first, MANIFEST_PATHS[1], &future).await;
+        assert!(matches!(read_committed(&[second, first], 4096).await, Err(SnapshotError::Unsupported)));
+    }
+
+    #[tokio::test]
     async fn newer_slot_does_not_hide_a_conflicting_commit_history() {
         let root = TempDir::new().expect("test directory");
         let first = disk(&root, "first").await;
@@ -1567,8 +1597,8 @@ mod tests {
         let (decoded, truncated) = decode_journal(recovered.payload());
         assert_eq!(truncated, 0);
         assert_eq!(decoded.len(), records);
-        assert_eq!(stats.file_reads, 4, "two manifest and two payload files should be read");
-        assert_eq!(stats.bytes_read, (MANIFEST_LEN * 2) + (bytes.len() * 2));
+        assert_eq!(stats.file_reads, 3, "read both manifests and verify the shared payload once");
+        assert_eq!(stats.bytes_read, (MANIFEST_LEN * 2) + bytes.len());
         assert_eq!(stats.peak_file_bytes, bytes.len().max(MANIFEST_LEN));
     }
 
@@ -1785,8 +1815,8 @@ mod tests {
 
         assert_eq!(recovered.sequence(), 1);
         assert_eq!(recovered.payload(), old.as_slice());
-        assert_eq!(stats.file_reads, 5);
-        assert_eq!(stats.bytes_read, (MANIFEST_LEN * 2) + (old.len() * 2) + damaged_manifest.len());
+        assert_eq!(stats.file_reads, 4);
+        assert_eq!(stats.bytes_read, (MANIFEST_LEN * 2) + old.len() + damaged_manifest.len());
         assert_eq!(stats.peak_file_bytes, old.len().max(next.len()).max(MANIFEST_LEN));
     }
 

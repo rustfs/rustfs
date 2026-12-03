@@ -150,7 +150,9 @@ impl HealTask {
         if *pass == super::BucketHealPass::Closed || self.cancel_token.is_cancelled() {
             return false;
         }
-        *pass = super::BucketHealPass::RescanRequested;
+        if *pass == super::BucketHealPass::Running {
+            *pass = super::BucketHealPass::RescanRequested;
+        }
         true
     }
 
@@ -159,10 +161,11 @@ impl HealTask {
             return self.heal_bucket(bucket).await;
         };
         loop {
+            *bucket_heal_pass.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = super::BucketHealPass::Running;
             let result = self.heal_bucket(bucket).await;
             let mut pass = bucket_heal_pass.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if result.is_ok() && *pass == super::BucketHealPass::RescanRequested {
-                *pass = super::BucketHealPass::Running;
+                *pass = super::BucketHealPass::Pending;
             } else {
                 // Admit a follow-up under the same lock that closes the last pass.
                 // A merged request must never race a successful terminal result.

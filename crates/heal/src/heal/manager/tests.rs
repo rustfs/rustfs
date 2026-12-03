@@ -1218,7 +1218,7 @@ impl HealStorageAPI for MockStorage {
         continuation_token: Option<&str>,
         _include_lifecycle_object_info: bool,
     ) -> Result<(Vec<crate::heal::storage::HealListItem>, Option<String>, bool)> {
-        if bucket == "admin-bucket-rescan" {
+        if bucket.starts_with("admin-bucket-rescan") {
             if continuation_token.is_some() {
                 let hook = COMPLETED_RETENTION_HOOKS.lock().await[bucket].clone();
                 hook.started.notify_one();
@@ -1281,6 +1281,39 @@ impl HealStorageAPI for MockStorage {
             hook.replacement_resume_disk.clone(),
         ))
     }
+}
+
+#[tokio::test]
+async fn admin_bucket_heal_admitted_before_scan_reuses_the_first_pass() {
+    let bucket = "admin-bucket-rescan-pending";
+    let hook = Arc::new(CompletedRetentionHook::default());
+    COMPLETED_RETENTION_HOOKS
+        .lock()
+        .await
+        .insert(bucket.to_string(), hook.clone());
+    let mut request = HealRequest::bucket(bucket.to_string());
+    request.source = HealRequestSource::Admin;
+    request.bucket_incarnation_id = root_recovery::test_bucket_incarnation(bucket);
+    request.options.recursive = true;
+    let task = Arc::new(HealTask::from_request(request, Arc::new(MockStorage)));
+    assert!(task.request_bucket_rescan());
+    assert!(task.request_bucket_rescan());
+
+    let execute = tokio::spawn({
+        let task = task.clone();
+        async move { task.execute().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), hook.started.notified())
+        .await
+        .expect("the first pass should reach the second page");
+    hook.execute.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), execute)
+        .await
+        .expect("a pre-scan merge should finish with the first pass")
+        .expect("executor should not panic")
+        .expect("heal should succeed");
+    assert_eq!(task.get_progress().await.objects_scanned, 1);
+    COMPLETED_RETENTION_HOOKS.lock().await.remove(bucket);
 }
 
 #[tokio::test]
