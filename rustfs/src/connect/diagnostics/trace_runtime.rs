@@ -2844,9 +2844,10 @@ mod tests {
     #[serial]
     async fn local_runtime_profile_uses_server_workers_and_offline_signature() {
         use std::io::Read as _;
+
+        prepare_profile_test_provenance().await;
         let state = tempfile::tempdir().unwrap();
         std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        prepare_profile_test_provenance().await;
         let (request, key) = runtime_request(state.path());
         let state_root = state.path().to_path_buf();
         let stop = CancellationToken::new();

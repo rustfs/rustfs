@@ -132,12 +132,26 @@ const PART_METADATA_READ_CONCURRENCY: usize = 8;
 const DELETE_VERSION_PREPARE_CONCURRENCY: usize = 8;
 
 fn delete_version_batch_concurrency(versions: &[FileInfoVersions], opts: &DeleteOptions) -> usize {
-    if !cfg!(target_os = "linux") || !opts.recoverable_delete || opts.undo_write || opts.undo_delete || versions.len() < 2 {
+    if !cfg!(any(target_os = "linux", target_os = "macos"))
+        || !opts.recoverable_delete
+        || opts.undo_write
+        || opts.undo_delete
+        || versions.len() < 2
+    {
         return 1;
     }
     let mut names = HashSet::with_capacity(versions.len());
     for version in versions {
         let name = version.name.as_str();
+        // A macOS volume may fold case and normalize Unicode. Only schedule
+        // names from an unambiguous on-disk alphabet concurrently there.
+        #[cfg(target_os = "macos")]
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+        {
+            return 1;
+        }
         if name.split('/').any(|segment| matches!(segment, "" | "." | "..")) || !names.insert(name) {
             return 1;
         }
@@ -10305,7 +10319,14 @@ impl LocalDisk {
 
                 if fi.deleted && force_del_marker {
                     return self
-                        .write_missing_delete_marker(volume, path, fi, file_path.as_path(), &opts, namespace_owner.clone())
+                        .write_missing_delete_markers(
+                            volume,
+                            path,
+                            std::slice::from_ref(&fi),
+                            file_path.as_path(),
+                            &opts,
+                            namespace_owner.clone(),
+                        )
                         .await;
                 }
 
@@ -11954,11 +11975,11 @@ impl LocalDisk {
         Ok((bytes, modtime))
     }
 
-    async fn write_missing_delete_marker(
+    async fn write_missing_delete_markers(
         &self,
         volume: &str,
         path: &str,
-        fi: FileInfo,
+        markers: &[FileInfo],
         object_dir: &Path,
         opts: &DeleteOptions,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
@@ -11974,6 +11995,9 @@ impl LocalDisk {
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(to_file_error(err).into()),
         }
+        for marker in markers {
+            marker.validate_for_metadata_read()?;
+        }
         let mut recovery_target = None;
         if let Some(rollback_dir) = rollback_dir {
             if opts.recoverable_delete {
@@ -11982,7 +12006,7 @@ impl LocalDisk {
                         volume,
                         path,
                         None,
-                        std::slice::from_ref(&fi),
+                        markers,
                         None,
                         delete_recovery::DeletePreparationContext {
                             transaction: rollback_dir,
@@ -12004,23 +12028,32 @@ impl LocalDisk {
                 .await?;
             }
         }
-        let committed = if let Some(target) = recovery_target {
-            async {
-                fi.validate_for_metadata_read()?;
-                self.write_all_meta_with_namespace_owner(
-                    volume,
-                    &format!("{path}/{STORAGE_FORMAT_FILE}"),
-                    target.into(),
-                    true,
-                    namespace_owner.clone(),
-                )
-                .await
-            }
+        let committed = async {
+            let target = match (recovery_target, markers) {
+                (Some(target), _) => target,
+                (None, [marker]) => {
+                    return self
+                        .write_metadata_with_namespace_owner(volume, path, marker.clone(), namespace_owner.clone())
+                        .await;
+                }
+                (None, _) => {
+                    let mut meta = FileMeta::new();
+                    for marker in markers {
+                        meta.add_version(marker.clone())?;
+                    }
+                    meta.marshal_msg()?
+                }
+            };
+            self.write_all_meta_with_namespace_owner(
+                volume,
+                &format!("{path}/{STORAGE_FORMAT_FILE}"),
+                target.into(),
+                true,
+                namespace_owner.clone(),
+            )
             .await
-        } else {
-            self.write_metadata_with_namespace_owner(volume, path, fi, namespace_owner.clone())
-                .await
-        };
+        }
+        .await;
         if let Err(err) = committed {
             if let Some(rollback_dir) = rollback_dir
                 && let Err(restore_err) = restore_delete_rollback_with_namespace_owner(
@@ -12139,11 +12172,12 @@ impl LocalDisk {
                     .await;
                 // `deleted` alone can be an explicit marker purge; only
                 // `mark_deleted` may create metadata that was not present.
-                let Some(delete_marker) = fis.iter().find(|fi| fi.deleted && fi.mark_deleted).cloned() else {
+                let markers: Vec<_> = fis.iter().filter(|fi| fi.deleted && fi.mark_deleted).cloned().collect();
+                if markers.is_empty() {
                     return Err(DiskError::FileNotFound);
-                };
+                }
                 return self
-                    .write_missing_delete_marker(volume, path, delete_marker, object_dir, opts, namespace_owner.clone())
+                    .write_missing_delete_markers(volume, path, &markers, object_dir, opts, namespace_owner.clone())
                     .await;
             }
             Err(err) => return Err(err),
@@ -15254,11 +15288,12 @@ async fn batch_shard_pread_blocking(requests: Vec<PermittedShardPreadRequest>) -
                         metrics.as_deref(),
                         LocalBatchReadStage::Read,
                         || {
-                            // Preload the requested window before reading it. Kernel
-                            // readahead is advisory and may still extend past the
-                            // window, so the tail is reclaimed after the read below.
+                            // Preload just this window. Disable automatic readahead
+                            // on this descriptor so pread does not start a second
+                            // read past the window while the explicit hint is in flight.
                             #[cfg(target_os = "linux")]
                             if let (Ok(start), Ok(len)) = (u64::try_from(offset), u64::try_from(length)) {
+                                let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::Random);
                                 let _ = rustix::fs::fadvise(
                                     &file,
                                     start,

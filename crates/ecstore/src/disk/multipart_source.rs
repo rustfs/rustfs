@@ -681,8 +681,6 @@ pub struct MultipartSourceInspection {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root_missing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub absence_fence_sha256: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort_round: Option<MultipartAbortRound>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort_certificate: Option<MultipartAbortCertificate>,
@@ -694,17 +692,14 @@ pub enum MultipartSourceOperation {
     Inspect {
         lineage: Option<SourceLineage>,
     },
-    InspectAbortFence {
-        lineage: SourceLineage,
-    },
-    PrepareAbsentAbort {
-        round: MultipartAbortRound,
-    },
     UpgradeLegacy {
         expected: MultipartSourceSnapshot,
     },
     PrepareAbort {
         expected: MultipartSourceSnapshot,
+        round: MultipartAbortRound,
+    },
+    PrepareMissingAbort {
         round: MultipartAbortRound,
     },
     CommitAbort {
@@ -751,7 +746,7 @@ pub enum MultipartSourceOperation {
 }
 impl MultipartSourceOperation {
     pub fn is_mutation(&self) -> bool {
-        !matches!(self, Self::Inspect { .. } | Self::InspectAbortFence { .. })
+        !matches!(self, Self::Inspect { .. })
     }
     pub fn max_wire_payload_bytes() -> usize {
         MULTIPART_SOURCE_MAX_PAYLOAD_BYTES
@@ -794,12 +789,14 @@ impl MultipartSourceRequest {
         }
         validate_path(&self.path)?;
         match &self.operation {
-            MultipartSourceOperation::PrepareAbsentAbort { round } => round.validate()?,
             MultipartSourceOperation::PrepareAbort { expected, round } => {
                 round.validate()?;
                 if expected.lineage != round.lineage {
                     return Err(DiskError::ConditionalDeleteConflict);
                 }
+            }
+            MultipartSourceOperation::PrepareMissingAbort { round } => {
+                round.validate()?;
             }
             MultipartSourceOperation::CommitAbort { expected, certificate }
             | MultipartSourceOperation::DeleteAborted { expected, certificate } => {
@@ -825,8 +822,6 @@ impl MultipartSourceRequest {
         }
         let lineage = match &self.operation {
             MultipartSourceOperation::Inspect { lineage } => lineage.as_ref(),
-            MultipartSourceOperation::InspectAbortFence { lineage } => Some(lineage),
-            MultipartSourceOperation::PrepareAbsentAbort { round } => Some(&round.lineage),
             MultipartSourceOperation::UpgradeLegacy { expected }
             | MultipartSourceOperation::PrepareAbort { expected, .. }
             | MultipartSourceOperation::CommitAbort { expected, .. }
@@ -837,6 +832,7 @@ impl MultipartSourceRequest {
             | MultipartSourceOperation::Activate { expected, .. }
             | MultipartSourceOperation::SealConsumedTerminal { expected, .. } => Some(&expected.lineage),
             MultipartSourceOperation::UndoAndClaim { expected, .. } => Some(&expected.lineage),
+            MultipartSourceOperation::PrepareMissingAbort { round } => Some(&round.lineage),
             MultipartSourceOperation::ConfirmTerminal { publication, .. } => Some(&publication.lineage),
         };
         if let Some(lineage) = lineage {
@@ -951,8 +947,10 @@ impl MultipartSourceResponse {
             {
                 proof.verify_with_authority(authority)
             }
-            (Self::AbortPrepared(proof), MultipartSourceOperation::PrepareAbsentAbort { round })
-                if proof.kind == MultipartAbortProofKind::PreparedAbsent && proof.round == *round =>
+            (Self::AbortPrepared(proof), MultipartSourceOperation::PrepareMissingAbort { round })
+                if proof.kind == MultipartAbortProofKind::RootMissing
+                    && proof.round == *round
+                    && proof.challenge == round.round =>
             {
                 proof.verify_with_authority(authority)
             }
@@ -985,21 +983,11 @@ impl MultipartSourceResponse {
             {
                 proof.verify_with_authority(authority)
             }
-            (Self::Inspected(inspection), MultipartSourceOperation::Inspect { .. })
-            | (Self::Inspected(inspection), MultipartSourceOperation::InspectAbortFence { .. }) => {
-                if inspection.disk_id.is_nil()
-                    || inspection
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| snapshot.lineage.path != request.path || snapshot.disk_id != inspection.disk_id)
-                    || inspection.absence_fence_sha256.is_some_and(|digest| {
-                        digest == [0; 32]
-                            || !inspection.root_missing
-                            || inspection.snapshot.is_some()
-                            || inspection.original.is_some()
-                            || inspection.abort_round.is_some()
-                            || inspection.abort_certificate.is_some()
-                    })
+            (Self::Inspected(inspection), MultipartSourceOperation::Inspect { .. }) if !inspection.disk_id.is_nil() => {
+                if inspection
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.lineage.path != request.path || snapshot.disk_id != inspection.disk_id)
                 {
                     return Err(DiskError::FileCorrupt);
                 }
@@ -1662,7 +1650,6 @@ mod multipart_proof_authority_tests {
                 ready_certificate: (nested == 1).then(|| cert.clone()),
                 terminal_certificate: if nested == 2 { cert.proofs.clone() } else { Vec::new() },
                 root_missing: false,
-                absence_fence_sha256: None,
                 abort_round: None,
                 abort_certificate: None,
             };

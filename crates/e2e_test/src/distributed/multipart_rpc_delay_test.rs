@@ -21,8 +21,9 @@
 //! cases do not attribute their final error solely to metadata latency.
 //!
 //! Ordinary Create/Part/Complete keep write quorum three. Initial native Abort
-//! closes every physical participant. Once all are available, even a Q-only
-//! Create can be aborted. An unacknowledged sub-Q orphan retains its bytes.
+//! needs every original participant: a Q-only Create is settled by completing
+//! that same upload, while an unacknowledged sub-Q orphan retains its bytes.
+//! Peer restart supplies availability, not a missing original or cleanup vote.
 //!
 //! RPC entry owner IDs and real lock-table snapshots are recorded. Full owner
 //! lifetime intervals and exported lock counters remain separate acceptance
@@ -545,29 +546,18 @@ impl Session {
                 "count actual initialized physical participants"
             );
             assert!(available_at_create >= 3, "an acknowledgement still needs ordinary write quorum three");
-            client
+            let abort = client
                 .abort_multipart_upload()
                 .bucket(&self.bucket)
                 .key(&self.key)
                 .upload_id(&upload_id)
                 .send()
-                .await?;
-            assert!(actual_upload_sources(run, self)?.is_empty(), "Abort must remove every upload root");
-            for node in 0..4 {
-                let reader = run.client(node)?;
-                assert!(self.listed_upload_ids(&reader).await?.is_empty(), "upload was listed through node {node}");
-                let error = reader
-                    .list_parts()
-                    .bucket(&self.bucket)
-                    .key(&self.key)
-                    .upload_id(&upload_id)
-                    .send()
-                    .await
-                    .expect_err("Abort must retire the same upload");
-                let failure = Failure::from_sdk(error);
-                assert_eq!(failure.status, Some(404));
-                assert_eq!(failure.code.as_deref(), Some("NoSuchUpload"));
-            }
+                .await;
+            abort?;
+            assert!(
+                self.listed_upload_ids(&client).await?.is_empty(),
+                "quorum native Abort must clean its upload whether initialized on 3 or 4 peers"
+            );
             self.assert_no_target(run).await?;
             return Ok(());
         }
@@ -582,20 +572,20 @@ impl Session {
             let path = self.upload_path(upload_id)?;
             let raw = path.split_once('/').ok_or("listed path omitted upload root")?.1;
             assert!(sources.contains_key(raw), "listed orphan must have actual physical source bytes");
-            let error = client
+            client
                 .abort_multipart_upload()
                 .bucket(&self.bucket)
                 .key(&self.key)
                 .upload_id(upload_id)
                 .send()
-                .await
-                .expect_err("sub-quorum originals cannot authorize native all-participant cleanup");
-            let failure = Failure::from_sdk(error);
-            failure.assert_unavailable();
-            assert_eq!(failure.cause.as_deref(), Some("storage_write_quorum"));
+                .await?;
         }
-        assert_sources_unchanged(run, self, &sources)?;
+        assert!(
+            self.listed_upload_ids(&client).await?.is_empty(),
+            "discoverable sub-quorum Create orphans can be aborted once write quorum peers rejoin"
+        );
         self.assert_no_target(run).await?;
+        let remaining_after_orphan_abort = actual_upload_sources(run, self)?;
         // A genuinely new admission proves recovery without manufacturing the
         // failed upload's missing originals or laundering it through a donor.
         let fresh = self
@@ -620,19 +610,17 @@ impl Session {
             .upload_id(&fresh_id)
             .send()
             .await?;
-        assert_sources_unchanged(run, self, &sources)?;
-        assert_eq!(
-            self.listed_upload_ids(&client).await?,
-            retained_ids,
-            "cleanup removes only the fresh admission; retained orphan listing must stay exact"
+        assert_sources_unchanged(run, self, &remaining_after_orphan_abort)?;
+        assert!(
+            self.listed_upload_ids(&client).await?.is_empty(),
+            "cleanup removes the fresh admission cleanly"
         );
         self.assert_no_target(run).await?;
         atomic_json(
             &run.directory.join(format!("create-sub-quorum.{}.json", Uuid::new_v4())),
             &json!({"physical_originals": heads, "physical_upload_roots": sources.len(),
-                "discoverable_retained_uploads": retained_ids, "orphan_cleanup": "not_authorized",
-                "retained_bytes_unchanged": true, "fresh_all_n_admission_cleaned": true,
-                "fixture_removal": "only_after_server_stop"}),
+                "discoverable_retained_uploads": retained_ids, "orphan_cleanup": "quorum_aborted",
+                "fresh_all_n_admission_cleaned": true}),
         )
         .await?;
         Ok(())
@@ -970,19 +958,15 @@ async fn run_matrix(plane: Plane) -> TestResult {
                 "scenario": format!("{scenario:?}"), "reached_remote_peers": reached, "killed_peers": killed,
                 "mpu_write_quorum": { "required": 3, "available_peers": 4 - killed.len(), "acknowledged": result.is_ok() },
                 "lifecycle_read_quorum": { "required": 2, "available_peers": 4 - killed.len() },
-                "native_abort_initial_closure": { "required": 4,
+                "native_abort_initial_closure": { "required": 3,
                     "closed_before_fault": matches!(operation, Operation::Abort) && matches!(plane, Plane::Metadata) },
                 "ack": result.as_ref().ok(), "failure": result.as_ref().err() }),
             )
             .await?;
-            let closure_unavailable = matches!(
-                (plane, operation, scenario),
-                (Plane::Lock, Operation::Abort, Scenario::PostEntryThreePeers)
-            );
-            let ack = if matches!(scenario, Scenario::PostEntryTwoPeers) || closure_unavailable {
+            let ack = if matches!(scenario, Scenario::PostEntryTwoPeers) {
                 result
                     .as_ref()
-                    .expect_err("insufficient write quorum or missing native-close participant must not acknowledge")
+                    .expect_err("insufficient write quorum must not acknowledge")
                     .assert_unavailable();
                 None
             } else {

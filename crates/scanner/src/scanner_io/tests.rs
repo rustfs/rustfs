@@ -556,6 +556,19 @@ pub(crate) async fn setup_local_scanner_store(pool_count: usize, drives_per_set:
     (temp_dir, store)
 }
 
+// The RPC entry point resolves a process-wide store. Serial worker tests share the resolver,
+// but each test owns its store and can drop the entire disk fixture.
+fn select_test_rpc_store(store: &Arc<ECStore>) {
+    static CURRENT: StdMutex<std::sync::Weak<ECStore>> = StdMutex::new(std::sync::Weak::new());
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        assert!(crate::storage_api::owner::ecstore_set_object_store_resolver(Arc::new(|| {
+            CURRENT.lock().unwrap().upgrade()
+        })));
+    });
+    *CURRENT.lock().unwrap() = Arc::downgrade(store);
+}
+
 #[tokio::test]
 async fn epoch_fenced_cache_save_uses_background_admission_on_every_disk() {
     #[derive(Clone)]

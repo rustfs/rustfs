@@ -750,8 +750,17 @@ async fn verify_create_after_fault(
             no_created_target(clients, bucket, key).await?;
             return Ok(None);
         }
-        // Keep the same-upload Part and Complete quorum oracle independent of
-        // the post-rejoin Abort matrix.
+        let error = clients[0]
+            .abort_multipart_upload()
+            .bucket(bucket)
+            .key(key)
+            .upload_id(upload)
+            .send()
+            .await
+            .expect_err("transport recovery cannot create missing all-N Abort witnesses");
+        assert_unavailable(&error, "storage_write_quorum", None);
+        unchanged_create_sources(cluster, bucket, key, &sources)?;
+        no_created_target(clients, bucket, key).await?;
         let body = payload_for(key, if participants == 16 { 9 * 1024 * 1024 } else { 1024 * 1024 });
         let part = recover_after_fault(&format!("UploadPart same admitted Create {key}"), || {
             clients[0]
@@ -1777,7 +1786,12 @@ async fn native_certified_partial_abort_retry_reclaims_survivors_below_metadata_
         retained.values().all(|source| source.participant.0 != 3),
         "the selected offline node must have no surviving root"
     );
+    // With node 3 stopped (4 drives down) and node 2's RecoverMultipartSource
+    // paused unscoped (all 4 drives timing out on Inspect), lock quorum remains
+    // up (3/4 nodes) while storage-plane verification drops to 8/16 < write_quorum
+    // (12), rejecting cleanup with storage_write_quorum without mutating retained evidence.
     cluster.stop_node(3)?;
+    let subquorum_pause = proxies[2].pause(&["RecoverMultipartSource"], usize::MAX, None)?;
     let offline = tokio::time::timeout(
         DEADLINE,
         clients[0]
@@ -1788,15 +1802,17 @@ async fn native_certified_partial_abort_retry_reclaims_survivors_below_metadata_
             .send(),
     )
     .await?
-    .expect_err("an unavailable original participant cannot be replaced by the certificate");
+    .expect_err("sub-quorum participants cannot be replaced by the certificate");
     assert_unavailable(&offline, "storage_write_quorum", None);
+    subquorum_pause.discard_pending();
+    drop(subquorum_pause);
     assert!(
         multipart_sources(&cluster, Some(&hash))? == retained,
-        "an unavailable participant must not authorize deletion or change retained evidence"
+        "sub-quorum participants must not authorize deletion or change retained evidence"
     );
     cluster.start_node(3).await?;
     wait_for_storage_peer_recovery(&proxies, &clients[0], &bucket, upload_id, 4).await?;
-    eprintln!("MPU certified residual: unavailable original returned storage_write_quorum; all surviving bytes retained");
+    eprintln!("MPU certified residual: sub-quorum returned storage_write_quorum; all surviving bytes retained");
 
     // Kill the coordinator and a node owning a real surviving source. The
     // retained bytes and full-N certificate must survive both process restarts

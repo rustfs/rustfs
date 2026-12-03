@@ -14,7 +14,10 @@
 
 use super::*;
 use crate::storage_api::scan::{BucketOperations, DeleteBucketOptions, MakeBucketOptions};
-use crate::storage_api::scanner_io::{BUCKET_LIFECYCLE_CONFIG, BUCKET_REPLICATION_CONFIG, BucketInfo, update_bucket_metadata};
+use crate::storage_api::scanner_io::{BUCKET_LIFECYCLE_CONFIG, BUCKET_REPLICATION_CONFIG, BucketInfo};
+
+const LIFECYCLE_POLICY: &[u8] = br#"<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>"#;
+const REPLICATION_POLICY: &[u8] = br#"<ReplicationConfiguration><Role>arn:aws:iam::123456789012:role/replication-role</Role><Rule><ID>replicate</ID><Status>Enabled</Status><Prefix></Prefix><Destination><Bucket>arn:aws:s3:::destination-bucket</Bucket></Destination></Rule></ReplicationConfiguration>"#;
 
 pub(super) fn startup_config(entries: &[(&str, &str)]) -> rustfs_config::server_config::Config {
     init_ecstore_config_for_scanner_tests();
@@ -221,12 +224,12 @@ async fn startup_discovers_replication_after_lifecycle_in_another_bucket() {
             .await
             .expect("maintenance fixture bucket");
     }
-    let lifecycle = br#"<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>"#;
-    update_bucket_metadata("a-lifecycle", BUCKET_LIFECYCLE_CONFIG, lifecycle.to_vec())
+    store
+        .update_bucket_metadata_config("a-lifecycle", BUCKET_LIFECYCLE_CONFIG, LIFECYCLE_POLICY.to_vec())
         .await
         .expect("lifecycle policy");
-    let replication = br#"<ReplicationConfiguration><Role>arn:aws:iam::123456789012:role/replication-role</Role><Rule><ID>replicate</ID><Status>Enabled</Status><Prefix></Prefix><Destination><Bucket>arn:aws:s3:::destination-bucket</Bucket></Destination></Rule></ReplicationConfiguration>"#;
-    update_bucket_metadata("z-replication", BUCKET_REPLICATION_CONFIG, replication.to_vec())
+    store
+        .update_bucket_metadata_config("z-replication", BUCKET_REPLICATION_CONFIG, REPLICATION_POLICY.to_vec())
         .await
         .expect("replication policy");
     let features = detect_scanner_maintenance_features(&store).await;
@@ -259,12 +262,12 @@ async fn startup_replication_discovery_does_not_inspect_irrelevant_lifecycle_tai
             .await
             .expect("maintenance fixture bucket");
     }
-    let replication = br#"<ReplicationConfiguration><Role>arn:aws:iam::123456789012:role/replication-role</Role><Rule><ID>replicate</ID><Status>Enabled</Status><Prefix></Prefix><Destination><Bucket>arn:aws:s3:::destination-bucket</Bucket></Destination></Rule></ReplicationConfiguration>"#;
-    update_bucket_metadata("a-replication", BUCKET_REPLICATION_CONFIG, replication.to_vec())
+    store
+        .update_bucket_metadata_config("a-replication", BUCKET_REPLICATION_CONFIG, REPLICATION_POLICY.to_vec())
         .await
         .expect("replication policy");
-    let lifecycle = br#"<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>"#;
-    update_bucket_metadata("z-lifecycle", BUCKET_LIFECYCLE_CONFIG, lifecycle.to_vec())
+    store
+        .update_bucket_metadata_config("z-lifecycle", BUCKET_LIFECYCLE_CONFIG, LIFECYCLE_POLICY.to_vec())
         .await
         .expect("lifecycle policy");
     let features = detect_scanner_maintenance_features(&store).await;
@@ -274,6 +277,39 @@ async fn startup_replication_discovery_does_not_inspect_irrelevant_lifecycle_tai
         "replication already resolves scheduling; the later lifecycle bucket should remain uninspected"
     );
     assert!(!features.inspection_failed);
+}
+
+#[tokio::test]
+#[serial]
+async fn startup_reads_maintenance_policies_from_the_store_being_scanned() {
+    let (_first_dir, first) = setup_scanner_cycle_store().await;
+    let (_second_dir, second) = setup_scanner_cycle_store().await;
+    let bucket = "scanner-owned-policy";
+    for store in [&first, &second] {
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("fixture bucket");
+    }
+    first
+        .update_bucket_metadata_config(bucket, BUCKET_LIFECYCLE_CONFIG, LIFECYCLE_POLICY.to_vec())
+        .await
+        .expect("first store lifecycle");
+    second
+        .update_bucket_metadata_config(bucket, BUCKET_REPLICATION_CONFIG, REPLICATION_POLICY.to_vec())
+        .await
+        .expect("second store replication");
+
+    let first_features = detect_scanner_maintenance_features(&first).await;
+    let second_features = detect_scanner_maintenance_features(&second).await;
+    assert_eq!(
+        (first_features.lifecycle, first_features.replication, first_features.inspection_failed),
+        (true, false, false)
+    );
+    assert_eq!(
+        (second_features.lifecycle, second_features.replication, second_features.inspection_failed),
+        (false, true, false)
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -781,6 +781,7 @@ impl ECStore {
             // this point) and later reads share one cell.
             ctx: instance_ctx.clone(),
             bucket_fence_registry: std::sync::Arc::default(),
+            bucket_validation: Default::default(),
         });
 
         // Only set it when this instance's deployment ID is not yet configured
@@ -8348,10 +8349,20 @@ mod tests {
     #[test]
     #[serial_test::serial(storage_class_env)]
     fn decommission_listing_accepts_committed_inline_layout_change() {
+        verify_decommission_inline_layout_change(crate::object_api::ShardIntegrityWriteMode::Legacy);
+    }
+
+    #[test]
+    #[serial_test::serial(storage_class_env)]
+    fn protected_decommission_reads_and_lists_committed_inline_layout_change() {
+        verify_decommission_inline_layout_change(crate::object_api::ShardIntegrityWriteMode::Protected);
+    }
+
+    fn verify_decommission_inline_layout_change(mode: crate::object_api::ShardIntegrityWriteMode) {
         // Keep the native migration scenario off the small debug test stack.
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
-            .spawn(|| {
+            .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .worker_threads(2)
@@ -8397,7 +8408,10 @@ mod tests {
                         bucket,
                         object,
                         &mut PutObjReader::from_vec(payload.clone()),
-                        &ObjectOptions::default(),
+                        &ObjectOptions {
+                            shard_integrity_write_mode: Some(mode),
+                            ..Default::default()
+                        },
                     ))
                     .await
                     .expect("write external source");
@@ -8445,6 +8459,7 @@ mod tests {
                         .await
                         .expect("both physical copies must remain readable");
                         assert_eq!(reader.object_info.inlined, pool_index == 0);
+                        assert_eq!(reader.object_info.shard_integrity_write_mode(), mode);
                         assert_eq!(reader.object_info.etag, source.etag);
                         assert_eq!(reader.object_info.mod_time, source.mod_time);
                         let mut actual = Vec::new();
@@ -8455,6 +8470,19 @@ mod tests {
                             .expect("read complete object body");
                         assert_eq!(actual, payload);
                     }
+
+                    let mut reader =
+                        Box::pin(store.get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default()))
+                            .await
+                            .expect("cross-pool GET must select the committed active copy");
+                    let mut body = Vec::new();
+                    reader
+                        .stream
+                        .read_to_end(&mut body)
+                        .await
+                        .expect("verify the selected copy's shards");
+                    assert_eq!(body, payload);
+                    drop(reader);
 
                     Box::pin(store.pools[0].put_object(
                         bucket,
@@ -22160,6 +22188,66 @@ mod tests {
                 "disk {disk} must hold neither metadata, rollback backup nor data of the deleted object: {object_dir:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(storage_class_env)]
+    async fn bulk_delete_releases_completed_keys_while_an_unrelated_disk_transaction_waits() {
+        let temp = tempfile::tempdir().expect("temporary store");
+        let root = temp.path().canonicalize().expect("canonical disk root");
+        let (_ctx, store, _shutdown) =
+            without_storage_class_env(build_isolated_test_store(&root, "batch-key-lifetime", &[1])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("batch-lock-{}", uuid::Uuid::new_v4());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        for key in ["a-done", "z-held"] {
+            let mut body = PutObjReader::from_vec(b"before delete".to_vec());
+            store
+                .put_object(&bucket, key, &mut body, &ObjectOptions::default())
+                .await
+                .expect("seed object");
+        }
+        let disk = root.join("pool0/set0/disk0").join(&bucket);
+        let held_path = disk.join("z-held");
+        let done_meta = disk.join("a-done/xl.meta");
+        assert!(done_meta.is_file() && held_path.join("xl.meta").is_file());
+        let held = crate::disk::os::acquire_metadata_mutation_lease(&held_path, None).await;
+        let keys: Vec<_> = std::iter::once("a-done".to_owned())
+            .chain((0..32).map(|i| format!("middle-{i:02}")))
+            .chain(std::iter::once("z-held".to_owned()))
+            .collect();
+        let objects = keys
+            .iter()
+            .map(|name| crate::storage_api_contracts::object::ObjectToDelete {
+                object_name: name.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let service = Arc::clone(&store);
+        let name = bucket.clone();
+        let deletion = tokio::spawn(async move { service.delete_objects(&name, objects, ObjectOptions::default()).await });
+        let completed_key = tokio::time::timeout(Duration::from_secs(12), async {
+            while tokio::fs::try_exists(&done_meta).await.expect("observe completed key") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let lock = store.handle_new_ns_lock(&bucket, "a-done").await.expect("completed key lock");
+            lock.get_write_lock_quiet(Duration::from_secs(30))
+                .await
+                .expect("reuse completed key");
+        })
+        .await;
+        assert!(held_path.join("xl.meta").is_file(), "the held object must stay intact");
+        drop(held);
+        let (deleted, errors) = deletion.await.expect("join bulk delete");
+        assert!(errors.iter().all(Option::is_none), "{errors:?}");
+        assert_eq!(
+            deleted.iter().map(|v| &v.object_name).collect::<Vec<_>>(),
+            keys.iter().collect::<Vec<_>>()
+        );
+        assert!(completed_key.is_ok(), "a stalled disk transaction kept an unrelated completed key locked");
     }
 
     // #6898: a DeleteObjects request dropped between the per-disk commit and the

@@ -5,13 +5,22 @@ use super::*;
 use rustfs_data_usage::BucketScanProgress;
 use sha2::{Digest, Sha256};
 
-/// Response-only view of persisted usage. Initial progress is never inserted
-/// into the authoritative map or used by quota admission.
+/// Display-only result from a completed traversal of all source sets.
+#[derive(Debug, serde::Serialize)]
+pub struct ObservedBucketUsage {
+    pub objects: u64,
+    pub size: u64,
+    pub completed_at: SystemTime,
+}
+
+/// Response-only view of persisted usage. Estimates are separate from certified totals.
 #[derive(Debug, serde::Serialize)]
 pub struct AdminUsageSnapshot {
     #[serde(flatten)]
     pub usage: DataUsageInfo,
     pub snapshot_view: bool,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub observed_buckets: HashMap<String, ObservedBucketUsage>,
     pub initial_scan_progress: HashMap<String, BucketScanProgress>,
     pub unmeasured_buckets: Vec<String>,
 }
@@ -52,8 +61,9 @@ fn initial_snapshot_available(raw: &DataUsageInfo, source: UsageSnapshotSource) 
 /// supplies a usable baseline.
 pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) -> Result<AdminUsageSnapshot, Error> {
     let (raw, source) = load_data_usage_snapshot(store.clone()).await?;
-    let certified = if source.is_authoritative() && (raw.is_completed_usage_baseline() || raw.has_usage_bootstrap_marker_shape())
-    {
+    let healthy = source.is_authoritative() && (raw.is_completed_usage_baseline() || raw.has_usage_bootstrap_marker_shape());
+    let baseline = raw.snapshot_identity();
+    let certified = if healthy {
         load_certified_buckets(store.clone(), &raw).await
     } else {
         Ok(None)
@@ -64,22 +74,27 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
         .iter()
         .filter(|bucket| {
             raw.buckets_usage.contains_key(*bucket)
+                || raw.usage_snapshot_bucket_observations.contains_key(*bucket)
                 || certified
                     .as_ref()
                     .is_some_and(|info| info.buckets_usage.contains_key(*bucket))
         })
         .cloned()
         .collect();
-    let incarnations = current_admin_bucket_incarnations(
+    let mut incarnations = current_admin_bucket_incarnations(
         store.clone(),
         measured_names,
         tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT,
     )
     .await;
+    let mut observed_buckets = HashMap::new();
+    if healthy {
+        collect_observed_buckets(&raw, &incarnations, None, &mut observed_buckets);
+    }
     // Check initial eligibility on unfiltered durable history. A timed-out or
     // unauthorized identity must never turn an existing row into a first scan.
     let mut initial_scan_progress = if history_available && initial_snapshot_available(&raw, source) {
-        scan_progress::load_initial_bucket_scan_progress(store, buckets, &raw).await
+        scan_progress::load_initial_bucket_scan_progress(store.clone(), buckets, &raw).await
     } else {
         HashMap::new()
     };
@@ -92,12 +107,51 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
         .collect::<Vec<_>>();
     unmeasured_buckets.sort();
     unmeasured_buckets.dedup();
+    let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
+    if healthy
+        && !unmeasured_buckets.is_empty()
+        && let Ok(Ok(Some(companion))) = tokio::time::timeout_at(deadline, load_observed_data_usage_snapshot(store.clone())).await
+        && companion.usage_snapshot_authoritative_baseline == Some(baseline)
+    {
+        let missing = unmeasured_buckets
+            .iter()
+            .filter(|name| !incarnations.contains_key(*name) && companion.usage_snapshot_bucket_observations.contains_key(*name))
+            .cloned()
+            .collect();
+        incarnations.extend(current_admin_bucket_incarnations(store, missing, deadline).await);
+        collect_observed_buckets(&companion, &incarnations, Some(baseline), &mut observed_buckets);
+    }
+    observed_buckets.retain(|bucket, _| !usage.buckets_usage.contains_key(bucket));
     Ok(AdminUsageSnapshot {
         usage,
         snapshot_view: true,
+        observed_buckets,
         initial_scan_progress,
         unmeasured_buckets,
     })
+}
+
+fn collect_observed_buckets(
+    snapshot: &DataUsageInfo,
+    incarnations: &HashMap<String, String>,
+    observed_against: Option<rustfs_data_usage::DataUsageSnapshotIdentity>,
+    rows: &mut HashMap<String, ObservedBucketUsage>,
+) {
+    for (bucket, observation) in snapshot.verified_bucket_observations(incarnations, observed_against) {
+        if rows
+            .get(bucket)
+            .is_none_or(|previous| observation.completed_at > previous.completed_at)
+        {
+            rows.insert(
+                bucket.clone(),
+                ObservedBucketUsage {
+                    objects: observation.usage.objects_count,
+                    size: observation.usage.size,
+                    completed_at: observation.completed_at,
+                },
+            );
+        }
+    }
 }
 
 /// Only a canonical complete root can vouch for a legacy row without an

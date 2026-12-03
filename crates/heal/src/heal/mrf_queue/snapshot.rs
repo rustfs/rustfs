@@ -28,7 +28,9 @@
 //! One surviving committed replica supports process restart recovery only;
 //! this reader does not establish a replication quorum or a power-loss policy.
 
-use super::{MRF_JOURNAL_PATH, MRF_SCOPED_JOURNAL_PATH, decode_journal, distinct_journal_disks, journal_disk_io};
+#[cfg(test)]
+use super::decode_journal;
+use super::{MRF_JOURNAL_PATH, MRF_SCOPED_JOURNAL_PATH, distinct_journal_disks, journal_disk_io, journal_is_complete};
 use crate::heal::RUSTFS_META_BUCKET;
 use crate::heal::storage_api::owner::{
     EcstoreConditionalFileUpdate, EcstoreDiskAPI, EcstoreDiskBytes, EcstoreDiskError, EcstoreDiskStore,
@@ -69,7 +71,7 @@ pub enum SnapshotError {
     Read(#[source] std::io::Error),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Manifest {
     owner: Uuid,
     sequence: u64,
@@ -124,6 +126,16 @@ impl Manifest {
             payload_digest: bytes[41..73].try_into().map_err(|_| SnapshotError::Corrupt)?,
         })
     }
+
+    fn validate_payload(&self, payload: &[u8]) -> Result<(), SnapshotError> {
+        if payload.len() != self.payload_len || <[u8; 32]>::from(Sha256::digest(payload)) != self.payload_digest {
+            return Err(SnapshotError::Corrupt);
+        }
+        if !journal_is_complete(payload) {
+            return Err(SnapshotError::Corrupt);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -138,6 +150,15 @@ struct SnapshotReadStats {
     file_reads: usize,
     bytes_read: usize,
     peak_file_bytes: usize,
+}
+
+impl SnapshotReadStats {
+    fn record_file(&mut self, len: usize) -> Result<(), SnapshotError> {
+        self.file_reads += 1;
+        self.bytes_read = self.bytes_read.checked_add(len).ok_or(SnapshotError::TooLarge)?;
+        self.peak_file_bytes = self.peak_file_bytes.max(len);
+        Ok(())
+    }
 }
 
 impl CommittedSnapshot {
@@ -162,15 +183,13 @@ impl CommittedSnapshot {
         &self.payload
     }
 
+    #[cfg(test)]
     fn decode(slot: usize, manifest: &[u8], payload: Vec<u8>, limit: usize) -> Result<Self, SnapshotError> {
-        let manifest = Manifest::decode(manifest, limit)?;
-        let checksum: [u8; 32] = Sha256::digest(&payload).into();
-        if payload.len() != manifest.payload_len || checksum != manifest.payload_digest {
-            return Err(SnapshotError::Corrupt);
-        }
-        if decode_journal(&payload).1 != 0 {
-            return Err(SnapshotError::Corrupt);
-        }
+        Self::from_manifest(slot, Manifest::decode(manifest, limit)?, payload)
+    }
+
+    fn from_manifest(slot: usize, manifest: Manifest, payload: Vec<u8>) -> Result<Self, SnapshotError> {
+        manifest.validate_payload(&payload)?;
         Ok(Self { manifest, payload, slot })
     }
 }
@@ -229,9 +248,7 @@ async fn read_bounded_with_stats(
         return Err(SnapshotError::TooLarge);
     }
     if let Some(stats) = stats.as_mut() {
-        stats.file_reads += 1;
-        stats.bytes_read = stats.bytes_read.checked_add(bytes.len()).ok_or(SnapshotError::TooLarge)?;
-        stats.peak_file_bytes = stats.peak_file_bytes.max(bytes.len());
+        stats.record_file(bytes.len())?;
     }
     Ok(Some(bytes))
 }
@@ -263,30 +280,45 @@ async fn read_committed_with_stats(
     let mut selected = None;
     let mut damaged = None;
     let mut identities = HashMap::new();
-    for disk in disks {
-        for (slot, (manifest_path, payload_path)) in MANIFEST_PATHS.into_iter().zip(PAYLOAD_PATHS).enumerate() {
+    // Overlap the small manifest reads across disks, retaining disk/slot order for
+    // deterministic selection. A payload is loaded only when its manifest
+    // has no already verified identical replica.
+    let manifests = journal_disk_io((0..disks.len()).map(|index| async move {
+        let disk = &disks[index];
+        let [first, second] = MANIFEST_PATHS;
+        [
+            read_bounded(disk, first, MANIFEST_LEN).await,
+            read_bounded(disk, second, MANIFEST_LEN).await,
+        ]
+    }))
+    .await;
+    for (disk, manifests) in disks.iter().zip(manifests) {
+        for (slot, manifest) in manifests.into_iter().enumerate() {
             let candidate = async {
-                let Some(manifest) = read_bounded_with_stats(disk, manifest_path, MANIFEST_LEN, stats.as_deref_mut()).await?
-                else {
+                let Some(manifest) = manifest? else {
                     return Ok(None);
                 };
+                if let Some(stats) = stats.as_deref_mut() {
+                    stats.record_file(manifest.len())?;
+                }
                 let header = Manifest::decode(&manifest, limit)?;
-                let payload = read_bounded_with_stats(disk, payload_path, header.payload_len, stats.as_deref_mut())
+                // A verified replica already supplies the exact payload named by
+                // this manifest. Still inspect every manifest for newer commits,
+                // conflicting histories and unsupported formats.
+                if identities.get(&header.sequence) == Some(&header) {
+                    return Ok(None);
+                }
+                let payload = read_bounded_with_stats(disk, PAYLOAD_PATHS[slot], header.payload_len, stats.as_deref_mut())
                     .await?
                     .ok_or(SnapshotError::Corrupt)?;
-                CommittedSnapshot::decode(slot, &manifest, payload, limit).map(Some)
+                CommittedSnapshot::from_manifest(slot, header, payload).map(Some)
             }
             .await;
             match candidate {
                 Ok(Some(candidate)) => {
-                    let identity = (
-                        candidate.manifest.owner,
-                        candidate.manifest.payload_len,
-                        candidate.manifest.payload_digest,
-                    );
                     if identities
-                        .insert(candidate.manifest.sequence, identity)
-                        .is_some_and(|previous| previous != identity)
+                        .insert(candidate.manifest.sequence, candidate.manifest)
+                        .is_some_and(|previous| previous != candidate.manifest)
                     {
                         return Err(SnapshotError::Conflict);
                     }
@@ -375,10 +407,39 @@ pub async fn publish_committed_snapshot_with_companion(
     limit: usize,
     companion: Option<(&[&str; 2], &[u8], usize)>,
 ) -> Result<SnapshotPublication, SnapshotError> {
-    publish_committed_snapshot_with_companion_guarded(disks, owner, sequence, payload, limit, companion, |_| {
-        std::future::ready(true)
-    })
+    publish_committed_snapshot_with_companion_guarded(
+        disks,
+        owner,
+        sequence,
+        SnapshotPayload::Borrowed(payload),
+        limit,
+        companion.map(|(paths, bytes, limit)| (paths, SnapshotPayload::Borrowed(bytes), limit)),
+        |_| std::future::ready(true),
+    )
     .await
+}
+
+pub(super) enum SnapshotPayload<'a> {
+    Borrowed(&'a [u8]),
+    Shared(&'a EcstoreDiskBytes),
+}
+
+impl AsRef<[u8]> for SnapshotPayload<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Shared(bytes) => bytes.as_ref(),
+        }
+    }
+}
+
+impl SnapshotPayload<'_> {
+    fn into_shared(self) -> EcstoreDiskBytes {
+        match self {
+            Self::Borrowed(bytes) => EcstoreDiskBytes::copy_from_slice(bytes),
+            Self::Shared(bytes) => bytes.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -394,9 +455,9 @@ pub(super) async fn publish_committed_snapshot_with_companion_guarded<G, F>(
     disks: &[EcstoreDiskStore],
     owner: Uuid,
     sequence: u64,
-    payload: &[u8],
+    payload: SnapshotPayload<'_>,
     limit: usize,
-    companion: Option<(&[&str; 2], &[u8], usize)>,
+    companion: Option<(&[&str; 2], SnapshotPayload<'_>, usize)>,
     commit_allowed: G,
 ) -> Result<SnapshotPublication, SnapshotError>
 where
@@ -412,10 +473,10 @@ where
     if owner.is_nil() || sequence == 0 || sequence == u64::MAX {
         return Err(SnapshotError::Corrupt);
     }
-    if payload.len() > limit {
+    if payload.as_ref().len() > limit {
         return Err(SnapshotError::TooLarge);
     }
-    if decode_journal(payload).1 != 0 {
+    if !journal_is_complete(payload.as_ref()) {
         return Err(SnapshotError::Corrupt);
     }
     // Endpoint aliases can share the same canonical local root and CAS lock.
@@ -425,9 +486,9 @@ where
         return Err(SnapshotError::Conflict);
     }
     let slot = current.as_ref().map_or(0, |snapshot| 1usize.saturating_sub(snapshot.slot()));
-    let manifest = EcstoreDiskBytes::from(Manifest::encode(owner, sequence, payload)?);
-    let payload = EcstoreDiskBytes::copy_from_slice(payload);
-    let companion = companion.map(|(paths, bytes, limit)| (paths, EcstoreDiskBytes::copy_from_slice(bytes), limit));
+    let manifest = EcstoreDiskBytes::from(Manifest::encode(owner, sequence, payload.as_ref())?);
+    let payload = payload.into_shared();
+    let companion = companion.map(|(paths, bytes, limit)| (paths, bytes.into_shared(), limit));
     // Share encoded bodies across replicas; parallel fsync must not multiply
     // the large payload/lifecycle allocations. CAS steps stay ordered per disk.
     let manifest = &manifest;
@@ -536,7 +597,7 @@ pub async fn read_committed_companion(
                     continue;
                 }
             };
-            if CommittedSnapshot::decode(slot, &manifest_bytes, payload, checkpoint_limit).is_ok() {
+            if manifest.validate_payload(&payload).is_ok() {
                 checkpoint_slot = Some(slot);
                 break;
             }
@@ -600,11 +661,10 @@ pub async fn reclaim_committed_snapshot_predecessor(
         let Some(payload_bytes) = read_bounded(disk, PAYLOAD_PATHS[reclaimed_slot], manifest.payload_len).await? else {
             continue;
         };
-        if CommittedSnapshot::decode(reclaimed_slot, &manifest_bytes, payload_bytes.clone(), limit).is_err() {
+        if manifest.validate_payload(&payload_bytes).is_err() {
             continue;
         }
-        match cas_delete_expected(disk, MANIFEST_PATHS[reclaimed_slot], EcstoreDiskBytes::copy_from_slice(&manifest_bytes)).await
-        {
+        match cas_delete_expected(disk, MANIFEST_PATHS[reclaimed_slot], EcstoreDiskBytes::from(manifest_bytes)).await {
             Ok(EcstoreConditionalFileUpdate::Updated) => manifest_replicas += 1,
             Ok(EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch) => continue,
             Err(error) => return Err(error),
@@ -613,7 +673,7 @@ pub async fn reclaim_committed_snapshot_predecessor(
             disk.as_ref(),
             RUSTFS_META_BUCKET,
             PAYLOAD_PATHS[reclaimed_slot],
-            Some(EcstoreDiskBytes::copy_from_slice(&payload_bytes)),
+            Some(EcstoreDiskBytes::from(payload_bytes)),
             None,
         )
         .await
@@ -637,7 +697,7 @@ async fn read_legacy(disks: &[EcstoreDiskStore], path: &str, limit: usize) -> Re
     let mut incomplete: Option<Vec<u8>> = None;
     for disk in disks {
         match read_bounded(disk, path, limit).await {
-            Ok(Some(payload)) if decode_journal(&payload).1 == 0 => {
+            Ok(Some(payload)) if journal_is_complete(&payload) => {
                 if selected.as_ref().is_some_and(|current| *current != payload) {
                     // Legacy snapshots have no sequence. There is no evidence
                     // that the first, longest or nonempty replica is newest.
@@ -756,7 +816,7 @@ async fn delete_committed_snapshots_through_on(
                     continue;
                 }
             };
-            if let Err(error) = CommittedSnapshot::decode(0, &manifest_bytes, payload_bytes.clone(), max_bytes) {
+            if let Err(error) = manifest.validate_payload(&payload_bytes) {
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
@@ -766,7 +826,7 @@ async fn delete_committed_snapshots_through_on(
                 disk.as_ref(),
                 RUSTFS_META_BUCKET,
                 manifest_path,
-                Some(EcstoreDiskBytes::copy_from_slice(&manifest_bytes)),
+                Some(EcstoreDiskBytes::from(manifest_bytes)),
                 None,
             )
             .await
@@ -776,7 +836,7 @@ async fn delete_committed_snapshots_through_on(
                         disk.as_ref(),
                         RUSTFS_META_BUCKET,
                         payload_path,
-                        Some(EcstoreDiskBytes::copy_from_slice(&payload_bytes)),
+                        Some(EcstoreDiskBytes::from(payload_bytes)),
                         None,
                     )
                     .await
@@ -959,18 +1019,27 @@ mod tests {
     #[tokio::test]
     async fn newest_complete_replica_wins_in_both_disk_orders() {
         let root = TempDir::new().expect("test directory");
-        let first = disk(&root, "first").await;
-        let second = disk(&root, "second").await;
         let owner = Uuid::new_v4();
-        commit(&first, 0, owner, 1, &payload("old")).await;
-        commit(&second, 1, owner, 2, &payload("new")).await;
-        for disks in [vec![first.clone(), second.clone()], vec![second.clone(), first.clone()]] {
+        let old = payload("old");
+        let new = payload("new");
+        let mut disks = Vec::new();
+        for index in 0..super::super::MRF_JOURNAL_DISK_CONCURRENCY {
+            let replica = disk(&root, &format!("older-{index}")).await;
+            commit(&replica, 0, owner, 1, &old).await;
+            disks.push(replica);
+        }
+        // The first read must find the only newer commit beyond the initial fan-out.
+        let newest = disk(&root, "newest").await;
+        commit(&newest, 1, owner, 2, &new).await;
+        disks.push(newest);
+        for _ in 0..2 {
             let recovered = read_committed(&disks, 4096)
                 .await
                 .expect("read replicas")
                 .expect("committed snapshot");
             assert_eq!(recovered.manifest.sequence, 2);
-            assert_eq!(recovered.payload, payload("new"));
+            assert_eq!(recovered.payload, new);
+            disks.reverse();
         }
     }
 
@@ -1058,6 +1127,32 @@ mod tests {
         commit(&first, 0, owner, 7, &payload("a")).await;
         commit(&second, 1, owner, 7, &payload("b")).await;
         assert!(matches!(read_committed(&[first, second], 4096).await, Err(SnapshotError::Conflict)));
+    }
+
+    #[tokio::test]
+    async fn duplicate_manifest_requires_a_verified_payload_and_cannot_hide_future_format() {
+        let root = TempDir::new().expect("test directory");
+        let first = disk(&root, "first").await;
+        let second = disk(&root, "second").await;
+        let owner = Uuid::new_v4();
+        let bytes = payload("object");
+        let mut corrupt = bytes.clone();
+        corrupt[0] ^= 1;
+        install(&first, PAYLOAD_PATHS[0], &corrupt).await;
+        install(&first, MANIFEST_PATHS[0], &manifest(owner, 2, &bytes)).await;
+        commit(&second, 1, owner, 2, &bytes).await;
+
+        let recovered = read_committed(&[first.clone(), second.clone()], 4096)
+            .await
+            .expect("one failed payload must leave the other replica eligible")
+            .expect("healthy replica supplies the commit");
+        assert_eq!(recovered.slot(), 1);
+        assert_eq!(recovered.payload(), bytes);
+
+        let mut future = manifest(owner, 3, &bytes);
+        future[8] = VERSION + 1;
+        install(&first, MANIFEST_PATHS[1], &future).await;
+        assert!(matches!(read_committed(&[second, first], 4096).await, Err(SnapshotError::Unsupported)));
     }
 
     #[tokio::test]
@@ -1567,8 +1662,8 @@ mod tests {
         let (decoded, truncated) = decode_journal(recovered.payload());
         assert_eq!(truncated, 0);
         assert_eq!(decoded.len(), records);
-        assert_eq!(stats.file_reads, 4, "two manifest and two payload files should be read");
-        assert_eq!(stats.bytes_read, (MANIFEST_LEN * 2) + (bytes.len() * 2));
+        assert_eq!(stats.file_reads, 3, "read both manifests and verify the shared payload once");
+        assert_eq!(stats.bytes_read, (MANIFEST_LEN * 2) + bytes.len());
         assert_eq!(stats.peak_file_bytes, bytes.len().max(MANIFEST_LEN));
     }
 
@@ -1620,9 +1715,9 @@ mod tests {
                 std::slice::from_ref(&store),
                 owner,
                 2,
-                &next,
+                SnapshotPayload::Borrowed(&next),
                 4096,
-                Some((&COMPANIONS, b"new-state", 4096)),
+                Some((&COMPANIONS, SnapshotPayload::Borrowed(b"new-state"), 4096)),
                 |_| std::future::ready(calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < allowed_checks),
             )
             .await;
@@ -1673,9 +1768,9 @@ mod tests {
             &disks,
             owner,
             2,
-            &next,
+            SnapshotPayload::Borrowed(&next),
             4096,
-            Some((&COMPANIONS, b"new-state", 4096)),
+            Some((&COMPANIONS, SnapshotPayload::Borrowed(b"new-state"), 4096)),
             |_| std::future::ready(calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2),
         )
         .await
@@ -1785,8 +1880,8 @@ mod tests {
 
         assert_eq!(recovered.sequence(), 1);
         assert_eq!(recovered.payload(), old.as_slice());
-        assert_eq!(stats.file_reads, 5);
-        assert_eq!(stats.bytes_read, (MANIFEST_LEN * 2) + (old.len() * 2) + damaged_manifest.len());
+        assert_eq!(stats.file_reads, 4);
+        assert_eq!(stats.bytes_read, (MANIFEST_LEN * 2) + old.len() + damaged_manifest.len());
         assert_eq!(stats.peak_file_bytes, old.len().max(next.len()).max(MANIFEST_LEN));
     }
 

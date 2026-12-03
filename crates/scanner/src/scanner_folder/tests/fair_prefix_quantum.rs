@@ -7,6 +7,9 @@ use crate::scanner_budget::ScannerCycleBudgetConfig;
 use std::cell::Cell;
 use std::path::PathBuf;
 
+#[cfg(feature = "e2e-test-hooks")]
+mod large_directory;
+
 const PHYSICAL_READ_COST: Duration = Duration::from_secs(60);
 
 tokio::task_local! {
@@ -271,8 +274,19 @@ async fn fair_prefix_quantum_name_bytes_bound_each_round_and_its_checkpoint_grow
         max_entry_name_bytes: Some(NAME_BYTES_PER_ROUND),
         ..Default::default()
     };
+    let endpoint = disk_root.to_string_lossy();
+    let checkpoint_bytes = |cache: &DataUsageCache| {
+        let bytes = cache.marshal_msg().expect("encode cache");
+        // Fixed provenance fields store the fixture's absolute disk path. Its length depends on TMPDIR.
+        let copies = bytes
+            .windows(endpoint.len())
+            .filter(|part| *part == endpoint.as_bytes())
+            .count();
+        assert!(copies <= 3, "checkpoint stored the disk endpoint {copies} times");
+        bytes.len() - copies * endpoint.len()
+    };
     let mut indexed = 0;
-    let mut encoded_before = cache.marshal_msg().expect("encode initial cache").len();
+    let mut encoded_before = checkpoint_bytes(&cache);
     for _ in 0..8 {
         let result = scan_one_restart_round(&disk_root, cache, config).await;
         assert!(!result.finished);
@@ -286,7 +300,7 @@ async fn fair_prefix_quantum_name_bytes_bound_each_round_and_its_checkpoint_grow
             .len();
         assert_eq!(committed, indexed + 8, "every charged entry must become durable");
         indexed = committed;
-        let encoded = cache.marshal_msg().expect("encode cache").len();
+        let encoded = checkpoint_bytes(&cache);
         let growth = encoded.saturating_sub(encoded_before);
         assert!(
             growth <= usize::try_from(NAME_BYTES_PER_ROUND).expect("fixture size") * INDEX_BYTES_PER_NAME_BYTE,
@@ -673,20 +687,21 @@ async fn cold_linked_prefixes_resume_their_own_replica_coverage() {
         max_objects: Some(6),
         ..Default::default()
     };
-    let tier_registry_generation = crate::runtime_tier_registry_for_cycle(1, 0).await.generation;
     // Six turns per disk leave one final B quantum. Each cold process must
     // recover that disk's linked tree as well as its complete child coverage.
     for round in 0..(2 * 40_usize.div_ceil(6) + 1) {
         let (root, peer) = if round < 12 && round % 2 == 0 { (&a, &b) } else { (&b, &a) };
+        let round = u64::try_from(round).expect("bounded round");
+        let (cycle, epoch) = (round + 2, round + 1);
         let identity = crate::DataUsageScanIdentity {
-            publication_epoch: u64::try_from(round).expect("bounded round") + 10,
-            tier_registry_generation,
+            tier_registry_generation: crate::runtime_tier_registry_for_cycle(cycle, epoch).await.generation,
+            publication_epoch: round + 10,
             ..cache.info.scan_identity.expect("retained bucket identity")
         };
         cache.prepare_bucket_checkpoint(
             "bucket",
-            u64::try_from(round).expect("bounded cycle") + 2,
-            u64::try_from(round).expect("bounded epoch") + 1,
+            cycle,
+            epoch,
             crate::DataUsageCacheSource::new(0, 0),
             crate::DataUsageScanPlanDigest([31; 32]),
             identity,

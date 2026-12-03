@@ -3809,6 +3809,17 @@ fn test_bootstrap_plan_carries_users_from_the_credential_snapshot() {
         },
     );
     let user_updated_at = OffsetDateTime::from_unix_timestamp(1_700_000_500).expect("timestamp");
+    let mapping_updated_at = OffsetDateTime::from_unix_timestamp(1_700_000_600).expect("timestamp");
+    info.user_policies.insert(
+        "alice".to_string(),
+        SRPolicyMapping {
+            user_or_group: "alice".to_string(),
+            user_type: sr_wire_user_type(UserType::Reg, false),
+            policy: "readwrite".to_string(),
+            updated_at: Some(mapping_updated_at),
+            ..Default::default()
+        },
+    );
     let mut credentials = SiteReplicationIamCredentials::default();
     credentials.users.insert(
         "alice".to_string(),
@@ -3828,9 +3839,18 @@ fn test_bootstrap_plan_carries_users_from_the_credential_snapshot() {
     let req = alice.user_req.as_ref().expect("user request");
     assert_eq!(req.secret_key, "alice-secret");
     assert_eq!(req.status, rustfs_madmin::AccountStatus::Disabled);
-    assert_eq!(req.policy.as_deref(), Some("readwrite"));
+    assert!(req.policy.is_none(), "user credentials must be replayable without attaching a policy");
     // the user record's own axis, not the policy-mapping time list_users reports
     assert_eq!(users[0].updated_at, Some(user_updated_at));
+    let item = plan
+        .iam_items
+        .iter()
+        .find(|item| item.r#type == "policy-mapping")
+        .expect("mapping");
+    let mapping = item.policy_mapping.as_ref().expect("policy mapping body");
+    assert_eq!(mapping.user_or_group, "alice");
+    assert_eq!(mapping.policy, "readwrite");
+    assert_eq!(item.updated_at, Some(mapping_updated_at));
 }
 
 fn service_account_snapshot(access_key: &str, parent: &str, status: &str) -> SiteReplicationServiceAccountSnapshot {

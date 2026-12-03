@@ -22,8 +22,8 @@ use crate::disk::multipart_source::{
     MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartAbortCertificate, MultipartAbortProof, MultipartAbortProofKind,
     MultipartAbortRound, MultipartCertificate, MultipartProofKind, MultipartPublicationResult, MultipartRecoveryRound,
     MultipartSourceInspection, MultipartSourceOperation, MultipartSourcePhase, MultipartSourceProof, MultipartSourceRequest,
-    MultipartSourceResponse, MultipartSourceSnapshot, ProofVerificationContext, PublicationIdentity, SourceGeneration,
-    SourceLineage, is_initial_native_source, native_source_protocol, recognized_native_source_controls,
+    MultipartSourceResponse, ProofVerificationContext, PublicationIdentity, SourceGeneration, SourceLineage,
+    native_source_protocol, recognized_native_source_controls,
 };
 use crate::disk::{DiskAPI, DiskStore};
 use futures::future::join_all;
@@ -311,37 +311,8 @@ pub(in crate::set_disk) struct CleanupSourceMetadata {
     pub metadata: Vec<rustfs_filemeta::FileInfo>,
     pub errors: Vec<Option<DiskError>>,
     pub certified_original: Option<rustfs_filemeta::FileInfo>,
+    pub quorum_retired_original: Option<rustfs_filemeta::FileInfo>,
     pub inspection_error: Option<DiskError>,
-    pub inspection: SourceCleanupInspection,
-}
-
-/// Per-slot observations from one read-only lookup on a fixed disk snapshot.
-pub(in crate::set_disk) struct SourceCleanupInspection {
-    ids: Vec<Option<Uuid>>,
-    slots: Vec<Result<MultipartSourceInspection>>,
-}
-
-impl SourceCleanupInspection {
-    pub fn can_reuse_for_fresh_abort(&self) -> bool {
-        self.slots.iter().all(|slot| {
-            slot.as_ref().is_ok_and(|inspection| {
-                inspection.abort_certificate.is_none()
-                    && inspection.abort_round.is_none()
-                    && inspection.recovery.is_none()
-                    && if inspection.root_missing {
-                        inspection.snapshot.is_none()
-                    } else {
-                        inspection.snapshot.as_ref().is_some_and(|snapshot| {
-                            snapshot.phase == MultipartSourcePhase::Active
-                                && snapshot.generation.epoch == 0
-                                && snapshot.head_sha256.is_some()
-                                && snapshot.capability_sha256.is_none()
-                                && snapshot.publication.is_none()
-                        })
-                    }
-            })
-        })
-    }
 }
 
 /// A successful close is useful only to the guarded cleanup caller. Its owned
@@ -350,7 +321,7 @@ pub(in crate::set_disk) enum SourceCleanupAuthority {
     Legacy,
     Native {
         certificate: Box<MultipartAbortCertificate>,
-        snapshots: Vec<Option<MultipartSourceSnapshot>>,
+        snapshots: Vec<Option<crate::disk::multipart_source::MultipartSourceSnapshot>>,
     },
 }
 
@@ -362,7 +333,34 @@ fn abort_slot(
     authority: &ProofVerificationContext,
 ) -> Result<()> {
     proof.verify_with_authority(authority)?;
-    if id != Some(proof.snapshot.disk_id) || proof.snapshot.physical_slot != slot || &proof.snapshot.lineage != lineage {
+    if id != Some(proof.snapshot.disk_id)
+        || proof.snapshot.physical_slot != slot
+        || &proof.snapshot.lineage != lineage
+        || proof.snapshot.phase != MultipartSourcePhase::Aborting
+        || proof.snapshot.head_sha256.is_some()
+        || proof.snapshot.capability_sha256.is_some()
+    {
+        return Err(DiskError::FileCorrupt);
+    }
+    Ok(())
+}
+
+fn abort_missing_slot(
+    proof: &MultipartAbortProof,
+    slot: usize,
+    id: Option<Uuid>,
+    lineage: &SourceLineage,
+    authority: &ProofVerificationContext,
+) -> Result<()> {
+    proof.verify_with_authority(authority)?;
+    if id != Some(proof.snapshot.disk_id)
+        || proof.snapshot.physical_slot != slot
+        || &proof.snapshot.lineage != lineage
+        || proof.snapshot.phase != MultipartSourcePhase::RootMissing
+        || proof.snapshot.head_sha256.is_some()
+        || proof.snapshot.capability_sha256.is_some()
+        || proof.snapshot.publication.is_some()
+    {
         return Err(DiskError::FileCorrupt);
     }
     Ok(())
@@ -377,15 +375,15 @@ pub(in crate::set_disk) fn abort_certificate_cohort(
     if ids.len() != certificate.disk_ids.len() {
         return Err(DiskError::FileCorrupt);
     }
-    let mut missing = false;
+    let mut matched = 0;
     for (actual, expected) in ids.iter().zip(&certificate.disk_ids) {
         match actual {
             Some(actual) if actual != expected => return Err(DiskError::FileCorrupt),
-            Some(_) => {}
-            None => missing = true,
+            Some(_) => matched += 1,
+            None => {}
         }
     }
-    if missing {
+    if matched < certificate.round.lineage.geometry.write_quorum() {
         return Err(DiskError::ErasureWriteQuorum);
     }
     Ok(())
@@ -402,20 +400,8 @@ fn cleanup_original(
     if id != Some(inspection.disk_id) {
         return Err(DiskError::FileCorrupt);
     }
-    if inspection.root_missing && inspection.snapshot.is_some()
-        || !inspection.root_missing && inspection.absence_fence_sha256.is_some()
-    {
-        return Err(DiskError::FileCorrupt);
-    }
     let Some(snapshot) = inspection.snapshot.as_ref() else {
-        if inspection.original.is_some()
-            || inspection.abort_certificate.is_some()
-            || inspection.abort_round.is_some()
-            || inspection.recovery.is_some()
-            || inspection.negative_certificate.is_some()
-            || inspection.ready_certificate.is_some()
-            || !inspection.terminal_certificate.is_empty()
-        {
+        if inspection.original.is_some() || inspection.abort_certificate.is_some() || inspection.abort_round.is_some() {
             return Err(DiskError::FileCorrupt);
         }
         return Ok(None);
@@ -460,67 +446,24 @@ fn cleanup_original(
     Ok(Some(original))
 }
 
-fn certified_abort_slot<'a>(
-    inspection: &'a MultipartSourceInspection,
-    slot: usize,
-    id: Option<Uuid>,
-    certificate: &MultipartAbortCertificate,
-) -> Result<Option<&'a MultipartSourceSnapshot>> {
-    if id != Some(inspection.disk_id) {
-        return Err(DiskError::FileCorrupt);
-    }
-    let proof = &certificate.proofs[slot];
-    let fence = (proof.kind == MultipartAbortProofKind::PreparedAbsent).then_some(proof.snapshot.state_sha256);
-    if inspection.absence_fence_sha256 != fence {
-        return Err(DiskError::ErasureWriteQuorum);
-    }
-    if inspection.root_missing && inspection.snapshot.is_none() {
-        return Ok(None);
-    }
-    let snapshot = inspection.snapshot.as_ref().ok_or(DiskError::ErasureWriteQuorum)?;
-    if fence.is_some()
-        || inspection.root_missing
-        || snapshot.phase != MultipartSourcePhase::Aborting
-        || snapshot.lineage != certificate.round.lineage
-        || snapshot.generation.epoch < certificate.round.generation.epoch
-        || (snapshot.generation.epoch == certificate.round.generation.epoch
-            && snapshot.generation != certificate.round.generation)
-        || snapshot.head_sha256.is_some()
-        || snapshot.capability_sha256.is_some()
-    {
-        return Err(DiskError::ErasureWriteQuorum);
-    }
-    Ok(Some(snapshot))
-}
-
-async fn inspect_cleanup_disk(
-    disk: Option<&DiskStore>,
-    path: &str,
-    probe_lineage: Option<&SourceLineage>,
-) -> Result<MultipartSourceInspection> {
-    let disk = disk.ok_or(DiskError::DiskNotFound)?;
-    let operation = match probe_lineage {
-        Some(lineage) => MultipartSourceOperation::InspectAbortFence {
-            lineage: lineage.clone(),
-        },
-        None => MultipartSourceOperation::Inspect { lineage: None },
-    };
-    match recover_on_disk(disk, request(path, operation), None).await? {
-        MultipartSourceResponse::Inspected(inspection) => Ok(inspection),
-        _ => Err(DiskError::FileCorrupt),
-    }
-}
-
 async fn cleanup_inspections(
     disks: &[Option<DiskStore>],
     path: &str,
-    probe_lineage: Option<&SourceLineage>,
+    namespace_owner: Option<&Arc<dyn Send + Sync>>,
 ) -> Vec<Result<MultipartSourceInspection>> {
-    join_all(
-        disks
-            .iter()
-            .map(|disk| inspect_cleanup_disk(disk.as_ref(), path, probe_lineage)),
-    )
+    join_all(disks.iter().map(|disk| async {
+        let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
+        match recover_on_disk(
+            disk,
+            request(path, MultipartSourceOperation::Inspect { lineage: None }),
+            namespace_owner.cloned(),
+        )
+        .await?
+        {
+            MultipartSourceResponse::Inspected(inspection) => Ok(inspection),
+            _ => Err(DiskError::FileCorrupt),
+        }
+    }))
     .await
 }
 
@@ -608,8 +551,8 @@ pub(in crate::set_disk) async fn cleanup_source_metadata(
             metadata,
             errors,
             certified_original: None,
+            quorum_retired_original: None,
             inspection_error,
-            inspection: SourceCleanupInspection { ids, slots: inspections },
         });
     }
     for (slot, original) in originals.iter_mut().enumerate() {
@@ -619,6 +562,7 @@ pub(in crate::set_disk) async fn cleanup_source_metadata(
         } else {
             errors[slot] = Some(match &inspections[slot] {
                 Err(error) => error.clone(),
+                Ok(inspection) if inspection.root_missing && inspection.snapshot.is_none() => DiskError::FileNotFound,
                 Ok(_) => DiskError::ErasureWriteQuorum,
             });
         }
@@ -626,16 +570,90 @@ pub(in crate::set_disk) async fn cleanup_source_metadata(
     let certificate = existing_abort_certificate(&inspections, &ids, authority)?;
     let certified_original = if let Some(certificate) = certificate {
         let mut original = None;
+        let mut verified_slots = 0;
         for (slot, inspected) in inspections.iter().enumerate() {
-            let inspection = inspected.as_ref().map_err(|_| DiskError::ErasureWriteQuorum)?;
-            if certified_abort_slot(inspection, slot, ids[slot], &certificate)?.is_some()
-                && original.is_none()
-                && errors[slot].is_none()
+            let inspection = match inspected {
+                Ok(inspection) => inspection,
+                Err(DiskError::FileCorrupt) => return Err(DiskError::FileCorrupt),
+                Err(DiskError::ConditionalDeleteConflict) => return Err(DiskError::ErasureWriteQuorum),
+                Err(_) => continue,
+            };
+            if ids[slot] != Some(inspection.disk_id) || certificate.disk_ids.get(slot) != Some(&inspection.disk_id) {
+                return Err(DiskError::FileCorrupt);
+            }
+            if inspection.root_missing && inspection.snapshot.is_none() {
+                verified_slots += 1;
+                continue;
+            }
+            let snapshot = inspection.snapshot.as_ref().ok_or(DiskError::ErasureWriteQuorum)?;
+            if snapshot.lineage != certificate.round.lineage {
+                return Err(DiskError::FileCorrupt);
+            }
+            if snapshot.phase == MultipartSourcePhase::Aborting
+                && (snapshot.generation.epoch < certificate.round.generation.epoch
+                    || snapshot.head_sha256.is_some()
+                    || snapshot.capability_sha256.is_some())
             {
+                return Err(DiskError::ErasureWriteQuorum);
+            }
+            verified_slots += 1;
+            if original.is_none() && errors[slot].is_none() {
                 original = Some(metadata[slot].clone());
             }
         }
+        if verified_slots < certificate.round.lineage.geometry.write_quorum() {
+            return Err(DiskError::ErasureWriteQuorum);
+        }
         original
+    } else {
+        None
+    };
+    let quorum_retired_original = if certified_original.is_none() {
+        let valid_slots = errors
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, err)| err.is_none().then_some(slot))
+            .collect::<Vec<_>>();
+        if let Some(&first_slot) = valid_slots.first()
+            && let Some(first_lineage) = inspections[first_slot]
+                .as_ref()
+                .ok()
+                .and_then(|inspection| inspection.snapshot.as_ref().map(|snapshot| &snapshot.lineage))
+        {
+            let first = &metadata[first_slot];
+            let data_blocks = first_lineage.geometry.data_blocks;
+            let write_quorum = first_lineage.geometry.write_quorum();
+            let mut verified_missing = 0;
+            let mut blocked = false;
+            for (slot, inspected) in inspections.iter().enumerate() {
+                match inspected {
+                    Ok(inspection) => {
+                        if ids[slot] != Some(inspection.disk_id) {
+                            return Err(DiskError::FileCorrupt);
+                        }
+                        if inspection.root_missing && inspection.snapshot.is_none() {
+                            verified_missing += 1;
+                        } else if let Some(snapshot) = inspection.snapshot.as_ref() {
+                            if &snapshot.lineage != first_lineage {
+                                blocked = true;
+                            }
+                        } else {
+                            blocked = true;
+                        }
+                    }
+                    Err(DiskError::FileCorrupt) => return Err(DiskError::FileCorrupt),
+                    Err(DiskError::ConditionalDeleteConflict) => blocked = true,
+                    Err(_) => {}
+                }
+            }
+            if !blocked && data_blocks > 0 && valid_slots.len() < data_blocks && verified_missing >= write_quorum {
+                Some(first.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -643,8 +661,8 @@ pub(in crate::set_disk) async fn cleanup_source_metadata(
         metadata,
         errors,
         certified_original,
+        quorum_retired_original,
         inspection_error,
-        inspection: SourceCleanupInspection { ids, slots: inspections },
     })
 }
 
@@ -710,42 +728,41 @@ pub(in crate::set_disk) async fn upgrade_legacy_source(
     Ok(())
 }
 
-/// Close every native participant without touching target metadata or bytes.
-/// No source delete is dispatched until every surviving root has durably bound
-/// the same complete N-proof certificate.
+/// Close native participants at write quorum without touching target metadata or bytes.
+/// No source delete is dispatched until write-quorum participants are closed or
+/// verified absent and every participating surviving root has durably bound the
+/// same certificate.
 pub(in crate::set_disk) async fn prepare_source_cleanup(
     disks: &[Option<DiskStore>],
+    cohort_disk_ids: &[Uuid],
     bucket: &str,
     object: &str,
     path: &str,
     require_native: bool,
     authority: &ProofVerificationContext,
 ) -> Result<SourceCleanupAuthority> {
-    prepare_source_cleanup_with_inspection(disks, (bucket, object, path), require_native, authority, None).await
-}
-
-pub(in crate::set_disk) async fn prepare_source_cleanup_with_inspection(
-    disks: &[Option<DiskStore>],
-    scope: (&str, &str, &str),
-    require_native: bool,
-    authority: &ProofVerificationContext,
-    inspection: Option<SourceCleanupInspection>,
-) -> Result<SourceCleanupAuthority> {
-    let (bucket, object, path) = scope;
     bind_multipart_proof_snapshot(disks, authority)?;
+    if cohort_disk_ids.is_empty() || cohort_disk_ids.len() != disks.len() || cohort_disk_ids.iter().any(Uuid::is_nil) {
+        return Err(DiskError::FileCorrupt);
+    }
     let ids = disk_ids(disks).await;
-    let inspections = match inspection {
-        Some(inspection) if inspection.ids == ids => inspection.slots,
-        _ => cleanup_inspections(disks, path, None).await,
-    };
-    let has_missing = inspections
-        .iter()
-        .any(|inspection| inspection.as_ref().is_ok_and(|inspection| inspection.root_missing));
-    let mut initial_sources = true;
+    for (slot, actual) in ids.iter().enumerate() {
+        if let Some(actual) = actual
+            && *actual != cohort_disk_ids[slot]
+        {
+            return Err(DiskError::FileCorrupt);
+        }
+    }
+    let mut inspections = cleanup_inspections(disks, path, None).await;
     let mut native = require_native;
+    let mut conflict_seen = false;
+    let mut unowned_dir_seen = false;
     for (slot, inspected) in inspections.iter().enumerate() {
         match inspected {
             Ok(inspection) => {
+                if ids[slot] != Some(inspection.disk_id) || inspection.disk_id != cohort_disk_ids[slot] {
+                    return Err(DiskError::FileCorrupt);
+                }
                 let original = cleanup_original(inspection, slot, ids[slot], bucket, object, path)?;
                 native |= inspection
                     .snapshot
@@ -755,89 +772,93 @@ pub(in crate::set_disk) async fn prepare_source_cleanup_with_inspection(
                     || inspection.abort_certificate.is_some();
                 if let Some(original) = original {
                     native |= recognized_native_source_controls(&original)?;
-                    if has_missing {
-                        let snapshot = inspection.snapshot.as_ref().ok_or(DiskError::FileCorrupt)?;
-                        let open_birth = snapshot.phase == MultipartSourcePhase::Active
-                            && snapshot.generation.epoch == 0
-                            && snapshot.head_sha256.is_some()
-                            && inspection.abort_round.is_none();
-                        let interrupted_abort = snapshot.phase == MultipartSourcePhase::Aborting
-                            && inspection
-                                .abort_round
-                                .as_ref()
-                                .is_some_and(|round| round.lineage == snapshot.lineage);
-                        initial_sources &= is_initial_native_source(&original)?
-                            && snapshot.publication.is_none()
-                            && snapshot.capability_sha256.is_none()
-                            && (open_birth || interrupted_abort);
-                    }
+                }
+                if !inspection.root_missing && inspection.snapshot.is_none() {
+                    unowned_dir_seen = true;
                 }
             }
-            Err(DiskError::FileCorrupt | DiskError::ConditionalDeleteConflict) => native = true,
+            Err(DiskError::FileCorrupt) => return Err(DiskError::FileCorrupt),
+            Err(DiskError::ConditionalDeleteConflict) => {
+                native = true;
+                conflict_seen = true;
+            }
             Err(_) => {}
         }
     }
     if !native {
         return Ok(SourceCleanupAuthority::Legacy);
     }
-    let existing = existing_abort_certificate(&inspections, &ids, authority)?;
-    let fresh = existing.is_none();
-    let certificate = if let Some(certificate) = existing {
-        certificate
-    } else {
-        let disk_ids = ids
-            .iter()
-            .copied()
-            .collect::<Option<Vec<_>>>()
-            .ok_or(DiskError::ErasureWriteQuorum)?;
-        let mut lineage: Option<&SourceLineage> = None;
-        let mut epoch = 0;
-        let mut present = 0;
-        for inspected in &inspections {
-            let inspection = inspected.as_ref().map_err(|_| DiskError::ErasureWriteQuorum)?;
-            let Some(snapshot) = inspection.snapshot.as_ref() else {
-                if inspection.root_missing {
-                    continue;
-                }
-                return Err(DiskError::ErasureWriteQuorum);
+    if conflict_seen || unowned_dir_seen {
+        return Err(DiskError::ErasureWriteQuorum);
+    }
+    let mut certificate = existing_abort_certificate(&inspections, &ids, authority)?;
+    if let Some(existing) = &certificate {
+        if existing.disk_ids != cohort_disk_ids {
+            return Err(DiskError::FileCorrupt);
+        }
+        let needs_new_round = inspections.iter().enumerate().any(|(slot, inspected)| {
+            let Ok(inspection) = inspected else {
+                return false;
             };
-            if lineage.is_some_and(|lineage| lineage != &snapshot.lineage) {
-                return Err(DiskError::FileCorrupt);
+            let Some(snapshot) = inspection.snapshot.as_ref() else {
+                return false;
+            };
+            snapshot.phase != MultipartSourcePhase::Aborting
+                || snapshot.generation.epoch < existing.round.generation.epoch
+                || inspection.abort_round.as_ref() != Some(&existing.round)
+                || !existing.proofs.iter().any(|proof| {
+                    proof.snapshot.physical_slot == slot
+                        && proof.snapshot.disk_id == inspection.disk_id
+                        && proof.kind == MultipartAbortProofKind::Prepared
+                })
+        });
+        if needs_new_round {
+            certificate = None;
+        }
+    }
+    if certificate.is_none() {
+        let mut lineage: Option<SourceLineage> = None;
+        let mut epoch = 0;
+        let mut eligible_slots = 0;
+        let mut snapshot_slots = 0;
+        let mut all_missing = true;
+        for inspected in &inspections {
+            let Ok(inspection) = inspected else {
+                all_missing = false;
+                continue;
+            };
+            if let Some(snapshot) = &inspection.snapshot {
+                all_missing = false;
+                if lineage.as_ref().is_some_and(|current| current != &snapshot.lineage) {
+                    return Err(DiskError::FileCorrupt);
+                }
+                epoch = epoch.max(snapshot.generation.epoch);
+                lineage = Some(snapshot.lineage.clone());
+                eligible_slots += 1;
+                snapshot_slots += 1;
+            } else if inspection.root_missing {
+                eligible_slots += 1;
+            } else {
+                all_missing = false;
             }
-            epoch = epoch.max(snapshot.generation.epoch);
-            lineage = Some(&snapshot.lineage);
-            present += 1;
+        }
+        if snapshot_slots == 0 {
+            return if all_missing {
+                Err(DiskError::FileNotFound)
+            } else {
+                Err(DiskError::ErasureWriteQuorum)
+            };
         }
         let lineage = lineage.ok_or(DiskError::ErasureWriteQuorum)?;
-        if present < disks.len() {
-            if lineage.geometry.disks() != disks.len()
-                || disk_ids
-                    .iter()
-                    .enumerate()
-                    .any(|(slot, id)| id.is_nil() || disk_ids[..slot].contains(id))
-            {
-                return Err(DiskError::FileCorrupt);
-            }
-            if !initial_sources || present < lineage.geometry.write_quorum() {
-                return Err(DiskError::ErasureWriteQuorum);
-            }
-            // Every configured disk must support this operation before writing
-            // either a fence or an irreversible source state.
-            let probed = cleanup_inspections(disks, path, Some(lineage)).await;
-            for (before, after) in inspections.iter().zip(&probed) {
-                let before = before.as_ref().map_err(|_| DiskError::ErasureWriteQuorum)?;
-                let after = after.as_ref().map_err(|_| DiskError::ErasureWriteQuorum)?;
-                if before.disk_id != after.disk_id
-                    || before.root_missing != after.root_missing
-                    || before.snapshot != after.snapshot
-                    || before.absence_fence_sha256 != after.absence_fence_sha256
-                {
-                    return Err(DiskError::ErasureWriteQuorum);
-                }
-            }
+        if lineage.geometry.disks() != disks.len() {
+            return Err(DiskError::FileCorrupt);
+        }
+        let q = lineage.geometry.write_quorum();
+        if eligible_slots < q {
+            return Err(DiskError::ErasureWriteQuorum);
         }
         let round = MultipartAbortRound {
-            lineage: lineage.clone(),
+            lineage,
             generation: SourceGeneration {
                 epoch: epoch.checked_add(1).ok_or(DiskError::FileCorrupt)?,
                 nonce: Uuid::new_v4(),
@@ -845,137 +866,130 @@ pub(in crate::set_disk) async fn prepare_source_cleanup_with_inspection(
             round: Uuid::new_v4(),
         };
         round.validate()?;
-        let mut proofs = vec![None; disks.len()];
-        // Fence missing disks first. If Init has already won ownership there,
-        // retry from a fresh inspection before retiring any original heads.
-        for absent in [true, false] {
-            if absent && present == disks.len() {
-                continue;
-            }
-            let prepared = join_all(
-                disks
-                    .iter()
-                    .zip(&inspections)
-                    .enumerate()
-                    .filter_map(|(slot, (disk, inspection))| {
-                        let expected = inspection.as_ref().ok()?.snapshot.as_ref();
-                        if expected.is_none() != absent {
-                            return None;
-                        }
-                        let round = round.clone();
-                        Some(async move {
-                            let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
-                            let operation = match expected {
-                                Some(expected) => MultipartSourceOperation::PrepareAbort {
-                                    expected: expected.clone(),
-                                    round,
-                                },
-                                None => MultipartSourceOperation::PrepareAbsentAbort { round },
-                            };
-                            match recover_on_disk(disk, request(path, operation), None).await? {
-                                MultipartSourceResponse::AbortPrepared(proof) => Ok((slot, proof)),
-                                _ => Err(DiskError::FileCorrupt),
-                            }
-                        })
-                    }),
-            )
-            .await;
-            for result in prepared {
-                let (slot, proof) = result?;
-                abort_slot(&proof, slot, ids[slot], &round.lineage, authority)?;
-                let expected_kind = if absent {
-                    MultipartAbortProofKind::PreparedAbsent
-                } else {
-                    MultipartAbortProofKind::Prepared
+        let prepared = join_all(disks.iter().zip(&inspections).map(|(disk, inspected)| {
+            let round = round.clone();
+            async move {
+                let Ok(inspection) = inspected else {
+                    return Ok(None);
                 };
-                if proof.kind != expected_kind
-                    || proof.round != round
-                    || proof.challenge != round.round
-                    || proof.snapshot.generation != round.generation
-                    || proof.certificate_sha256.is_some()
-                {
-                    return Err(DiskError::FileCorrupt);
+                let Some(disk) = disk.as_ref() else {
+                    return Ok(None);
+                };
+                let operation = if let Some(expected) = inspection.snapshot.clone() {
+                    MultipartSourceOperation::PrepareAbort { expected, round }
+                } else if inspection.root_missing {
+                    MultipartSourceOperation::PrepareMissingAbort { round }
+                } else {
+                    return Ok(None);
+                };
+                match recover_on_disk(disk, request(path, operation), None).await {
+                    Ok(MultipartSourceResponse::AbortPrepared(proof)) => Ok(Some(proof)),
+                    Ok(_) | Err(DiskError::FileCorrupt) => Err(DiskError::FileCorrupt),
+                    Err(_) => Ok(None),
                 }
-                proofs[slot] = Some(proof);
             }
+        }))
+        .await;
+        let mut proofs = Vec::with_capacity(disks.len());
+        let mut prepared_count = 0;
+        for (slot, result) in prepared.into_iter().enumerate() {
+            let Some(proof) = result? else { continue };
+            match proof.kind {
+                MultipartAbortProofKind::Prepared => {
+                    abort_slot(&proof, slot, ids[slot], &round.lineage, authority)?;
+                    prepared_count += 1;
+                }
+                MultipartAbortProofKind::RootMissing => {
+                    abort_missing_slot(&proof, slot, ids[slot], &round.lineage, authority)?;
+                }
+                _ => return Err(DiskError::FileCorrupt),
+            }
+            if proof.round != round
+                || proof.challenge != round.round
+                || proof.snapshot.generation != round.generation
+                || proof.certificate_sha256.is_some()
+            {
+                return Err(DiskError::FileCorrupt);
+            }
+            proofs.push(proof);
+        }
+        if prepared_count == 0 || proofs.len() < q {
+            return Err(DiskError::ErasureWriteQuorum);
         }
         let complete = MultipartAbortCertificate {
             round,
-            disk_ids,
-            proofs: proofs
-                .into_iter()
-                .collect::<Option<_>>()
-                .ok_or(DiskError::ErasureWriteQuorum)?,
+            disk_ids: cohort_disk_ids.to_vec(),
+            proofs,
         };
         abort_certificate_cohort(&complete, &ids, authority)?;
-        complete
-    };
+        certificate = Some(complete);
+        inspections = cleanup_inspections(disks, path, None).await;
+    }
+    let certificate = certificate.ok_or(DiskError::ErasureWriteQuorum)?;
+    let q = certificate.round.lineage.geometry.write_quorum();
     let digest = certificate.digest()?;
-    let expected = if fresh {
-        // Prepared already carries the exact durable snapshot checked by CommitAbort.
-        // Missing slots have no CommitAbort callback, so re-observe just those fences.
-        let certificate = &certificate;
-        let ids = &ids;
-        let absent = certificate
-            .proofs
-            .iter()
-            .enumerate()
-            .filter(|(_, proof)| proof.kind == MultipartAbortProofKind::PreparedAbsent)
-            .map(|(slot, _)| async move {
-                let inspection = inspect_cleanup_disk(disks[slot].as_ref(), path, None)
-                    .await
-                    .map_err(|_| DiskError::ErasureWriteQuorum)?;
-                if certified_abort_slot(&inspection, slot, ids[slot], certificate)?.is_some() {
-                    return Err(DiskError::ErasureWriteQuorum);
-                }
-                Ok(())
-            });
-        for result in join_all(absent).await {
-            result?;
+    let mut present = 0;
+    let mut missing_roots = 0;
+    for (slot, inspected) in inspections.iter().enumerate() {
+        let inspection = match inspected {
+            Ok(inspection) => inspection,
+            Err(DiskError::FileCorrupt) => return Err(DiskError::FileCorrupt),
+            Err(DiskError::ConditionalDeleteConflict) => return Err(DiskError::ErasureWriteQuorum),
+            Err(_) => continue,
+        };
+        if ids[slot] != Some(inspection.disk_id) || inspection.disk_id != cohort_disk_ids[slot] {
+            return Err(DiskError::FileCorrupt);
         }
-        certificate
-            .proofs
-            .iter()
-            .map(|proof| (proof.kind == MultipartAbortProofKind::Prepared).then(|| proof.snapshot.clone()))
-            .collect::<Vec<_>>()
-    } else {
-        let mut expected = Vec::with_capacity(disks.len());
-        for (slot, inspected) in inspections.iter().enumerate() {
-            let inspection = inspected.as_ref().map_err(|_| DiskError::ErasureWriteQuorum)?;
-            expected.push(certified_abort_slot(inspection, slot, ids[slot], &certificate)?.cloned());
+        if inspection.root_missing && inspection.snapshot.is_none() {
+            missing_roots += 1;
+            continue;
         }
-        if expected.iter().all(Option::is_none) {
-            return Err(DiskError::FileNotFound);
+        let snapshot = inspection.snapshot.as_ref().ok_or(DiskError::ErasureWriteQuorum)?;
+        if snapshot.phase != MultipartSourcePhase::Aborting
+            || snapshot.lineage != certificate.round.lineage
+            || snapshot.generation.epoch < certificate.round.generation.epoch
+            || snapshot.head_sha256.is_some()
+            || snapshot.capability_sha256.is_some()
+        {
+            return Err(DiskError::ErasureWriteQuorum);
         }
-        expected
-    };
-    let committed = join_all(disks.iter().zip(expected).map(|(disk, expected)| {
-        let certificate = &certificate;
+        present += 1;
+    }
+    if present == 0 {
+        return if missing_roots >= q {
+            Err(DiskError::FileNotFound)
+        } else {
+            Err(DiskError::ErasureWriteQuorum)
+        };
+    }
+    if present + missing_roots < q {
+        return Err(DiskError::ErasureWriteQuorum);
+    }
+    let committed = join_all(disks.iter().zip(&inspections).map(|(disk, inspected)| {
+        let certificate = certificate.clone();
         async move {
-            let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
-            let Some(expected) = expected else {
+            let Ok(inspection) = inspected else {
                 return Ok(None);
             };
-            match recover_on_disk(
-                disk,
-                request(
-                    path,
-                    MultipartSourceOperation::CommitAbort {
-                        expected,
-                        certificate: certificate.clone(),
-                    },
-                ),
-                None,
-            )
-            .await?
+            if inspection.root_missing && inspection.snapshot.is_none() {
+                return Ok(None);
+            }
+            let Some(disk) = disk.as_ref() else {
+                return Ok(None);
+            };
+            let expected = inspection.snapshot.clone().ok_or(DiskError::ErasureWriteQuorum)?;
+            match recover_on_disk(disk, request(path, MultipartSourceOperation::CommitAbort { expected, certificate }), None)
+                .await
             {
-                MultipartSourceResponse::AbortCommitted(proof) => Ok(Some(proof)),
-                _ => Err(DiskError::FileCorrupt),
+                Ok(MultipartSourceResponse::AbortCommitted(proof)) => Ok(Some(proof)),
+                Ok(_) | Err(DiskError::FileCorrupt) => Err(DiskError::FileCorrupt),
+                Err(_) => Ok(None),
             }
         }
     }))
     .await;
     let mut snapshots = Vec::with_capacity(disks.len());
+    let mut committed_count = 0;
     for (slot, result) in committed.into_iter().enumerate() {
         let Some(proof) = result? else {
             snapshots.push(None);
@@ -989,7 +1003,11 @@ pub(in crate::set_disk) async fn prepare_source_cleanup_with_inspection(
         {
             return Err(DiskError::FileCorrupt);
         }
+        committed_count += 1;
         snapshots.push(Some(proof.snapshot));
+    }
+    if committed_count == 0 || committed_count + missing_roots < q {
+        return Err(DiskError::ErasureWriteQuorum);
     }
     Ok(SourceCleanupAuthority::Native {
         certificate: Box::new(certificate),
@@ -1001,36 +1019,34 @@ pub(in crate::set_disk) async fn delete_closed_source(
     disks: &[Option<DiskStore>],
     path: &str,
     certificate: &MultipartAbortCertificate,
-    snapshots: Vec<Option<MultipartSourceSnapshot>>,
+    snapshots: Vec<Option<crate::disk::multipart_source::MultipartSourceSnapshot>>,
     authority: &ProofVerificationContext,
     quorum: usize,
 ) -> Result<()> {
+    let q = certificate.round.lineage.geometry.write_quorum().max(quorum);
     let ids = disk_ids(disks).await;
     abort_certificate_cohort(certificate, &ids, authority)?;
     if snapshots.len() != disks.len() {
         return Err(DiskError::FileCorrupt);
     }
     let digest = certificate.digest()?;
-    let deleted = join_all(disks.iter().zip(snapshots).map(|(disk, expected)| async move {
-        let Some(expected) = expected else {
-            return Ok(None);
-        };
-        let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
-        match recover_on_disk(
-            disk,
-            request(
-                path,
-                MultipartSourceOperation::DeleteAborted {
-                    expected,
-                    certificate: certificate.clone(),
-                },
-            ),
-            None,
-        )
-        .await?
-        {
-            MultipartSourceResponse::AbortDeleted(proof) => Ok(Some(proof)),
-            _ => Err(DiskError::FileCorrupt),
+    let deleted = join_all(disks.iter().zip(snapshots).map(|(disk, expected)| {
+        let certificate = certificate.clone();
+        async move {
+            let Some(expected) = expected else {
+                return Ok(None);
+            };
+            let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
+            match recover_on_disk(
+                disk,
+                request(path, MultipartSourceOperation::DeleteAborted { expected, certificate }),
+                None,
+            )
+            .await?
+            {
+                MultipartSourceResponse::AbortDeleted(proof) => Ok(Some(proof)),
+                _ => Err(DiskError::FileCorrupt),
+            }
         }
     }))
     .await;
@@ -1053,18 +1069,27 @@ pub(in crate::set_disk) async fn delete_closed_source(
             Err(_) => failed = true,
         }
     }
-    if count >= quorum {
+    if count >= q {
         return Ok(());
     }
-    if !failed {
-        // A cold residual can be smaller than Q. Do not count absent roots as
-        // votes: prove every configured root is physically absent instead.
+    if !failed || count > 0 {
         let after = cleanup_inspections(disks, path, None).await;
-        if after.iter().enumerate().all(|(slot, inspected)| {
-            inspected
-                .as_ref()
-                .is_ok_and(|inspection| matches!(certified_abort_slot(inspection, slot, ids[slot], certificate), Ok(None)))
-        }) {
+        let mut absent = 0;
+        for (slot, inspected) in after.iter().enumerate() {
+            match inspected {
+                Ok(inspection) => {
+                    if ids[slot] != Some(inspection.disk_id) || certificate.disk_ids.get(slot) != Some(&inspection.disk_id) {
+                        return Err(DiskError::FileCorrupt);
+                    }
+                    if inspection.root_missing && inspection.snapshot.is_none() {
+                        absent += 1;
+                    }
+                }
+                Err(DiskError::FileCorrupt) => return Err(DiskError::FileCorrupt),
+                Err(_) => {}
+            }
+        }
+        if absent >= q && (!failed || count > 0) {
             return Ok(());
         }
     }
@@ -1106,15 +1131,37 @@ pub(in crate::set_disk) async fn recover_source(
         })
         .cloned();
     let Some(lineage) = lineage else {
-        return if inspections.iter().enumerate().all(|(slot, inspection)| {
+        if inspections.iter().enumerate().all(|(slot, inspection)| {
             inspection
                 .as_ref()
                 .is_some_and(|inspection| inspection.snapshot.is_none() && ids[slot] == Some(inspection.disk_id))
         }) {
-            Ok(SourceRecovery::Missing)
-        } else {
-            Err(DiskError::ErasureWriteQuorum)
-        };
+            return Ok(SourceRecovery::Missing);
+        }
+        if owned.is_none() && disks.len() > 1 {
+            let detailed = cleanup_inspections(disks, path, namespace_owner.as_ref()).await;
+            let mut verified_missing = 0;
+            let mut clean = true;
+            for (slot, inspected) in detailed.iter().enumerate() {
+                match inspected {
+                    Ok(inspection) => {
+                        if ids[slot] == Some(inspection.disk_id) && inspection.root_missing && inspection.snapshot.is_none() {
+                            verified_missing += 1;
+                        } else {
+                            clean = false;
+                        }
+                    }
+                    Err(DiskError::FileCorrupt | DiskError::ConditionalDeleteConflict) => {
+                        clean = false;
+                    }
+                    Err(_) => {}
+                }
+            }
+            if clean && verified_missing > disks.len() / 2 {
+                return Ok(SourceRecovery::Missing);
+            }
+        }
+        return Err(DiskError::ErasureWriteQuorum);
     };
     lineage.validate()?;
     if lineage.bucket != bucket || lineage.object != object || lineage.path != path || lineage.geometry.disks() != disks.len() {
@@ -1153,6 +1200,18 @@ pub(in crate::set_disk) async fn recover_source(
             if copies >= q && seal_consumed(disks, &ids, &inspections, &publication, authority).await? {
                 return Ok(SourceRecovery::Terminal);
             }
+        }
+        let missing_roots = inspections
+            .iter()
+            .enumerate()
+            .filter(|(slot, inspection)| {
+                inspection.as_ref().is_some_and(|inspection| {
+                    inspection.root_missing && inspection.snapshot.is_none() && ids[*slot] == Some(inspection.disk_id)
+                })
+            })
+            .count();
+        if missing_roots >= q {
+            return Ok(SourceRecovery::Missing);
         }
     }
     let active = inspections
