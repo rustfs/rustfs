@@ -17,7 +17,7 @@ use crate::storage_api::error::{PoolMetadataError, QuotaError, StorageError, unr
 use http::StatusCode;
 use rustfs_kms::KmsUnavailableError;
 use rustfs_lock::LockError;
-use rustfs_s3_types::S3ErrorCode;
+use rustfs_s3_types::{S3ErrorCode, error_source_ref, shared_error_source};
 use rustfs_sse::{SseError, data_plane_kms_error};
 
 const CONTENT_SHA256_MISMATCH_CODE: &str = "XAmzContentSHA256Mismatch";
@@ -241,7 +241,7 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_deref().map(|source| source as _)
+        self.source.as_deref().map(|source| error_source_ref(source) as _)
     }
 }
 
@@ -638,7 +638,7 @@ impl From<ApiError> for rustfs_s3_types::S3Error {
     fn from(err: ApiError) -> Self {
         let status = custom_error_status(&err.code);
         let cause = if err.code == S3ErrorCode::ServiceUnavailable {
-            err.source.as_deref().and_then(|source| service_unavailable_cause(source))
+            std::error::Error::source(&err).and_then(service_unavailable_cause)
         } else {
             None
         };
@@ -1048,28 +1048,13 @@ impl From<StorageError> for ApiError {
     }
 }
 
-#[derive(Debug)]
-struct SharedStorageError(std::sync::Arc<StorageError>);
-
-impl std::fmt::Display for SharedStorageError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&*self.0, formatter)
-    }
-}
-
-impl std::error::Error for SharedStorageError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref())
-    }
-}
-
 impl From<std::sync::Arc<StorageError>> for ApiError {
     fn from(err: std::sync::Arc<StorageError>) -> Self {
         let (code, message) = Self::storage_error_response(&err);
         Self {
             code,
             message,
-            source: Some(Box::new(SharedStorageError(err))),
+            source: Some(shared_error_source(err)),
         }
     }
 }
@@ -2352,18 +2337,19 @@ mod tests {
     #[test]
     fn shared_bucket_validation_error_preserves_s3_response_and_original_source() {
         let shared = std::sync::Arc::new(StorageError::other(KmsUnavailableError));
-        let response = ApiError::from(std::sync::Arc::clone(&shared));
-        assert_eq!(response.code, S3ErrorCode::ServiceUnavailable);
-        assert_eq!(response.message, ApiError::error_code_to_message(&response.code));
-        assert!(
-            error_chain_find(response.source.as_deref().unwrap(), |cause| {
-                cause
-                    .downcast_ref::<StorageError>()
-                    .filter(|original| std::ptr::eq(*original, shared.as_ref()))
-                    .map(|_| ())
-            })
-            .is_some()
-        );
+        let assert_original = |source: &(dyn std::error::Error + 'static)| {
+            let storage = source.downcast_ref::<StorageError>().expect("direct storage cause");
+            assert!(std::ptr::eq(storage, shared.as_ref()));
+        };
+        let responses = [ApiError::from(shared.clone()), ApiError::from(shared.clone())];
+        for response in responses {
+            assert_eq!(response.code, S3ErrorCode::ServiceUnavailable);
+            assert_eq!(response.message, ApiError::error_code_to_message(&response.code));
+            assert_original(std::error::Error::source(&response).unwrap());
+            let s3 = OwnedS3Error::from(response);
+            assert_original(s3.source().unwrap());
+            assert_original(std::error::Error::source(&s3).unwrap());
+        }
     }
 
     #[test]
