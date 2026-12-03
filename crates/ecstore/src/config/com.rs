@@ -3021,7 +3021,7 @@ mod tests {
             r#"{"version":"1","s3vectors_maintenance":null}"#,
             r#"{"version":"1","s3vectors_maintenance":{"enable":true}}"#,
             r#"{"version":"1","s3vectors_maintenance":{"enable":"ON"}}"#,
-            r#"{"version":"1","s3vectors_maintenance":{"enable":"on","execution_account":""}}"#,
+            r#"{"version":"1","s3vectors_maintenance":{"enable":"on","execution_account":"sys:vector-maintenance"}}"#,
             r#"{"version":"1","s3vectors_maintenance":{"enable":"off","comment":"ignored"}}"#,
             r#"{"version":"1","s3vectors_maintenance":{"other":{"enable":"off"}}}"#,
             r#"{"version":"1","s3vectors_maintenance":{"enable":"off","enable":"on","execution_account":"worker"}}"#,
@@ -3056,6 +3056,16 @@ mod tests {
             .expect("maintenance defaults must be registered");
         assert_eq!(defaults.get("enable"), "off");
         assert_eq!(defaults.get("execution_account"), "");
+        for input in [
+            r#"{"version":"1"}"#,
+            r#"{"s3vectors_maintenance":{}}"#,
+            r#"{"s3vectors_maintenance":{"execution_account":"worker"}}"#,
+            r#"{"s3vectors_maintenance":{"enable":"off"}}"#,
+        ] {
+            let config = decode_server_config_blob(input.as_bytes()).expect("decode maintenance configuration");
+            let kvs = config.get_value("s3vectors_maintenance", "_").expect("maintenance target");
+            assert_eq!(kvs.get(ENABLE_KEY), "off", "unexpected maintenance opt-in for {input}");
+        }
     }
 
     #[tokio::test]
@@ -6199,13 +6209,19 @@ mod tests {
             Value::String("on".into())
         );
 
-        // Resetting back to defaults on an existing seed that already contains s3vectors_maintenance
-        // must overwrite the existing entry back to "off".
-        let reset_blob = encode_server_config_blob(&default_cfg, Some(&enabled_blob)).expect("encode reset config");
-        let reset_parsed: serde_json::Map<String, Value> = serde_json::from_slice(&reset_blob).expect("parse reset config");
+        let reset_blob = encode_server_config_blob(&default_cfg, Some(&enabled_blob)).expect("reset configured maintenance");
+        let reset: Value = serde_json::from_slice(&reset_blob).expect("parse reset config");
         assert_eq!(
-            reset_parsed[rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS]["enable"],
-            Value::String("off".into())
+            reset[rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS],
+            serde_json::json!({"enable": "off", "execution_account": ""})
+        );
+        let decoded = decode_server_config_blob(&reset_blob).expect("decode disabled vector maintenance");
+        assert_eq!(
+            decoded
+                .get_value(rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS, DEFAULT_DELIMITER)
+                .expect("explicit maintenance configuration")
+                .get(ENABLE_KEY),
+            "off"
         );
     }
 }

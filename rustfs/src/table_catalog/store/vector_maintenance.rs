@@ -1230,16 +1230,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         &self,
         resource: &CatalogResourceIdentity,
         binding: &VectorMaintenanceBindingV1,
-        inspect: impl FnMut(&VectorRetirementAuthorizationV1) -> TableCatalogStoreResult<()>,
-    ) -> TableCatalogStoreResult<()> {
-        self.visit_vector_retirements_with_budget(resource, binding, None, inspect)
-            .await
-    }
-    async fn visit_vector_retirements_with_budget(
-        &self,
-        resource: &CatalogResourceIdentity,
-        binding: &VectorMaintenanceBindingV1,
-        budget: Option<&VectorMaintenanceDiscoveryBudget>,
         mut inspect: impl FnMut(&VectorRetirementAuthorizationV1) -> TableCatalogStoreResult<()>,
     ) -> TableCatalogStoreResult<()> {
         binding.validate()?;
@@ -1252,11 +1242,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .ok_or_else(|| maintenance_error("retirement chain ended before its declared count"))?;
             if !seen.insert(reference.object_key.clone()) {
                 return Err(maintenance_error("cyclic retirement chain"));
-            }
-            if budget.is_some_and(|budget| !budget.try_start_call()) {
-                return Err(TableCatalogStoreError::Unavailable(
-                    "CapacityExceeded: incomplete retirement-chain validation budget".into(),
-                ));
             }
             let object = self.maintenance_read_ref(&CatalogMetadataRef::try_from(&reference)?).await?;
             let authorization = decode_vector_maintenance_record::<VectorRetirementAuthorizationV1>(&object.data)?;

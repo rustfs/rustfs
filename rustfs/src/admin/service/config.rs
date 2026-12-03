@@ -319,7 +319,7 @@ fn validate_identity_openid_config(config: &ServerConfig) -> S3Result<()> {
 async fn validate_vector_maintenance_config(context: Option<&AppContext>, config: &ServerConfig) -> S3Result<()> {
     let config = crate::table_catalog::VectorMaintenanceRuntimeConfig::from_server_config(config)
         .map_err(|error| invalid_request(format!("invalid Vector maintenance config: {error}")))?;
-    if config.enabled {
+    if config.enabled && !config.execution_account.is_empty() {
         let context = context.ok_or_else(|| invalid_request("Vector maintenance requires an initialized IAM instance"))?;
         crate::app::vector_usecase::maintenance::resolve_identity(context, &config.execution_account)
             .await

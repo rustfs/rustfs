@@ -33,6 +33,7 @@ use object_store_lance::{ObjectStoreExt, path::Path};
 use prost::Message;
 
 use super::{LanceManifestError, manifest::*, schema};
+use crate::vector::engine::VectorSnapshotOps;
 
 fn dimension() -> NonZeroU32 {
     NonZeroU32::new(3).unwrap()
@@ -67,43 +68,38 @@ async fn binary_manifest_roundtrip() {
     assert_eq!(validated.manifest(), &manifest);
     assert_eq!(validated.exact_file(), &bytes);
     assert_eq!(validated.content_identity().content_length(), bytes.len() as u64);
-    assert!(lance_arrow::json::is_json_field(ArrowSchema::from(&validated.manifest().schema).field(2)));
+    assert_eq!(&validated.manifest().schema, &schema::vector_schema(dimension()).unwrap());
 }
 
 #[tokio::test]
 async fn wrong_schema_rejected() {
     let valid = ArrowSchema::from(&schema::vector_schema(dimension()).unwrap());
-    let wrong_fields = [
-        vec![
-            Field::new("key", DataType::Utf8, true),
-            valid.field(1).clone(),
-            valid.field(2).clone(),
-        ],
-        vec![
-            valid.field(0).clone(),
-            Field::new(
-                "vector",
-                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 4),
-                false,
-            ),
-            valid.field(2).clone(),
-        ],
-        vec![
-            valid.field(0).clone(),
-            Field::new(
-                "vector",
-                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float64, false)), 3),
-                false,
-            ),
-            valid.field(2).clone(),
-        ],
-        vec![
-            valid.field(0).clone(),
-            valid.field(1).clone(),
-            Field::new("metadata", DataType::LargeBinary, true),
-        ],
-        vec![valid.field(1).clone(), valid.field(0).clone(), valid.field(2).clone()],
-    ];
+    let base_fields: Vec<Field> = valid.fields().iter().map(|field| (**field).clone()).collect();
+
+    let mut nullable_key = base_fields.clone();
+    nullable_key[0] = Field::new("key", DataType::Utf8, true);
+
+    let mut wrong_dim = base_fields.clone();
+    wrong_dim[1] = Field::new(
+        "vector",
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 4),
+        false,
+    );
+
+    let mut wrong_elem = base_fields.clone();
+    wrong_elem[1] = Field::new(
+        "vector",
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float64, false)), 3),
+        false,
+    );
+
+    let mut wrong_meta = base_fields.clone();
+    wrong_meta[2] = Field::new(wrong_meta[2].name(), DataType::Int64, true);
+
+    let mut swapped = base_fields.clone();
+    swapped.swap(0, 1);
+
+    let wrong_fields = [nullable_key, wrong_dim, wrong_elem, wrong_meta, swapped];
     for fields in wrong_fields {
         let (mut manifest, _) = fixture().await;
         manifest.schema = Schema::try_from(&ArrowSchema::new(fields)).unwrap();
@@ -594,8 +590,8 @@ fn manifest_binding_rejects_duplicate_unknown_and_mismatched_configuration() {
     assert!(VectorManifestBindingV1::decode(binding, &resource, &index).is_ok());
     let duplicate = binding.replacen("{", "{\"dimension\":3,", 1);
     assert!(VectorManifestBindingV1::decode(&duplicate, &resource, &index).is_err());
-    let unknown = binding.replacen("{", "{\"unexpected\":true,", 1);
-    assert!(VectorManifestBindingV1::decode(&unknown, &resource, &index).is_err());
+    let additive = binding.replacen("{", "{\"unexpected\":true,", 1);
+    assert!(VectorManifestBindingV1::decode(&additive, &resource, &index).is_ok());
     let mut missing: serde_json::Value = serde_json::from_str(binding).unwrap();
     missing.as_object_mut().unwrap().remove("encryption_descriptor_sha256");
     assert!(VectorManifestBindingV1::decode(&missing.to_string(), &resource, &index).is_err());
@@ -663,11 +659,28 @@ async fn descriptor_rejects_missing_optional_fields_and_reference_substitution()
         assert!(LanceManifestDescriptorV1::decode(&changed, &resource, &index).is_err());
     }
     for (field, value) in [
-        ("descriptor_version", serde_json::json!(2)),
         ("library_version", serde_json::json!("15.0.0")),
+        ("library_version", serde_json::json!("16.0.0")),
+        ("unknown_field", serde_json::json!(true)),
+    ] {
+        let mut payload: serde_json::Value = serde_json::from_slice(descriptor.payload()).unwrap();
+        payload[field] = value;
+        let changed = crate::table_catalog::CatalogFormatDescriptor::try_new(
+            1,
+            crate::table_catalog::CatalogFormat::Lance,
+            1,
+            reference.clone(),
+            serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap();
+        assert!(LanceManifestDescriptorV1::decode(&changed, &resource, &index).is_ok(), "{field}");
+    }
+    for (field, value) in [
+        ("descriptor_version", serde_json::json!(2)),
+        ("library_version", serde_json::json!("")),
         ("footer_minor", serde_json::json!(3)),
         ("data_storage_version", serde_json::json!("2.1")),
-        ("unknown_field", serde_json::json!(true)),
+        ("ann_partitions", serde_json::json!(0)),
     ] {
         let mut payload: serde_json::Value = serde_json::from_slice(descriptor.payload()).unwrap();
         payload[field] = value;
@@ -1889,15 +1902,17 @@ fn initialization_payload_rejects_noncanonical_and_invalid_records() {
     let bytes = super::initial::encode_initialization_payload(&index_spec()).unwrap();
     let mut padded = bytes.clone();
     padded.push(b' ');
-    assert!(super::initial::decode_initialization_payload(&padded, &encryption).is_err());
+    assert!(super::initial::decode_initialization_payload(&padded, &encryption).is_ok());
     let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let mut additive = original.clone();
+    additive["extra"] = serde_json::json!(true);
+    assert!(super::initial::decode_initialization_payload(&serde_json::to_vec(&additive).unwrap(), &encryption).is_ok());
     for (field, value) in [
         ("encoding_version", serde_json::json!(2)),
         ("dimension", serde_json::json!(0)),
         ("dimension", serde_json::json!(4097)),
         ("data_type", serde_json::json!("float64")),
         ("non_filterable_metadata_keys", serde_json::json!(["same", "same"])),
-        ("extra", serde_json::json!(true)),
     ] {
         let mut changed = original.clone();
         changed[field] = value;
@@ -3022,15 +3037,35 @@ async fn service_list_vectors_does_not_return_incomplete_success_without_a_token
     assert!(first.next_token.is_some());
     input.max_results = Some(1000);
     context.request = Request::ListVectors(input.clone());
+    let crate::vector::service::VectorExecution::Complete(crate::vector::protocol::Response::ListVectors(keys_only)) =
+        service.execute(&context).await.unwrap()
+    else {
+        panic!("ListVectors keys-only page");
+    };
+    assert_eq!(
+        keys_only.vectors.len(),
+        34,
+        "keys-only projection omits hidden metadata from page metering"
+    );
+    assert!(keys_only.next_token.is_none());
+    assert!(
+        keys_only
+            .vectors
+            .iter()
+            .all(|row| row.data.is_none() && row.metadata.is_none())
+    );
+
+    input.return_metadata = Some(true);
+    context.request = Request::ListVectors(input.clone());
     let crate::vector::service::VectorExecution::Complete(crate::vector::protocol::Response::ListVectors(first)) =
         service.execute(&context).await.unwrap()
     else {
         panic!("ListVectors byte-bounded page");
     };
     assert!(first.vectors.len() < 34);
-    assert!(first.vectors.iter().all(|row| row.data.is_none() && row.metadata.is_none()));
+    assert!(first.vectors.iter().all(|row| row.data.is_none() && row.metadata.is_some()));
     input.next_token = first.next_token;
-    assert!(input.next_token.is_some(), "processed data includes omitted fields");
+    assert!(input.next_token.is_some(), "returned metadata enforces the 1 MiB response budget");
     context.request = Request::ListVectors(input.clone());
     let crate::vector::service::VectorExecution::Complete(crate::vector::protocol::Response::ListVectors(second)) =
         service.execute(&context).await.unwrap()
@@ -3986,34 +4021,90 @@ fn metadata_byte_limits_validate_complete_records_before_batch_creation() {
     use super::dataset::{DatasetError, VectorRecord, record_batch};
 
     let index = index_spec();
-    for (key, maximum) in [("private", 40_960), ("group", 2_048)] {
-        for (unit, encoded_bytes) in [("x", 1), ("é", 2), ("\"\\\n", 6)] {
-            for size in [maximum - 1, maximum, maximum + 1] {
-                // The ASCII key plus braces, quotes and colon has seven bytes of JSON overhead.
-                let payload_bytes = size - key.len() - 7;
-                let value = unit.repeat(payload_bytes / encoded_bytes) + &"x".repeat(payload_bytes % encoded_bytes);
-                let metadata = serde_json::json!({(key): value}).as_object().unwrap().clone();
-                assert_eq!(serde_json::to_vec(&metadata).unwrap().len(), size);
-                let records = [
-                    VectorRecord {
-                        key: "first-valid".into(),
-                        data: vec![1.0, 2.0, 3.0],
-                        metadata: None,
-                    },
-                    VectorRecord {
-                        key: "sized".into(),
-                        data: vec![1.0, 2.0, 3.0],
-                        metadata: Some(metadata),
-                    },
-                ];
-                let result = record_batch(&records, &index);
-                if size <= maximum {
-                    assert_eq!(result.unwrap().num_rows(), 2);
-                } else {
-                    let error = result.expect_err("one oversized record must reject the complete batch");
-                    assert!(matches!(error, DatasetError::InvalidVector(_)), "{error:?}");
-                }
+    // Non-filterable total metadata limit: 102,400 serialized JSON bytes.
+    for (unit, encoded_bytes) in [("x", 1), ("é", 2), ("\"\\\n", 6)] {
+        for size in [102_399, 102_400, 102_401] {
+            let key = "private";
+            let payload_bytes = size - key.len() - 7;
+            let value = unit.repeat(payload_bytes / encoded_bytes) + &"x".repeat(payload_bytes % encoded_bytes);
+            let metadata = serde_json::json!({(key): value}).as_object().unwrap().clone();
+            assert_eq!(serde_json::to_vec(&metadata).unwrap().len(), size);
+            let records = [
+                VectorRecord {
+                    key: "first-valid".into(),
+                    data: vec![1.0, 2.0, 3.0],
+                    metadata: None,
+                },
+                VectorRecord {
+                    key: "sized".into(),
+                    data: vec![1.0, 2.0, 3.0],
+                    metadata: Some(metadata),
+                },
+            ];
+            let result = record_batch(&records, &index);
+            if size <= 102_400 {
+                assert_eq!(result.unwrap().num_rows(), 2);
+            } else {
+                let error = result.expect_err("one oversized record must reject the complete batch");
+                assert!(matches!(error, DatasetError::InvalidVector(_)), "{error:?}");
             }
+        }
+    }
+    // Individual filterable string limit: 2,048 UTF-8 bytes.
+    for unit in ["x", "é", "\"\\\n"] {
+        let unit_utf8 = unit.len();
+        for utf8_len in [2_047, 2_048, 2_049] {
+            let value = unit.repeat(utf8_len / unit_utf8) + &"x".repeat(utf8_len % unit_utf8);
+            assert_eq!(value.len(), utf8_len);
+            let metadata = serde_json::json!({"group": value}).as_object().unwrap().clone();
+            let records = [
+                VectorRecord {
+                    key: "first-valid".into(),
+                    data: vec![1.0, 2.0, 3.0],
+                    metadata: None,
+                },
+                VectorRecord {
+                    key: "sized-string".into(),
+                    data: vec![1.0, 2.0, 3.0],
+                    metadata: Some(metadata),
+                },
+            ];
+            let result = record_batch(&records, &index);
+            if utf8_len <= 2_048 {
+                assert_eq!(result.unwrap().num_rows(), 2);
+            } else {
+                let error = result.expect_err("oversized filterable string must reject the complete batch");
+                assert!(matches!(error, DatasetError::InvalidVector(_)), "{error:?}");
+            }
+        }
+    }
+    // Filterable metadata object limit across multiple keys: 40,960 serialized JSON bytes.
+    for filterable_size in [40_959usize, 40_960, 40_961] {
+        let mut metadata = serde_json::Map::new();
+        for ordinal in 0..20 {
+            metadata.insert(format!("f{ordinal:02}"), serde_json::Value::String("a".repeat(2_000)));
+        }
+        metadata.insert("f20".into(), serde_json::Value::String(String::new()));
+        let empty_tail_bytes = serde_json::to_vec(&metadata).unwrap().len();
+        let tail_len = filterable_size
+            .checked_sub(empty_tail_bytes)
+            .expect("filterable size >= empty f20 baseline");
+        assert!(tail_len <= 2_048, "each filterable string stays within 2048 UTF-8 bytes");
+        metadata.insert("f20".into(), serde_json::Value::String("x".repeat(tail_len)));
+        assert_eq!(serde_json::to_vec(&metadata).unwrap().len(), filterable_size);
+        let result = record_batch(
+            &[VectorRecord {
+                key: "sized-filterable".into(),
+                data: vec![1.0, 2.0, 3.0],
+                metadata: Some(metadata),
+            }],
+            &index,
+        );
+        if filterable_size <= 40_960 {
+            assert_eq!(result.unwrap().num_rows(), 1);
+        } else {
+            let error = result.expect_err("oversized filterable metadata must reject the batch");
+            assert!(matches!(error, DatasetError::InvalidVector(_)), "{error:?}");
         }
     }
 }
@@ -4023,28 +4114,35 @@ fn metadata_non_filterable_exclusion_only_removes_configured_root_fields() {
     use super::dataset::{DatasetError, VectorRecord, record_batch};
 
     let index = index_spec();
-    // Combining the two single-field JSON objects replaces two braces with one comma.
-    let both_limits = serde_json::json!({
-        "group": "g".repeat(2_048 - 12),
-        "private": "p".repeat(40_960 - 2_048 - 13),
-    });
+    let mut both_limits = serde_json::Map::new();
+    for ordinal in 0..20 {
+        both_limits.insert(format!("f{ordinal:02}"), serde_json::Value::String("a".repeat(2_000)));
+    }
+    both_limits.insert("f20".into(), serde_json::Value::String(String::new()));
+    let empty_tail_bytes = serde_json::to_vec(&both_limits).unwrap().len();
+    both_limits.insert(
+        "f20".into(),
+        serde_json::Value::String("g".repeat(40_960usize.checked_sub(empty_tail_bytes).unwrap())),
+    );
     assert_eq!(serde_json::to_vec(&both_limits).unwrap().len(), 40_960);
+    // Adding `"private":"..."` adds 13 bytes of JSON syntax plus the value payload.
+    both_limits.insert("private".into(), serde_json::Value::String("p".repeat(102_400 - 40_960 - 13)));
+    assert_eq!(serde_json::to_vec(&both_limits).unwrap().len(), 102_400);
     let mut record = VectorRecord {
         key: "both-limits".into(),
         data: vec![1.0, 2.0, 3.0],
-        metadata: Some(both_limits.as_object().unwrap().clone()),
+        metadata: Some(both_limits),
     };
     assert_eq!(record_batch(&[record.clone()], &index).unwrap().num_rows(), 1);
+    record.metadata.as_mut().unwrap().insert(
+        "f20".into(),
+        serde_json::Value::String("g".repeat(40_961usize.checked_sub(empty_tail_bytes).unwrap())),
+    );
     record
         .metadata
         .as_mut()
         .unwrap()
-        .insert("group".into(), serde_json::json!("g".repeat(2_048 - 11)));
-    record
-        .metadata
-        .as_mut()
-        .unwrap()
-        .insert("private".into(), serde_json::json!("p"));
+        .insert("private".into(), serde_json::Value::String("p".into()));
     let error = record_batch(&[record.clone()], &index).expect_err("filterable limit applies independently of total size");
     assert!(matches!(error, DatasetError::InvalidVector(_)), "{error:?}");
     record.metadata = Some(
@@ -4467,6 +4565,87 @@ async fn maintenance_native_compaction_has_two_catalog_stages() {
 }
 
 #[tokio::test]
+async fn maintenance_builds_and_refreshes_key_btree_for_ann_ineligible_vectors() {
+    use crate::table_catalog::{CatalogFormat, CatalogResourceIdentity};
+    use lance::index::DatasetIndexExt;
+
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 3).await;
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let initial = adapter.open_current(&access, &resource).await.unwrap();
+    let index = initial.info().index.clone();
+    let build = async |id| {
+        let request = maintenance_request(&fixture, &access, &index, id).await;
+        let base = adapter.maintenance_base(&access, &request).await.unwrap();
+        let handler = Arc::new(adapter.handler(Some(request)));
+        super::dataset::build_ann(base.dataset.clone(), &index, handler, &maintenance_control())
+            .await
+            .unwrap()
+    };
+    let mut previous_uuid = None;
+    for (first, end) in [(0, 10_000), (10_000, 12_500)] {
+        let mut records: Vec<_> = (first..end)
+            .map(|i| dataset_record(&format!("key-{i}"), [i as f32, (i % 7) as f32, 3.0], None))
+            .collect();
+        records[0].data[0] = f32::MAX;
+        let request = maintenance_request(&fixture, &access, &index, 71_000 + first).await;
+        adapter.put_vectors(&access, request, &records).await.unwrap();
+        let built = build(71_001 + first).await.expect("build scalar index independently");
+        let indices = built.load_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
+        let scalar = &indices[0];
+        assert_eq!(scalar.name, super::files::KEY_BTREE_INDEX_NAME);
+        assert_ne!(Some(scalar.uuid), previous_uuid);
+        previous_uuid = Some(scalar.uuid);
+        assert!(
+            built
+                .get_fragments()
+                .iter()
+                .all(|fragment| scalar.fragment_bitmap.as_ref().unwrap().contains(fragment.id() as u32))
+        );
+        let reopened = adapter.open_current(&access, &resource).await.unwrap();
+        let lookup = reopened
+            .get(
+                std::slice::from_ref(&records[0].key),
+                super::VectorProjection {
+                    data: true,
+                    metadata: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(lookup.len(), 1);
+        assert_eq!(lookup[0].data.as_ref(), Some(&records[0].data));
+    }
+    assert!(build(99_990).await.is_none());
+
+    let request = maintenance_request(&fixture, &access, &index, 99_991).await;
+    adapter
+        .delete_vectors(&access, request, &["key-0".into(), "key-10000".into()])
+        .await
+        .unwrap();
+    let with_ann = build(99_992).await.expect("build ANN after both ineligible rows are deleted");
+    let indices = with_ann.load_indices().await.unwrap();
+    let find_index = |indices: &[lance_table::format::IndexMetadata], name: &str| {
+        indices.iter().find(|index| index.name == name).expect("published index").uuid
+    };
+    assert_eq!(Some(find_index(&indices, super::files::KEY_BTREE_INDEX_NAME)), previous_uuid);
+    let ann_uuid = find_index(&indices, super::files::ANN_INDEX_NAME);
+
+    let records: Vec<_> = (12_500..16_000)
+        .map(|i| dataset_record(&format!("key-{i}"), [f32::MAX, 1.0, 2.0], None))
+        .collect();
+    let request = maintenance_request(&fixture, &access, &index, 99_993).await;
+    adapter.put_vectors(&access, request, &records).await.unwrap();
+    let refreshed = build(99_994)
+        .await
+        .expect("refresh BTree while the ANN index has ineligible uncovered rows");
+    let indices = refreshed.load_indices().await.unwrap();
+    assert_ne!(Some(find_index(&indices, super::files::KEY_BTREE_INDEX_NAME)), previous_uuid);
+    assert_eq!(find_index(&indices, super::files::ANN_INDEX_NAME), ann_uuid);
+}
+
+#[tokio::test]
 async fn maintenance_ann_ineligible_snapshots_preserve_catalog_head() {
     use crate::table_catalog::*;
     let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 3).await;
@@ -4511,11 +4690,34 @@ async fn maintenance_ann_ineligible_snapshots_preserve_catalog_head() {
 #[test]
 fn maintenance_index_paths_reject_external_and_duplicate_layouts() {
     let id = uuid::Uuid::from_u128(1);
-    for name in ["index.idx", "auxiliary.idx"] {
+    for name in [
+        "index.idx",
+        "auxiliary.idx",
+        "page_lookup.lance",
+        "page_data.lance",
+        "part_0_page_data.lance",
+        "quantizer.idx",
+    ] {
         super::files::validate_writable_relative_path(&format!("_indices/{id}/{name}")).unwrap();
     }
-    for name in ["../index.idx", "index.idx/extra", "http://host/index.idx", "unknown.idx"] {
+    super::files::validate_writable_relative_path("data/fragment_0-abc123.lance").unwrap();
+    for name in [
+        "../index.idx",
+        "index.idx/extra",
+        "http://host/index.idx",
+        "bad%name.idx",
+        "..",
+        "",
+    ] {
         assert!(super::files::validate_writable_relative_path(&format!("_indices/{id}/{name}")).is_err());
+    }
+    for bad_data in [
+        "data/.lance",
+        "data/../escape.lance",
+        "data/sub/file.lance",
+        "data/bad.name.lance",
+    ] {
+        assert!(super::files::validate_writable_relative_path(bad_data).is_err());
     }
     assert!(super::files::validate_writable_relative_path("_indices/00000000-0000-0000-0000-000000000000/index.idx").is_err());
 }
@@ -5376,8 +5578,8 @@ async fn d02_unknown_publication_retains_written_head_and_candidates() {
         .await
         .expect("read the original head");
     assert!(
-        !fixture.adapter.handler(None).is_version_not_found_definitive(),
-        "unknown publication must retain the original handler's conservative default"
+        fixture.adapter.handler(None).is_version_not_found_definitive(),
+        "clean Catalog head reads make missing target version definitive while read errors remain unknown"
     );
     let (catalog_key, original_entry) = {
         let state = fixture.backend.state.lock().await;
@@ -5476,4 +5678,728 @@ async fn d02_unknown_publication_retains_written_head_and_candidates() {
         .expect("read the actual published vector");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].data, Some(vec![0.0, 1.0, 0.0]));
+}
+
+#[tokio::test]
+async fn idempotent_delete_vectors_on_missing_keys_creates_no_manifest_or_commit_log() {
+    use crate::table_catalog::TableCatalogObjectBackend;
+    let fixture = catalog_fixture().await;
+    let access = managed_access();
+    let bucket = access.bucket().storage_bucket_id().as_str();
+
+    // Empty index: deleting absent keys must not publish a new manifest or object.
+    let initial = fixture
+        .adapter
+        .commit_empty_index(&access, fixture.request(95_001).await)
+        .await
+        .unwrap();
+    let objects_before = fixture.backend.list_objects(bucket, "").await.unwrap();
+    let deleted_empty = fixture
+        .adapter
+        .delete_vectors(&access, fixture.request(95_002).await, &["missing-a".into(), "missing-b".into()])
+        .await
+        .unwrap();
+    assert_eq!(deleted_empty.info().manifest_version, initial.manifest_version);
+    assert_eq!(deleted_empty.info().reference, initial.reference);
+    assert_eq!(fixture.backend.list_objects(bucket, "").await.unwrap(), objects_before);
+
+    // Populated index: deleting absent keys preserves head, while deleting a real key commits once.
+    let written = fixture
+        .adapter
+        .put_vectors(
+            &access,
+            fixture.request(95_003).await,
+            &[dataset_record("present", [1.0, 2.0, 3.0], None)],
+        )
+        .await
+        .unwrap();
+    let objects_after_put = fixture.backend.list_objects(bucket, "").await.unwrap();
+    let unchanged = fixture
+        .adapter
+        .delete_vectors(&access, fixture.request(95_004).await, &["still-missing".into()])
+        .await
+        .unwrap();
+    assert_eq!(unchanged.info().manifest_version, written.info().manifest_version);
+    assert_eq!(unchanged.info().reference, written.info().reference);
+    assert_eq!(fixture.backend.list_objects(bucket, "").await.unwrap(), objects_after_put);
+
+    let removed = fixture
+        .adapter
+        .delete_vectors(&access, fixture.request(95_005).await, &["present".into()])
+        .await
+        .unwrap();
+    assert_eq!(removed.info().manifest_version, written.info().manifest_version + 1);
+    assert_eq!(removed.dataset.count_rows(None).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn shared_session_caches_and_committed_opens_avoid_ann_redownloads_and_full_rescans() {
+    use crate::table_catalog::*;
+    use std::num::NonZeroUsize;
+    let shared_cache = Arc::new(super::LanceNumericProofCache::default());
+    assert!(
+        !shared_cache.has_initialized_session_caches(),
+        "default LanceNumericProofCache must not pre-allocate session caches on idle S3/Tables nodes"
+    );
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 8).await;
+    let adapter = adapter.with_numeric_proof_cache(shared_cache.clone()).unwrap();
+    assert!(shared_cache.has_initialized_session_caches());
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let index = adapter.open_current(&access, &resource).await.unwrap().info().index.clone();
+    let records = ann_records(1024, 8);
+    let request = maintenance_request(&fixture, &access, &index, 96_001).await;
+    adapter.put_vectors(&access, request, &records).await.unwrap();
+
+    let request = maintenance_request(&fixture, &access, &index, 96_002).await;
+    let base = adapter.maintenance_base(&access, &request).await.unwrap();
+    let handler = Arc::new(adapter.handler(Some(request)));
+    let built = super::dataset::build_ann(base.dataset.clone(), &index, handler.clone(), &maintenance_control())
+        .await
+        .unwrap()
+        .expect("ANN built for 1024x8");
+    let indexed = adapter.committed_snapshot(built, &handler).unwrap();
+
+    let bucket = resource.storage_bucket_id().to_string();
+    let index_keys: Vec<String> = {
+        let state = fixture.backend.state.lock().await;
+        state
+            .objects
+            .keys()
+            .filter(|(b, key)| b == &bucket && key.contains("/_indices/"))
+            .map(|(_, key)| key.clone())
+            .collect()
+    };
+    assert!(!index_keys.is_empty());
+
+    let sum_reads = |state: &crate::table_catalog::test_support::TestCatalogObjectState, keys: &[String]| -> usize {
+        keys.iter()
+            .map(|k| state.read_attempts.get(&(bucket.clone(), k.clone())).copied().unwrap_or(0))
+            .sum()
+    };
+
+    // 1. Opening committed head and executing GetVectors must perform ZERO reads on `_indices/*`.
+    let before_open = {
+        let state = fixture.backend.state.lock().await;
+        sum_reads(&state, &index_keys)
+    };
+    let (second_adapter, second_access) = reopen_maintenance_adapter(&fixture).await;
+    let second_adapter = second_adapter.with_numeric_proof_cache(shared_cache.clone()).unwrap();
+    let reopened = second_adapter.open_current(&second_access, &resource).await.unwrap();
+    let fetched = reopened.get(&[records[0].key.clone()], all_vector_fields()).await.unwrap();
+    assert_eq!(fetched.len(), 1);
+    let after_open = {
+        let state = fixture.backend.state.lock().await;
+        sum_reads(&state, &index_keys)
+    };
+    assert_eq!(after_open, before_open, "committed open + GetVectors must not download ANN index files");
+
+    // 2. First query populates shared Session cache + numeric proof cache; a fresh adapter sharing
+    // `LanceNumericProofCache` serves the identical query with zero additional `_indices/*` reads!
+    let query = &records[42].data;
+    let matches_first = indexed
+        .query_matches(query, NonZeroUsize::new(5).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(matches_first[0].key, records[42].key);
+    assert_eq!(indexed.ann_completions(), 1);
+    let after_first_query = {
+        let state = fixture.backend.state.lock().await;
+        sum_reads(&state, &index_keys)
+    };
+
+    let (third_adapter, third_access) = reopen_maintenance_adapter(&fixture).await;
+    let third_adapter = third_adapter.with_numeric_proof_cache(shared_cache.clone()).unwrap();
+    let third_snapshot = third_adapter.open_current(&third_access, &resource).await.unwrap();
+    let matches_cached = third_snapshot
+        .query_matches(query, NonZeroUsize::new(5).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(matches_cached, matches_first);
+    assert_eq!(third_snapshot.ann_completions(), 1);
+    let after_cached_query = {
+        let state = fixture.backend.state.lock().await;
+        sum_reads(&state, &index_keys)
+    };
+    assert_eq!(
+        after_cached_query, after_first_query,
+        "shared LanceNumericProofCache must cache ANN index pages across request adapters"
+    );
+
+    // 3. Appending a new vector must NOT download `_indices/*` during PutVectors, and subsequent
+    // QueryVectors uses base_index_proofs + unindexed-delta check without re-walking old manifests!
+    let covered_manifest = indexed.info().reference.object_key().as_str().to_string();
+    let mut delta = records[42].clone();
+    delta.key = "delta-nearest".into();
+    let append_req = maintenance_request(&fixture, &third_access, &index, 96_003).await;
+    let before_put_index_reads = {
+        let state = fixture.backend.state.lock().await;
+        sum_reads(&state, &index_keys)
+    };
+    let appended = third_adapter.put_vectors(&third_access, append_req, &[delta]).await.unwrap();
+    let after_put_index_reads = {
+        let state = fixture.backend.state.lock().await;
+        sum_reads(&state, &index_keys)
+    };
+    assert_eq!(
+        after_put_index_reads, before_put_index_reads,
+        "PutVectors must not re-download unchanged ANN index"
+    );
+
+    let manifest_reads_before = {
+        let state = fixture.backend.state.lock().await;
+        state
+            .read_attempts
+            .get(&(bucket.clone(), covered_manifest.clone()))
+            .copied()
+            .unwrap_or(0)
+    };
+    let delta_matches = appended
+        .query_matches(query, NonZeroUsize::new(5).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(delta_matches[0].key, "delta-nearest");
+    let manifest_reads_after = {
+        let state = fixture.backend.state.lock().await;
+        state
+            .read_attempts
+            .get(&(bucket.clone(), covered_manifest))
+            .copied()
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        manifest_reads_after, manifest_reads_before,
+        "post-append query must reuse base_index_proofs without re-reading historical CreateIndex manifests"
+    );
+}
+
+#[tokio::test]
+async fn maintenance_compaction_progresses_past_full_65536_row_first_fragment_and_ann_boundary() {
+    use crate::table_catalog::*;
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 1).await;
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let index = adapter.open_current(&access, &resource).await.unwrap().info().index.clone();
+
+    // Fragment 0: full 65,536 rows.
+    let full_fragment: Vec<_> = (0..65_536)
+        .map(|row| super::VectorRecord {
+            key: format!("f0-{row:05}"),
+            data: vec![row as f32 * 0.001],
+            metadata: None,
+        })
+        .collect();
+    let req0 = maintenance_request(&fixture, &access, &index, 97_001).await;
+    adapter.put_vectors(&access, req0, &full_fragment).await.unwrap();
+
+    // Single 65,536-row fragment with zero deletions has no work (not Budget::Unavailable).
+    let req_check = maintenance_request(&fixture, &access, &index, 97_002).await;
+    let single_base = adapter.maintenance_base(&access, &req_check).await.unwrap();
+    assert_eq!(single_base.dataset.get_fragments().len(), 1);
+    assert!(
+        super::commit::plan_bounded_compaction_task(&single_base.dataset)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Append two small fragments (fragments 1 and 2, 16 rows each).
+    for (ordinal, prefix) in ["f1", "f2"].into_iter().enumerate() {
+        let small: Vec<_> = (0..16)
+            .map(|row| super::VectorRecord {
+                key: format!("{prefix}-{row:02}"),
+                data: vec![1.0],
+                metadata: None,
+            })
+            .collect();
+        let req = maintenance_request(&fixture, &access, &index, 97_003 + ordinal as u128).await;
+        adapter.put_vectors(&access, req, &small).await.unwrap();
+    }
+
+    let req_compact = maintenance_request(&fixture, &access, &index, 97_010).await;
+    let base = adapter.maintenance_base(&access, &req_compact).await.unwrap();
+    assert_eq!(base.dataset.get_fragments().len(), 3);
+    let task = super::commit::plan_bounded_compaction_task(&base.dataset)
+        .await
+        .unwrap()
+        .expect("fragments 1 and 2 must be planned despite full fragment 0");
+    assert_eq!(task.task.fragments.len(), 2);
+    let rewrite = task.execute(&base.dataset).await.unwrap();
+    let expected_fragments = rewrite.new_fragments.len() as u32;
+    let handler = adapter.compaction_handler(
+        req_compact,
+        CatalogCommitId::try_new(uuid::Uuid::from_u128(97_011).to_string()).unwrap(),
+        expected_fragments,
+        maintenance_control(),
+    );
+    let mut working = adapter
+        .open_for_compaction(base.info().manifest_version, handler.clone())
+        .await
+        .unwrap();
+    lance::dataset::optimize::commit_compaction(
+        &mut working,
+        vec![rewrite],
+        Arc::new(lance::dataset::index::DatasetIndexRemapperOptions::default()),
+        &super::dataset::compaction_options(),
+    )
+    .await
+    .unwrap();
+    let compacted = adapter.committed_snapshot(working, handler.rewrite.get().unwrap()).unwrap();
+    assert_eq!(compacted.dataset.get_fragments().len(), 2);
+    assert_eq!(compacted.dataset.count_rows(None).await.unwrap(), 65_536 + 32);
+
+    // Oversized pair (two 40,000-row fragments > 65,536 max_source_rows) must report Budget(Unavailable).
+    let (fixture2, adapter2, access2) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 1).await;
+    let resource2 =
+        CatalogResourceIdentity::try_new(access2.bucket().clone(), access2.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let index2 = adapter2
+        .open_current(&access2, &resource2)
+        .await
+        .unwrap()
+        .info()
+        .index
+        .clone();
+    for (ordinal, prefix) in ["big0", "big1"].into_iter().enumerate() {
+        let chunk: Vec<_> = (0..40_000)
+            .map(|row| super::VectorRecord {
+                key: format!("{prefix}-{row:05}"),
+                data: vec![1.0],
+                metadata: None,
+            })
+            .collect();
+        let req = maintenance_request(&fixture2, &access2, &index2, 97_100 + ordinal as u128).await;
+        adapter2.put_vectors(&access2, req, &chunk).await.unwrap();
+    }
+    let req_over = maintenance_request(&fixture2, &access2, &index2, 97_110).await;
+    let over_base = adapter2.maintenance_base(&access2, &req_over).await.unwrap();
+    assert!(matches!(
+        super::commit::plan_bounded_compaction_task(&over_base.dataset).await,
+        Err(VectorMaintenanceExecutionError::Budget(VectorMaintenanceBudgetError::Unavailable))
+    ));
+}
+
+#[tokio::test]
+async fn collect_references_deduplicates_shared_files_and_rejects_competing_revisions() {
+    use crate::table_catalog::*;
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 3).await;
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let index = adapter.open_current(&access, &resource).await.unwrap().info().index.clone();
+    for ordinal in 0..4 {
+        let req = maintenance_request(&fixture, &access, &index, 98_001 + ordinal as u128).await;
+        adapter
+            .put_vectors(&access, req, &[dataset_record(&format!("k-{ordinal}"), [1.0, 2.0, 3.0], None)])
+            .await
+            .unwrap();
+    }
+    let head = fixture
+        .store
+        .read_catalog_head(
+            access.bucket(),
+            &Namespace::parse("indexes").unwrap(),
+            &CatalogName::parse("service-index").unwrap(),
+        )
+        .await
+        .unwrap();
+    let bucket = resource.storage_bucket_id().to_string();
+    let data_keys: Vec<String> = {
+        let state = fixture.backend.state.lock().await;
+        state
+            .objects
+            .keys()
+            .filter(|(b, key)| b == &bucket && key.contains("/data/"))
+            .map(|(_, key)| key.clone())
+            .collect()
+    };
+    assert_eq!(data_keys.len(), 4);
+    let reads_before: HashMap<String, usize> = {
+        let state = fixture.backend.state.lock().await;
+        data_keys
+            .iter()
+            .map(|k| (k.clone(), state.read_attempts.get(&(bucket.clone(), k.clone())).copied().unwrap_or(0)))
+            .collect()
+    };
+    let closure = adapter
+        .collect_references(head.metadata(), head.format_descriptor())
+        .await
+        .unwrap();
+    assert!(closure.len() >= 9);
+    {
+        let state = fixture.backend.state.lock().await;
+        for key in &data_keys {
+            let after = state.read_attempts.get(&(bucket.clone(), key.clone())).copied().unwrap_or(0);
+            assert_eq!(
+                after - reads_before[key],
+                0,
+                "shared data file {key} must not be streamed during metadata-bound reference collection"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn descriptor_inlined_ann_proof_and_snapshot_cache_skip_repeated_heads_and_history_walks() {
+    use crate::table_catalog::*;
+    use std::num::NonZeroUsize;
+
+    let shared_cache = Arc::new(super::LanceNumericProofCache::default());
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 8).await;
+    let adapter = adapter.with_numeric_proof_cache(shared_cache.clone()).unwrap();
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let bucket = resource.storage_bucket_id().to_string();
+    let index = adapter.open_current(&access, &resource).await.unwrap().info().index.clone();
+
+    let records = ann_records(1024, 8);
+    let req = maintenance_request(&fixture, &access, &index, 99_001).await;
+    adapter.put_vectors(&access, req, &records).await.unwrap();
+
+    let req = maintenance_request(&fixture, &access, &index, 99_002).await;
+    let base = adapter.maintenance_base(&access, &req).await.unwrap();
+    let handler = Arc::new(adapter.handler(Some(req)));
+    let built = super::dataset::build_ann(base.dataset.clone(), &index, handler.clone(), &maintenance_control())
+        .await
+        .unwrap()
+        .expect("ANN built for 1024x8");
+    let indexed = adapter.committed_snapshot(built, &handler).unwrap();
+
+    let head = fixture
+        .store
+        .read_catalog_head(
+            access.bucket(),
+            &Namespace::parse("indexes").unwrap(),
+            &CatalogName::parse("service-index").unwrap(),
+        )
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(head.format_descriptor().payload()).unwrap();
+    assert_eq!(payload["numeric_eligible"], serde_json::json!(true));
+    assert!(payload["ann_partitions"].as_u64().unwrap() > 0);
+
+    // Cold cache (brand-new LanceNumericProofCache) still short-circuits ANN proof from descriptor with 0 historical manifest reads.
+    let v1_manifest = format!("{}_versions/", resource.dataset_prefix());
+    let (cold_adapter, cold_access) = reopen_maintenance_adapter(&fixture).await;
+    let cold_snapshot = cold_adapter.open_current(&cold_access, &resource).await.unwrap();
+    let historical_reads_before: usize = {
+        let state = fixture.backend.state.lock().await;
+        state
+            .read_attempts
+            .iter()
+            .filter(|((b, k), _)| {
+                b == &bucket && k.starts_with(&v1_manifest) && k != indexed.info().reference.object_key().as_str()
+            })
+            .map(|(_, count)| *count)
+            .sum()
+    };
+    let cold_matches = cold_snapshot
+        .query_matches(&records[7].data, NonZeroUsize::new(3).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(cold_matches[0].key, records[7].key);
+    assert_eq!(cold_snapshot.ann_completions(), 1);
+    let historical_reads_after: usize = {
+        let state = fixture.backend.state.lock().await;
+        state
+            .read_attempts
+            .iter()
+            .filter(|((b, k), _)| {
+                b == &bucket && k.starts_with(&v1_manifest) && k != indexed.info().reference.object_key().as_str()
+            })
+            .map(|(_, count)| *count)
+            .sum()
+    };
+    assert_eq!(
+        historical_reads_after, historical_reads_before,
+        "descriptor-inlined ANN proof must skip walking historical manifests even on a cold cache"
+    );
+
+    // Repeated open_catalog_entry on unchanged head skips repeating O(F) HEADs and manifest GETs.
+    let (guard1, entry1) = fixture
+        .store
+        .begin_vector_operation(
+            access.bucket(),
+            &Namespace::parse("indexes").unwrap(),
+            &CatalogName::parse("service-index").unwrap(),
+        )
+        .await
+        .unwrap();
+    let op1 = super::LanceOperationContext {
+        catalog: fixture.store.clone(),
+        objects: Arc::new(CatalogManagedObjects(fixture.backend.clone())),
+        access: access.clone(),
+        guard: Arc::new(guard1),
+        definition: entry1.definition().clone(),
+    };
+    let reader1 =
+        super::LanceManifestAdapter::new_guarded(op1, CatalogName::parse("service-index").unwrap(), index.clone(), io_limits())
+            .unwrap()
+            .with_numeric_proof_cache(shared_cache.clone())
+            .unwrap();
+    let _snap1 = reader1.open_catalog_entry(&access, &entry1).await.unwrap();
+
+    let (guard2, entry2) = fixture
+        .store
+        .begin_vector_operation(
+            access.bucket(),
+            &Namespace::parse("indexes").unwrap(),
+            &CatalogName::parse("service-index").unwrap(),
+        )
+        .await
+        .unwrap();
+    let (heads_before, manifest_reads_before) = {
+        let state = fixture.backend.state.lock().await;
+        let m_reads = state
+            .read_attempts
+            .get(&(bucket.clone(), entry2.head().metadata().object_key().as_str().to_owned()))
+            .copied()
+            .unwrap_or(0);
+        (state.metadata_calls, m_reads)
+    };
+    let op2 = super::LanceOperationContext {
+        catalog: fixture.store.clone(),
+        objects: Arc::new(CatalogManagedObjects(fixture.backend.clone())),
+        access: access.clone(),
+        guard: Arc::new(guard2),
+        definition: entry2.definition().clone(),
+    };
+    let reader2 =
+        super::LanceManifestAdapter::new_guarded(op2, CatalogName::parse("service-index").unwrap(), index.clone(), io_limits())
+            .unwrap()
+            .with_numeric_proof_cache(shared_cache)
+            .unwrap();
+    let _snap2 = reader2.open_catalog_entry(&access, &entry2).await.unwrap();
+
+    let (heads_after, manifest_reads_after) = {
+        let state = fixture.backend.state.lock().await;
+        let m_reads = state
+            .read_attempts
+            .get(&(bucket.clone(), entry2.head().metadata().object_key().as_str().to_owned()))
+            .copied()
+            .unwrap_or(0);
+        (state.metadata_calls, m_reads)
+    };
+    assert_eq!(heads_after, heads_before, "cached open_catalog_entry must issue zero dataset HEADs");
+    assert_eq!(
+        manifest_reads_after, manifest_reads_before,
+        "cached open_catalog_entry must issue zero manifest GETs"
+    );
+
+    // Appending an ineligible extreme vector flips numeric_eligible to false and forces exact fallback.
+    let extreme = super::VectorRecord {
+        key: "extreme".into(),
+        data: vec![f32::MAX, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        metadata: None,
+    };
+    let req = maintenance_request(&fixture, &access, &index, 99_003).await;
+    let after_extreme = adapter.put_vectors(&access, req, &[extreme]).await.unwrap();
+    let head_after = fixture
+        .store
+        .read_catalog_head(
+            access.bucket(),
+            &Namespace::parse("indexes").unwrap(),
+            &CatalogName::parse("service-index").unwrap(),
+        )
+        .await
+        .unwrap();
+    let payload_after: serde_json::Value = serde_json::from_slice(head_after.format_descriptor().payload()).unwrap();
+    assert_eq!(payload_after["numeric_eligible"], serde_json::json!(false));
+    let before_completions = after_extreme.ann_completions();
+    let exact_matches = after_extreme
+        .query_matches(&records[7].data, NonZeroUsize::new(3).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(exact_matches[0].key, records[7].key);
+    assert_eq!(after_extreme.ann_completions(), before_completions);
+}
+
+#[tokio::test]
+async fn spilled_external_transaction_commits_cleanly_when_inline_transaction_is_none() {
+    use lance_table::{
+        format::pb,
+        io::commit::{CommitHandler, ManifestNamingScheme},
+    };
+
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 3).await;
+    let resource = crate::table_catalog::CatalogResourceIdentity::try_new(
+        access.bucket().clone(),
+        access.table_id().clone(),
+        crate::table_catalog::CatalogFormat::Lance,
+    )
+    .unwrap();
+    let current = adapter.open_current(&access, &resource).await.unwrap();
+    let index = current.info().index.clone();
+    let base_version = current.info().manifest_version;
+
+    // Stage a ReserveFragments transaction only in `_transactions/*.txn` and pass `transaction: None`.
+    let tx_uuid = uuid::Uuid::from_u128(777);
+    let tx_name = format!("{base_version}-{tx_uuid}.txn");
+    let tx_pb = pb::Transaction {
+        read_version: base_version,
+        uuid: tx_uuid.to_string(),
+        operation: Some(pb::transaction::Operation::ReserveFragments(pb::transaction::ReserveFragments {
+            num_fragments: 2,
+        })),
+        ..Default::default()
+    };
+    let tx_path = Path::from(format!("{}_transactions/{tx_name}", resource.dataset_prefix()));
+    let store = current.dataset.object_store(None).await.unwrap();
+    store
+        .inner
+        .put(&tx_path, Bytes::from(tx_pb.encode_to_vec()).into())
+        .await
+        .unwrap();
+
+    let mut next_manifest = current.dataset.manifest().clone();
+    next_manifest.version = base_version + 1;
+    next_manifest.max_fragment_id = Some(next_manifest.max_fragment_id.unwrap_or(0) + 2);
+    next_manifest.transaction_file = Some(tx_name);
+    next_manifest.transaction_section = None;
+
+    let req = maintenance_request(&fixture, &access, &index, 99_101).await;
+    let compaction = adapter.compaction_handler(
+        req,
+        crate::table_catalog::CatalogCommitId::try_new(uuid::Uuid::from_u128(99_102).to_string()).unwrap(),
+        2,
+        maintenance_control(),
+    );
+    let base_path = Path::from(resource.dataset_prefix().trim_end_matches('/'));
+    let location = compaction
+        .commit(
+            &mut next_manifest,
+            None,
+            &base_path,
+            &ObjectStore::memory(),
+            write_manifest_file_to_path,
+            ManifestNamingScheme::V1,
+            None,
+        )
+        .await
+        .expect("CompactionCommitHandler must resolve spilled .txn when inline transaction is None");
+    assert_eq!(location.version, base_version + 1);
+    let reopened = adapter.open_current(&access, &resource).await.unwrap();
+    assert_eq!(reopened.info().manifest_version, base_version + 1);
+}
+
+#[tokio::test]
+async fn relaxed_validators_accept_btree_and_sq_indices_and_fragment_metadata_while_blocking_external_bases() {
+    use lance_table::format::{IndexMetadata, pb};
+
+    let (manifest, original_bytes) = fixture().await;
+    let with_config = replace_manifest_message(&original_bytes, |msg| {
+        msg.config.insert("lance.auto_cleanup.interval".into(), "0".into());
+        msg.fragment_tree = Some(Default::default());
+    });
+    assert!(validate(with_config).await.is_ok());
+
+    let with_aux = replace_manifest_message(&original_bytes, |msg| {
+        msg.version_aux_data = 4;
+    });
+    assert!(matches!(validate(with_aux).await, Err(LanceManifestError::UnsupportedFormat { .. })));
+
+    let mut frag = pb::DataFragment {
+        id: 0,
+        physical_rows: 10,
+        files: vec![pb::DataFile {
+            path: "0.lance".into(),
+            fields: vec![0, 1, 2],
+            file_major_version: 2,
+            file_minor_version: 2,
+            file_size_bytes: 128,
+            ..Default::default()
+        }],
+        row_id_sequence: Some(pb::data_fragment::RowIdSequence::InlineRowIds(Bytes::from_static(&[1, 2, 3]))),
+        created_at_version_sequence: Some(pb::data_fragment::CreatedAtVersionSequence::InlineCreatedAtVersions(vec![1])),
+        last_updated_at_version_sequence: Some(pb::data_fragment::LastUpdatedAtVersionSequence::InlineLastUpdatedAtVersions(
+            vec![1],
+        )),
+        ..Default::default()
+    };
+    frag.metadata.insert("custom".into(), "value".into());
+    super::files::validate_fragment_protobuf(std::slice::from_ref(&frag)).unwrap();
+
+    let spec = index_spec();
+    let mut seed_meta = IndexMetadata::try_from(pb::IndexMetadata {
+        uuid: Some((&uuid::Uuid::from_u128(100)).into()),
+        fields: vec![0],
+        name: "seed".into(),
+        dataset_version: 1,
+        index_version: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    seed_meta.fragment_bitmap.get_or_insert_with(Default::default).insert(0);
+    let serialized_bitmap = pb::IndexMetadata::from(&seed_meta).fragment_bitmap;
+
+    let key_id = manifest.schema.field("key").unwrap().id;
+    let vec_id = manifest.schema.field("vector").unwrap().id;
+
+    let mut sq_details = lance_index::pb::VectorIndexDetails {
+        metric_type: 1, // Cosine matches index_spec()
+        target_partition_size: 8192,
+        compression: Some(lance_index::pb::vector_index_details::Compression::Sq(
+            lance_index::pb::vector_index_details::ScalarQuantization { num_bits: 8 },
+        )),
+        ..Default::default()
+    };
+    sq_details.runtime_hints.insert("lance.ivf.max_iters".into(), "50".into());
+    sq_details.runtime_hints.insert("custom.future_hint".into(), "enabled".into());
+
+    let mut ann_pb = pb::IndexMetadata {
+        uuid: Some((&uuid::Uuid::from_u128(101)).into()),
+        fields: vec![vec_id],
+        name: super::files::ANN_INDEX_NAME.into(),
+        dataset_version: 1,
+        fragment_bitmap: serialized_bitmap.clone(),
+        index_version: Some(3),
+        files: vec![
+            pb::IndexFile {
+                path: "index.idx".into(),
+                size_bytes: 512,
+            },
+            pb::IndexFile {
+                path: "auxiliary.idx".into(),
+                size_bytes: 1024,
+            },
+            pb::IndexFile {
+                path: "quantizer_meta.idx".into(),
+                size_bytes: 64,
+            },
+        ],
+        ..Default::default()
+    };
+    let ann_any = ann_pb.index_details.get_or_insert_with(Default::default);
+    ann_any.type_url = "/lance.index.pb.VectorIndexDetails".into();
+    ann_any.value = sq_details.encode_to_vec();
+
+    let mut btree_pb = pb::IndexMetadata {
+        uuid: Some((&uuid::Uuid::from_u128(102)).into()),
+        fields: vec![key_id],
+        name: super::files::KEY_BTREE_INDEX_NAME.into(),
+        dataset_version: 1,
+        fragment_bitmap: serialized_bitmap,
+        index_version: Some(0),
+        files: vec![
+            pb::IndexFile {
+                path: "page_lookup.lance".into(),
+                size_bytes: 256,
+            },
+            pb::IndexFile {
+                path: "page_data.lance".into(),
+                size_bytes: 4096,
+            },
+        ],
+        ..Default::default()
+    };
+    let btree_any = btree_pb.index_details.get_or_insert_with(Default::default);
+    btree_any.type_url = "/lance.table.BTreeIndexDetails".into();
+    btree_any.value = lance_index::pbold::BTreeIndexDetails::default().encode_to_vec();
+    btree_pb.metadata.insert("lance.btree.page_size".into(), "4096".into());
+
+    let decoded = super::files::decode_indices(vec![ann_pb, btree_pb]).unwrap();
+    super::files::validate_indices(&decoded, &manifest, &spec).unwrap();
+
+    // Missing file table (`files: None`) must still fail closed.
+    let mut missing_files: IndexMetadata = decoded[0].clone();
+    missing_files.files = None;
+    assert!(super::files::validate_indices(&[missing_files], &manifest, &spec).is_err());
 }

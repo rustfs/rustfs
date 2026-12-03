@@ -150,6 +150,29 @@ fn maintenance_record_checks_byte_depth_and_reference_limits() {
 }
 
 #[test]
+fn retirement_evidence_reference_limit_applies_to_each_list() {
+    for (history, protected, unresolved) in [(65_536, 0, 0), (0, 65_536, 0), (0, 0, 65_536)] {
+        assert!(VectorRetirementEvidenceV1::validate_reference_counts(history, protected, unresolved).is_ok());
+    }
+    for (history, protected, unresolved) in [(65_537, 0, 0), (0, 65_537, 0), (0, 0, 65_537)] {
+        assert!(matches!(
+            VectorRetirementEvidenceV1::validate_reference_counts(history, protected, unresolved),
+            Err(TableCatalogStoreError::Invalid(reason)) if reason == "maintenance reference count exceeds limit"
+        ));
+    }
+}
+
+#[test]
+fn retirement_evidence_total_reference_limit_is_shared_by_all_three_lists() {
+    // Check counts directly so the independent record byte limit cannot mask the boundary.
+    assert!(VectorRetirementEvidenceV1::validate_reference_counts(65_536, 32_768, 32_768).is_ok());
+    assert!(matches!(
+        VectorRetirementEvidenceV1::validate_reference_counts(65_536, 32_768, 32_769),
+        Err(TableCatalogStoreError::Invalid(reason)) if reason == "retirement evidence exceeds reference limit"
+    ));
+}
+
+#[test]
 fn maintenance_descriptor_v2_preserves_opaque_payload_and_metadata_binding() {
     let metadata = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(".rustfs-table/22222222-2222-4222-8222-222222222222/dataset/_versions/77777777-7777-4777-8777-777777777777/1.manifest".to_string()).unwrap(), &TableCatalogObject { data: vec![1], body_revision: Some(Uuid::new_v4()), etag: None, mod_time: None }).unwrap();
     let descriptor = CatalogFormatDescriptor::try_new(1, CatalogFormat::Lance, 2, metadata.clone(), vec![1, 2]).unwrap();

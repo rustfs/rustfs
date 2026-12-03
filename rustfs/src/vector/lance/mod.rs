@@ -100,6 +100,8 @@ pub(crate) trait ManagedDatasetMultipart: Send + Sync {
 }
 
 #[cfg(test)]
+mod golden_corpus_tests;
+#[cfg(test)]
 mod tests;
 
 #[derive(Debug, thiserror::Error)]
