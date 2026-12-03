@@ -2343,7 +2343,7 @@ impl DistributedLock {
         let voter_count =
             u32::try_from(self.clients.len().max(1)).map_err(|_| LockError::internal("lock voter count exceeds u32"))?;
         let required_quorum = self.required_quorum(request.lock_type);
-        let anchor_serialized = serialize_on_anchor && self.clients.len() > 1;
+        let mut awaiting_anchor = serialize_on_anchor && self.clients.len() > 1;
         let attempt_started = Instant::now();
         let quorum_timeout = quorum_deadline.saturating_duration_since(attempt_started);
         if quorum_timeout.is_zero() {
@@ -2359,7 +2359,7 @@ impl DistributedLock {
         let mut next_client_index = 0usize;
         let mut dispatched_vote_rpcs = 0_u32;
         let mut had_voter_contention = false;
-        let initial_target = if anchor_serialized {
+        let initial_target = if awaiting_anchor {
             1
         } else {
             required_quorum
@@ -2382,7 +2382,7 @@ impl DistributedLock {
         let hedge_interval = request.acquire_timeout / voter_count;
         // Let the anchor use its peer wait before hedging where the budget allows.
         // Keep at least half the round available for a quorum without the anchor.
-        let first_hedge = if anchor_serialized {
+        let first_hedge = if awaiting_anchor {
             request.acquire_timeout.saturating_add(hedge_interval).min(quorum_timeout / 2)
         } else {
             hedge_interval
@@ -2392,7 +2392,6 @@ impl DistributedLock {
         tokio::pin!(hedge_timer, deadline_timer);
 
         while !round.pending.is_empty() {
-            let waiting_on_anchor = anchor_serialized && next_client_index == hard_failures + 1;
             let next_retry = retries.iter().filter_map(|retry| retry.deadline).min();
             let next_result = tokio::select! {
                 biased;
@@ -2418,11 +2417,12 @@ impl DistributedLock {
                     let now = Instant::now();
                     if now < quorum_deadline {
                         // A silent anchor should not force one timer interval per voter.
-                        let target_pending = if waiting_on_anchor {
+                        let target_pending = if awaiting_anchor {
                             required_quorum.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
                         } else {
                             round.pending.len().saturating_add(1)
                         };
+                        awaiting_anchor = false;
                         self.spawn_lock_requests_until(
                             &mut round.pending, request, &mut next_client_index, target_pending, quorum_deadline, &mut dispatched_vote_rpcs,
                         );
@@ -2463,11 +2463,17 @@ impl DistributedLock {
                             had_voter_contention = true;
                             // Before a hedge starts, let the anchor arbitrate contention
                             // without acquiring partial votes at the remaining peers.
-                            if waiting_on_anchor && idx + 1 == next_client_index {
+                            if awaiting_anchor {
+                                // A required replacement must remain ordered on retry.
+                                let can_bypass_anchor = self.clients.len().saturating_sub(next_client_index) >= required_quorum;
                                 return Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
                                     error,
                                     achieved: 0,
-                                    kind: LockAcquireFailureKind::AnchorContention,
+                                    kind: if can_bypass_anchor {
+                                        LockAcquireFailureKind::AnchorContention
+                                    } else {
+                                        LockAcquireFailureKind::RetryableContention
+                                    },
                                     quorum_impossible: false,
                                     attempt_timed_out: false,
                                     dispatched_vote_rpcs,
@@ -2555,49 +2561,35 @@ impl DistributedLock {
                 ));
             }
 
+            if awaiting_anchor && round.grants.is_empty() {
+                // A timed-out or backoff probe can leave quorum possible.
+                // Keep the next voter ordered until it grants or the hedge fires.
+                self.spawn_lock_requests_until(
+                    &mut round.pending,
+                    request,
+                    &mut next_client_index,
+                    1,
+                    quorum_deadline,
+                    &mut dispatched_vote_rpcs,
+                );
+                continue;
+            }
+            awaiting_anchor = false;
             let needed = required_quorum.saturating_sub(round.grants.len());
-            // If every voter contacted so far is down, let the next voter order
-            // competing writers before the rest of the quorum takes partial locks.
-            let target_pending = if anchor_serialized && next_client_index == hard_failures {
-                1
-            } else {
-                needed.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
-            };
             self.spawn_lock_requests_until(
                 &mut round.pending,
                 request,
                 &mut next_client_index,
-                target_pending,
+                needed.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES),
                 quorum_deadline,
                 &mut dispatched_vote_rpcs,
             );
             let unstarted_clients = self.clients.len().saturating_sub(next_client_index);
-            // Scheduled retries cannot rescue an otherwise impossible round. Roll back
-            // its partial cohort so competing exclusive callers can make progress.
-            if round.grants.len() + round.pending.len() + unstarted_clients < required_quorum {
-                let achieved = round.rollback("distributed_lock_quorum_rollback", "distributed_lock_failure_cleanup");
-                let mut error = format!("Failed to acquire quorum: {achieved}/{required_quorum} required");
-                let quorum_impossible = hard_failures > 0;
-                let kind = if quorum_impossible {
-                    error = format!(
-                        "Unrecoverable quorum failure: {achieved}/{required_quorum} required; {hard_failures} clients failed; {error}"
-                    );
-                    last_hard_failure_kind.unwrap_or(LockAcquireFailureKind::UnrecoverableQuorum)
-                } else {
-                    LockAcquireFailureKind::RetryableContention
-                };
-                if let Some(last_failure) = last_failure {
-                    error.push_str("; last failure: ");
-                    error.push_str(&last_failure);
-                }
-                return Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
-                    error,
-                    achieved,
-                    kind,
-                    quorum_impossible,
-                    attempt_timed_out: false,
-                    dispatched_vote_rpcs,
-                }));
+            // A split cohort must yield to competing callers. For transport
+            // failures, retain the remaining replies to distinguish a retryable
+            // round from one that has actually lost too many voters.
+            if had_voter_contention && round.grants.len() + round.pending.len() + unstarted_clients < required_quorum {
+                break;
             }
         }
 
@@ -2614,17 +2606,11 @@ impl DistributedLock {
             error.push_str("; last failure: ");
             error.push_str(last_failure);
         }
-        let quorum_impossible = hard_failures > 0;
-        let kind = if quorum_impossible {
-            last_hard_failure_kind.unwrap_or(LockAcquireFailureKind::UnrecoverableQuorum)
-        } else {
-            last_failure_kind.unwrap_or(LockAcquireFailureKind::RetryableContention)
-        };
         Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
             error,
             achieved,
-            kind,
-            quorum_impossible,
+            kind: LockAcquireFailureKind::RetryableContention,
+            quorum_impossible: false,
             attempt_timed_out: false,
             dispatched_vote_rpcs,
         }))
@@ -4316,6 +4302,78 @@ mod tests {
             assert_eq!(anchor.requested_acquires.load(Ordering::SeqCst), 1);
             wait_for_acquisition_cleanup(&[anchor]).await;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exclusive_retry_orders_votes_behind_the_first_reachable_anchor() {
+        for error in [
+            "Remote lock RPC failed: connection refused",
+            "Remote lock RPC timed out: peer request breaker is open",
+        ] {
+            let offline = Arc::new(SequencedClient::new(
+                vec![AcquirePlan::Failure {
+                    error,
+                    delay: Duration::ZERO,
+                }],
+                Arc::default(),
+            ));
+            let replacement = Arc::new(SequencedClient::new(
+                vec![AcquirePlan::Success {
+                    delay: Duration::from_millis(50),
+                }],
+                Arc::default(),
+            ));
+            let other_voters = Arc::new(Mutex::new(Vec::new()));
+            let clients = vec![
+                offline.clone() as Arc<dyn LockClient>,
+                replacement.clone(),
+                TimeoutRecordingClient::new(other_voters.clone()).into_client(),
+                TimeoutRecordingClient::new(other_voters.clone()).into_client(),
+            ];
+            let lock = DistributedLock::new("ordered-anchor-fallback".to_owned(), clients, 3);
+            let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
+                .with_acquire_timeout(Duration::from_secs(1));
+            let started = Instant::now();
+
+            lock.acquire_lock_quorum_once(&request, started + request.acquire_timeout, true)
+                .await
+                .expect("ordered fallback round should complete");
+
+            assert_eq!(offline.requested_acquires.load(Ordering::SeqCst), 1);
+            assert_eq!(replacement.requested_acquires.load(Ordering::SeqCst), 1);
+            let other_voters = other_voters.lock().expect("record parallel voter dispatches");
+            assert_eq!(other_voters.len(), 2);
+            for (_, dispatched_at, _) in other_voters.iter() {
+                assert_eq!(dispatched_at.duration_since(started), Duration::from_millis(50));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn indispensable_replacement_anchor_keeps_retries_ordered() {
+        let offline = ResponseClient::new(LockResponse::failure("Remote lock RPC failed: connection refused", Duration::ZERO))
+            .into_client();
+        let replacement = ResponseClient::new(LockResponse::failure("Lock acquisition timeout", Duration::ZERO)).into_client();
+        let other_voters = Arc::new(Mutex::new(Vec::new()));
+        let clients = vec![
+            offline,
+            replacement,
+            TimeoutRecordingClient::new(other_voters.clone()).into_client(),
+            TimeoutRecordingClient::new(other_voters.clone()).into_client(),
+        ];
+        let lock = DistributedLock::new("indispensable-anchor".to_owned(), clients, 3);
+        let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
+            .with_acquire_timeout(Duration::from_secs(1));
+
+        let failure = expect_quorum_failure(
+            lock.acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, true)
+                .await
+                .expect("contended replacement must finish the ordered round"),
+        );
+        assert_matches!(failure.kind, LockAcquireFailureKind::RetryableContention);
+        assert!(!failure.quorum_impossible);
+        assert_eq!(failure.dispatched_vote_rpcs, 2);
+        assert!(other_voters.lock().expect("record other voter calls").is_empty());
     }
 
     #[tokio::test(start_paused = true)]

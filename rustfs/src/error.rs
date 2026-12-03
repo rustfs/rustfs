@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use crate::storage_api::error::contract::{StorageErrorCode, range::HTTPRangeError};
-use crate::storage_api::error::{PoolMetadataError, QuotaError, StorageError, unreadable_config_refusal};
-use crate::storage_api::workload::concurrency::ForegroundWriteRejectionReason;
+use crate::storage_api::error::{
+    ForegroundWriteRejectionReason, PoolMetadataError, QuotaError, StorageError, unreadable_config_refusal,
+};
 use http::StatusCode;
 use rustfs_io_metrics::internode_metrics::{INTERNODE_OPERATION_PUT_FILE_CAPABILITY, INTERNODE_OPERATION_PUT_FILE_STREAM};
 use rustfs_kms::KmsUnavailableError;

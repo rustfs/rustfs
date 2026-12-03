@@ -325,7 +325,7 @@ struct LockQuorumCacheEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct LockQuorumObservation {
     status: LockQuorumStatus,
-    online_hosts: HashSet<String>,
+    online_hosts: Arc<HashSet<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -481,7 +481,7 @@ async fn update_storage_readiness_cache(status: StorageWriteReadinessStatus) {
     });
 }
 
-async fn load_cached_lock_quorum_status() -> Option<LockQuorumObservation> {
+async fn load_cached_lock_quorum_status<T>(read: impl FnOnce(&LockQuorumObservation) -> T) -> Option<T> {
     let ttl = health_readiness_cache_ttl();
     if ttl.is_zero() {
         return None;
@@ -490,7 +490,7 @@ async fn load_cached_lock_quorum_status() -> Option<LockQuorumObservation> {
     let cache = lock_quorum_status_cache().lock().await;
     let entry = cache.as_ref()?;
     if entry.captured_at.elapsed() <= ttl {
-        return Some(entry.observation.clone());
+        return Some(read(&entry.observation));
     }
 
     None
@@ -860,7 +860,7 @@ pub async fn collect_cluster_read_health_report() -> DependencyReadinessReport {
 }
 
 pub async fn collect_node_readiness_report() -> DependencyReadinessReport {
-    let lock_observation = collect_lock_quorum_observation().await;
+    let lock_observation = collect_lock_quorum_observation(Clone::clone).await;
     let mut storage = StorageWriteReadinessStatus::default();
     let mut details = StorageReadinessDetails::default();
     let mut storage_check_timed_out = false;
@@ -1082,28 +1082,33 @@ pub(crate) async fn snapshot_dependency_readiness_report() -> DependencyReadines
 }
 
 async fn collect_lock_quorum_status() -> LockQuorumStatus {
-    collect_lock_quorum_observation().await.status
+    collect_lock_quorum_observation(|observation| observation.status).await
 }
 
-async fn collect_lock_quorum_observation() -> LockQuorumObservation {
-    if let Some(cached) = load_cached_lock_quorum_status().await {
+async fn collect_lock_quorum_observation<T>(read: impl Fn(&LockQuorumObservation) -> T) -> T {
+    if let Some(cached) = load_cached_lock_quorum_status(&read).await {
         cached
     } else {
         let computed = collect_lock_quorum_observation_uncached().await;
-        update_lock_quorum_status_cache(computed.clone()).await;
-        computed
+        let result = read(&computed);
+        update_lock_quorum_status_cache(computed).await;
+        result
     }
 }
 
-async fn collect_lock_quorum_observation_for_host(host: &str) -> LockQuorumObservation {
-    if let Some(cached) = load_cached_lock_quorum_status().await
-        && cached.online_hosts.contains(host)
-    {
-        return cached;
+async fn lock_host_is_online_for_readmission(host: &str) -> bool {
+    if load_cached_lock_quorum_status(|cached| cached.online_hosts.contains(host)).await == Some(true) {
+        return true;
     }
-    let computed = collect_lock_quorum_observation_uncached().await;
-    update_lock_quorum_status_cache(computed.clone()).await;
-    computed
+    if !is_dist_erasure().await {
+        return false;
+    }
+    // A returning host can recover before the cached negative result expires.
+    // A single host observation cannot refresh the aggregate quorum snapshot.
+    let Some(client) = runtime_sources::current_lock_clients_handle().and_then(|mut clients| clients.remove(host)) else {
+        return false;
+    };
+    client.is_online().await
 }
 
 async fn collect_storage_write_readiness_uncached() -> StorageWriteReadinessStatus {
@@ -1210,7 +1215,7 @@ async fn collect_lock_quorum_observation_uncached() -> LockQuorumObservation {
                 required_quorum: 1,
                 required_read_quorum: 1,
             },
-            online_hosts: HashSet::new(),
+            online_hosts: Arc::default(),
         };
     }
 
@@ -1221,11 +1226,11 @@ async fn collect_lock_quorum_observation_uncached() -> LockQuorumObservation {
         return LockQuorumObservation::default();
     };
 
-    let online_hosts = futures::future::join_all(lock_clients.iter().map(|(host, client)| {
-        let host = host.clone();
-        let client = client.clone();
-        async move { (host, client.is_online().await) }
-    }))
+    let online_hosts = futures::future::join_all(
+        lock_clients
+            .into_iter()
+            .map(|(host, client)| async move { (host, client.is_online().await) }),
+    )
     .await
     .into_iter()
     .filter_map(|(host, online)| online.then_some(host))
@@ -1233,7 +1238,7 @@ async fn collect_lock_quorum_observation_uncached() -> LockQuorumObservation {
 
     LockQuorumObservation {
         status: aggregate_lock_quorum_status(&pool_endpoints, &online_hosts),
-        online_hosts,
+        online_hosts: Arc::new(online_hosts),
     }
 }
 
@@ -1655,11 +1660,8 @@ mod tests {
         let gate = async {
             let outcome = wait_for_peer_readmission_with(&plan, deadline, Duration::from_secs(1), UNREACHABLE_PEER_GRACE, || {
                 futures::stream::once(async {
-                    let mut online_hosts = HashSet::from(["node-0:9000".to_string(), "node-1:9000".to_string()]);
-                    if survivor_reaches_restarted.load(Ordering::SeqCst) {
-                        online_hosts.insert("node-2:9000".to_string());
-                    }
-                    let drives = host_drive_observations(&survivor, &plan.local_host, &online_hosts)
+                    let host_online = survivor_reaches_restarted.load(Ordering::SeqCst);
+                    let drives = host_drive_observations(&survivor, &plan.local_host, host_online)
                         .await
                         .expect("survivor inventory");
                     assert_eq!(drives.len(), 1, "the survivor reports only the restarted host's drives");
@@ -3358,10 +3360,14 @@ mod tests {
                     required_quorum: 2,
                     required_read_quorum: 2,
                 },
-                online_hosts: HashSet::from(["node-a:9000".to_owned(), "node-b:9000".to_owned()]),
+                online_hosts: Arc::new(HashSet::from(["node-a:9000".to_owned(), "node-b:9000".to_owned()])),
             };
             update_lock_quorum_status_cache(observation.clone()).await;
-            assert_eq!(load_cached_lock_quorum_status().await, Some(observation));
+            assert!(lock_host_is_online_for_readmission("node-a:9000").await);
+            assert_eq!(collect_lock_quorum_status().await, observation.status);
+            let cached = collect_lock_quorum_observation(Clone::clone).await;
+            assert_eq!(cached, observation);
+            assert!(Arc::ptr_eq(&cached.online_hosts, &observation.online_hosts));
         })
         .await;
     }
