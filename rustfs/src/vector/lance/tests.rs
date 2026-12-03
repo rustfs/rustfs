@@ -3022,15 +3022,35 @@ async fn service_list_vectors_does_not_return_incomplete_success_without_a_token
     assert!(first.next_token.is_some());
     input.max_results = Some(1000);
     context.request = Request::ListVectors(input.clone());
+    let crate::vector::service::VectorExecution::Complete(crate::vector::protocol::Response::ListVectors(keys_only)) =
+        service.execute(&context).await.unwrap()
+    else {
+        panic!("ListVectors keys-only page");
+    };
+    assert_eq!(
+        keys_only.vectors.len(),
+        34,
+        "keys-only projection omits hidden metadata from page metering"
+    );
+    assert!(keys_only.next_token.is_none());
+    assert!(
+        keys_only
+            .vectors
+            .iter()
+            .all(|row| row.data.is_none() && row.metadata.is_none())
+    );
+
+    input.return_metadata = Some(true);
+    context.request = Request::ListVectors(input.clone());
     let crate::vector::service::VectorExecution::Complete(crate::vector::protocol::Response::ListVectors(first)) =
         service.execute(&context).await.unwrap()
     else {
         panic!("ListVectors byte-bounded page");
     };
     assert!(first.vectors.len() < 34);
-    assert!(first.vectors.iter().all(|row| row.data.is_none() && row.metadata.is_none()));
+    assert!(first.vectors.iter().all(|row| row.data.is_none() && row.metadata.is_some()));
     input.next_token = first.next_token;
-    assert!(input.next_token.is_some(), "processed data includes omitted fields");
+    assert!(input.next_token.is_some(), "returned metadata enforces the 1 MiB response budget");
     context.request = Request::ListVectors(input.clone());
     let crate::vector::service::VectorExecution::Complete(crate::vector::protocol::Response::ListVectors(second)) =
         service.execute(&context).await.unwrap()
@@ -3986,34 +4006,90 @@ fn metadata_byte_limits_validate_complete_records_before_batch_creation() {
     use super::dataset::{DatasetError, VectorRecord, record_batch};
 
     let index = index_spec();
-    for (key, maximum) in [("private", 40_960), ("group", 2_048)] {
-        for (unit, encoded_bytes) in [("x", 1), ("é", 2), ("\"\\\n", 6)] {
-            for size in [maximum - 1, maximum, maximum + 1] {
-                // The ASCII key plus braces, quotes and colon has seven bytes of JSON overhead.
-                let payload_bytes = size - key.len() - 7;
-                let value = unit.repeat(payload_bytes / encoded_bytes) + &"x".repeat(payload_bytes % encoded_bytes);
-                let metadata = serde_json::json!({(key): value}).as_object().unwrap().clone();
-                assert_eq!(serde_json::to_vec(&metadata).unwrap().len(), size);
-                let records = [
-                    VectorRecord {
-                        key: "first-valid".into(),
-                        data: vec![1.0, 2.0, 3.0],
-                        metadata: None,
-                    },
-                    VectorRecord {
-                        key: "sized".into(),
-                        data: vec![1.0, 2.0, 3.0],
-                        metadata: Some(metadata),
-                    },
-                ];
-                let result = record_batch(&records, &index);
-                if size <= maximum {
-                    assert_eq!(result.unwrap().num_rows(), 2);
-                } else {
-                    let error = result.expect_err("one oversized record must reject the complete batch");
-                    assert!(matches!(error, DatasetError::InvalidVector(_)), "{error:?}");
-                }
+    // Non-filterable total metadata limit: 102,400 serialized JSON bytes.
+    for (unit, encoded_bytes) in [("x", 1), ("é", 2), ("\"\\\n", 6)] {
+        for size in [102_399, 102_400, 102_401] {
+            let key = "private";
+            let payload_bytes = size - key.len() - 7;
+            let value = unit.repeat(payload_bytes / encoded_bytes) + &"x".repeat(payload_bytes % encoded_bytes);
+            let metadata = serde_json::json!({(key): value}).as_object().unwrap().clone();
+            assert_eq!(serde_json::to_vec(&metadata).unwrap().len(), size);
+            let records = [
+                VectorRecord {
+                    key: "first-valid".into(),
+                    data: vec![1.0, 2.0, 3.0],
+                    metadata: None,
+                },
+                VectorRecord {
+                    key: "sized".into(),
+                    data: vec![1.0, 2.0, 3.0],
+                    metadata: Some(metadata),
+                },
+            ];
+            let result = record_batch(&records, &index);
+            if size <= 102_400 {
+                assert_eq!(result.unwrap().num_rows(), 2);
+            } else {
+                let error = result.expect_err("one oversized record must reject the complete batch");
+                assert!(matches!(error, DatasetError::InvalidVector(_)), "{error:?}");
             }
+        }
+    }
+    // Individual filterable string limit: 2,048 UTF-8 bytes.
+    for unit in ["x", "é", "\"\\\n"] {
+        let unit_utf8 = unit.len();
+        for utf8_len in [2_047, 2_048, 2_049] {
+            let value = unit.repeat(utf8_len / unit_utf8) + &"x".repeat(utf8_len % unit_utf8);
+            assert_eq!(value.len(), utf8_len);
+            let metadata = serde_json::json!({"group": value}).as_object().unwrap().clone();
+            let records = [
+                VectorRecord {
+                    key: "first-valid".into(),
+                    data: vec![1.0, 2.0, 3.0],
+                    metadata: None,
+                },
+                VectorRecord {
+                    key: "sized-string".into(),
+                    data: vec![1.0, 2.0, 3.0],
+                    metadata: Some(metadata),
+                },
+            ];
+            let result = record_batch(&records, &index);
+            if utf8_len <= 2_048 {
+                assert_eq!(result.unwrap().num_rows(), 2);
+            } else {
+                let error = result.expect_err("oversized filterable string must reject the complete batch");
+                assert!(matches!(error, DatasetError::InvalidVector(_)), "{error:?}");
+            }
+        }
+    }
+    // Filterable metadata object limit across multiple keys: 40,960 serialized JSON bytes.
+    for filterable_size in [40_959usize, 40_960, 40_961] {
+        let mut metadata = serde_json::Map::new();
+        for ordinal in 0..20 {
+            metadata.insert(format!("f{ordinal:02}"), serde_json::Value::String("a".repeat(2_000)));
+        }
+        metadata.insert("f20".into(), serde_json::Value::String(String::new()));
+        let empty_tail_bytes = serde_json::to_vec(&metadata).unwrap().len();
+        let tail_len = filterable_size
+            .checked_sub(empty_tail_bytes)
+            .expect("filterable size >= empty f20 baseline");
+        assert!(tail_len <= 2_048, "each filterable string stays within 2048 UTF-8 bytes");
+        metadata.insert("f20".into(), serde_json::Value::String("x".repeat(tail_len)));
+        assert_eq!(serde_json::to_vec(&metadata).unwrap().len(), filterable_size);
+        let result = record_batch(
+            &[VectorRecord {
+                key: "sized-filterable".into(),
+                data: vec![1.0, 2.0, 3.0],
+                metadata: Some(metadata),
+            }],
+            &index,
+        );
+        if filterable_size <= 40_960 {
+            assert_eq!(result.unwrap().num_rows(), 1);
+        } else {
+            let error = result.expect_err("oversized filterable metadata must reject the batch");
+            assert!(matches!(error, DatasetError::InvalidVector(_)), "{error:?}");
         }
     }
 }
@@ -4023,28 +4099,35 @@ fn metadata_non_filterable_exclusion_only_removes_configured_root_fields() {
     use super::dataset::{DatasetError, VectorRecord, record_batch};
 
     let index = index_spec();
-    // Combining the two single-field JSON objects replaces two braces with one comma.
-    let both_limits = serde_json::json!({
-        "group": "g".repeat(2_048 - 12),
-        "private": "p".repeat(40_960 - 2_048 - 13),
-    });
+    let mut both_limits = serde_json::Map::new();
+    for ordinal in 0..20 {
+        both_limits.insert(format!("f{ordinal:02}"), serde_json::Value::String("a".repeat(2_000)));
+    }
+    both_limits.insert("f20".into(), serde_json::Value::String(String::new()));
+    let empty_tail_bytes = serde_json::to_vec(&both_limits).unwrap().len();
+    both_limits.insert(
+        "f20".into(),
+        serde_json::Value::String("g".repeat(40_960usize.checked_sub(empty_tail_bytes).unwrap())),
+    );
     assert_eq!(serde_json::to_vec(&both_limits).unwrap().len(), 40_960);
+    // Adding `"private":"..."` adds 13 bytes of JSON syntax plus the value payload.
+    both_limits.insert("private".into(), serde_json::Value::String("p".repeat(102_400 - 40_960 - 13)));
+    assert_eq!(serde_json::to_vec(&both_limits).unwrap().len(), 102_400);
     let mut record = VectorRecord {
         key: "both-limits".into(),
         data: vec![1.0, 2.0, 3.0],
-        metadata: Some(both_limits.as_object().unwrap().clone()),
+        metadata: Some(both_limits),
     };
     assert_eq!(record_batch(&[record.clone()], &index).unwrap().num_rows(), 1);
+    record.metadata.as_mut().unwrap().insert(
+        "f20".into(),
+        serde_json::Value::String("g".repeat(40_961usize.checked_sub(empty_tail_bytes).unwrap())),
+    );
     record
         .metadata
         .as_mut()
         .unwrap()
-        .insert("group".into(), serde_json::json!("g".repeat(2_048 - 11)));
-    record
-        .metadata
-        .as_mut()
-        .unwrap()
-        .insert("private".into(), serde_json::json!("p"));
+        .insert("private".into(), serde_json::Value::String("p".into()));
     let error = record_batch(&[record.clone()], &index).expect_err("filterable limit applies independently of total size");
     assert!(matches!(error, DatasetError::InvalidVector(_)), "{error:?}");
     record.metadata = Some(
@@ -5476,4 +5559,361 @@ async fn d02_unknown_publication_retains_written_head_and_candidates() {
         .expect("read the actual published vector");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].data, Some(vec![0.0, 1.0, 0.0]));
+}
+
+#[tokio::test]
+async fn idempotent_delete_vectors_on_missing_keys_creates_no_manifest_or_commit_log() {
+    use crate::table_catalog::TableCatalogObjectBackend;
+    let fixture = catalog_fixture().await;
+    let access = managed_access();
+    let bucket = access.bucket().storage_bucket_id().as_str();
+
+    // Empty index: deleting absent keys must not publish a new manifest or object.
+    let initial = fixture
+        .adapter
+        .commit_empty_index(&access, fixture.request(95_001).await)
+        .await
+        .unwrap();
+    let objects_before = fixture.backend.list_objects(bucket, "").await.unwrap();
+    let deleted_empty = fixture
+        .adapter
+        .delete_vectors(&access, fixture.request(95_002).await, &["missing-a".into(), "missing-b".into()])
+        .await
+        .unwrap();
+    assert_eq!(deleted_empty.info().manifest_version, initial.manifest_version);
+    assert_eq!(deleted_empty.info().reference, initial.reference);
+    assert_eq!(fixture.backend.list_objects(bucket, "").await.unwrap(), objects_before);
+
+    // Populated index: deleting absent keys preserves head, while deleting a real key commits once.
+    let written = fixture
+        .adapter
+        .put_vectors(
+            &access,
+            fixture.request(95_003).await,
+            &[dataset_record("present", [1.0, 2.0, 3.0], None)],
+        )
+        .await
+        .unwrap();
+    let objects_after_put = fixture.backend.list_objects(bucket, "").await.unwrap();
+    let unchanged = fixture
+        .adapter
+        .delete_vectors(&access, fixture.request(95_004).await, &["still-missing".into()])
+        .await
+        .unwrap();
+    assert_eq!(unchanged.info().manifest_version, written.info().manifest_version);
+    assert_eq!(unchanged.info().reference, written.info().reference);
+    assert_eq!(fixture.backend.list_objects(bucket, "").await.unwrap(), objects_after_put);
+
+    let removed = fixture
+        .adapter
+        .delete_vectors(&access, fixture.request(95_005).await, &["present".into()])
+        .await
+        .unwrap();
+    assert_eq!(removed.info().manifest_version, written.info().manifest_version + 1);
+    assert_eq!(removed.dataset.count_rows(None).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn shared_session_caches_and_committed_opens_avoid_ann_redownloads_and_full_rescans() {
+    use crate::table_catalog::*;
+    use std::num::NonZeroUsize;
+    let shared_cache = Arc::new(super::LanceNumericProofCache::default());
+    assert!(
+        !shared_cache.has_initialized_session_caches(),
+        "default LanceNumericProofCache must not pre-allocate session caches on idle S3/Tables nodes"
+    );
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 8).await;
+    let adapter = adapter.with_numeric_proof_cache(shared_cache.clone()).unwrap();
+    assert!(shared_cache.has_initialized_session_caches());
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let index = adapter.open_current(&access, &resource).await.unwrap().info().index.clone();
+    let records = ann_records(1024, 8);
+    let request = maintenance_request(&fixture, &access, &index, 96_001).await;
+    adapter.put_vectors(&access, request, &records).await.unwrap();
+
+    let request = maintenance_request(&fixture, &access, &index, 96_002).await;
+    let base = adapter.maintenance_base(&access, &request).await.unwrap();
+    let handler = Arc::new(adapter.handler(Some(request)));
+    let built = super::dataset::build_ann(base.dataset.clone(), &index, handler.clone(), &maintenance_control())
+        .await
+        .unwrap()
+        .expect("ANN built for 1024x8");
+    let indexed = adapter.committed_snapshot(built, &handler).unwrap();
+
+    let bucket = resource.storage_bucket_id().to_string();
+    let index_keys: Vec<String> = {
+        let state = fixture.backend.state.lock().await;
+        state
+            .objects
+            .keys()
+            .filter(|(b, key)| b == &bucket && key.contains("/_indices/"))
+            .map(|(_, key)| key.clone())
+            .collect()
+    };
+    assert!(!index_keys.is_empty());
+
+    let sum_reads = |state: &crate::table_catalog::test_support::TestCatalogObjectState, keys: &[String]| -> usize {
+        keys.iter()
+            .map(|k| state.read_attempts.get(&(bucket.clone(), k.clone())).copied().unwrap_or(0))
+            .sum()
+    };
+
+    // 1. Opening committed head and executing GetVectors must perform ZERO reads on `_indices/*`.
+    let before_open = {
+        let state = fixture.backend.state.lock().await;
+        sum_reads(&state, &index_keys)
+    };
+    let (second_adapter, second_access) = reopen_maintenance_adapter(&fixture).await;
+    let second_adapter = second_adapter.with_numeric_proof_cache(shared_cache.clone()).unwrap();
+    let reopened = second_adapter.open_current(&second_access, &resource).await.unwrap();
+    let fetched = reopened.get(&[records[0].key.clone()], all_vector_fields()).await.unwrap();
+    assert_eq!(fetched.len(), 1);
+    let after_open = {
+        let state = fixture.backend.state.lock().await;
+        sum_reads(&state, &index_keys)
+    };
+    assert_eq!(after_open, before_open, "committed open + GetVectors must not download ANN index files");
+
+    // 2. First query populates shared Session cache + numeric proof cache; a fresh adapter sharing
+    // `LanceNumericProofCache` serves the identical query with zero additional `_indices/*` reads!
+    let query = &records[42].data;
+    let matches_first = indexed
+        .query_matches(query, NonZeroUsize::new(5).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(matches_first[0].key, records[42].key);
+    assert_eq!(indexed.ann_completions(), 1);
+    let after_first_query = {
+        let state = fixture.backend.state.lock().await;
+        sum_reads(&state, &index_keys)
+    };
+
+    let (third_adapter, third_access) = reopen_maintenance_adapter(&fixture).await;
+    let third_adapter = third_adapter.with_numeric_proof_cache(shared_cache.clone()).unwrap();
+    let third_snapshot = third_adapter.open_current(&third_access, &resource).await.unwrap();
+    let matches_cached = third_snapshot
+        .query_matches(query, NonZeroUsize::new(5).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(matches_cached, matches_first);
+    assert_eq!(third_snapshot.ann_completions(), 1);
+    let after_cached_query = {
+        let state = fixture.backend.state.lock().await;
+        sum_reads(&state, &index_keys)
+    };
+    assert_eq!(
+        after_cached_query, after_first_query,
+        "shared LanceNumericProofCache must cache ANN index pages across request adapters"
+    );
+
+    // 3. Appending a new vector must NOT download `_indices/*` during PutVectors, and subsequent
+    // QueryVectors uses base_index_proofs + unindexed-delta check without re-walking old manifests!
+    let covered_manifest = indexed.info().reference.object_key().as_str().to_string();
+    let mut delta = records[42].clone();
+    delta.key = "delta-nearest".into();
+    let append_req = maintenance_request(&fixture, &third_access, &index, 96_003).await;
+    let before_put_index_reads = {
+        let state = fixture.backend.state.lock().await;
+        sum_reads(&state, &index_keys)
+    };
+    let appended = third_adapter.put_vectors(&third_access, append_req, &[delta]).await.unwrap();
+    let after_put_index_reads = {
+        let state = fixture.backend.state.lock().await;
+        sum_reads(&state, &index_keys)
+    };
+    assert_eq!(
+        after_put_index_reads, before_put_index_reads,
+        "PutVectors must not re-download unchanged ANN index"
+    );
+
+    let manifest_reads_before = {
+        let state = fixture.backend.state.lock().await;
+        state
+            .read_attempts
+            .get(&(bucket.clone(), covered_manifest.clone()))
+            .copied()
+            .unwrap_or(0)
+    };
+    let delta_matches = appended
+        .query_matches(query, NonZeroUsize::new(5).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(delta_matches[0].key, "delta-nearest");
+    let manifest_reads_after = {
+        let state = fixture.backend.state.lock().await;
+        state
+            .read_attempts
+            .get(&(bucket.clone(), covered_manifest))
+            .copied()
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        manifest_reads_after, manifest_reads_before,
+        "post-append query must reuse base_index_proofs without re-reading historical CreateIndex manifests"
+    );
+}
+
+#[tokio::test]
+async fn maintenance_compaction_progresses_past_full_65536_row_first_fragment_and_ann_boundary() {
+    use crate::table_catalog::*;
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 1).await;
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let index = adapter.open_current(&access, &resource).await.unwrap().info().index.clone();
+
+    // Fragment 0: full 65,536 rows.
+    let full_fragment: Vec<_> = (0..65_536)
+        .map(|row| super::VectorRecord {
+            key: format!("f0-{row:05}"),
+            data: vec![row as f32 * 0.001],
+            metadata: None,
+        })
+        .collect();
+    let req0 = maintenance_request(&fixture, &access, &index, 97_001).await;
+    adapter.put_vectors(&access, req0, &full_fragment).await.unwrap();
+
+    // Single 65,536-row fragment with zero deletions has no work (not Budget::Unavailable).
+    let req_check = maintenance_request(&fixture, &access, &index, 97_002).await;
+    let single_base = adapter.maintenance_base(&access, &req_check).await.unwrap();
+    assert_eq!(single_base.dataset.get_fragments().len(), 1);
+    assert!(
+        super::commit::plan_bounded_compaction_task(&single_base.dataset)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Append two small fragments (fragments 1 and 2, 16 rows each).
+    for (ordinal, prefix) in ["f1", "f2"].into_iter().enumerate() {
+        let small: Vec<_> = (0..16)
+            .map(|row| super::VectorRecord {
+                key: format!("{prefix}-{row:02}"),
+                data: vec![1.0],
+                metadata: None,
+            })
+            .collect();
+        let req = maintenance_request(&fixture, &access, &index, 97_003 + ordinal as u128).await;
+        adapter.put_vectors(&access, req, &small).await.unwrap();
+    }
+
+    let req_compact = maintenance_request(&fixture, &access, &index, 97_010).await;
+    let base = adapter.maintenance_base(&access, &req_compact).await.unwrap();
+    assert_eq!(base.dataset.get_fragments().len(), 3);
+    let task = super::commit::plan_bounded_compaction_task(&base.dataset)
+        .await
+        .unwrap()
+        .expect("fragments 1 and 2 must be planned despite full fragment 0");
+    assert_eq!(task.task.fragments.len(), 2);
+    let rewrite = task.execute(&base.dataset).await.unwrap();
+    let expected_fragments = rewrite.new_fragments.len() as u32;
+    let handler = adapter.compaction_handler(
+        req_compact,
+        CatalogCommitId::try_new(uuid::Uuid::from_u128(97_011).to_string()).unwrap(),
+        expected_fragments,
+        maintenance_control(),
+    );
+    let mut working = adapter
+        .open_for_compaction(base.info().manifest_version, handler.clone())
+        .await
+        .unwrap();
+    lance::dataset::optimize::commit_compaction(
+        &mut working,
+        vec![rewrite],
+        Arc::new(lance::dataset::index::DatasetIndexRemapperOptions::default()),
+        &super::dataset::compaction_options(),
+    )
+    .await
+    .unwrap();
+    let compacted = adapter.committed_snapshot(working, handler.rewrite.get().unwrap()).unwrap();
+    assert_eq!(compacted.dataset.get_fragments().len(), 2);
+    assert_eq!(compacted.dataset.count_rows(None).await.unwrap(), 65_536 + 32);
+
+    // Oversized pair (two 40,000-row fragments > 65,536 max_source_rows) must report Budget(Unavailable).
+    let (fixture2, adapter2, access2) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 1).await;
+    let resource2 =
+        CatalogResourceIdentity::try_new(access2.bucket().clone(), access2.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let index2 = adapter2
+        .open_current(&access2, &resource2)
+        .await
+        .unwrap()
+        .info()
+        .index
+        .clone();
+    for (ordinal, prefix) in ["big0", "big1"].into_iter().enumerate() {
+        let chunk: Vec<_> = (0..40_000)
+            .map(|row| super::VectorRecord {
+                key: format!("{prefix}-{row:05}"),
+                data: vec![1.0],
+                metadata: None,
+            })
+            .collect();
+        let req = maintenance_request(&fixture2, &access2, &index2, 97_100 + ordinal as u128).await;
+        adapter2.put_vectors(&access2, req, &chunk).await.unwrap();
+    }
+    let req_over = maintenance_request(&fixture2, &access2, &index2, 97_110).await;
+    let over_base = adapter2.maintenance_base(&access2, &req_over).await.unwrap();
+    assert!(matches!(
+        super::commit::plan_bounded_compaction_task(&over_base.dataset).await,
+        Err(VectorMaintenanceExecutionError::Budget(VectorMaintenanceBudgetError::Unavailable))
+    ));
+}
+
+#[tokio::test]
+async fn collect_references_deduplicates_shared_files_and_rejects_competing_revisions() {
+    use crate::table_catalog::*;
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 3).await;
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let index = adapter.open_current(&access, &resource).await.unwrap().info().index.clone();
+    for ordinal in 0..4 {
+        let req = maintenance_request(&fixture, &access, &index, 98_001 + ordinal as u128).await;
+        adapter
+            .put_vectors(&access, req, &[dataset_record(&format!("k-{ordinal}"), [1.0, 2.0, 3.0], None)])
+            .await
+            .unwrap();
+    }
+    let head = fixture
+        .store
+        .read_catalog_head(
+            access.bucket(),
+            &Namespace::parse("indexes").unwrap(),
+            &CatalogName::parse("service-index").unwrap(),
+        )
+        .await
+        .unwrap();
+    let bucket = resource.storage_bucket_id().to_string();
+    let data_keys: Vec<String> = {
+        let state = fixture.backend.state.lock().await;
+        state
+            .objects
+            .keys()
+            .filter(|(b, key)| b == &bucket && key.contains("/data/"))
+            .map(|(_, key)| key.clone())
+            .collect()
+    };
+    assert_eq!(data_keys.len(), 4);
+    let reads_before: HashMap<String, usize> = {
+        let state = fixture.backend.state.lock().await;
+        data_keys
+            .iter()
+            .map(|k| (k.clone(), state.read_attempts.get(&(bucket.clone(), k.clone())).copied().unwrap_or(0)))
+            .collect()
+    };
+    let closure = adapter
+        .collect_references(head.metadata(), head.format_descriptor())
+        .await
+        .unwrap();
+    assert!(closure.len() >= 9);
+    {
+        let state = fixture.backend.state.lock().await;
+        for key in &data_keys {
+            let after = state.read_attempts.get(&(bucket.clone(), key.clone())).copied().unwrap_or(0);
+            assert_eq!(
+                after - reads_before[key],
+                1,
+                "shared data file {key} must be streamed and hashed once across all historical manifests"
+            );
+        }
+    }
 }

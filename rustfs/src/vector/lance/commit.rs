@@ -25,7 +25,12 @@ use futures::{
     StreamExt,
     stream::{self, BoxStream},
 };
-use lance::{Dataset, dataset::builder::DatasetBuilder, session::Session};
+use lance::{
+    Dataset,
+    dataset::builder::DatasetBuilder,
+    session::{CacheSpec, Session},
+};
+use lance_core::cache::{CacheBackend, QuickCacheBackend, QuickCacheShardPolicy};
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
 #[cfg(test)]
 use lance_table::io::commit::write_manifest_file_to_path;
@@ -39,9 +44,9 @@ use sha2::{Digest, Sha256};
 
 use crate::table_catalog::{
     CatalogCommitParts, CatalogEntryUpdates, CatalogExpectedHead, CatalogFormat, CatalogFormatDescriptor, CatalogHead,
-    CatalogMetadataRef, CatalogName, CatalogObjectKey, CatalogResourceIdentity, Namespace, ObjectTableCatalogStore,
-    PreparedCatalogCommit, TableCatalogObjectBackend, TableCatalogStore, TableCatalogStoreError, VectorCatalogOperationGuard,
-    VectorIndexDefinitionV1,
+    CatalogMetadataRef, CatalogName, CatalogObjectKey, CatalogResourceIdentity, CatalogRetirementValidation, Namespace,
+    ObjectTableCatalogStore, PreparedCatalogCommit, TableCatalogObjectBackend, TableCatalogStore, TableCatalogStoreError,
+    VectorCatalogOperationGuard, VectorIndexDefinitionV1,
 };
 
 #[cfg(test)]
@@ -107,9 +112,59 @@ pub(crate) struct LanceOperationContext<B: TableCatalogObjectBackend> {
     pub definition: VectorIndexDefinitionV1,
 }
 
+const SHARED_INDEX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const SHARED_METADATA_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+type SharedSessionCaches = (Arc<dyn CacheBackend>, Arc<dyn CacheBackend>);
+
 #[derive(Default)]
 pub(crate) struct LanceNumericProofCache {
-    entries: Mutex<VecDeque<([u8; 32], usize)>>,
+    entries: Mutex<VecDeque<([u8; 32], Option<usize>)>>,
+    base_index_proofs: Mutex<VecDeque<([u8; 32], usize)>>,
+    session_caches: std::sync::OnceLock<SharedSessionCaches>,
+}
+
+impl LanceNumericProofCache {
+    fn session_caches(&self) -> &SharedSessionCaches {
+        self.session_caches.get_or_init(|| {
+            (
+                Arc::new(QuickCacheBackend::with_shard_policy(
+                    SHARED_INDEX_CACHE_BYTES,
+                    QuickCacheShardPolicy::Single,
+                )),
+                Arc::new(QuickCacheBackend::with_shard_policy(
+                    SHARED_METADATA_CACHE_BYTES,
+                    QuickCacheShardPolicy::Recommended,
+                )),
+            )
+        })
+    }
+
+    fn store_registry(objects: &Arc<ManagedObjectStore>, index: &VectorIndexManifestSpec) -> Arc<ObjectStoreRegistry> {
+        let registry = Arc::new(ObjectStoreRegistry::empty());
+        registry.insert(
+            "rustfs-vector",
+            Arc::new(ManagedStoreProvider {
+                store: objects.clone(),
+                encryption_descriptor_sha256: index.encryption_descriptor_sha256.to_hex(),
+            }),
+        );
+        registry
+    }
+
+    fn build_session(&self, objects: &Arc<ManagedObjectStore>, index: &VectorIndexManifestSpec) -> Session {
+        let (index_cache, metadata_cache) = self.session_caches();
+        Session::with_cache_backends(
+            CacheSpec::Backend(index_cache.clone()),
+            CacheSpec::Backend(metadata_cache.clone()),
+            Self::store_registry(objects, index),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_initialized_session_caches(&self) -> bool {
+        self.session_caches.get().is_some()
+    }
 }
 
 impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
@@ -141,6 +196,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         let inner = Arc::get_mut(&mut self.inner).ok_or(LanceManifestError::ResourceMismatch {
             reason: "numeric cache must be bound before sharing the adapter",
         })?;
+        inner.session = Arc::new(cache.build_session(&inner.objects, &inner.index));
         inner.numeric_proofs = cache;
         Ok(self)
     }
@@ -208,9 +264,9 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             });
         }
         let objects = Arc::new(ManagedObjectStore::new(objects, access, limits));
-        let registry = Arc::new(ObjectStoreRegistry::empty());
-        registry.insert("rustfs-vector", Arc::new(ManagedStoreProvider { store: objects.clone() }));
+        let registry = LanceNumericProofCache::store_registry(&objects, &index);
         let session = Arc::new(Session::new(0, 0, registry));
+        let numeric_proofs = Arc::new(LanceNumericProofCache::default());
         let uri = format!(
             "rustfs-vector://{}/{}",
             resource.storage_bucket_id(),
@@ -233,7 +289,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 uri,
                 guard: None,
                 definition: None,
-                numeric_proofs: Arc::new(LanceNumericProofCache::default()),
+                numeric_proofs,
                 maintenance_publication: None,
                 #[cfg(test)]
                 ann_completions: std::sync::atomic::AtomicUsize::new(0),
@@ -292,8 +348,16 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             self.inner.limits.max_manifest_bytes.get(),
         )
         .await?;
-        self.inner.validate_dataset_files(&mut validated, &reference).await?;
-        validated.into_prepared(request.parts, &request.index, reference)
+        let proof = self
+            .inner
+            .validate_candidate_dataset_files(&mut validated, &reference, false)
+            .await?;
+        let prepared = validated.into_prepared(request.parts, &request.index, reference)?;
+        Ok(if let Some(proof) = proof {
+            prepared.with_retirement_validation(proof)?
+        } else {
+            prepared
+        })
     }
 
     #[cfg(test)]
@@ -571,7 +635,9 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
     ) -> Result<DatasetSnapshot<B>, DatasetError> {
         let snapshot = self.write_base(access, &request).await?;
         let handler = Arc::new(self.handler(Some(request)));
-        let dataset = dataset::delete(snapshot.dataset.clone(), keys, handler.clone()).await?;
+        let Some(dataset) = dataset::delete(snapshot.dataset.clone(), keys, handler.clone()).await? else {
+            return Ok(snapshot);
+        };
         self.committed_snapshot(dataset, &handler)
     }
 
@@ -704,6 +770,23 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         dataset::get(&self.dataset, keys, projection).await
     }
 
+    pub(crate) async fn list_stream(
+        &self,
+        offset: u64,
+        projection: VectorProjection,
+    ) -> Result<BoxStream<'static, Result<Vec<ProjectedVector>, DatasetError>>, DatasetError> {
+        self.owner.check_guard()?;
+        let owner = self.owner.clone();
+        let stream = dataset::list_stream(&self.dataset, offset, projection).await?;
+        Ok(stream
+            .map(move |batch| {
+                owner.check_guard()?;
+                batch
+            })
+            .boxed())
+    }
+
+    #[cfg(test)]
     pub(crate) async fn list_batch(
         &self,
         offset: u64,
@@ -746,10 +829,73 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         let Some(current_index) = indices.first() else {
             return Ok(None);
         };
+        let snapshot_cache_key: [u8; 32] = {
+            let mut digest = Sha256::new();
+            digest.update(b"rustfs.vector.ann-snapshot-proof.v1\0");
+            digest.update(self.owner.resource.table_id().as_str().as_bytes());
+            digest.update(self.info.index.encryption_descriptor_sha256.as_bytes());
+            digest.update(current_index.uuid.as_bytes());
+            digest.update(self.info.manifest_version.to_be_bytes());
+            digest.update(self.info.reference.content_sha256().as_bytes());
+            if let Some(revision) = self.info.reference.body_revision() {
+                digest.update(revision.as_uuid().as_bytes());
+            }
+            digest.finalize().into()
+        };
+        {
+            let cache = self
+                .owner
+                .numeric_proofs
+                .entries
+                .lock()
+                .map_err(|_| LanceManifestError::ReferenceMismatch {
+                    reason: "numeric proof cache is unavailable",
+                })?;
+            if let Some((_, cached)) = cache.iter().find(|(key, _)| key == &snapshot_cache_key) {
+                return Ok(*cached);
+            }
+        }
+        let base_index_key: [u8; 32] = {
+            let mut digest = Sha256::new();
+            digest.update(b"rustfs.vector.ann-base-index-proof.v1\0");
+            digest.update(self.owner.resource.table_id().as_str().as_bytes());
+            digest.update(self.info.index.encryption_descriptor_sha256.as_bytes());
+            digest.update(current_index.uuid.as_bytes());
+            digest.finalize().into()
+        };
+        let cached_base_partitions = {
+            let cache =
+                self.owner
+                    .numeric_proofs
+                    .base_index_proofs
+                    .lock()
+                    .map_err(|_| LanceManifestError::ReferenceMismatch {
+                        reason: "numeric proof cache is unavailable",
+                    })?;
+            cache
+                .iter()
+                .find(|(key, _)| key == &base_index_key)
+                .map(|(_, partitions)| *partitions)
+        };
+        if let Some(partitions) = cached_base_partitions {
+            let eligible = dataset::numeric_eligibility_unindexed(&self.dataset, &self.info.index, current_index).await?;
+            let result = eligible.then_some(partitions);
+            let mut cache = self
+                .owner
+                .numeric_proofs
+                .entries
+                .lock()
+                .map_err(|_| LanceManifestError::ReferenceMismatch {
+                    reason: "numeric proof cache is unavailable",
+                })?;
+            if cache.len() >= 64 {
+                cache.pop_front();
+            }
+            cache.push_back((snapshot_cache_key, result));
+            return Ok(result);
+        }
+
         let versions = self.owner.committed_versions().await?;
-        let mut proof_digest = Sha256::new();
-        proof_digest.update(self.owner.resource.table_id().as_str().as_bytes());
-        proof_digest.update(self.info.index.encryption_descriptor_sha256.as_bytes());
         let mut tracked_id = current_index.uuid;
         let mut source_version = None;
         for (reference, descriptor) in versions.iter().rev() {
@@ -758,11 +904,6 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
                 continue;
             }
             let validated = self.owner.validate_reference(reference, descriptor).await?;
-            proof_digest.update(self.owner.identity(reference, version)?.as_bytes());
-            for identity in self.owner.reference_identities(&validated, reference)? {
-                proof_digest.update(identity.object_key().as_str().as_bytes());
-                proof_digest.update(identity.body_revision().as_uuid().as_bytes());
-            }
             let Some(transaction) = validated.transaction() else {
                 continue;
             };
@@ -799,19 +940,21 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         }) else {
             return Ok(None);
         };
-        let adapter = LanceManifestAdapter {
-            inner: self.owner.clone(),
+        let source_eligible = if source_version == self.info.manifest_version {
+            dataset::numeric_eligibility(&self.dataset, &self.info.index, None)
+                .await?
+                .is_some()
+        } else {
+            let adapter = LanceManifestAdapter {
+                inner: self.owner.clone(),
+            };
+            let original = adapter.open_selected(reference, descriptor, source_version, None).await?;
+            dataset::numeric_eligibility(&original.dataset, &self.info.index, None)
+                .await?
+                .is_some()
         };
-        let original = adapter.open_selected(reference, descriptor, source_version, None).await?;
-        proof_digest.update(self.owner.identity(reference, source_version)?.as_bytes());
-        let validated = self.owner.validate_reference(reference, descriptor).await?;
-        for identity in self.owner.reference_identities(&validated, reference)? {
-            proof_digest.update(identity.object_key().as_str().as_bytes());
-            proof_digest.update(identity.body_revision().as_uuid().as_bytes());
-        }
-        let cache_key: [u8; 32] = proof_digest.finalize().into();
-        {
-            let cache = self
+        if !source_eligible {
+            let mut cache = self
                 .owner
                 .numeric_proofs
                 .entries
@@ -819,17 +962,10 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
                 .map_err(|_| LanceManifestError::ReferenceMismatch {
                     reason: "numeric proof cache is unavailable",
                 })?;
-            if let Some((_, partitions)) = cache.iter().find(|(key, _)| key == &cache_key) {
-                return Ok(Some(*partitions));
+            if cache.len() >= 64 {
+                cache.pop_front();
             }
-        }
-        if dataset::numeric_eligibility(&original.dataset, &self.info.index, None)
-            .await?
-            .is_none()
-            || dataset::numeric_eligibility(&self.dataset, &self.info.index, None)
-                .await?
-                .is_none()
-        {
+            cache.push_back((snapshot_cache_key, None));
             return Ok(None);
         }
         let native = self
@@ -837,6 +973,26 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
             .open_vector_index("vector", &current_index.uuid, &lance_index::metrics::NoOpMetricsCollector)
             .await?;
         let partitions = native.total_partitions();
+        {
+            let mut base_cache =
+                self.owner
+                    .numeric_proofs
+                    .base_index_proofs
+                    .lock()
+                    .map_err(|_| LanceManifestError::ReferenceMismatch {
+                        reason: "numeric proof cache is unavailable",
+                    })?;
+            if base_cache.len() >= 64 {
+                base_cache.pop_front();
+            }
+            base_cache.push_back((base_index_key, partitions));
+        }
+        let current_eligible = if source_version == self.info.manifest_version {
+            true
+        } else {
+            dataset::numeric_eligibility_unindexed(&self.dataset, &self.info.index, current_index).await?
+        };
+        let result = current_eligible.then_some(partitions);
         let mut cache = self
             .owner
             .numeric_proofs
@@ -845,11 +1001,11 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
             .map_err(|_| LanceManifestError::ReferenceMismatch {
                 reason: "numeric proof cache is unavailable",
             })?;
-        if cache.len() == 64 {
+        if cache.len() >= 64 {
             cache.pop_front();
         }
-        cache.push_back((cache_key, partitions));
-        Ok(Some(partitions))
+        cache.push_back((snapshot_cache_key, result));
+        Ok(result)
     }
 
     pub(crate) async fn take_rows(
@@ -1017,12 +1173,13 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         self.validate_reference_with_gc_limit(reference, descriptor, None).await
     }
 
-    async fn validate_reference_with_gc_limit(
+    async fn validate_reference_internal(
         &self,
         reference: &CatalogMetadataRef,
         descriptor: &CatalogFormatDescriptor,
         reference_limit: Option<usize>,
-    ) -> Result<ValidatedLanceManifest, LanceManifestError> {
+        validate_candidate_files: bool,
+    ) -> Result<(ValidatedLanceManifest, Option<CatalogRetirementValidation>), LanceManifestError> {
         let decoded = self.descriptor(descriptor)?;
         if descriptor.metadata() != reference {
             return Err(LanceManifestError::ReferenceMismatch {
@@ -1063,17 +1220,30 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 });
             }
         }
-        self.validate_dataset_files(&mut validated, reference).await?;
+        let proof = if validate_candidate_files {
+            self.validate_candidate_dataset_files(&mut validated, reference, false)
+                .await?
+        } else {
+            self.bind_committed_dataset_files(&mut validated, reference).await?
+        };
         decoded.verify_manifest(&validated)?;
         validated.retain_format_version(descriptor.format_version());
-        Ok(validated)
+        Ok((validated, proof))
     }
 
-    async fn validate_dataset_files(
+    async fn validate_reference_with_gc_limit(
         &self,
-        validated: &mut ValidatedLanceManifest,
         reference: &CatalogMetadataRef,
-    ) -> Result<(), LanceManifestError> {
+        descriptor: &CatalogFormatDescriptor,
+        reference_limit: Option<usize>,
+    ) -> Result<ValidatedLanceManifest, LanceManifestError> {
+        Ok(self
+            .validate_reference_internal(reference, descriptor, reference_limit, false)
+            .await?
+            .0)
+    }
+
+    async fn bind_manifest_file_identities(&self, validated: &mut ValidatedLanceManifest) -> Result<(), LanceManifestError> {
         self.check_guard()?;
         let mut references = super::files::manifest_objects(validated.manifest(), &self.resource)?;
         references.extend(super::files::index_references(validated.indices(), &self.resource)?);
@@ -1093,6 +1263,45 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 lance_table::format::pb::Transaction::decode(bytes).map_err(|source| LanceManifestError::Protobuf { source })?;
             validated.bind_external_transaction(transaction)?;
         }
+        Ok(())
+    }
+
+    async fn bind_committed_dataset_files(
+        &self,
+        validated: &mut ValidatedLanceManifest,
+        reference: &CatalogMetadataRef,
+    ) -> Result<Option<CatalogRetirementValidation>, LanceManifestError> {
+        self.bind_manifest_file_identities(validated).await?;
+        let proof = if let Some(guard) = &self.guard {
+            Some(
+                self.catalog
+                    .validate_vector_references_with_guard(guard, reference, &self.reference_identities(validated, reference)?)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.check_guard()?;
+        Ok(proof)
+    }
+
+    async fn validate_candidate_dataset_files(
+        &self,
+        validated: &mut ValidatedLanceManifest,
+        reference: &CatalogMetadataRef,
+        force_ann_validation: bool,
+    ) -> Result<Option<CatalogRetirementValidation>, LanceManifestError> {
+        self.bind_manifest_file_identities(validated).await?;
+        let validate_ann_partitions = force_ann_validation
+            || validated.transaction().is_some_and(|tx| {
+                matches!(
+                    tx.operation,
+                    Some(
+                        lance_table::format::pb::transaction::Operation::CreateIndex(_)
+                            | lance_table::format::pb::transaction::Operation::Rewrite(_)
+                    )
+                )
+            });
         let manifest_bytes = lance_table::format::pb::Manifest::from(validated.manifest()).encode_to_vec();
         let validation_handler = CandidateValidationHandler {
             base: self.base_path(),
@@ -1118,152 +1327,159 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
             .validate()
             .await
             .map_err(|source| LanceManifestError::engine("validate Dataset files", source))?;
-        for index in validated.indices() {
-            use lance::index::DatasetIndexInternalExt;
-            let native = dataset
-                .open_vector_index_from_metadata("vector", index, &lance_index::metrics::NoOpMetricsCollector)
-                .await
-                .map_err(|source| LanceManifestError::engine("validate ANN files", source))?;
-            let model = native.ivf_model();
-            let centroids = model.centroids.as_ref().ok_or(LanceManifestError::CorruptManifest {
-                reason: "ANN centroids are absent",
-            })?;
-            use lance::deps::arrow_array::{Array, Float32Array};
-            let values =
-                centroids
-                    .values()
-                    .as_any()
-                    .downcast_ref::<Float32Array>()
-                    .ok_or(LanceManifestError::CorruptManifest {
-                        reason: "ANN centroids are not float32",
-                    })?;
-            if centroids.null_count() != 0
-                || values.null_count() != 0
-                || centroids.len() != model.num_partitions()
-                || values.values().iter().any(|value| !value.is_finite())
-            {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "ANN centroid shape or numeric value is invalid",
-                });
-            }
-            let declared = index.fragment_bitmap.as_ref().ok_or(LanceManifestError::CorruptManifest {
-                reason: "ANN fragment coverage is absent",
-            })?;
-            let mut observed_rows = 0u64;
-            for partition in 0..native.total_partitions() {
-                use futures::TryStreamExt;
-                let mut batches = native
-                    .partition_reader(partition, true, &lance_index::metrics::NoOpMetricsCollector)
+        if validate_ann_partitions {
+            for index in validated.indices() {
+                use lance::index::DatasetIndexInternalExt;
+                let native = dataset
+                    .open_vector_index_from_metadata("vector", index, &lance_index::metrics::NoOpMetricsCollector)
                     .await
-                    .map_err(|source| LanceManifestError::engine("read ANN partition", source))?;
-                while let Some(batch) = batches
-                    .try_next()
-                    .await
-                    .map_err(|source| LanceManifestError::engine("validate ANN partition", source.into()))?
+                    .map_err(|source| LanceManifestError::engine("validate ANN files", source))?;
+                let model = native.ivf_model();
+                let centroids = model.centroids.as_ref().ok_or(LanceManifestError::CorruptManifest {
+                    reason: "ANN centroids are absent",
+                })?;
+                use lance::deps::arrow_array::{Array, Float32Array};
+                let values =
+                    centroids
+                        .values()
+                        .as_any()
+                        .downcast_ref::<Float32Array>()
+                        .ok_or(LanceManifestError::CorruptManifest {
+                            reason: "ANN centroids are not float32",
+                        })?;
+                if centroids.null_count() != 0
+                    || values.null_count() != 0
+                    || centroids.len() != model.num_partitions()
+                    || values.values().iter().any(|value| !value.is_finite())
                 {
-                    let _reservation = self.objects.budget_batch(batch.get_array_memory_size() as u64)?;
-                    let ids = batch
-                        .column_by_name("_rowid")
-                        .and_then(|array| array.as_any().downcast_ref::<lance::deps::arrow_array::UInt64Array>())
-                        .ok_or(LanceManifestError::CorruptManifest {
-                            reason: "ANN row identities are absent",
-                        })?;
-                    let vectors = batch
-                        .column_by_name("flat")
-                        .and_then(|array| array.as_any().downcast_ref::<lance::deps::arrow_array::FixedSizeListArray>())
-                        .ok_or(LanceManifestError::CorruptManifest {
-                            reason: "ANN flat vectors are absent",
-                        })?;
-                    if ids.null_count() != 0
-                        || vectors.null_count() != 0
-                        || vectors.value_length() as u32 != self.index.dimension.get()
-                        || vectors.values().data_type() != &lance::deps::arrow_schema::DataType::Float32
+                    return Err(LanceManifestError::CorruptManifest {
+                        reason: "ANN centroid shape or numeric value is invalid",
+                    });
+                }
+                let declared = index.fragment_bitmap.as_ref().ok_or(LanceManifestError::CorruptManifest {
+                    reason: "ANN fragment coverage is absent",
+                })?;
+                let mut observed_rows = 0u64;
+                for partition in 0..native.total_partitions() {
+                    use futures::TryStreamExt;
+                    let mut batches = native
+                        .partition_reader(partition, true, &lance_index::metrics::NoOpMetricsCollector)
+                        .await
+                        .map_err(|source| LanceManifestError::engine("read ANN partition", source))?;
+                    while let Some(batch) = batches
+                        .try_next()
+                        .await
+                        .map_err(|source| LanceManifestError::engine("validate ANN partition", source.into()))?
                     {
-                        return Err(LanceManifestError::CorruptManifest {
-                            reason: "ANN partition schema differs from Vector definition",
-                        });
-                    }
-                    for id in ids.values() {
-                        let fragment_id = (id >> 32) as u32;
-                        if !declared.contains(fragment_id)
-                            || validated
-                                .manifest()
-                                .fragments
-                                .iter()
-                                .find(|fragment| fragment.id == u64::from(fragment_id))
-                                .is_some_and(|fragment| {
-                                    fragment
-                                        .physical_rows
-                                        .is_none_or(|rows| (id & u64::from(u32::MAX)) >= rows as u64)
-                                })
+                        let _reservation = self.objects.budget_batch(batch.get_array_memory_size() as u64)?;
+                        let ids = batch
+                            .column_by_name("_rowid")
+                            .and_then(|array| array.as_any().downcast_ref::<lance::deps::arrow_array::UInt64Array>())
+                            .ok_or(LanceManifestError::CorruptManifest {
+                                reason: "ANN row identities are absent",
+                            })?;
+                        let vectors = batch
+                            .column_by_name("flat")
+                            .and_then(|array| array.as_any().downcast_ref::<lance::deps::arrow_array::FixedSizeListArray>())
+                            .ok_or(LanceManifestError::CorruptManifest {
+                                reason: "ANN flat vectors are absent",
+                            })?;
+                        if ids.null_count() != 0
+                            || vectors.null_count() != 0
+                            || vectors.value_length() as u32 != self.index.dimension.get()
+                            || vectors.values().data_type() != &lance::deps::arrow_schema::DataType::Float32
                         {
                             return Err(LanceManifestError::CorruptManifest {
-                                reason: "ANN row lies outside its declared fragment",
+                                reason: "ANN partition schema differs from Vector definition",
                             });
                         }
+                        for id in ids.values() {
+                            let fragment_id = (id >> 32) as u32;
+                            if !declared.contains(fragment_id)
+                                || validated
+                                    .manifest()
+                                    .fragments
+                                    .iter()
+                                    .find(|fragment| fragment.id == u64::from(fragment_id))
+                                    .is_some_and(|fragment| {
+                                        fragment
+                                            .physical_rows
+                                            .is_none_or(|rows| (id & u64::from(u32::MAX)) >= rows as u64)
+                                    })
+                            {
+                                return Err(LanceManifestError::CorruptManifest {
+                                    reason: "ANN row lies outside its declared fragment",
+                                });
+                            }
+                        }
+                        observed_rows =
+                            observed_rows
+                                .checked_add(batch.num_rows() as u64)
+                                .ok_or(LanceManifestError::CorruptManifest {
+                                    reason: "ANN row count overflowed",
+                                })?;
                     }
-                    observed_rows =
-                        observed_rows
-                            .checked_add(batch.num_rows() as u64)
-                            .ok_or(LanceManifestError::CorruptManifest {
-                                reason: "ANN row count overflowed",
-                            })?;
                 }
-            }
-            if observed_rows != native.num_rows() {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "ANN partition row counts differ",
-                });
-            }
-            if validated.transaction().is_some_and(|transaction| {
-                matches!(
-                    transaction.operation,
-                    Some(lance_table::format::pb::transaction::Operation::CreateIndex(_))
-                )
-            }) {
-                let rows = validated
-                    .manifest()
-                    .fragments
-                    .iter()
-                    .try_fold(0u64, |sum, fragment| sum.checked_add(fragment.num_rows()? as u64))
-                    .ok_or(LanceManifestError::CorruptManifest {
-                        reason: "ANN source live row count is invalid",
-                    })?;
-                if native.num_rows() != rows {
+                if observed_rows != native.num_rows() {
                     return Err(LanceManifestError::CorruptManifest {
-                        reason: "ANN files do not cover all live source rows",
+                        reason: "ANN partition row counts differ",
+                    });
+                }
+                if validated.transaction().is_some_and(|transaction| {
+                    matches!(
+                        transaction.operation,
+                        Some(lance_table::format::pb::transaction::Operation::CreateIndex(_))
+                    )
+                }) {
+                    let rows = validated
+                        .manifest()
+                        .fragments
+                        .iter()
+                        .try_fold(0u64, |sum, fragment| sum.checked_add(fragment.num_rows()? as u64))
+                        .ok_or(LanceManifestError::CorruptManifest {
+                            reason: "ANN source live row count is invalid",
+                        })?;
+                    if native.num_rows() != rows {
+                        return Err(LanceManifestError::CorruptManifest {
+                            reason: "ANN files do not cover all live source rows",
+                        });
+                    }
+                }
+                let expected_metric = match self.index.distance_metric {
+                    super::schema::VectorDistanceMetric::Cosine => "cosine",
+                    super::schema::VectorDistanceMetric::Euclidean => "l2",
+                };
+                if centroids.value_length()
+                    != i32::try_from(self.index.dimension.get()).map_err(|_| LanceManifestError::SchemaMismatch {
+                        reason: "ANN dimension exceeds native range",
+                    })?
+                    || native.metric_type()
+                        != expected_metric
+                            .try_into()
+                            .map_err(|source: lance::deps::arrow_schema::ArrowError| {
+                                LanceManifestError::engine("validate ANN metric", source.into())
+                            })?
+                    || native.index_type() != lance_index::IndexType::IvfFlat
+                    || model.num_partitions() == 0
+                    || model.num_partitions() > 64
+                {
+                    return Err(LanceManifestError::CorruptManifest {
+                        reason: "ANN dimension, metric or partitions differ",
                     });
                 }
             }
-            let expected_metric = match self.index.distance_metric {
-                super::schema::VectorDistanceMetric::Cosine => "cosine",
-                super::schema::VectorDistanceMetric::Euclidean => "l2",
-            };
-            if centroids.value_length()
-                != i32::try_from(self.index.dimension.get()).map_err(|_| LanceManifestError::SchemaMismatch {
-                    reason: "ANN dimension exceeds native range",
-                })?
-                || native.metric_type()
-                    != expected_metric
-                        .try_into()
-                        .map_err(|source: lance::deps::arrow_schema::ArrowError| {
-                            LanceManifestError::engine("validate ANN metric", source.into())
-                        })?
-                || native.index_type() != lance_index::IndexType::IvfFlat
-                || model.num_partitions() == 0
-                || model.num_partitions() > 64
-            {
-                return Err(LanceManifestError::CorruptManifest {
-                    reason: "ANN dimension, metric or partitions differ",
-                });
-            }
         }
-        if let Some(guard) = &self.guard {
-            self.catalog
-                .validate_vector_references_with_guard(guard, reference, &self.reference_identities(validated, reference)?)
-                .await?;
-        }
-        self.check_guard()
+        let proof = if let Some(guard) = &self.guard {
+            Some(
+                self.catalog
+                    .validate_vector_references_with_guard(guard, reference, &self.reference_identities(validated, reference)?)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.check_guard()?;
+        Ok(proof)
     }
 
     fn reference_identities(
@@ -1331,7 +1547,9 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
             self.limits.max_manifest_bytes.get(),
         )
         .await?;
-        self.validate_dataset_files(&mut validated, &reference).await?;
+        let proof = self
+            .validate_candidate_dataset_files(&mut validated, &reference, false)
+            .await?;
         validated.retain_format_version(
             request
                 .parts
@@ -1339,15 +1557,6 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                 .format_descriptor()
                 .map_or(1, CatalogFormatDescriptor::format_version),
         );
-        let proof = if let Some(guard) = &self.guard {
-            Some(
-                self.catalog
-                    .validate_vector_references_with_guard(guard, &reference, &self.reference_identities(&validated, &reference)?)
-                    .await?,
-            )
-        } else {
-            None
-        };
         let prepared = validated.into_prepared(clone_parts(&request.parts), &request.index, reference)?;
         Ok(if let Some(proof) = proof {
             prepared.with_retirement_validation(proof)?
@@ -2413,63 +2622,20 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 }
             }
             VectorMaintenanceKind::Compaction => {
-                let mut options = dataset::compaction_options();
-                let mut selected = std::collections::BTreeSet::new();
-                let mut rows = 0usize;
-                let mut bytes = 0u64;
-                let fragments = snapshot.dataset.get_fragments();
-                for fragment in &fragments {
-                    let metadata = fragment.metadata();
-                    let live = metadata.num_rows().ok_or_else(|| {
-                        maintenance_execution_error(LanceManifestError::CorruptManifest {
-                            reason: "compaction source lacks live row count",
-                        })
-                    })?;
-                    let size = metadata
-                        .files
-                        .iter()
-                        .try_fold(0u64, |sum, file| sum.checked_add(file.file_size_bytes.get()?.get()))
-                        .ok_or_else(|| {
-                            maintenance_execution_error(LanceManifestError::CorruptManifest {
-                                reason: "compaction source byte count is missing or overflowed",
-                            })
-                        })?;
-                    if selected.len() < 8
-                        && rows.checked_add(live).is_some_and(|next| next <= 65_536)
-                        && bytes.checked_add(size).is_some_and(|next| next <= 67_108_864)
-                    {
-                        selected.insert(fragment.id());
-                        rows += live;
-                        bytes += size;
-                    }
-                }
-                options.excluded_fragment_ids = fragments
-                    .iter()
-                    .filter(|fragment| !selected.contains(&fragment.id()))
-                    .map(|fragment| fragment.id() as u32)
-                    .collect();
-                let plan = lance::dataset::optimize::plan_compaction(&snapshot.dataset, &options)
-                    .await
-                    .map_err(maintenance_execution_error)?;
-                if plan.num_tasks() == 0 {
-                    if !options.excluded_fragment_ids.is_empty() {
-                        return Err(VectorMaintenanceExecutionError::Budget(VectorMaintenanceBudgetError::Unavailable));
-                    }
+                let options = dataset::compaction_options();
+                let Some(task) = plan_bounded_compaction_task(&snapshot.dataset).await? else {
                     return self
                         .maintenance_no_work(&work, VectorMaintenanceNoWorkReason::NoCandidates)
                         .await;
+                };
+                control.check_admission()?;
+                let result = task.execute(&snapshot.dataset).await.map_err(maintenance_execution_error)?;
+                if result.read_version != snapshot.info.manifest_version {
+                    return Err(maintenance_execution_error(LanceManifestError::ReferenceMismatch {
+                        reason: "compaction result changed the original version",
+                    }));
                 }
-                let mut results = Vec::new();
-                for task in plan.compaction_tasks() {
-                    control.check_admission()?;
-                    let result = task.execute(&snapshot.dataset).await.map_err(maintenance_execution_error)?;
-                    if result.read_version != snapshot.info.manifest_version {
-                        return Err(maintenance_execution_error(LanceManifestError::ReferenceMismatch {
-                            reason: "compaction result changed the original version",
-                        }));
-                    }
-                    results.push(result);
-                }
+                let results = vec![result];
                 let expected_fragments = results
                     .iter()
                     .try_fold(0u32, |sum, result| sum.checked_add(u32::try_from(result.new_fragments.len()).ok()?))
@@ -2718,7 +2884,24 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             }
             let mut files = super::files::manifest_objects(validated.manifest(), &self.inner.resource)?;
             files.extend(super::files::index_references(validated.indices(), &self.inner.resource)?);
-            let references = stream::iter(files)
+            let mut unhashed = Vec::with_capacity(files.len());
+            for file in files {
+                if let Some(previous) = closure.get(file.key.as_str()) {
+                    let identity = self.inner.objects.bound_data_identity(&file.key)?;
+                    let metadata = self.inner.objects.bound_data_metadata(&file.key)?;
+                    if previous.body_revision() != Some(identity.body_revision())
+                        || previous.content_length() != metadata.size
+                        || previous.etag() != metadata.etag.as_deref()
+                    {
+                        return Err(LanceManifestError::ReferenceMismatch {
+                            reason: "reference closure has competing object identities",
+                        });
+                    }
+                } else {
+                    unhashed.push(file);
+                }
+            }
+            let references = stream::iter(unhashed)
                 .map(|file| async move { self.inner.objects.exact_data_reference(&file.key).await })
                 .buffer_unordered(self.inner.limits.max_concurrent_reads.get());
             futures::pin_mut!(references);
@@ -2751,9 +2934,12 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         descriptor: &CatalogFormatDescriptor,
     ) -> Result<PreparedCatalogCommit, LanceManifestError> {
         self.inner.check_request(&request)?;
-        let validated = self.inner.validate_reference(reference, descriptor).await?;
         let unchanged = request.parts.expected_head.metadata() == Some(reference)
             && request.parts.expected_head.format_descriptor() == Some(descriptor);
+        let (validated, proof) = self
+            .inner
+            .validate_reference_internal(reference, descriptor, None, !unchanged)
+            .await?;
         if !unchanged {
             let version = self.inner.successor_version(&request)?;
             if validated.manifest().version != version {
@@ -2775,14 +2961,22 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 .validate_maintenance_base(&request, validated.manifest(), validated.indices(), &Transaction::from(transaction))
                 .await?;
         }
-        let guard = self.inner.guard.as_ref().ok_or(LanceManifestError::ResourceMismatch {
-            reason: "Catalog recovery requires a real operation guard",
-        })?;
-        let proof = self
-            .inner
-            .catalog
-            .validate_vector_references_with_guard(guard, reference, &self.inner.reference_identities(&validated, reference)?)
-            .await?;
+        let proof = match proof {
+            Some(proof) => proof,
+            None => {
+                let guard = self.inner.guard.as_ref().ok_or(LanceManifestError::ResourceMismatch {
+                    reason: "Catalog recovery requires a real operation guard",
+                })?;
+                self.inner
+                    .catalog
+                    .validate_vector_references_with_guard(
+                        guard,
+                        reference,
+                        &self.inner.reference_identities(&validated, reference)?,
+                    )
+                    .await?
+            }
+        };
         let updates = CatalogEntryUpdates::try_new(
             Some(format!(
                 "s3://{}/{}",
@@ -2827,7 +3021,10 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             self.inner.limits.max_manifest_bytes.get(),
         )
         .await?;
-        self.inner.validate_dataset_files(&mut validated, &reference).await?;
+        let proof = self
+            .inner
+            .validate_candidate_dataset_files(&mut validated, &reference, true)
+            .await?;
         let transaction = validated.transaction().cloned().ok_or(LanceManifestError::CorruptManifest {
             reason: "maintenance candidate has no transaction",
         })?;
@@ -2835,14 +3032,22 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             .validate_maintenance_base(&request, validated.manifest(), validated.indices(), &Transaction::from(transaction))
             .await?;
         validated.retain_format_version(2);
-        let guard = self.inner.guard.as_ref().ok_or(LanceManifestError::ResourceMismatch {
-            reason: "candidate recovery requires a Catalog guard",
-        })?;
-        let proof = self
-            .inner
-            .catalog
-            .validate_vector_references_with_guard(guard, &reference, &self.inner.reference_identities(&validated, &reference)?)
-            .await?;
+        let proof = match proof {
+            Some(proof) => proof,
+            None => {
+                let guard = self.inner.guard.as_ref().ok_or(LanceManifestError::ResourceMismatch {
+                    reason: "candidate recovery requires a Catalog guard",
+                })?;
+                self.inner
+                    .catalog
+                    .validate_vector_references_with_guard(
+                        guard,
+                        &reference,
+                        &self.inner.reference_identities(&validated, &reference)?,
+                    )
+                    .await?
+            }
+        };
         Ok(Some(
             validated
                 .into_prepared(request.parts, &request.index, reference)?
@@ -2871,6 +3076,69 @@ fn insert_closure_reference(
     }
     closure.insert(reference.object_key().as_str().to_owned(), reference);
     Ok(())
+}
+
+pub(super) async fn plan_bounded_compaction_task(
+    dataset: &Dataset,
+) -> Result<Option<lance::dataset::optimize::CompactionTask>, crate::table_catalog::VectorMaintenanceExecutionError> {
+    use crate::table_catalog::{VectorMaintenanceBudgetError, VectorMaintenanceExecutionError};
+    let options = dataset::compaction_options();
+    let fragments = dataset.get_fragments();
+    for fragment in &fragments {
+        let metadata = fragment.metadata();
+        metadata.num_rows().ok_or_else(|| {
+            maintenance_execution_error(LanceManifestError::CorruptManifest {
+                reason: "compaction source lacks live row count",
+            })
+        })?;
+        metadata
+            .files
+            .iter()
+            .try_fold(0u64, |sum, file| sum.checked_add(file.file_size_bytes.get()?.get()))
+            .ok_or_else(|| {
+                maintenance_execution_error(LanceManifestError::CorruptManifest {
+                    reason: "compaction source byte count is missing or overflowed",
+                })
+            })?;
+    }
+    let plan = lance::dataset::optimize::plan_compaction(dataset, &options)
+        .await
+        .map_err(maintenance_execution_error)?;
+    let selected_task = plan.compaction_tasks().into_iter().find(|task| {
+        task.task.fragments.len() <= 8
+            && task
+                .task
+                .fragments
+                .iter()
+                .try_fold(0usize, |sum, frag| sum.checked_add(frag.num_rows()?))
+                .is_some_and(|rows| rows <= 65_536)
+            && task
+                .task
+                .fragments
+                .iter()
+                .try_fold(0u64, |sum, frag| {
+                    frag.files
+                        .iter()
+                        .try_fold(sum, |acc, file| acc.checked_add(file.file_size_bytes.get()?.get()))
+                })
+                .is_some_and(|bytes| bytes <= 67_108_864)
+    });
+    if let Some(task) = selected_task {
+        return Ok(Some(task));
+    }
+    let unconstrained = lance::dataset::optimize::CompactionOptions {
+        max_source_fragments: None,
+        max_source_rows: None,
+        max_source_bytes: None,
+        ..options
+    };
+    let unconstrained_plan = lance::dataset::optimize::plan_compaction(dataset, &unconstrained)
+        .await
+        .map_err(maintenance_execution_error)?;
+    if plan.num_tasks() > 0 || unconstrained_plan.num_tasks() > 0 {
+        return Err(VectorMaintenanceExecutionError::Budget(VectorMaintenanceBudgetError::Unavailable));
+    }
+    Ok(None)
 }
 
 impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {

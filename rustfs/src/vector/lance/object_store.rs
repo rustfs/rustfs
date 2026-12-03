@@ -239,15 +239,18 @@ impl ManagedObjectStore {
         bind_data_identity(&self.data_references, Path::from(reference.key.as_str()), metadata)
     }
 
+    pub(super) fn bound_data_metadata(&self, key: &CatalogObjectKey) -> Result<TableCatalogObjectMetadata, LanceManifestError> {
+        self.data_reference(&Path::from(key.as_str()))?
+            .ok_or(LanceManifestError::ReferenceMismatch {
+                reason: "object reference is unbound",
+            })
+    }
+
     pub(super) fn bound_data_identity(
         &self,
         key: &CatalogObjectKey,
     ) -> Result<crate::table_catalog::CatalogManagedObjectIdentity, LanceManifestError> {
-        let metadata = self
-            .data_reference(&Path::from(key.as_str()))?
-            .ok_or(LanceManifestError::ReferenceMismatch {
-                reason: "object reference is unbound",
-            })?;
+        let metadata = self.bound_data_metadata(key)?;
         let revision = require_revision(metadata.body_revision)?;
         Ok(crate::table_catalog::CatalogManagedObjectIdentity::try_new(
             key.clone(),
@@ -1012,6 +1015,7 @@ impl ObjectStore for ManagedObjectStore {
 #[derive(Debug)]
 pub(super) struct ManagedStoreProvider {
     pub store: Arc<ManagedObjectStore>,
+    pub encryption_descriptor_sha256: String,
 }
 
 #[async_trait]
@@ -1039,10 +1043,11 @@ impl ObjectStoreProvider for ManagedStoreProvider {
             return Err(lance_core::Error::invalid_input("URL differs from the bound Vector bucket"));
         }
         Ok(format!(
-            "rustfs-vector${}${}${}",
+            "rustfs-vector${}${}${}${}",
             access.bucket().storage_bucket_id().as_str(),
             access.bucket().incarnation().as_uuid(),
-            access.table_id().as_str()
+            access.table_id().as_str(),
+            self.encryption_descriptor_sha256
         ))
     }
 }

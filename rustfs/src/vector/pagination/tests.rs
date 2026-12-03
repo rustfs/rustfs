@@ -141,3 +141,29 @@ fn token_decoder_rejects_duplicate_and_unknown_claims() {
         assert!(ParsedToken::parse(&token).is_err());
     }
 }
+
+#[test]
+fn streaming_state_digest_matches_canonical_dom_digest_across_list_and_10k_query() {
+    let list_session = session();
+    assert_eq!(digest_session_state(&list_session.state).unwrap(), digest(&list_session.state).unwrap());
+
+    let mut query_state = list_session.state;
+    query_state.results = SessionResults::Query {
+        matches: (0_u32..10_000)
+            .map(|index| StoredMatch {
+                key: format!("row-{index:05}-\"escaped\"-é"),
+                row_id: (u64::from(index) << 32) | u64::from(index),
+                distance_bits: (f64::from(index) * 0.125).to_bits(),
+            })
+            .collect(),
+    };
+    assert_eq!(digest_session_state(&query_state).unwrap(), digest(&query_state).unwrap());
+    let query_session = PaginationSession::new(query_state).unwrap();
+    let token = ParsedToken::parse(&query_session.token(100).unwrap()).unwrap();
+    let decoded = PaginationSession::decode(&query_session.encode().unwrap(), &query_session.id()).unwrap();
+    assert!(decoded.state_digest.get().is_none());
+    assert_eq!(decoded.verify(&token, &query_session.state.binding, 1100).unwrap(), 100);
+    assert!(decoded.state_digest.get().is_some());
+    let next_token = ParsedToken::parse(&decoded.token(200).unwrap()).unwrap();
+    assert_eq!(decoded.verify(&next_token, &query_session.state.binding, 1100).unwrap(), 200);
+}

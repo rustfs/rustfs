@@ -36,7 +36,6 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             ))?,
             Request::ListVectors(input) => pagination::digest(&(
                 "ListVectors",
-                input.max_results.unwrap_or(500),
                 input.segment_count.unwrap_or(1),
                 input.segment_index.unwrap_or(0),
                 input.return_data.unwrap_or(false),
