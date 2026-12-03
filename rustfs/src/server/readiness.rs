@@ -81,7 +81,6 @@ const LOG_COMPONENT_SERVER: &str = "server";
 const LOG_SUBSYSTEM_READINESS: &str = "readiness";
 const METRIC_RUNTIME_READINESS_READY: &str = "rustfs_runtime_readiness_ready";
 const METRIC_RUNTIME_READINESS_DEGRADED_TOTAL: &str = "rustfs_runtime_readiness_degraded_total";
-const METRIC_CLUSTER_HEALTH_READY: &str = "rustfs_cluster_health_ready";
 const METRIC_CLUSTER_HEALTH_DURATION_SECONDS: &str = "rustfs_cluster_health_duration_seconds";
 
 pub use crate::shared_types::{
@@ -167,6 +166,7 @@ type BoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, BoxError>;
 /// Header exposing which startup dependency the readiness gate is waiting
 /// on, so operators can diagnose a 503 without shell access (rustfs#4304).
 const READINESS_PENDING_HEADER: &str = "x-rustfs-readiness-pending";
+pub(super) const READINESS_503_SUBCAUSE: &str = "readiness_pending";
 
 /// Maps the current startup stage to the dependency the gate is waiting on.
 fn readiness_pending_dependency(stage: rustfs_common::SystemStage) -> &'static str {
@@ -179,7 +179,6 @@ fn readiness_pending_dependency(stage: rustfs_common::SystemStage) -> &'static s
 
 fn service_not_ready_response(stage: rustfs_common::SystemStage) -> Response<BoxBody> {
     let pending = readiness_pending_dependency(stage);
-    rustfs_io_metrics::s3_http_metrics::record_s3_http_503_response("ServiceUnavailable", "readiness_pending");
     let body: BoxBody = Full::new(Bytes::from(format!("Service not ready: waiting for {pending}")))
         .map_err(|never| match never {})
         .boxed_unsync();
@@ -198,10 +197,9 @@ fn service_not_ready_response(stage: rustfs_common::SystemStage) -> Response<Box
     response
         .headers_mut()
         .insert(READINESS_PENDING_HEADER, HeaderValue::from_static(pending));
-    response.headers_mut().insert(
-        http::HeaderName::from_static("x-rustfs-503-subcause"),
-        HeaderValue::from_static("readiness_pending"),
-    );
+    response
+        .headers_mut()
+        .insert(super::layer::S3_503_SUBCAUSE_HEADER, HeaderValue::from_static(READINESS_503_SUBCAUSE));
     response
 }
 
@@ -1049,12 +1047,6 @@ where
         ClusterHealthProbeKind::Write => "write",
         ClusterHealthProbeKind::Read => "read",
     };
-    let ready = report.degraded_reasons.is_empty()
-        && report.readiness.storage_ready
-        && report.readiness.iam_ready
-        && report.readiness.lock_quorum_ready
-        && report.readiness.peer_health_ready;
-    gauge!(METRIC_CLUSTER_HEALTH_READY, "probe" => probe).set(if ready { 1.0 } else { 0.0 });
     let wait_duration = collection_started.unwrap_or_else(tokio::time::Instant::now) - started_at;
     histogram!(METRIC_CLUSTER_HEALTH_DURATION_SECONDS, "probe" => probe, "phase" => "wait").record(wait_duration.as_secs_f64());
     if let Some(collection_started) = collection_started {
@@ -2173,17 +2165,6 @@ mod tests {
             .then_some(value)
         });
         assert!(matches!(timeout_count, Some(DebugValue::Counter(1))));
-        for (probe, expected) in [("write", 0.0), ("read", 1.0)] {
-            let ready = entries.iter().find_map(|(key, _, _, value)| {
-                (key.key().name() == METRIC_CLUSTER_HEALTH_READY
-                    && key
-                        .key()
-                        .labels()
-                        .any(|label| label.key() == "probe" && label.value() == probe))
-                .then_some(value)
-            });
-            assert!(matches!(ready, Some(DebugValue::Gauge(value)) if value.into_inner() == expected));
-        }
         reset_cluster_health_report_caches().await;
     }
 
@@ -2544,12 +2525,10 @@ mod tests {
 
     #[tokio::test]
     async fn service_not_ready_response_preserves_observable_contract() {
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        let response =
-            metrics::with_local_recorder(&recorder, || service_not_ready_response(rustfs_common::SystemStage::Booting));
+        let response = service_not_ready_response(rustfs_common::SystemStage::Booting);
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[super::super::layer::S3_503_SUBCAUSE_HEADER], READINESS_503_SUBCAUSE);
         assert_eq!(
             response
                 .headers()
@@ -2577,33 +2556,6 @@ mod tests {
                 .get(READINESS_PENDING_HEADER)
                 .and_then(|value| value.to_str().ok()),
             Some("storage_quorum")
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get("x-rustfs-503-subcause")
-                .and_then(|value| value.to_str().ok()),
-            Some("readiness_pending")
-        );
-        let counted = snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .find_map(|(composite, _, _, value)| {
-                (composite.key().name() == "rustfs_s3_503_responses_total"
-                    && composite
-                        .key()
-                        .labels()
-                        .any(|label| label.key() == "code" && label.value() == "ServiceUnavailable")
-                    && composite
-                        .key()
-                        .labels()
-                        .any(|label| label.key() == "subcause" && label.value() == "readiness_pending"))
-                .then_some(value)
-            });
-        assert!(
-            matches!(counted, Some(DebugValue::Counter(1))),
-            "service_not_ready_response must increment rustfs_s3_503_responses_total once"
         );
         let body = match response.into_body().collect().await {
             Ok(body) => body.to_bytes(),

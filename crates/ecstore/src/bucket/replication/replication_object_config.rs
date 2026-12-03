@@ -25,7 +25,7 @@ use tracing::error;
 
 use super::replication_config_boundary::{
     ObjectOpts, ReplicationConfigurationExt as _, ReplicationRuleExt as _, invalid_replication_config_status_field,
-    site_replication_rule_deployment_id,
+    legacy_role_target_arn, site_replication_rule_deployment_id,
 };
 use super::replication_error_boundary::Result;
 use super::replication_filemeta_boundary::{
@@ -144,7 +144,7 @@ fn validate_delete_replication_config(
             )));
         }
 
-        let role = config.role.trim();
+        let role = legacy_role_target_arn(&config.role).unwrap_or_default();
         let mut role_destination = None;
         for rule in &config.rules {
             if rule.status.as_str() == Status::ENABLED.as_str() {
@@ -1125,5 +1125,30 @@ mod tests {
 
         let stored_marker = config.resync(marker, ReplicateDecision::default(), &HashMap::new()).await;
         assert!(!stored_marker.targets.contains_key(arn));
+    }
+
+    #[test]
+    fn validate_delete_replication_config_accepts_iam_role_with_multiple_destinations() {
+        let mut bucket_rule = replication_rule();
+        bucket_rule.destination.bucket = "arn:minio:replication:us-east-1:peer-b:bkt-replica".to_string();
+
+        let mut site_rule = replication_rule();
+        site_rule.id = Some("rustfs-site-replication:peer-b".to_string());
+        site_rule.priority = Some(2);
+        site_rule.destination.bucket = "arn:minio:replication:us-east-1:peer-b:bkt-source".to_string();
+
+        let config = PersistedReplicationConfiguration {
+            role: "arn:aws:iam::123456789012:role/rustfs-replication".to_string(),
+            rules: vec![bucket_rule, site_rule],
+        };
+        let versioning = VersioningConfiguration {
+            status: Some("Enabled".to_string()),
+            ..Default::default()
+        };
+
+        assert!(
+            validate_delete_replication_config(&versioning, Some(&config)).is_ok(),
+            "AWS IAM role ARN must not be treated as a legacy single-target destination ARN"
+        );
     }
 }

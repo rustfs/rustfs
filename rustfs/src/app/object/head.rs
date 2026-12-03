@@ -123,6 +123,32 @@ fn tagging_directive_is_access(headers: &http::HeaderMap) -> bool {
         .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"ACCESS"))
 }
 
+async fn maybe_insert_head_tag_count_header(
+    req: &RequestEnvelope,
+    headers: &mut HeaderMap,
+    tag_count: usize,
+    has_version_id: bool,
+    replication_check: bool,
+) -> S3Result<bool> {
+    if tag_count == 0 {
+        return Ok(false);
+    }
+    let tagging_action = if has_version_id {
+        S3Action::GetObjectVersionTaggingAction
+    } else {
+        S3Action::GetObjectTaggingAction
+    };
+    if !(replication_check || object_metadata_action_allowed(req, tagging_action).await?) {
+        return Ok(false);
+    }
+    if let Ok(header_value) = tag_count.to_string().parse::<HeaderValue>() {
+        headers.insert(http::HeaderName::from_static(AMZ_TAG_COUNT), header_value);
+    } else {
+        warn!("Failed to parse x-amz-tagging-count header; skipping");
+    }
+    Ok(true)
+}
+
 /// Source HEAD seam for the on-demand migration passthrough: production goes
 /// through [`SourceClient`], tests script the answers.
 pub(super) trait OdmHeadSource {
@@ -323,7 +349,7 @@ impl DefaultObjectUsecase {
         key: &str,
         opts: &ObjectOptions,
         part_number: Option<i32>,
-    ) -> Option<HeadObjectOutputFacts> {
+    ) -> Option<(HeadObjectOutputFacts, Option<i32>)> {
         let targets = get_read_proxy_targets(bucket, key, opts).await;
         if targets.is_empty() {
             return None;
@@ -351,7 +377,8 @@ impl DefaultObjectUsecase {
                     // MinIO-aligned accounting: one total per proxy attempt,
                     // one failed when no target served it.
                     record_replication_proxy(bucket, "HeadObject", false).await;
-                    return Some(Self::proxy_sdk_head_output(remote));
+                    let remote_tag_count = remote.tag_count;
+                    return Some((Self::proxy_sdk_head_output(remote), remote_tag_count));
                 }
                 Err(err) if Self::proxy_sdk_error_is_not_found(&err) => {
                     debug!(bucket, key, arn = %target.arn, "read proxy: target does not have the object");
@@ -549,7 +576,7 @@ impl DefaultObjectUsecase {
                     // locally may still be served by proxying the HEAD to a
                     // replication target (backlog#1675 P1-5).
                     if req.object_tag_conditions().is_none()
-                        && let Some(output) = Box::pin(Self::proxy_head_object_to_replication_targets(
+                        && let Some((output, remote_tag_count)) = Box::pin(Self::proxy_head_object_to_replication_targets(
                             &req,
                             &bucket,
                             &key,
@@ -558,7 +585,19 @@ impl DefaultObjectUsecase {
                         ))
                         .await
                     {
-                        let response = read_answer(&bucket, req.method(), req.headers(), output).await;
+                        let mut response = read_answer(&bucket, req.method(), req.headers(), output).await;
+                        if let Some(tag_count) = remote_tag_count.and_then(|count| usize::try_from(count).ok()) {
+                            let replication_check = replication_request_authorized(&req)
+                                && get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
+                            maybe_insert_head_tag_count_header(
+                                &req,
+                                &mut response.headers,
+                                tag_count,
+                                version_id.is_some(),
+                                replication_check,
+                            )
+                            .await?;
+                        }
                         let result = Ok(response);
                         complete_read(helper.version_id(version_id.unwrap_or_default()), &result);
                         return result;
@@ -1437,6 +1476,27 @@ mod tests {
                     authorize_head_object(&slot, &mut envelope, &bucket, "protected", version.as_deref())
                         .await
                         .expect("ordinary HEAD read is permitted");
+                    // Proxied HEAD tag-count insertion must enforce the same
+                    // version-aware tagging authorization and replication-check
+                    // exception as local HEAD responses.
+                    let mut proxied_headers = HeaderMap::new();
+                    let proxied_replication_check = replication_request_authorized(&envelope)
+                        && get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
+                    let proxied_inserted = maybe_insert_head_tag_count_header(
+                        &envelope,
+                        &mut proxied_headers,
+                        2,
+                        version.is_some(),
+                        proxied_replication_check,
+                    )
+                    .await
+                    .expect("proxied HEAD tag-count check");
+                    assert_eq!(proxied_inserted, replica || (grant && !explicit_deny));
+                    assert_eq!(
+                        proxied_headers.get(AMZ_TAG_COUNT).map(HeaderValue::as_bytes),
+                        (replica || (grant && !explicit_deny)).then_some(b"2".as_slice()),
+                        "proxied HEAD x-amz-tagging-count header"
+                    );
                     let input = head_object_input(&bucket, "protected", version);
                     let response = Box::pin(usecase.execute_head_object_fields(envelope, input.into()))
                         .await

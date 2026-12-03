@@ -295,6 +295,17 @@ impl Settlement {
         counter!("rustfs_scanner_heal_candidate_terminal_total",
             "disposition" => self.disposition, "scope" => self.scope, "scan_mode" => self.mode.as_str())
         .increment(self.candidates);
+        if self.scope != "dry_run" {
+            let source = match self.mode {
+                HealScanMode::Deep => rustfs_scanner_metrics::metrics::ScannerWorkSource::Bitrot,
+                HealScanMode::Unknown | HealScanMode::Normal => rustfs_scanner_metrics::metrics::ScannerWorkSource::Heal,
+            };
+            if self.execution == "completed" {
+                rustfs_scanner_metrics::metrics::global_metrics().record_scanner_source_executed(source, self.candidates);
+            } else if self.execution == "failed" {
+                rustfs_scanner_metrics::metrics::global_metrics().record_scanner_source_failed(source, self.candidates);
+            }
+        }
         if self.first_task_observation {
             counter!("rustfs_scanner_heal_task_terminal_observations_total").increment(1);
         }

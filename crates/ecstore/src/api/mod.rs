@@ -330,7 +330,7 @@ pub mod bucket {
             assign_site_replication_rule_priorities, commit_force_delete_intent, complete_force_delete_intent,
             delete_replication_state_from_config, delete_replication_version_id, get_global_replication_pool,
             get_global_replication_stats, get_proxy_targets, init_background_replication,
-            invalid_replication_config_status_field, is_site_replication_role, is_site_replication_rule,
+            invalid_replication_config_status_field, is_site_replication_role, is_site_replication_rule, legacy_role_target_arn,
             merge_incoming_replication_config, merge_user_replication_config, persist_force_delete_intent,
             read_durable_mrf_backlog, replication_state_to_filemeta, replication_status_to_filemeta, replication_statuses_map,
             replication_target_arn_deployment_id, replication_target_arns, resync_start_conflict_id,

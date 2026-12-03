@@ -523,23 +523,35 @@ pub fn assign_site_replication_rule_priorities(
     }
 }
 
+fn is_iam_role_arn(role: &str) -> bool {
+    let trimmed = role.trim();
+    trimmed
+        .strip_prefix("arn:")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(_, service_and_rest)| service_and_rest.starts_with("iam:"))
+}
+
+pub fn legacy_role_target_arn(role: &str) -> Option<&str> {
+    let trimmed = role.trim();
+    (!trimmed.is_empty() && !is_iam_role_arn(trimmed)).then_some(trimmed)
+}
+
 // A legacy Role selects the operator's target. Reconciler rules carry the peer
 // identity in both their ID and destination and keep their own routing.
-fn rule_target_arn<'a>(role: &'a str, rule: &'a PersistedReplicationRule) -> &'a str {
-    if role.is_empty() || site_replication_rule_deployment_id(rule).is_some() {
+fn rule_target_arn<'a>(role: Option<&'a str>, rule: &'a PersistedReplicationRule) -> &'a str {
+    if site_replication_rule_deployment_id(rule).is_some() {
         rule.destination.bucket.trim()
     } else {
-        role
+        role.unwrap_or_else(|| rule.destination.bucket.trim())
     }
 }
 
 fn single_role_target(config: &PersistedReplicationConfiguration) -> Option<&str> {
-    let role = config.role.trim();
-    (!role.is_empty()
-        && !config
-            .rules
-            .iter()
-            .any(|rule| site_replication_rule_deployment_id(rule).is_some()))
+    let role = legacy_role_target_arn(&config.role)?;
+    (!config
+        .rules
+        .iter()
+        .any(|rule| site_replication_rule_deployment_id(rule).is_some()))
     .then_some(role)
 }
 
@@ -547,7 +559,7 @@ pub fn replication_target_arns(config: &PersistedReplicationConfiguration) -> Ha
     if let Some(role) = single_role_target(config) {
         return HashSet::from([role.to_string()]);
     }
-    let role = config.role.trim();
+    let role = legacy_role_target_arn(&config.role);
     config
         .rules
         .iter()
@@ -564,9 +576,8 @@ pub fn validate_replication_config_target_arns<'a>(
 ) -> std::result::Result<(), ReplicationTargetValidationError> {
     let configured_arns = configured_arns.into_iter().collect::<HashSet<_>>();
 
-    let role = config.role.trim();
     let destination_arns = active_replication_rule_destination_arns(config);
-    if !role.is_empty() && destination_arns.len() > 1 {
+    if legacy_role_target_arn(&config.role).is_some() && destination_arns.len() > 1 {
         return Err(ReplicationTargetValidationError::RoleWithMultipleDestinations);
     }
 
@@ -716,7 +727,7 @@ fn actionable_rules_refs<'a>(
     }
 
     let target_arn = obj.target_arn.trim();
-    let role_arn = config.role.trim();
+    let role_arn = legacy_role_target_arn(&config.role);
     let mut rules = Vec::with_capacity(config.rules.len());
     let mut decoded_tags: Option<HashMap<String, String>> = None;
 
@@ -768,9 +779,10 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
     fn has_existing_object_replication(&self, arn: &str) -> (bool, bool) {
         let mut has_arn = false;
         let arn = arn.trim();
+        let role_arn = legacy_role_target_arn(&self.role);
 
         for rule in &self.rules {
-            if rule.destination.bucket.trim() == arn || rule_target_arn(self.role.trim(), rule) == arn {
+            if rule.destination.bucket.trim() == arn || rule_target_arn(role_arn, rule) == arn {
                 if !has_arn {
                     has_arn = true;
                 }
@@ -849,7 +861,7 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
         if let Some(role) = single_role_target(self) {
             return HashSet::from([role.to_string()]);
         }
-        let role = self.role.trim();
+        let role = legacy_role_target_arn(&self.role);
         self.rules
             .iter()
             .map(|rule| rule_target_arn(role, rule))
@@ -862,7 +874,7 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
         if let Some(role) = single_role_target(self) {
             return vec![role.to_string()];
         }
-        let role = self.role.trim();
+        let role = legacy_role_target_arn(&self.role);
 
         // Rule order (priority descending) is the ARN order: callers that
         // iterate targets see the highest-priority destination first.
@@ -881,7 +893,7 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
     }
 
     fn filter_force_delete_target_arns(&self, prefix: &str) -> Vec<String> {
-        let role = self.role.trim();
+        let role = legacy_role_target_arn(&self.role);
         let mut selected = BTreeMap::<String, (&PersistedReplicationRule, bool)>::new();
 
         for rule in &self.rules {
@@ -934,7 +946,7 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
             return vec![(role.to_string(), selected.is_some_and(|rule| rule_replicates(rule, obj)))];
         }
 
-        let role = self.role.trim();
+        let role = legacy_role_target_arn(&self.role);
         let mut target_indexes: HashMap<&str, usize> = HashMap::new();
         let mut selected_rules: Vec<(&str, &PersistedReplicationRule)> = Vec::new();
         for rule in &rules {
@@ -1495,6 +1507,20 @@ mod tests {
 
         validate_replication_config_target_arns(std::iter::empty::<&str>(), &config)
             .expect("disabled rules should not require live targets");
+    }
+
+    #[test]
+    fn validate_replication_config_target_arns_ignores_aws_iam_role_arn() {
+        let arn_a = "arn:rustfs:replication:us-east-1:target-a:bucket";
+        let arn_b = "arn:rustfs:replication:us-east-1:target-b:bucket";
+        let config = PersistedReplicationConfiguration {
+            role: "arn:aws:iam::123456789012:role/s3-replication".to_string(),
+            rules: vec![replication_rule("rule-a", arn_a), replication_rule("rule-b", arn_b)],
+        };
+
+        validate_replication_config_target_arns([arn_a, arn_b], &config)
+            .expect("AWS IAM role ARN should delegate target resolution to rule destination ARNs");
+        assert_eq!(replication_target_arns(&config), HashSet::from([arn_a.to_string(), arn_b.to_string()]));
     }
 
     #[test]

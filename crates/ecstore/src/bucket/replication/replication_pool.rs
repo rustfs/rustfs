@@ -1646,12 +1646,27 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
 
     /// Queues a replica delete task
     pub async fn queue_replica_delete_task(&self, doi: DeletedObjectReplicationInfo) -> ReplicationQueueAdmission {
+        if !self.in_flight.try_begin_delete(&doi) {
+            debug!(
+                event = EVENT_REPLICATION_IN_FLIGHT_SKIPPED,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                bucket = %doi.bucket,
+                object = %doi.delete_object.object_name,
+                version_id = ?doi.delete_object.version_id,
+                delete_marker_version_id = ?doi.delete_object.delete_marker_version_id,
+                op_type = ?doi.op_type,
+                "Replication delete task already in flight; not queued again"
+            );
+            return ReplicationQueueAdmission::Skipped;
+        }
         let target_arns = doi.admitted_target_arns();
         let ch = self
             .worker_queue_channel(&doi.op_type, &doi.bucket, &doi.delete_object.object_name, 0)
             .await;
 
         let Some(channel) = ch else {
+            self.in_flight.finish_delete(&doi);
             return ReplicationQueueAdmission::Missed;
         };
 
@@ -1663,6 +1678,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         self.stats.dec_q(&doi.bucket, 0, true, doi.op_type);
         self.stats.dec_target_q(&doi.bucket, &target_arns, 0);
 
+        self.in_flight.finish_delete(&doi);
         let admission = self.queue_mrf_save_admission(doi.to_mrf_entry(), "delete").await;
 
         self.apply_queue_backpressure("delete", false, "Replication delete queue is backpressured")
@@ -2401,21 +2417,52 @@ pub(crate) struct ReplicationInFlight {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ReplicationInFlightKey {
-    bucket: String,
-    object: String,
-    version_id: Option<uuid::Uuid>,
-    generation: ReplicationGenerationSnapshot,
+enum ReplicationInFlightKey {
+    Object {
+        bucket: String,
+        object: String,
+        version_id: Option<uuid::Uuid>,
+        generation: ReplicationGenerationSnapshot,
+    },
+    Delete {
+        bucket: String,
+        object: String,
+        version_id: Option<uuid::Uuid>,
+        delete_marker_version_id: Option<uuid::Uuid>,
+        delete_marker: bool,
+        force_delete: bool,
+        force_delete_id: Option<uuid::Uuid>,
+        target_arns: Vec<String>,
+    },
 }
 
 impl From<&ReplicateObjectInfo> for ReplicationInFlightKey {
     fn from(info: &ReplicateObjectInfo) -> Self {
-        Self {
+        Self::Object {
             bucket: info.bucket.clone(),
             object: info.name.clone(),
             version_id: info.version_id,
             generation: info.replication_generation.clone(),
         }
+    }
+}
+
+impl ReplicationInFlightKey {
+    fn from_delete(info: &DeletedObjectReplicationInfo) -> Option<Self> {
+        let del = &info.delete_object;
+        if del.version_id.is_none() && del.delete_marker_version_id.is_none() && del.force_delete_id.is_none() {
+            return None;
+        }
+        Some(Self::Delete {
+            bucket: info.bucket.clone(),
+            object: del.object_name.clone(),
+            version_id: del.version_id,
+            delete_marker_version_id: del.delete_marker_version_id,
+            delete_marker: del.delete_marker,
+            force_delete: del.force_delete,
+            force_delete_id: del.force_delete_id,
+            target_arns: info.admitted_target_arns(),
+        })
     }
 }
 
@@ -2433,6 +2480,19 @@ impl ReplicationInFlight {
         self.lock().remove(&ReplicationInFlightKey::from(ri));
     }
 
+    fn try_begin_delete(&self, doi: &DeletedObjectReplicationInfo) -> bool {
+        let Some(key) = ReplicationInFlightKey::from_delete(doi) else {
+            return true;
+        };
+        self.lock().insert(key)
+    }
+
+    fn finish_delete(&self, doi: &DeletedObjectReplicationInfo) {
+        if let Some(key) = ReplicationInFlightKey::from_delete(doi) {
+            self.lock().remove(&key);
+        }
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().len()
@@ -2443,21 +2503,30 @@ impl ReplicationInFlight {
 /// including when replication panics.
 struct ReplicationInFlightGuard {
     in_flight: Arc<ReplicationInFlight>,
-    key: ReplicationInFlightKey,
+    key: Option<ReplicationInFlightKey>,
 }
 
 impl ReplicationInFlightGuard {
     fn new(in_flight: Arc<ReplicationInFlight>, ri: &ReplicateObjectInfo) -> Self {
         Self {
             in_flight,
-            key: ReplicationInFlightKey::from(ri),
+            key: Some(ReplicationInFlightKey::from(ri)),
+        }
+    }
+
+    fn for_delete(in_flight: Arc<ReplicationInFlight>, doi: &DeletedObjectReplicationInfo) -> Self {
+        Self {
+            in_flight,
+            key: ReplicationInFlightKey::from_delete(doi),
         }
     }
 }
 
 impl Drop for ReplicationInFlightGuard {
     fn drop(&mut self) {
-        self.in_flight.lock().remove(&self.key);
+        if let Some(key) = self.key.take() {
+            self.in_flight.lock().remove(&key);
+        }
     }
 }
 
@@ -2536,6 +2605,7 @@ async fn process_replication_operation<S: ReplicationStorage>(
         }
         ReplicationOperation::Delete(del_info) => {
             let _backlog = ReplicationBacklogGuard::for_delete(stats, del_info.as_ref());
+            let _in_flight = ReplicationInFlightGuard::for_delete(in_flight, del_info.as_ref());
             // The delete request already succeeded, so a source lock that is
             // still held (a bulk delete keeps its key locks until the whole
             // batch commits) must not cost the replication: journal it for
@@ -4168,6 +4238,38 @@ mod tests {
         }
         assert_eq!(in_flight.len(), 0);
         assert!(in_flight.try_begin(&ri));
+    }
+
+    #[tokio::test]
+    async fn queue_replica_delete_task_deduplicates_versioned_delete_in_flight() {
+        let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-a", empty_resync_shared_state()))).await;
+        let (tx, _rx) = mpsc::channel(4);
+        pool.workers.write().await.push(tx);
+
+        let dm_version = uuid::Uuid::new_v4();
+        let doi = DeletedObjectReplicationInfo {
+            bucket: "delete-dedup-bucket".to_string(),
+            op_type: ReplicationType::Heal,
+            target_arn: "arn:minio:replication:us-east-1:peer-b:replica".to_string(),
+            delete_object: ReplicationDeletedObject {
+                object_name: "prod/dyn-0".to_string(),
+                delete_marker: true,
+                delete_marker_version_id: Some(dm_version),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(pool.queue_replica_delete_task(doi.clone()).await, ReplicationQueueAdmission::Queued);
+        assert_eq!(
+            pool.queue_replica_delete_task(doi.clone()).await,
+            ReplicationQueueAdmission::Skipped,
+            "scanner heal must not enqueue duplicate copies of an already-queued delete marker"
+        );
+        assert_eq!(pool.in_flight.len(), 1);
+        drop(ReplicationInFlightGuard::for_delete(pool.in_flight.clone(), &doi));
+        assert_eq!(pool.in_flight.len(), 0);
+        assert_eq!(pool.queue_replica_delete_task(doi).await, ReplicationQueueAdmission::Queued);
     }
 
     #[tokio::test]

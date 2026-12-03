@@ -2867,11 +2867,10 @@ mod tests {
                 });
         });
         wait.await.unwrap();
-        let export = super::request_local_runtime_profile(state.path(), request.clone(), &CancellationToken::new())
-            .await
-            .unwrap();
+        let export = super::request_local_runtime_profile(state.path(), request.clone(), &CancellationToken::new()).await;
         stop.cancel();
         server.join().unwrap();
+        let export = export.expect("thread profile should succeed after fixture preparation");
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&export.archive_bytes)).unwrap();
         let result: serde_json::Value = serde_json::from_reader(zip.by_name("result.json").unwrap()).unwrap();
         assert_eq!(tokio::runtime::Handle::current().metrics().num_workers(), 1);

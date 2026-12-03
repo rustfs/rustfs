@@ -287,7 +287,7 @@ pub(super) fn resolve_rebalance_bucket_result(
     }
 }
 
-pub(super) fn is_transient_rebalance_error(err: &Error) -> bool {
+pub(crate) fn is_transient_rebalance_error(err: &Error) -> bool {
     let err = rebalance_error_source(err);
     match err {
         Error::SlowDown

@@ -83,7 +83,7 @@ pub(crate) use rustfs_ecstore::api::bucket::replication::{
     ReplicationConfigurationExt as EcstoreReplicationConfigurationExt,
     ReplicationHealQueueResult as EcstoreReplicationHealQueueResult,
     ReplicationQueueAdmission as EcstoreReplicationQueueAdmission, ReplicationScannerBridge as EcstoreReplicationScannerBridge,
-    ReplicationType,
+    ReplicationType, is_site_replication_rule as ecstore_is_site_replication_rule,
 };
 pub(crate) use rustfs_ecstore::api::bucket::replication::{ReplicationStatusType, VersionPurgeStatusType};
 pub(crate) use rustfs_ecstore::api::bucket::target::BucketTargets as EcstoreBucketTargets;
@@ -285,6 +285,32 @@ impl ScannerReplicationConfig {
                 .config
                 .as_ref()
                 .is_some_and(|config| EcstoreReplicationConfigurationExt::has_active_rules(config, prefix, recursive))
+    }
+
+    pub(crate) fn has_site_replication_targets(&self) -> bool {
+        self.0
+            .remotes
+            .as_ref()
+            .is_some_and(|remotes| remotes.targets.iter().any(|target| !target.deployment_id.trim().is_empty()))
+            || self.0.config.as_ref().is_some_and(|config| {
+                config
+                    .rules
+                    .iter()
+                    .any(|rule| !rule.status.eq_ignore_ascii_case("Disabled") && ecstore_is_site_replication_rule(rule))
+            })
+    }
+
+    pub(crate) fn has_bucket_replication_targets(&self) -> bool {
+        self.0
+            .remotes
+            .as_ref()
+            .is_some_and(|remotes| remotes.targets.iter().any(|target| target.deployment_id.trim().is_empty()))
+            || self.0.config.as_ref().is_some_and(|config| {
+                config
+                    .rules
+                    .iter()
+                    .any(|rule| !rule.status.eq_ignore_ascii_case("Disabled") && !ecstore_is_site_replication_rule(rule))
+            })
     }
 
     pub(crate) fn into_ecstore(self) -> EcstoreReplicationConfig {

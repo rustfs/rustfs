@@ -38,7 +38,10 @@ pub mod types;
 // Re-export main types for easy access
 pub use crate::{
     // Client interfaces
-    client::{BatchAcquireOutcome, LockCleanupOutcome, LockClient, local::LocalClient},
+    client::{
+        BatchAcquireOutcome, LockCleanupOutcome, LockClient,
+        local::{LocalClient, reclaim_all_local_guards_for_owner_incarnation, retire_local_owner_incarnation},
+    },
     distributed_lock::DistributedLockGuard,
     // Error types
     error::{LockError, Result},

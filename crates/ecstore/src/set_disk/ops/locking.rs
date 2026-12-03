@@ -447,19 +447,21 @@ impl SetDisks {
         let mut reconnects = stream::iter(disks.into_iter().enumerate())
             .map(|(i, opdisk)| async move {
                 if let Some(disk) = opdisk {
-                    if !active_monitoring
+                    let local_retired = disk.local_retirement_token().is_some_and(|token| token.is_cancelled());
+                    if !local_retired
+                        && !active_monitoring
                         && disk.get_disk_location().set_idx.is_some()
                         && let disk::Disk::Local(local) = disk.as_ref()
                         && local.can_skip_background_probe().await
                     {
                         return None;
                     }
-                    if disk.is_online().await && disk.get_disk_location().set_idx.is_some() {
+                    if !local_retired && disk.is_online().await && disk.get_disk_location().set_idx.is_some() {
                         return None;
                     }
 
                     // A failed remote reconnect must retain its existing recovery monitor.
-                    if disk.is_local() {
+                    if disk.is_local() && !local_retired {
                         let _ = disk.close().await;
                     }
                 }
@@ -1314,6 +1316,28 @@ mod tests {
             .expect("renewed disk registry entry");
         assert!(Arc::ptr_eq(&registered, renewed_again));
         assert!(!current.retirement_token().is_cancelled());
+
+        // Simulate a transient drive fault where a failed reconnect attempt
+        // retired the attached local wrapper before the underlying directory
+        // became accessible again and runtime health returned to Online.
+        renewed_again.close().await.expect("retire attached local wrapper");
+        assert!(current.retirement_token().is_cancelled());
+        assert!(renewed_again.is_online().await);
+
+        set_disks.connect_disks_with_active_monitoring(false).await;
+
+        let disks_after_recover = set_disks.get_disks_internal().await;
+        let recovered = disks_after_recover[0]
+            .as_ref()
+            .expect("connect_disks must replace a retired local wrapper once accessible");
+        assert!(!Arc::ptr_eq(recovered, renewed_again));
+        let disk::Disk::Local(recovered_local) = recovered.as_ref() else {
+            panic!("recovered slot must remain local");
+        };
+        assert!(!recovered_local.retirement_token().is_cancelled());
+        recovered_local
+            .check_scanner_handle()
+            .expect("recovered local wrapper must be usable by the data scanner");
 
         drop(temp_dirs);
     }

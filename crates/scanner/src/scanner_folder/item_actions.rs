@@ -844,6 +844,10 @@ impl ScannerItem {
                                         || event.action == IlmAction::DelMarkerDeleteAllVersionsAction
                                     {
                                         remaining_versions = 0;
+                                    } else if !versioning_config.prefix_enabled(&object_path)
+                                        && event.action == IlmAction::DeleteAction
+                                    {
+                                        remaining_versions = remaining_versions.saturating_sub(1);
                                     }
                                 } else if matches!(
                                     event.action,
@@ -981,8 +985,9 @@ impl ScannerItem {
                         if record_scanner_ilm_action_if_queued(global_metrics(), event.action, 1, queued) {
                             done_ilm(1)();
                             if !versioning_config.prefix_enabled(&object_path) && event.action == IlmAction::DeleteAction {
-                                remaining_versions -= 1;
+                                remaining_versions = remaining_versions.saturating_sub(1);
                                 size = 0;
+                                account_now = false;
                             }
                         }
                     }
@@ -1076,6 +1081,9 @@ impl ScannerItem {
                 }
             }
         }
+        if !object_infos.is_empty() && remaining_versions == 0 {
+            size_summary.all_versions_queued_for_delete = true;
+        }
         if !cancellation.is_some_and(CancellationToken::is_cancelled) {
             self.alert_excessive_versions(remaining_versions, cumulative_size, notification_bucket_incarnation);
         }
@@ -1121,12 +1129,28 @@ impl ScannerItem {
             None if !oi.version_purge_status.is_empty() => ReplicationConfig::new(None, None),
             None => return,
         };
+        let has_site_targets = replication.has_site_replication_targets();
+        let has_bucket_targets = replication.has_bucket_replication_targets() || !has_site_targets;
 
-        let done_replication = Metrics::time(Metric::CheckReplication);
+        let done_replication = if has_bucket_targets {
+            Some(Metrics::time(Metric::CheckReplication))
+        } else {
+            None
+        };
+        if has_site_targets {
+            global_metrics().record_scanner_source_checked(ScannerWorkSource::SiteReplication, 1);
+        }
         let replication_result = queue_replication_heal(&oi.bucket, oi.clone(), replication, 0).await;
-        done_replication();
+        if let Some(done_replication) = done_replication {
+            done_replication();
+        }
         let roi = replication_result.object_info;
-        record_scanner_replication_admission(global_metrics(), &roi, replication_result.admission);
+        if has_bucket_targets {
+            record_scanner_replication_admission(global_metrics(), &roi, replication_result.admission);
+        }
+        if has_site_targets {
+            record_scanner_site_replication_admission(global_metrics(), &roi, replication_result.admission);
+        }
         if !Self::should_account_replication_stats(oi) {
             return;
         }
@@ -1195,6 +1219,7 @@ impl ScannerItem {
 
         let now = OffsetDateTime::now_utc();
         let scan_mode = effective_object_heal_scan_mode(self.heal_bitrot, oi.mod_time, now);
+        global_metrics().record_scanner_source_checked(scanner_heal_source(scan_mode), 1);
         if self.heal_bitrot && scan_mode != HealScanMode::Deep {
             let cooldown = deep_verify_cooldown();
             let age_secs = oi.mod_time.map(|mod_time| {

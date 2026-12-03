@@ -7178,25 +7178,39 @@ impl ECStore {
 
         if !has_conditions {
             // Keys whose write lock failed are already reported in `del_errs`;
-            // the phase only runs for the keys this batch actually holds, and
-            // only its outcomes replace the outer per-key state.
-            let indices = (0..objects.len()).filter(|idx| del_errs[*idx].is_none()).collect::<Vec<_>>();
-            let (mut phase_deleted, mut phase_errors, mut phase_accounting) = self
-                .run_batch_delete_phase(
-                    bucket,
-                    &objects,
-                    &opts,
-                    BatchDeletePhasePlan {
-                        indices: &indices,
-                        pool_generations,
-                        marker_targets: &conditional_marker_targets,
-                    },
-                )
-                .await;
-            for idx in indices {
-                del_objects[idx] = std::mem::take(&mut phase_deleted[idx]);
-                del_errs[idx] = phase_errors[idx].take();
-                accounting[idx] = phase_accounting[idx].take();
+            // deduplicate identical `(object_name, version_id)` actions so a batch
+            // with duplicate versionless keys creates one persisted delete marker
+            // and echoes that exact marker VersionId across all duplicate rows.
+            let mut unconditional_actions = HashMap::with_capacity(objects.len());
+            let mut indices = Vec::with_capacity(objects.len());
+            for (idx, object) in objects.iter().enumerate() {
+                if del_errs[idx].is_some() {
+                    continue;
+                }
+                let representative = *unconditional_actions.entry(batch_delete_action_key(object)).or_insert(idx);
+                representatives[idx] = representative;
+                if representative == idx {
+                    indices.push(idx);
+                }
+            }
+            if !indices.is_empty() {
+                let (mut phase_deleted, mut phase_errors, mut phase_accounting) = self
+                    .run_batch_delete_phase(
+                        bucket,
+                        &objects,
+                        &opts,
+                        BatchDeletePhasePlan {
+                            indices: &indices,
+                            pool_generations,
+                            marker_targets: &conditional_marker_targets,
+                        },
+                    )
+                    .await;
+                for idx in indices {
+                    del_objects[idx] = std::mem::take(&mut phase_deleted[idx]);
+                    del_errs[idx] = phase_errors[idx].take();
+                    accounting[idx] = phase_accounting[idx].take();
+                }
             }
         } else {
             let mut conditional_actions = HashMap::with_capacity(objects.len());
@@ -7277,14 +7291,14 @@ impl ECStore {
             }
         }
 
-        if has_conditions {
-            for (idx, representative) in representatives.into_iter().enumerate() {
-                if representative != idx {
-                    del_objects[idx] = del_objects[representative].clone();
-                    del_errs[idx] = del_errs[representative].clone();
-                    accounting[idx] = None;
-                }
+        for (idx, representative) in representatives.into_iter().enumerate() {
+            if representative != idx {
+                del_objects[idx] = del_objects[representative].clone();
+                del_errs[idx] = del_errs[representative].clone();
+                accounting[idx] = None;
             }
+        }
+        if has_conditions {
             let mut first_successes = HashMap::with_capacity(objects.len());
             for (idx, object) in objects.iter().enumerate() {
                 if del_errs[idx].is_none() {

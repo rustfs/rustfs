@@ -1217,6 +1217,88 @@ impl rustfs_gateway::Handler<rustfs_gateway::dto::ListBuckets> for SigV4aProbe {
     }
 }
 
+#[tokio::test]
+async fn gateway_handler_503_is_attributed_at_external_response() {
+    use crate::server::layer::ExternalRequestContextLayer;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use rustfs_gateway::{Handler, HandlerResult, Req, dto::ListBuckets};
+    use rustfs_s3_types::{S3Error, S3ErrorCode};
+    use tower::{Layer, ServiceExt};
+
+    struct UnavailableBucketListing;
+
+    impl Handler<ListBuckets> for UnavailableBucketListing {
+        async fn call(&self, _request: Req<ListBuckets>) -> HandlerResult<ListBuckets> {
+            rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::ListBuckets);
+            let mut error = S3Error::new(S3ErrorCode::ServiceUnavailable);
+            error.set_source(Box::new(crate::storage_api::error::StorageError::Timeout));
+            Err(crate::server::gateway_handlers::handler_error(error))
+        }
+    }
+
+    let a = assembly();
+    let builder = GatewayStack::configured_builder(
+        &a,
+        Arc::new(ScriptedIam { ready: true }),
+        root().source(),
+        decide_with(|_| Decision::Allow),
+        std::convert::identity,
+    )
+    .expect("assemble the gateway builder");
+    let stack = GatewayStack {
+        service: builder
+            .register::<ListBuckets, _>(Arc::new(UnavailableBucketListing))
+            .build()
+            .expect("register the failing handler"),
+        keystone_auth: None,
+        control_plane: false,
+        object_lambda_fallback: None,
+    };
+    let recorder = DebuggingRecorder::new();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let response = ExternalRequestContextLayer::default()
+        .layer(tower::service_fn(|request| {
+            let reply = stack.call(request);
+            async move { Ok::<_, std::convert::Infallible>(reply.await) }
+        }))
+        .oneshot(signed_request(Signed::Header, Method::GET, "/", "", ROOT_ACCESS_KEY, ROOT_SECRET_KEY))
+        .await
+        .expect("external S3 response");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["x-rustfs-503-subcause"], "storage_timeout");
+    let gateway_error = response
+        .extensions()
+        .get::<rustfs_gateway::S3Error>()
+        .expect("rendered gateway error");
+    assert_eq!(gateway_error.code().expect("error code").as_str(), "ServiceUnavailable");
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("read gateway response")
+        .to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("<Code>ServiceUnavailable</Code>"));
+
+    let entries = recorder.snapshotter().snapshot().into_vec();
+    let mut attributed = entries
+        .iter()
+        .filter(|(key, _, _, _)| key.key().name() == "rustfs_s3_503_responses_total");
+    let (key, _, _, value) = attributed
+        .next()
+        .expect("gateway refusal attributed at the external response");
+    let labels: std::collections::BTreeMap<_, _> = key.key().labels().map(|label| (label.key(), label.value())).collect();
+    assert_eq!(
+        labels,
+        std::collections::BTreeMap::from([
+            ("op", "s3:ListBuckets"),
+            ("code", "ServiceUnavailable"),
+            ("subcause", "storage_timeout"),
+        ])
+    );
+    assert_eq!(*value, DebugValue::Counter(1));
+    assert!(attributed.next().is_none(), "only the final S3 response is counted");
+}
+
 /// SigV4a header and presigned requests verify through `GatewayStack`, enforce signed
 /// `x-rustfs-*` extension headers before reaching handlers, and reject tampered signatures.
 #[tokio::test]
