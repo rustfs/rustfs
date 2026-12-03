@@ -81,9 +81,37 @@ async fn decommission_keeps_stale_certificates_and_observations_out_of_both_publ
     );
 }
 
-#[tokio::test]
+#[test]
 #[serial]
-async fn usage_drain_lease_and_epoch_loss_reject_real_root_without_restarting_deadline() {
+fn usage_drain_lease_and_epoch_loss_reject_real_root_without_restarting_deadline() {
+    // Disk workers belong to the runtime and can outlive the last store handle in the test.
+    let fixtures = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("create publication fence runtime")
+        .block_on(exercise_publication_fence_losses());
+    let mut observations = Vec::new();
+    for (directory, observation) in fixtures {
+        let fixture_path = directory.path().to_path_buf();
+        directory.close().expect("remove publication fence physical disk fixture");
+        assert!(!fixture_path.exists());
+        observations.push(observation);
+    }
+    assert_eq!(observations.len(), 2);
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({
+            "case_id": "USAGE-13", "assertion_id": "USAGE-13-A04", "status": "PASS",
+            "evidence": {"observed_fence_losses": observations},
+        })
+    );
+    println!(
+        "usage_cleanup: {}",
+        serde_json::json!({"case_id": "USAGE-13", "status": "PASS", "fixture_count_removed": observations.len()})
+    );
+}
+
+async fn exercise_publication_fence_losses() -> Vec<(tempfile::TempDir, serde_json::Value)> {
     // The real disk transition uses the production grace, not the 50 ms
     // test-only coordinator shortcut. Both phases retain this one deadline.
     let drain_grace = Duration::from_secs(30);
@@ -184,27 +212,14 @@ async fn usage_drain_lease_and_epoch_loss_reject_real_root_without_restarting_de
             Instant::now() <= original_deadline,
             "a rejected publication cannot consume a new grace window"
         );
-        observations.push(serde_json::json!({
+        let observation = serde_json::json!({
             "lost_fence": loss, "publication_outcome": format!("{expected_reason:?}"),
             "epoch_before": epoch_before, "epoch_after": epoch_after,
             "acknowledgements": acknowledgements.len(), "retained_dirty_buckets": dirty_before.len(),
             "remaining_original_drain_milliseconds": original_deadline.saturating_duration_since(Instant::now()).as_millis(),
-        }));
+        });
         crate::scanner_io::clear_dirty_usage_buckets_for_tests();
-        drop(store);
-        let fixture_path = directory.path().to_path_buf();
-        directory.close().expect("remove publication fence physical disk fixture");
-        assert!(!fixture_path.exists());
+        observations.push((directory, observation));
     }
-    println!(
-        "usage_assertion: {}",
-        serde_json::json!({
-            "case_id": "USAGE-13", "assertion_id": "USAGE-13-A04", "status": "PASS",
-            "evidence": {"observed_fence_losses": observations},
-        })
-    );
-    println!(
-        "usage_cleanup: {}",
-        serde_json::json!({"case_id": "USAGE-13", "status": "PASS", "fixture_count_removed": 2})
-    );
+    observations
 }
