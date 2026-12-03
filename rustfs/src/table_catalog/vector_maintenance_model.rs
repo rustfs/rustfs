@@ -24,6 +24,9 @@ pub(crate) const VECTOR_MAINTENANCE_HISTORY_MAX_BYTES: usize = 128 * 1024 * 1024
 pub(crate) const VECTOR_RETIREMENT_PROGRESS_MAX_BYTES: usize = 262_144;
 pub(crate) const VECTOR_RETIREMENT_MAX_TARGETS: usize = 256;
 pub(crate) const VECTOR_RETIREMENT_MAX_REFERENCES: usize = 65_536;
+/// The three evidence lists share room for two full lists, such as committed history and unresolved
+/// candidates. The encoded record must also fit within the maintenance record byte limit.
+const VECTOR_RETIREMENT_EVIDENCE_MAX_TOTAL_REFERENCES: usize = 131_072;
 pub(crate) const VECTOR_MAX_RETIREMENT_AUTHORIZATIONS: u32 = 65_536;
 pub(crate) const VECTOR_ACTIVE_HISTORY_MIN_RETAINED_VERSIONS: u32 = 16;
 pub(crate) const VECTOR_ACTIVE_HISTORY_MIN_AGE_SECONDS: u64 = 3600;
@@ -664,8 +667,7 @@ fn reference(value: &CatalogMetadataRefRecordV1) -> TableCatalogStoreResult<()> 
     }
     hash(&value.content_sha256)
 }
-fn references(values: &[CatalogMetadataRefRecordV1], max: usize) -> TableCatalogStoreResult<()> {
-    ensure(values.len() <= max, "maintenance reference count exceeds limit")?;
+fn references(values: &[CatalogMetadataRefRecordV1]) -> TableCatalogStoreResult<()> {
     let mut seen = BTreeSet::new();
     for value in values {
         reference(value)?;
@@ -1196,7 +1198,7 @@ impl VectorMaintenanceRecord for VectorMaintenanceResultV1 {
             "maintenance result exceeds limit",
         )?;
         for values in [&self.commit_refs, &self.retirement_refs, &self.output_refs] {
-            references(values, 256)?;
+            references(values)?;
         }
         for stage in &self.stages {
             stage.validate()?;
@@ -1334,16 +1336,9 @@ impl VectorMaintenanceRecord for VectorRetirementEvidenceV1 {
         if let Some(value) = &self.delete_intent_ref {
             reference(value)?;
         }
-        ensure(
-            self.history_refs
-                .len()
-                .saturating_add(self.protected_refs.len())
-                .saturating_add(self.unresolved_refs.len())
-                <= VECTOR_RETIREMENT_MAX_REFERENCES.saturating_mul(2),
-            "retirement evidence exceeds reference limit",
-        )?;
+        Self::validate_reference_counts(self.history_refs.len(), self.protected_refs.len(), self.unresolved_refs.len())?;
         for values in [&self.history_refs, &self.protected_refs, &self.unresolved_refs] {
-            references(values, VECTOR_RETIREMENT_MAX_REFERENCES)?;
+            references(values)?;
         }
         if let VectorHistoryRetentionV1::Last { count, min_age_seconds } = self.retention {
             let max_count = u32::try_from(VECTOR_RETIREMENT_MAX_REFERENCES).unwrap_or(u32::MAX);
@@ -1724,6 +1719,19 @@ impl VectorRetirementTargetV1 {
     }
 }
 impl VectorRetirementEvidenceV1 {
+    pub(crate) fn validate_reference_counts(history: usize, protected: usize, unresolved: usize) -> TableCatalogStoreResult<()> {
+        ensure(
+            history.saturating_add(protected).saturating_add(unresolved) <= VECTOR_RETIREMENT_EVIDENCE_MAX_TOTAL_REFERENCES,
+            "retirement evidence exceeds reference limit",
+        )?;
+        ensure(
+            [history, protected, unresolved]
+                .into_iter()
+                .all(|count| count <= VECTOR_RETIREMENT_MAX_REFERENCES),
+            "maintenance reference count exceeds limit",
+        )
+    }
+
     pub(crate) fn try_new(
         resource: VectorMaintenanceResourceV1,
         base_head: VectorMaintenanceHeadV1,

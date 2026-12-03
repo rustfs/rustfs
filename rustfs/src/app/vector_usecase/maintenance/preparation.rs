@@ -277,19 +277,10 @@ impl MaintenanceExecutor {
                 }
             }
         }
-        if history_refs.len() > VECTOR_RETIREMENT_MAX_REFERENCES
-            || protected_map.len() > VECTOR_RETIREMENT_MAX_REFERENCES
-            || unresolved_refs.len() > VECTOR_RETIREMENT_MAX_REFERENCES
-            || history_refs
-                .len()
-                .saturating_add(protected_map.len())
-                .saturating_add(unresolved_refs.len())
-                > VECTOR_RETIREMENT_MAX_REFERENCES.saturating_mul(2)
-        {
-            return Err(
-                TableCatalogStoreError::Unavailable("CapacityExceeded: retirement proof exceeds reference limit".into()).into(),
-            );
-        }
+        VectorRetirementEvidenceV1::validate_reference_counts(history_refs.len(), protected_map.len(), unresolved_refs.len())
+            .map_err(|_| {
+                TableCatalogStoreError::Unavailable("CapacityExceeded: retirement proof exceeds reference limit".into())
+            })?;
         let protected_refs = if snapshot.state() == VectorMaintenanceResourceState::Active {
             protected_map.values().map(CatalogMetadataRefRecordV1::from).collect()
         } else {
