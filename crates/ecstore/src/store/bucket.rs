@@ -1501,6 +1501,7 @@ impl ECStore {
     }
 
     async fn delete_bucket_on_sets(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
+        let _invalidate = self.ctx.bucket_validation_caches.invalidate_on_exit(bucket);
         let results = futures::future::join_all(
             self.bucket_sets()
                 .map(|(_, _, set)| async move { set.delete_bucket(bucket, opts).await }),
@@ -2028,6 +2029,7 @@ impl ECStore {
             self.cleanup_bucket_usage(bucket, ns_guard.as_ref()).await?;
         }
 
+        let _invalidate = self.ctx.bucket_validation_caches.invalidate_on_exit(bucket);
         let mut continuation_publication_started = false;
         if let Err(err) = await_bucket_lifecycle_operation(
             bucket_lifecycle_guard.as_ref(),

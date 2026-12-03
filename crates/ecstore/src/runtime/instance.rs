@@ -50,6 +50,7 @@ use crate::layout::endpoints::{EndpointServerPools, SetupType};
 use crate::object_api::ObjectEncryptionResolver;
 use crate::services::event_notification::EventNotifier;
 use crate::services::tier::tier::TierConfigMgr;
+use crate::store::bucket_validation::BucketValidationCaches;
 use crate::store::delete_recovery_runtime::DeleteRecoveryHints;
 use arc_swap::ArcSwapOption;
 use rustfs_lock::{GlobalLockManager, get_global_lock_manager};
@@ -374,6 +375,7 @@ pub struct InstanceContext {
     /// so in-flight bucket creations never straddle old/new pool generations or
     /// miss physical directory propagation onto newly expanded pools.
     bucket_topology_gate: Arc<RwLock<()>>,
+    pub(crate) bucket_validation_caches: BucketValidationCaches,
     /// Set while an operator decommission start runs on this instance. A
     /// start runs detached from its caller, so this keeps abandoned requests
     /// and their retries from stacking concurrent starts and preflight heals.
@@ -543,6 +545,7 @@ impl InstanceContext {
             background_cancel_token: OnceLock::new(),
             data_movement_operation_gate: Arc::new(RwLock::new(())),
             bucket_topology_gate: Arc::new(RwLock::new(())),
+            bucket_validation_caches: BucketValidationCaches::default(),
             decommission_start_in_flight: AtomicBool::new(false),
             decommission_pauses: std::sync::Mutex::new(HashMap::new()),
             decommission_count_ledgers: std::sync::Mutex::new(HashMap::new()),

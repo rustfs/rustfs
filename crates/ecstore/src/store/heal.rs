@@ -2669,6 +2669,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
             ctx: crate::runtime::instance::bootstrap_ctx(),
             bucket_fence_registry: std::sync::Arc::default(),
+            bucket_validation: Default::default(),
         }
     }
 
@@ -4086,6 +4087,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::new(state),
             ctx: Arc::clone(&source.ctx),
             bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
         })
     }
 
@@ -5390,6 +5392,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
             ctx: crate::runtime::instance::bootstrap_ctx(),
             bucket_fence_registry: std::sync::Arc::default(),
+            bucket_validation: Default::default(),
         };
 
         let err = store

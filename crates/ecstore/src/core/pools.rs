@@ -31522,6 +31522,7 @@ mod pools_tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::new(super::PoolMetaWriteState::for_test_bootstrap()),
             ctx,
             bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
         })
     }
 

@@ -18,7 +18,7 @@
 //! Upstream: the crate's public API only. Downstream: none.
 
 use http::{HeaderMap, HeaderValue, StatusCode};
-use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, StdError, s3_error};
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, StdError, s3_error, shared_error_source};
 use std::convert::Infallible;
 use std::io;
 
@@ -181,6 +181,21 @@ fn set_source_replaces_the_previous_cause() {
     let mut err = S3Error::internal_error(io::Error::other("first"));
     err.set_source(Box::new(io::Error::other("second")));
     assert_eq!(cause_text(&err).as_deref(), Some("second"));
+}
+
+#[test]
+fn shared_source_exposes_the_original_error_before_and_after_transfer() {
+    let original = std::sync::Arc::new(io::Error::other("backend unavailable"));
+    let first = S3Error::with_source(S3ErrorCode::ServiceUnavailable, shared_error_source(original.clone()));
+    let mut second = S3Error::new(S3ErrorCode::ServiceUnavailable);
+    second.set_source(shared_error_source(original.clone()));
+    for err in [first, second] {
+        let source = err.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert!(std::ptr::eq(source, original.as_ref()));
+        let boxed = err.into_parts().source.unwrap();
+        let source = boxed.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert!(std::ptr::eq(source, original.as_ref()));
+    }
 }
 
 #[test]
