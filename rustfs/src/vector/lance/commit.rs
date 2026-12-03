@@ -3236,7 +3236,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                     if purpose == ReferenceClosure::SdkFaultReceipt {
                         return self.inner.objects.sdk_receipt_data_reference(&file.key).await;
                     }
-                    self.inner.objects.exact_data_reference(&file.key).await
+                    self.inner.objects.gc_data_reference(&file.key)
                 })
                 .buffer_unordered(self.inner.limits.max_concurrent_reads.get());
             futures::pin_mut!(references);
