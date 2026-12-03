@@ -1382,17 +1382,17 @@ impl SetDisks {
                     _ = async {
                         tokio::time::sleep_until(deadline).await;
                         #[cfg(test)]
-                        if matches!(
-                            timer_kind,
-                            MetadataWaitTimer::SinglePendingHedge | MetadataWaitTimer::MultiPendingHedge
-                        ) {
-                            rename_fanout_barrier::checkpoint(
-                                object.as_ref(),
-                                0,
-                                rename_fanout_barrier::PHASE_NON_INLINE_HEDGE_TIMER,
-                            )
-                            .await;
-                        }
+                        rename_fanout_barrier::checkpoint(
+                            object.as_ref(),
+                            0,
+                            match timer_kind {
+                                MetadataWaitTimer::SinglePendingHedge | MetadataWaitTimer::MultiPendingHedge => {
+                                    rename_fanout_barrier::PHASE_NON_INLINE_HEDGE_TIMER
+                                }
+                                MetadataWaitTimer::PostQuorumStragglerGrace => rename_fanout_barrier::PHASE_POST_QUORUM_GRACE_TIMER,
+                            },
+                        )
+                        .await;
                     } => {
                         match timer_kind {
                             MetadataWaitTimer::SinglePendingHedge => {

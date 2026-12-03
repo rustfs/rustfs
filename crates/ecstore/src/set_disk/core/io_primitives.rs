@@ -8584,6 +8584,7 @@ pub(crate) mod rename_fanout_barrier {
         ReadVersion,
         MetadataSlowtailFault,
         NonInlineHedgeTimer,
+        PostQuorumGraceTimer,
         LateMetadataRefresh,
     }
 
@@ -8596,6 +8597,7 @@ pub(crate) mod rename_fanout_barrier {
                 super::rename_fanout_barrier_phase::READ_VERSION => Self::ReadVersion,
                 "metadata_slowtail_fault" => Self::MetadataSlowtailFault,
                 "non_inline_hedge_timer" => Self::NonInlineHedgeTimer,
+                "post_quorum_grace_timer" => Self::PostQuorumGraceTimer,
                 "late_metadata_refresh" => Self::LateMetadataRefresh,
                 _ => panic!("unknown commit fault phase: {label}"),
             }
@@ -8610,6 +8612,7 @@ pub(crate) mod rename_fanout_barrier {
 
     /// Object-scoped hedge timer checkpoint; slot zero identifies the timer, not a disk.
     pub const PHASE_NON_INLINE_HEDGE_TIMER: Phase = Phase::NonInlineHedgeTimer;
+    pub const PHASE_POST_QUORUM_GRACE_TIMER: Phase = Phase::PostQuorumGraceTimer;
 
     /// Object-scoped retry boundary; slot zero identifies the refresh, not a disk.
     pub const PHASE_LATE_METADATA_REFRESH: Phase = Phase::LateMetadataRefresh;
@@ -11006,6 +11009,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn metadata_slowtail_fault_delays_early_stop_metadata_task() {
         const DISKS: usize = 4;
+        const SLOW_DISK: usize = DISKS - 1;
+        const DELAY_MS: u64 = 150;
+        let delay_ms = DELAY_MS.to_string();
         let bucket = "metadata-slowtail-early-stop-bucket";
         let object = "objects/metadata-slowtail-early-stop-object";
         let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
@@ -11016,25 +11022,33 @@ mod tests {
                 (ENV_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE, Some("true")),
                 (ENV_RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE, Some("true")),
                 (ENV_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT, Some("false")),
-                (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_DELAY_MS, Some("150")),
+                (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_DELAY_MS, Some(delay_ms.as_str())),
                 (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_DISKS, Some("3")),
                 (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_BUCKET, Some(bucket)),
                 (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_OBJECT_PREFIX, Some("objects/")),
             ],
             async {
+                let slow_fault =
+                    rename_fanout_barrier::arm(object, SLOW_DISK, rename_fanout_barrier::PHASE_METADATA_SLOWTAIL_FAULT);
+                // The adjacent timeout tests cover real grace expiry. Here its
+                // handler stays parked so scheduler or I/O delays cannot drop a reply.
+                let _grace = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_POST_QUORUM_GRACE_TIMER);
                 let mut read_with_data = Box::pin(SetDisks::read_all_fileinfo_observed(
                     &disks, bucket, bucket, object, "", true, false, false, true, 2,
                 ));
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(40), &mut read_with_data)
-                        .await
-                        .is_err(),
-                    "early-stop metadata fanout must still wait for the injected slow response after fallback to full wait"
-                );
-                let (parts_metadata, errs, diagnostics) = tokio::time::timeout(Duration::from_secs(2), read_with_data)
+                tokio::select! {
+                    reached = tokio::time::timeout(BARRIER_PAUSE_GUARD, slow_fault.wait_until_paused()) => {
+                        reached.expect("the configured disk must reach the slow-tail hook");
+                    }
+                    _ = &mut read_with_data => panic!("fallback must wait for the injected disk"),
+                }
+                let start = tokio::time::Instant::now();
+                slow_fault.release();
+                let (parts_metadata, errs, diagnostics) = tokio::time::timeout(BARRIER_PAUSE_GUARD, read_with_data)
                     .await
                     .expect("injected early-stop slowtail should eventually complete")
                     .expect("early-stop metadata fanout should resolve");
+                assert!(start.elapsed() >= Duration::from_millis(DELAY_MS));
                 assert_eq!(parts_metadata.iter().filter(|fi| fi.name == object).count(), DISKS);
                 assert!(errs.iter().all(Option::is_none));
                 assert_eq!(diagnostics.total_responses(), DISKS);
