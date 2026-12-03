@@ -3,9 +3,12 @@
 
 //! Diagnostic provenance and response-only projections of complete bucket observations.
 
-use crate::{BucketUsageInfo, DataUsageInfo, DataUsageSnapshotIdentity};
+use crate::{BucketUsageInfo, DataUsageInfo, DataUsageSnapshotIdentity, observed_data_usage_is_newer_than_identity};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    time::SystemTime,
+};
 
 pub const DATA_USAGE_BUCKET_OBSERVATION_VERSION: u16 = 1;
 
@@ -235,6 +238,55 @@ impl DataUsageInfo {
         original_count.saturating_sub(self.buckets_usage.len())
     }
 
+    /// Yield observations bound to this root, its source coverage and a current storage-owned identity.
+    /// Pass the durable primary or backup identity when reading the separate observed object.
+    pub fn verified_bucket_observations<'a>(
+        &'a self,
+        incarnations: &'a HashMap<String, String>,
+        observed_against: Option<DataUsageSnapshotIdentity>,
+    ) -> impl Iterator<Item = (&'a String, &'a DataUsageBucketObservation)> {
+        let valid_root = match observed_against {
+            Some(baseline) => observed_data_usage_is_newer_than_identity(self, baseline),
+            None => self.is_complete_bucket_usage_snapshot() || self.is_valid_partial_snapshot(),
+        };
+        // A superseded whole traversal has full source coverage but no certification
+        // verdict. Only authoritative complete roots identify observations by pending name.
+        let uses_pending = self.usage_snapshot_complete && !(self.usage_snapshot_observational && observed_against.is_some());
+        let valid_root = valid_root
+            && (!uses_pending
+                || u64::try_from(self.usage_snapshot_pending_buckets.len()).ok()
+                    == Some(self.usage_snapshot_pending_bucket_count));
+        let pending = (uses_pending && !self.usage_snapshot_bucket_observations.is_empty())
+            .then(|| self.usage_snapshot_pending_buckets.iter().collect::<HashSet<_>>());
+        self.usage_snapshot_bucket_observations
+            .iter()
+            .filter(move |(bucket, observation)| {
+                if !valid_root || pending.as_ref().is_some_and(|pending| !pending.contains(*bucket)) {
+                    return false;
+                }
+                if self
+                    .buckets_usage
+                    .get(*bucket)
+                    .and_then(|usage| usage.usage_certification)
+                    .is_some_and(|certificate| {
+                        observation
+                            .sources
+                            .iter()
+                            .all(|source| (source.scanner_epoch, source.scanner_cycle) <= (certificate.epoch, certificate.cycle))
+                    })
+                {
+                    return false;
+                }
+                incarnations.get(*bucket).is_some_and(|incarnation| {
+                    self.buckets_usage
+                        .get(*bucket)
+                        .and_then(|usage| usage.bucket_incarnation.as_ref())
+                        .is_none_or(|canonical| canonical == incarnation)
+                        && observation.matches_snapshot(self, incarnation)
+                })
+            })
+    }
+
     /// Overlay validated companions on an owned admin response only.
     ///
     /// `incarnations` must come from current storage metadata, not the companion.
@@ -242,52 +294,19 @@ impl DataUsageInfo {
     /// can reject accidental reuse. Invalid companions leave canonical values
     /// unchanged. Counter overflow rejects the whole projection.
     pub fn project_bucket_observations_for_admin(&mut self, incarnations: &HashMap<String, String>) -> usize {
-        if self.usage_snapshot_admin_projection
-            || (!self.is_complete_bucket_usage_snapshot() && !self.is_valid_partial_snapshot())
-        {
-            return 0;
-        }
-        let observations =
-            self.usage_snapshot_bucket_observations
-                .iter()
-                .filter(|(bucket, observation)| {
-                    if self.usage_snapshot_complete
-                        && (!self.usage_snapshot_pending_buckets.iter().any(|pending| pending == *bucket)
-                            || u64::try_from(self.usage_snapshot_pending_buckets.len()).ok()
-                                != Some(self.usage_snapshot_pending_bucket_count))
-                    {
-                        return false;
-                    }
-                    if self
-                        .buckets_usage
-                        .get(*bucket)
-                        .and_then(|usage| usage.usage_certification)
-                        .is_some_and(|certificate| {
-                            observation.sources.iter().all(|source| {
-                                (source.scanner_epoch, source.scanner_cycle) <= (certificate.epoch, certificate.cycle)
-                            })
-                        })
-                    {
-                        return false;
-                    }
-                    incarnations.get(*bucket).is_some_and(|incarnation| {
-                        self.buckets_usage
-                            .get(*bucket)
-                            .and_then(|usage| usage.bucket_incarnation.as_ref())
-                            .is_none_or(|canonical| canonical == incarnation)
-                            && observation.matches_snapshot(self, incarnation)
-                    })
-                })
-                .collect::<HashMap<_, _>>();
+        let observations = self
+            .verified_bucket_observations(incarnations, None)
+            .map(|(bucket, observation)| (bucket.clone(), observation.usage.clone()))
+            .collect::<HashMap<_, _>>();
         if observations.is_empty() {
             return 0;
         }
         let mut values = self
             .buckets_usage
             .iter()
-            .filter(|(bucket, _)| !observations.contains_key(bucket))
+            .filter(|(bucket, _)| !observations.contains_key(*bucket))
             .map(|(_, usage)| usage)
-            .chain(observations.values().map(|observation| &observation.usage));
+            .chain(observations.values());
         let totals = values.try_fold([0_u64; 4], |total, usage| {
             Some([
                 total[0].checked_add(usage.size)?,
@@ -300,9 +319,7 @@ impl DataUsageInfo {
             return 0;
         };
         let projected = observations.len();
-        for (bucket, observation) in observations {
-            self.buckets_usage.insert(bucket.clone(), observation.usage.clone());
-        }
+        self.buckets_usage.extend(observations);
         self.bucket_sizes = self
             .buckets_usage
             .iter()

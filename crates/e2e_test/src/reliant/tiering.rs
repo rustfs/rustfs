@@ -60,6 +60,8 @@ use serde::Deserialize;
 use std::time::{Duration as StdDuration, Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+mod usage_snapshot;
+
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const TIER_NAME: &str = "COLDTIER";
