@@ -144,7 +144,7 @@ impl TargetHealthReason {
             TargetError::Configuration(_) | TargetError::ParseError(_) => Self::ConfigurationInvalid,
             TargetError::Initialization(_) | TargetError::ServerNotInitialized(_) => Self::InitializationFailed,
             TargetError::Network(_) | TargetError::NotConnected => Self::Unreachable,
-            TargetError::Request(_) => Self::RequestFailed,
+            TargetError::Request(_) | TargetError::RetryableWebhookStatus(_) => Self::RequestFailed,
             TargetError::Timeout(_) => Self::TimedOut,
             TargetError::Storage(_)
             | TargetError::JetStreamPublish { .. }
@@ -961,6 +961,7 @@ pub(crate) fn build_failed_error_detail(error: &TargetError) -> String {
         // Only the variant category is recorded, with any embedded value redacted.
         TargetError::Network(value) => format!("network: {}", redacted_secret(value)),
         TargetError::Request(value) => format!("request: {}", redacted_secret(value)),
+        TargetError::RetryableWebhookStatus(status) => format!("webhook_http_status: {}", status.as_u16()),
         TargetError::Timeout(value) => format!("timeout: {}", redacted_secret(value)),
         TargetError::Storage(value) => format!("storage: {}", redacted_secret(value)),
         TargetError::Authentication(_) => "authentication".to_string(),

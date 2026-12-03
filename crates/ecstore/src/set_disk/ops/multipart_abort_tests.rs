@@ -263,19 +263,44 @@ mod native_abort_closure_tests {
         let (upload, _) = stage_upload_with_create_opts(&set, bucket, object, &[0x65; 4096], &ObjectOptions::default()).await;
         let path = SetDisks::get_upload_id_dir(bucket, object, &upload);
         let before = originals(&disks, &path).await;
-        let saved = set.disks.write().await[3].take();
+        let saved2 = set.disks.write().await[2].take();
+        let saved3 = set.disks.write().await[3].take();
+        {
+            let sub_quorum = vec![Some(disks[0].clone()), Some(disks[1].clone()), None, None];
+            let err = prepare_source_cleanup(
+                &sub_quorum,
+                set.cohort_disk_ids().expect("cohort disk IDs"),
+                bucket,
+                object,
+                &path,
+                true,
+                &set.multipart_proof_verification_context(),
+            )
+            .await
+            .err()
+            .expect("sub-quorum participants cannot start native closure");
+            assert_eq!(err, DiskError::ErasureWriteQuorum);
+        }
         let failed = set
             .abort_multipart_upload(bucket, object, &upload, &ObjectOptions::default())
             .await;
-        assert!(failed.is_err(), "unknown actual participant cannot certify all-N closure");
-        set.disks.write().await[3] = saved;
+        assert!(failed.is_err(), "sub-quorum participants cannot certify native closure");
+        set.disks.write().await[2] = saved2;
+        set.disks.write().await[3] = saved3;
         assert_eq!(originals(&disks, &path).await, before);
         for dir in &dirs {
-            assert!(dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
+            assert!(
+                dir.path()
+                    .join(RUSTFS_META_MULTIPART_BUCKET)
+                    .join(&path)
+                    .join(STORAGE_FORMAT_FILE)
+                    .exists(),
+                "sub-quorum abort rejection must never retire any participant head"
+            );
         }
         set.abort_multipart_upload(bucket, object, &upload, &ObjectOptions::default())
             .await
-            .expect("the same upload can abort once all actual witnesses return");
+            .expect("the same upload can abort once write quorum returns");
     }
 
     #[tokio::test]
@@ -379,11 +404,17 @@ mod native_abort_closure_tests {
             let before = originals(&disks, &path).await;
             {
                 let physical = disks.iter().cloned().map(Some).collect::<Vec<_>>();
-                let SourceCleanupAuthority::Native { certificate, snapshots } =
-                    prepare_source_cleanup(&physical, bucket, &object, &path, true, &set.multipart_proof_verification_context())
-                        .await
-                        .expect("close every original and persist the certificate")
-                else {
+                let SourceCleanupAuthority::Native { certificate, snapshots } = prepare_source_cleanup(
+                    &physical,
+                    set.cohort_disk_ids().expect("cohort disk IDs"),
+                    bucket,
+                    &object,
+                    &path,
+                    true,
+                    &set.multipart_proof_verification_context(),
+                )
+                .await
+                .expect("close every original and persist the certificate") else {
                     panic!("native upload must retain a native certificate")
                 };
                 for slot in 0..(4 - survivors) {
@@ -454,11 +485,17 @@ mod native_abort_closure_tests {
             .expect("snapshot surviving shard");
         {
             let physical = disks.iter().cloned().map(Some).collect::<Vec<_>>();
-            let SourceCleanupAuthority::Native { certificate, snapshots } =
-                prepare_source_cleanup(&physical, bucket, object, &path, true, &set.multipart_proof_verification_context())
-                    .await
-                    .expect("all original participants close and persist the certificate")
-            else {
+            let SourceCleanupAuthority::Native { certificate, snapshots } = prepare_source_cleanup(
+                &physical,
+                set.cohort_disk_ids().expect("cohort disk IDs"),
+                bucket,
+                object,
+                &path,
+                true,
+                &set.multipart_proof_verification_context(),
+            )
+            .await
+            .expect("all original participants close and persist the certificate") else {
                 panic!("native certificate required")
             };
             let authority = set.multipart_proof_verification_context();
@@ -466,9 +503,16 @@ mod native_abort_closure_tests {
             ids[0] = None;
             assert_eq!(
                 crate::set_disk::core::multipart_source::abort_certificate_cohort(&certificate, &ids, &authority),
-                Err(DiskError::ErasureWriteQuorum),
-                "an unavailable participant is a retryable proof gap"
+                Ok(()),
+                "a single unavailable participant still leaves write quorum matching cohort identities"
             );
+            ids[2] = None;
+            assert_eq!(
+                crate::set_disk::core::multipart_source::abort_certificate_cohort(&certificate, &ids, &authority),
+                Err(DiskError::ErasureWriteQuorum),
+                "sub-quorum matching participants remain a retryable proof gap"
+            );
+            ids[2] = Some(certificate.disk_ids[2]);
             ids[1] = Some(Uuid::new_v4());
             assert_eq!(
                 crate::set_disk::core::multipart_source::abort_certificate_cohort(&certificate, &ids, &authority),
@@ -496,17 +540,21 @@ mod native_abort_closure_tests {
             }
         }
         assert!(dirs[3].path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
-        let offline = set.disks.write().await[0]
+        let offline0 = set.disks.write().await[0]
             .take()
-            .expect("take an original participant offline");
+            .expect("take first participant offline");
+        let offline1 = set.disks.write().await[1]
+            .take()
+            .expect("take second participant offline");
         let rejected = set.lock_stale_multipart_cleanup(&path).await;
-        set.disks.write().await[0] = Some(offline);
+        set.disks.write().await[0] = Some(offline0);
+        set.disks.write().await[1] = Some(offline1);
         let err = rejected
             .err()
-            .expect("a certificate must not substitute for an unavailable participant");
+            .expect("a certificate must not substitute for sub-quorum participants");
         assert!(
             matches!(err, StorageError::ErasureWriteQuorum | StorageError::InsufficientWriteQuorum(..)),
-            "the missing participant must be reported as a quorum failure: {err:?}"
+            "sub-quorum participants must be reported as a quorum failure: {err:?}"
         );
         assert_eq!(retained_native_multipart_original(&disks[3], 3, bucket, object, &path).await, original[3]);
         assert_eq!(
@@ -642,11 +690,17 @@ mod native_abort_closure_tests {
             }
             {
                 let physical = disks.iter().cloned().map(Some).collect::<Vec<_>>();
-                let SourceCleanupAuthority::Native { certificate, snapshots } =
-                    prepare_source_cleanup(&physical, bucket, object, &path, true, &set.multipart_proof_verification_context())
-                        .await
-                        .expect("real all-N closure and all-copy commit")
-                else {
+                let SourceCleanupAuthority::Native { certificate, snapshots } = prepare_source_cleanup(
+                    &physical,
+                    set.cohort_disk_ids().expect("cohort disk IDs"),
+                    bucket,
+                    object,
+                    &path,
+                    true,
+                    &set.multipart_proof_verification_context(),
+                )
+                .await
+                .expect("real all-N closure and all-copy commit") else {
                     panic!("marked native closure");
                 };
                 for slot in [0, 1, 3] {
@@ -1025,6 +1079,408 @@ mod native_abort_closure_tests {
         );
         assert_eq!(body(&set, bucket, object, &ObjectOptions::default()).await, predecessor);
     }
+
+    #[tokio::test]
+    async fn native_abort_succeeds_at_write_quorum_and_fences_rejoined_straggler_across_all_apis() {
+        let (dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "native-abort-quorum-rejoin";
+        let object = "quorum-rejoin-object";
+        make_bucket_on_all(&disks, bucket).await;
+        let opts = ObjectOptions::default();
+        let (upload, parts) = stage_upload_with_create_opts(&set, bucket, object, &[0x71; 4096], &opts).await;
+        let path = SetDisks::get_upload_id_dir(bucket, object, &upload);
+
+        let offline = set.disks.write().await[3].take().expect("take slot 3 offline");
+        set.abort_multipart_upload(bucket, object, &upload, &opts)
+            .await
+            .expect("AbortMultipartUpload must succeed with 3/4 disks online (write_quorum = 3)");
+        for dir in dirs.iter().take(3) {
+            assert!(!dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
+        }
+        assert!(
+            dirs[3].path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists(),
+            "offline disk retains its unvisited staging root until background GC"
+        );
+
+        // Verify multipart APIs while slot 3 is still offline.
+        assert!(crate::error::is_err_invalid_upload_id(
+            &set.abort_multipart_upload(bucket, object, &upload, &opts)
+                .await
+                .expect_err("re-Abort at 3/4 must return NoSuchUpload")
+        ));
+        // Lost-response Complete replay refuses NoSuchUpload while any target slot is unreadable.
+        let complete_while_offline = set
+            .clone()
+            .complete_multipart_upload(bucket, object, &upload, parts.clone(), &opts)
+            .await
+            .expect_err("Complete at 3/4 after quorum Abort must never succeed");
+        assert!(
+            crate::error::is_err_invalid_upload_id(&complete_while_offline)
+                || matches!(
+                    complete_while_offline,
+                    StorageError::ErasureWriteQuorum | StorageError::InsufficientWriteQuorum(..)
+                ),
+            "unexpected Complete error at 3/4: {complete_while_offline:?}"
+        );
+        assert!(crate::error::is_err_invalid_upload_id(
+            &set.list_object_parts(bucket, object, &upload, Some(0), 100, &opts)
+                .await
+                .expect_err("ListParts at 3/4 after quorum Abort must return NoSuchUpload")
+        ));
+        assert!(crate::error::is_err_invalid_upload_id(
+            &set.put_object_part(
+                bucket,
+                object,
+                &upload,
+                2,
+                &mut PutObjReader::from_vec(vec![0x72; 4096]),
+                &opts,
+            )
+            .await
+            .expect_err("UploadPart at 3/4 after quorum Abort must return NoSuchUpload")
+        ));
+        let listed_degraded = set
+            .list_multipart_uploads_for_incarnation(bucket, object, None, None, None, 100, None)
+            .await
+            .expect("ListMultipartUploads at 3/4");
+        assert!(listed_degraded.uploads.is_empty());
+
+        // Rejoin slot 3 (4/4 online with 1 stale Active root on slot 3).
+        set.disks.write().await[3] = Some(offline);
+        let listed_rejoined = set
+            .list_multipart_uploads_for_incarnation(bucket, object, None, None, None, 100, None)
+            .await
+            .expect("ListMultipartUploads after slot 3 rejoin");
+        assert!(
+            listed_rejoined.uploads.is_empty(),
+            "1-of-4 straggler root is below read quorum and must never reappear in ListMultipartUploads"
+        );
+        assert!(crate::error::is_err_invalid_upload_id(
+            &set.list_object_parts(bucket, object, &upload, Some(0), 100, &opts)
+                .await
+                .expect_err("ListParts after rejoin must return NoSuchUpload")
+        ));
+        assert!(crate::error::is_err_invalid_upload_id(
+            &set.put_object_part(
+                bucket,
+                object,
+                &upload,
+                2,
+                &mut PutObjReader::from_vec(vec![0x73; 4096]),
+                &opts,
+            )
+            .await
+            .expect_err("UploadPart after rejoin must return NoSuchUpload")
+        ));
+        assert!(crate::error::is_err_invalid_upload_id(
+            &set.clone()
+                .complete_multipart_upload(bucket, object, &upload, parts, &opts)
+                .await
+                .expect_err("Complete after rejoin must return NoSuchUpload, not 503")
+        ));
+        assert!(crate::error::is_err_invalid_upload_id(
+            &set.abort_multipart_upload(bucket, object, &upload, &opts)
+                .await
+                .expect_err("re-Abort after rejoin must return NoSuchUpload, not 503")
+        ));
+        assert!(crate::error::is_err_object_not_found(
+            &set.get_object_info(bucket, object, &opts)
+                .await
+                .expect_err("aborted upload must never materialize target object")
+        ));
+
+        // Background stale multipart cleanup must reclaim the 1-disk straggler root cleanly.
+        set.lock_stale_multipart_cleanup(&path)
+            .await
+            .expect("quorum-retired 1-disk residual must be admitted for stale cleanup")
+            .delete(&set)
+            .await
+            .expect("stale cleanup closes slot 3 + proves missing on 0..2 and deletes slot 3");
+        for dir in &dirs {
+            assert!(!dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_abort_reclaims_upload_created_with_one_disk_offline_both_before_and_after_rejoin() {
+        let (dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "native-abort-created-degraded";
+        make_bucket_on_all(&disks, bucket).await;
+        let opts = ObjectOptions::default();
+
+        let offline = set.disks.write().await[3].take().expect("take slot 3 offline before Create");
+        let (upload_while_down, _) =
+            stage_upload_with_create_opts(&set, bucket, "degraded-abort", &[0x74; 4096], &opts).await;
+        let (upload_after_rejoin, _) =
+            stage_upload_with_create_opts(&set, bucket, "rejoined-abort", &[0x75; 4096], &opts).await;
+        let path_down = SetDisks::get_upload_id_dir(bucket, "degraded-abort", &upload_while_down);
+        let path_rejoin = SetDisks::get_upload_id_dir(bucket, "rejoined-abort", &upload_after_rejoin);
+        assert!(!dirs[3].path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path_down).exists());
+        assert!(!dirs[3].path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path_rejoin).exists());
+
+        // Abort while still at 3/4.
+        set.abort_multipart_upload(bucket, "degraded-abort", &upload_while_down, &opts)
+            .await
+            .expect("upload created at 3/4 must abort cleanly at 3/4");
+        for dir in &dirs {
+            assert!(!dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path_down).exists());
+        }
+
+        // Rejoin slot 3 (4/4 online; slot 3 has root_missing = true, snapshot = None).
+        set.disks.write().await[3] = Some(offline);
+        set.abort_multipart_upload(bucket, "rejoined-abort", &upload_after_rejoin, &opts)
+            .await
+            .expect("upload created at 3/4 must abort cleanly after 4/4 rejoin without permanent 503 wedge");
+        for dir in &dirs {
+            assert!(
+                !dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path_rejoin).exists(),
+                "PrepareMissingAbort must never materialize any directory on the uninitialized disk"
+            );
+        }
+        let listed = set
+            .list_multipart_uploads_for_incarnation(bucket, "", None, None, None, 100, None)
+            .await
+            .expect("ListMultipartUploads after both aborts");
+        assert!(listed.uploads.is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_abort_quorum_closure_prevents_concurrent_or_late_complete_publication() {
+        let (dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "native-abort-fences-complete";
+        let object = "quorum-fence-object";
+        make_bucket_on_all(&disks, bucket).await;
+        let opts = ObjectOptions::default();
+        let (upload, parts) = stage_upload_with_create_opts(&set, bucket, object, &[0x76; 4096], &opts).await;
+        let path = SetDisks::get_upload_id_dir(bucket, object, &upload);
+
+        // Close and commit Abort on 3/4 (slots 0..2), leaving slot 3 Active and undeleted.
+        {
+            let degraded = vec![Some(disks[0].clone()), Some(disks[1].clone()), Some(disks[2].clone()), None];
+            let authority = prepare_source_cleanup(
+                &degraded,
+                set.cohort_disk_ids().expect("cohort disk IDs"),
+                bucket,
+                object,
+                &path,
+                true,
+                &set.multipart_proof_verification_context(),
+            )
+            .await
+            .expect("3/4 closure certificate");
+            assert!(matches!(authority, SourceCleanupAuthority::Native { .. }));
+        }
+
+        // Even with all 4/4 online before DeleteAborted runs, CompleteMultipartUpload cannot publish.
+        let complete_err = set
+            .clone()
+            .complete_multipart_upload(bucket, object, &upload, parts.clone(), &opts)
+            .await
+            .expect_err("3/4 Aborting cohort leaves only 1 Active source (< write_quorum) and fences Complete");
+        assert!(
+            matches!(complete_err, StorageError::ErasureWriteQuorum | StorageError::InsufficientWriteQuorum(..)),
+            "in-flight Abort closure must fence Complete: {complete_err:?}"
+        );
+        assert!(crate::error::is_err_object_not_found(
+            &set.get_object_info(bucket, object, &opts)
+                .await
+                .expect_err("fenced Complete must not materialize target object")
+        ));
+
+        // Resuming Abort at 4/4 upgrades the round to close slot 3 too and deletes all 4 roots.
+        set.abort_multipart_upload(bucket, object, &upload, &opts)
+            .await
+            .expect("resumed Abort at 4/4 upgrades closure to include rejoined slot 3 and cleans all roots");
+        for dir in &dirs {
+            assert!(!dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
+        }
+        assert!(crate::error::is_err_invalid_upload_id(
+            &set.clone()
+                .complete_multipart_upload(bucket, object, &upload, parts, &opts)
+                .await
+                .expect_err("post-Abort Complete must return NoSuchUpload")
+        ));
+    }
+
+    #[tokio::test]
+    async fn native_abort_rejects_unprepared_slot_commit_delete_and_unifies_divergent_same_epoch_abort_round() {
+        let (dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "native-abort-cohort-membership";
+        let object = "divergent-round-object";
+        make_bucket_on_all(&disks, bucket).await;
+        let opts = ObjectOptions::default();
+        let (upload, _) = stage_upload_with_create_opts(&set, bucket, object, &[0x77; 4096], &opts).await;
+        let path = SetDisks::get_upload_id_dir(bucket, object, &upload);
+        let before = originals(&disks, &path).await;
+
+        let physical = disks.iter().cloned().map(Some).collect::<Vec<_>>();
+        bind_multipart_proof_snapshot(&physical, &set.multipart_proof_verification_context()).expect("bind cohort");
+
+        // Attempt 0 leaves slot 3 uncommitted in Aborting at epoch = 1 (round R0), while slots 0..2 stay Active (epoch = 0).
+        let slot3_initial = source_snapshots(&disks, &path).await.remove(3);
+        let r0 = MultipartAbortRound {
+            lineage: slot3_initial.lineage.clone(),
+            generation: SourceGeneration {
+                epoch: slot3_initial.generation.epoch + 1,
+                nonce: Uuid::new_v4(),
+            },
+            round: Uuid::new_v4(),
+        };
+        let MultipartSourceResponse::AbortPrepared(slot3_r0_proof) = operation(
+            &disks[3],
+            &path,
+            MultipartSourceOperation::PrepareAbort {
+                expected: slot3_initial,
+                round: r0.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("PrepareAbort on slot 3 for R0");
+        };
+        assert_eq!(slot3_r0_proof.snapshot.generation.epoch, 1);
+
+        // Slot 3 goes offline; Attempt 1 prepares and commits C1 on slots 0..2 also at epoch = 1 (round R1 != R0).
+        let degraded = vec![Some(disks[0].clone()), Some(disks[1].clone()), Some(disks[2].clone()), None];
+        let SourceCleanupAuthority::Native { certificate: c1, .. } = prepare_source_cleanup(
+            &degraded,
+            set.cohort_disk_ids().expect("cohort disk IDs"),
+            bucket,
+            object,
+            &path,
+            true,
+            &set.multipart_proof_verification_context(),
+        )
+        .await
+        .expect("commit 3/4 certificate C1 at epoch = 1 while slot 3 is offline") else {
+            panic!("native certificate required");
+        };
+        assert_eq!(c1.round.generation.epoch, 1);
+        assert_ne!(c1.round.round, r0.round);
+        assert_eq!(c1.proofs.len(), 3);
+
+        // verify_abort_cohort on slot 3 MUST reject CommitAbort and DeleteAborted with C1 (slot 3 omitted from C1.proofs).
+        for rejected_op in [
+            MultipartSourceOperation::CommitAbort {
+                expected: slot3_r0_proof.snapshot.clone(),
+                certificate: (*c1).clone(),
+            },
+            MultipartSourceOperation::DeleteAborted {
+                expected: slot3_r0_proof.snapshot.clone(),
+                certificate: (*c1).clone(),
+            },
+        ] {
+            let err = disks[3]
+                .recover_multipart_source(MultipartSourceRequest {
+                    protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
+                    path: path.clone(),
+                    operation: rejected_op,
+                })
+                .await
+                .expect_err("slot omitted from certificate.proofs must reject CommitAbort/DeleteAborted");
+            assert_eq!(err, DiskError::ConditionalDeleteConflict);
+        }
+        assert_eq!(retained_native_multipart_original(&disks[3], 3, bucket, object, &path).await, before[3]);
+        assert!(dirs[3].path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
+
+        // Also verify a RootMissing proof at slot 3 cannot authorize CommitAbort/DeleteAborted on a slot with state.
+        let (upload_rm, _) = {
+            let saved3 = set.disks.write().await[3].take().expect("take slot 3 offline");
+            let created = stage_upload_with_create_opts(&set, bucket, "root-missing-proof-veto", &[0x78; 4096], &opts).await;
+            set.disks.write().await[3] = Some(saved3);
+            created
+        };
+        let path_rm = SetDisks::get_upload_id_dir(bucket, "root-missing-proof-veto", &upload_rm);
+        let snaps_rm = {
+            let mut v = Vec::new();
+            for disk in &disks[0..3] {
+                let MultipartSourceResponse::Inspected(ins) =
+                    operation(disk, &path_rm, MultipartSourceOperation::Inspect { lineage: None }).await
+                else {
+                    panic!("inspect");
+                };
+                v.push(ins.snapshot.expect("snapshot on 0..2"));
+            }
+            v
+        };
+        let r_rm = MultipartAbortRound {
+            lineage: snaps_rm[0].lineage.clone(),
+            generation: SourceGeneration {
+                epoch: 1,
+                nonce: Uuid::new_v4(),
+            },
+            round: Uuid::new_v4(),
+        };
+        let mut proofs_rm = Vec::new();
+        for (slot, snap) in snaps_rm.into_iter().enumerate() {
+            let MultipartSourceResponse::AbortPrepared(p) = operation(
+                &disks[slot],
+                &path_rm,
+                MultipartSourceOperation::PrepareAbort {
+                    expected: snap,
+                    round: r_rm.clone(),
+                },
+            )
+            .await
+            else {
+                panic!("prepare 0..2");
+            };
+            proofs_rm.push(p);
+        }
+        let MultipartSourceResponse::AbortPrepared(p3_missing) = operation(
+            &disks[3],
+            &path_rm,
+            MultipartSourceOperation::PrepareMissingAbort { round: r_rm.clone() },
+        )
+        .await
+        else {
+            panic!("prepare missing on slot 3");
+        };
+        assert_eq!(p3_missing.kind, crate::disk::multipart_source::MultipartAbortProofKind::RootMissing);
+        proofs_rm.push(p3_missing.clone());
+        let cert_rm = MultipartAbortCertificate {
+            round: r_rm,
+            disk_ids: set.cohort_disk_ids().expect("cohort IDs").to_vec(),
+            proofs: proofs_rm,
+        };
+        cert_rm
+            .verify_with_authority(&set.multipart_proof_verification_context())
+            .expect("valid 3 Prepared + 1 RootMissing certificate");
+        for rejected_op in [
+            MultipartSourceOperation::CommitAbort {
+                expected: p3_missing.snapshot.clone(),
+                certificate: cert_rm.clone(),
+            },
+            MultipartSourceOperation::DeleteAborted {
+                expected: p3_missing.snapshot.clone(),
+                certificate: cert_rm,
+            },
+        ] {
+            let err = disks[3]
+                .recover_multipart_source(MultipartSourceRequest {
+                    protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
+                    path: path_rm.clone(),
+                    operation: rejected_op,
+                })
+                .await
+                .expect_err("RootMissing slot in certificate.proofs must reject CommitAbort/DeleteAborted");
+            assert_eq!(err, DiskError::ConditionalDeleteConflict);
+        }
+        set.abort_multipart_upload(bucket, "root-missing-proof-veto", &upload_rm, &opts)
+            .await
+            .expect("clean up upload_rm");
+
+        // Now with all 4/4 online on the divergent-same-epoch upload (slots 0..2 committed C1 at epoch=1,
+        // slot 3 Aborting uncommitted R0 at epoch=1), abort_multipart_upload must start a fresh epoch=2
+        // round across all 4 slots and delete all 4/4 roots cleanly.
+        set.abort_multipart_upload(bucket, object, &upload, &opts)
+            .await
+            .expect("divergent same-epoch Aborting slot must trigger a fresh unified abort round");
+        for dir in &dirs {
+            assert!(!dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
+        }
+    }
+
     mod initial_probe_tests {
         include!("multipart_initial_probe_tests.rs");
     }

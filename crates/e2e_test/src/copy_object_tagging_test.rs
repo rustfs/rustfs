@@ -148,6 +148,14 @@ mod tests {
             .await
             .expect("HEAD should succeed after tag replacement");
         assert_eq!(replace_head.tag_count(), Some(2));
+        let replaced = client
+            .get_object()
+            .bucket(bucket)
+            .key("replace.txt")
+            .send()
+            .await
+            .expect("GET should return the replacement tags' count");
+        assert_eq!(replaced.tag_count(), Some(2));
 
         client
             .copy_object()
@@ -167,6 +175,14 @@ mod tests {
             .await
             .expect("HEAD should succeed after empty tag replacement");
         assert_eq!(empty_head.tag_count(), None);
+        let empty = client
+            .get_object()
+            .bucket(bucket)
+            .key("empty-replace.txt")
+            .send()
+            .await
+            .expect("GET should succeed after clearing the tags");
+        assert_eq!(empty.tag_count(), None);
 
         client
             .copy_object()
@@ -359,6 +375,14 @@ mod tests {
             .policy(source_policy)
             .send()
             .await?;
+
+        let read = local_http_client()
+            .get(format!("{}/{source_bucket}/source.txt", env.url))
+            .send()
+            .await?;
+        assert_eq!(read.status(), reqwest::StatusCode::OK);
+        assert!(!read.headers().contains_key("x-amz-tagging-count"));
+        assert_eq!(read.bytes().await?.as_ref(), b"source");
 
         let destination_policy = serde_json::json!({
             "Version": "2012-10-17",

@@ -18,12 +18,31 @@ pub(crate) use runtime::spawn;
 use crate::app::object::ManagedMaintenanceIdentityRef;
 use crate::error::ApiError;
 use crate::runtime_sources::AppContext;
+use crate::table_catalog::VECTOR_MAINTENANCE_SYSTEM_GENERATION;
+use rustfs_config::S3VECTORS_MAINTENANCE_SYSTEM_ACCOUNT as SYSTEM_MAINTENANCE_ACCOUNT;
 use rustfs_credentials::Credentials;
 use rustfs_iam::store::UserType;
 use std::collections::HashMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-/// Reloads an ordinary IAM identity from the selected server instance.
+pub(crate) fn system_maintenance_identity_ref() -> ManagedMaintenanceIdentityRef {
+    ManagedMaintenanceIdentityRef::new(SYSTEM_MAINTENANCE_ACCOUNT.into(), VECTOR_MAINTENANCE_SYSTEM_GENERATION)
+}
+
+pub(crate) fn is_system_maintenance_identity(identity: &ManagedMaintenanceIdentityRef) -> bool {
+    identity.account() == SYSTEM_MAINTENANCE_ACCOUNT && identity.user_generation() == &VECTOR_MAINTENANCE_SYSTEM_GENERATION
+}
+
+fn system_maintenance_credentials() -> Credentials {
+    Credentials {
+        access_key: SYSTEM_MAINTENANCE_ACCOUNT.into(),
+        status: "on".into(),
+        ..Default::default()
+    }
+}
+
+/// Reloads the configured IAM identity from the selected server instance, or resolves the
+/// restricted built-in internal `sys:vector-maintenance` identity when `account` is empty.
 /// Missing generations and derived identities cannot authorize background work.
 pub(crate) async fn resolve_identity(
     app: &AppContext,
@@ -31,6 +50,9 @@ pub(crate) async fn resolve_identity(
 ) -> Result<(ManagedMaintenanceIdentityRef, Credentials), ApiError> {
     if !app.iam().is_ready() {
         return Err(ApiError::service_unavailable());
+    }
+    if account.is_empty() || account == SYSTEM_MAINTENANCE_ACCOUNT {
+        return Ok((system_maintenance_identity_ref(), system_maintenance_credentials()));
     }
     let root = app.action_credentials().get().ok_or_else(ApiError::service_unavailable)?;
     if account == root.access_key || rustfs_iam::is_root_access_key(account) {
@@ -47,7 +69,8 @@ pub(crate) async fn resolve_identity(
 
 fn validate_identity(account: &str, valid: bool, identity: &rustfs_policy::auth::UserIdentity) -> Result<(), ApiError> {
     let credentials = &identity.credentials;
-    if !valid
+    if account == SYSTEM_MAINTENANCE_ACCOUNT
+        || !valid
         || !credentials.is_valid()
         || credentials.access_key != account
         || credentials.is_temp()
@@ -63,21 +86,28 @@ fn validate_identity(account: &str, valid: bool, identity: &rustfs_policy::auth:
 
 fn identity_conditions(app: &AppContext, credentials: &Credentials) -> Result<HashMap<String, Vec<String>>, ApiError> {
     let now = OffsetDateTime::now_utc();
+    let principal_type = if credentials.access_key == SYSTEM_MAINTENANCE_ACCOUNT {
+        "Service"
+    } else {
+        "User"
+    };
     let mut conditions = HashMap::from([
         ("CurrentTime".into(), vec![now.format(&Rfc3339).map_err(ApiError::other)?]),
         ("EpochTime".into(), vec![now.unix_timestamp().to_string()]),
         ("userid".into(), vec![credentials.access_key.clone()]),
         ("username".into(), vec![credentials.access_key.clone()]),
-        ("principaltype".into(), vec!["User".into()]),
+        ("principaltype".into(), vec![principal_type.into()]),
     ]);
-    let mut groups = app.iam().handle().user_group_memberships(&credentials.access_key);
-    for group in credentials.groups.iter().flatten() {
-        if !groups.contains(group) {
-            groups.push(group.clone());
+    if credentials.access_key != SYSTEM_MAINTENANCE_ACCOUNT {
+        let mut groups = app.iam().handle().user_group_memberships(&credentials.access_key);
+        for group in credentials.groups.iter().flatten() {
+            if !groups.contains(group) {
+                groups.push(group.clone());
+            }
         }
-    }
-    if !groups.is_empty() {
-        conditions.insert("groups".into(), groups);
+        if !groups.is_empty() {
+            conditions.insert("groups".into(), groups);
+        }
     }
     Ok(conditions)
 }
@@ -157,18 +187,15 @@ impl MaintenanceObjectAuthorizer {
             sse,
         }
     }
-}
 
-#[async_trait::async_trait]
-impl ManagedMaintenanceAuthorizer for MaintenanceObjectAuthorizer {
-    async fn authorize(
+    async fn authorize_resource(
         &self,
         access: &ManagedObjectAccess,
         operation: ManagedObjectOperation,
         key: &str,
         encryption: &ManagedEncryption,
         audit: &ManagedMaintenanceAuditContext,
-    ) -> Result<ManagedMaintenanceAdmission, ManagedObjectError> {
+    ) -> Result<(Credentials, HashMap<String, Vec<String>>), ManagedObjectError> {
         access.check(key, operation)?;
         if audit.execution_identity() != &self.identity {
             return Err(ApiError::access_denied().into());
@@ -276,29 +303,50 @@ impl ManagedMaintenanceAuthorizer for MaintenanceObjectAuthorizer {
                 S3VectorsAction::DeleteVectorsAction
             }
         });
-        for action in std::iter::once(action).chain(preparation_action) {
-            let args = Args {
-                account: &credential.access_key,
-                groups: &credential.groups,
-                action: Action::S3VectorsAction(action),
-                bucket: access.bucket().public_name().as_str(),
-                object: snapshot.resource().name().as_str(),
-                conditions: &conditions,
-                is_owner: false,
-                claims: credential.claims_or_empty(),
-                deny_only: false,
-            };
-            if !self
-                .app
-                .iam()
-                .handle()
-                .is_allowed_with_resource_policy(&args, facts.policy.as_ref())
-                .await
-                .map_err(ApiError::from)?
-            {
-                return Err(ApiError::access_denied().into());
+        if !is_system_maintenance_identity(&identity) {
+            for action in std::iter::once(action).chain(preparation_action) {
+                let args = Args {
+                    account: &credential.access_key,
+                    groups: &credential.groups,
+                    action: Action::S3VectorsAction(action),
+                    bucket: access.bucket().public_name().as_str(),
+                    object: snapshot.resource().name().as_str(),
+                    conditions: &conditions,
+                    is_owner: false,
+                    claims: credential.claims_or_empty(),
+                    deny_only: false,
+                };
+                if !self
+                    .app
+                    .iam()
+                    .handle()
+                    .is_allowed_with_resource_policy(&args, facts.policy.as_ref())
+                    .await
+                    .map_err(ApiError::from)?
+                {
+                    return Err(ApiError::access_denied().into());
+                }
             }
         }
+        Ok((credential, conditions))
+    }
+}
+
+#[async_trait::async_trait]
+impl ManagedMaintenanceAuthorizer for MaintenanceObjectAuthorizer {
+    async fn authorize(
+        &self,
+        access: &ManagedObjectAccess,
+        operation: ManagedObjectOperation,
+        key: &str,
+        encryption: &ManagedEncryption,
+        audit: &ManagedMaintenanceAuditContext,
+    ) -> Result<ManagedMaintenanceAdmission, ManagedObjectError> {
+        let (credential, conditions) = self.authorize_resource(access, operation, key, encryption, audit).await?;
+        let allowed_kms_key_id = match encryption {
+            ManagedEncryption::AwsKms { key_id } => Some(key_id.clone()),
+            ManagedEncryption::Unencrypted | ManagedEncryption::Aes256 => None,
+        };
         let mut context = rustfs_kms::types::OperationContext::new(credential.access_key.clone());
         context.operation_id = audit.operation_id();
         context.user_agent = Some("RustFS Vector maintenance".into());
@@ -337,7 +385,8 @@ impl ManagedMaintenanceAuthorizer for MaintenanceObjectAuthorizer {
             &audit.operation_id().to_string(),
             Arc::new(MaintenanceKmsAuthorizer {
                 app: self.app.clone(),
-                identity,
+                identity: self.identity.clone(),
+                allowed_kms_key_id,
             }),
             Arc::new(self.sse.begin_operation(context).await),
         );
@@ -348,6 +397,7 @@ impl ManagedMaintenanceAuthorizer for MaintenanceObjectAuthorizer {
 struct MaintenanceKmsAuthorizer {
     app: Arc<AppContext>,
     identity: ManagedMaintenanceIdentityRef,
+    allowed_kms_key_id: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -363,6 +413,12 @@ impl KmsKeyAuthorizer for MaintenanceKmsAuthorizer {
             .map_err(sse_error)?;
         if identity != self.identity {
             return Err(sse_error(ApiError::access_denied()));
+        }
+        if is_system_maintenance_identity(&identity) {
+            let valid_principal = principal.is_managed_maintenance() && principal.account() == SYSTEM_MAINTENANCE_ACCOUNT;
+            let valid_action = matches!(action, KmsAction::DecryptAction | KmsAction::GenerateDataKeyAction);
+            let valid_key = !key_id.is_empty() && self.allowed_kms_key_id.as_deref() == Some(key_id);
+            return Ok(valid_principal && valid_action && valid_key);
         }
         Ok(self
             .app
@@ -573,19 +629,25 @@ impl crate::table_catalog::VectorMaintenanceExecutor<super::Backend> for Mainten
         action: crate::table_catalog::VectorMaintenancePreparationAction,
         control: VectorMaintenanceControl,
     ) -> Result<(), VectorMaintenanceExecutionError> {
-        let previous = if matches!(action, crate::table_catalog::VectorMaintenancePreparationAction::PrepareGc { .. }) {
-            self.source.gc_scan.lock().clone()
-        } else {
-            None
+        let previous = match &action {
+            crate::table_catalog::VectorMaintenancePreparationAction::PrepareGc {
+                resource,
+                kind,
+                expected_head,
+            } => self
+                .source
+                .gc_scan
+                .lock()
+                .as_ref()
+                .filter(|scan| scan.resource == *resource && scan.kind == *kind && scan.head == **expected_head)
+                .cloned(),
+            _ => None,
         };
         let result = self.prepare_action(catalog, action, control).await;
         if result.is_err()
             && let Some(previous) = previous
         {
-            let mut active = self.source.gc_scan.lock();
-            if active.as_ref().is_some_and(|current| Arc::ptr_eq(current, &previous)) {
-                *active = None;
-            }
+            self.source.replace_gc_continuation(Some(&previous), None);
         }
         result
     }
@@ -710,6 +772,46 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn system_maintenance_kms_requires_an_exact_resource_key() {
+        crate::app::gating_test_env::run_large_stack_test("vector-system-maintenance-key", || async {
+            let fixture = super::super::tests::Fixture::new().await;
+            let (identity, credential) = resolve_identity(&fixture.app, "").await.unwrap();
+            let runtime = Arc::new(ManagedSseRuntime::new(fixture.app.kms_runtime().service_manager()));
+            for allowed_key in [None, Some("index-key")] {
+                let authorizer = Arc::new(MaintenanceKmsAuthorizer {
+                    app: fixture.app.clone(),
+                    identity: identity.clone(),
+                    allowed_kms_key_id: allowed_key.map(str::to_owned),
+                });
+                let context = rustfs_kms::types::OperationContext::new(credential.access_key.clone());
+                let request_id = context.operation_id.to_string();
+                let principal = SseKmsPrincipal::for_managed_maintenance(
+                    &credential,
+                    identity_conditions(&fixture.app, &credential).unwrap(),
+                    &request_id,
+                    authorizer.clone(),
+                    Arc::new(runtime.begin_operation(context).await),
+                );
+                for action in [KmsAction::DecryptAction, KmsAction::GenerateDataKeyAction] {
+                    assert_eq!(
+                        authorizer.is_allowed(&principal, action, "index-key").await.unwrap(),
+                        allowed_key.is_some()
+                    );
+                    assert!(!authorizer.is_allowed(&principal, action, "other-key").await.unwrap());
+                    assert!(!authorizer.is_allowed(&principal, action, "").await.unwrap());
+                }
+                assert!(
+                    !authorizer
+                        .is_allowed(&principal, KmsAction::DescribeKeyAction, "index-key")
+                        .await
+                        .unwrap()
+                );
+            }
+        });
+    }
+
+    #[test]
     fn maintenance_identity_requires_current_ordinary_account_generation() {
         let current = regular_identity();
         assert!(validate_identity("maintenance-user", true, &current).is_ok());
@@ -732,5 +834,20 @@ mod tests {
         let mut disabled = regular_identity();
         disabled.credentials.status = "off".into();
         assert!(validate_identity("maintenance-user", true, &disabled).is_err());
+
+        let mut spoofed = regular_identity();
+        spoofed.credentials.access_key = SYSTEM_MAINTENANCE_ACCOUNT.into();
+        assert!(validate_identity(SYSTEM_MAINTENANCE_ACCOUNT, true, &spoofed).is_err());
+
+        let system_ref = system_maintenance_identity_ref();
+        assert!(is_system_maintenance_identity(&system_ref));
+        assert_eq!(system_ref.account(), "sys:vector-maintenance");
+        assert_ne!(system_ref.user_generation(), &[0; 16]);
+        let persisted = crate::table_catalog::VectorMaintenanceExecutionIdentityV1::try_new(
+            system_ref.account().into(),
+            *system_ref.user_generation(),
+        )
+        .expect("persisted system execution identity must validate");
+        assert_eq!(persisted.account(), SYSTEM_MAINTENANCE_ACCOUNT);
     }
 }

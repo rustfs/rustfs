@@ -422,7 +422,7 @@ impl DefaultObjectUsecase {
             &mt2,
             "".to_string(),
             opts.delete_marker_replication_status(),
-            opts.clone(),
+            opts.replication_request,
         )
         .await;
         if dsc.replicate_any() {
@@ -557,7 +557,7 @@ impl DefaultObjectUsecase {
                     WriteEncryption::multipart(managed_material.key_bytes, managed_material.base_nonce, part_number)
                 }
             };
-            write_plan = write_plan.with_encryption(managed_write);
+            write_plan = write_plan.with_encryption(managed_write.for_sse_type(managed_material.sse_type));
         }
 
         reader = write_plan.apply(reader, actual_size).map_err(ApiError::from)?;
@@ -684,7 +684,7 @@ impl DefaultObjectUsecase {
             &completion_source_metadata,
             "".to_string(),
             opts.delete_marker_replication_status(),
-            opts.clone(),
+            opts.replication_request,
         )
         .await;
         let mut completion_replication_metadata = HashMap::new();
@@ -1040,7 +1040,7 @@ mod tests {
             &stored.user_defined,
             "replicate=yes".to_string(),
             stored.replication_status.clone(),
-            ObjectOptions::default(),
+            false,
         )
         .await;
         assert!(

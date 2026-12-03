@@ -15,9 +15,10 @@
 use crate::storage_api::error::contract::{StorageErrorCode, range::HTTPRangeError};
 use crate::storage_api::error::{PoolMetadataError, QuotaError, StorageError, unreadable_config_refusal};
 use http::StatusCode;
+use rustfs_io_metrics::internode_metrics::{INTERNODE_OPERATION_PUT_FILE_CAPABILITY, INTERNODE_OPERATION_PUT_FILE_STREAM};
 use rustfs_kms::KmsUnavailableError;
 use rustfs_lock::LockError;
-use rustfs_s3_types::S3ErrorCode;
+use rustfs_s3_types::{S3ErrorCode, error_source_ref, shared_error_source};
 use rustfs_sse::{SseError, data_plane_kms_error};
 
 const CONTENT_SHA256_MISMATCH_CODE: &str = "XAmzContentSHA256Mismatch";
@@ -292,7 +293,7 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_deref().map(|source| source as _)
+        self.source.as_deref().map(|source| error_source_ref(source) as _)
     }
 }
 
@@ -567,6 +568,7 @@ fn body_read_error_code(err: &(dyn std::error::Error + 'static)) -> Option<S3Err
     let mut body_size_exceeded = false;
     let mut incomplete_body = false;
     let mut rpc_unavailable = false;
+    let mut inside_internode_http_error = false;
     let digest = error_chain_find(err, |error| {
         if error.is::<rustfs_rio::Sha256Mismatch>() {
             return Some(S3ErrorCode::Custom(CONTENT_SHA256_MISMATCH_CODE.into()));
@@ -583,11 +585,16 @@ fn body_read_error_code(err: &(dyn std::error::Error + 'static)) -> Option<S3Err
                         .get(RPC_ADMISSION_METADATA_KEY)
                         .is_some_and(|value| value.as_encoded_bytes() == RPC_REPLAY_ADMISSION_METADATA_VALUE.as_bytes()))
         });
+        if let Some(internode_error) = error.downcast_ref::<rustfs_rio::InternodeHttpError>() {
+            inside_internode_http_error = true;
+            rpc_unavailable |= is_unavailable_internode_http_error(internode_error);
+        }
         upload_limit_exceeded |= error.is::<UploadLimitExceeded>();
         server_source_failed |= error.is::<ServerSideSourceReadError>();
         client_body_timed_out |= error.is::<ClientBodyReadTimeout>();
         body_size_exceeded |= error.is::<rustfs_s3_types::BodyTooLarge>();
-        incomplete_body |= error.is::<rustfs_rio::IncompleteBody>() || is_hyper_body_eof(error);
+        // A Hyper EOF beneath a peer HTTP failure describes the shard exchange.
+        incomplete_body |= error.is::<rustfs_rio::IncompleteBody>() || (!inside_internode_http_error && is_hyper_body_eof(error));
         None
     });
     digest.or({
@@ -612,7 +619,7 @@ fn body_read_error_code(err: &(dyn std::error::Error + 'static)) -> Option<S3Err
 /// `io::Error::source` skips its custom payload itself. Visit that payload
 /// explicitly at every level, then follow its source exactly once. The bound
 /// also makes cyclic or excessively deep foreign error chains safe.
-fn error_chain_find<T>(
+pub(crate) fn error_chain_find<T>(
     err: &(dyn std::error::Error + 'static),
     mut classify: impl FnMut(&(dyn std::error::Error + 'static)) -> Option<T>,
 ) -> Option<T> {
@@ -646,10 +653,9 @@ fn is_unavailable_internode_http_error(err: &rustfs_rio::InternodeHttpError) -> 
     err.kind().is_retryable()
         || matches!(
             err.kind(),
-            rustfs_rio::InternodeHttpErrorKind::HttpStatus(status)
-                if status.is_server_error() || status.as_u16() == 409
+            rustfs_rio::InternodeHttpErrorKind::HttpStatus(StatusCode::CONFLICT)
+                if err.context().operation() == Some(INTERNODE_OPERATION_PUT_FILE_STREAM)
         )
-        || (err.kind() == rustfs_rio::InternodeHttpErrorKind::Unknown && err.context().operation().is_some())
 }
 
 /// A nested lock timeout retains its retry advice even when an outer lock
@@ -674,7 +680,10 @@ fn service_unavailable_cause(source: &(dyn std::error::Error + 'static)) -> Opti
                 if cause.is_none()
                     && let Some(internode_err) = error.downcast_ref::<rustfs_rio::InternodeHttpError>()
                     && is_unavailable_internode_http_error(internode_err)
-                    && matches!(internode_err.context().operation(), Some("put_file_stream" | "put_file_capability"))
+                    && matches!(
+                        internode_err.context().operation(),
+                        Some(INTERNODE_OPERATION_PUT_FILE_STREAM | INTERNODE_OPERATION_PUT_FILE_CAPABILITY)
+                    )
                 {
                     cause = Some("storage_write_quorum");
                 }
@@ -689,7 +698,7 @@ impl From<ApiError> for rustfs_s3_types::S3Error {
     fn from(err: ApiError) -> Self {
         let status = custom_error_status(&err.code);
         let cause = if err.code == S3ErrorCode::ServiceUnavailable {
-            err.source.as_deref().and_then(|source| service_unavailable_cause(source))
+            std::error::Error::source(&err).and_then(service_unavailable_cause)
         } else {
             None
         };
@@ -714,10 +723,7 @@ impl From<ApiError> for rustfs_s3_types::S3Error {
     }
 }
 
-/// Fine-grained, bounded classification for every HTTP 503 response (`ServiceUnavailable`,
-/// `SlowDown`, `SlowDownRead`, `Busy`), emitted via `x-rustfs-503-subcause` at the outer
-/// gateway stack edge and counted under `rustfs_s3_503_responses_total` without expanding
-/// `rustfs-gateway`'s closed inner `x-rustfs-error-cause` set.
+/// Classify a gateway refusal while its typed source is still available.
 pub(crate) fn classify_s3_503_subcause(
     code: &S3ErrorCode,
     message: Option<&str>,
@@ -735,9 +741,6 @@ pub(crate) fn classify_s3_503_subcause(
         }
     }
 
-    if matches!(code, S3ErrorCode::Custom(name) if &**name == SLOW_DOWN_READ_CODE) {
-        return "storage_read_quorum";
-    }
     if code == &S3ErrorCode::Busy {
         return "s3_select_busy";
     }
@@ -748,21 +751,22 @@ pub(crate) fn classify_s3_503_subcause(
         return sub;
     }
 
+    if matches!(code, S3ErrorCode::Custom(name) if &**name == SLOW_DOWN_READ_CODE) {
+        return "storage_read_unavailable";
+    }
+
     let msg = message.unwrap_or_default();
     if code == &S3ErrorCode::SlowDown {
-        if msg.contains("write concurrency limit reached") || msg.contains("foreground write concurrency") {
+        if msg.starts_with("foreground write concurrency limit reached") {
             return "foreground_write_admission";
         }
-        if msg.contains("disk read concurrency limit reached") {
+        if msg.starts_with("disk read concurrency limit reached") {
             return "disk_read_permit_exhausted";
         }
-        if msg.contains("Table listing exceeded") {
+        if msg.starts_with("Table listing exceeded the protected scan limit") {
             return "table_list_scan_limit";
         }
-        if msg.contains("cold-fill") || msg.contains("cache") {
-            return "object_cache_cold_fill_rejected";
-        }
-        if headers.and_then(|h| h.get(http::header::RETRY_AFTER)).is_some() {
+        if msg.ends_with(" queue is full; retry later") || msg.ends_with(" queue wait timed out; retry later") {
             return "bucket_operation_admission";
         }
         if msg.contains("Resource requested is unreadable") {
@@ -771,7 +775,7 @@ pub(crate) fn classify_s3_503_subcause(
         return "slowdown_other";
     }
 
-    if msg.contains("quota") || msg.contains("Quota") {
+    if msg == "Bucket quota check temporarily unavailable, please retry" {
         return "quota_usage_unavailable";
     }
     if msg.contains("server context is not ready") || msg.contains("iam unavailable") {
@@ -787,9 +791,6 @@ fn classify_503_source_chain(source: &(dyn std::error::Error + 'static)) -> Opti
             .map(|err| err.subcause())
     }) {
         return Some(admission_subcause);
-    }
-    if let Some(lock_or_write_cause) = service_unavailable_cause(source) {
-        return Some(lock_or_write_cause);
     }
     error_chain_find(source, |error| {
         if let Some(status) = error.downcast_ref::<tonic::Status>() {
@@ -828,6 +829,7 @@ fn classify_503_source_chain(source: &(dyn std::error::Error + 'static)) -> Opti
             }
             return match storage_err {
                 StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(_, _) => Some("storage_read_quorum"),
+                StorageError::PartMissingOrCorrupt => Some("storage_part_unavailable"),
                 StorageError::ErasureWriteQuorum | StorageError::InsufficientWriteQuorum(_, _) => Some("storage_write_quorum"),
                 StorageError::DiskFull | StorageError::StorageFull => Some("disk_full"),
                 StorageError::TooManyOpenFiles => Some("too_many_open_files"),
@@ -1088,72 +1090,41 @@ impl From<SseError> for ApiError {
     }
 }
 
-impl From<StorageError> for ApiError {
-    fn from(err: StorageError) -> Self {
-        record_s3_lock_failure(&err);
+impl ApiError {
+    fn storage_error_response(err: &StorageError) -> (S3ErrorCode, String) {
+        record_s3_lock_failure(err);
+        let standard = |code| {
+            let message = ApiError::error_code_to_message(&code);
+            (code, message)
+        };
         if err.pool_metadata_failure().is_some() {
-            return ApiError {
-                code: S3ErrorCode::ServiceUnavailable,
-                message: ApiError::error_code_to_message(&S3ErrorCode::ServiceUnavailable),
-                source: Some(Box::new(err)),
-            };
+            return standard(S3ErrorCode::ServiceUnavailable);
         }
         // A stored bucket config that cannot be parsed stays refused until an
         // operator repairs it, so it is a recoverable 503 that names what to
         // repair rather than a generic 500 (rustfs/backlog#1734).
-        if let Some(message) = unreadable_config_refusal(&err).map(ToString::to_string) {
-            return ApiError {
-                code: S3ErrorCode::ServiceUnavailable,
-                message,
-                source: Some(Box::new(err)),
-            };
+        if let Some(message) = unreadable_config_refusal(err).map(ToString::to_string) {
+            return (S3ErrorCode::ServiceUnavailable, message);
         }
-        if let StorageError::Io(ref io_err) = err
+        if let StorageError::Io(io_err) = err
             && let Some(inner) = io_err.get_ref()
         {
             if let Some(code) = body_read_error_code(inner) {
-                return ApiError {
-                    message: ApiError::error_code_to_message(&code),
-                    code,
-                    source: Some(Box::new(err)),
-                };
+                return standard(code);
             }
 
             if inner.downcast_ref::<KmsUnavailableError>().is_some() {
-                return ApiError {
-                    code: S3ErrorCode::ServiceUnavailable,
-                    message: ApiError::error_code_to_message(&S3ErrorCode::ServiceUnavailable),
-                    source: Some(Box::new(err)),
-                };
+                return standard(S3ErrorCode::ServiceUnavailable);
             }
 
             if let Some(kms_error) = inner.downcast_ref::<rustfs_kms::KmsError>()
                 && let Some((code, message)) = data_plane_kms_error(kms_error)
             {
-                return ApiError {
-                    code,
-                    message,
-                    source: Some(Box::new(err)),
-                };
-            }
-
-            if error_chain_find(inner, |cause| {
-                cause
-                    .downcast_ref::<rustfs_rio::InternodeHttpError>()
-                    .filter(|err| is_unavailable_internode_http_error(err))
-                    .map(|_| ())
-            })
-            .is_some()
-            {
-                return ApiError {
-                    code: S3ErrorCode::ServiceUnavailable,
-                    message: ApiError::error_code_to_message(&S3ErrorCode::ServiceUnavailable),
-                    source: Some(Box::new(err)),
-                };
+                return (code, message);
             }
         }
 
-        let code = match &err {
+        let code = match err {
             StorageError::NotImplemented => S3ErrorCode::NotImplemented,
             StorageError::InvalidArgument(_, _, _) => S3ErrorCode::InvalidArgument,
             StorageError::MethodNotAllowed => S3ErrorCode::MethodNotAllowed,
@@ -1210,17 +1181,17 @@ impl From<StorageError> for ApiError {
             _ => S3ErrorCode::InternalError,
         };
 
-        let message = if matches!(&err, StorageError::QuotaExceeded { .. }) {
+        let message = if matches!(err, StorageError::QuotaExceeded { .. }) {
             err.to_string()
-        } else if matches!(&err, StorageError::UnsupportedDisk) {
+        } else if matches!(err, StorageError::UnsupportedDisk) {
             UNSUPPORTED_PARTICIPANT_MESSAGE.to_string()
-        } else if matches!(&err, StorageError::MaxVersionsExceeded)
-            || (code == S3ErrorCode::InternalError && matches!(&err, StorageError::Io(_)))
+        } else if matches!(err, StorageError::MaxVersionsExceeded)
+            || (code == S3ErrorCode::InternalError && matches!(err, StorageError::Io(_)))
         {
             ApiError::error_code_to_message(&code)
         } else if code == S3ErrorCode::InternalError {
             err.to_string()
-        } else if let StorageError::InvalidArgument(_, _, reason) = &err
+        } else if let StorageError::InvalidArgument(_, _, reason) = err
             && !reason.is_empty()
         {
             // Argument-validation rejections carry a client-actionable reason
@@ -1230,10 +1201,28 @@ impl From<StorageError> for ApiError {
         } else {
             ApiError::error_code_to_message(&code)
         };
-        ApiError {
+        (code, message)
+    }
+}
+
+impl From<StorageError> for ApiError {
+    fn from(err: StorageError) -> Self {
+        let (code, message) = Self::storage_error_response(&err);
+        Self {
             code,
             message,
             source: Some(Box::new(err)),
+        }
+    }
+}
+
+impl From<std::sync::Arc<StorageError>> for ApiError {
+    fn from(err: std::sync::Arc<StorageError>) -> Self {
+        let (code, message) = Self::storage_error_response(&err);
+        Self {
+            code,
+            message,
+            source: Some(shared_error_source(err)),
         }
     }
 }
@@ -2514,6 +2503,24 @@ mod tests {
     }
 
     #[test]
+    fn shared_bucket_validation_error_preserves_s3_response_and_original_source() {
+        let shared = std::sync::Arc::new(StorageError::other(KmsUnavailableError));
+        let assert_original = |source: &(dyn std::error::Error + 'static)| {
+            let storage = source.downcast_ref::<StorageError>().expect("direct storage cause");
+            assert!(std::ptr::eq(storage, shared.as_ref()));
+        };
+        let responses = [ApiError::from(shared.clone()), ApiError::from(shared.clone())];
+        for response in responses {
+            assert_eq!(response.code, S3ErrorCode::ServiceUnavailable);
+            assert_eq!(response.message, ApiError::error_code_to_message(&response.code));
+            assert_original(std::error::Error::source(&response).unwrap());
+            let s3 = OwnedS3Error::from(response);
+            assert_original(s3.source().unwrap());
+            assert_original(std::error::Error::source(&s3).unwrap());
+        }
+    }
+
+    #[test]
     fn test_kms_service_unavailable_maps_to_retryable_error() {
         let api_error = ApiError::from(StorageError::other(KmsUnavailableError));
 
@@ -2951,9 +2958,8 @@ mod tests {
         for kind in [
             ConnectionReset,
             BodyStreamAborted,
-            Unknown,
+            HttpStatus(http::StatusCode::CONFLICT),
             HttpStatus(http::StatusCode::SERVICE_UNAVAILABLE),
-            HttpStatus(http::StatusCode::INTERNAL_SERVER_ERROR),
         ] {
             let errors = [
                 Some(DiskError::from(rustfs_rio::new_test_internode_http_io_error(kind))),
@@ -2973,10 +2979,17 @@ mod tests {
             assert_eq!(response.status_code(), Some(http::StatusCode::SERVICE_UNAVAILABLE));
         }
 
-        let bad_req = DiskError::from(rustfs_rio::new_test_internode_http_io_error(HttpStatus(http::StatusCode::BAD_REQUEST)));
-        let errors = [Some(bad_req.clone()), Some(bad_req.clone()), Some(bad_req), None];
-        let reduced = reduce_write_quorum_errs(&errors, OBJECT_OP_IGNORED_ERRS, 3).unwrap();
-        assert_eq!(ApiError::from(StorageError::from(reduced)).code, S3ErrorCode::InternalError);
+        for kind in [
+            Unknown,
+            HttpStatus(http::StatusCode::BAD_REQUEST),
+            HttpStatus(http::StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let err = DiskError::from(rustfs_rio::new_test_internode_http_io_error(kind));
+            let errors = [Some(err.clone()), Some(err.clone()), Some(err), None];
+            let reduced = reduce_write_quorum_errs(&errors, OBJECT_OP_IGNORED_ERRS, 3)
+                .expect("the peer failure must survive quorum reduction");
+            assert_eq!(ApiError::from(StorageError::from(reduced)).code, S3ErrorCode::InternalError, "{kind:?}");
+        }
     }
 
     #[test]

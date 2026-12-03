@@ -23,6 +23,10 @@ pub(crate) enum VectorDistanceMetric {
     Euclidean,
 }
 
+pub(crate) const MAX_TOTAL_METADATA_BYTES: usize = 102_400;
+pub(crate) const MAX_FILTERABLE_METADATA_BYTES: usize = 40_960;
+pub(crate) const MAX_FILTERABLE_STRING_BYTES: usize = 2_048;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub(crate) enum VectorInputError {
     #[error("vector dimension {dimension} exceeds 4096")]
@@ -35,10 +39,16 @@ pub(crate) enum VectorInputError {
     ZeroCosineVector,
     #[error("vector metadata contains {count} keys; at most 50 are supported")]
     TooManyMetadataKeys { count: usize },
-    #[error("vector metadata size {size_bytes} exceeds 40960 bytes")]
+    #[error("vector metadata key length must be between 1 and 63 characters")]
+    InvalidMetadataKeyLength,
+    #[error("vector metadata size {size_bytes} exceeds 102400 bytes")]
     MetadataTooLarge { size_bytes: usize },
-    #[error("vector filterable metadata size {size_bytes} exceeds 2048 bytes")]
+    #[error("vector filterable metadata size {size_bytes} exceeds 40960 bytes")]
     FilterableMetadataTooLarge { size_bytes: usize },
+    #[error("filterable metadata key '{key}' string value size {size_bytes} exceeds 2048 bytes")]
+    FilterableMetadataStringTooLarge { key: String, size_bytes: usize },
+    #[error("filterable metadata key '{key}' must be a string, finite number, boolean, or flat list of primitives")]
+    InvalidFilterableMetadataValue { key: String },
     #[error("non-filterable metadata keys must contain between 1 and 10 entries")]
     InvalidNonFilterableKeyCount,
     #[error("non-filterable metadata key length must be between 1 and 63 characters")]
@@ -71,9 +81,53 @@ pub(crate) fn validate_vector(data: &[f32], dimension: NonZeroU32, metric: Vecto
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn validate_metadata_key_count(metadata: &Map<String, Value>) -> Result<(), VectorInputError> {
     if metadata.len() > 50 {
         return Err(VectorInputError::TooManyMetadataKeys { count: metadata.len() });
+    }
+    Ok(())
+}
+
+fn validate_filterable_scalar(key: &str, value: &Value) -> Result<(), VectorInputError> {
+    match value {
+        Value::String(text) => {
+            if text.len() > MAX_FILTERABLE_STRING_BYTES {
+                return Err(VectorInputError::FilterableMetadataStringTooLarge {
+                    key: key.to_owned(),
+                    size_bytes: text.len(),
+                });
+            }
+            Ok(())
+        }
+        Value::Number(number) if number.as_f64().is_some_and(f64::is_finite) => Ok(()),
+        Value::Bool(_) => Ok(()),
+        _ => Err(VectorInputError::InvalidFilterableMetadataValue { key: key.to_owned() }),
+    }
+}
+
+pub(crate) fn validate_metadata_entries(
+    metadata: &Map<String, Value>,
+    non_filterable_keys: &BTreeSet<String>,
+) -> Result<(), VectorInputError> {
+    if metadata.len() > 50 {
+        return Err(VectorInputError::TooManyMetadataKeys { count: metadata.len() });
+    }
+    for (key, value) in metadata {
+        if !(1..=63).contains(&key.chars().count()) {
+            return Err(VectorInputError::InvalidMetadataKeyLength);
+        }
+        if non_filterable_keys.contains(key) {
+            continue;
+        }
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    validate_filterable_scalar(key, item)?;
+                }
+            }
+            scalar => validate_filterable_scalar(key, scalar)?,
+        }
     }
     Ok(())
 }
@@ -153,5 +207,40 @@ mod tests {
         assert_eq!(serde_json::to_string(&VectorDistanceMetric::Cosine).unwrap(), "\"cosine\"");
         assert_eq!(serde_json::to_string(&VectorDistanceMetric::Euclidean).unwrap(), "\"euclidean\"");
         assert!(serde_json::from_str::<VectorDistanceMetric>("\"unknown\"").is_err());
+    }
+
+    #[test]
+    fn metadata_entries_enforce_key_lengths_and_filterable_value_contracts() {
+        let non_filterable = BTreeSet::from(["private".to_string()]);
+        let max_char_key = "é".repeat(63);
+        let mut valid = json!({
+            "s": "x".repeat(MAX_FILTERABLE_STRING_BYTES),
+            "n": -42.5,
+            "b": false,
+            "arr": ["ok", 1, true, "y".repeat(MAX_FILTERABLE_STRING_BYTES)],
+            "private": {"nested": [null, {"deep": "x".repeat(4096)}]},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        valid.insert(max_char_key, json!("max-char-key"));
+        assert!(validate_metadata_entries(&valid, &non_filterable).is_ok());
+
+        for invalid in [
+            json!({"": "empty-key"}),
+            json!({("x".repeat(64)): "too-long-key"}),
+            json!({"s": "x".repeat(MAX_FILTERABLE_STRING_BYTES + 1)}),
+            json!({"arr": ["x".repeat(MAX_FILTERABLE_STRING_BYTES + 1)]}),
+            json!({"null_field": null}),
+            json!({"nested_obj": {"a": 1}}),
+            json!({"nested_arr": [[1]]}),
+            json!({"arr_with_null": ["ok", null]}),
+            json!({"arr_with_obj": [{"a": 1}]}),
+        ] {
+            assert!(
+                validate_metadata_entries(invalid.as_object().unwrap(), &non_filterable).is_err(),
+                "expected rejection for {invalid}"
+            );
+        }
     }
 }

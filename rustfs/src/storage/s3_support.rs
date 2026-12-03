@@ -19,7 +19,6 @@ use crate::error::ApiError;
 use crate::server::cors;
 use crate::storage::storage_api::ecstore_bucket::metadata_sys::{self, ObjectLockConfigState};
 use crate::storage::storage_api::ecstore_bucket::object_lock::types::{LegalHoldStatus, RetentionMode};
-use crate::storage::storage_api::s3_support_consumer::contract::bucket::{BucketOperations, BucketOptions};
 use crate::storage::storage_api::s3_support_consumer::contract::multipart::MAX_MULTIPART_PART_NUMBER;
 use http::header::{IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_UNMODIFIED_SINCE};
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -38,8 +37,7 @@ use rustfs_utils::http::{
 };
 use serde_urlencoded::from_bytes;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use time::{format_description::FormatItem, macros::format_description};
@@ -887,49 +885,7 @@ where
     Ok(())
 }
 
-/// Bucket validation cache to avoid repeated stat_volume() calls on every GET.
-///
-/// Backend: `RwLock<HashMap>`. A parallel opt-in starshard backend
-/// (`RUSTFS_BUCKET_CACHE_STARSHARD`) used to double-write every operation
-/// here; no deployment ever set the variable and the branch was removed in
-/// backlog#1832.
-///
-/// Entries expire after `BUCKET_VALIDATION_TTL` (checked on read).
-/// Write operations (delete/make bucket) invalidate the cache explicitly.
-const BUCKET_VALIDATION_TTL: Duration = Duration::from_secs(5);
-
-static BUCKET_CACHE_SMALL: OnceLock<RwLock<HashMap<String, Instant>>> = OnceLock::new();
-
-fn small_cache() -> &'static RwLock<HashMap<String, Instant>> {
-    BUCKET_CACHE_SMALL.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-/// Get a value from the cache.
-fn cache_get(bucket: &str) -> Option<Instant> {
-    small_cache().read().ok()?.get(bucket).copied()
-}
-
-/// Insert a value into the cache.
-fn cache_insert(bucket: String, ts: Instant) {
-    if let Ok(mut map) = small_cache().write() {
-        map.insert(bucket, ts);
-    }
-}
-
-/// Remove a value from the cache.
-fn cache_remove(bucket: &str) {
-    if let Ok(mut map) = small_cache().write() {
-        map.remove(bucket);
-    }
-}
-/// Invalidate the validation cache for a specific bucket.
-pub fn invalidate_bucket_validation_cache(bucket: &str) {
-    cache_remove(bucket);
-}
-/// Helper function to get store and validate bucket exists.
-///
-/// Uses adaptive cache with 5s TTL to avoid repeated stat_volume() calls.
-/// Returns store directly on cache hit without calling get_bucket_info().
+/// Resolve the current store and validate the bucket on that store generation.
 pub(crate) async fn get_validated_store(bucket: &str) -> S3Result<Arc<super::ECStore>> {
     let Some(store) = runtime_sources::current_object_store_handle() else {
         return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
@@ -940,27 +896,8 @@ pub(crate) async fn get_validated_store(bucket: &str) -> S3Result<Arc<super::ECS
     Ok(store)
 }
 
-/// Validate that `bucket` exists on `store`, using the same adaptive 5s-TTL
-/// positive cache as [`get_validated_store`]. Handlers that resolve their
-/// store through the request-bound server context (backlog#1052 S6) use this
-/// to keep bucket validation on that store instead of the process-global one.
 pub(crate) async fn validate_bucket_exists(store: &super::ECStore, bucket: &str) -> S3Result<()> {
-    // Check cache — TTL is checked manually.
-    if let Some(inserted_at) = cache_get(bucket)
-        && inserted_at.elapsed() < BUCKET_VALIDATION_TTL
-    {
-        return Ok(()); // Cache hit, skip validation
-    }
-
-    // Cache miss or expired, perform validation
-    store
-        .get_bucket_info(bucket, &BucketOptions::default())
-        .await
-        .map_err(ApiError::from)?;
-
-    // Update cache
-    cache_insert(bucket.to_string(), Instant::now());
-
+    store.validate_bucket_exists(bucket).await.map_err(ApiError::from)?;
     Ok(())
 }
 

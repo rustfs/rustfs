@@ -446,52 +446,73 @@ impl DefaultMultipartUsecase {
             ))
         };
 
-        let mut locked = Box::pin(prepare_locked_copy()).await?;
-        let _copy_admission = match self
-            .concurrency_manager()
-            .reconcile_multipart_part_copy_in_lock(prelock_copy_admission, locked.8)
-        {
-            CopyInLockReconcile::Disabled => None,
-            CopyInLockReconcile::Admitted(permit) => {
-                counter!("rustfs.upload_part_copy.foreground_admission.total", "result" => "admitted").increment(1);
-                Some(permit)
-            }
-            CopyInLockReconcile::Rejected(reason) => {
-                return Err(reject_copy_admission(reason));
-            }
-            CopyInLockReconcile::UpgradePreLock { remaining_wait } => {
-                let required_length = locked.8;
-                // Release source namespace and bucket lifecycle locks before waiting for full permit weight.
-                drop(locked);
-                let upgraded = self
-                    .concurrency_manager()
-                    .admit_multipart_part_copy_with_wait(required_length, remaining_wait)
-                    .await
-                    .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "foreground write admission closed"))?;
-                let upgraded_permit = match upgraded {
-                    ForegroundWriteAdmission::Disabled => None,
-                    ForegroundWriteAdmission::Admitted(permit) => Some(permit),
-                    ForegroundWriteAdmission::Rejected(reason) => {
-                        return Err(reject_copy_admission(reason));
-                    }
-                };
-                // Re-acquire locks in canonical order and re-verify source version, range, and conditions.
-                locked = Box::pin(prepare_locked_copy()).await?;
-                match upgraded_permit {
-                    Some(permit) => match self.concurrency_manager().finalize_upgraded_multipart_part_copy_in_lock(
-                        permit,
-                        required_length,
-                        locked.8,
-                    ) {
-                        Ok(Some(final_permit)) => {
-                            counter!("rustfs.upload_part_copy.foreground_admission.total", "result" => "admitted").increment(1);
-                            Some(final_permit)
-                        }
-                        Ok(None) => None,
-                        Err(reason) => return Err(reject_copy_admission(reason)),
-                    },
-                    None => None,
+        let start_copy_stage =
+            || rustfs_io_metrics::record_foreground_write_admitted(rustfs_io_metrics::ForegroundWriteOp::UploadPartCopy);
+        let copy_stage_guard = matches!(
+            prelock_copy_admission,
+            CopyPrelockAdmission::Admitted { .. } | CopyPrelockAdmission::Disabled
+        )
+        .then(start_copy_stage);
+        let prepared = async {
+            let mut locked = Box::pin(prepare_locked_copy()).await?;
+            let copy_admission = match self
+                .concurrency_manager()
+                .reconcile_multipart_part_copy_in_lock(prelock_copy_admission, locked.8)
+            {
+                CopyInLockReconcile::Disabled => None,
+                CopyInLockReconcile::Admitted(permit) => {
+                    counter!("rustfs.upload_part_copy.foreground_admission.total", "result" => "admitted").increment(1);
+                    Some(permit)
                 }
+                CopyInLockReconcile::Rejected(reason) => {
+                    return Err(reject_copy_admission(reason));
+                }
+                CopyInLockReconcile::UpgradePreLock { remaining_wait } => {
+                    let required_length = locked.8;
+                    // Release source namespace and bucket lifecycle locks before waiting for full permit weight.
+                    drop(locked);
+                    let upgraded = self
+                        .concurrency_manager()
+                        .admit_multipart_part_copy_with_wait(required_length, remaining_wait)
+                        .await
+                        .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "foreground write admission closed"))?;
+                    let upgraded_permit = match upgraded {
+                        ForegroundWriteAdmission::Disabled => None,
+                        ForegroundWriteAdmission::Admitted(permit) => Some(permit),
+                        ForegroundWriteAdmission::Rejected(reason) => {
+                            return Err(reject_copy_admission(reason));
+                        }
+                    };
+                    // Re-acquire locks in canonical order and re-verify source version, range, and conditions.
+                    locked = Box::pin(prepare_locked_copy()).await?;
+                    match upgraded_permit {
+                        Some(permit) => match self.concurrency_manager().finalize_upgraded_multipart_part_copy_in_lock(
+                            permit,
+                            required_length,
+                            locked.8,
+                        ) {
+                            Ok(Some(final_permit)) => {
+                                counter!("rustfs.upload_part_copy.foreground_admission.total", "result" => "admitted")
+                                    .increment(1);
+                                Some(final_permit)
+                            }
+                            Ok(None) => None,
+                            Err(reason) => return Err(reject_copy_admission(reason)),
+                        },
+                        None => None,
+                    }
+                }
+            };
+            Ok((locked, copy_admission))
+        }
+        .await;
+        let (locked, _copy_admission) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if let Some(guard) = copy_stage_guard {
+                    guard.fail(crate::error::classify_post_admission_write_failure(&error));
+                }
+                return Err(error);
             }
         };
 
@@ -507,8 +528,7 @@ impl DefaultMultipartUsecase {
             _admission_length,
         ) = locked;
 
-        let copy_stage_guard =
-            rustfs_io_metrics::record_foreground_write_admitted(rustfs_io_metrics::ForegroundWriteOp::UploadPartCopy);
+        let copy_stage_guard = copy_stage_guard.unwrap_or_else(start_copy_stage);
         let actual_size = length;
         let post_admission_result: S3Result<UploadPartCopyWriteOutput> = async {
             let (src_reader, _source_cancellation) =
@@ -580,7 +600,7 @@ impl DefaultMultipartUsecase {
                         WriteEncryption::multipart(managed_material.key_bytes, managed_material.base_nonce, part_id)
                     }
                 };
-                write_plan = write_plan.with_encryption(managed_write);
+                write_plan = write_plan.with_encryption(managed_write.for_sse_type(managed_material.sse_type));
                 (Some(server_side_encryption), ssekms_key_id)
             } else {
                 (None, None)

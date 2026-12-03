@@ -217,7 +217,7 @@ pub struct HealOpts {
     pub scan_mode: HealScanMode,
     #[serde(rename = "updateParity")]
     pub update_parity: bool,
-    #[serde(rename = "nolock")]
+    #[serde(rename = "nolock", default)]
     pub no_lock: bool,
     #[serde(rename = "readRepair", default)]
     pub read_repair: bool,
@@ -803,6 +803,29 @@ mod tests {
         .expect("old heal options without readRepair should decode");
 
         assert!(!opts.read_repair);
+    }
+
+    #[test]
+    fn heal_opts_defaults_missing_nolock_to_locked_heal() {
+        let mut body = serde_json::json!({
+            "recursive": true,
+            "dryRun": false,
+            "remove": false,
+            "recreate": false,
+            "scanMode": "deep",
+            "updateParity": false
+        });
+        let opts: HealOpts = serde_json::from_value(body.clone()).expect("older heal clients may omit nolock");
+        assert!(!opts.no_lock);
+        assert!(opts.recursive);
+        assert_eq!(opts.scan_mode, HealScanMode::Deep);
+
+        body["nolock"] = serde_json::json!(true);
+        let explicit: HealOpts = serde_json::from_value(body.clone()).expect("an explicit boolean should decode");
+        assert!(explicit.no_lock);
+
+        body["nolock"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<HealOpts>(body).is_err());
     }
 
     #[test]

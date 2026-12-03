@@ -962,6 +962,7 @@ where
                 Err(err) => match err {
                     TargetError::NotConnected
                     | TargetError::Timeout(_)
+                    | TargetError::RetryableWebhookStatus(_)
                     | TargetError::JetStreamPublish { retryable: true, .. } => {
                         retry_count += 1;
                         last_retryable_detail = err.to_string();
@@ -1541,7 +1542,7 @@ mod tests {
             }
             async fn send_raw_from_store(&self, _key: Key, _body: Vec<u8>, _meta: QueuedPayloadMeta) -> Result<(), TargetError> {
                 self.raw_sends.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                self.error.as_deref().map_or(Ok(()), |error| Err(clone_error(error)))
             }
             async fn send_from_store(&self, key: Key) -> Result<(), TargetError> {
                 self.send_calls.fetch_add(1, Ordering::SeqCst);
@@ -1683,6 +1684,7 @@ mod tests {
             match error {
                 TargetError::NotConnected => TargetError::NotConnected,
                 TargetError::Timeout(value) => TargetError::Timeout(value.clone()),
+                TargetError::RetryableWebhookStatus(status) => TargetError::RetryableWebhookStatus(*status),
                 TargetError::Dropped(value) => TargetError::Dropped(value.clone()),
                 TargetError::Storage(value) => TargetError::Storage(value.clone()),
                 TargetError::JetStreamPublish { retryable, detail } => TargetError::JetStreamPublish {
@@ -2230,6 +2232,38 @@ mod tests {
             assert!(!dir.join("failed").exists(), "no failed-store write occurs for a connect failure");
 
             let _ = store.delete();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn webhook_http_outage_keeps_queued_event_until_delivery_recovers() {
+            let dir = tempfile::tempdir().expect("queue directory");
+            let mut store = QueueStore::<QueuedPayload>::new_with_compression(dir.path(), 64, ".test", false);
+            store.open().expect("open webhook queue");
+            let key = seed_entry(&store, "webhook-event");
+            let mut failing = ProgrammedTarget::new(
+                Some(TargetError::RetryableWebhookStatus(reqwest::StatusCode::SERVICE_UNAVAILABLE)),
+                store.clone(),
+            );
+            failing.raw_replay = true;
+            let tally = Arc::new(ReplayTally::default());
+            run_worker_until(&mut store, Arc::new(failing), tally.clone(), |t| {
+                t.retry_exhausted.load(Ordering::SeqCst) != 0
+            })
+            .await;
+
+            assert!(tally.retryable.load(Ordering::SeqCst) > 1);
+            assert_eq!(tally.permanent_failure.load(Ordering::SeqCst), 0);
+            assert_eq!(tally.retry_exhausted.load(Ordering::SeqCst), 1);
+            assert_eq!(store.list(), [key]);
+
+            let mut recovered = ProgrammedTarget::new(None, store.clone());
+            recovered.raw_replay = true;
+            run_worker_until(&mut store, Arc::new(recovered), tally.clone(), |t| {
+                t.delivered.load(Ordering::SeqCst) != 0
+            })
+            .await;
+            assert_eq!(tally.delivered.load(Ordering::SeqCst), 1);
+            assert!(store.is_empty());
         }
 
         /// Spawns the replay worker over a FailingFailedStore and returns the cancel channel and

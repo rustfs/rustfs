@@ -66,6 +66,16 @@ impl NamespaceLockWrapper {
         Self { lock, resource, owner }
     }
 
+    /// Order distributed object PUTs at a common voter before competing for the remaining votes.
+    /// The table publication fence has its own FIFO on every voter.
+    pub fn order_object_writes(&mut self) {
+        if let NamespaceLock::Distributed(lock) = &mut self.lock
+            && !crate::fast_lock::is_publication_fence(&self.resource)
+        {
+            lock.order_object_writes();
+        }
+    }
+
     /// Get lock owner identifier used for acquisition.
     pub fn owner(&self) -> &str {
         &self.owner

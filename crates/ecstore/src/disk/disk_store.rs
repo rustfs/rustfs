@@ -798,7 +798,7 @@ pub struct DiskHealthTracker {
     /// Atomic timestamp of last successful operation
     pub last_success: AtomicI64,
     /// Monotonic count of operations that completed successfully on this handle
-    pub completed_ops: AtomicU64,
+    completed_ops: AtomicU64,
     /// Atomic timestamp of last operation start
     pub last_started: AtomicI64,
     /// Atomic disk status (OK or Faulty)
@@ -1309,11 +1309,15 @@ impl DiskHealthTracker {
     /// Log a successful operation
     pub fn log_success(&self) {
         self.last_success.store(current_unix_nanos(), Ordering::Relaxed);
-        self.completed_ops.fetch_add(1, Ordering::AcqRel);
+        self.completed_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn time_since_success(&self) -> Duration {
+        elapsed_since(self.last_success.load(Ordering::Relaxed), current_unix_nanos())
     }
 
     pub fn completed_ops(&self) -> u64 {
-        self.completed_ops.load(Ordering::Acquire)
+        self.completed_ops.load(Ordering::Relaxed)
     }
 
     pub fn record_capacity_probe(&self, total: u64, used: u64, free: u64) {
@@ -1467,7 +1471,7 @@ impl DiskHealthTracker {
         completed_before: u64,
     ) -> Option<(RuntimeDriveHealthState, RuntimeDriveHealthState)> {
         let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.completed_ops() > completed_before {
+        if self.completed_ops() != completed_before {
             return None;
         }
         Some(self.mark_failure_transition_locked(endpoint, reason))
@@ -1519,7 +1523,6 @@ impl DiskHealthTracker {
         self.consecutive_successes.store(0, Ordering::Release);
         self.offline_since_unix_secs.store(0, Ordering::Release);
         self.waiting.store(0, Ordering::Release);
-        self.completed_ops.store(0, Ordering::Release);
         self.last_success.store(now_nanos, Ordering::Relaxed);
         self.last_started.store(now_nanos, Ordering::Relaxed);
         self.last_transition_unix_secs.store(now_secs, Ordering::Release);
@@ -1605,16 +1608,8 @@ impl DiskHealthTracker {
             return;
         }
         let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !self.is_faulty() {
-            self.log_success();
-        }
-    }
-
-    /// Refresh passive TCP connectivity timestamp only when already `Online`, without counting
-    /// bare socket handshakes as RPC/drive progress or promoting `Suspect` handles.
-    pub fn record_connectivity_liveness(&self) {
         if self.runtime_state() == RuntimeDriveHealthState::Online {
-            self.last_success.store(current_unix_nanos(), Ordering::Relaxed);
+            self.log_success();
         }
     }
 
@@ -1953,7 +1948,7 @@ impl LocalDiskWrapper {
 
     /// Only suppresses idle monitoring; request paths still validate the format on disk.
     pub(crate) async fn can_skip_background_probe(&self) -> bool {
-        if self.runtime_state() != RuntimeDriveHealthState::Online {
+        if self.retired.is_cancelled() || self.runtime_state() != RuntimeDriveHealthState::Online {
             return false;
         }
         let observed = self.disk.format_info.read().await.id;
@@ -2215,10 +2210,7 @@ impl LocalDiskWrapper {
                         continue;
                     }
 
-                    let last_success_nanos = health.last_success.load(Ordering::Relaxed);
-                    let elapsed = elapsed_since(last_success_nanos, current_unix_nanos());
-
-                    if elapsed < SKIP_IF_SUCCESS_BEFORE {
+                    if health.time_since_success() < SKIP_IF_SUCCESS_BEFORE {
                         continue;
                     }
 

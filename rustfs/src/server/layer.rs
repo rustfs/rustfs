@@ -65,6 +65,7 @@ use tracing::{Level, debug, error, info, warn};
 use url::form_urlencoded;
 
 const HTTP_REQUEST_COMPLETED_EVENT: &str = "http_request_completed";
+pub(super) const S3_503_SUBCAUSE_HEADER: http::HeaderName = http::HeaderName::from_static("x-rustfs-503-subcause");
 
 const HTTP_REQUEST_FAILED_EVENT: &str = "http_request_failed";
 
@@ -423,6 +424,32 @@ where
         };
 
         if let Some(metrics) = this.metrics.as_mut() {
+            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                let readiness_pending = response.headers().get(&S3_503_SUBCAUSE_HEADER)
+                    == Some(&HeaderValue::from_static(super::readiness::READINESS_503_SUBCAUSE));
+                let code = match response
+                    .extensions()
+                    .get::<rustfs_gateway::S3Error>()
+                    .and_then(|error| error.code())
+                    .map(|code| code.as_str())
+                {
+                    Some("ServiceUnavailable") => "ServiceUnavailable",
+                    Some("SlowDown") => "SlowDown",
+                    Some("SlowDownRead") => "SlowDownRead",
+                    Some("Busy") => "Busy",
+                    _ if readiness_pending => "ServiceUnavailable",
+                    _ => "Other503",
+                };
+                let subcause = if readiness_pending {
+                    super::readiness::READINESS_503_SUBCAUSE
+                } else {
+                    metrics.subcause_503().unwrap_or("unclassified")
+                };
+                response
+                    .headers_mut()
+                    .insert(S3_503_SUBCAUSE_HEADER, HeaderValue::from_static(subcause));
+                metrics.record_503_response(code, subcause);
+            }
             metrics.response(response.status().as_u16());
         }
         if let Some(request_id) = this.request_id.take() {
@@ -1051,6 +1078,17 @@ where
 
     let response_parts =
         build_health_response_parts(method, probe, readiness_report.as_ref(), "rustfs-endpoint", None, kms_ready);
+    if let Some(probe_label) = match probe {
+        HealthProbe::ClusterWrite => Some("write"),
+        HealthProbe::ClusterRead => Some("read"),
+        HealthProbe::Readiness | HealthProbe::Liveness => None,
+    } {
+        metrics::gauge!("rustfs_cluster_health_ready", "probe" => probe_label).set(if response_parts.status_code.is_success() {
+            1.0
+        } else {
+            0.0
+        });
+    }
     let body = response_parts
         .payload
         .map(|payload| Bytes::from(serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())))
@@ -2114,7 +2152,26 @@ pub(in crate::server) mod tests {
 
     #[tokio::test]
     async fn external_s3_http_outcomes_include_real_readiness_rejections() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
         use rustfs_io_metrics::s3_http_metrics::s3_http_metrics_snapshot;
+        let recorder = DebuggingRecorder::new();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let sts_response = tower::ServiceBuilder::new()
+            .layer(ExternalRequestContextLayer::default())
+            .layer(crate::server::ReadinessGateLayer::new(Arc::new(GlobalReadiness::new())))
+            .service(StatusService::new(StatusCode::OK))
+            .call(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/")
+                    .header(http::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Full::new(Bytes::from_static(b"Action=AssumeRole")))
+                    .expect("STS request"),
+            )
+            .await
+            .expect("STS readiness response");
+        assert_eq!(sts_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!sts_response.headers().contains_key(AMZ_REQUEST_ID));
         let rejected = || {
             s3_http_metrics_snapshot()
                 .into_iter()
@@ -2155,12 +2212,35 @@ pub(in crate::server) mod tests {
             .expect("readiness response");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.headers().contains_key(AMZ_REQUEST_ID));
+        assert_eq!(response.headers()[S3_503_SUBCAUSE_HEADER], "readiness_pending");
         let _body = response.bytes().await.expect("readiness body");
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("bounded HTTP server shutdown")
             .expect("server task");
         assert_eq!(rejected() - before, 1, "rejection is counted before the inner trace layer");
+        let series = recorder
+            .snapshotter()
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(key, _, _, _)| key.key().name() == "rustfs_s3_503_responses_total")
+            .expect("the final HTTP 503 is attributed");
+        assert_eq!(series.3, DebugValue::Counter(1));
+        for (key, value) in [
+            ("op", "unknown"),
+            ("code", "ServiceUnavailable"),
+            ("subcause", "readiness_pending"),
+        ] {
+            assert!(
+                series
+                    .0
+                    .key()
+                    .labels()
+                    .any(|label| label.key() == key && label.value() == value),
+                "{key}"
+            );
+        }
     }
 
     async fn public_health_layer_with_tracker(object_traffic_health: Arc<ObjectTrafficHealth>) -> PublicHealthEndpointLayer {
@@ -2811,45 +2891,20 @@ pub(in crate::server) mod tests {
                 let mut service =
                     crate::server::ReadinessGateLayer::new(Arc::clone(&readiness)).layer(public_health.layer(inner));
 
-                // Cluster quorum can recover before this node publishes S3 admission.
-                for method in [Method::GET, Method::HEAD] {
-                    for path in [
-                        MINIO_HEALTH_CLUSTER_PATH,
-                        MINIO_HEALTH_CLUSTER_READ_PATH,
-                        HEALTH_COMPAT_LIVE_PATH,
-                    ] {
-                        let response = service
-                            .call(
-                                Request::builder()
-                                    .method(method.clone())
-                                    .uri(path)
-                                    .body(Full::<Bytes>::from(Bytes::new()))
-                                    .expect("probe request before admission publication"),
-                            )
-                            .await
-                            .expect("probe response before admission publication");
-                        assert_eq!(response.status(), StatusCode::OK, "{method} {path}");
-                        let body = BodyExt::collect(response.into_body()).await.expect("probe body").to_bytes();
-                        if method == Method::HEAD {
-                            assert!(body.is_empty(), "HEAD {path}");
-                        } else {
-                            let payload: serde_json::Value = serde_json::from_slice(&body).expect("probe JSON");
-                            if path == HEALTH_COMPAT_LIVE_PATH {
-                                assert_eq!(payload["status"], "ok");
-                                assert!(payload.get("ready").is_none());
-                            } else {
-                                assert_eq!(payload["ready"], true, "{path}");
-                            }
-                        }
-                    }
-                }
-
                 for published in [false, true] {
                     if published {
                         readiness.mark_stage(rustfs_common::SystemStage::FullReady);
                     }
                     for method in [Method::GET, Method::HEAD] {
-                        for path in [HEALTH_READY_PATH, MINIO_HEALTH_READY_PATH] {
+                        for path in [
+                            HEALTH_READY_PATH,
+                            MINIO_HEALTH_READY_PATH,
+                            MINIO_HEALTH_CLUSTER_PATH,
+                            MINIO_HEALTH_CLUSTER_READ_PATH,
+                            HEALTH_COMPAT_LIVE_PATH,
+                        ] {
+                            let liveness = path == HEALTH_COMPAT_LIVE_PATH;
+                            let ready = published || !matches!(path, HEALTH_READY_PATH | MINIO_HEALTH_READY_PATH);
                             let response = service
                                 .call(
                                     Request::builder()
@@ -2860,7 +2915,7 @@ pub(in crate::server) mod tests {
                                 )
                                 .await
                                 .expect("node readiness response");
-                            let expected = if published {
+                            let expected = if ready {
                                 StatusCode::OK
                             } else {
                                 StatusCode::SERVICE_UNAVAILABLE
@@ -2874,11 +2929,16 @@ pub(in crate::server) mod tests {
                                 assert!(body.is_empty(), "HEAD {path}");
                             } else {
                                 let payload: serde_json::Value = serde_json::from_slice(&body).expect("readiness JSON");
-                                assert_eq!(payload["ready"], published);
+                                if liveness {
+                                    assert_eq!(payload["status"], "ok");
+                                    assert!(payload.get("ready").is_none());
+                                    continue;
+                                }
+                                assert_eq!(payload["ready"], ready);
                                 for component in ["storage", "iam", "lock"] {
                                     assert_eq!(payload["details"][component]["ready"], true, "{component}");
                                 }
-                                let reasons = if published {
+                                let reasons = if ready {
                                     serde_json::json!([])
                                 } else {
                                     serde_json::json!(["startup_finalization_pending"])
@@ -2917,6 +2977,8 @@ pub(in crate::server) mod tests {
     #[tokio::test]
     #[serial]
     async fn public_readiness_aliases_use_the_installed_object_progress() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
         async_with_vars(
             [
                 (rustfs_config::ENV_HEALTH_ENDPOINT_ENABLE, Some("true")),
@@ -2975,37 +3037,6 @@ pub(in crate::server) mod tests {
                     .call(
                         Request::builder()
                             .method(Method::GET)
-                            .uri(MINIO_HEALTH_CLUSTER_READ_PATH)
-                            .body(Full::<Bytes>::from(Bytes::new()))
-                            .expect("cluster read request"),
-                    )
-                    .await
-                    .expect("cluster read response");
-                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-                let body = BodyExt::collect(response.into_body())
-                    .await
-                    .expect("cluster read body")
-                    .to_bytes();
-                let payload: serde_json::Value = serde_json::from_slice(&body).expect("cluster read JSON");
-                assert_eq!(payload["ready"], false);
-                assert_eq!(payload["degradedReasons"], serde_json::json!(["object_read_stalled"]));
-
-                let response = service
-                    .call(
-                        Request::builder()
-                            .method(Method::GET)
-                            .uri(MINIO_HEALTH_CLUSTER_PATH)
-                            .body(Full::<Bytes>::from(Bytes::new()))
-                            .expect("cluster write request"),
-                    )
-                    .await
-                    .expect("cluster write response");
-                assert_eq!(response.status(), StatusCode::OK);
-
-                let response = service
-                    .call(
-                        Request::builder()
-                            .method(Method::GET)
                             .uri(HEALTH_COMPAT_LIVE_PATH)
                             .body(Full::<Bytes>::from(Bytes::new()))
                             .expect("liveness request"),
@@ -3023,7 +3054,53 @@ pub(in crate::server) mod tests {
                 assert!(payload.get("degradedReasons").is_none());
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
 
+                let recorder = DebuggingRecorder::new();
+                let _recorder = metrics::set_default_local_recorder(&recorder);
                 drop(stalled);
+                for (read_stall, write_stall) in [(true, false), (false, true), (false, false)] {
+                    let read_stall = read_stall.then(|| object_traffic_health.track_read_storage().expect("read tracking"));
+                    let write_stall = write_stall.then(|| object_traffic_health.track_write_storage().expect("write tracking"));
+                    for (path, probe, stalled) in [
+                        (MINIO_HEALTH_CLUSTER_READ_PATH, "read", read_stall.is_some()),
+                        (MINIO_HEALTH_CLUSTER_PATH, "write", write_stall.is_some()),
+                    ] {
+                        let response = service
+                            .call(
+                                Request::builder()
+                                    .method(Method::HEAD)
+                                    .uri(path)
+                                    .body(Full::<Bytes>::from(Bytes::new()))
+                                    .expect("cluster probe"),
+                            )
+                            .await
+                            .expect("cluster health response");
+                        let status = if stalled {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::OK
+                        };
+                        assert_eq!(response.status(), status, "{path}");
+                        let gauge = recorder
+                            .snapshotter()
+                            .snapshot()
+                            .into_vec()
+                            .into_iter()
+                            .find_map(|(key, _, _, value)| {
+                                (key.key().name() == "rustfs_cluster_health_ready"
+                                    && key
+                                        .key()
+                                        .labels()
+                                        .any(|label| label.key() == "probe" && label.value() == probe))
+                                .then_some(value)
+                            });
+                        let ready = if stalled { 0.0 } else { 1.0 };
+                        assert!(
+                            matches!(gauge, Some(DebugValue::Gauge(value)) if value.into_inner() == ready),
+                            "{path} returned {status}, cluster health gauge was {gauge:?}"
+                        );
+                    }
+                }
+
                 let response = service
                     .call(
                         Request::builder()

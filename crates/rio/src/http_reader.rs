@@ -32,7 +32,7 @@ use std::ops::Not as _;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
@@ -829,7 +829,8 @@ fn internode_request_context(method: &Method, url: &str, operation: Option<&'sta
 /// 3. Only for connect-phase failures with no typed kind do we consult the
 ///    DNS string heuristic, then default to `ConnectionRefused`.
 /// 4. Body-phase failures map to `BodyStreamAborted`.
-/// 5. Anything else is `Unknown`.
+/// 5. A close before response headers maps to `ConnectionReset`.
+/// 6. Anything else is `Unknown`.
 fn classify_transport_error(
     err: &(dyn std::error::Error + 'static),
     is_timeout: bool,
@@ -840,7 +841,7 @@ fn classify_transport_error(
         return InternodeHttpErrorKind::ConnectTimeout;
     }
 
-    if let Some(kind) = find_transport_error_kind_in_chain(err) {
+    if let Some(kind) = find_transport_error_kind_in_chain(err, !is_connect && !is_body) {
         return kind;
     }
 
@@ -855,17 +856,18 @@ fn classify_transport_error(
         return InternodeHttpErrorKind::BodyStreamAborted;
     }
 
-    if let Some(kind) = find_request_phase_close_in_chain(err) {
-        return kind;
-    }
-
     InternodeHttpErrorKind::Unknown
 }
 
 /// Map typed I/O failures and HTTP EOFs from the error source chain.
-fn find_transport_error_kind_in_chain(err: &(dyn std::error::Error + 'static)) -> Option<InternodeHttpErrorKind> {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(current) = source {
+fn find_transport_error_kind_in_chain(
+    err: &(dyn std::error::Error + 'static),
+    before_headers: bool,
+) -> Option<InternodeHttpErrorKind> {
+    let mut source = Some(err);
+    let mut request_closed = false;
+    for _ in 0..64 {
+        let Some(current) = source else { break };
         if let Some(io_err) = current.downcast_ref::<io::Error>() {
             match io_err.kind() {
                 io::ErrorKind::ConnectionRefused | io::ErrorKind::AddrNotAvailable => {
@@ -878,6 +880,7 @@ fn find_transport_error_kind_in_chain(err: &(dyn std::error::Error + 'static)) -
                     return Some(InternodeHttpErrorKind::ConnectionReset);
                 }
                 io::ErrorKind::TimedOut => return Some(InternodeHttpErrorKind::ConnectTimeout),
+                io::ErrorKind::UnexpectedEof => request_closed |= before_headers,
                 io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable => {
                     return Some(InternodeHttpErrorKind::ConnectionRefused);
                 }
@@ -891,30 +894,15 @@ fn find_transport_error_kind_in_chain(err: &(dyn std::error::Error + 'static)) -
             if hyper_err.is_incomplete_message() {
                 return Some(InternodeHttpErrorKind::ConnectionReset);
             }
+            request_closed |= before_headers && (hyper_err.is_closed() || hyper_err.is_canceled());
         }
-        source = current.source();
+        source = current
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| current.source());
     }
-    None
-}
-
-/// Map pooled HTTP/1.1 request-dispatch closes (`is_closed` / `is_canceled` / `UnexpectedEof`)
-/// after `is_body` has been checked so response-body truncations retain `BodyStreamAborted`.
-fn find_request_phase_close_in_chain(err: &(dyn std::error::Error + 'static)) -> Option<InternodeHttpErrorKind> {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(current) = source {
-        if let Some(io_err) = current.downcast_ref::<io::Error>()
-            && io_err.kind() == io::ErrorKind::UnexpectedEof
-        {
-            return Some(InternodeHttpErrorKind::ConnectionReset);
-        }
-        if let Some(hyper_err) = current.downcast_ref::<hyper::Error>()
-            && (hyper_err.is_closed() || hyper_err.is_canceled())
-        {
-            return Some(InternodeHttpErrorKind::ConnectionReset);
-        }
-        source = current.source();
-    }
-    None
+    request_closed.then_some(InternodeHttpErrorKind::ConnectionReset)
 }
 
 /// The SOLE remaining string heuristic, gated behind `is_connect`: reqwest and
@@ -979,9 +967,14 @@ fn classify_http_response(
     ClassifiedHttpResponse { kind, remote_disk_error }
 }
 
-fn internode_reqwest_error(method: &Method, url: &str, operation: Option<&'static str>, err: reqwest::Error) -> io::Error {
+fn internode_reqwest_error(
+    method: &Method,
+    url: &str,
+    operation: Option<&'static str>,
+    classified: InternodeHttpErrorKind,
+    err: reqwest::Error,
+) -> io::Error {
     let context = internode_request_context(method, url, operation);
-    let classified = classify_reqwest_error(&err);
     InternodeHttpError::with_source(classified, context, err).into_io_error()
 }
 
@@ -1210,8 +1203,9 @@ impl HttpReader {
         let resp = send_result.map_err(|e| {
             record_internode_operation_duration(track_internode_metrics, internode_operation, request_started.elapsed());
             record_internode_error(track_internode_metrics, internode_operation);
-            record_internode_classified_error(track_internode_metrics, internode_operation, classify_reqwest_error(&e));
-            internode_reqwest_error(method, url, internode_operation, e)
+            let classified = classify_reqwest_error(&e);
+            record_internode_classified_error(track_internode_metrics, internode_operation, classified);
+            internode_reqwest_error(method, url, internode_operation, classified, e)
         })?;
 
         record_internode_http_version(track_internode_metrics, internode_operation, http_version_metric_label(resp.version()));
@@ -1538,10 +1532,9 @@ pub struct HttpWriter {
     url: String,
     method: Method,
     headers: HeaderMap,
-    err_rx: tokio::sync::oneshot::Receiver<std::io::Error>,
     start_tx: Option<tokio::sync::oneshot::Sender<()>>,
     sender: PollSender<Option<Bytes>>,
-    handle: tokio::task::JoinHandle<std::io::Result<()>>,
+    handle: Option<tokio::task::JoinHandle<io::Result<()>>>,
     pending_chunk: BytesMut,
     pending_reservation: Option<Arc<HttpWriterMemoryReservation>>,
     memory_reserver: Option<HttpWriterMemoryReserver>,
@@ -1590,7 +1583,6 @@ impl HttpWriter {
         let internode_operation = internode_rpc_operation(&url);
 
         let (sender, receiver) = tokio::sync::mpsc::channel::<Option<Bytes>>(HTTP_WRITER_CHANNEL_CAPACITY);
-        let (err_tx, err_rx) = tokio::sync::oneshot::channel::<io::Error>();
         let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
 
         let handle = tokio::spawn(async move {
@@ -1613,13 +1605,12 @@ impl HttpWriter {
                 Ok(client) => client,
                 Err(err) => {
                     record_internode_error(track_internode_metrics, internode_operation);
-                    let _ = err_tx.send(Error::new(err.kind(), err.to_string()));
                     return Err(err);
                 }
             };
             let request = client
-                .request(method_clone.clone(), url_clone.clone())
-                .headers(headers_clone.clone())
+                .request(method_clone.clone(), url_clone.as_str())
+                .headers(headers_clone)
                 .body(body);
 
             // Hold the request until the shutdown signal is received
@@ -1644,9 +1635,7 @@ impl HttpWriter {
                             classify_http_status(resp.status()),
                         );
                         let status = resp.status();
-                        let io_err = internode_status_error(&method_clone, &url_clone, internode_operation, status);
-                        let _ = err_tx.send(internode_status_error(&method_clone, &url_clone, internode_operation, status));
-                        return Err(io_err);
+                        return Err(internode_status_error(&method_clone, &url_clone, internode_operation, status));
                     }
                 }
                 Err(e) => {
@@ -1654,9 +1643,7 @@ impl HttpWriter {
                     record_internode_error(track_internode_metrics, internode_operation);
                     let classified = classify_reqwest_error(&e);
                     record_internode_classified_error(track_internode_metrics, internode_operation, classified);
-                    let _ = err_tx.send(internode_kind_error(&method_clone, &url_clone, internode_operation, classified));
-                    let io_err = internode_reqwest_error(&method_clone, &url_clone, internode_operation, e);
-                    return Err(io_err);
+                    return Err(internode_reqwest_error(&method_clone, &url_clone, internode_operation, classified, e));
                 }
             }
 
@@ -1669,10 +1656,9 @@ impl HttpWriter {
             url,
             method,
             headers,
-            err_rx,
             start_tx: Some(start_tx),
             sender: PollSender::new(sender),
-            handle,
+            handle: Some(handle),
             pending_chunk,
             pending_reservation,
             memory_reserver,
@@ -1861,14 +1847,6 @@ fn record_internode_write_shutdown_error(track: bool, operation: Option<&'static
     }
 }
 
-fn poll_send_error_to_io<T>(err: tokio_util::sync::PollSendError<T>, context: &str) -> io::Error {
-    Error::other(format!("{context}: {err}"))
-}
-
-fn send_error_to_io<T>(err: tokio_util::sync::PollSendError<T>, context: &str) -> io::Error {
-    Error::other(format!("{context}: {err}"))
-}
-
 impl HttpWriter {
     fn ensure_pending_capacity(&mut self) -> io::Result<()> {
         if let Some(reserve) = &self.memory_reserver {
@@ -1920,11 +1898,20 @@ impl HttpWriter {
         }
     }
 
-    fn take_background_error(&mut self) -> io::Result<()> {
-        match self.err_rx.try_recv() {
-            Ok(err) => Err(err),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty | tokio::sync::oneshot::error::TryRecvError::Closed) => Ok(()),
-        }
+    fn poll_upload_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(handle) = self.handle.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let result = ready!(Pin::new(handle).poll(cx));
+        self.handle = None;
+        Poll::Ready(result.map_err(io::Error::other)?)
+    }
+
+    fn poll_upload_after_body_closed<T>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
+        // Hyper may drop the request body before the HTTP task publishes its
+        // response. Preserve the transport error or peer status for quorum.
+        ready!(self.poll_upload_response(cx))?;
+        Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "peer closed the upload body early")))
     }
 
     fn poll_send_pending_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1935,12 +1922,12 @@ impl HttpWriter {
         match self.sender.poll_reserve(cx) {
             Poll::Ready(Ok(())) => {
                 let chunk = self.take_pending_chunk()?;
-                self.sender
-                    .send_item(Some(chunk))
-                    .map_err(|e| send_error_to_io(e, "HttpWriter send error"))?;
+                if self.sender.send_item(Some(chunk)).is_err() {
+                    return self.poll_upload_after_body_closed(cx);
+                }
                 Poll::Ready(Ok(()))
             }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(poll_send_error_to_io(e, "HttpWriter send error"))),
+            Poll::Ready(Err(_)) => self.poll_upload_after_body_closed(cx),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -1955,9 +1942,6 @@ impl AsyncWrite for HttpWriter {
         //     buf.len()
         // );
         let this = self.as_mut().get_mut();
-        if let Err(err) = this.take_background_error() {
-            return Poll::Ready(Err(err));
-        }
 
         if !this.pending_chunk.is_empty() && this.pending_chunk.len() >= this.pending_capacity() {
             match this.poll_send_pending_chunk(cx) {
@@ -1981,13 +1965,13 @@ impl AsyncWrite for HttpWriter {
                     } else {
                         (Bytes::copy_from_slice(&buf[..HTTP_WRITER_BUFFER_SIZE]), HTTP_WRITER_BUFFER_SIZE)
                     };
-                    this.sender
-                        .send_item(Some(chunk))
-                        .map_err(|e| send_error_to_io(e, "HttpWriter send error"))?;
+                    if this.sender.send_item(Some(chunk)).is_err() {
+                        return this.poll_upload_after_body_closed(cx);
+                    }
                     this.start_request();
                     return Poll::Ready(Ok(written));
                 }
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(poll_send_error_to_io(err, "HttpWriter send error"))),
+                Poll::Ready(Err(_)) => return this.poll_upload_after_body_closed(cx),
                 Poll::Pending => return Poll::Pending,
             }
         }
@@ -2007,9 +1991,6 @@ impl AsyncWrite for HttpWriter {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
         let this = self.as_mut().get_mut();
-        if let Err(err) = this.take_background_error() {
-            return Poll::Ready(Err(err));
-        }
 
         this.poll_send_pending_chunk(cx)
     }
@@ -2019,9 +2000,6 @@ impl AsyncWrite for HttpWriter {
             return self.poll_write(cx, &bufs[0]);
         }
         let this = self.as_mut().get_mut();
-        if let Err(err) = this.take_background_error() {
-            return Poll::Ready(Err(err));
-        }
 
         if !this.pending_chunk.is_empty() && this.pending_chunk.len() >= this.pending_capacity() {
             match this.poll_send_pending_chunk(cx) {
@@ -2058,47 +2036,24 @@ impl AsyncWrite for HttpWriter {
         true
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        // let url = self.url.clone();
-        // let method = self.method.clone();
-
-        self.as_mut().get_mut().start_request();
-        if let Err(err) = self.as_mut().get_mut().take_background_error() {
-            record_internode_write_shutdown_error(self.track_internode_metrics, self.internode_operation);
-            return Poll::Ready(Err(err));
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        this.start_request();
+        let result = ready!(this.poll_finish_upload(cx));
+        if result.is_err() {
+            record_internode_write_shutdown_error(this.track_internode_metrics, this.internode_operation);
         }
+        Poll::Ready(result)
+    }
+}
 
-        match self.as_mut().get_mut().poll_send_pending_chunk(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(err)) => {
-                record_internode_write_shutdown_error(self.track_internode_metrics, self.internode_operation);
-                return Poll::Ready(Err(err));
-            }
-            Poll::Pending => return Poll::Pending,
-        }
-
+impl HttpWriter {
+    fn poll_finish_upload(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_send_pending_chunk(cx))?;
         if !self.finish {
-            // http_log!("[HttpWriter::poll_shutdown] url: {}, method: {:?}", url, method);
-            let this = self.as_mut().get_mut();
-            match this.sender.poll_reserve(cx) {
-                Poll::Ready(Ok(())) => {
-                    this.sender.send_item(None).map_err(|e| {
-                        record_internode_write_shutdown_error(this.track_internode_metrics, this.internode_operation);
-                        send_error_to_io(e, "HttpWriter shutdown error")
-                    })?;
-                }
-                Poll::Ready(Err(err)) => {
-                    record_internode_write_shutdown_error(this.track_internode_metrics, this.internode_operation);
-                    return Poll::Ready(Err(poll_send_error_to_io(err, "HttpWriter shutdown error")));
-                }
-                Poll::Pending => return Poll::Pending,
+            if ready!(self.sender.poll_reserve(cx)).is_err() || self.sender.send_item(None).is_err() {
+                return self.poll_upload_after_body_closed(cx);
             }
-            // http_log!(
-            //     "[HttpWriter::poll_shutdown] sent shutdown signal to HTTP request, url: {}, method: {:?}",
-            //     url,
-            //     method
-            // );
-
             self.finish = true;
             if self.memory_reserver.is_some() {
                 // EOF has been queued, so this writer no longer needs its tail.
@@ -2106,32 +2061,7 @@ impl AsyncWrite for HttpWriter {
                 self.pending_reservation = None;
             }
         }
-        // Wait for the HTTP request to complete
-        use futures::FutureExt;
-        match Pin::new(&mut self.as_mut().get_mut().handle).poll_unpin(cx) {
-            Poll::Ready(Ok(Ok(()))) => {
-                // http_log!(
-                //     "[HttpWriter::poll_shutdown] HTTP request finished successfully, url: {}, method: {:?}",
-                //     url,
-                //     method
-                // );
-            }
-            Poll::Ready(Ok(Err(err))) => {
-                record_internode_write_shutdown_error(self.track_internode_metrics, self.internode_operation);
-                return Poll::Ready(Err(err));
-            }
-            Poll::Ready(Err(e)) => {
-                record_internode_write_shutdown_error(self.track_internode_metrics, self.internode_operation);
-                // http_log!("[HttpWriter::poll_shutdown] HTTP request failed: {e}, url: {}, method: {:?}", url, method);
-                return Poll::Ready(Err(Error::other(format!("HTTP request failed: {e}"))));
-            }
-            Poll::Pending => {
-                // http_log!("[HttpWriter::poll_shutdown] HTTP request pending, url: {}, method: {:?}", url, method);
-                return Poll::Pending;
-            }
-        }
-
-        Poll::Ready(Ok(()))
+        self.poll_upload_response(cx)
     }
 }
 
@@ -2145,7 +2075,9 @@ impl Drop for HttpWriter {
     /// already handed to the transport: those land only in the upload's unique
     /// tmp path and are reclaimed by tmp GC, never touching a committed object.
     fn drop(&mut self) {
-        self.handle.abort();
+        if let Some(handle) = &self.handle {
+            handle.abort();
+        }
     }
 }
 
@@ -2240,6 +2172,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_writer_waits_for_peer_status_after_upload_queue_closes() {
+        for operation in ["write", "flush", "shutdown"] {
+            let (mut writer, receiver) = paused_http_writer();
+            let (release, wait) = tokio::sync::oneshot::channel();
+            writer
+                .handle
+                .replace(tokio::spawn(async move {
+                    wait.await.expect("test should release HTTP response");
+                    Err(new_test_internode_http_io_error(InternodeHttpErrorKind::HttpStatus(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    )))
+                }))
+                .expect("paused writer task")
+                .abort();
+            if operation == "flush" {
+                writer
+                    .write_all(b"buffered shard")
+                    .await
+                    .expect("small write should buffer bytes");
+            }
+            drop(receiver);
+
+            let payload = vec![0; HTTP_WRITER_BUFFER_SIZE];
+            let mut operation = Box::pin(async {
+                match operation {
+                    "write" => writer.write_all(&payload).await,
+                    "flush" => writer.flush().await,
+                    "shutdown" => writer.shutdown().await,
+                    _ => unreachable!(),
+                }
+            });
+            assert!(futures::poll!(&mut operation).is_pending());
+            release.send(()).expect("HTTP response task should be active");
+            let error = operation.await.expect_err("failed upload must surface the peer status");
+            assert_eq!(
+                error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<InternodeHttpError>())
+                    .map(InternodeHttpError::kind),
+                Some(InternodeHttpErrorKind::HttpStatus(StatusCode::SERVICE_UNAVAILABLE))
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn early_503_during_streaming_upload_remains_retryable() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2262,13 +2239,13 @@ mod tests {
                 .await
                 .expect("internode writer should be created");
         let payload = vec![b'x'; 4 * 1024 * 1024];
-        let mut final_err = None;
-        if let Err(err) = writer.write_all(&payload).await {
-            final_err = Some(err);
-        } else if let Err(err) = writer.shutdown().await {
-            final_err = Some(err);
-        }
-        let error = final_err.expect("early 503 close must fail streaming upload");
+        let error = time::timeout(Duration::from_secs(5), async {
+            writer.write_all(&payload).await?;
+            writer.shutdown().await
+        })
+        .await
+        .expect("peer status should complete the upload")
+        .expect_err("early 503 close must fail streaming upload");
         let source = error
             .get_ref()
             .and_then(|source| source.downcast_ref::<InternodeHttpError>())
@@ -3230,15 +3207,13 @@ mod tests {
             .transpose()?
             .map(Arc::new);
         let (sender, receiver) = tokio::sync::mpsc::channel(HTTP_WRITER_CHANNEL_CAPACITY);
-        let (_, err_rx) = tokio::sync::oneshot::channel();
         let writer = HttpWriter {
             url: "http://127.0.0.1/paused".to_string(),
             method: Method::PUT,
             headers: HeaderMap::new(),
-            err_rx,
             start_tx: None,
             sender: PollSender::new(sender),
-            handle: tokio::spawn(std::future::pending()),
+            handle: Some(tokio::spawn(std::future::pending())),
             pending_chunk: BytesMut::with_capacity(HTTP_WRITER_BUFFER_SIZE),
             pending_reservation,
             memory_reserver,
@@ -3456,12 +3431,15 @@ mod tests {
                 .expect("writer runtime");
             let writer = runtime.block_on(async {
                 let (mut writer, receiver) = paused_http_writer_with_memory(Some(memory.reserver())).expect("reserved writer");
-                writer.handle.abort();
-                writer.handle = tokio::spawn(async move {
-                    std::future::pending::<()>().await;
-                    drop(receiver);
-                    Ok(())
-                });
+                writer
+                    .handle
+                    .replace(tokio::spawn(async move {
+                        std::future::pending::<()>().await;
+                        drop(receiver);
+                        Ok(())
+                    }))
+                    .expect("paused task")
+                    .abort();
                 writer.write_all(b"queued").await.expect("pending bytes");
                 writer.flush().await.expect("queued allocation");
                 writer
@@ -3695,8 +3673,11 @@ mod tests {
         let memory = HttpWriterTestMemory::new(HTTP_WRITER_BUFFER_SIZE);
         let (mut writer, mut receiver) =
             paused_http_writer_with_memory(Some(memory.reserver())).expect("reserve the shutdown body allocation");
-        writer.handle.abort();
-        writer.handle = tokio::spawn(async { Ok(()) });
+        writer
+            .handle
+            .replace(tokio::spawn(async { Ok(()) }))
+            .expect("paused task")
+            .abort();
         writer.write_all(b"body").await.expect("buffer the final body bytes");
         writer
             .shutdown()
@@ -3934,7 +3915,7 @@ mod tests {
 
         // Observe the background task via its abort handle; it must still be
         // running before the drop, then be aborted (finished) after it.
-        let task = writer.handle.abort_handle();
+        let task = writer.handle.as_ref().expect("upload task should be active").abort_handle();
         assert!(!task.is_finished(), "background task should still be running before drop");
 
         drop(writer);

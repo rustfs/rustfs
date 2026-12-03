@@ -175,7 +175,30 @@ fn endpoint_matches_audience(endpoint: &str, audience: &str) -> bool {
 }
 
 pub(crate) fn on_authenticated_peer_boot_epoch_changed(audience: &str, old_epoch: Uuid, new_epoch: Uuid) {
-    if old_epoch == new_epoch || *STREAM_RESPONSE_AUTH_STRICT {
+    if old_epoch == new_epoch {
+        return;
+    }
+    // Synchronously fence grant admission for `old_epoch` before scheduling the
+    // shard sweep so late RPCs from `old_epoch` cannot be admitted and locks
+    // granted to `new_epoch` are never disturbed.
+    rustfs_lock::retire_local_owner_incarnation(audience, old_epoch);
+    let owner = audience.to_string();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let reclaimed = rustfs_lock::reclaim_all_local_guards_for_owner_incarnation(&owner, old_epoch).await;
+            if reclaimed > 0 {
+                info!(
+                    event = "internode_peer_locks_reclaimed_on_restart",
+                    owner = %owner,
+                    old_boot_epoch = %old_epoch,
+                    new_boot_epoch = %new_epoch,
+                    reclaimed,
+                    "Reclaimed stale local lock guards from restarted peer incarnation"
+                );
+            }
+        });
+    }
+    if *STREAM_RESPONSE_AUTH_STRICT {
         return;
     }
     let mut removed_endpoints = Vec::new();

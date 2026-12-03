@@ -928,7 +928,7 @@ impl DefaultObjectUsecase {
                 &user_defined,
                 "".to_string(),
                 dst_opts.delete_marker_replication_status(),
-                dst_opts.clone(),
+                dst_opts.replication_request,
             )
         })
         .await;

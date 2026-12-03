@@ -158,7 +158,7 @@ impl AtomicLockState {
 
     /// Try to acquire exclusive lock (fast path)
     pub fn try_acquire_exclusive(&self) -> bool {
-        if self.try_acquire_exclusive_raw() {
+        if self.try_acquire_exclusive_raw(0, false) {
             self.update_access_time();
             true
         } else {
@@ -166,17 +166,13 @@ impl AtomicLockState {
         }
     }
 
-    fn try_acquire_exclusive_raw(&self) -> bool {
-        self.try_acquire_exclusive_phase_fair(false)
-    }
-
-    pub(crate) fn try_acquire_exclusive_phase_fair(&self, has_live_reader_waiters: bool) -> bool {
+    fn try_acquire_exclusive_raw(&self, blocked_waiters: u64, has_live_reader_waiters: bool) -> bool {
         loop {
             let current = self.state.load(Ordering::Acquire);
 
-            // Only ownership bits (plus an active phase-fair reader batch turn with live
-            // awaiting readers) may block acquisition: no writer flag, no active readers.
-            if (current & (WRITER_FLAG_MASK | READERS_MASK)) != 0 {
+            // Admitted writers ignore waiters. A new writer also tests the
+            // queued-writer bits in the same CAS that claims ownership.
+            if (current & (WRITER_FLAG_MASK | READERS_MASK | blocked_waiters)) != 0 {
                 return false;
             }
             if (current & READER_TURN_MASK) != 0 && has_live_reader_waiters && self.readers_waiting(current) > 0 {
@@ -433,7 +429,7 @@ pub struct ObjectLockState {
     // First cache line: Most frequently accessed data
     /// Atomic state for fast operations
     pub atomic_state: AtomicLockState,
-    pub(super) publication: OnceLock<Arc<super::publication::PublicationQueue>>,
+    pub(super) admission: OnceLock<Arc<super::publication::AdmissionQueue>>,
 
     // Second cache line: Notification mechanisms
     /// Notification for readers (traditional)
@@ -477,7 +473,7 @@ impl ObjectLockState {
     pub fn new() -> Self {
         Self {
             atomic_state: AtomicLockState::new(),
-            publication: OnceLock::new(),
+            admission: OnceLock::new(),
             read_notify: Notify::new(),
             write_notify: Notify::new(),
             optimized_notify: OptimizedNotify::new(),
@@ -525,8 +521,19 @@ impl ObjectLockState {
 
     /// Try fast path exclusive lock acquisition
     pub fn try_acquire_exclusive_fast(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
+        self.try_acquire_exclusive_with_mask(owner, lock_timeout, 0)
+    }
+
+    pub(super) fn try_acquire_unqueued_exclusive(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
+        self.try_acquire_exclusive_with_mask(owner, lock_timeout, WRITERS_WAITING_MASK)
+    }
+
+    fn try_acquire_exclusive_with_mask(&self, owner: &Arc<str>, lock_timeout: Duration, blocked_waiters: u64) -> bool {
         let has_live_reader_waiters = self.optimized_notify.reader_waiters.load(Ordering::Acquire) > 0;
-        if !self.atomic_state.try_acquire_exclusive_phase_fair(has_live_reader_waiters) {
+        if !self
+            .atomic_state
+            .try_acquire_exclusive_raw(blocked_waiters, has_live_reader_waiters)
+        {
             return false;
         }
 
@@ -551,7 +558,7 @@ impl ObjectLockState {
                 } else {
                     shared.remove(pos);
                 }
-                if let Some(queue) = self.publication.get() {
+                if let Some(queue) = self.admission.get() {
                     queue.changed.notify_waiters();
                 }
                 if shared.is_empty() {
@@ -586,7 +593,7 @@ impl ObjectLockState {
             if released {
                 *current = None;
                 drop(current);
-                if let Some(queue) = self.publication.get() {
+                if let Some(queue) = self.admission.get() {
                     queue.changed.notify_waiters();
                 }
                 // Phase-fair handoff: if readers were actively waiting while an exclusive

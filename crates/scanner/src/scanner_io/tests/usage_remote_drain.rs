@@ -49,6 +49,8 @@ pub(crate) fn walker_disks(set: &Arc<SetDisks>, buckets: &[BucketInfo], disks: V
 struct DrainTransport {
     source_cache: DataUsageCache,
     source_store: Arc<SetDisks>,
+    worker_disk: Option<crate::DiskStore>,
+    coverage_requests: StdMutex<Vec<DataUsageScanPlanDigest>>,
     release_complete: CancellationToken,
     opened: AtomicUsize,
     writers: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -88,6 +90,30 @@ impl InternodeDataTransport for DrainTransport {
         assert_eq!(request.leader_epoch, EPOCH);
         self.opened.fetch_add(1, Ordering::AcqRel);
         let (reader, writer) = tokio::io::duplex(64 * 1024);
+        if let Some(disk) = self.worker_disk.clone() {
+            #[derive(serde::Deserialize)]
+            struct RequestCapabilities {
+                checkpoint_plan_digest: DataUsageScanPlanDigest,
+                usage_watch: Option<serde::de::IgnoredAny>,
+                supports_complete_observation: bool,
+                supports_durable_progress: bool,
+            }
+            let wire: RequestCapabilities = rmp_serde::from_slice(&request.body).expect("coordinator request");
+            assert!(wire.supports_complete_observation && wire.supports_durable_progress);
+            assert!(
+                wire.usage_watch.is_none(),
+                "independent terminal and progress capabilities grant no watch"
+            );
+            self.coverage_requests.lock().unwrap().push(wire.checkpoint_plan_digest);
+            let request = crate::decode_remote_scanner_request(&request.body).expect("decode production request");
+            let task = tokio::spawn(async move {
+                crate::serve_remote_scanner_request(disk, request, writer, CancellationToken::new())
+                    .await
+                    .expect("serve production worker stream");
+            });
+            self.writers.lock().unwrap().push(task);
+            return Ok(Box::new(reader));
+        }
         let mut cache = self.source_cache.clone();
         if request.next_cycle == REGISTRY_CHANGE_CYCLE {
             let identity = cache.info.scan_identity.as_mut().expect("fixture bucket identity");
@@ -169,7 +195,9 @@ fn request(
     }
 }
 
-async fn setup_remote_drain_store() -> (tempfile::TempDir, Arc<ECStore>, Arc<SetDisks>, Arc<DrainTransport>, WalkerGuard) {
+async fn setup_remote_drain_store(
+    physical_worker: bool,
+) -> (tempfile::TempDir, Arc<ECStore>, Arc<SetDisks>, Arc<DrainTransport>, WalkerGuard) {
     let _ = rustfs_credentials::set_global_rpc_secret("usage-native-controlled-transport-secret".to_string());
     let (directory, store) = setup_local_scanner_store(1, 4).await;
     clear_dirty_usage_buckets_for_tests();
@@ -212,9 +240,17 @@ async fn setup_remote_drain_store() -> (tempfile::TempDir, Arc<ECStore>, Arc<Set
     let usage = cache_root_entry_info(&durable).expect("flatten the actual durable root");
     assert_eq!(usage.entry.objects, 1);
     assert_eq!(usage.entry.size, 11);
+    let worker_disk = if physical_worker {
+        select_test_rpc_store(&store);
+        Some(scanner_set_disk_inventory(&set).await.remove(0))
+    } else {
+        None
+    };
     let transport = Arc::new(DrainTransport {
         source_cache: durable,
         source_store: set.clone(),
+        worker_disk,
+        coverage_requests: StdMutex::new(Vec::new()),
         release_complete: CancellationToken::new(),
         opened: AtomicUsize::new(0),
         writers: StdMutex::new(Vec::new()),
@@ -241,8 +277,114 @@ async fn setup_remote_drain_store() -> (tempfile::TempDir, Arc<ECStore>, Arc<Set
 
 #[tokio::test]
 #[serial]
+async fn peer_without_watch_capability_cannot_certify_a_cross_cycle_mutation() {
+    let (directory, store, set, transport, guard) = setup_remote_drain_store(true).await;
+    for i in 0..6 {
+        store
+            .put_object(
+                BUCKET,
+                &format!("p{i}/object"),
+                &mut ScannerPutObjReader::from_vec(vec![7; 9]),
+                &ScannerObjectOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    wait_for_namespace_commit_tails(&store).await;
+    let cohort = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
+    let mut totals = None;
+    let mut mixed = false;
+    for cycle in [REMOTE_CYCLE, REGISTRY_CHANGE_CYCLE, REPLANNED_CYCLE] {
+        if cycle == REGISTRY_CHANGE_CYCLE {
+            store
+                .put_object(
+                    BUCKET,
+                    "object",
+                    &mut ScannerPutObjReader::from_vec(vec![8; 37]),
+                    &ScannerObjectOptions::default(),
+                )
+                .await
+                .unwrap();
+            wait_for_namespace_commit_tails(&store).await;
+            record_dirty_usage_bucket(BUCKET);
+        }
+        save_config(
+            store.clone(),
+            DATA_USAGE_BLOOM_NAME_PATH.as_str(),
+            crate::scanner::encode_scanner_cycle_fence_for_test(cycle, EPOCH),
+        )
+        .await
+        .unwrap();
+        let owner = CancellationToken::new();
+        let budget = ScannerCycleBudget::new_with_progress_tracking(
+            &owner,
+            ScannerCycleBudgetConfig {
+                max_objects: (cycle == REMOTE_CYCLE).then_some(2),
+                ..Default::default()
+            },
+        );
+        budget.use_production_drain_grace_for_tests();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut spec = request(&owner, &budget, tx, cycle);
+        spec.service_cohort = Some(cohort.clone());
+        let result = tokio::time::timeout(Duration::from_secs(60), nsscanner_with_storage_status_scoped(store.as_ref(), spec))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = rx.recv().await;
+        assert!(rx.recv().await.is_none());
+        let mut cache = DataUsageCache::default();
+        cache
+            .load(set.clone(), &path_join_buf(&[BUCKET, DATA_USAGE_CACHE_NAME]))
+            .await
+            .unwrap();
+        assert!(cache.info.scan_usage_watch.is_none());
+        assert!(result.usage_watch_proofs().is_empty());
+        if cycle == REMOTE_CYCLE {
+            assert!(
+                cache.has_scan_position() && !cache.info.snapshot_complete,
+                "the budget must interrupt an actual worker walk"
+            );
+        } else if cache.info.snapshot_complete {
+            let entry = cache.checked_flatten_complete_scope(BUCKET).expect("certified bucket tree");
+            assert_eq!(
+                (entry.objects, entry.size),
+                (7, 91),
+                "an old checkpoint would retain the overwritten size"
+            );
+            totals = Some((entry.objects, entry.size));
+        } else {
+            assert_ne!(cycle, REPLANNED_CYCLE, "fresh walk must converge");
+            assert!(!result.has_dirty_usage_to_acknowledge());
+            assert!(dirty_usage_buckets_for_tests().contains_key(BUCKET));
+            mixed = true;
+        }
+    }
+    let plans = transport.coverage_requests.lock().unwrap().clone();
+    assert_eq!(plans.len(), 3);
+    assert_ne!(plans[0], plans[1], "a watchless peer needs the strict mutation-dependent coverage plan");
+    let (objects, size) = totals.expect("complete physical readback after mutation");
+    drop(guard);
+    drop(transport);
+    drop(set);
+    drop(store);
+    let path = directory.path().to_owned();
+    directory.close().unwrap();
+    assert!(!path.exists());
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-12","assertion_id":"USAGE-12-A02","status":"PASS","evidence":{"worker_requests_without_watch":plans.len(),"strict_coverage_changed":true,"mixed_round_seen":mixed,"certified_objects":objects,"certified_bytes":size}})
+    );
+    println!(
+        "usage_cleanup: {}",
+        serde_json::json!({"case_id":"USAGE-12","status":"PASS","fixture_removed":true})
+    );
+}
+
+#[tokio::test]
+#[serial]
 async fn usage_remote_complete_after_count_stop_reaches_real_candidate() {
-    let (directory, store, set, transport, guard) = setup_remote_drain_store().await;
+    let (directory, store, set, transport, guard) = setup_remote_drain_store(false).await;
     let owner = CancellationToken::new();
     record_dirty_usage_bucket(BUCKET);
     let dirty_before = dirty_usage_buckets_for_tests();
@@ -360,7 +502,7 @@ async fn tier_registry_change_preserves_dirty_and_set_root_until_fenced_replan()
     use crate::scanner::{ScannerCycleOutcome, run_data_scanner_cycle};
     use rustfs_scanner_metrics::metrics::CurrentCycle;
 
-    let (_directory, store, set, transport, _guard) = setup_remote_drain_store().await;
+    let (_directory, store, set, transport, _guard) = setup_remote_drain_store(false).await;
     transport.release_complete.cancel();
     record_dirty_usage_bucket(BUCKET);
     let dirty = dirty_usage_buckets_for_tests();

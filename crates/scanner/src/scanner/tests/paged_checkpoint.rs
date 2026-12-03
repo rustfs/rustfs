@@ -99,6 +99,19 @@ async fn compacted_checkpoint_advances_one_child_without_rewriting_300k_names() 
             .await
             .expect("save compacted receipt");
         let after = layout(&store).await;
+        #[cfg(feature = "e2e-test-hooks")]
+        {
+            let revisions = DataUsageCache::read_revisions(store.clone(), NAME).await.unwrap();
+            let (live, retained) = DataUsageCache::committed_page_bytes_for_test(store.clone(), NAME, &revisions)
+                .await
+                .expect("the compacted checkpoint is paged");
+            let stored: usize = after
+                .iter()
+                .filter(|(key, _)| key.contains(".bin.pages/"))
+                .map(|(_, (_, bytes))| bytes)
+                .sum();
+            assert!(live <= retained && retained <= u64::try_from(stored).unwrap());
+        }
         if let Some(before) = before.as_ref() {
             let (old_bytes, new_bytes) = page_bytes_after_save(before, &after);
             eprintln!("300k-name checkpoint: {new_bytes} bytes in new pages, {old_bytes} bytes in existing pages");

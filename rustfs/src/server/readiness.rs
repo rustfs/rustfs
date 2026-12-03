@@ -81,7 +81,6 @@ const LOG_COMPONENT_SERVER: &str = "server";
 const LOG_SUBSYSTEM_READINESS: &str = "readiness";
 const METRIC_RUNTIME_READINESS_READY: &str = "rustfs_runtime_readiness_ready";
 const METRIC_RUNTIME_READINESS_DEGRADED_TOTAL: &str = "rustfs_runtime_readiness_degraded_total";
-const METRIC_CLUSTER_HEALTH_READY: &str = "rustfs_cluster_health_ready";
 const METRIC_CLUSTER_HEALTH_DURATION_SECONDS: &str = "rustfs_cluster_health_duration_seconds";
 
 pub use crate::shared_types::{
@@ -94,7 +93,6 @@ pub use crate::shared_types::{
 #[derive(Clone)]
 pub struct ReadinessGateLayer {
     readiness: Arc<GlobalReadiness>,
-    record_s3_metrics: bool,
 }
 
 impl ReadinessGateLayer {
@@ -105,16 +103,7 @@ impl ReadinessGateLayer {
     /// # Returns
     /// A new instance of ReadinessGateLayer
     pub fn new(readiness: Arc<GlobalReadiness>) -> Self {
-        Self {
-            readiness,
-            record_s3_metrics: true,
-        }
-    }
-
-    /// Control whether startup 503 rejections increment external S3 503 counters.
-    pub fn with_s3_metrics(mut self, enabled: bool) -> Self {
-        self.record_s3_metrics = enabled;
-        self
+        Self { readiness }
     }
 }
 
@@ -130,7 +119,6 @@ impl<S> Layer<S> for ReadinessGateLayer {
         ReadinessGateService {
             inner,
             readiness: self.readiness.clone(),
-            record_s3_metrics: self.record_s3_metrics,
         }
     }
 }
@@ -139,7 +127,6 @@ impl<S> Layer<S> for ReadinessGateLayer {
 pub struct ReadinessGateService<S> {
     inner: S,
     readiness: Arc<GlobalReadiness>,
-    record_s3_metrics: bool,
 }
 
 fn is_probe_path(path: &str) -> bool {
@@ -179,6 +166,7 @@ type BoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, BoxError>;
 /// Header exposing which startup dependency the readiness gate is waiting
 /// on, so operators can diagnose a 503 without shell access (rustfs#4304).
 const READINESS_PENDING_HEADER: &str = "x-rustfs-readiness-pending";
+pub(super) const READINESS_503_SUBCAUSE: &str = "readiness_pending";
 
 /// Maps the current startup stage to the dependency the gate is waiting on.
 fn readiness_pending_dependency(stage: rustfs_common::SystemStage) -> &'static str {
@@ -189,11 +177,8 @@ fn readiness_pending_dependency(stage: rustfs_common::SystemStage) -> &'static s
     }
 }
 
-fn service_not_ready_response(stage: rustfs_common::SystemStage, record_s3_metric: bool) -> Response<BoxBody> {
+fn service_not_ready_response(stage: rustfs_common::SystemStage) -> Response<BoxBody> {
     let pending = readiness_pending_dependency(stage);
-    if record_s3_metric {
-        rustfs_io_metrics::s3_http_metrics::record_s3_http_503_response("ServiceUnavailable", "readiness_pending");
-    }
     let body: BoxBody = Full::new(Bytes::from(format!("Service not ready: waiting for {pending}")))
         .map_err(|never| match never {})
         .boxed_unsync();
@@ -212,10 +197,9 @@ fn service_not_ready_response(stage: rustfs_common::SystemStage, record_s3_metri
     response
         .headers_mut()
         .insert(READINESS_PENDING_HEADER, HeaderValue::from_static(pending));
-    response.headers_mut().insert(
-        http::HeaderName::from_static("x-rustfs-503-subcause"),
-        HeaderValue::from_static("readiness_pending"),
-    );
+    response
+        .headers_mut()
+        .insert(super::layer::S3_503_SUBCAUSE_HEADER, HeaderValue::from_static(READINESS_503_SUBCAUSE));
     response
 }
 
@@ -239,11 +223,6 @@ where
     fn call(&mut self, req: HttpRequest<ReqBody>) -> Self::Future {
         let mut inner = self.inner.clone();
         let readiness = self.readiness.clone();
-        let record_s3_metric = self.record_s3_metrics
-            && req
-                .extensions()
-                .get::<crate::server::legacy_compat::StsQueryRequest>()
-                .is_none();
         Box::pin(async move {
             let path = req.uri().path();
             debug!("ReadinessGateService: Received request for path: {}", path);
@@ -251,7 +230,7 @@ where
             // their storage owners are still initializing.
             let grpc_request = crate::server::hybrid::is_grpc_request(&req);
             if !grpc_request && readiness_gate_blocks_path(path, &readiness) {
-                return Ok(service_not_ready_response(readiness.current_stage(), record_s3_metric));
+                return Ok(service_not_ready_response(readiness.current_stage()));
             }
             if !grpc_request && !is_probe_path(path) && readiness.is_ready() {
                 mark_get_metadata_read_version_coalescing_service_ready();
@@ -1068,12 +1047,6 @@ where
         ClusterHealthProbeKind::Write => "write",
         ClusterHealthProbeKind::Read => "read",
     };
-    let ready = report.degraded_reasons.is_empty()
-        && report.readiness.storage_ready
-        && report.readiness.iam_ready
-        && report.readiness.lock_quorum_ready
-        && report.readiness.peer_health_ready;
-    gauge!(METRIC_CLUSTER_HEALTH_READY, "probe" => probe).set(if ready { 1.0 } else { 0.0 });
     let wait_duration = collection_started.unwrap_or_else(tokio::time::Instant::now) - started_at;
     histogram!(METRIC_CLUSTER_HEALTH_DURATION_SECONDS, "probe" => probe, "phase" => "wait").record(wait_duration.as_secs_f64());
     if let Some(collection_started) = collection_started {
@@ -2203,17 +2176,6 @@ mod tests {
             .then_some(value)
         });
         assert!(matches!(timeout_count, Some(DebugValue::Counter(1))));
-        for (probe, expected) in [("write", 0.0), ("read", 1.0)] {
-            let ready = entries.iter().find_map(|(key, _, _, value)| {
-                (key.key().name() == METRIC_CLUSTER_HEALTH_READY
-                    && key
-                        .key()
-                        .labels()
-                        .any(|label| label.key() == "probe" && label.value() == probe))
-                .then_some(value)
-            });
-            assert!(matches!(ready, Some(DebugValue::Gauge(value)) if value.into_inner() == expected));
-        }
         reset_cluster_health_report_caches().await;
     }
 
@@ -2574,12 +2536,10 @@ mod tests {
 
     #[tokio::test]
     async fn service_not_ready_response_preserves_observable_contract() {
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        let response =
-            metrics::with_local_recorder(&recorder, || service_not_ready_response(rustfs_common::SystemStage::Booting, true));
+        let response = service_not_ready_response(rustfs_common::SystemStage::Booting);
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[super::super::layer::S3_503_SUBCAUSE_HEADER], READINESS_503_SUBCAUSE);
         assert_eq!(
             response
                 .headers()
@@ -2608,88 +2568,11 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("storage_quorum")
         );
-        assert_eq!(
-            response
-                .headers()
-                .get("x-rustfs-503-subcause")
-                .and_then(|value| value.to_str().ok()),
-            Some("readiness_pending")
-        );
-        let counted = snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .find_map(|(composite, _, _, value)| {
-                (composite.key().name() == "rustfs_s3_503_responses_total"
-                    && composite
-                        .key()
-                        .labels()
-                        .any(|label| label.key() == "code" && label.value() == "ServiceUnavailable")
-                    && composite
-                        .key()
-                        .labels()
-                        .any(|label| label.key() == "subcause" && label.value() == "readiness_pending"))
-                .then_some(value)
-            });
-        assert!(
-            matches!(counted, Some(DebugValue::Counter(1))),
-            "service_not_ready_response must increment rustfs_s3_503_responses_total once"
-        );
         let body = match response.into_body().collect().await {
             Ok(body) => body.to_bytes(),
             Err(err) => panic!("not-ready body should collect: {err}"),
         };
         assert_eq!(body, Bytes::from_static(b"Service not ready: waiting for storage_quorum"));
-    }
-
-    #[tokio::test]
-    async fn readiness_gate_excludes_sts_and_non_s3_listeners_from_s3_503_counter() {
-        let readiness = Arc::new(GlobalReadiness::new());
-        let ok_service = tower::service_fn(|_req: HttpRequest<Full<Bytes>>| async {
-            Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
-        });
-
-        // 1. Non-S3 listener (e.g. console / internode) must still return 503 readiness_pending
-        // without incrementing `rustfs_s3_503_responses_total`.
-        let mut non_s3_gate = ReadinessGateLayer::new(Arc::clone(&readiness))
-            .with_s3_metrics(false)
-            .layer(ok_service);
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        {
-            let _guard = metrics::set_default_local_recorder(&recorder);
-            let resp = non_s3_gate
-                .call(
-                    HttpRequest::builder()
-                        .uri("/bucket/key")
-                        .body(Full::new(Bytes::new()))
-                        .expect("request"),
-                )
-                .await
-                .expect("non-s3 readiness response");
-            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(resp.headers()["x-rustfs-503-subcause"], "readiness_pending");
-
-            // 2. STS query request on the main listener must also not increment S3 503 metrics.
-            let mut s3_gate = ReadinessGateLayer::new(Arc::clone(&readiness)).layer(ok_service);
-            let mut sts_req = HttpRequest::builder()
-                .method(http::Method::POST)
-                .uri("/")
-                .body(Full::new(Bytes::new()))
-                .expect("sts request");
-            sts_req.extensions_mut().insert(crate::server::legacy_compat::StsQueryRequest);
-            let sts_resp = s3_gate.call(sts_req).await.expect("sts readiness response");
-            assert_eq!(sts_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        }
-        let s3_503_counted = snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .any(|(composite, _, _, _)| composite.key().name() == "rustfs_s3_503_responses_total");
-        assert!(
-            !s3_503_counted,
-            "non-S3 and STS startup readiness rejections must not increment rustfs_s3_503_responses_total"
-        );
     }
 
     /// rustfs#4304: operators must be able to tell from the 503 alone which

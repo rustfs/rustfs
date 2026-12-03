@@ -1926,6 +1926,43 @@ where
     select_scanner_pause_backlog_replicas(replicas).map_err(|failure| failure.to_string())
 }
 
+async fn ensure_no_pending_retiring_pool_handoff<S>(storeapi: Arc<S>, loaded: &LoadedScannerPauseBacklog) -> Result<(), String>
+where
+    S: ScannerStorage,
+{
+    if loaded.durable {
+        return Ok(());
+    }
+    // When a newly expanded cluster immediately starts decommissioning the
+    // source pool before the scanner has repaired membership onto the new
+    // writable pool(s), all writable sets read as `Missing` while the
+    // retiring source pool still holds the authoritative native ledger.
+    // Bootstrapping an independent generation on the new writable pool(s)
+    // here would create equal-size or competing source/target commit proofs
+    // that block decommission retirement (`HandoffConflict`). Defer writer
+    // bootstrap until decommission hands off and retires the source replica.
+    let writable_ids = loaded.replicas.iter().map(|replica| replica.id).collect::<BTreeSet<_>>();
+    let mut retiring_sets = Vec::new();
+    for set in storeapi.all_set_disks() {
+        let id = ScannerPauseBacklogReplicaId::from_set(&set).map_err(|err| err.to_string())?;
+        if !writable_ids.contains(&id) {
+            retiring_sets.push(set);
+        }
+    }
+    if !retiring_sets.is_empty() {
+        let retiring_replicas = join_all(retiring_sets.into_iter().map(read_scanner_pause_backlog_replica)).await;
+        if retiring_replicas
+            .iter()
+            .any(|replica| !matches!(replica.state, ScannerPauseBacklogReplicaState::Missing))
+        {
+            return Err(
+                "scanner pause backlog handoff from a retiring pool is still pending on surviving writable sets".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn read_scanner_pause_backlog_replicas<S>(storeapi: Arc<S>) -> Vec<ScannerPauseBacklogReplica>
 where
     S: ScannerStorage,
@@ -2118,6 +2155,8 @@ where
     };
     if base.durable && !base.all_current_replicas_stable() {
         base = stabilize_scanner_pause_backlog(storeapi.clone(), &base).await?;
+    } else if !base.durable {
+        ensure_no_pending_retiring_pool_handoff(storeapi.clone(), &base).await?;
     }
 
     let replicas = scanner_pause_backlog_replica_ids(&base.replicas);
@@ -2146,6 +2185,7 @@ where
 {
     pub(super) async fn claim(storeapi: Arc<S>, now: u64) -> Result<Self, String> {
         let loaded = load_scanner_pause_backlog(storeapi.clone()).await?;
+        ensure_no_pending_retiring_pool_handoff(storeapi.clone(), &loaded).await?;
         let ledger = claim_scanner_pause_backlog_writer(&loaded.ledger, now)?;
         let loaded = persist_scanner_pause_backlog(storeapi.clone(), &loaded, ledger).await?;
         set_runtime_error(None);

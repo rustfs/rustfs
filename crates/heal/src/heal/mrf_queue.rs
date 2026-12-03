@@ -531,7 +531,34 @@ fn encode_intent_to_writer(intent: &MrfIntent, out: &mut impl Write) -> io::Resu
     Ok(true)
 }
 
-fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
+struct JournalRecord<'a> {
+    bucket: &'a str,
+    object: &'a str,
+    version_id: Option<[u8; 16]>,
+    kind: MrfKind,
+    delete_marker_purge: Option<MrfDeleteMarkerPurge>,
+    scope: Option<rustfs_common::mrf_channel::MrfScope>,
+    enqueued_at_ms: u64,
+    attempts: u8,
+}
+
+impl From<JournalRecord<'_>> for MrfIntent {
+    fn from(record: JournalRecord<'_>) -> Self {
+        Self {
+            bucket: record.bucket.into(),
+            object: record.object.into(),
+            version_id: record.version_id,
+            kind: record.kind,
+            delete_marker_purge: record.delete_marker_purge,
+            scope: record.scope,
+            lease: None,
+            enqueued_at_ms: record.enqueued_at_ms,
+            attempts: record.attempts,
+        }
+    }
+}
+
+fn decode_one(data: &[u8]) -> Option<(JournalRecord<'_>, usize)> {
     if data.len() < MRF_RECORD_FIXED_HEAD + 8 {
         return None;
     }
@@ -598,8 +625,8 @@ fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
     if data.len() < identity_end {
         return None;
     }
-    let bucket = std::sync::Arc::from(std::str::from_utf8(&data[cursor..cursor + bucket_len]).ok()?);
-    let object = std::sync::Arc::from(std::str::from_utf8(&data[cursor + bucket_len..identity_end]).ok()?);
+    let bucket = std::str::from_utf8(&data[cursor..cursor + bucket_len]).ok()?;
+    let object = std::str::from_utf8(&data[cursor + bucket_len..identity_end]).ok()?;
     let (delete_marker_purge, body_end) = if kind == MrfKind::DeleteMarkerPurge {
         const PURGE_FIXED: usize = 16 + 16 + 32 + 4;
         if data.len() < identity_end.checked_add(PURGE_FIXED)? {
@@ -641,7 +668,7 @@ fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
         return None;
     }
     Some((
-        MrfIntent {
+        JournalRecord {
             bucket,
             object,
             version_id,
@@ -652,7 +679,6 @@ fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
             } else {
                 scope
             },
-            lease: None,
             enqueued_at_ms,
             attempts,
         },
@@ -660,21 +686,29 @@ fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
     ))
 }
 
-/// Decode a whole journal, stopping at the first torn or corrupt record.
-/// Returns the decoded intents and the number of trailing bytes discarded.
-pub(crate) fn decode_journal(data: &[u8]) -> (Vec<MrfIntent>, usize) {
-    let mut intents = Vec::new();
+fn scan_journal(data: &[u8], mut visit: impl FnMut(JournalRecord<'_>)) -> usize {
     let mut cursor = 0usize;
     while cursor < data.len() {
         match decode_one(&data[cursor..]) {
-            Some((intent, consumed)) => {
-                intents.push(intent);
+            Some((record, consumed)) => {
+                visit(record);
                 cursor += consumed;
             }
             None => break,
         }
     }
-    let truncated = data.len() - cursor;
+    data.len() - cursor
+}
+
+fn journal_is_complete(data: &[u8]) -> bool {
+    scan_journal(data, |_| {}) == 0
+}
+
+/// Decode a whole journal, stopping at the first torn or corrupt record.
+/// Returns the decoded intents and the number of trailing bytes discarded.
+pub(crate) fn decode_journal(data: &[u8]) -> (Vec<MrfIntent>, usize) {
+    let mut intents = Vec::new();
+    let truncated = scan_journal(data, |record| intents.push(record.into()));
     (intents, truncated)
 }
 
@@ -837,8 +871,8 @@ fn distinct_journal_disks<'a>(disks: impl IntoIterator<Item = &'a DiskStore>) ->
         .collect()
 }
 
-// Bound disk fan-out without serializing independent fsyncs. The caller keeps
-// each disk's commit steps in one future and waits for every replica result.
+// Bound disk fan-out and return every result in input order. Publication
+// callers keep each replica's commit steps in one future.
 fn journal_disk_io<I, F>(operations: I) -> impl std::future::Future<Output = Vec<F::Output>>
 where
     I: IntoIterator<Item = F>,
@@ -885,11 +919,10 @@ async fn read_mrf_lifecycle_checkpoint(
 /// Write the snapshot to every local disk; returns true when at least one
 /// disk accepted it, so a total write failure keeps the runtime dirty and
 /// the next tick retries the persist.
-async fn write_journal(path: &str, data: &[u8]) -> bool {
-    let payload = bytes::Bytes::copy_from_slice(data);
+async fn write_journal(path: &str, data: &bytes::Bytes) -> bool {
     let disks = journal_disks().await;
     let results = journal_disk_io(disks.into_iter().map(|disk| {
-        let payload = payload.clone();
+        let payload = data.clone();
         async move { disk.write_all(super::RUSTFS_META_BUCKET, path, payload).await }
     }))
     .await;
@@ -1038,27 +1071,36 @@ async fn submit_mrf_heal_request(
     Ok(receipt.result)
 }
 
-#[derive(Default)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct MrfCheckpointRecords {
-    authoritative: Vec<u8>,
-    legacy: Vec<u8>,
+    authoritative: bytes::Bytes,
+    legacy: bytes::Bytes,
     lifecycle: Vec<ResponsibilityCheckpoint>,
 }
 
-impl MrfCheckpointRecords {
-    fn append(&mut self, intent: &MrfIntent) -> Option<&[u8]> {
-        let start = self.authoritative.len();
-        if !encode_intent(intent, &mut self.authoritative) {
-            counter!("rustfs_heal_mrf_dropped_total", "reason" => "journal_identity_oversized").increment(1);
-            return None;
-        }
-        let encoded = &self.authoritative[start..];
-        if intent.kind == MrfKind::MetadataCorruption || intent.scope.is_none() {
-            self.legacy.extend_from_slice(encoded);
-        }
-        Some(encoded)
+fn append_checkpoint_intent<'a>(
+    authoritative: &'a mut Vec<u8>,
+    legacy_prefix_len: &mut usize,
+    legacy: &mut Option<Vec<u8>>,
+    intent: &MrfIntent,
+) -> Option<&'a [u8]> {
+    let start = authoritative.len();
+    if !encode_intent(intent, authoritative) {
+        counter!("rustfs_heal_mrf_dropped_total", "reason" => "journal_identity_oversized").increment(1);
+        return None;
     }
+    let encoded = &authoritative[start..];
+    if intent.kind == MrfKind::MetadataCorruption || intent.scope.is_none() {
+        if start == *legacy_prefix_len {
+            *legacy_prefix_len = authoritative.len();
+        } else {
+            // A compatible record after an excluded one makes the legacy
+            // mirror discontiguous. Materialize it only at that point.
+            let legacy = legacy.get_or_insert_with(|| authoritative[..*legacy_prefix_len].to_vec());
+            legacy.extend_from_slice(encoded);
+        }
+    }
+    Some(encoded)
 }
 
 struct MrfRuntime {
@@ -1437,16 +1479,25 @@ impl MrfRuntime {
     }
 
     fn snapshot(&self) -> MrfCheckpointRecords {
-        let mut snapshot = MrfCheckpointRecords::default();
+        let mut authoritative = Vec::new();
+        let mut legacy_prefix_len = 0;
+        let mut legacy = None;
         for intent in self.queue.intents() {
-            let _ = snapshot.append(intent);
+            let _ = append_checkpoint_intent(&mut authoritative, &mut legacy_prefix_len, &mut legacy, intent);
         }
         // Bind the lifecycle record to the exact published bytes, including
         // the record CRC, without running the codec a second time.
-        snapshot.lifecycle = self
-            .partial_writes
-            .checkpoint_records(|intent| snapshot.append(intent).map(|bytes| sha2::Sha256::digest(bytes).into()));
-        snapshot
+        let lifecycle = self.partial_writes.checkpoint_records(|intent| {
+            append_checkpoint_intent(&mut authoritative, &mut legacy_prefix_len, &mut legacy, intent)
+                .map(|bytes| sha2::Sha256::digest(bytes).into())
+        });
+        let authoritative = bytes::Bytes::from(authoritative);
+        let legacy = legacy.map_or_else(|| authoritative.slice(..legacy_prefix_len), bytes::Bytes::from);
+        MrfCheckpointRecords {
+            authoritative,
+            legacy,
+            lifecycle,
+        }
     }
 
     async fn flush(&mut self) -> bool {
@@ -1479,20 +1530,21 @@ impl MrfRuntime {
             ) else {
                 return false;
             };
-            Some(checkpoint)
+            Some(bytes::Bytes::from(checkpoint))
         };
         let (committed_persisted, committed_on_disk) = if authoritative.is_empty() {
             (true, false)
         } else {
-            match snapshot::publish_committed_snapshot_with_companion(
+            match snapshot::publish_committed_snapshot_with_companion_guarded(
                 &journal_disks().await,
                 self.checkpoint_owner,
                 self.next_checkpoint_sequence,
-                &authoritative,
+                snapshot::SnapshotPayload::Shared(&authoritative),
                 self.config.journal_max_bytes,
                 lifecycle_checkpoint
-                    .as_deref()
-                    .map(|bytes| (&MRF_LIFECYCLE_PATHS, bytes, lifecycle_byte_limit)),
+                    .as_ref()
+                    .map(|bytes| (&MRF_LIFECYCLE_PATHS, snapshot::SnapshotPayload::Shared(bytes), lifecycle_byte_limit)),
+                |_| std::future::ready(true),
             )
             .await
             {
@@ -1589,6 +1641,7 @@ impl MrfRuntime {
         ) else {
             return false;
         };
+        let lifecycle = bytes::Bytes::from(lifecycle);
         // A lost publication result must not regenerate the body or downgrade
         // the owner. An exact committed readback resolves it without new writes.
         let already_committed = match self.pending_lifecycle_commit_matches(&authoritative, &lifecycle).await {
@@ -1627,9 +1680,9 @@ impl MrfRuntime {
                         &disks,
                         owner,
                         sequence,
-                        &authoritative,
+                        snapshot::SnapshotPayload::Shared(&authoritative),
                         limit,
-                        Some((&MRF_LIFECYCLE_PATHS, &lifecycle, lifecycle_limit)),
+                        Some((&MRF_LIFECYCLE_PATHS, snapshot::SnapshotPayload::Shared(&lifecycle), lifecycle_limit)),
                         |stage| {
                             let proof = &proof;
                             let observed = &observed;
@@ -1677,8 +1730,8 @@ impl MrfRuntime {
 
     async fn finish_flush(
         &mut self,
-        authoritative: &[u8],
-        legacy: &[u8],
+        authoritative: &bytes::Bytes,
+        legacy: &bytes::Bytes,
         committed_persisted: bool,
         committed_on_disk: bool,
     ) -> bool {
@@ -2410,6 +2463,7 @@ async fn run_mrf_consumer_with_stop(
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut batch: Vec<MrfIntent> = Vec::with_capacity(runtime.config.replay_batch);
     let mut durable_batch = Vec::with_capacity(runtime.config.replay_batch);
+    let mut observed_online_drives: HashMap<(u32, u32), usize> = HashMap::new();
     let mut held_probe = tokio::task::JoinSet::new();
     let mut retirement_probe = tokio::task::JoinSet::new();
     let mut next_held_probe = tokio::time::Instant::now();
@@ -2556,6 +2610,21 @@ async fn run_mrf_consumer_with_stop(
                 counter!("rustfs_heal_mrf_held_absence_probe_total", "result" => result).increment(1);
             }
             _ = flush_tick.tick() => {
+                if runtime.partial_writes.depth() > 0 {
+                    let mut recovered_scopes = HashSet::new();
+                    for (scope, online_count) in manager.online_drive_counts_by_set().await {
+                        if let Some(previous) = observed_online_drives.insert(scope, online_count)
+                            && online_count > previous
+                        {
+                            recovered_scopes.insert(scope);
+                        }
+                    }
+                    runtime.partial_writes.wake_recovered_scopes(&recovered_scopes);
+                } else if !observed_online_drives.is_empty() {
+                    for (scope, online_count) in manager.online_drive_counts_by_set().await {
+                        observed_online_drives.insert(scope, online_count);
+                    }
+                }
                 let now = tokio::time::Instant::now();
                 let can_probe = runtime.replay_readable && held_probe.is_empty() && now >= next_held_probe;
                 let (retirement, held) = runtime.partial_writes.plan_maintenance(
@@ -2734,6 +2803,7 @@ mod tests {
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
         let completed = AtomicUsize::new(0);
+        let start = tokio::time::Instant::now();
         let results = journal_disk_io((0..9).map(|index| {
             let (active, peak, completed) = (&active, &peak, &completed);
             async move {
@@ -2748,6 +2818,10 @@ mod tests {
         .await;
 
         assert_eq!(peak.load(Ordering::SeqCst), MRF_JOURNAL_DISK_CONCURRENCY);
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "nine one-second operations should finish in three batches"
+        );
         assert_eq!(active.load(Ordering::SeqCst), 0);
         assert_eq!(completed.load(Ordering::SeqCst), 9, "an early failure must not skip later replicas");
         assert_eq!(results, vec![Err(0), Ok(1), Ok(2), Ok(3), Ok(4), Ok(5), Ok(6), Ok(7), Err(8)]);
@@ -2832,6 +2906,7 @@ mod tests {
     }
 
     fn assert_journal_record_rejected(record: &[u8]) {
+        assert!(!journal_is_complete(record));
         let (decoded, truncated) = decode_journal(record);
         assert!(decoded.is_empty());
         assert_eq!(truncated, record.len());
@@ -3920,6 +3995,7 @@ mod tests {
         snapshot::publish_committed_snapshot(&disks, runtime_owner, 8, &runtime_payload, journal_max_bytes)
             .await
             .expect("publish runtime checkpoint");
+        let runtime_payload = bytes::Bytes::from(runtime_payload);
         assert!(write_journal(MRF_SCOPED_JOURNAL_PATH, &runtime_payload).await);
         assert!(write_journal(MRF_JOURNAL_PATH, &runtime_payload).await);
 
@@ -4340,6 +4416,35 @@ mod tests {
     }
 
     #[test]
+    fn rollback_mirror_keeps_compatible_records_across_scoped_gaps() {
+        let head = intent("bucket", "head", 0);
+        let mut scoped = intent("bucket", "scoped", 0);
+        scoped.scope = Some(MrfScope {
+            pool_index: 1,
+            set_index: 0,
+        });
+        let tail = intent("bucket", "tail", 0);
+        let mut authoritative = Vec::new();
+        let mut legacy_prefix_len = 0;
+        let mut legacy = None;
+
+        for record in [&head, &scoped, &tail] {
+            append_checkpoint_intent(&mut authoritative, &mut legacy_prefix_len, &mut legacy, record)
+                .expect("fixture must encode");
+        }
+
+        assert_eq!(legacy_prefix_len, encoded_payload(&head).len());
+        assert_eq!(
+            legacy.expect("discontiguous mirror"),
+            [encoded_payload(&head), encoded_payload(&tail)].concat()
+        );
+        assert_eq!(
+            authoritative,
+            [encoded_payload(&head), encoded_payload(&scoped), encoded_payload(&tail)].concat()
+        );
+    }
+
+    #[test]
     fn rollback_legacy_payload_omits_scoped_only_responsibilities() {
         let mut scoped = intent("rollback-bucket", "scoped-only-object", 0);
         scoped.kind = MrfKind::PartialWrite;
@@ -4366,10 +4471,15 @@ mod tests {
             runtime_checkpoint: None,
             backoff_until: None,
         };
+        assert_eq!(runtime.queue.try_push_typed(compat.clone()), MrfQueuePushResult::Enqueued);
+        let compatible = runtime.snapshot();
+        assert!(!compatible.authoritative.is_empty());
+        assert_eq!(compatible.authoritative, compatible.legacy);
+        assert_eq!(compatible.authoritative.as_ptr(), compatible.legacy.as_ptr());
+
         runtime
             .admit_partial_write(scoped.clone(), Some(Uuid::new_v4()))
             .expect("admit scoped responsibility");
-        assert_eq!(runtime.queue.try_push_typed(compat.clone()), MrfQueuePushResult::Enqueued);
 
         let MrfCheckpointRecords {
             authoritative,
@@ -4379,6 +4489,7 @@ mod tests {
         let plain_bytes = encoded_payload(&compat);
         let scoped_bytes = encoded_payload(&scoped);
         assert_eq!(legacy, plain_bytes, "mirror reuses the exact unscoped bytes");
+        assert_eq!(legacy.as_ptr(), authoritative.as_ptr(), "the legacy prefix shares the checkpoint buffer");
         assert_eq!(authoritative, [plain_bytes, scoped_bytes].concat());
         let (_, consumed) = decode_one(&authoritative).expect("decode first record");
         let durable_digest: [u8; 32] = sha2::Sha256::digest(&authoritative[consumed..]).into();
@@ -4462,6 +4573,16 @@ mod tests {
         for intent in &intents {
             encode_intent(intent, &mut buf);
         }
+        let mut borrowed_records = 0;
+        assert_eq!(
+            scan_journal(&buf, |record| {
+                assert!(buf.as_ptr_range().contains(&record.bucket.as_ptr()));
+                assert!(buf.as_ptr_range().contains(&record.object.as_ptr()));
+                borrowed_records += 1;
+            }),
+            0
+        );
+        assert_eq!(borrowed_records, intents.len());
         let (decoded, truncated) = decode_journal(&buf);
         assert_eq!(truncated, 0);
         assert_eq!(decoded.len(), intents.len());

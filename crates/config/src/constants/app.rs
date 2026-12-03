@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::env::EnableState;
 use const_str::concat;
 
 /// Application name
@@ -23,8 +24,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Restart-required configuration for resource-scoped Vector maintenance.
 pub const S3VECTORS_MAINTENANCE_SUB_SYS: &str = "s3vectors_maintenance";
+/// Background maintenance starts only when explicitly enabled.
+pub const DEFAULT_S3VECTORS_MAINTENANCE_ENABLE: EnableState = EnableState::Off;
 /// Existing ordinary IAM account selected to execute Vector maintenance.
 pub const S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT: &str = "execution_account";
+/// Internal account selected only by an empty Vector maintenance account setting.
+pub const S3VECTORS_MAINTENANCE_SYSTEM_ACCOUNT: &str = "sys:vector-maintenance";
 /// Environment variable enabling or disabling the external S3 Vectors HTTP service.
 ///
 /// Defaults to `true`. Setting `0`, `false`, `off`, or `no` makes S3 Vectors

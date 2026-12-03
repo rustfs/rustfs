@@ -16,9 +16,7 @@ use crate::{
     ObjectKey,
     client::{BatchAcquireOutcome, LockCleanupOutcome, LockClient},
     error::{LockError, Result},
-    types::{
-        CacheFenceProof, CacheFenceStamp, LockAcquireStats, LockId, LockInfo, LockRequest, LockResponse, LockStatus, LockType,
-    },
+    types::{CacheFenceProof, CacheFenceStamp, LockAcquireStats, LockId, LockRequest, LockResponse, LockType},
 };
 use futures::{
     future::join_all,
@@ -36,7 +34,6 @@ use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tracing::{Instrument as _, debug, warn};
-use uuid::Uuid;
 
 const EVENT_DISTRIBUTED_LOCK_CLEANUP: &str = "distributed_lock_cleanup";
 const EVENT_NAMESPACE_LOCK_ACQUIRE: &str = "namespace_lock_acquire";
@@ -71,11 +68,6 @@ const DEFAULT_LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT_MS: u64 = 15;
 const LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(DEFAULT_LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT_MS);
 // A retrying writer must keep its queue position through longer reader holds.
 const LOCK_PEER_WRITER_RETRY_TIMEOUT: Duration = LOCK_PEER_ACQUIRE_TIMEOUT.saturating_mul(2);
-// Grace beyond a candidate anchor's own `acquire_timeout` before treating a
-// remote anchor as silently blackholed; prevents breaking anchor serialization
-// while the request is legitimately queued on a healthy anchor voter.
-const LOCK_ANCHOR_SILENT_FALLBACK_GRACE: Duration = Duration::from_millis(50);
-const LOCK_ANCHOR_POST_GRANT_HEDGE_INTERVAL: Duration = Duration::from_millis(50);
 const LOCK_ACQUIRE_SPARE_HEDGES: usize = 1;
 const REMOTE_LOCK_RPC_FAILED_PREFIX: &str = "remote lock rpc failed:";
 const REMOTE_LOCK_RPC_TIMED_OUT_PREFIX: &str = "remote lock rpc timed out:";
@@ -85,6 +77,7 @@ const UNRECOVERABLE_QUORUM_FAILURE_PREFIX: &str = "unrecoverable quorum failure"
 enum LockAcquireFailureKind {
     NonRetryable,
     RetryableContention,
+    AnchorContention,
     UnrecoverableQuorum,
 }
 
@@ -200,14 +193,6 @@ impl BatchLockPeerDiagnostics {
             }
         }
         diagnostics
-    }
-}
-
-/// Generate a new aggregate lock ID for multiple client locks
-fn generate_aggregate_lock_id(resource: &ObjectKey) -> LockId {
-    LockId {
-        resource: resource.clone(),
-        uuid: Uuid::new_v4().to_string(),
     }
 }
 
@@ -410,30 +395,47 @@ impl HeldLockEntry {
 
 /// Own grants and pending replies until normal completion transfers their cleanup.
 /// Cancelling the caller must not abort a reply that can still carry a grant.
-struct LockAcquireRound {
+struct LockAcquireRound<'a> {
     pending: JoinSet<LockAcquireTaskResult>,
     grants: Vec<HeldLockEntry>,
-    clients: Arc<[Arc<dyn LockClient>]>,
-    fallback_lock_id: LockId,
+    clients: &'a Arc<[Arc<dyn LockClient>]>,
+    fallback_lock_id: &'a LockId,
 }
 
-impl Drop for LockAcquireRound {
-    fn drop(&mut self) {
-        if !self.grants.is_empty() {
-            DistributedLock::spawn_release_cleanup(
-                self.grants.iter().map(HeldLockEntry::release_entry).collect(),
-                "distributed_lock_cancelled_acquisition",
-            );
-        }
+impl LockAcquireRound<'_> {
+    fn release_pending(&mut self, context: &'static str) {
         if !self.pending.is_empty() {
             DistributedLock::spawn_pending_cleanup(
                 std::mem::take(&mut self.pending),
-                self.clients.clone(),
-                self.fallback_lock_id.clone(),
-                "distributed_lock_cancelled_acquisition_cleanup",
+                Arc::clone(self.clients),
+                (*self.fallback_lock_id).clone(),
+                context,
             );
         }
     }
+
+    fn rollback(&mut self, confirmed_context: &'static str, pending_context: &'static str) -> usize {
+        let grants = std::mem::take(&mut self.grants);
+        let achieved = grants.len();
+        DistributedLock::spawn_release_cleanup(
+            grants.into_iter().map(|grant| (grant.lock_id, grant.client)).collect(),
+            confirmed_context,
+        );
+        self.release_pending(pending_context);
+        achieved
+    }
+}
+
+impl Drop for LockAcquireRound<'_> {
+    fn drop(&mut self) {
+        self.rollback("distributed_lock_cancelled_acquisition", "distributed_lock_cancelled_acquisition_cleanup");
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LockVoterRetry {
+    deadline: Option<Instant>,
+    attempts: u32,
 }
 
 /// Keep completed grants and every unconsumed batch reply owned across cancellation.
@@ -838,6 +840,7 @@ pub struct DistributedLock {
     namespace: Arc<str>,
     /// Quorum size for exclusive/write operations
     quorum: usize,
+    order_object_writes: bool,
 }
 
 type LockAcquireTaskResult = (usize, Result<LockResponse>);
@@ -869,13 +872,18 @@ fn normalized_batch_outcome(request: &LockRequest, outcome: Option<BatchAcquireO
     }
 }
 
-struct LockAcquireQuorumResult {
-    response: LockResponse,
-    individual_locks: Vec<HeldLockEntry>,
-    failure_kind: Option<LockAcquireFailureKind>,
+enum LockAcquireQuorumResult {
+    Granted(Vec<HeldLockEntry>, LockAcquireStats),
+    Failed(LockAcquireQuorumFailure),
+}
+
+struct LockAcquireQuorumFailure {
+    error: String,
+    achieved: usize,
+    kind: LockAcquireFailureKind,
     quorum_impossible: bool,
     attempt_timed_out: bool,
-    acquire_stats: LockAcquireStats,
+    dispatched_vote_rpcs: u32,
 }
 
 /// Whether both domains contain the same nonempty set of distinct write voters.
@@ -909,7 +917,12 @@ impl DistributedLock {
             clients,
             namespace,
             quorum: q,
+            order_object_writes: false,
         }
+    }
+
+    pub(crate) fn order_object_writes(&mut self) {
+        self.order_object_writes = true;
     }
 
     /// Get namespace identifier
@@ -977,84 +990,58 @@ impl DistributedLock {
         }
 
         let required_quorum = self.required_quorum(request.lock_type);
-        let LockAcquireQuorumResult {
-            response: resp,
-            individual_locks,
-            failure_kind,
-            acquire_stats,
-            ..
-        } = self.acquire_lock_quorum_with_retry_inner(request, contended_hint).await?;
-        if resp.success {
-            // Use aggregate lock_id from LockResponse's LockInfo
-            // The aggregate id is what we expose to callers; individual_locks carries
-            // the real (LockId, client) pairs that must be released.
-            let aggregate_lock_id = resp
-                .lock_info
-                .as_ref()
-                .map(|info| info.id.clone())
-                .unwrap_or_else(|| LockId::new_unique(&request.resource));
-
-            // Heartbeat operates on the per-client individual locks (their per-client ids), never
-            // the aggregate id, so refreshes round-trip to the exact backend entries.
-            let heartbeat = LockHeartbeatConfig {
-                ttl: request.ttl,
-                interval: derive_refresh_interval(individual_locks.len(), request.ttl, request.refresh_interval),
-                refresh_quorum: required_quorum,
-                owner: request.owner.clone(),
-                resource: request.resource.clone(),
-            };
-            Ok(Some(DistributedLockGuard::new_with_stats(
-                aggregate_lock_id,
-                individual_locks,
-                request.lock_type,
-                heartbeat,
-                track_write_votes,
-                acquire_stats,
-            )))
-        } else {
-            // Check if it's a timeout or quorum failure
-            if let Some(error_msg) = &resp.error {
-                if request.suppress_contention_logs {
-                    tracing::debug!(
-                        resource = %request.resource,
-                        owner = %request.owner,
-                        "acquire_lock_quorum contention: {}",
-                        error_msg
-                    );
-                } else if matches!(failure_kind, Some(LockAcquireFailureKind::NonRetryable)) {
+        match self.acquire_lock_quorum_with_retry(request, contended_hint).await? {
+            LockAcquireQuorumResult::Granted(grants, acquire_stats) => {
+                // Refresh and release use the exact IDs returned by the voters.
+                let heartbeat = LockHeartbeatConfig {
+                    ttl: request.ttl,
+                    interval: derive_refresh_interval(grants.len(), request.ttl, request.refresh_interval),
+                    refresh_quorum: required_quorum,
+                    owner: request.owner.clone(),
+                    resource: request.resource.clone(),
+                };
+                Ok(Some(DistributedLockGuard::new_with_stats(
+                    LockId::new_unique(&request.resource),
+                    grants,
+                    request.lock_type,
+                    heartbeat,
+                    track_write_votes,
+                    acquire_stats,
+                )))
+            }
+            LockAcquireQuorumResult::Failed(failure) => {
+                if !request.suppress_contention_logs && matches!(failure.kind, LockAcquireFailureKind::NonRetryable) {
                     warn!(
                         resource = %request.resource,
                         owner = %request.owner,
                         "acquire_lock_quorum error: {}",
-                        error_msg
+                        failure.error
                     );
-                } else if matches!(failure_kind, Some(LockAcquireFailureKind::RetryableContention)) {
-                    debug!(
-                        resource = %request.resource,
-                        owner = %request.owner,
-                        "acquire_lock_quorum contention: {}",
-                        error_msg
-                    );
-                } else {
+                } else if !request.suppress_contention_logs && matches!(failure.kind, LockAcquireFailureKind::UnrecoverableQuorum)
+                {
                     debug!(
                         resource = %request.resource,
                         owner = %request.owner,
                         "acquire_lock_quorum final failure: {}",
-                        error_msg
+                        failure.error
+                    );
+                } else {
+                    debug!(
+                        resource = %request.resource,
+                        owner = %request.owner,
+                        "acquire_lock_quorum contention: {}",
+                        failure.error
                     );
                 }
 
-                if matches!(failure_kind, Some(LockAcquireFailureKind::UnrecoverableQuorum)) {
-                    let achieved = individual_locks.len();
+                if matches!(failure.kind, LockAcquireFailureKind::UnrecoverableQuorum) {
                     Err(LockError::QuorumNotReached {
                         required: required_quorum,
-                        achieved,
+                        achieved: failure.achieved,
                     })
                 } else {
                     Ok(None)
                 }
-            } else {
-                Ok(None)
             }
         }
     }
@@ -1655,6 +1642,7 @@ impl DistributedLock {
         request: &LockRequest,
         next_client_index: &mut usize,
         target_pending: usize,
+        quorum_deadline: Instant,
         dispatched_vote_rpcs: &mut u32,
     ) {
         while pending.len() < target_pending {
@@ -1663,7 +1651,7 @@ impl DistributedLock {
             }
             let idx = *next_client_index;
             *next_client_index = (*next_client_index).saturating_add(1);
-            self.spawn_lock_request(pending, request, idx, dispatched_vote_rpcs);
+            self.spawn_lock_request(pending, request, idx, quorum_deadline, dispatched_vote_rpcs);
         }
     }
 
@@ -1672,16 +1660,22 @@ impl DistributedLock {
         pending: &mut JoinSet<LockAcquireTaskResult>,
         request: &LockRequest,
         idx: usize,
+        quorum_deadline: Instant,
         dispatched_vote_rpcs: &mut u32,
     ) {
         let Some(client) = self.clients.get(idx).cloned() else {
             return;
         };
         *dispatched_vote_rpcs = dispatched_vote_rpcs.saturating_add(1);
-        let request = request.clone();
+        let mut request = request.clone();
         let scheduled = Instant::now();
         pending.spawn(async move {
             let entered = Instant::now();
+            let remaining = quorum_deadline.saturating_duration_since(entered);
+            if remaining.is_zero() {
+                return (idx, Err(LockError::timeout(request.resource.to_string(), Duration::ZERO)));
+            }
+            request.acquire_timeout = request.acquire_timeout.min(remaining);
             let response = client.acquire_lock(&request).await;
             if scheduled.elapsed() >= Duration::from_millis(100) {
                 tracing::trace!(
@@ -2154,11 +2148,7 @@ impl DistributedLock {
                 while let Some(join_result) = pending.join_next().await {
                     match join_result {
                         Ok((idx, Ok(resp))) if resp.success => {
-                            let lock_id = resp
-                                .lock_info
-                                .as_ref()
-                                .map(|info| info.id.clone())
-                                .unwrap_or_else(|| fallback_lock_id.clone());
+                            let lock_id = resp.lock_info.map(|info| info.id).unwrap_or_else(|| fallback_lock_id.clone());
                             let Some(client) = clients.get(idx) else {
                                 tracing::warn!("{context}: missing client for pending lock cleanup at index {}", idx);
                                 continue;
@@ -2203,8 +2193,8 @@ impl DistributedLock {
         );
     }
 
-    fn log_failed_lock_response(&self, request: &LockRequest, idx: usize, error: String) {
-        if request.suppress_contention_logs || !should_warn_lock_failure(&error) {
+    fn log_failed_lock_response(&self, request: &LockRequest, idx: usize, error: &str) {
+        if request.suppress_contention_logs || !should_warn_lock_failure(error) {
             tracing::debug!(
                 resource = %request.resource,
                 owner = %request.owner,
@@ -2223,189 +2213,151 @@ impl DistributedLock {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    async fn acquire_lock_quorum_with_retry(&self, request: &LockRequest) -> Result<LockAcquireQuorumResult> {
-        self.acquire_lock_quorum_with_retry_inner(request, false).await
-    }
-
-    async fn acquire_lock_quorum_with_retry_inner(
+    async fn acquire_lock_quorum_with_retry(
         &self,
         request: &LockRequest,
         contended_hint: bool,
     ) -> Result<LockAcquireQuorumResult> {
-        let start = tokio::time::Instant::now();
-        let mut attempt = 1usize;
-        let mut last_result: Option<LockAcquireQuorumResult> = None;
-        let mut total_vote_rpcs = 0u32;
-        let mut any_contention = contended_hint;
+        let start = Instant::now();
+        let deadline = start.checked_add(request.acquire_timeout).unwrap_or(start);
+        let mut attempt = 1;
+        let mut last_failure: Option<LockAcquireQuorumFailure> = None;
+        let mut dispatched_vote_rpcs = 0_u32;
 
         loop {
-            let elapsed = start.elapsed();
-            if elapsed >= request.acquire_timeout {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 break;
             }
 
-            let remaining = request.acquire_timeout - elapsed;
             let mut attempt_request = request.clone();
-            let serialize_on_anchor = request.lock_type == LockType::Exclusive && (attempt > 1 || contended_hint);
-            // Only retryable contention (or locally observed hot-key queueing) serializes
-            // on the anchor. Give anchor-serialized writer attempts enough queue time to
-            // outlast readers that entered the gap, while bounding optimistic parallel
-            // round-1 Exclusive fanout on uncontended object keys.
-            let peer_wait_limit = if request.lock_type == LockType::Exclusive {
-                if serialize_on_anchor {
-                    LOCK_PEER_WRITER_RETRY_TIMEOUT
-                } else if crate::fast_lock::publication::applies(&request.resource) {
-                    LOCK_PEER_ACQUIRE_TIMEOUT
-                } else {
-                    Self::exclusive_first_attempt_probe_timeout()
-                }
+            // Give later writer attempts enough queue time to outlast readers that entered the gap.
+            let exclusive = request.lock_type == LockType::Exclusive;
+            let exclusive_retry = exclusive && (attempt > 1 || contended_hint);
+            let peer_wait_limit = if exclusive_retry {
+                LOCK_PEER_WRITER_RETRY_TIMEOUT
+            } else if exclusive && !crate::fast_lock::is_publication_fence(&request.resource) {
+                Self::exclusive_first_attempt_probe_timeout()
             } else {
                 LOCK_PEER_ACQUIRE_TIMEOUT
             };
             attempt_request.acquire_timeout = self.peer_acquire_timeout(remaining, peer_wait_limit);
             attempt_request.lock_id = LockId::new_unique(&request.resource);
 
-            let mut result = self
-                .acquire_lock_quorum_once_inner(&attempt_request, remaining, serialize_on_anchor)
-                .await?;
-            total_vote_rpcs = total_vote_rpcs.saturating_add(result.acquire_stats.vote_rpcs_dispatched);
-            any_contention |= attempt > 1 || result.acquire_stats.contended;
-            result.acquire_stats = LockAcquireStats {
-                vote_rpcs_dispatched: total_vote_rpcs,
-                attempts: u32::try_from(attempt).unwrap_or(u32::MAX),
-                contended: any_contention,
+            // Object writers start at the anchor. An anchor-only refusal can represent
+            // a single stale or contended voter, so the next attempt may bypass it.
+            let serialize_on_anchor = (exclusive_retry || (self.order_object_writes && exclusive))
+                && !last_failure
+                    .as_ref()
+                    .is_some_and(|failure| matches!(failure.kind, LockAcquireFailureKind::AnchorContention));
+            let failure = match self
+                .acquire_lock_quorum_once(&attempt_request, deadline, serialize_on_anchor)
+                .await?
+            {
+                LockAcquireQuorumResult::Granted(grants, mut stats) => {
+                    stats.vote_rpcs_dispatched = stats.vote_rpcs_dispatched.saturating_add(dispatched_vote_rpcs);
+                    stats.attempts = u32::try_from(attempt).unwrap_or(u32::MAX);
+                    stats.contended |= contended_hint || attempt > 1;
+                    return Ok(LockAcquireQuorumResult::Granted(grants, stats));
+                }
+                LockAcquireQuorumResult::Failed(failure) => failure,
             };
-            if !result.response.success {
-                tracing::trace!(
-                    target: "rustfs_lock::namespace_owner",
-                    event = EVENT_NAMESPACE_LOCK_ACQUIRE,
-                    component = LOG_COMPONENT_LOCK,
-                    subsystem = LOG_SUBSYSTEM_NAMESPACE,
-                    state = "failed",
-                    namespace = %self.namespace,
-                    resource = %request.resource,
-                    lock_id = %attempt_request.lock_id,
-                    mode = ?request.lock_type,
-                    attempt,
-                    required = self.required_quorum(request.lock_type),
-                    achieved = result.individual_locks.len(),
-                    failure = ?result.failure_kind,
-                    timeout_ms = remaining.as_millis(),
-                    peer_timeout_ms = attempt_request.acquire_timeout.as_millis(),
-                    "Namespace quorum acquisition round failed"
-                );
-            }
-            if result.response.success || !matches!(result.failure_kind, Some(LockAcquireFailureKind::RetryableContention)) {
-                return Ok(result);
+            dispatched_vote_rpcs = dispatched_vote_rpcs.saturating_add(failure.dispatched_vote_rpcs);
+            tracing::trace!(
+                target: "rustfs_lock::namespace_owner",
+                event = EVENT_NAMESPACE_LOCK_ACQUIRE,
+                component = LOG_COMPONENT_LOCK,
+                subsystem = LOG_SUBSYSTEM_NAMESPACE,
+                state = "failed",
+                namespace = %self.namespace,
+                resource = %request.resource,
+                lock_id = %attempt_request.lock_id,
+                mode = ?request.lock_type,
+                attempt,
+                required = self.required_quorum(request.lock_type),
+                achieved = failure.achieved,
+                failure = ?failure.kind,
+                timeout_ms = remaining.as_millis(),
+                peer_timeout_ms = attempt_request.acquire_timeout.as_millis(),
+                "Namespace quorum acquisition round failed"
+            );
+            if !matches!(
+                failure.kind,
+                LockAcquireFailureKind::RetryableContention | LockAcquireFailureKind::AnchorContention
+            ) {
+                return Ok(LockAcquireQuorumResult::Failed(failure));
             }
 
-            // A final retry can time out without establishing whether the
-            // previously observed quorum failure has recovered.
-            let remaining = request.acquire_timeout.saturating_sub(start.elapsed());
-            let preserve_quorum_failure = result.attempt_timed_out
+            // A final timeout cannot establish whether an earlier quorum failure recovered.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let preserve_quorum_failure = failure.attempt_timed_out
                 && remaining.is_zero()
-                && last_result.as_ref().is_some_and(|result| result.quorum_impossible);
+                && last_failure.as_ref().is_some_and(|failure| failure.quorum_impossible);
             if !preserve_quorum_failure {
-                last_result = Some(result);
+                last_failure = Some(failure);
             }
             if remaining.is_zero() {
                 break;
             }
             let backoff = Self::lock_acquire_retry_backoff(attempt, &mut rand::rng());
-            // Keep time for another acquire attempt instead of abandoning the
-            // caller's remaining budget when the jittered backoff grows large.
             tokio::time::sleep(backoff.min(remaining / 2)).await;
             attempt += 1;
         }
 
-        let final_stats = LockAcquireStats {
-            vote_rpcs_dispatched: total_vote_rpcs,
-            attempts: u32::try_from(attempt.saturating_sub(usize::from(last_result.is_some())).max(1)).unwrap_or(u32::MAX),
-            contended: any_contention || attempt > 1,
-        };
-        if let Some(mut result) = last_result {
-            if result.quorum_impossible {
-                result.failure_kind = Some(LockAcquireFailureKind::UnrecoverableQuorum);
-            }
-            result.acquire_stats = final_stats;
-            Ok(result)
-        } else {
-            Ok(LockAcquireQuorumResult {
-                response: LockResponse::failure("Lock acquisition timeout", request.acquire_timeout),
-                individual_locks: Vec::new(),
-                failure_kind: Some(LockAcquireFailureKind::RetryableContention),
-                quorum_impossible: false,
-                attempt_timed_out: true,
-                acquire_stats: LockAcquireStats {
-                    vote_rpcs_dispatched: 0,
-                    attempts: 0,
-                    contended: true,
-                },
-            })
+        let mut failure = last_failure.unwrap_or_else(|| Self::lock_acquire_attempt_timeout(0, None, None));
+        if failure.quorum_impossible {
+            failure.kind = LockAcquireFailureKind::UnrecoverableQuorum;
         }
+        Ok(LockAcquireQuorumResult::Failed(failure))
     }
 
-    fn lock_acquire_attempt_timeout_result(
-        timeout: Duration,
-        individual_locks: Vec<HeldLockEntry>,
+    fn lock_acquire_attempt_timeout(
+        achieved: usize,
         last_failure: Option<String>,
         last_failure_kind: Option<LockAcquireFailureKind>,
-        acquire_stats: LockAcquireStats,
-    ) -> LockAcquireQuorumResult {
-        let failure_kind = last_failure_kind.unwrap_or(LockAcquireFailureKind::RetryableContention);
-
+    ) -> LockAcquireQuorumFailure {
+        let kind = last_failure_kind.unwrap_or(LockAcquireFailureKind::RetryableContention);
         let mut error = "Lock acquisition timeout".to_string();
         if let Some(last_failure) = last_failure {
             error.push_str("; last failure: ");
             error.push_str(&last_failure);
         }
-
-        LockAcquireQuorumResult {
-            response: LockResponse::failure(error, timeout),
-            individual_locks,
-            failure_kind: Some(failure_kind),
-            quorum_impossible: matches!(failure_kind, LockAcquireFailureKind::UnrecoverableQuorum),
+        LockAcquireQuorumFailure {
+            error,
+            achieved,
+            kind,
+            quorum_impossible: matches!(kind, LockAcquireFailureKind::UnrecoverableQuorum),
             attempt_timed_out: true,
-            acquire_stats,
+            dispatched_vote_rpcs: 0,
         }
     }
 
     /// Quorum-based lock acquisition: success if at least the required quorum succeeds.
-    /// Collects all individual lock_ids from successful clients and creates an aggregate lock_id.
-    /// Returns the LockResponse with aggregate lock_id and individual lock mappings.
-    #[cfg_attr(not(test), allow(dead_code))]
-    async fn acquire_lock_quorum_once(&self, request: &LockRequest, quorum_timeout: Duration) -> Result<LockAcquireQuorumResult> {
-        self.acquire_lock_quorum_once_inner(request, quorum_timeout, false).await
-    }
-
-    async fn acquire_lock_quorum_once_inner(
+    /// Transfers the granted leases to the caller once quorum and deadlines are satisfied.
+    async fn acquire_lock_quorum_once(
         &self,
         request: &LockRequest,
-        quorum_timeout: Duration,
+        quorum_deadline: Instant,
         serialize_on_anchor: bool,
     ) -> Result<LockAcquireQuorumResult> {
         let voter_count =
             u32::try_from(self.clients.len().max(1)).map_err(|_| LockError::internal("lock voter count exceeds u32"))?;
         let required_quorum = self.required_quorum(request.lock_type);
         let anchor_serialized = serialize_on_anchor && self.clients.len() > 1;
-        let anchor_is_local = if anchor_serialized {
-            self.clients[0].is_local().await
-        } else {
-            false
-        };
         let attempt_started = Instant::now();
-        let quorum_deadline = attempt_started.checked_add(quorum_timeout).unwrap_or(attempt_started);
+        let quorum_timeout = quorum_deadline.saturating_duration_since(attempt_started);
+        if quorum_timeout.is_zero() {
+            return Ok(LockAcquireQuorumResult::Failed(Self::lock_acquire_attempt_timeout(0, None, None)));
+        }
         let grant_valid_until = attempt_started.checked_add(request.ttl).unwrap_or(attempt_started);
         let mut round = LockAcquireRound {
             pending: JoinSet::new(),
             grants: Vec::new(),
-            clients: self.clients.clone(),
-            fallback_lock_id: request.lock_id.clone(),
+            clients: &self.clients,
+            fallback_lock_id: &request.lock_id,
         };
         let mut next_client_index = 0usize;
-        let mut current_anchor_index = anchor_serialized.then_some(0usize);
-        let mut dispatched_vote_rpcs = 0u32;
+        let mut dispatched_vote_rpcs = 0_u32;
         let mut had_voter_contention = false;
         let initial_target = if anchor_serialized {
             1
@@ -2419,129 +2371,67 @@ impl DistributedLock {
             request,
             &mut next_client_index,
             initial_target,
+            quorum_deadline,
             &mut dispatched_vote_rpcs,
         );
         let mut last_failure = None;
         let mut last_failure_kind = None;
         let mut last_hard_failure_kind = None;
         let mut hard_failures = 0usize;
-        let mut peer_unavailable_failures = 0usize;
-        let mut anchor_definitive_contention = false;
-        let mut retry_at = vec![None; self.clients.len()];
-        let mut contention_retries = vec![0usize; self.clients.len()];
-        let start = attempt_started;
-        // A silent prefix must not hide healthy voters later in the list.
-        // When `anchor_serialized` waits on an in-process local anchor, it cannot
-        // blackhole on the network, so never break serialization before `clients[0]`
-        // answers; for a remote anchor, bound silent-blackhole fallback to sub-second.
-        let mut hedge_interval = if anchor_serialized {
-            if anchor_is_local {
-                quorum_timeout
-            } else {
-                request
-                    .acquire_timeout
-                    .saturating_add(LOCK_ANCHOR_SILENT_FALLBACK_GRACE)
-                    .min(quorum_timeout)
-            }
+        let mut retries: Vec<LockVoterRetry> = Vec::new();
+        let hedge_interval = request.acquire_timeout / voter_count;
+        // Let the anchor use its peer wait before hedging where the budget allows.
+        // Keep at least half the round available for a quorum without the anchor.
+        let first_hedge = if anchor_serialized {
+            request.acquire_timeout.saturating_add(hedge_interval).min(quorum_timeout / 2)
         } else {
-            request.acquire_timeout / voter_count
+            hedge_interval
         };
-        let hedge_timer = tokio::time::sleep(hedge_interval);
-        tokio::pin!(hedge_timer);
+        let hedge_timer = tokio::time::sleep_until(attempt_started.checked_add(first_hedge).unwrap_or(quorum_deadline));
+        let deadline_timer = tokio::time::sleep_until(quorum_deadline);
+        tokio::pin!(hedge_timer, deadline_timer);
 
         while !round.pending.is_empty() {
-            let remaining = quorum_timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                Self::spawn_release_cleanup(
-                    round.grants.iter().map(HeldLockEntry::release_entry).collect(),
-                    "distributed_lock_attempt_timeout",
-                );
-                Self::spawn_pending_cleanup(
-                    std::mem::take(&mut round.pending),
-                    self.clients.clone(),
-                    round.fallback_lock_id.clone(),
-                    "distributed_lock_attempt_timeout_cleanup",
-                );
-                return Ok(Self::lock_acquire_attempt_timeout_result(
-                    quorum_timeout,
-                    std::mem::take(&mut round.grants),
-                    last_failure,
-                    last_failure_kind,
-                    LockAcquireStats {
-                        vote_rpcs_dispatched: dispatched_vote_rpcs,
-                        attempts: 1,
-                        contended: true,
-                    },
-                ));
-            }
-
-            let next_retry = retry_at.iter().flatten().copied().min();
+            let next_retry = retries.iter().filter_map(|retry| retry.deadline).min();
             let next_result = tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(quorum_deadline) => None,
-                result = round.pending.join_next(), if !round.pending.is_empty() => result,
-                _ = tokio::time::sleep_until(next_retry.unwrap_or(quorum_deadline)), if next_retry.is_some() => {
+                _ = &mut deadline_timer => None,
+                result = round.pending.join_next() => result,
+                _ = async {
+                    if let Some(deadline) = next_retry {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if next_retry.is_some() => {
                     let now = Instant::now();
                     if now < quorum_deadline {
-                        for (idx, retry) in retry_at.iter_mut().enumerate() {
-                            if retry.is_some_and(|deadline| deadline <= now) {
-                                *retry = None;
-                                let mut retry_request = request.clone();
-                                retry_request.acquire_timeout = request.acquire_timeout.min(quorum_deadline - now);
-                                self.spawn_lock_request(
-                                    &mut round.pending,
-                                    &retry_request,
-                                    idx,
-                                    &mut dispatched_vote_rpcs,
-                                );
+                        for (idx, retry) in retries.iter_mut().enumerate() {
+                            if retry.deadline.is_some_and(|deadline| deadline <= now) {
+                                retry.deadline = None;
+                                self.spawn_lock_request(&mut round.pending, request, idx, quorum_deadline, &mut dispatched_vote_rpcs);
                             }
                         }
                     }
                     continue;
                 }
                 _ = &mut hedge_timer, if next_client_index < self.clients.len() => {
-                    if start.elapsed() < quorum_timeout {
-                        if current_anchor_index.is_some() && round.grants.is_empty() {
-                            current_anchor_index = Some(next_client_index);
-                        }
-                        let target_in_flight = round.pending.len().saturating_add(1);
+                    let now = Instant::now();
+                    if now < quorum_deadline {
+                        // A silent anchor should not force one timer interval per voter.
+                        let target_pending = if anchor_serialized && next_client_index == 1 {
+                            required_quorum.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
+                        } else {
+                            round.pending.len().saturating_add(1)
+                        };
                         self.spawn_lock_requests_until(
-                            &mut round.pending,
-                            request,
-                            &mut next_client_index,
-                            target_in_flight,
-                            &mut dispatched_vote_rpcs,
+                            &mut round.pending, request, &mut next_client_index, target_pending, quorum_deadline, &mut dispatched_vote_rpcs,
                         );
                     }
-                    hedge_timer.set(tokio::time::sleep(hedge_interval));
+                    hedge_timer.as_mut().reset(now.checked_add(hedge_interval).unwrap_or(quorum_deadline));
                     continue;
                 }
             };
-            let join_result = match next_result {
-                Some(join_result) => join_result,
-                None => {
-                    Self::spawn_release_cleanup(
-                        round.grants.iter().map(HeldLockEntry::release_entry).collect(),
-                        "distributed_lock_attempt_timeout",
-                    );
-                    Self::spawn_pending_cleanup(
-                        std::mem::take(&mut round.pending),
-                        self.clients.clone(),
-                        round.fallback_lock_id.clone(),
-                        "distributed_lock_attempt_timeout_cleanup",
-                    );
-                    return Ok(Self::lock_acquire_attempt_timeout_result(
-                        quorum_timeout,
-                        std::mem::take(&mut round.grants),
-                        last_failure,
-                        last_failure_kind,
-                        LockAcquireStats {
-                            vote_rpcs_dispatched: dispatched_vote_rpcs,
-                            attempts: 1,
-                            contended: true,
-                        },
-                    ));
-                }
+            let Some(join_result) = next_result else {
+                break;
             };
 
             match join_result {
@@ -2550,9 +2440,8 @@ impl DistributedLock {
                         let cache_fence_stamp = resp.cache_fence_stamp;
                         let lock_id = resp
                             .lock_info
-                            .as_ref()
-                            .map(|info| info.id.clone())
-                            .unwrap_or_else(|| round.fallback_lock_id.clone());
+                            .map(|info| info.id)
+                            .unwrap_or_else(|| (*round.fallback_lock_id).clone());
 
                         if let Some(client) = self.clients.get(idx) {
                             round.grants.push(HeldLockEntry {
@@ -2566,35 +2455,44 @@ impl DistributedLock {
                         }
                     } else {
                         let error = resp.error.unwrap_or_else(|| "unknown error".to_string());
+                        self.log_failed_lock_response(request, idx, &error);
                         // Only an authoritative no-grant response is safe to retry under
                         // the same ID. A successful or still-pending voter is never retried.
                         if is_definitive_lock_contention(&error) {
                             had_voter_contention = true;
-                            if current_anchor_index == Some(idx) {
-                                anchor_definitive_contention = true;
+                            // Before a hedge starts, let the anchor arbitrate contention
+                            // without acquiring partial votes at the remaining peers.
+                            if anchor_serialized && idx == 0 && next_client_index == 1 {
+                                return Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
+                                    error,
+                                    achieved: 0,
+                                    kind: LockAcquireFailureKind::AnchorContention,
+                                    quorum_impossible: false,
+                                    attempt_timed_out: false,
+                                    dispatched_vote_rpcs,
+                                }));
                             }
-                            contention_retries[idx] = contention_retries[idx].saturating_add(1);
-                            let backoff = LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF
-                                .saturating_mul(contention_retries[idx].try_into().unwrap_or(u32::MAX));
-                            retry_at[idx] = Instant::now()
+                            if retries.is_empty() {
+                                retries.resize(self.clients.len(), LockVoterRetry::default());
+                            }
+                            let retry = &mut retries[idx];
+                            retry.attempts = retry.attempts.saturating_add(1);
+                            let backoff = LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF.saturating_mul(retry.attempts);
+                            retry.deadline = Instant::now()
                                 .checked_add(backoff)
                                 .filter(|deadline| *deadline < quorum_deadline);
-                        } else {
-                            peer_unavailable_failures = peer_unavailable_failures.saturating_add(1);
                         }
                         let failure_kind = classify_lock_failure(&error);
                         if is_remote_lock_rpc_failure(&error) && !is_remote_lock_rpc_timeout(&error) {
                             hard_failures += 1;
                             last_hard_failure_kind = Some(failure_kind);
                         }
-                        self.log_failed_lock_response(request, idx, error.clone());
                         last_failure = Some(error);
                         last_failure_kind = Some(failure_kind);
                     }
                 }
                 Ok((idx, Err(err))) => {
                     hard_failures += 1;
-                    peer_unavailable_failures = peer_unavailable_failures.saturating_add(1);
                     let failure_kind = classify_lock_error_failure(&err);
                     tracing::warn!("Failed to acquire lock on client {}: {}", idx, err);
                     last_failure = Some(err.to_string());
@@ -2603,7 +2501,6 @@ impl DistributedLock {
                 }
                 Err(err) => {
                     hard_failures += 1;
-                    peer_unavailable_failures = peer_unavailable_failures.saturating_add(1);
                     tracing::warn!("Lock acquisition task join failed: {}", err);
                     last_failure = Some(err.to_string());
                     last_failure_kind = Some(LockAcquireFailureKind::NonRetryable);
@@ -2612,290 +2509,117 @@ impl DistributedLock {
             }
 
             if self.clients.len().saturating_sub(hard_failures) < required_quorum {
-                let rollback_count = round.grants.len();
-                Self::spawn_release_cleanup(
-                    round.grants.iter().map(HeldLockEntry::release_entry).collect(),
-                    "distributed_lock_quorum_rollback",
-                );
-                if !round.pending.is_empty() {
-                    Self::spawn_pending_cleanup(
-                        std::mem::take(&mut round.pending),
-                        self.clients.clone(),
-                        round.fallback_lock_id.clone(),
-                        "distributed_lock_failure_cleanup",
-                    );
-                }
-
+                let achieved = round.rollback("distributed_lock_quorum_rollback", "distributed_lock_failure_cleanup");
                 let mut error = format!(
-                    "Unrecoverable quorum failure: {rollback_count}/{required_quorum} required; {hard_failures} clients failed"
+                    "Unrecoverable quorum failure: {achieved}/{required_quorum} required; {hard_failures} clients failed"
                 );
                 if let Some(last_failure) = last_failure {
                     error.push_str("; last failure: ");
                     error.push_str(&last_failure);
                 }
-                let resp = LockResponse::failure(error, Duration::ZERO);
-                let failure_kind = last_hard_failure_kind.unwrap_or(LockAcquireFailureKind::UnrecoverableQuorum);
-                return Ok(LockAcquireQuorumResult {
-                    response: resp,
-                    individual_locks: std::mem::take(&mut round.grants),
-                    failure_kind: Some(failure_kind),
+                return Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
+                    error,
+                    achieved,
+                    kind: last_hard_failure_kind.unwrap_or(LockAcquireFailureKind::UnrecoverableQuorum),
                     quorum_impossible: true,
                     attempt_timed_out: false,
-                    acquire_stats: LockAcquireStats {
-                        vote_rpcs_dispatched: dispatched_vote_rpcs,
-                        attempts: 1,
-                        contended: had_voter_contention,
-                    },
-                });
+                    dispatched_vote_rpcs,
+                }));
             }
 
             if round.grants.len() >= required_quorum {
-                // Timeout polls its inner join first. A ready last vote must
-                // not override the acquisition deadline after a delayed poll.
-                if Instant::now() >= quorum_deadline {
-                    Self::spawn_release_cleanup(
-                        round.grants.iter().map(HeldLockEntry::release_entry).collect(),
-                        "distributed_lock_attempt_timeout",
-                    );
-                    Self::spawn_pending_cleanup(
-                        std::mem::take(&mut round.pending),
-                        self.clients.clone(),
-                        round.fallback_lock_id.clone(),
-                        "distributed_lock_attempt_timeout_cleanup",
-                    );
-                    return Ok(Self::lock_acquire_attempt_timeout_result(
-                        quorum_timeout,
-                        std::mem::take(&mut round.grants),
-                        last_failure,
-                        last_failure_kind,
-                        LockAcquireStats {
-                            vote_rpcs_dispatched: dispatched_vote_rpcs,
-                            attempts: 1,
-                            contended: true,
-                        },
-                    ));
+                let now = Instant::now();
+                if now >= quorum_deadline {
+                    break;
                 }
-                // Slow delivery must not turn grants whose conservative lease
-                // deadline already passed into a successful quorum.
-                if Instant::now() >= grant_valid_until {
-                    Self::spawn_release_cleanup(
-                        round.grants.iter().map(HeldLockEntry::release_entry).collect(),
-                        "distributed_lock_expired_quorum",
-                    );
-                    if !round.pending.is_empty() {
-                        Self::spawn_pending_cleanup(
-                            std::mem::take(&mut round.pending),
-                            self.clients.clone(),
-                            round.fallback_lock_id.clone(),
-                            "distributed_lock_expired_quorum_cleanup",
-                        );
-                    }
-                    return Ok(LockAcquireQuorumResult {
-                        response: LockResponse::failure(
-                            "Lock acquisition timeout: grant lease expired before quorum",
-                            Duration::ZERO,
-                        ),
-                        individual_locks: std::mem::take(&mut round.grants),
-                        failure_kind: Some(LockAcquireFailureKind::RetryableContention),
+                if now >= grant_valid_until {
+                    let achieved = round.rollback("distributed_lock_expired_quorum", "distributed_lock_expired_quorum_cleanup");
+                    return Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
+                        error: "Lock acquisition timeout: grant lease expired before quorum".to_string(),
+                        achieved,
+                        kind: LockAcquireFailureKind::RetryableContention,
                         quorum_impossible: false,
                         attempt_timed_out: false,
-                        acquire_stats: LockAcquireStats {
-                            vote_rpcs_dispatched: dispatched_vote_rpcs,
-                            attempts: 1,
-                            contended: true,
-                        },
-                    });
+                        dispatched_vote_rpcs,
+                    }));
                 }
-                if !round.pending.is_empty() {
-                    Self::spawn_pending_cleanup(
-                        std::mem::take(&mut round.pending),
-                        self.clients.clone(),
-                        round.fallback_lock_id.clone(),
-                        "distributed_lock_success_cleanup",
-                    );
-                }
-
-                let aggregate_lock_id = generate_aggregate_lock_id(&request.resource);
-                tracing::debug!(
-                    "Generated aggregate lock_id {} for {} individual locks on resource {}",
-                    aggregate_lock_id,
-                    round.grants.len(),
-                    request.resource
-                );
-
-                let resp = LockResponse::success(
-                    LockInfo {
-                        id: aggregate_lock_id,
-                        resource: request.resource.clone(),
-                        lock_type: request.lock_type,
-                        status: LockStatus::Acquired,
-                        owner: request.owner.clone(),
-                        acquired_at: std::time::SystemTime::now(),
-                        expires_at: std::time::SystemTime::now() + request.ttl,
-                        last_refreshed: std::time::SystemTime::now(),
-                        metadata: request.metadata.clone(),
-                        priority: request.priority,
-                        wait_start_time: None,
-                    },
-                    Duration::ZERO,
-                );
-                return Ok(LockAcquireQuorumResult {
-                    response: resp,
-                    individual_locks: std::mem::take(&mut round.grants),
-                    failure_kind: None,
-                    quorum_impossible: false,
-                    attempt_timed_out: false,
-                    acquire_stats: LockAcquireStats {
+                round.release_pending("distributed_lock_success_cleanup");
+                return Ok(LockAcquireQuorumResult::Granted(
+                    std::mem::take(&mut round.grants),
+                    LockAcquireStats {
                         vote_rpcs_dispatched: dispatched_vote_rpcs,
                         attempts: 1,
                         contended: had_voter_contention,
                     },
-                });
-            }
-
-            // When serializing a contended Exclusive retry on the active canonical anchor voter,
-            // yield immediately if that anchor rejected due to definitive lock contention rather
-            // than fanning out and split-voting on remaining voters. If the candidate anchor was
-            // offline, unreachable, or breaker-open (`!anchor_definitive_contention`) while a
-            // healthy majority still remains (`clients.len() - next_client_index >= required_quorum`),
-            // step sequentially to the next canonical voter (`clients[next_client_index]`) as the
-            // fallback anchor so competing nodes remain serialized instead of 3-way split-voting.
-            if anchor_serialized
-                && anchor_definitive_contention
-                && round.grants.is_empty()
-                && round.pending.is_empty()
-                && self.clients.len().saturating_sub(hard_failures) >= required_quorum
-            {
-                let mut error = format!("Anchor voter contended: 0/{required_quorum} required");
-                if let Some(last_failure) = last_failure {
-                    error.push_str("; last failure: ");
-                    error.push_str(&last_failure);
-                }
-                return Ok(LockAcquireQuorumResult {
-                    response: LockResponse::failure(error, Duration::ZERO),
-                    individual_locks: Vec::new(),
-                    failure_kind: Some(LockAcquireFailureKind::RetryableContention),
-                    quorum_impossible: false,
-                    attempt_timed_out: false,
-                    acquire_stats: LockAcquireStats {
-                        vote_rpcs_dispatched: dispatched_vote_rpcs,
-                        attempts: 1,
-                        contended: true,
-                    },
-                });
+                ));
             }
 
             let needed = required_quorum.saturating_sub(round.grants.len());
-            let target_pending = if anchor_serialized
-                && round.grants.is_empty()
-                && round.pending.is_empty()
-                && self.clients.len().saturating_sub(next_client_index) >= required_quorum
-            {
-                current_anchor_index = Some(next_client_index);
-                let next_is_local = self.clients[next_client_index].is_local().await;
-                hedge_interval = if next_is_local {
-                    quorum_timeout
-                } else {
-                    request
-                        .acquire_timeout
-                        .saturating_add(LOCK_ANCHOR_SILENT_FALLBACK_GRACE)
-                        .min(quorum_timeout)
-                };
-                hedge_timer.set(tokio::time::sleep(hedge_interval));
-                1
-            } else {
-                current_anchor_index = None;
-                if anchor_serialized && !round.grants.is_empty() {
-                    hedge_interval = LOCK_ANCHOR_POST_GRANT_HEDGE_INTERVAL.min(quorum_timeout);
-                    hedge_timer.set(tokio::time::sleep(hedge_interval));
-                }
-                needed.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
-            };
             self.spawn_lock_requests_until(
                 &mut round.pending,
                 request,
                 &mut next_client_index,
-                target_pending,
+                needed.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES),
+                quorum_deadline,
                 &mut dispatched_vote_rpcs,
             );
             let unstarted_clients = self.clients.len().saturating_sub(next_client_index);
             // Scheduled retries cannot rescue an otherwise impossible round. Roll back
             // its partial cohort so competing exclusive callers can make progress.
             if round.grants.len() + round.pending.len() + unstarted_clients < required_quorum {
-                let rollback_count = round.grants.len();
-                Self::spawn_release_cleanup(
-                    round.grants.iter().map(HeldLockEntry::release_entry).collect(),
-                    "distributed_lock_quorum_rollback",
-                );
-                if !round.pending.is_empty() {
-                    Self::spawn_pending_cleanup(
-                        std::mem::take(&mut round.pending),
-                        self.clients.clone(),
-                        round.fallback_lock_id.clone(),
-                        "distributed_lock_failure_cleanup",
-                    );
-                }
-
-                let mut error = format!("Failed to acquire quorum: {rollback_count}/{required_quorum} required");
-                let quorum_precluded_by_peer_failures =
-                    self.clients.len().saturating_sub(peer_unavailable_failures) < required_quorum;
-                let (failure_kind, quorum_impossible) = if hard_failures > 0 && quorum_precluded_by_peer_failures {
+                let achieved = round.rollback("distributed_lock_quorum_rollback", "distributed_lock_failure_cleanup");
+                let mut error = format!("Failed to acquire quorum: {achieved}/{required_quorum} required");
+                let quorum_impossible = hard_failures > 0;
+                let kind = if quorum_impossible {
                     error = format!(
-                        "Unrecoverable quorum failure: {rollback_count}/{required_quorum} required; {hard_failures} clients failed; {error}"
+                        "Unrecoverable quorum failure: {achieved}/{required_quorum} required; {hard_failures} clients failed; {error}"
                     );
-                    (last_hard_failure_kind.unwrap_or(LockAcquireFailureKind::UnrecoverableQuorum), true)
+                    last_hard_failure_kind.unwrap_or(LockAcquireFailureKind::UnrecoverableQuorum)
                 } else {
-                    (LockAcquireFailureKind::RetryableContention, false)
+                    LockAcquireFailureKind::RetryableContention
                 };
                 if let Some(last_failure) = last_failure {
                     error.push_str("; last failure: ");
                     error.push_str(&last_failure);
                 }
-                let resp = LockResponse::failure(error, Duration::ZERO);
-                return Ok(LockAcquireQuorumResult {
-                    response: resp,
-                    individual_locks: std::mem::take(&mut round.grants),
-                    failure_kind: Some(failure_kind),
+                return Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
+                    error,
+                    achieved,
+                    kind,
                     quorum_impossible,
                     attempt_timed_out: false,
-                    acquire_stats: LockAcquireStats {
-                        vote_rpcs_dispatched: dispatched_vote_rpcs,
-                        attempts: 1,
-                        contended: had_voter_contention || !quorum_impossible,
-                    },
-                });
+                    dispatched_vote_rpcs,
+                }));
             }
         }
 
-        let rollback_count = round.grants.len();
-        Self::spawn_release_cleanup(
-            round.grants.iter().map(HeldLockEntry::release_entry).collect(),
-            "distributed_lock_quorum_rollback",
-        );
-        let mut error = format!("Failed to acquire quorum: {rollback_count}/{required_quorum} required");
+        if Instant::now() >= quorum_deadline {
+            let achieved = round.rollback("distributed_lock_attempt_timeout", "distributed_lock_attempt_timeout_cleanup");
+            let mut failure = Self::lock_acquire_attempt_timeout(achieved, last_failure, last_failure_kind);
+            failure.dispatched_vote_rpcs = dispatched_vote_rpcs;
+            return Ok(LockAcquireQuorumResult::Failed(failure));
+        }
+
+        let achieved = round.rollback("distributed_lock_quorum_rollback", "distributed_lock_failure_cleanup");
+        let mut error = format!("Failed to acquire quorum: {achieved}/{required_quorum} required");
         if let Some(last_failure) = &last_failure {
             error.push_str("; last failure: ");
             error.push_str(last_failure);
         }
-        let resp = LockResponse::failure(error, Duration::ZERO);
-        let quorum_impossible =
-            hard_failures > 0 && self.clients.len().saturating_sub(peer_unavailable_failures) < required_quorum;
-        Ok(LockAcquireQuorumResult {
-            response: resp,
-            individual_locks: std::mem::take(&mut round.grants),
-            failure_kind: Some(if quorum_impossible {
-                last_hard_failure_kind.unwrap_or(LockAcquireFailureKind::UnrecoverableQuorum)
-            } else {
-                last_failure_kind.unwrap_or(LockAcquireFailureKind::RetryableContention)
-            }),
+        let quorum_impossible = hard_failures > 0;
+        let kind = if quorum_impossible {
+            last_hard_failure_kind.unwrap_or(LockAcquireFailureKind::UnrecoverableQuorum)
+        } else {
+            last_failure_kind.unwrap_or(LockAcquireFailureKind::RetryableContention)
+        };
+        Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
+            error,
+            achieved,
+            kind,
             quorum_impossible,
             attempt_timed_out: false,
-            acquire_stats: LockAcquireStats {
-                vote_rpcs_dispatched: dispatched_vote_rpcs,
-                attempts: 1,
-                contended: had_voter_contention || !quorum_impossible,
-            },
-        })
+            dispatched_vote_rpcs,
+        }))
     }
 }
 
@@ -2925,11 +2649,11 @@ mod batch_retry_tests;
 mod tests {
     use super::{
         BatchLockPeerDiagnostics, DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_INITIAL_BACKOFF_MS,
-        DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_MAX_BACKOFF_MS, DEFERRED_UNLOCK_BACKOFF, DistributedLock,
+        DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_MAX_BACKOFF_MS, DEFERRED_UNLOCK_BACKOFF, DistributedLock, HeldLockEntry,
         LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF, LOCK_ACQUIRE_SPARE_HEDGES, LOCK_PEER_ACQUIRE_TIMEOUT,
-        LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT, LOCK_PEER_WRITER_RETRY_TIMEOUT, LockAcquireFailureKind, LockLostSignal,
-        UNLOCK_RETRY_ATTEMPTS, UNLOCK_RETRY_BACKOFF, is_definitive_lock_contention, is_remote_lock_rpc_failure,
-        should_warn_lock_failure,
+        LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT, LOCK_PEER_WRITER_RETRY_TIMEOUT, LockAcquireFailureKind, LockAcquireQuorumFailure,
+        LockAcquireQuorumResult, LockLostSignal, UNLOCK_RETRY_ATTEMPTS, UNLOCK_RETRY_BACKOFF, is_definitive_lock_contention,
+        is_remote_lock_rpc_failure, should_warn_lock_failure,
     };
     use crate::{
         GlobalLockManager, LocalClient, LockCleanupOutcome, LockError, LockId, LockInfo, LockRequest, LockResponse, LockStats,
@@ -2945,6 +2669,13 @@ mod tests {
         time::Duration,
     };
     use tokio::time::Instant;
+
+    fn expect_quorum_failure(result: LockAcquireQuorumResult) -> LockAcquireQuorumFailure {
+        let LockAcquireQuorumResult::Failed(failure) = result else {
+            panic!("expected quorum acquisition to fail");
+        };
+        failure
+    }
 
     #[derive(Clone, Copy, Debug)]
     enum RefreshOutcome {
@@ -3396,6 +3127,73 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(counters.iter().filter(|counter| counter.load(Ordering::SeqCst) > 0).count() >= 3);
         drop(guard);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_writer_leaves_other_voters_free_while_waiting_for_the_first_vote() {
+        let peers: Vec<_> = (0..4)
+            .map(|index| {
+                let delay = if index == 0 {
+                    Duration::from_millis(30)
+                } else {
+                    Duration::ZERO
+                };
+                Arc::new(SequencedClient::new(
+                    vec![AcquirePlan::Success { delay }],
+                    Arc::new(Mutex::new(Vec::new())),
+                ))
+            })
+            .collect();
+        let mut lock = DistributedLock::new(
+            "hot-write".to_owned(),
+            peers.iter().map(|peer| peer.clone() as Arc<dyn LockClient>).collect(),
+            3,
+        );
+        lock.order_object_writes();
+        let writer = tokio::spawn(async move {
+            let request = LockRequest::new(ObjectKey::new("bucket", "hot"), LockType::Exclusive, "writer")
+                .with_acquire_timeout(Duration::from_secs(5));
+            lock.acquire_guard(&request).await
+        });
+        while peers[0].requested_acquires.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(10)).await;
+        assert!(
+            peers[1..]
+                .iter()
+                .all(|peer| peer.requested_acquires.load(Ordering::SeqCst) == 0)
+        );
+        let guard = writer.await.expect("writer task").expect("acquire").expect("write quorum");
+        assert_eq!(guard.entries.len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn contended_write_retry_can_form_a_quorum_without_the_first_voter() {
+        let peers = (0..4)
+            .map(|index| {
+                let delay = if index == 0 { Duration::from_secs(30) } else { Duration::ZERO };
+                Arc::new(SequencedClient::new(
+                    vec![AcquirePlan::Success { delay }],
+                    Arc::new(Mutex::new(Vec::new())),
+                )) as Arc<dyn LockClient>
+            })
+            .collect();
+        let lock = DistributedLock::new("hot-write-fallback".to_owned(), peers, 3);
+        let budget = Duration::from_secs(2);
+        let request =
+            LockRequest::new(ObjectKey::new("bucket", "hot"), LockType::Exclusive, "writer").with_acquire_timeout(budget);
+        let started = Instant::now();
+        let votes = lock
+            .acquire_lock_quorum_once(&request, started + budget, true)
+            .await
+            .expect("retry round");
+        let LockAcquireQuorumResult::Granted(votes, _) = votes else {
+            panic!("the remaining voters should form quorum");
+        };
+        assert_eq!(votes.len(), 3);
+        assert!(started.elapsed() < budget);
+        DistributedLock::release_entries(votes.iter().map(HeldLockEntry::release_entry).collect(), "test_ordered_retry").await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -4464,6 +4262,156 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn exclusive_retry_skips_unresponsive_anchor_without_skipping_quorum() {
+        for (plan, expected_elapsed) in [
+            (
+                AcquirePlan::Failure {
+                    error: "Remote lock RPC timed out: peer request breaker is open",
+                    delay: Duration::ZERO,
+                },
+                Duration::ZERO,
+            ),
+            (
+                AcquirePlan::Failure {
+                    error: "Remote lock RPC timed out: transport deadline exceeded",
+                    delay: Duration::ZERO,
+                },
+                Duration::ZERO,
+            ),
+            (
+                AcquirePlan::Success {
+                    delay: Duration::from_secs(3),
+                },
+                Duration::from_secs(1),
+            ),
+        ] {
+            let anchor = Arc::new(SequencedClient::new(vec![plan], Arc::default()));
+            let clients = std::iter::once(anchor.clone() as Arc<dyn LockClient>)
+                .chain((0..3).map(|_| Arc::new(SequencedClient::new(Vec::new(), Arc::default())) as Arc<dyn LockClient>))
+                .collect();
+            let lock = DistributedLock::new("test".to_owned(), clients, 3);
+            let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
+                .with_acquire_timeout(Duration::from_secs(2));
+            let started = tokio::time::Instant::now();
+
+            let result = lock
+                .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, true)
+                .await
+                .expect("the three remaining peers can form quorum");
+
+            let LockAcquireQuorumResult::Granted(grants, _) = result else {
+                panic!("the three remaining voters should form quorum");
+            };
+            assert_eq!(grants.len(), 3);
+            assert_eq!(started.elapsed(), expected_elapsed);
+            assert_eq!(anchor.requested_acquires.load(Ordering::SeqCst), 1);
+            wait_for_acquisition_cleanup(&[anchor]).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exclusive_retry_avoids_fanout_after_definitive_anchor_contention() {
+        for delay in [Duration::ZERO, Duration::from_millis(750)] {
+            let anchor = Arc::new(SequencedClient::new(
+                vec![AcquirePlan::Failure {
+                    error: "Lock acquisition timeout",
+                    delay,
+                }],
+                Arc::default(),
+            ));
+            let others: Vec<_> = (0..3)
+                .map(|_| Arc::new(SequencedClient::new(Vec::new(), Arc::default())))
+                .collect();
+            let clients = std::iter::once(anchor as Arc<dyn LockClient>)
+                .chain(others.iter().cloned().map(|client| client as Arc<dyn LockClient>))
+                .collect();
+            let lock = DistributedLock::new("test".to_owned(), clients, 3);
+            let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
+                .with_acquire_timeout(Duration::from_secs(2));
+
+            let result = lock
+                .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, true)
+                .await
+                .expect("the first voter can report definitive contention");
+
+            let fallback_calls: usize = others
+                .iter()
+                .map(|client| client.requested_acquires.load(Ordering::SeqCst))
+                .sum();
+            assert_eq!(fallback_calls, 0, "anchor replied after {delay:?}");
+            let failure = expect_quorum_failure(result);
+            assert_matches!(failure.kind, LockAcquireFailureKind::AnchorContention);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exclusive_retry_hedge_dispatches_the_remaining_quorum_with_the_remaining_budget() {
+        let anchor = Arc::new(SequencedClient::new(
+            vec![AcquirePlan::Success {
+                delay: Duration::from_secs(3),
+            }],
+            Arc::default(),
+        ));
+        let seen_timeouts = Arc::new(Mutex::new(Vec::new()));
+        let clients = std::iter::once(anchor as Arc<dyn LockClient>)
+            .chain((0..3).map(|_| TimeoutRecordingClient::new(seen_timeouts.clone()).into_client()))
+            .collect();
+        let lock = DistributedLock::new("test".to_owned(), clients, 3);
+        let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
+            .with_acquire_timeout(Duration::from_secs(2));
+        let started = tokio::time::Instant::now();
+
+        let result = lock
+            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, true)
+            .await
+            .expect("the silent anchor must leave time for the remaining voters");
+
+        expect_quorum_failure(result);
+        let calls = seen_timeouts.lock().expect("record fallback voter waits");
+        assert!(calls.len() >= 3);
+        for (_, dispatched, wait) in &calls[..3] {
+            assert_eq!(dispatched.duration_since(started), request.acquire_timeout / 2);
+            assert!(*wait <= request.acquire_timeout.saturating_sub(dispatched.duration_since(started)));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exclusive_retry_can_bypass_an_anchor_with_an_isolated_contender() {
+        let anchor = Arc::new(SequencedClient::new(
+            (0..16)
+                .map(|_| AcquirePlan::Failure {
+                    error: "Lock acquisition timeout",
+                    delay: Duration::ZERO,
+                })
+                .collect(),
+            Arc::default(),
+        ));
+        let clients = std::iter::once(anchor as Arc<dyn LockClient>)
+            .chain((0..3).map(|_| {
+                Arc::new(SequencedClient::new(
+                    vec![AcquirePlan::Failure {
+                        error: "Lock acquisition timeout",
+                        delay: Duration::ZERO,
+                    }],
+                    Arc::default(),
+                )) as Arc<dyn LockClient>
+            }))
+            .collect();
+        let lock = DistributedLock::new("test".to_owned(), clients, 3);
+        let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
+            .with_acquire_timeout(Duration::from_secs(4))
+            .with_refresh_interval(Duration::ZERO);
+
+        let guard = lock
+            .acquire_guard(&request)
+            .await
+            .expect("the other three voters remain available")
+            .expect("one contended voter must not control all later rounds");
+
+        assert_eq!(guard.entries.len(), 3);
+    }
+
     fn clients_with_initial_quorum_loss(retries: &[AcquirePlan]) -> Vec<Arc<dyn LockClient>> {
         (0..4)
             .map(|index| {
@@ -4766,7 +4714,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn acquire_quorum_timeout_preserves_partial_grants() {
+    async fn expired_caller_deadline_skips_the_next_round() {
+        let client = Arc::new(SequencedClient::new(Vec::new(), Arc::default()));
+        let lock = DistributedLock::new("test".to_owned(), vec![client.clone()], 1);
+        let request = LockRequest::new(ObjectKey::new("bucket", "expired"), LockType::Exclusive, "owner")
+            .with_acquire_timeout(Duration::from_secs(1));
+        let deadline = Instant::now() + request.acquire_timeout;
+        tokio::time::advance(request.acquire_timeout).await;
+
+        let failure = expect_quorum_failure(
+            lock.acquire_lock_quorum_once(&request, deadline, false)
+                .await
+                .expect("expired round should finish without a peer request"),
+        );
+        assert!(failure.attempt_timed_out);
+        assert_eq!(failure.achieved, 0);
+        assert_eq!(client.requested_acquires.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquire_quorum_timeout_reports_and_releases_partial_grants() {
         let clients = (0..4)
             .map(|index| {
                 Arc::new(SequencedClient::new(
@@ -4785,14 +4752,13 @@ mod tests {
         let request = LockRequest::new(ObjectKey::new("bucket", "partial-grants"), LockType::Shared, "owner")
             .with_acquire_timeout(Duration::from_secs(1));
         let result = lock
-            .acquire_lock_quorum_once(&request, request.acquire_timeout)
+            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
             .await
             .expect("partial quorum should return a timeout response");
-        assert!(!result.response.success);
-        assert!(result.attempt_timed_out);
-        assert_matches!(result.failure_kind, Some(LockAcquireFailureKind::RetryableContention));
-        assert_eq!(result.individual_locks.len(), 1, "retain received grants for timeout diagnostics");
-        assert_eq!(result.individual_locks[0].lock_id, request.lock_id);
+        let failure = expect_quorum_failure(result);
+        assert!(failure.attempt_timed_out);
+        assert_matches!(failure.kind, LockAcquireFailureKind::RetryableContention);
+        assert_eq!(failure.achieved, 1, "report the confirmed grant in timeout diagnostics");
         wait_for_acquisition_cleanup(&clients).await;
     }
 
@@ -4811,18 +4777,10 @@ mod tests {
         let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
             .with_acquire_timeout(Duration::from_millis(120));
 
-        let result = lock.acquire_lock_quorum_with_retry(&request).await.unwrap();
+        let failure = expect_quorum_failure(lock.acquire_lock_quorum_with_retry(&request, false).await.unwrap());
 
-        assert_matches!(result.failure_kind, Some(LockAcquireFailureKind::NonRetryable));
-        assert!(
-            result
-                .response
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("permission denied")),
-            "unexpected response: {:?}",
-            result.response
-        );
+        assert_matches!(failure.kind, LockAcquireFailureKind::NonRetryable);
+        assert!(failure.error.contains("permission denied"), "unexpected error: {}", failure.error);
     }
 
     #[tokio::test]
@@ -5004,11 +4962,11 @@ mod tests {
             let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
                 .with_acquire_timeout(Duration::from_secs(2));
             let result = lock
-                .acquire_lock_quorum_once(&request, request.acquire_timeout)
+                .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
                 .await
                 .expect("round result");
-            assert!(!result.response.success);
-            assert!(result.attempt_timed_out);
+            let failure = expect_quorum_failure(result);
+            assert!(failure.attempt_timed_out);
             assert_eq!(clients[2].requested_acquires.load(Ordering::SeqCst), 1);
             wait_for_acquisition_cleanup(&clients).await;
         }
@@ -5026,13 +4984,13 @@ mod tests {
             .with_acquire_timeout(Duration::from_secs(2));
         let started = Instant::now();
         let result = lock
-            .acquire_lock_quorum_once(&request, request.acquire_timeout)
+            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
             .await
             .expect("round result");
-        assert!(!result.response.success);
-        assert!(result.attempt_timed_out);
+        let failure = expect_quorum_failure(result);
+        assert!(failure.attempt_timed_out);
         assert_eq!(started.elapsed(), request.acquire_timeout);
-        assert_eq!(result.individual_locks.len(), 2, "retries must not duplicate existing votes");
+        assert_eq!(failure.achieved, 2, "retries must not duplicate existing votes");
         assert_eq!(clients[2].requested_acquires.load(Ordering::SeqCst), 4, "250ms, 500ms, 750ms backoffs");
         wait_for_acquisition_cleanup(&clients).await;
     }
@@ -5063,12 +5021,12 @@ mod tests {
             .with_acquire_timeout(Duration::from_secs(2));
         let started = Instant::now();
         let result = lock
-            .acquire_lock_quorum_once(&request, request.acquire_timeout)
+            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
             .await
             .expect("round result");
-        assert!(!result.response.success);
+        let failure = expect_quorum_failure(result);
         assert!(
-            !result.attempt_timed_out,
+            !failure.attempt_timed_out,
             "a split minority must yield instead of retaining grants until the deadline"
         );
         assert_eq!(started.elapsed(), Duration::ZERO);
@@ -5091,11 +5049,11 @@ mod tests {
         let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
             .with_acquire_timeout(Duration::from_secs(1));
         let result = lock
-            .acquire_lock_quorum_once(&request, request.acquire_timeout)
+            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
             .await
             .expect("round result");
-        assert!(!result.response.success);
-        assert!(result.attempt_timed_out);
+        let failure = expect_quorum_failure(result);
+        assert!(failure.attempt_timed_out);
         assert_eq!(clients[2].requested_acquires.load(Ordering::SeqCst), 2);
         wait_for_acquisition_cleanup(&clients).await;
     }
@@ -5204,9 +5162,11 @@ mod tests {
         );
         let request = LockRequest::new(ObjectKey::new("bucket", "ready-after-deadline"), LockType::Shared, "owner")
             .with_acquire_timeout(Duration::from_secs(5));
-        let mut attempt = Box::pin(tokio::task::unconstrained(
-            lock.acquire_lock_quorum_once(&request, request.acquire_timeout),
-        ));
+        let mut attempt = Box::pin(tokio::task::unconstrained(lock.acquire_lock_quorum_once(
+            &request,
+            Instant::now() + request.acquire_timeout,
+            false,
+        )));
         assert!(matches!(poll!(&mut attempt), Poll::Pending));
         tokio::time::timeout(Duration::from_secs(1), async {
             while clients
@@ -5234,11 +5194,8 @@ mod tests {
         .await
         .expect("late votes must be queued before the coordinator resumes");
         let result = attempt.await.expect("an expired round should return a response");
-        assert!(
-            !result.response.success,
-            "ready join results must not override the caller's expired budget"
-        );
-        assert!(result.attempt_timed_out);
+        let failure = expect_quorum_failure(result);
+        assert!(failure.attempt_timed_out, "ready join results must respect the expired caller budget");
         wait_for_acquisition_cleanup(&clients).await;
     }
 
@@ -5735,156 +5692,5 @@ mod tests {
             "only the below-quorum key's partial grant is released synchronously"
         );
         drop(results);
-    }
-
-    #[tokio::test]
-    async fn exclusive_retry_fans_out_to_remaining_voters_when_anchor_times_out_or_breaker_opens() {
-        #[derive(Debug)]
-        struct FixedResponseClient {
-            calls: Arc<std::sync::atomic::AtomicUsize>,
-            response: LockResponse,
-        }
-
-        #[async_trait::async_trait]
-        impl LockClient for FixedResponseClient {
-            async fn acquire_lock(&self, request: &LockRequest) -> crate::Result<LockResponse> {
-                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if self.response.success {
-                    Ok(LockResponse::success(
-                        LockInfo {
-                            id: request.lock_id.clone(),
-                            resource: request.resource.clone(),
-                            lock_type: request.lock_type,
-                            status: crate::LockStatus::Acquired,
-                            owner: request.owner.clone(),
-                            acquired_at: std::time::SystemTime::now(),
-                            expires_at: std::time::SystemTime::now() + request.ttl,
-                            last_refreshed: std::time::SystemTime::now(),
-                            metadata: request.metadata.clone(),
-                            priority: request.priority,
-                            wait_start_time: None,
-                        },
-                        Duration::ZERO,
-                    ))
-                } else {
-                    Ok(self.response.clone())
-                }
-            }
-
-            async fn release(&self, _lock_id: &LockId) -> crate::Result<bool> {
-                Ok(true)
-            }
-
-            async fn refresh(&self, _lock_id: &LockId) -> crate::Result<bool> {
-                Ok(true)
-            }
-
-            async fn force_release(&self, _lock_id: &LockId) -> crate::Result<bool> {
-                Ok(true)
-            }
-
-            async fn check_status(&self, _lock_id: &LockId) -> crate::Result<Option<LockInfo>> {
-                Ok(None)
-            }
-
-            async fn get_stats(&self) -> crate::Result<LockStats> {
-                Ok(LockStats::default())
-            }
-
-            async fn close(&self) -> crate::Result<()> {
-                Ok(())
-            }
-
-            async fn is_online(&self) -> bool {
-                true
-            }
-
-            async fn is_local(&self) -> bool {
-                false
-            }
-        }
-
-        for anchor_error in [
-            "RPC request backoff active for lock on http://127.0.0.1:9000",
-            "remote lock RPC lock on http://127.0.0.1:9000 timed out after 1s",
-        ] {
-            let c0_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let c1_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let c2_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let c0: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
-                calls: Arc::clone(&c0_calls),
-                response: LockResponse::failure(anchor_error, Duration::ZERO),
-            });
-            let grant_template = LockResponse::success(
-                LockInfo {
-                    id: LockId::new(ObjectKey::new("bucket", "key")),
-                    resource: ObjectKey::new("bucket", "key"),
-                    lock_type: LockType::Exclusive,
-                    status: crate::LockStatus::Acquired,
-                    owner: "owner".to_string(),
-                    acquired_at: std::time::SystemTime::now(),
-                    expires_at: std::time::SystemTime::now() + Duration::from_secs(30),
-                    last_refreshed: std::time::SystemTime::now(),
-                    metadata: Default::default(),
-                    priority: Default::default(),
-                    wait_start_time: None,
-                },
-                Duration::ZERO,
-            );
-            let c1: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
-                calls: Arc::clone(&c1_calls),
-                response: grant_template.clone(),
-            });
-            let c2: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
-                calls: Arc::clone(&c2_calls),
-                response: grant_template,
-            });
-
-            let lock = DistributedLock::new("anchor-breaker-test".to_string(), vec![c0, c1, c2], 2);
-            let request = LockRequest::new(ObjectKey::new("bucket", "key"), LockType::Exclusive, "owner")
-                .with_acquire_timeout(Duration::from_millis(500))
-                .with_ttl(Duration::from_secs(30));
-
-            let outcome = lock
-                .acquire_lock_quorum_once_inner(&request, Duration::from_millis(500), true)
-                .await
-                .expect("quorum attempt must complete");
-            assert!(
-                outcome.response.is_success(),
-                "anchor error `{anchor_error}` must fall through to remaining voters and reach 2/3 quorum"
-            );
-            assert_eq!(c0_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert_eq!(c1_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert_eq!(c2_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        }
-
-        // Conversely, definitive contention on the anchor must still short-circuit without
-        // contacting the remaining voters.
-        let c0_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let c1_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let c0: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
-            calls: Arc::clone(&c0_calls),
-            response: LockResponse::failure("Lock conflict: resource held by other", Duration::ZERO),
-        });
-        let c1: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
-            calls: Arc::clone(&c1_calls),
-            response: LockResponse::failure("unused", Duration::ZERO),
-        });
-        let c2: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
-            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            response: LockResponse::failure("unused", Duration::ZERO),
-        });
-        let lock = DistributedLock::new("anchor-contention-test".to_string(), vec![c0, c1, c2], 2);
-        let request = LockRequest::new(ObjectKey::new("bucket", "key"), LockType::Exclusive, "owner")
-            .with_acquire_timeout(Duration::from_millis(500))
-            .with_ttl(Duration::from_secs(30));
-        let outcome = lock
-            .acquire_lock_quorum_once_inner(&request, Duration::from_millis(500), true)
-            .await
-            .expect("contention attempt must complete");
-        assert!(!outcome.response.is_success());
-        assert!(matches!(outcome.failure_kind, Some(LockAcquireFailureKind::RetryableContention)));
-        assert_eq!(c0_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(c1_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

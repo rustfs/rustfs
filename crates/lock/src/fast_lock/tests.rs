@@ -32,6 +32,61 @@ mod fast_lock_tests {
         FastObjectLockManager::with_config(config)
     }
 
+    #[tokio::test]
+    async fn ordinary_writers_cannot_barge_ahead_of_waiters() {
+        let manager = create_test_manager();
+        let key = ObjectKey::new("bucket", "ordinary");
+        let holder = manager.acquire_write_lock(key.clone(), "holder").await.expect("hold the key");
+        let first = manager.acquire_write_lock(key.clone(), "first");
+        let second = manager.acquire_write_lock(key.clone(), "second");
+        tokio::pin!(first, second);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(holder);
+
+        // Poll the newcomer before allowing a notified waiter to run.
+        let newcomer = manager.acquire_write_lock(key, "newcomer");
+        tokio::pin!(newcomer);
+        assert!(futures::poll!(&mut newcomer).is_pending(), "new writer overtook queued writers");
+        assert!(futures::poll!(&mut second).is_pending(), "second writer overtook first");
+        let first = first.await.expect("first writer progresses");
+        assert!(futures::poll!(&mut newcomer).is_pending());
+        drop(first);
+        assert!(futures::poll!(&mut newcomer).is_pending(), "new writer overtook second");
+        drop(second.await.expect("second writer progresses"));
+        drop(newcomer.await.expect("last writer progresses"));
+        assert_eq!(manager.current_lock_counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn ordinary_writers_cannot_be_bypassed_by_a_batch_after_cancellation() {
+        for all_or_nothing in [false, true] {
+            let manager = create_test_manager();
+            let key = ObjectKey::new("bucket", "ordinary");
+            let holder = manager.acquire_read_lock(key.clone(), "reader").await.expect("hold the key");
+            let mut cancelled = Box::pin(manager.acquire_write_lock(key.clone(), "cancelled"));
+            let writer = manager.acquire_write_lock(key.clone(), "survivor");
+            tokio::pin!(writer);
+            assert!(futures::poll!(&mut cancelled).is_pending());
+            assert!(futures::poll!(&mut writer).is_pending());
+            drop(cancelled);
+            drop(holder);
+
+            let batch = manager.acquire_locks_batch(
+                crate::fast_lock::BatchLockRequest::new("batch")
+                    .add_write_lock(key)
+                    .with_all_or_nothing(all_or_nothing),
+            );
+            tokio::pin!(batch);
+            assert!(futures::poll!(&mut batch).is_pending(), "batch overtook the surviving writer");
+            drop(writer.await.expect("writer takes cancelled head's place"));
+            let result = batch.await;
+            assert!(result.all_acquired);
+            drop(result);
+            assert_eq!(manager.current_lock_counts(), (0, 0));
+        }
+    }
+
     #[test]
     fn try_with_config_returns_error_for_invalid_shard_count() {
         let config = LockConfig {

@@ -39,7 +39,6 @@ use super::{LanceManifestError, schema};
 pub(super) const VECTOR_BINDING_KEY: &str = "rustfs.vector.binding.v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct VectorManifestBindingV1 {
     encoding_version: u16,
     #[serde(deserialize_with = "deserialize_uuid")]
@@ -97,7 +96,6 @@ impl VectorManifestBindingV1 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct LanceMetadataReferenceV1 {
     object_key: String,
     content_length: u64,
@@ -122,7 +120,6 @@ impl From<&CatalogMetadataRef> for LanceMetadataReferenceV1 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct LanceManifestDescriptorV1 {
     descriptor_version: u16,
     library_version: String,
@@ -135,6 +132,10 @@ pub(super) struct LanceManifestDescriptorV1 {
     writer_feature_flags: u64,
     binding: VectorManifestBindingV1,
     metadata: LanceMetadataReferenceV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) numeric_eligible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ann_partitions: Option<u32>,
 }
 
 impl LanceManifestDescriptorV1 {
@@ -153,7 +154,7 @@ impl LanceManifestDescriptorV1 {
         }
         let decoded: Self = serde_json::from_slice(descriptor.payload())?;
         if decoded.descriptor_version != descriptor.format_version()
-            || decoded.library_version != "14.0.2"
+            || decoded.library_version.is_empty()
             || decoded.footer_major != 0
             || decoded.footer_minor != 2
             || decoded.data_storage_format != "lance"
@@ -161,6 +162,11 @@ impl LanceManifestDescriptorV1 {
         {
             return Err(LanceManifestError::UnsupportedFormat {
                 reason: "unsupported Lance descriptor or file format version",
+            });
+        }
+        if decoded.ann_partitions == Some(0) {
+            return Err(LanceManifestError::CorruptManifest {
+                reason: "descriptor ANN partition count must be positive",
             });
         }
         if !lance_table::feature_flags::can_read_dataset(decoded.reader_feature_flags)
@@ -207,10 +213,15 @@ impl LanceManifestDescriptorV1 {
 
     pub(super) fn verify_manifest(&self, validated: &ValidatedLanceManifest) -> Result<(), LanceManifestError> {
         let manifest = validated.manifest();
+        let has_ann = validated
+            .indices()
+            .iter()
+            .any(|index| index.name == super::files::ANN_INDEX_NAME);
         if self.manifest_version != manifest.version
             || self.reader_feature_flags != manifest.reader_feature_flags
             || self.writer_feature_flags != manifest.writer_feature_flags
             || (self.descriptor_version == 1 && validated.requires_v2())
+            || (self.ann_partitions.is_some() && !has_ann)
         {
             return Err(LanceManifestError::ReferenceMismatch {
                 reason: "descriptor flags or version differ from the stored manifest",
@@ -307,7 +318,7 @@ impl ManifestContentIdentity {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct ValidatedLanceManifest {
     manifest: Manifest,
     exact_file: Bytes,
@@ -316,6 +327,8 @@ pub(super) struct ValidatedLanceManifest {
     transaction: Option<lance_table::format::pb::Transaction>,
     indices: Vec<IndexMetadata>,
     format_version: u16,
+    numeric_eligible: Option<bool>,
+    ann_partitions: Option<u32>,
 }
 
 impl ValidatedLanceManifest {
@@ -344,6 +357,11 @@ impl ValidatedLanceManifest {
         super::files::validate_indices(&validated.indices, validated.manifest(), index)?;
         validated.bound_reference = Some(reference.clone());
         Ok(validated)
+    }
+
+    pub(super) fn set_ann_proof(&mut self, numeric_eligible: Option<bool>, ann_partitions: Option<u32>) {
+        self.numeric_eligible = numeric_eligible;
+        self.ann_partitions = ann_partitions;
     }
 
     pub(super) fn format_descriptor(
@@ -384,6 +402,8 @@ impl ValidatedLanceManifest {
             writer_feature_flags: self.manifest.writer_feature_flags,
             binding,
             metadata: reference.into(),
+            numeric_eligible: self.numeric_eligible,
+            ann_partitions: self.ann_partitions,
         };
         Ok(CatalogFormatDescriptor::try_new(
             1,
@@ -447,7 +467,7 @@ impl ValidatedLanceManifest {
             return Err(LanceManifestError::DigestMismatch);
         }
         let manifest_offset = validate_footer(&bytes)?;
-        validate_protobuf(&bytes, manifest_offset, dimension)?;
+        validate_protobuf(&bytes, manifest_offset)?;
         let store = ObjectStore::memory();
         let path = Path::from("validated.manifest");
         store.inner.put(&path, bytes.clone().into()).await?;
@@ -509,10 +529,8 @@ impl ValidatedLanceManifest {
             .transaction_section
             .map(|position| {
                 let end = validate_section(&bytes, position, manifest_offset)?;
-                let transaction = lance_table::format::pb::Transaction::decode(&bytes[position + 4..end])
-                    .map_err(|source| LanceManifestError::Protobuf { source })?;
-                super::files::validate_transaction(&transaction, &manifest)?;
-                Ok::<_, LanceManifestError>(transaction)
+                lance_table::format::pb::Transaction::decode(&bytes[position + 4..end])
+                    .map_err(|source| LanceManifestError::Protobuf { source })
             })
             .transpose()?;
         if !manifest.fragments.is_empty() && transaction.is_none() && manifest.transaction_file.is_none() {
@@ -534,6 +552,8 @@ impl ValidatedLanceManifest {
             transaction,
             indices,
             format_version,
+            numeric_eligible: None,
+            ann_partitions: None,
         })
     }
 
@@ -557,7 +577,6 @@ impl ValidatedLanceManifest {
         &mut self,
         transaction: lance_table::format::pb::Transaction,
     ) -> Result<(), LanceManifestError> {
-        super::files::validate_transaction(&transaction, &self.manifest)?;
         if self.transaction.as_ref().is_some_and(|inline| inline != &transaction) {
             return Err(LanceManifestError::ReferenceMismatch {
                 reason: "inline and external transactions differ",
@@ -641,16 +660,30 @@ fn validate_footer(bytes: &[u8]) -> Result<usize, LanceManifestError> {
     Ok(offset)
 }
 
-fn validate_protobuf(bytes: &[u8], manifest_offset: usize, dimension: NonZeroU32) -> Result<(), LanceManifestError> {
+fn validate_protobuf(bytes: &[u8], manifest_offset: usize) -> Result<(), LanceManifestError> {
     let message = lance_table::format::pb::Manifest::decode(&bytes[manifest_offset + 4..bytes.len() - 16])
         .map_err(|source| LanceManifestError::Protobuf { source })?;
-    let expected = empty_manifest(dimension, 1, HashMap::new())?;
-    let expected: lance_table::format::pb::Manifest = (&expected).into();
-    // Check the native field representation before the reader reaches Arrow conversions.
-    if message.fields != expected.fields || message.schema_metadata != expected.schema_metadata {
-        return Err(LanceManifestError::SchemaMismatch {
-            reason: "serialized fields or schema metadata differ",
-        });
+    // Reject malformed logical_type strings before lance_core::datatypes::Field::data_type()
+    // can panic on invalid list/type strings; schema::validate_schema enforces the logical schema.
+    for field in &message.fields {
+        let raw = field.logical_type.as_str();
+        let valid_type = if matches!(raw, "list" | "list.struct" | "large_list" | "large_list.struct" | "struct" | "map")
+            || raw.starts_with("fixed_size_list:struct:")
+        {
+            false
+        } else {
+            let logical = lance_core::datatypes::LogicalType::from(raw);
+            match lance::deps::arrow_schema::DataType::try_from(&logical) {
+                Ok(lance::deps::arrow_schema::DataType::FixedSizeList(_, size)) => size > 0,
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        };
+        if !valid_type {
+            return Err(LanceManifestError::SchemaMismatch {
+                reason: "serialized field logical type is invalid",
+            });
+        }
     }
     if message
         .timestamp
@@ -668,12 +701,7 @@ fn validate_protobuf(bytes: &[u8], manifest_offset: usize, dimension: NonZeroU32
         validate_section(bytes, position, manifest_offset)?;
     }
     super::files::validate_fragment_protobuf(&message.fragments)?;
-    if message.fragment_tree.is_some()
-        || !message.clustering.is_empty()
-        || !message.config.is_empty()
-        || !message.base_paths.is_empty()
-        || message.version_aux_data != 0
-    {
+    if !message.base_paths.is_empty() || message.version_aux_data != 0 {
         return Err(LanceManifestError::UnsupportedFormat {
             reason: "Vector manifests cannot contain external bases or unsupported auxiliary sections",
         });

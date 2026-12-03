@@ -35,6 +35,7 @@ use crate::disk::disk_store::get_drive_metadata_timeout;
 use crate::disk::{
     self, BATCH_READ_VERSION_MAX_ITEMS, BatchReadVersionItem, BatchReadVersionReq, BatchReadVersionResp, Disk, DiskAPI,
 };
+use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
 use crate::set_disk::{
     DiskError, DiskStore, FileInfo, ReadOptions, SetDisks, codec_streaming_rollout_applies,
     collect_inline_data_shard_fileinfos_from_observations, file_info_is_valid_for_metadata, get_metadata_slowtail_fault_request,
@@ -1025,13 +1026,6 @@ impl SetDisks {
         let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::MetadataRead,
         );
-        let fanout_host_progress: Vec<u64> = disks
-            .iter()
-            .map(|disk| match disk.as_deref() {
-                Some(crate::disk::Disk::Remote(remote)) => remote.host_completed_ops(),
-                _ => 0,
-            })
-            .collect();
         let futures = disks.iter().enumerate().map(|(disk_index, disk)| {
             let disk = disk.clone();
             let task_opts = opts;
@@ -1081,6 +1075,14 @@ impl SetDisks {
         let bound_remote_stragglers = !healing && !incl_free_versions && disks.iter().flatten().any(|disk| !disk.is_local());
         if bound_remote_stragglers {
             use futures::stream::{FuturesUnordered, StreamExt};
+
+            let fanout_host_progress: smallvec::SmallVec<[u64; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
+                .iter()
+                .map(|disk| match disk.as_deref() {
+                    Some(Disk::Remote(remote)) => remote.host_completed_ops(),
+                    _ => 0,
+                })
+                .collect();
 
             let mut pending: FuturesUnordered<_> = futures
                 .into_iter()
@@ -1162,7 +1164,7 @@ impl SetDisks {
             for slot in &mut slots {
                 if slot.result.is_none() {
                     if let Some(Some(disk)) = disks.get(slot.disk_index)
-                        && let crate::disk::Disk::Remote(remote) = disk.as_ref()
+                        && let Disk::Remote(remote) = disk.as_ref()
                     {
                         remote.record_straggler_timeout_if_stalled(fanout_host_progress[slot.disk_index]);
                     }
@@ -1242,7 +1244,7 @@ impl SetDisks {
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let fanout_start = stage_metrics_enabled.then(Instant::now);
         let mut slots = MetadataReadResult::pending(disks.len());
-        let mut task_ids = vec![None; disks.len()];
+        let mut tasks = vec![None; disks.len()];
         let mut observations = Vec::with_capacity(disks.len());
         let mut accumulator =
             MetadataQuorumAccumulator::new(disks.len(), default_parity_count, true).with_requested_version_id(version_id);
@@ -1277,15 +1279,13 @@ impl SetDisks {
         let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::MetadataRead,
         );
-        let mut fanout_host_progress: Vec<Option<u64>> = vec![None; disks.len()];
         let spawn_read_version = |join_set: &mut JoinSet<(usize, disk::error::Result<FileInfo>, Duration)>,
-                                  task_ids: &mut [Option<tokio::task::Id>],
-                                  fanout_host_progress: &mut [Option<u64>],
+                                  tasks: &mut [Option<(tokio::task::Id, u64)>],
                                   index: usize,
                                   disk: Option<DiskStore>| {
-            fanout_host_progress[index] = match disk.as_deref() {
-                Some(crate::disk::Disk::Remote(remote)) => Some(remote.host_completed_ops()),
-                _ => None,
+            let host_completed_before = match disk.as_deref() {
+                Some(Disk::Remote(remote)) => remote.host_completed_ops(),
+                _ => 0,
             };
             let task_opts = opts;
             let org_bucket = org_bucket.clone();
@@ -1333,7 +1333,7 @@ impl SetDisks {
                 #[cfg(not(feature = "diagnostic-read-version-caller"))]
                 read.await
             }));
-            task_ids[index] = Some(task.id());
+            tasks[index] = Some((task.id(), host_completed_before));
         };
 
         if bounded_fanout {
@@ -1341,14 +1341,14 @@ impl SetDisks {
             while next_fanout_index < initial_target {
                 let disk_index = fanout_order[next_fanout_index];
                 if let Some(disk) = disks.get(disk_index).cloned() {
-                    spawn_read_version(&mut join_set, &mut task_ids, &mut fanout_host_progress, disk_index, disk);
+                    spawn_read_version(&mut join_set, &mut tasks, disk_index, disk);
                     scheduled_count = scheduled_count.saturating_add(1);
                 }
                 next_fanout_index = next_fanout_index.saturating_add(1);
             }
         } else {
             for (index, disk) in disks.iter().cloned().enumerate() {
-                spawn_read_version(&mut join_set, &mut task_ids, &mut fanout_host_progress, index, disk);
+                spawn_read_version(&mut join_set, &mut tasks, index, disk);
                 scheduled_count = scheduled_count.saturating_add(1);
             }
         }
@@ -1407,13 +1407,7 @@ impl SetDisks {
                                         let disk_index = fanout_order[next_fanout_index];
                                         next_fanout_index = next_fanout_index.saturating_add(1);
                                         if let Some(disk) = disks.get(disk_index).cloned() {
-                                            spawn_read_version(
-                                                &mut join_set,
-                                                &mut task_ids,
-                                                &mut fanout_host_progress,
-                                                disk_index,
-                                                disk,
-                                            );
+                                            spawn_read_version(&mut join_set, &mut tasks, disk_index, disk);
                                             scheduled_count = scheduled_count.saturating_add(1);
                                             break;
                                         }
@@ -1432,13 +1426,7 @@ impl SetDisks {
                                         let disk_index = fanout_order[next_fanout_index];
                                         next_fanout_index = next_fanout_index.saturating_add(1);
                                         if let Some(disk) = disks.get(disk_index).cloned() {
-                                            spawn_read_version(
-                                                &mut join_set,
-                                                &mut task_ids,
-                                                &mut fanout_host_progress,
-                                                disk_index,
-                                                disk,
-                                            );
+                                            spawn_read_version(&mut join_set, &mut tasks, disk_index, disk);
                                             scheduled_count = scheduled_count.saturating_add(1);
                                         }
                                     }
@@ -1458,11 +1446,11 @@ impl SetDisks {
                                 let elapsed = fanout_start.map_or(Duration::ZERO, |s| s.elapsed());
                                 for slot in &mut slots {
                                     if slot.result.is_none() {
-                                        if let Some(host_progress_before) = fanout_host_progress[slot.disk_index]
+                                        if let Some((_, host_completed_before)) = tasks[slot.disk_index]
                                             && let Some(Some(disk)) = disks.get(slot.disk_index)
-                                            && let crate::disk::Disk::Remote(remote) = disk.as_ref()
+                                            && let Disk::Remote(remote) = disk.as_ref()
                                         {
-                                            remote.record_straggler_timeout_if_stalled(host_progress_before);
+                                            remote.record_straggler_timeout_if_stalled(host_completed_before);
                                         }
                                         observations.push(MetadataFanoutObservation::from_error(&DiskError::Timeout, elapsed));
                                         slot.result = Some(Err(DiskError::Timeout));
@@ -1536,7 +1524,10 @@ impl SetDisks {
                         &err,
                         fanout_start.map_or(Duration::ZERO, |s| s.elapsed()),
                     ));
-                    if let Some(index) = task_ids.iter().position(|id| *id == Some(join_error.id())) {
+                    if let Some(index) = tasks
+                        .iter()
+                        .position(|task| task.is_some_and(|(id, _)| id == join_error.id()))
+                    {
                         slots[index].result = Some(Err(err));
                         accumulator.observe(&slots[index]);
                     }
@@ -1671,7 +1662,7 @@ impl SetDisks {
             {
                 let disk_index = fanout_order[next_fanout_index];
                 if let Some(disk) = disks.get(disk_index).cloned() {
-                    spawn_read_version(&mut join_set, &mut task_ids, &mut fanout_host_progress, disk_index, disk);
+                    spawn_read_version(&mut join_set, &mut tasks, disk_index, disk);
                     scheduled_count = scheduled_count.saturating_add(1);
                 }
                 next_fanout_index = next_fanout_index.saturating_add(1);
@@ -1679,7 +1670,7 @@ impl SetDisks {
                 while next_fanout_index < disks.len() {
                     let disk_index = fanout_order[next_fanout_index];
                     if let Some(disk) = disks.get(disk_index).cloned() {
-                        spawn_read_version(&mut join_set, &mut task_ids, &mut fanout_host_progress, disk_index, disk);
+                        spawn_read_version(&mut join_set, &mut tasks, disk_index, disk);
                         scheduled_count = scheduled_count.saturating_add(1);
                     }
                     next_fanout_index = next_fanout_index.saturating_add(1);
@@ -1691,7 +1682,7 @@ impl SetDisks {
             {
                 let disk_index = fanout_order[next_fanout_index];
                 if let Some(disk) = disks.get(disk_index).cloned() {
-                    spawn_read_version(&mut join_set, &mut task_ids, &mut fanout_host_progress, disk_index, disk);
+                    spawn_read_version(&mut join_set, &mut tasks, disk_index, disk);
                     scheduled_count = scheduled_count.saturating_add(1);
                 }
                 next_fanout_index = next_fanout_index.saturating_add(1);

@@ -264,18 +264,36 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 "resource cannot authorize retirement in its current state".into(),
             ));
         };
-        let logs = self.read_vector_maintenance_commit_logs_bounded(&entry).await?;
-        let history = vector_committed_history_versions(&entry, &logs)?;
-        let all_refs = evidence
+        let mut finalized = BTreeMap::new();
+        let logs = self
+            .read_vector_gc_commit_logs(
+                &entry,
+                matches!(evidence.retention, VectorHistoryRetentionV1::Last { .. }).then_some(&mut finalized),
+            )
+            .await?;
+        let mut history = vector_committed_history_versions(&entry, &logs)?;
+        self.filter_active_retirement_history(current, &mut history, &mut Vec::new())
+            .await?;
+        let expired = expired_vector_manifests(&history, &finalized, &evidence.retention, OffsetDateTime::now_utc());
+        let covered: BTreeMap<_, _> = evidence
             .history_refs
             .iter()
             .chain(&evidence.protected_refs)
             .chain(&evidence.unresolved_refs)
-            .collect::<Vec<_>>();
+            .map(|r| (r.object_key.as_str(), r))
+            .collect();
         for version in &history {
-            if !all_refs.contains(&&CatalogMetadataRefRecordV1::from(version.metadata())) {
+            let reference = version.metadata();
+            if covered.get(reference.object_key().as_str()).copied() != Some(&CatalogMetadataRefRecordV1::from(reference)) {
                 return Err(TableCatalogStoreError::Conflict("retirement proof omits a committed manifest".into()));
             }
+        }
+        if matches!(evidence.retention, VectorHistoryRetentionV1::Last { .. })
+            && evidence.history_refs.iter().any(|r| !expired.contains(&r.object_key))
+        {
+            return Err(TableCatalogStoreError::Conflict(
+                "history retirement requires a superseded manifest outside retention".into(),
+            ));
         }
         let history_index = TableCommitHistoryIndex::new(&entry, logs.iter());
         for log in &logs {
@@ -434,6 +452,13 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             {
                 return Err(TableCatalogStoreError::Conflict("retirement target remains protected".into()));
             }
+            if matches!(evidence.retention, VectorHistoryRetentionV1::Last { .. })
+                && !evidence.history_refs.iter().any(|r| target.matches_reference(r))
+            {
+                return Err(TableCatalogStoreError::Conflict(
+                    "history retirement target is not an expired manifest".into(),
+                ));
+            }
             if current.state == VectorMaintenanceResourceState::Active {
                 let required = match evidence.retention {
                     VectorHistoryRetentionV1::All => history.len(),
@@ -575,7 +600,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             .maintenance
             .as_ref()
             .ok_or_else(|| TableCatalogStoreError::Unsupported("MaintenanceEnrollmentRequired".into()))?;
-        if binding.retirement_count >= 4096 {
+        if binding.retirement_count >= VECTOR_MAX_RETIREMENT_AUTHORIZATIONS {
             return Err(TableCatalogStoreError::Unavailable("CapacityExceeded: retirement chain is full".into()));
         }
         let evidence_object = self.maintenance_read_ref(&prepared.evidence_ref).await?;
@@ -1160,6 +1185,21 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         &self,
         guard: &VectorCatalogOperationGuard,
     ) -> TableCatalogStoreResult<Vec<CatalogCommittedVersion>> {
+        let (versions, _) = self
+            .read_vector_gc_history_with_guard(guard, &mut Vec::new(), &VectorHistoryRetentionV1::All)
+            .await?;
+        Ok(versions)
+    }
+
+    /// Read the live graph and exclude already authorized targets from this bounded LIST page
+    /// during the same authoritative walk. Historical authorizations do not consume LIST calls.
+    pub(crate) async fn read_vector_gc_history_with_guard(
+        &self,
+        guard: &VectorCatalogOperationGuard,
+        page: &mut Vec<(CatalogObjectKey, TableCatalogObjectMetadata)>,
+        retention: &VectorHistoryRetentionV1,
+    ) -> TableCatalogStoreResult<(Vec<CatalogCommittedVersion>, BTreeSet<String>)> {
+        self.validate_vector_operation_guard(guard)?;
         let snapshot = self.read_vector_maintenance_resource_with_guard(guard).await?;
         let object = self.maintenance_read_ref(&snapshot.observed_object).await?;
         let entry = if snapshot.state == VectorMaintenanceResourceState::Active {
@@ -1177,10 +1217,205 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 "maintenance history requires a complete resource".into(),
             ));
         };
-        let logs = self.read_vector_maintenance_commit_logs_bounded(&entry).await?;
-        let result = vector_committed_history_versions(&entry, &logs)?;
+        let mut finalized = BTreeMap::new();
+        let logs = self
+            .read_vector_gc_commit_logs(
+                &entry,
+                matches!(retention, VectorHistoryRetentionV1::Last { .. }).then_some(&mut finalized),
+            )
+            .await?;
+        let mut history = vector_committed_history_versions(&entry, &logs)?;
+        self.filter_active_retirement_history(&snapshot, &mut history, page).await?;
+        let expired = expired_vector_manifests(&history, &finalized, retention, OffsetDateTime::now_utc());
         guard.check_held()?;
-        Ok(result)
+        Ok((history, expired))
+    }
+
+    async fn filter_active_retirement_history(
+        &self,
+        snapshot: &VectorMaintenanceResourceSnapshot,
+        history: &mut Vec<CatalogCommittedVersion>,
+        page: &mut Vec<(CatalogObjectKey, TableCatalogObjectMetadata)>,
+    ) -> TableCatalogStoreResult<()> {
+        let Some(binding) = &snapshot.maintenance else {
+            return Ok(());
+        };
+        // Keep only identities that can affect the current graph or listing. Each old
+        // authorization is inspected once, without copying its evidence into the new plan.
+        let mut roots = BTreeMap::new();
+        for version in history.iter() {
+            let reference = version.metadata();
+            if roots
+                .insert(reference.object_key().as_str(), reference)
+                .is_some_and(|old| old != reference)
+            {
+                return Err(TableCatalogStoreError::Conflict(
+                    "committed manifest path has conflicting object identities".into(),
+                ));
+            }
+        }
+        let mut retired = BTreeSet::new();
+        self.visit_vector_retirements(&snapshot.resource, binding, |authorization| {
+            for target in &authorization.targets {
+                if authorization.delete_intent_ref.is_none()
+                    && let Some(reference) = roots.get(target.object_key.as_str())
+                    && target.matches_metadata(reference)
+                {
+                    retired.insert(target.object_key.clone());
+                }
+            }
+            page.retain(|(key, metadata)| {
+                !authorization
+                    .targets
+                    .iter()
+                    .any(|target| target.object_key == key.as_str() && metadata.body_revision == Some(target.body_revision))
+            });
+            Ok(())
+        })
+        .await?;
+        history.retain(|version| !retired.contains(version.metadata().object_key().as_str()));
+        Ok(())
+    }
+
+    pub(crate) async fn reclaim_expired_failed_vector_commit_logs_with_guard(
+        &self,
+        guard: &VectorCatalogOperationGuard,
+    ) -> TableCatalogStoreResult<usize> {
+        self.validate_vector_operation_guard(guard)?;
+        let snapshot = self.read_vector_maintenance_resource_with_guard(guard).await?;
+        let entry = self.read_vector_maintenance_entry_with_operation_guard(guard).await?;
+        let logs = self.read_vector_maintenance_commit_logs_bounded(&entry.entry).await?;
+        vector_committed_history_versions(&entry.entry, &logs)?;
+        let failed_logs: Vec<CommitLogEntry> = {
+            let history = TableCommitHistoryIndex::new(&entry.entry, logs.iter());
+            logs.iter()
+                .filter(|log| log.status == CommitLogStatus::Failed && !history.proves_committed(log))
+                .cloned()
+                .collect()
+        };
+        if failed_logs.is_empty() {
+            return Ok(0);
+        }
+        let resource = guard.resource_identity();
+        let jobs_prefix = format!("{}jobs/", self.paths.vector_maintenance_prefix(resource)?);
+        let page_limit = NonZeroUsize::new(64).ok_or_else(|| maintenance_error("invalid job page size"))?;
+        let mut after = None;
+        let mut protected_commit_ids = BTreeSet::new();
+        loop {
+            let page = self
+                .backend
+                .list_catalog_objects_page(self.catalog_bucket(), &jobs_prefix, after.as_deref(), page_limit)
+                .await?;
+            validate_maintenance_page(&page, &jobs_prefix, after.as_deref(), page_limit.get())?;
+            for item in page.objects {
+                after = Some(item.key.clone());
+                if !item.key.ends_with(".json") {
+                    continue;
+                }
+                let Some(stored) = self
+                    .backend
+                    .read_object_limited(self.catalog_bucket(), &item.key, VECTOR_MAINTENANCE_JOB_MAX_BYTES)
+                    .await?
+                else {
+                    continue;
+                };
+                let job = decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&stored.data)?;
+                for attempt in 1..=job.policy.max_attempts {
+                    for stage in ["ann-build", "reserve-fragments", "rewrite"] {
+                        if let Ok(stage_id) = vector_maintenance_stage_commit_id(*job.job_id(), attempt, stage) {
+                            protected_commit_ids.insert(stage_id.as_str().to_owned());
+                        }
+                    }
+                }
+                if let Some(source) = job.input().source()
+                    && *source.kind() == VectorMaintenanceSourceKind::CommitLog
+                {
+                    let source_obj = self
+                        .maintenance_read_ref(&CatalogMetadataRef::try_from(source.reference())?)
+                        .await?;
+                    let source_log: CommitLogEntry =
+                        serde_json::from_slice(&source_obj.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    protected_commit_ids.insert(source_log.commit_id);
+                }
+                if let Some(result_ref) = &job.result_ref {
+                    let result_obj = self.maintenance_read_ref(&CatalogMetadataRef::try_from(result_ref)?).await?;
+                    let result = decode_vector_maintenance_record::<VectorMaintenanceResultV1>(&result_obj.data)?;
+                    for stage in result.stages {
+                        protected_commit_ids.insert(stage.commit_id);
+                    }
+                }
+            }
+            if !page.is_truncated {
+                break;
+            }
+        }
+
+        let cutoff_seconds = if snapshot.state == VectorMaintenanceResourceState::Deleted {
+            TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS
+        } else {
+            VECTOR_EXPIRED_FAILED_COMMIT_RETENTION_SECONDS
+        };
+        let cutoff = OffsetDateTime::now_utc() - Duration::seconds(cutoff_seconds);
+        let mut reclaimed = 0usize;
+        for log in failed_logs {
+            if protected_commit_ids.contains(&log.commit_id) {
+                continue;
+            }
+            let path = self
+                .paths
+                .commit_log_entry_path(&entry.entry.table_bucket, &entry.entry.table_id, &log.commit_id);
+            let Some(metadata) = self.backend.object_metadata(self.catalog_bucket(), &path).await? else {
+                continue;
+            };
+            if !metadata.mod_time.is_some_and(|mod_time| mod_time <= cutoff) {
+                continue;
+            }
+            if let Some(idem_key) = &log.idempotency_key {
+                let idem_path =
+                    self.paths
+                        .commit_idempotency_entry_path(&entry.entry.table_bucket, &entry.entry.table_id, idem_key);
+                let idem_lock = self.backend.acquire_write_lock(self.catalog_bucket(), &idem_path).await?;
+                let mut idem_fence = guard.inner.fence.clone();
+                idem_fence.extend_signals([idem_lock.lock_lost_signal()]);
+                if let Some(idem_obj) = self
+                    .backend
+                    .read_object_unlocked_limited(self.catalog_bucket(), &idem_path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
+                    .await?
+                {
+                    let idem_log: CommitLogEntry =
+                        serde_json::from_slice(&idem_obj.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                    if idem_log.commit_id == log.commit_id && idem_log.status == CommitLogStatus::Failed {
+                        self.backend
+                            .delete_object_unlocked_fenced(
+                                self.catalog_bucket(),
+                                &idem_path,
+                                idem_lock.write_commit_guards(),
+                                &idem_fence,
+                            )
+                            .await?;
+                    }
+                }
+            }
+            let lock = self.backend.acquire_write_lock(self.catalog_bucket(), &path).await?;
+            let mut fence = guard.inner.fence.clone();
+            fence.extend_signals([lock.lock_lost_signal()]);
+            if let Some(current_obj) = self
+                .backend
+                .read_object_unlocked_limited(self.catalog_bucket(), &path, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
+                .await?
+            {
+                let current_log: CommitLogEntry =
+                    serde_json::from_slice(&current_obj.data).map_err(|e| maintenance_error(&e.to_string()))?;
+                if current_log == log && current_log.status == CommitLogStatus::Failed {
+                    self.backend
+                        .delete_object_unlocked_fenced(self.catalog_bucket(), &path, lock.write_commit_guards(), &fence)
+                        .await?;
+                    reclaimed += 1;
+                }
+            }
+            guard.check_held()?;
+        }
+        Ok(reclaimed)
     }
     /// LIST discovers candidates; exact metadata reads bind each returned body identity.
     pub(crate) async fn list_vector_maintenance_object_candidates(
@@ -1237,28 +1472,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 items.push((CatalogObjectKey::try_new(candidate.key.clone())?, metadata));
             }
             after = Some(candidate.key);
-        }
-        // Reserve the bounded resource revalidation/read calls before entering the shared helper.
-        for _ in 0..3 {
-            if !budget.try_start_call() {
-                return Ok(VectorMaintenanceObjectPage {
-                    items: Vec::new(),
-                    next: Some(start_after.map(str::to_owned).unwrap_or_else(|| prefix.clone())),
-                });
-            }
-        }
-        let snapshot = self.read_vector_maintenance_resource_with_guard(guard).await?;
-        if let Some(binding) = &snapshot.maintenance {
-            self.visit_vector_retirements_with_budget(&snapshot.resource, binding, Some(budget), |auth| {
-                items.retain(|(key, metadata)| {
-                    !auth
-                        .targets
-                        .iter()
-                        .any(|target| target.object_key == key.as_str() && metadata.body_revision == Some(target.body_revision))
-                });
-                Ok(())
-            })
-            .await?;
         }
         guard.check_held()?;
         Ok(VectorMaintenanceObjectPage {
@@ -2970,11 +3183,102 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
 mod job_recovery;
 pub(crate) use job_recovery::{VectorMaintenanceRecoveryOperation, VectorMaintenanceRecoveryOwner};
 
+impl VectorRetirementTargetV1 {
+    pub(in crate::table_catalog::store) fn matches_metadata(&self, reference: &CatalogMetadataRef) -> bool {
+        self.object_key == reference.object_key().as_str()
+            && Some(self.body_revision) == reference.body_revision().map(|id| id.as_uuid())
+            && self.content_length == reference.content_length()
+            && reference.etag().is_none_or(|etag| self.etag.as_deref() == Some(etag))
+    }
+
+    fn matches_reference(&self, reference: &CatalogMetadataRefRecordV1) -> bool {
+        self.object_key == reference.object_key
+            && Some(self.body_revision) == reference.body_revision
+            && self.content_length == reference.content_length
+            && reference.etag.as_ref().is_none_or(|etag| self.etag.as_ref() == Some(etag))
+    }
+}
+
+// History is newest first. A finalized successor receipt is written after the head CAS;
+// the manifest's own timestamp can predate the most recent pagination session by years.
+fn expired_vector_manifests(
+    history: &[CatalogCommittedVersion],
+    finalized: &BTreeMap<String, OffsetDateTime>,
+    retention: &VectorHistoryRetentionV1,
+    now: OffsetDateTime,
+) -> BTreeSet<String> {
+    let VectorHistoryRetentionV1::Last { count, min_age_seconds } = retention else {
+        return BTreeSet::new();
+    };
+    let Some(cutoff) = i64::try_from(*min_age_seconds)
+        .ok()
+        .and_then(|seconds| now.checked_sub(Duration::seconds(seconds)))
+    else {
+        return BTreeSet::new();
+    };
+    let keep = usize::try_from(*count).unwrap_or(usize::MAX);
+    let mut seen = BTreeSet::new();
+    let mut expired = BTreeSet::new();
+    let mut successor_time = None;
+    for version in history {
+        let key = version.metadata().object_key().as_str();
+        if !seen.insert(key) {
+            continue;
+        }
+        if seen.len() > keep && successor_time.is_some_and(|time| time <= cutoff) {
+            expired.insert(key.to_owned());
+        }
+        successor_time = version.commit_id().and_then(|id| finalized.get(id.as_str())).copied();
+    }
+    expired
+}
+
+#[test]
+fn active_gc_requires_finalization_time_of_the_successor() {
+    let now = OffsetDateTime::UNIX_EPOCH + Duration::hours(3);
+    let old = now - Duration::hours(2);
+    let version = |name: &str| {
+        let object = TableCatalogObject {
+            data: vec![1],
+            body_revision: Some(Uuid::new_v4()),
+            etag: None,
+            mod_time: Some(old),
+        };
+        let reference =
+            CatalogMetadataRef::from_read(CatalogObjectKey::try_new(format!("_versions/{name}.manifest")).unwrap(), &object)
+                .unwrap();
+        let descriptor = CatalogFormatDescriptor::try_new(1, CatalogFormat::Lance, 1, reference.clone(), vec![1]).unwrap();
+        CatalogCommittedVersion::new(reference, descriptor, Some(CatalogCommitId::try_new(name.into()).unwrap())).unwrap()
+    };
+    let history = vec![version("successor"), version("previous")];
+    let retention = VectorHistoryRetentionV1::Last {
+        count: 1,
+        min_age_seconds: 3600,
+    };
+    let mut receipts = BTreeMap::from([("previous".to_owned(), old)]);
+    assert!(expired_vector_manifests(&history, &receipts, &retention, now).is_empty());
+    receipts.insert("successor".into(), now);
+    assert!(expired_vector_manifests(&history, &receipts, &retention, now).is_empty());
+    receipts.insert("successor".into(), old);
+    assert_eq!(
+        expired_vector_manifests(&history, &receipts, &retention, now),
+        BTreeSet::from(["_versions/previous.manifest".into()])
+    );
+}
+
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     /// GC proof limits apply only to maintenance readers; an incomplete history is never returned.
     async fn read_vector_maintenance_commit_logs_bounded(
         &self,
         entry: &TableEntry,
+    ) -> TableCatalogStoreResult<Vec<CommitLogEntry>> {
+        self.read_vector_gc_commit_logs(entry, None).await
+    }
+
+    async fn read_vector_gc_commit_logs(
+        &self,
+        entry: &TableEntry,
+        mut finalized: Option<&mut BTreeMap<String, OffsetDateTime>>,
     ) -> TableCatalogStoreResult<Vec<CommitLogEntry>> {
         if self.paths.scope != CatalogScope::Vector {
             return Err(maintenance_error("bounded Vector history requires Vector scope"));
@@ -3013,29 +3317,36 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 bytes = bytes
                     .checked_add(overhead)
                     .ok_or_else(|| maintenance_error("history accounting overflow"))?;
-                let remaining = VECTOR_MAINTENANCE_RECORD_MAX_BYTES
+                let remaining = VECTOR_MAINTENANCE_HISTORY_MAX_BYTES
                     .checked_sub(bytes)
                     .filter(|value| *value > 0)
                     .ok_or_else(|| TableCatalogStoreError::Unavailable("CapacityExceeded: maintenance history bytes".into()))?;
+                let per_record_limit = remaining.min(VECTOR_MAINTENANCE_RECORD_MAX_BYTES);
                 let metadata = self
                     .backend
                     .object_metadata(self.catalog_bucket(), &item.key)
                     .await?
                     .ok_or_else(|| TableCatalogStoreError::NotFound("discovered maintenance commit".into()))?;
-                if metadata.size > remaining as u64 {
+                if metadata.size > per_record_limit as u64 {
                     return Err(TableCatalogStoreError::Unavailable("CapacityExceeded: maintenance history bytes".into()));
                 }
                 let object = self
                     .backend
-                    .read_object_limited(self.catalog_bucket(), &item.key, remaining)
+                    .read_object_limited(self.catalog_bucket(), &item.key, per_record_limit)
                     .await?
                     .ok_or_else(|| TableCatalogStoreError::NotFound("discovered maintenance commit".into()))?;
                 bytes = bytes
                     .checked_add(object.data.len())
-                    .filter(|value| *value <= VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
+                    .filter(|value| *value <= VECTOR_MAINTENANCE_HISTORY_MAX_BYTES)
                     .ok_or_else(|| TableCatalogStoreError::Unavailable("CapacityExceeded: maintenance history bytes".into()))?;
                 let log: CommitLogEntry = serde_json::from_slice(&object.data).map_err(|e| maintenance_error(&e.to_string()))?;
                 object::validate_commit_log_entry_object(&self.paths, &item.key, &entry.table_bucket, &entry.table_id, &log)?;
+                if log.status == CommitLogStatus::Committed
+                    && let Some(time) = object.mod_time
+                    && let Some(times) = finalized.as_deref_mut()
+                {
+                    times.insert(log.commit_id.clone(), time);
+                }
                 logs.push(log);
             }
             if !page.is_truncated {

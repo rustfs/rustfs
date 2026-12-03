@@ -568,7 +568,8 @@ pub(crate) mod replication {
         OperatorRuleContract, REMOTE_TARGET_CAPABILITY_CONTRACT_VERSION, REMOTE_TARGET_READ_ONLY_HISTORICAL_FIELDS,
         REMOTE_TARGET_UNSUPPORTED_FIELDS, REMOTE_TARGET_WRITABLE_FIELDS, REPLICATION_CAPABILITY_CONTRACT_VERSION,
         REPLICATION_READ_ONLY_HISTORICAL_FIELDS, REPLICATION_WRITABLE_FIELDS, assign_site_replication_rule_priorities,
-        merge_incoming_replication_config, replication_target_arn_deployment_id, site_replication_rule_deployment_id,
+        legacy_role_target_arn, merge_incoming_replication_config, replication_target_arn_deployment_id,
+        site_replication_rule_deployment_id,
     };
     pub(crate) type BucketReplicationResyncStatus = super::ecstore_bucket::replication::BucketReplicationResyncStatus;
     pub(crate) type BucketStats = super::ecstore_bucket::replication::BucketStats;
@@ -1009,6 +1010,8 @@ pub(crate) mod bucket {
 
 pub(crate) mod cluster {
     pub(crate) type NotificationPeerErr = super::ecstore_notification::NotificationPeerErr;
+
+    pub(crate) use crate::storage::storage_api::ecstore_admin::get_online_offline_disks_stats;
 
     pub(crate) use super::ecstore_cluster::{
         ClusterDriveMembership, ClusterEndpointType, ClusterLocalNodeStorage, ClusterLocalNodeStorageSnapshot,

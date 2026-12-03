@@ -283,8 +283,13 @@ impl BucketTarget {
         self.target_bucket.is_empty() && self.endpoint.is_empty() && self.arn.is_empty()
     }
     pub fn url(&self) -> Result<Url> {
+        let trimmed = self.endpoint.trim();
+        let host_and_path = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or(trimmed);
         let scheme = if self.secure { "https" } else { "http" };
-        Url::parse(&format!("{}://{}", scheme, self.endpoint)).map_err(Error::other)
+        Url::parse(&format!("{}://{}", scheme, host_and_path)).map_err(Error::other)
     }
 }
 

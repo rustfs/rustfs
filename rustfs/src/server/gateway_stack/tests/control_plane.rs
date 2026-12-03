@@ -1145,3 +1145,34 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
     Box::pin(assert_typed_admin_target_replication_and_heal_writes(&stack)).await;
     Box::pin(assert_typed_admin_gets_and_object_lambda_fallback(&stack)).await;
 }
+
+#[tokio::test]
+async fn pre_install_assembled_admin_and_control_plane_answer_503_not_500() {
+    let slot = ServerContextSlot::new();
+    let mut not_ready_assembly = assembly();
+    not_ready_assembly.server_ctx = Arc::clone(&slot);
+
+    let mut router = S3Router::new(false);
+    router.set_server_ctx(Arc::clone(&slot));
+    router
+        .insert(Method::GET, "/rustfs/admin/v3/pools/list", AdminOperation(&PROBE))
+        .expect("pools/list probe route");
+
+    let control_plane =
+        GatewayStack::assemble_control_plane(not_ready_assembly.clone(), Arc::new(router)).expect("control plane assembles");
+    let (status, _, body) = answer_request(&control_plane, signed(Method::GET, "/rustfs/admin/v3/pools/list", "")).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "pre-install control-plane request must return 503 ServiceUnavailable instead of 500: {body}"
+    );
+    assert!(body.contains("ServiceUnavailable"), "unexpected body: {body}");
+
+    let admin_stack = GatewayStack::assemble_admin(not_ready_assembly).expect("admin stack assembles");
+    let (admin_status, _, admin_body) = answer_request(&admin_stack, signed(Method::GET, "/rustfs/admin/v3/info", "")).await;
+    assert_eq!(
+        admin_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "pre-install admin info request must return 503 ServiceUnavailable instead of 500: {admin_body}"
+    );
+}

@@ -1202,7 +1202,7 @@ pub(crate) mod bucket {
             user_defined: &HashMap<String, String>,
             user_tags: String,
             status: ReplicationStatusType,
-            opts: crate::storage::storage_api::StorageObjectOptions,
+            replication_request: bool,
         ) -> ReplicateDecision {
             must_replicate_with_type(
                 bucket,
@@ -1210,7 +1210,7 @@ pub(crate) mod bucket {
                 user_defined,
                 user_tags,
                 status,
-                opts,
+                replication_request,
                 replication_contracts::ReplicationType::Object,
             )
             .await
@@ -1222,7 +1222,7 @@ pub(crate) mod bucket {
             user_defined: &HashMap<String, String>,
             user_tags: String,
             status: ReplicationStatusType,
-            opts: crate::storage::storage_api::StorageObjectOptions,
+            replication_request: bool,
         ) -> ReplicateDecision {
             must_replicate_with_type(
                 bucket,
@@ -1230,7 +1230,7 @@ pub(crate) mod bucket {
                 user_defined,
                 user_tags,
                 status,
-                opts,
+                replication_request,
                 replication_contracts::ReplicationType::Metadata,
             )
             .await
@@ -1242,12 +1242,13 @@ pub(crate) mod bucket {
             user_defined: &HashMap<String, String>,
             user_tags: String,
             status: ReplicationStatusType,
-            opts: crate::storage::storage_api::StorageObjectOptions,
+            replication_request: bool,
             op_type: replication_contracts::ReplicationType,
         ) -> ReplicateDecision {
             #[cfg(test)]
             MUST_REPLICATE_OBJECT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mopts = ReplicationObjectBridge::must_replicate_options(user_defined, user_tags, status, op_type, opts);
+            let mopts =
+                ReplicationObjectBridge::must_replicate_options(user_defined, user_tags, status, op_type, replication_request);
             ReplicationObjectBridge::must_replicate(bucket, object, mopts).await
         }
 

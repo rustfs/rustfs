@@ -2139,6 +2139,36 @@ fn test_reconcile_site_replication_bucket_targets_keeps_operator_target_to_peer(
         reconciled_again.targets[1].bandwidth_limit, 9,
         "operator tuning of the site target carries over"
     );
+
+    // An operator replication rule targeting a distinct bucket on the same peer
+    // deployment (`arn:minio:replication:us-east-1:remote:photos-dst`) must never
+    // be adopted as the site-replication target ARN, which would duplicate the
+    // operator target ARN in `BucketTargets` and disable both target clients.
+    let operator_peer_arn = "arn:minio:replication:us-east-1:remote:photos-dst".to_string();
+    let mut operator_on_peer = operator_target.clone();
+    operator_on_peer.arn = operator_peer_arn.clone();
+    let operator_config = PersistedReplicationConfiguration {
+        role: String::new(),
+        rules: vec![build_site_replication_rule(&operator_peer_arn, 1, "operator-bucket-repl")],
+    };
+    let reconciled_with_cfg = reconcile_site_replication_bucket_targets(
+        BucketTargets {
+            targets: vec![operator_on_peer.clone(), site_target.clone()],
+        },
+        "photos",
+        &state,
+        &local,
+        Some(&operator_config),
+        "secret",
+    )
+    .expect("reconcile targets with operator replication rule");
+    assert_eq!(reconciled_with_cfg.targets.len(), 2);
+    assert_eq!(reconciled_with_cfg.targets[0].arn, operator_peer_arn);
+    assert_eq!(reconciled_with_cfg.targets[1].arn, "arn:minio:replication::remote:photos");
+    assert_ne!(
+        reconciled_with_cfg.targets[0].arn, reconciled_with_cfg.targets[1].arn,
+        "site target must keep its own same-name bucket ARN"
+    );
 }
 
 #[test]
@@ -3809,6 +3839,17 @@ fn test_bootstrap_plan_carries_users_from_the_credential_snapshot() {
         },
     );
     let user_updated_at = OffsetDateTime::from_unix_timestamp(1_700_000_500).expect("timestamp");
+    let mapping_updated_at = OffsetDateTime::from_unix_timestamp(1_700_000_600).expect("timestamp");
+    info.user_policies.insert(
+        "alice".to_string(),
+        SRPolicyMapping {
+            user_or_group: "alice".to_string(),
+            user_type: sr_wire_user_type(UserType::Reg, false),
+            policy: "readwrite".to_string(),
+            updated_at: Some(mapping_updated_at),
+            ..Default::default()
+        },
+    );
     let mut credentials = SiteReplicationIamCredentials::default();
     credentials.users.insert(
         "alice".to_string(),
@@ -3828,9 +3869,18 @@ fn test_bootstrap_plan_carries_users_from_the_credential_snapshot() {
     let req = alice.user_req.as_ref().expect("user request");
     assert_eq!(req.secret_key, "alice-secret");
     assert_eq!(req.status, rustfs_madmin::AccountStatus::Disabled);
-    assert_eq!(req.policy.as_deref(), Some("readwrite"));
+    assert!(req.policy.is_none(), "user credentials must be replayable without attaching a policy");
     // the user record's own axis, not the policy-mapping time list_users reports
     assert_eq!(users[0].updated_at, Some(user_updated_at));
+    let item = plan
+        .iam_items
+        .iter()
+        .find(|item| item.r#type == "policy-mapping")
+        .expect("mapping");
+    let mapping = item.policy_mapping.as_ref().expect("policy mapping body");
+    assert_eq!(mapping.user_or_group, "alice");
+    assert_eq!(mapping.policy, "readwrite");
+    assert_eq!(item.updated_at, Some(mapping_updated_at));
 }
 
 fn service_account_snapshot(access_key: &str, parent: &str, status: &str) -> SiteReplicationServiceAccountSnapshot {

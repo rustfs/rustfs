@@ -588,6 +588,7 @@ fn upload_part_copy_prelock_wait_revalidates_source_conditions_and_tracks_split_
 
         assert_eq!(after_copy.rejected_queue_full - before_copy.rejected_queue_full, 1);
         assert_eq!(after_copy.completed_ok - before_copy.completed_ok, 1);
+        assert_eq!(after_copy.client_or_other_error - before_copy.client_or_other_error, 2);
         assert_eq!(after_copy.completed_bytes_total - before_copy.completed_bytes_total, 1024 * 1024);
         assert_eq!(
             after_copy.admitted - before_copy.admitted,

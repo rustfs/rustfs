@@ -14,9 +14,10 @@
 
 use super::{
     Bytes, DATA_MOVEMENT_MULTIPART_PREFIX, DiskError, DiskStore, FileInfo, HashMap, HashSet, OBJECT_OP_IGNORED_ERRS, ObjProps,
-    OffsetDateTime, SetDisks, Sha256, TRANSITION_COMPLETE, Uuid, debug, disk, error, file_info_is_valid_for_metadata, hex,
-    reduce_read_quorum_errs, warn,
+    OffsetDateTime, SLASH_SEPARATOR, SetDisks, Sha256, TRANSITION_COMPLETE, Uuid, debug, disk, error,
+    file_info_is_valid_for_metadata, hex, reduce_read_quorum_errs, warn,
 };
+use crate::disk::DiskAPI;
 #[cfg(test)]
 use crate::disk::DiskOption;
 #[cfg(test)]
@@ -26,6 +27,21 @@ use crate::disk::new_disk;
 use rustfs_filemeta::metadata_keys;
 use rustfs_utils::http;
 use sha2::Digest;
+
+const MAX_INCOMPLETE_OVERWRITE_ROLLBACK_STEPS: usize = 4;
+
+pub(super) struct IncompleteOverwriteSlotRollback {
+    pub(super) slot_index: usize,
+    pub(super) rollback_dir: Uuid,
+    pub(super) undo_file_info: FileInfo,
+}
+
+pub(super) struct IncompleteOverwriteResolution {
+    pub(super) online_disks: Vec<Option<DiskStore>>,
+    pub(super) fi: FileInfo,
+    pub(super) parts_metadata: Vec<FileInfo>,
+    pub(super) rollbacks: Vec<IncompleteOverwriteSlotRollback>,
+}
 
 #[derive(Clone, Copy)]
 struct FileInfoIdentityGroup {
@@ -788,6 +804,301 @@ impl SetDisks {
         quorum: usize,
     ) -> disk::error::Result<FileInfo> {
         Self::find_file_info_in_quorum(metas, &mod_time, &etag, quorum)
+    }
+
+    pub(super) fn is_null_version_request(version_id: &str) -> bool {
+        version_id.is_empty() || Uuid::parse_str(version_id).is_ok_and(|id| id.is_nil())
+    }
+
+    /// Quick complete-set check before inspecting per-disk `xl.meta.bkp` files:
+    /// requires a non-system null-version target, every set member online and
+    /// returning valid metadata without errors (a missing/replaced drive could
+    /// have held a committed quorum copy of the newest generation), and every
+    /// live identity at the newest modification time strictly below its write
+    /// quorum.
+    pub(super) fn may_have_incomplete_null_overwrite(
+        &self,
+        bucket: &str,
+        version_id: &str,
+        disks: &[Option<DiskStore>],
+        parts_metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+    ) -> bool {
+        if crate::bucket::utils::is_meta_bucketname(bucket)
+            || !Self::is_null_version_request(version_id)
+            || disks.len() != self.set_drive_count
+            || disks.is_empty()
+            || parts_metadata.len() != disks.len()
+            || errs.len() != disks.len()
+            || disks.iter().any(Option::is_none)
+        {
+            return false;
+        }
+        if errs.iter().any(Option::is_some) || !parts_metadata.iter().all(file_info_is_valid_for_metadata) {
+            return false;
+        }
+        Self::newest_live_generation_below_write_quorum(parts_metadata, errs, self.default_write_quorum()).is_some()
+    }
+
+    fn newest_live_generation_below_write_quorum(
+        parts_metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+        default_write_quorum: usize,
+    ) -> Option<OffsetDateTime> {
+        let latest_mod_time = parts_metadata
+            .iter()
+            .zip(errs.iter())
+            .filter(|(fi, err)| err.is_none() && file_info_is_valid_for_metadata(fi))
+            .filter_map(|(fi, _)| fi.mod_time)
+            .max()?;
+
+        let mut counts: HashMap<FileInfoQuorumKey, (usize, usize)> = HashMap::new();
+        for (fi, err) in parts_metadata.iter().zip(errs.iter()) {
+            if err.is_some() || !file_info_is_valid_for_metadata(fi) || fi.mod_time != Some(latest_mod_time) {
+                continue;
+            }
+            let write_quorum = fi.write_quorum(default_write_quorum);
+            let entry = counts.entry(Self::file_info_quorum_key(fi)).or_insert((0, write_quorum));
+            entry.0 += 1;
+            if entry.0 >= entry.1 {
+                return None;
+            }
+        }
+
+        (!counts.is_empty()).then_some(latest_mod_time)
+    }
+
+    /// Resolve a split null-version set left behind when an unversioned
+    /// overwrite failed below write quorum and `undo_write` was indeterminate
+    /// or failed on a subset of drives. With every drive in the set answering,
+    /// any newest live generation below write quorum never committed; restoring
+    /// those drives' preserved `<rollback_dir>/xl.meta.bkp` recovers the prior
+    /// committed version when the combined set reaches valid read quorum.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn discover_incomplete_overwrite_rollbacks(
+        &self,
+        disks: &[Option<DiskStore>],
+        bucket: &str,
+        object: &str,
+        version_id: &str,
+        parts_metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+        read_data: bool,
+        include_part_checksums: bool,
+    ) -> Option<IncompleteOverwriteResolution> {
+        if !self.may_have_incomplete_null_overwrite(bucket, version_id, disks, parts_metadata, errs) {
+            return None;
+        }
+
+        let disk_object = rustfs_utils::path::encode_dir_object(object);
+        let mut candidate_metadata = parts_metadata.to_vec();
+        let candidate_errs = errs.to_vec();
+        let mut rolled_back_slots = vec![false; disks.len()];
+        let mut rollbacks = Vec::new();
+        let default_write_quorum = self.default_write_quorum();
+
+        for _ in 0..MAX_INCOMPLETE_OVERWRITE_ROLLBACK_STEPS {
+            let Some(latest_mod_time) =
+                Self::newest_live_generation_below_write_quorum(&candidate_metadata, &candidate_errs, default_write_quorum)
+            else {
+                break;
+            };
+
+            let target_slots = (0..disks.len())
+                .filter(|&slot| {
+                    !rolled_back_slots[slot]
+                        && candidate_errs[slot].is_none()
+                        && file_info_is_valid_for_metadata(&candidate_metadata[slot])
+                        && candidate_metadata[slot].mod_time == Some(latest_mod_time)
+                })
+                .collect::<Vec<_>>();
+            if target_slots.is_empty() {
+                break;
+            }
+
+            let mut step_rolled_back = false;
+            for slot_index in target_slots {
+                let disk = disks.get(slot_index).and_then(Option::as_ref)?;
+                let live_fi = &candidate_metadata[slot_index];
+                let loaded = Self::load_overwrite_rollback_backup_on_disk(
+                    disk,
+                    bucket,
+                    object,
+                    &disk_object,
+                    live_fi,
+                    read_data,
+                    include_part_checksums,
+                )
+                .await?;
+                let Some((rollback_dir, bkp_fi)) = loaded else {
+                    continue;
+                };
+                let mut undo_file_info = live_fi.clone();
+                if undo_file_info.data_dir == bkp_fi.data_dir {
+                    undo_file_info.data_dir = None;
+                }
+                candidate_metadata[slot_index] = bkp_fi;
+                rolled_back_slots[slot_index] = true;
+                rollbacks.push(IncompleteOverwriteSlotRollback {
+                    slot_index,
+                    rollback_dir,
+                    undo_file_info,
+                });
+                step_rolled_back = true;
+            }
+
+            if !step_rolled_back {
+                break;
+            }
+
+            if let Ok((read_quorum, _)) =
+                Self::object_quorum_from_meta(&candidate_metadata, &candidate_errs, self.default_parity_count)
+                && let Ok(read_quorum) = usize::try_from(read_quorum)
+                && reduce_read_quorum_errs(&candidate_errs, OBJECT_OP_IGNORED_ERRS, read_quorum).is_none()
+                && let Ok((online_disks, fi)) =
+                    Self::select_valid_fileinfo(disks, &candidate_metadata, &candidate_errs, read_quorum)
+            {
+                return Some(IncompleteOverwriteResolution {
+                    online_disks,
+                    fi,
+                    parts_metadata: candidate_metadata,
+                    rollbacks,
+                });
+            }
+        }
+
+        None
+    }
+
+    async fn load_overwrite_rollback_backup_on_disk(
+        disk: &DiskStore,
+        bucket: &str,
+        object: &str,
+        disk_object: &str,
+        live_fi: &FileInfo,
+        read_data: bool,
+        include_part_checksums: bool,
+    ) -> Option<Option<(Uuid, FileInfo)>> {
+        let entries = match disk.list_dir("", bucket, disk_object, -1).await {
+            Ok(entries) => entries,
+            Err(
+                DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound,
+            ) => return Some(None),
+            Err(_) => return None,
+        };
+
+        let live_key = Self::file_info_quorum_key(live_fi);
+        let mut best: Option<(Uuid, FileInfo)> = None;
+
+        for entry in entries {
+            if !entry.ends_with(SLASH_SEPARATOR) {
+                continue;
+            }
+            let Ok(candidate_dir) = Uuid::parse_str(entry.trim_end_matches(SLASH_SEPARATOR)) else {
+                continue;
+            };
+            let sub_path = format!("{disk_object}{SLASH_SEPARATOR}{candidate_dir}");
+            let sub_entries = match disk.list_dir("", bucket, &sub_path, -1).await {
+                Ok(sub_entries) => sub_entries,
+                Err(
+                    DiskError::FileNotFound
+                    | DiskError::FileVersionNotFound
+                    | DiskError::PathNotFound
+                    | DiskError::VolumeNotFound,
+                ) => continue,
+                Err(_) => return None,
+            };
+
+            if !sub_entries.iter().any(|name| name == crate::disk::STORAGE_FORMAT_FILE_BACKUP) {
+                continue;
+            }
+            if sub_entries.iter().any(|name| {
+                let trimmed = name.trim_end_matches(SLASH_SEPARATOR);
+                matches!(
+                    trimmed,
+                    "delete-prepared"
+                        | "delete-target"
+                        | "delete-commit-finished"
+                        | crate::disk::local::DELETE_QUORUM_COMMITTED_FILE
+                        | "xl.meta.delete-marker.rollback"
+                )
+            }) {
+                continue;
+            }
+
+            let bkp_path = format!("{sub_path}{SLASH_SEPARATOR}{}", crate::disk::STORAGE_FORMAT_FILE_BACKUP);
+            let bkp_bytes = match disk.read_all(bucket, &bkp_path).await {
+                Ok(bytes) => bytes,
+                Err(
+                    DiskError::FileNotFound
+                    | DiskError::FileVersionNotFound
+                    | DiskError::PathNotFound
+                    | DiskError::VolumeNotFound,
+                ) => continue,
+                Err(_) => return None,
+            };
+
+            let Ok(bkp_meta) = rustfs_filemeta::FileMeta::load(&bkp_bytes) else {
+                continue;
+            };
+            let expected_dir = bkp_meta
+                .find_unshared_data_dir_for_version(Some(Uuid::nil()))
+                .unwrap_or_else(|| crate::disk::local::inline_metadata_rollback_dir(Uuid::nil(), &bkp_meta));
+            if expected_dir != candidate_dir {
+                continue;
+            }
+
+            let Ok(mut bkp_fi) = rustfs_filemeta::get_file_info(
+                &bkp_bytes,
+                bucket,
+                object,
+                "",
+                rustfs_filemeta::FileInfoOpts {
+                    data: read_data,
+                    include_free_versions: false,
+                    include_part_checksums,
+                },
+            ) else {
+                continue;
+            };
+            if bkp_fi.validate_for_metadata_read().is_err() {
+                continue;
+            }
+            if read_data
+                && (bkp_fi.data.as_ref().is_some_and(|d| !d.is_empty()) || bkp_fi.size == 0)
+                && !bkp_fi.inline_data()
+                && (bkp_fi.size == 0 || bkp_fi.version_id.is_none_or(|v| v.is_nil()))
+            {
+                bkp_fi.set_inline_data();
+            }
+            if !file_info_is_valid_for_metadata(&bkp_fi)
+                || bkp_fi.mod_time > live_fi.mod_time
+                || Self::file_info_quorum_key(&bkp_fi) == live_key
+            {
+                continue;
+            }
+            if !bkp_fi.deleted && !bkp_fi.is_remote() && !bkp_fi.inline_data() && bkp_fi.size > 0 {
+                match disk.check_parts(bucket, object, &bkp_fi).await {
+                    Ok(resp)
+                        if !resp.results.is_empty() && resp.results.iter().all(|res| *res == crate::disk::CHECK_PART_SUCCESS) => {
+                    }
+                    Ok(_)
+                    | Err(
+                        DiskError::FileNotFound
+                        | DiskError::FileVersionNotFound
+                        | DiskError::PathNotFound
+                        | DiskError::VolumeNotFound,
+                    ) => continue,
+                    Err(_) => return None,
+                }
+            }
+
+            if best.as_ref().is_none_or(|(_, prev)| bkp_fi.mod_time > prev.mod_time) {
+                best = Some((candidate_dir, bkp_fi));
+            }
+        }
+
+        Some(best)
     }
 
     pub(crate) fn hydrate_selected_fileinfo_part_checksums(fi: &mut FileInfo) -> disk::error::Result<()> {

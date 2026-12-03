@@ -1,9 +1,9 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! FIFO admission only for the bucket publication fence. Consecutive readers
-//! form a group; a later writer cannot overtake them, nor can later readers
-//! overtake a queued writer. This does not limit a current holder's I/O time.
+//! FIFO admission for bucket publication fences and contended ordinary writers.
+//! Fences enqueue both modes and group consecutive readers. Ordinary objects
+//! enqueue only writers, so their existing preference over readers is preserved.
 
 use parking_lot::Mutex;
 use std::{collections::VecDeque, sync::Arc};
@@ -19,19 +19,19 @@ pub(crate) fn applies(key: &ObjectKey) -> bool {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct PublicationQueue {
+pub(super) struct AdmissionQueue {
     entries: Mutex<VecDeque<(Arc<()>, LockMode)>>,
     pub(super) changed: Notify,
 }
 
-pub(super) struct PublicationTicket {
+pub(super) struct AdmissionTicket {
     state: Arc<ObjectLockState>,
-    pub(super) queue: Arc<PublicationQueue>,
+    pub(super) queue: Arc<AdmissionQueue>,
     token: Arc<()>,
     mode: LockMode,
 }
 
-impl PublicationTicket {
+impl AdmissionTicket {
     // Called while the shard map is locked. The waiter counter pins the map
     // entry until ticket destruction, including cancellation between polls.
     pub(super) fn new(state: Arc<ObjectLockState>, mode: LockMode) -> Option<Self> {
@@ -42,10 +42,7 @@ impl PublicationTicket {
         if !counted {
             return None;
         }
-        let queue = state
-            .publication
-            .get_or_init(|| Arc::new(PublicationQueue::default()))
-            .clone();
+        let queue = state.admission.get_or_init(|| Arc::new(AdmissionQueue::default())).clone();
         let token = Arc::new(());
         queue.entries.lock().push_back((token.clone(), mode));
         Some(Self {
@@ -80,7 +77,7 @@ impl PublicationTicket {
     }
 }
 
-impl Drop for PublicationTicket {
+impl Drop for AdmissionTicket {
     fn drop(&mut self) {
         {
             let mut entries = self.queue.entries.lock();

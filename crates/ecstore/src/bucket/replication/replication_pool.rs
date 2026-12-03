@@ -79,6 +79,7 @@ const EVENT_REPLICATION_IN_FLIGHT_SKIPPED: &str = "replication_in_flight_skipped
 const EVENT_REPLICATION_RESYNC_LOAD_SKIPPED: &str = "replication_resync_load_skipped";
 const EVENT_REPLICATION_RESYNC_RECOVERED: &str = "replication_resync_recovered";
 const EVENT_REPLICATION_MRF_QUEUE_UNAVAILABLE: &str = "replication_mrf_queue_unavailable";
+const EVENT_REPLICATION_MRF_SOURCE_LOOKUP_FAILED: &str = "replication_mrf_source_lookup_failed";
 const DELETE_BATCH_ADMISSION_CONCURRENCY: usize = 16;
 const METRIC_DELETE_BATCH_ITEMS_TOTAL: &str = "rustfs_replication_delete_batch_items_total";
 const METRIC_DELETE_BATCH_SIZE: &str = "rustfs_replication_delete_batch_size";
@@ -758,10 +759,9 @@ async fn replay_mrf_entry<S: ReplicationStorage>(
 ) -> Option<ReplicationQueueAdmission> {
     match entry.op {
         MrfOpKind::Delete => replay_mrf_delete_entry(entry, storage, retry_entries).await,
-        MrfOpKind::Object | MrfOpKind::Heal | MrfOpKind::ExistingObject => {
+        MrfOpKind::Object | MrfOpKind::Heal | MrfOpKind::ExistingObject | MrfOpKind::Metadata => {
             replay_mrf_object_entry(entry, storage, retry_entries).await
         }
-        MrfOpKind::Metadata => replay_mrf_metadata_entry(entry, storage, retry_entries).await,
     }
 }
 
@@ -924,7 +924,7 @@ fn reconstructed_heal_delete_info(
     }
 }
 
-/// Replays an Object/Heal/ExistingObject MRF entry against the live source object.
+/// Replays an object or metadata MRF entry against the live source object.
 async fn replay_mrf_object_entry<S: ReplicationStorage>(
     entry: &MrfReplicateEntry,
     storage: &Arc<S>,
@@ -938,8 +938,10 @@ async fn replay_mrf_object_entry<S: ReplicationStorage>(
         Ok(oi) => oi,
         Err(e) => {
             debug!(
+                event = EVENT_REPLICATION_MRF_SOURCE_LOOKUP_FAILED,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_REPLICATION,
+                operation = ?entry.op,
                 bucket = %entry.bucket,
                 object = %entry.object,
                 error = %e,
@@ -954,53 +956,14 @@ async fn replay_mrf_object_entry<S: ReplicationStorage>(
     if entry.target_arns.is_empty() {
         // Legacy entries predate target admission persistence. They cannot
         // be safely attributed, so retain the old live-config fallback.
-        Some(queue_replication_heal(&entry.bucket, oi, entry.retry_count.max(0) as u32).await)
+        let retry_count = entry.retry_count.max(0) as u32;
+        Some(match entry.op {
+            MrfOpKind::Metadata => queue_replication_metadata(&entry.bucket, oi, retry_count).await,
+            _ => queue_replication_heal(&entry.bucket, oi, retry_count).await,
+        })
     } else {
         let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type());
-        if replicate_object_with_outcome(roi, storage.clone())
-            .await
-            .1
-            .consumes_mrf_entry()
-        {
-            Some(ReplicationQueueAdmission::Queued)
-        } else {
-            Some(ReplicationQueueAdmission::Missed)
-        }
-    }
-}
-
-/// Replays a metadata-kind MRF entry against the live source object.
-async fn replay_mrf_metadata_entry<S: ReplicationStorage>(
-    entry: &MrfReplicateEntry,
-    storage: &Arc<S>,
-    retry_entries: &mut Vec<MrfReplicateEntry>,
-) -> Option<ReplicationQueueAdmission> {
-    let opts = ObjectOptions {
-        version_id: entry.version_id.map(|u| u.to_string()),
-        ..Default::default()
-    };
-    let oi = match storage.get_object_info(&entry.bucket, &entry.object, &opts).await {
-        Ok(oi) => oi,
-        Err(e) => {
-            debug!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                bucket = %entry.bucket,
-                object = %entry.object,
-                error = %e,
-                "MRF metadata recovery: source object lookup failed"
-            );
-            if should_retry_mrf_source_lookup(&e) {
-                retry_entries.push(entry.clone());
-            }
-            return None;
-        }
-    };
-    if entry.target_arns.is_empty() {
-        Some(queue_replication_metadata(&entry.bucket, oi, entry.retry_count.max(0) as u32).await)
-    } else {
-        let roi = admitted_mrf_replicate_object(oi, entry, ReplicationType::Metadata);
-        if replicate_object_with_outcome(roi, storage.clone())
+        if replicate_object_with_outcome(&roi, storage.clone())
             .await
             .1
             .consumes_mrf_entry()
@@ -1683,12 +1646,27 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
 
     /// Queues a replica delete task
     pub async fn queue_replica_delete_task(&self, doi: DeletedObjectReplicationInfo) -> ReplicationQueueAdmission {
+        if !self.in_flight.try_begin_delete(&doi) {
+            debug!(
+                event = EVENT_REPLICATION_IN_FLIGHT_SKIPPED,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_REPLICATION,
+                bucket = %doi.bucket,
+                object = %doi.delete_object.object_name,
+                version_id = ?doi.delete_object.version_id,
+                delete_marker_version_id = ?doi.delete_object.delete_marker_version_id,
+                op_type = ?doi.op_type,
+                "Replication delete task already in flight; not queued again"
+            );
+            return ReplicationQueueAdmission::Skipped;
+        }
         let target_arns = doi.admitted_target_arns();
         let ch = self
             .worker_queue_channel(&doi.op_type, &doi.bucket, &doi.delete_object.object_name, 0)
             .await;
 
         let Some(channel) = ch else {
+            self.in_flight.finish_delete(&doi);
             return ReplicationQueueAdmission::Missed;
         };
 
@@ -1700,6 +1678,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         self.stats.dec_q(&doi.bucket, 0, true, doi.op_type);
         self.stats.dec_target_q(&doi.bucket, &target_arns, 0);
 
+        self.in_flight.finish_delete(&doi);
         let admission = self.queue_mrf_save_admission(doi.to_mrf_entry(), "delete").await;
 
         self.apply_queue_backpressure("delete", false, "Replication delete queue is backpressured")
@@ -2438,21 +2417,52 @@ pub(crate) struct ReplicationInFlight {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ReplicationInFlightKey {
-    bucket: String,
-    object: String,
-    version_id: Option<uuid::Uuid>,
-    generation: ReplicationGenerationSnapshot,
+enum ReplicationInFlightKey {
+    Object {
+        bucket: String,
+        object: String,
+        version_id: Option<uuid::Uuid>,
+        generation: ReplicationGenerationSnapshot,
+    },
+    Delete {
+        bucket: String,
+        object: String,
+        version_id: Option<uuid::Uuid>,
+        delete_marker_version_id: Option<uuid::Uuid>,
+        delete_marker: bool,
+        force_delete: bool,
+        force_delete_id: Option<uuid::Uuid>,
+        target_arns: Vec<String>,
+    },
 }
 
 impl From<&ReplicateObjectInfo> for ReplicationInFlightKey {
     fn from(info: &ReplicateObjectInfo) -> Self {
-        Self {
+        Self::Object {
             bucket: info.bucket.clone(),
             object: info.name.clone(),
             version_id: info.version_id,
             generation: info.replication_generation.clone(),
         }
+    }
+}
+
+impl ReplicationInFlightKey {
+    fn from_delete(info: &DeletedObjectReplicationInfo) -> Option<Self> {
+        let del = &info.delete_object;
+        if del.version_id.is_none() && del.delete_marker_version_id.is_none() && del.force_delete_id.is_none() {
+            return None;
+        }
+        Some(Self::Delete {
+            bucket: info.bucket.clone(),
+            object: del.object_name.clone(),
+            version_id: del.version_id,
+            delete_marker_version_id: del.delete_marker_version_id,
+            delete_marker: del.delete_marker,
+            force_delete: del.force_delete,
+            force_delete_id: del.force_delete_id,
+            target_arns: info.admitted_target_arns(),
+        })
     }
 }
 
@@ -2470,6 +2480,19 @@ impl ReplicationInFlight {
         self.lock().remove(&ReplicationInFlightKey::from(ri));
     }
 
+    fn try_begin_delete(&self, doi: &DeletedObjectReplicationInfo) -> bool {
+        let Some(key) = ReplicationInFlightKey::from_delete(doi) else {
+            return true;
+        };
+        self.lock().insert(key)
+    }
+
+    fn finish_delete(&self, doi: &DeletedObjectReplicationInfo) {
+        if let Some(key) = ReplicationInFlightKey::from_delete(doi) {
+            self.lock().remove(&key);
+        }
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().len()
@@ -2480,21 +2503,30 @@ impl ReplicationInFlight {
 /// including when replication panics.
 struct ReplicationInFlightGuard {
     in_flight: Arc<ReplicationInFlight>,
-    key: ReplicationInFlightKey,
+    key: Option<ReplicationInFlightKey>,
 }
 
 impl ReplicationInFlightGuard {
     fn new(in_flight: Arc<ReplicationInFlight>, ri: &ReplicateObjectInfo) -> Self {
         Self {
             in_flight,
-            key: ReplicationInFlightKey::from(ri),
+            key: Some(ReplicationInFlightKey::from(ri)),
+        }
+    }
+
+    fn for_delete(in_flight: Arc<ReplicationInFlight>, doi: &DeletedObjectReplicationInfo) -> Self {
+        Self {
+            in_flight,
+            key: ReplicationInFlightKey::from_delete(doi),
         }
     }
 }
 
 impl Drop for ReplicationInFlightGuard {
     fn drop(&mut self) {
-        self.in_flight.lock().remove(&self.key);
+        if let Some(key) = self.key.take() {
+            self.in_flight.lock().remove(&key);
+        }
     }
 }
 
@@ -2566,17 +2598,20 @@ async fn process_replication_operation<S: ReplicationStorage>(
         ReplicationOperation::Object(obj_info) => {
             let _backlog = ReplicationBacklogGuard::for_object(stats, obj_info.as_ref());
             let _in_flight = ReplicationInFlightGuard::new(in_flight, obj_info.as_ref());
-            replicate_object(*obj_info, storage).await;
+            let (_, disposition) = replicate_object_with_outcome(&obj_info, storage).await;
+            if !disposition.consumes_mrf_entry() {
+                queue_mrf_save_entry(mrf_save_tx, obj_info.to_mrf_entry(), "object_retry").await;
+            }
         }
         ReplicationOperation::Delete(del_info) => {
             let _backlog = ReplicationBacklogGuard::for_delete(stats, del_info.as_ref());
+            let _in_flight = ReplicationInFlightGuard::for_delete(in_flight, del_info.as_ref());
             // The delete request already succeeded, so a source lock that is
             // still held (a bulk delete keeps its key locks until the whole
             // batch commits) must not cost the replication: journal it for
             // the next MRF replay.
-            let retry_entry = del_info.to_mrf_entry();
-            if replicate_delete_attempt(*del_info, storage).await == DeleteReplicationAttempt::SourceDeferred {
-                queue_mrf_save_entry(mrf_save_tx, retry_entry, "delete_source_deferred").await;
+            if replicate_delete_attempt(&del_info, storage, true).await == DeleteReplicationAttempt::SourceDeferred {
+                queue_mrf_save_entry(mrf_save_tx, del_info.to_mrf_entry(), "delete_source_deferred").await;
             }
         }
     }
@@ -3559,6 +3594,7 @@ mod tests {
         allow_first_read: Notify,
         read_count: AtomicUsize,
         delete_storage_calls: AtomicUsize,
+        replication_lock_failures: AtomicUsize,
         delete_error: StdMutex<EcstoreError>,
         replay_stamp: StdMutex<Option<Vec<u8>>>,
         reported_size: StdMutex<Option<i64>>,
@@ -3967,6 +4003,17 @@ mod tests {
 
         async fn new_ns_lock(&self, bucket: &str, object: &str) -> Result<Self::NamespaceLock, Self::Error> {
             self.shared.delete_storage_calls.fetch_add(1, Ordering::SeqCst);
+            if object.starts_with("/[replicate]/")
+                && self
+                    .shared
+                    .replication_lock_failures
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
+                    .is_ok()
+            {
+                return Err(EcstoreError::Lock(rustfs_lock::LockError::internal(
+                    "replication lock unavailable".to_string(),
+                )));
+            }
             let lock =
                 rustfs_lock::NamespaceLock::with_local_manager("load-resync-test".to_string(), self.shared.lock_manager.clone());
             Ok(rustfs_lock::NamespaceLockWrapper::new(
@@ -4194,6 +4241,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queue_replica_delete_task_deduplicates_versioned_delete_in_flight() {
+        let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-a", empty_resync_shared_state()))).await;
+        let (tx, _rx) = mpsc::channel(4);
+        pool.workers.write().await.push(tx);
+
+        let dm_version = uuid::Uuid::new_v4();
+        let doi = DeletedObjectReplicationInfo {
+            bucket: "delete-dedup-bucket".to_string(),
+            op_type: ReplicationType::Heal,
+            target_arn: "arn:minio:replication:us-east-1:peer-b:replica".to_string(),
+            delete_object: ReplicationDeletedObject {
+                object_name: "prod/dyn-0".to_string(),
+                delete_marker: true,
+                delete_marker_version_id: Some(dm_version),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(pool.queue_replica_delete_task(doi.clone()).await, ReplicationQueueAdmission::Queued);
+        assert_eq!(
+            pool.queue_replica_delete_task(doi.clone()).await,
+            ReplicationQueueAdmission::Skipped,
+            "scanner heal must not enqueue duplicate copies of an already-queued delete marker"
+        );
+        assert_eq!(pool.in_flight.len(), 1);
+        drop(ReplicationInFlightGuard::for_delete(pool.in_flight.clone(), &doi));
+        assert_eq!(pool.in_flight.len(), 0);
+        assert_eq!(pool.queue_replica_delete_task(doi).await, ReplicationQueueAdmission::Queued);
+    }
+
+    #[tokio::test]
     async fn regular_worker_admission_counts_target_backlog_before_receive() {
         let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-a", empty_resync_shared_state()))).await;
         let (tx, _rx) = mpsc::channel(1);
@@ -4386,6 +4465,7 @@ mod tests {
             allow_first_read: Notify::new(),
             read_count: AtomicUsize::new(0),
             delete_storage_calls: AtomicUsize::new(0),
+            replication_lock_failures: AtomicUsize::new(0),
             delete_error: StdMutex::new(EcstoreError::NotImplemented),
             replay_stamp: StdMutex::new(None),
             reported_size: StdMutex::new(None),
@@ -4542,6 +4622,13 @@ mod tests {
     ) -> Vec<MrfReplicateEntry> {
         let shared = empty_resync_shared_state();
         *shared.delete_error.lock().expect("delete error lock should not be poisoned") = writeback_error;
+        run_delete_worker_and_collect_mrf(delete, shared).await
+    }
+
+    async fn run_delete_worker_and_collect_mrf(
+        delete: DeletedObjectReplicationInfo,
+        shared: Arc<LoadResyncSharedState>,
+    ) -> Vec<MrfReplicateEntry> {
         let storage = Arc::new(LoadResyncNodeStore::new("delete-worker-journal", shared));
         let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(4);
 
@@ -4560,6 +4647,139 @@ mod tests {
             journaled.push(entry);
         }
         journaled
+    }
+
+    #[tokio::test]
+    async fn delete_worker_retries_the_replication_lock_once_before_journaling() {
+        use super::super::replication_event_sink::test_recorder;
+        use rustfs_s3_types::EventName;
+
+        test_recorder::install();
+        let arn = "arn:test";
+        for (failed_locks, expect_mrf) in [(1, false), (3, true)] {
+            let shared = empty_resync_shared_state();
+            shared.replication_lock_failures.store(failed_locks, Ordering::SeqCst);
+            *shared.delete_error.lock().expect("delete error lock should not be poisoned") =
+                EcstoreError::ObjectNotFound("source".to_string(), "purged".to_string());
+            let version_id = Uuid::new_v4();
+            let mut delete = purged_on_target_delete(arn, version_id, VersionPurgeStatusType::Complete);
+            let bucket = format!("delete-lock-retry-{failed_locks}");
+            delete.bucket.clone_from(&bucket);
+            let journaled = run_delete_worker_and_collect_mrf(delete, shared.clone()).await;
+
+            assert_eq!(journaled.len(), usize::from(expect_mrf));
+            assert_eq!(shared.replication_lock_failures.load(Ordering::SeqCst), failed_locks.saturating_sub(2));
+            let events = test_recorder::recorded_for_bucket(&bucket);
+            let not_tracked_name = EventName::ObjectReplicationNotTracked.to_string();
+            let not_tracked = events
+                .iter()
+                .filter(|event| event.event_name == not_tracked_name && event.version_id == Some(version_id));
+            assert_eq!(not_tracked.count(), usize::from(expect_mrf));
+            if let Some(entry) = journaled.first() {
+                assert_eq!(entry.version_id, Some(version_id));
+                assert_eq!(entry.target_arns, [arn]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_worker_reports_contention_only_if_the_retry_also_expires() {
+        use super::super::replication_event_sink::test_recorder;
+        use rustfs_s3_types::EventName;
+
+        test_recorder::install();
+        let arn = "arn:test";
+        let lock_timeout = ReplicationLockTiming::acquire_timeout();
+        for recover in [true, false] {
+            let shared = empty_resync_shared_state();
+            let manager = shared
+                .lock_manager
+                .as_fast_lock_manager()
+                .expect("lock manager must be enabled");
+            let bucket = format!("delete-lock-contention-{recover}");
+            *shared.delete_error.lock().expect("delete error lock should not be poisoned") =
+                EcstoreError::ObjectNotFound(bucket.clone(), "purged".to_string());
+            let version_id = Uuid::new_v4();
+            let mut delete = purged_on_target_delete(arn, version_id, VersionPurgeStatusType::Complete);
+            delete.bucket.clone_from(&bucket);
+
+            let holder = LoadResyncNodeStore::new("replication-lock-holder", shared.clone());
+            let lock = holder
+                .new_ns_lock(&bucket, "/[replicate]/purged")
+                .await
+                .expect("construct competing lock");
+            let guard = lock.get_write_lock(lock_timeout).await.expect("acquire competing lock");
+            let worker = run_delete_worker_and_collect_mrf(delete, shared);
+            let journaled = tokio::time::timeout(lock_timeout * 3 + Duration::from_secs(2), async {
+                if recover {
+                    let (journaled, ()) = tokio::join!(worker, async {
+                        let mut observe = tokio::time::interval(Duration::from_millis(10));
+                        while manager.get_metrics().shard_metrics.timeouts == 0 {
+                            observe.tick().await;
+                        }
+                        let events = test_recorder::recorded_for_bucket(&bucket);
+                        assert!(events.is_empty(), "the expired first attempt must not emit an event");
+                        drop(guard);
+                    });
+                    journaled
+                } else {
+                    let journaled = worker.await;
+                    drop(guard);
+                    journaled
+                }
+            })
+            .await
+            .expect("lock contention must have a bounded outcome");
+
+            assert_eq!(manager.get_metrics().shard_metrics.timeouts, if recover { 1 } else { 2 });
+            assert_eq!(journaled.len(), usize::from(!recover));
+            let not_tracked = EventName::ObjectReplicationNotTracked.to_string();
+            assert_eq!(
+                test_recorder::recorded_for_bucket(&bucket)
+                    .iter()
+                    .filter(|event| event.event_name == not_tracked && event.version_id == Some(version_id))
+                    .count(),
+                usize::from(!recover)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn object_worker_journals_retryable_attempt_with_original_admission() {
+        let storage = Arc::new(LoadResyncNodeStore::new("object-worker-journal", empty_resync_shared_state()));
+        let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(4);
+        let version_id = Uuid::new_v4();
+        let arn = "arn:rustfs:replication:admitted-target";
+        let request = ReplicateObjectInfo {
+            bucket: "source".to_string(),
+            name: "object".to_string(),
+            version_id: Some(version_id),
+            dsc: test_replicate_decision(&[arn]),
+            op_type: ReplicationType::Metadata,
+            replication_generation: ReplicationGenerationSnapshot {
+                invalid: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        process_replication_operation(
+            ReplicationOperation::Object(Box::new(request)),
+            Arc::new(ReplicationStats::new()),
+            storage,
+            Arc::new(ReplicationInFlight::default()),
+            &mrf_save_tx,
+        )
+        .await;
+
+        let entry = mrf_save_rx
+            .try_recv()
+            .expect("retryable metadata work must be kept for MRF replay");
+        assert_eq!((entry.bucket.as_str(), entry.object.as_str()), ("source", "object"));
+        assert_eq!(entry.op, MrfOpKind::Metadata);
+        assert_eq!(entry.version_id, Some(version_id));
+        assert_eq!(entry.target_arns, [arn]);
+        assert!(mrf_save_rx.try_recv().is_err());
     }
 
     fn purged_on_target_delete(
@@ -5830,6 +6050,7 @@ mod tests {
                 allow_first_read: Notify::new(),
                 read_count: AtomicUsize::new(0),
                 delete_storage_calls: AtomicUsize::new(0),
+                replication_lock_failures: AtomicUsize::new(0),
                 delete_error: StdMutex::new(EcstoreError::NotImplemented),
                 replay_stamp: StdMutex::new(None),
                 reported_size: StdMutex::new(None),
@@ -5930,12 +6151,33 @@ mod tests {
         assert!(should_retry_mrf_source_lookup(&EcstoreError::Unexpected));
     }
 
-    #[test]
-    fn mrf_metadata_replay_source_lookup_discards_missing_objects_and_retries_transient_errors() {
-        for error in [EcstoreError::FileNotFound, EcstoreError::FileVersionNotFound] {
-            assert!(!should_retry_mrf_source_lookup(&error));
+    #[tokio::test]
+    async fn mrf_object_and_metadata_replay_preserve_admission_on_source_lookup_failure() {
+        let shared = empty_resync_shared_state();
+        let storage = Arc::new(LoadResyncNodeStore::new("object-and-metadata-replay", shared.clone()));
+        for op in [
+            MrfOpKind::Object,
+            MrfOpKind::Heal,
+            MrfOpKind::ExistingObject,
+            MrfOpKind::Metadata,
+        ] {
+            let entry = MrfReplicateEntry {
+                bucket: "source".to_string(),
+                object: "object".to_string(),
+                version_id: Some(Uuid::new_v4()),
+                op,
+                target_arns: vec!["arn:rustfs:replication:admitted-target".to_string()],
+                ..Default::default()
+            };
+            let mut retained = Vec::new();
+            assert_eq!(replay_mrf_entry(&entry, &storage, &mut retained).await, None);
+            assert_eq!(retained, [entry]);
         }
-        assert!(should_retry_mrf_source_lookup(&EcstoreError::Unexpected));
+        assert_eq!(
+            shared.delete_storage_calls.load(Ordering::SeqCst),
+            4,
+            "one source lookup per replay operation"
+        );
     }
 
     #[tokio::test]

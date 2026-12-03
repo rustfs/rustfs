@@ -1874,7 +1874,7 @@ macro_rules! external_service_stack {
             .layer(SsecTransportLayer::new(connection_is_tls))
             // CRITICAL: Insert ReadinessGateLayer before business logic
             // This stops requests from hitting IAMAuth or Storage if they are not ready.
-            .layer(ReadinessGateLayer::new(readiness.clone()).with_s3_metrics(!is_console))
+            .layer(ReadinessGateLayer::new(readiness.clone()))
             // Add Keystone authentication middleware
             // This validates X-Auth-Token headers and stores credentials in task-local storage
             // Must be placed AFTER ReadinessGateLayer but BEFORE business logic
@@ -3278,7 +3278,7 @@ fn process_connection(
                 .layer(RequestContextLayer)
                 .layer(EmptyBodyContentLengthCompatLayer)
                 .layer(CatchPanicLayer::new())
-                .layer(ReadinessGateLayer::new(readiness.clone()).with_s3_metrics(false))
+                .layer(ReadinessGateLayer::new(readiness.clone()))
                 .layer(KeystoneAuthLayer::new(keystone_auth.clone()))
                 // Maintain the in-flight request gauge with an RAII guard so it is
                 // decremented exactly once per request (backlog#806-35). Placed just
@@ -9548,6 +9548,7 @@ mod tests {
                 let server = tokio::spawn(async move {
                     let mut connections = tokio::task::JoinSet::new();
                     loop {
+                        // A retried bulk read can use a different physical channel.
                         let Ok((socket, peer)) = listener.accept().await else {
                             break;
                         };

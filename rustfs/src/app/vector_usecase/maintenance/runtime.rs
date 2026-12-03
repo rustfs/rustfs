@@ -9,6 +9,7 @@ use crate::table_catalog::{
     CatalogBackgroundTask, CatalogBackgroundTaskError, VectorMaintenanceExecutionIdentityV1, VectorMaintenancePolicyV1,
     VectorMaintenanceRuntimeConfig, spawn_vector_maintenance,
 };
+use rustfs_config::server_config::Config;
 use tokio_util::sync::CancellationToken;
 
 const LOG_COMPONENT: &str = "vector";
@@ -36,7 +37,8 @@ pub(crate) fn spawn(
                 _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
             }
         };
-        let result = admitted_runtime(app, server, node_admission, &cancellation).await;
+        let config = app.server_config().get().unwrap_or_default();
+        let result = admitted_runtime(app, server, config, node_admission, &cancellation).await;
         let mut worker = match result {
             Ok(Some(worker)) => worker,
             Ok(None) => return Ok(()),
@@ -71,11 +73,11 @@ pub(crate) fn spawn(
 async fn admitted_runtime(
     app: Arc<AppContext>,
     server: Arc<ServerContextSlot>,
+    snapshot: Config,
     node_admission: Option<Arc<rustfs_concurrency::adaptive::NodeAdmission>>,
     cancellation: &CancellationToken,
 ) -> Result<Option<CatalogBackgroundTask>, VectorMaintenanceExecutionError> {
-    let snapshot = app.server_config().get().unwrap_or_default();
-    let config = VectorMaintenanceRuntimeConfig::from_server_config(&snapshot)?;
+    let config = VectorMaintenanceRuntimeConfig::from_server_config(&snapshot)?.with_env_overrides()?;
     if !config.enabled {
         if super::super::s3vectors_enabled_from_env() {
             tracing::info!(
@@ -128,4 +130,46 @@ async fn admitted_runtime(
         cancellation,
     )
     .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn opted_in_vector_worker_starts_with_system_identity_and_reports_clean_shutdown() {
+        use crate::table_catalog::{ENV_S3VECTORS_MAINTENANCE_ENABLE, ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT};
+
+        temp_env::with_vars(
+            [
+                (ENV_S3VECTORS_MAINTENANCE_ENABLE, None::<&str>),
+                (ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT, None),
+            ],
+            || {
+                crate::app::gating_test_env::run_large_stack_test("vector-worker-opt-in", || async {
+                    let fixture = crate::app::vector_usecase::tests::Fixture::new().await;
+                    let app = fixture.app;
+                    let server = fixture.service.server;
+                    let shutdown = CancellationToken::new();
+                    let previous = Config::unmarshal(br#"{}"#).expect("load configuration without maintenance");
+                    assert!(
+                        admitted_runtime(app.clone(), server.clone(), previous, None, &shutdown)
+                            .await
+                            .expect("read unconfigured maintenance")
+                            .is_none()
+                    );
+                    let configured = Config::unmarshal(br#"{"s3vectors_maintenance":{"_":[{"key":"enable","value":"on"}]}}"#)
+                        .expect("load explicit opt-in with default execution account");
+                    let worker = admitted_runtime(app, server, configured, None, &shutdown)
+                        .await
+                        .expect("admit the system maintenance identity")
+                        .expect("explicit opt-in starts the worker");
+                    crate::startup_shutdown::stop_catalog_background_task(Some(worker))
+                        .await
+                        .expect("receive a successful maintenance shutdown receipt");
+                })
+            },
+        );
+    }
 }

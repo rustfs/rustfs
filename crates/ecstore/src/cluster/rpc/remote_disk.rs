@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use crate::cluster::rpc::client::{
-    AuthenticatedChannel, MsgpackSendPolicy, TonicInterceptor, gen_tonic_signature_interceptor, is_network_like_disk_error,
-    node_service_delete_recovery_client, node_service_time_out_client, node_service_time_out_client_for_class,
-    node_service_time_out_client_for_class_with_msgpack_policy,
+    AuthenticatedChannel, MsgpackSendPolicy, TonicInterceptor, embedded_tonic_status, gen_tonic_signature_interceptor,
+    is_network_like_disk_error, node_service_delete_recovery_client, node_service_time_out_client,
+    node_service_time_out_client_for_class, node_service_time_out_client_for_class_with_msgpack_policy,
 };
 use crate::cluster::rpc::http_auth::{current_rpc_background_request, with_rpc_background_request};
 use crate::cluster::rpc::internode_data_transport::{
@@ -68,11 +68,11 @@ use rustfs_protos::proto_gen::node_service::RenamePartRequest;
 use rustfs_protos::proto_gen::node_service::{
     BatchReadVersionRequest, BatchReadVersionResponse, CheckPartsRequest, CompareAndUpdateFileOutcome,
     CompareAndUpdateFileRequest, DeletePathsRequest, DeleteRequest, DeleteVersionRequest, DeleteVersionsRequest,
-    DeleteVersionsResponse, DeleteVolumeRequest, DiskInfoRequest, GuardedDeleteVersionsRequest, ListDirRequest,
-    ListVolumesRequest, MakeVolumeRequest, MakeVolumesRequest, PoolMetaNativeRecoveryRequest as PoolMetaNativeRecoveryRpcRequest,
-    PreparePartTransactionRequest, ReadAllRequest, ReadMetadataRequest, ReadMultipleRequest, ReadMultipleResponse,
-    ReadPartsRequest, ReadVersionRequest, ReadXlRequest, RecoverDeleteTransactionRequest,
-    RecoverMultipartSourceRequest as RecoverMultipartSourceRpcRequest,
+    DeleteVersionsResponse, DeleteVolumeRequest, DiskInfoRequest, Error as NodeRpcError, GuardedDeleteVersionsRequest,
+    ListDirRequest, ListVolumesRequest, MakeVolumeRequest, MakeVolumesRequest,
+    PoolMetaNativeRecoveryRequest as PoolMetaNativeRecoveryRpcRequest, PreparePartTransactionRequest, ReadAllRequest,
+    ReadMetadataRequest, ReadMultipleRequest, ReadMultipleResponse, ReadPartsRequest, ReadVersionRequest, ReadXlRequest,
+    RecoverDeleteTransactionRequest, RecoverMultipartSourceRequest as RecoverMultipartSourceRpcRequest,
     RecoverMultipartSourceResponse as RecoverMultipartSourceRpcResponse, RenameDataBatchItem, RenameDataBatchRequest,
     RenameDataBatchResult, RenameDataRequest, RenameFileRequest, SettlePartTransactionRequest, SnapshotLeaseReleaseRequest,
     SnapshotLeaseRenewRequest, SnapshotLeaseRequest, SnapshotLeaseResponse, StatVolumeRequest, UpdateMetadataRequest,
@@ -91,7 +91,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex, Weak,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -1529,24 +1529,25 @@ fn classify_recovery_disk_info_attempt(
 /// OR a definitive drive-unavailable / unsupported RPC reply from that peer), rather than a
 /// timeout, transport failure, local admission rejection, or corrupt/unexpected envelope.
 pub(crate) fn is_host_rpc_progress<T>(result: &Result<T>) -> bool {
-    if is_drive_operation_progress(result) {
-        return true;
+    match result {
+        Ok(_) => true,
+        Err(error) => is_host_rpc_reply_error(error),
     }
-    if let Err(err) = result
-        && is_boot_epoch_changed_disk_error(err)
-    {
-        return true;
-    }
-    matches!(
-        result,
-        Err(DiskError::FaultyDisk
-            | DiskError::DiskNotFound
-            | DiskError::UnformattedDisk
-            | DiskError::DiskFull
-            | DiskError::GuardedDeleteUnsupported
-            | DiskError::UnsupportedDisk
-            | DiskError::DeleteRecoveryWorkLimit)
-    )
+}
+
+fn is_host_rpc_reply_error(error: &DiskError) -> bool {
+    crate::disk::disk_store::is_drive_domain_error_progress(error)
+        || is_boot_epoch_changed_disk_error(error)
+        || matches!(
+            error,
+            DiskError::FaultyDisk
+                | DiskError::DiskNotFound
+                | DiskError::UnformattedDisk
+                | DiskError::DiskFull
+                | DiskError::GuardedDeleteUnsupported
+                | DiskError::UnsupportedDisk
+                | DiskError::DeleteRecoveryWorkLimit
+        )
 }
 
 /// Tracks multi-disk timeout bursts per peer `addr` so that when a single host
@@ -1566,7 +1567,7 @@ struct PeerTimeoutInner {
 
 #[derive(Debug)]
 pub(crate) struct PeerHealthState {
-    progress_atomic: std::sync::atomic::AtomicU64,
+    progress_atomic: AtomicU64,
     degraded_flag: AtomicBool,
     inner: std::sync::Mutex<PeerTimeoutInner>,
     recovery_probe_tx: tokio::sync::watch::Sender<u64>,
@@ -1576,7 +1577,7 @@ impl Default for PeerHealthState {
     fn default() -> Self {
         let (recovery_probe_tx, _) = tokio::sync::watch::channel(0_u64);
         Self {
-            progress_atomic: std::sync::atomic::AtomicU64::new(0),
+            progress_atomic: AtomicU64::new(0),
             degraded_flag: AtomicBool::new(false),
             inner: std::sync::Mutex::new(PeerTimeoutInner::default()),
             recovery_probe_tx,
@@ -1602,6 +1603,8 @@ impl PeerHealthState {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             inner.last_restarted_boot_epoch = Some(new_epoch);
+            inner.progress = inner.progress.wrapping_add(1);
+            self.progress_atomic.store(inner.progress, Ordering::Release);
             inner.timed_out_endpoints.clear();
             inner.degraded_until = None;
             inner.last_probe_allowed = None;
@@ -1619,12 +1622,12 @@ impl PeerHealthState {
 
     pub(crate) fn has_progressed_since(&self, progress_before: u64) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.progress > progress_before
+        inner.progress != progress_before
     }
 
     pub(crate) fn record_success(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.progress = inner.progress.saturating_add(1);
+        inner.progress = inner.progress.wrapping_add(1);
         self.progress_atomic.store(inner.progress, Ordering::Release);
         inner.timed_out_endpoints.clear();
         inner.degraded_until = None;
@@ -1638,13 +1641,14 @@ impl PeerHealthState {
     pub(crate) fn record_timeout_if_stalled(&self, endpoint: &str, progress_before: u64) -> bool {
         let now = tokio::time::Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if inner.progress > progress_before {
+        if inner.progress != progress_before {
             return false;
         }
         Self::insert_timeout_locked(&mut inner, &self.degraded_flag, endpoint, now);
         true
     }
 
+    #[cfg(test)]
     fn record_unconditional_timeout(&self, endpoint: &str) {
         let now = tokio::time::Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1668,7 +1672,8 @@ impl PeerHealthState {
         }
     }
 
-    pub(crate) fn clear_degradation(&self) {
+    #[cfg(test)]
+    fn clear_degradation(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.timed_out_endpoints.clear();
         inner.degraded_until = None;
@@ -1730,16 +1735,18 @@ const HOST_TIMEOUT_DEGRADATION_TTL: Duration = Duration::from_secs(5);
 const HOST_TIMEOUT_REPROBE_INTERVAL: Duration = Duration::from_secs(2);
 const HOST_TIMEOUT_MIN_DISTINCT_DISKS: usize = 2;
 
-static PEER_HEALTH_REGISTRY: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<PeerHealthState>>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+type PeerHealthRegistry = StdMutex<HashMap<String, Weak<PeerHealthState>>>;
+
+static PEER_HEALTH_REGISTRY: std::sync::LazyLock<PeerHealthRegistry> = std::sync::LazyLock::new(PeerHealthRegistry::default);
 
 pub(crate) fn peer_health_for_addr(addr: &str) -> Arc<PeerHealthState> {
     let mut map = PEER_HEALTH_REGISTRY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(state) = map.get(addr) {
-        return Arc::clone(state);
+    if let Some(state) = map.get(addr).and_then(Weak::upgrade) {
+        return state;
     }
+    map.retain(|_, state| state.strong_count() != 0);
     let state = Arc::new(PeerHealthState::default());
-    map.insert(addr.to_owned(), Arc::clone(&state));
+    map.insert(addr.to_owned(), Arc::downgrade(&state));
     state
 }
 
@@ -1764,36 +1771,31 @@ pub(crate) fn on_authenticated_peer_boot_epoch_changed(audience: &str, old_epoch
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
         .filter(|(addr, _)| endpoint_matches_audience(addr, audience))
-        .map(|(_, state)| Arc::clone(state))
+        .filter_map(|(_, state)| state.upgrade())
         .collect();
     for state in peers {
         state.record_authenticated_restart(new_epoch);
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn record_host_rpc_success(addr: &str) {
     peer_health_for_addr(addr).record_success();
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn record_host_disk_timeout(addr: &str, endpoint: &str) {
     peer_health_for_addr(addr).record_unconditional_timeout(endpoint);
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn is_host_timeout_degraded(addr: &str) -> bool {
     peer_health_for_addr(addr).is_degraded()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn clear_host_timeout_degradation(addr: &str) {
     peer_health_for_addr(addr).clear_degradation();
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn host_timeout_fast_fail_should_bypass(addr: &str) -> bool {
-    peer_health_for_addr(addr).should_fast_fail_bypass()
 }
 
 fn claim_control_channel_prewarm(addr: &str) -> bool {
@@ -2545,7 +2547,10 @@ impl RemoteDisk {
         let handle_id = self.handle_id;
         let recovery_monitor_active = Arc::clone(&self.recovery_monitor_active);
         #[cfg(test)]
-        let recovery_monitor_teardown_hook = Arc::clone(&self.recovery_monitor_teardown_hook);
+        let recovery_test_state = RecoveryMonitorTestState {
+            start_count: Arc::clone(&self.recovery_monitor_start_count),
+            teardown_hook: Arc::clone(&self.recovery_monitor_teardown_hook),
+        };
 
         tokio::spawn(async move {
             Self::monitor_remote_disk_health(
@@ -2556,13 +2561,13 @@ impl RemoteDisk {
                 cancel_token,
                 recovery_monitor_active,
                 #[cfg(test)]
-                recovery_monitor_teardown_hook,
+                recovery_test_state,
             )
             .await;
         });
     }
 
-    /// Monitor remote disk health periodically
+    /// Sample peer reachability and hand disk recovery to the disk-specific probe.
     async fn monitor_remote_disk_health(
         addr: String,
         endpoint: Endpoint,
@@ -2570,49 +2575,16 @@ impl RemoteDisk {
         health: Arc<DiskHealthTracker>,
         cancel_token: CancellationToken,
         recovery_monitor_active: Arc<AtomicBool>,
-        #[cfg(test)] recovery_monitor_teardown_hook: Arc<tokio::sync::Mutex<Option<Arc<RecoveryMonitorTeardownHook>>>>,
+        #[cfg(test)] recovery_test_state: RecoveryMonitorTestState,
     ) {
         let mut interval = time::interval(get_drive_active_check_interval());
-
-        // Perform basic connectivity check
-        let initial_probe_ok = Self::perform_connectivity_check(&addr).await.is_ok();
-        if initial_probe_ok {
-            health.record_connectivity_liveness();
-            rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&addr);
-        } else if health.mark_failure(&endpoint, "connectivity_probe_failed") {
-            warn!(
-                event = EVENT_REMOTE_DISK_HEALTH,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-                endpoint = %endpoint,
-                addr,
-                state = "initial_probe_failed",
-                result = "mark_faulty",
-                "Remote disk initial health probe failed"
-            );
-
-            // Start recovery monitoring
-            let health_clone = Arc::clone(&health);
-            let addr_clone = addr.clone();
-            let endpoint_clone = endpoint.clone();
-            let cancel_clone = cancel_token.clone();
-            Self::schedule_recovery_monitor(
-                addr_clone,
-                endpoint_clone,
-                handle_id,
-                health_clone,
-                cancel_clone,
-                Arc::clone(&recovery_monitor_active),
-                #[cfg(test)]
-                RecoveryMonitorTestState {
-                    start_count: Arc::new(AtomicU32::new(0)),
-                    teardown_hook: Arc::clone(&recovery_monitor_teardown_hook),
-                },
-            );
-        }
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut initial_probe = true;
+        let mut next_tcp_probe = time::Instant::now();
 
         loop {
             tokio::select! {
+                biased;
                 _ = cancel_token.cancelled() => {
                     debug!(
                         event = EVENT_REMOTE_DISK_HEALTH,
@@ -2625,65 +2597,53 @@ impl RemoteDisk {
                     );
                     return;
                 }
-                _ = interval.tick() => {
-                    if cancel_token.is_cancelled() {
-                        return;
-                    }
-
-                    // Skip health check if disk is already marked as faulty
-                    if health.is_faulty() {
-                        continue;
-                    }
-
-                    let last_success_nanos = health.last_success.load(Ordering::Relaxed);
-                    let elapsed = Duration::from_nanos(
-                        (std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .expect("operation should succeed")
-                            .as_nanos() as i64 - last_success_nanos) as u64
-                    );
-
-                    if elapsed < SKIP_IF_SUCCESS_BEFORE {
-                        continue;
-                    }
-
-                    // Perform basic connectivity check
-                    if Self::perform_connectivity_check(&addr).await.is_ok() {
-                        health.record_connectivity_liveness();
-                        rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&addr);
-                    } else if health.mark_failure(&endpoint, "connectivity_probe_failed") {
-                        warn!(
-                            event = EVENT_REMOTE_DISK_HEALTH,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-                            endpoint = %endpoint,
-                            addr,
-                            state = "probe_failed",
-                            result = "mark_faulty",
-                            "Remote disk health probe failed"
-                        );
-
-                        // Start recovery monitoring
-                        let health_clone = Arc::clone(&health);
-                        let addr_clone = addr.clone();
-                        let endpoint_clone = endpoint.clone();
-                        let cancel_clone = cancel_token.clone();
-                        Self::schedule_recovery_monitor(
-                            addr_clone,
-                            endpoint_clone,
-                            handle_id,
-                            health_clone,
-                            cancel_clone,
-                            Arc::clone(&recovery_monitor_active),
-                            #[cfg(test)]
-                            RecoveryMonitorTestState {
-                                start_count: Arc::new(AtomicU32::new(0)),
-                                teardown_hook: Arc::clone(&recovery_monitor_teardown_hook),
-                            },
-                        );
-                    }
-                }
+                _ = interval.tick() => {}
             }
+            let initial = std::mem::replace(&mut initial_probe, false);
+            if recovery_monitor_active.load(Ordering::Acquire)
+                || (!initial
+                    && (health.is_faulty()
+                        || time::Instant::now() < next_tcp_probe
+                        || health.time_since_success() < SKIP_IF_SUCCESS_BEFORE))
+            {
+                continue;
+            }
+
+            let completed_before = health.completed_ops();
+            if Self::perform_connectivity_check(&addr).await.is_ok() {
+                // TCP reachability can throttle connectivity probes. A DiskInfo
+                // reply owns the recovery decision and the drive's I/O timestamp.
+                next_tcp_probe = time::Instant::now() + SKIP_IF_SUCCESS_BEFORE;
+                rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&addr);
+                if health.runtime_state() == RuntimeDriveHealthState::Online {
+                    continue;
+                }
+            } else {
+                if health.mark_failure_unless_progressed(&endpoint, "connectivity_probe_failed", completed_before) != Some(true) {
+                    continue;
+                }
+                warn!(
+                    event = EVENT_REMOTE_DISK_HEALTH,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+                    endpoint = %endpoint,
+                    addr,
+                    state = if initial { "initial_probe_failed" } else { "probe_failed" },
+                    result = "mark_faulty",
+                    "Remote disk health probe failed"
+                );
+            }
+
+            Self::schedule_recovery_monitor(
+                addr.clone(),
+                endpoint.clone(),
+                handle_id,
+                Arc::clone(&health),
+                cancel_token.clone(),
+                Arc::clone(&recovery_monitor_active),
+                #[cfg(test)]
+                recovery_test_state.clone(),
+            );
         }
     }
 
@@ -2743,9 +2703,10 @@ impl RemoteDisk {
                 }
             }
 
-            if Self::perform_recovery_probe(&addr, &endpoint).await.is_ok() {
-                last_probe_completed = Some(time::Instant::now());
-                peer_health.record_success();
+            let completed_before = health.completed_ops();
+            let result = Self::perform_recovery_probe(&addr, &endpoint, &peer_health).await;
+            last_probe_completed = Some(time::Instant::now());
+            if result.is_ok() {
                 rustfs_io_metrics::internode_metrics::record_peer_reachable(&addr);
                 let current_boot_epoch = crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&addr);
                 let peer_restarted = did_peer_restart_since_online(
@@ -2783,8 +2744,7 @@ impl RemoteDisk {
                     return;
                 }
             } else {
-                last_probe_completed = Some(time::Instant::now());
-                health.mark_failure(&endpoint, "disk_info_probe_failed");
+                health.mark_failure_unless_progressed(&endpoint, "disk_info_probe_failed", completed_before);
             }
         }
     }
@@ -2803,17 +2763,35 @@ impl RemoteDisk {
         self.peer_health.dispatch_progress()
     }
 
+    // A decoded refusal proves peer liveness. Common reply errors are counted
+    // by the operation wrapper, which also classifies results from other paths.
+    fn rejected_peer_read(&self, error: Option<NodeRpcError>) -> Error {
+        let error: Error = error.unwrap_or_default().into();
+        if !is_host_rpc_reply_error(&error) {
+            self.record_peer_reply();
+        }
+        error
+    }
+
+    fn record_peer_reply(&self) {
+        self.peer_health.record_success();
+        rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
+    }
+
     /// On-demand bounded recovery probe used only when a read is about to fail read quorum due to
     /// `FaultyDisk` remote drives (e.g., drives waiting in `Returning` right after a rolling restart).
     pub(crate) async fn probe_quorum_recovery_if_faulty(&self) -> bool {
         if !self.health.is_faulty() {
             return false;
         }
-        let Ok(Ok(())) = timeout(Duration::from_millis(1000), Self::perform_recovery_probe(&self.addr, &self.endpoint)).await
+        let Ok(Ok(())) = timeout(
+            Duration::from_millis(1000),
+            Self::perform_recovery_probe(&self.addr, &self.endpoint, &self.peer_health),
+        )
+        .await
         else {
             return false;
         };
-        self.peer_health.record_success();
         rustfs_io_metrics::internode_metrics::record_peer_reachable(&self.addr);
         let became_online = self
             .health
@@ -2825,7 +2803,8 @@ impl RemoteDisk {
         became_online
     }
 
-    async fn perform_recovery_probe(addr: &str, endpoint: &Endpoint) -> Result<()> {
+    async fn perform_recovery_probe(addr: &str, endpoint: &Endpoint, peer_health: &PeerHealthState) -> Result<()> {
+        let host_completed_before = peer_health.dispatch_progress();
         let mut evict_cached_connection = false;
         let result = match timeout(get_drive_active_check_timeout(), async {
             let opts = serde_json::to_string(&DiskInfoOptions {
@@ -2856,6 +2835,8 @@ impl RemoteDisk {
                 }
                 RecoveryProbeAttempt::Failed { error, should_evict } => return Err((error, should_evict)),
             };
+            peer_health.record_success();
+            rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&addr);
             if !response.success {
                 return Err((response.error.unwrap_or_default().into(), false));
             }
@@ -2874,7 +2855,7 @@ impl RemoteDisk {
             }
         };
 
-        if evict_cached_connection {
+        if evict_cached_connection && peer_health.dispatch_progress() == host_completed_before {
             // Cache contention must not hold the recovery lease indefinitely.
             let _ = timeout(
                 get_drive_active_check_timeout(),
@@ -2917,8 +2898,7 @@ impl RemoteDisk {
 
     pub(crate) fn record_operation_outcome_progress<T>(&self, operation_result: &Result<T>) {
         if is_host_rpc_progress(operation_result) {
-            self.peer_health.record_success();
-            rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
+            self.record_peer_reply();
         }
         if operation_result.is_ok() {
             self.health.record_operation_success(&self.endpoint, "operation_success");
@@ -2931,8 +2911,7 @@ impl RemoteDisk {
 
     fn record_host_only_outcome_progress<T>(&self, operation_result: &Result<T>) {
         if is_host_rpc_progress(operation_result) {
-            self.peer_health.record_success();
-            rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&self.addr);
+            self.record_peer_reply();
         }
     }
 
@@ -4390,6 +4369,148 @@ impl RemoteDisk {
         )
         .await
     }
+
+    async fn batch_read_version_with_mode(
+        &self,
+        req: BatchReadVersionReq,
+        mode: BatchMetadataRpcMode,
+    ) -> Result<Vec<BatchReadVersionResp>> {
+        validate_batch_read_version_item_count(req.items.len())?;
+
+        if !mode.should_attempt() {
+            record_batch_read_version_gate_decision(mode, BATCH_READ_VERSION_GATE_OFF_UNARY);
+            return batch_read_version_one_by_one(self, req).await;
+        }
+        record_batch_read_version_gate_decision(mode, BATCH_READ_VERSION_GATE_ATTEMPT);
+
+        trace!(
+            event = EVENT_REMOTE_DISK_RPC,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+            endpoint = %self.endpoint,
+            item_count = req.items.len(),
+            batch_metadata_rpc_mode = mode.as_str(),
+            op = "batch_read_version",
+            state = "started",
+            "Remote disk RPC started"
+        );
+        let batch_result = {
+            let _bulk_body = self.acquire_bulk_body().await?;
+            let batch_read_version_attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
+            let encode_started = read_version_stage_timer(batch_read_version_attribution_enabled);
+            let batch_read_version_req_bin = Bytes::from(encode_msgpack(&req)?);
+            record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_REQUEST_ENCODE, encode_started);
+            self.execute_with_timeout_for_op(
+                "batch_read_version",
+                || async {
+                    let disk = self.disk_ref().await;
+                    let disk_len = disk.len();
+                    let (mut client, mut policy) = self.get_bulk_client_with_msgpack_policy().await?;
+                    let mut retried_dual_write = false;
+                    let response = loop {
+                        let batch_read_version_req = compat_json(&req, &policy)?;
+                        let request_payload_bytes = batch_read_version_attribution_enabled.then(|| {
+                            batch_read_version_request_payload_len(&req, &batch_read_version_req, &batch_read_version_req_bin)
+                        });
+                        let mut request = Request::new(BatchReadVersionRequest {
+                            disk: disk.clone(),
+                            batch_read_version_req,
+                            batch_read_version_req_bin: batch_read_version_req_bin.clone(),
+                        });
+                        policy.guard_request(&mut request);
+                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_request(&req.opts);
+                        if let Some(request_payload_bytes) = request_payload_bytes {
+                            crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_sent_bytes(
+                                request_payload_bytes.saturating_add(disk_len),
+                            );
+                        }
+                        let rpc_started = read_version_stage_timer(batch_read_version_attribution_enabled);
+                        let response_result =
+                            measure_client_rpc(INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION, client.batch_read_version(request))
+                                .await;
+                        match response_result {
+                            Ok(response) => {
+                                record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
+                                break response.into_inner();
+                            }
+                            Err(_) if !retried_dual_write && policy.retry_dual_write_after_local_rejection() => {
+                                record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
+                                retried_dual_write = true;
+                            }
+                            Err(status) => {
+                                record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
+                                if status.code() != Code::Unimplemented {
+                                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_error();
+                                }
+                                return Err(Error::from(status));
+                            }
+                        }
+                    };
+
+                    if !response.success {
+                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_error();
+                        return Err(self.rejected_peer_read(response.error));
+                    }
+
+                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_recv_bytes(
+                        batch_read_version_response_payload_len(&response),
+                    );
+                    let decode_started = read_version_stage_timer(batch_read_version_attribution_enabled);
+                    match decode_batch_read_version_response_items(response, &self.endpoint) {
+                        Ok(batch_read_version_resps) => {
+                            record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_RESPONSE_DECODE, decode_started);
+                            Ok(batch_read_version_resps)
+                        }
+                        Err(err) => {
+                            record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_RESPONSE_DECODE, decode_started);
+                            crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_error();
+                            Err(err)
+                        }
+                    }
+                },
+                get_max_timeout_duration(),
+            )
+            .await
+        };
+
+        match batch_result {
+            Err(error)
+                if matches!(&error, DiskError::Io(io_error) if embedded_tonic_status(io_error)
+                    .is_some_and(|status| status.code() == Code::Unimplemented)) =>
+            {
+                if mode.should_fallback_on_unimplemented() {
+                    record_batch_read_version_gate_decision(mode, BATCH_READ_VERSION_GATE_FALLBACK_UNIMPLEMENTED);
+                    warn!(
+                        event = EVENT_REMOTE_DISK_RPC,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+                        endpoint = %self.endpoint,
+                        batch_metadata_rpc_mode = mode.as_str(),
+                        op = "batch_read_version",
+                        state = "fallback_unimplemented",
+                        "Remote disk BatchReadVersion unsupported; falling back to unary read_version"
+                    );
+                    // Each unary request has its own deadline and drives its own health accounting.
+                    return batch_read_version_one_by_one(self, req).await;
+                }
+
+                record_batch_read_version_gate_decision(mode, BATCH_READ_VERSION_GATE_UNSUPPORTED_NO_FALLBACK);
+                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_error();
+                warn!(
+                    event = EVENT_REMOTE_DISK_RPC,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+                    endpoint = %self.endpoint,
+                    batch_metadata_rpc_mode = mode.as_str(),
+                    op = "batch_read_version",
+                    state = "unsupported_no_fallback",
+                    "Remote disk BatchReadVersion unsupported and explicit batch RPC mode forbids fallback"
+                );
+                Err(error)
+            }
+            result => result,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -5113,7 +5234,7 @@ impl DiskAPI for RemoteDisk {
                 let response = client.read_metadata(request).await?.into_inner();
 
                 if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
+                    return Err(self.rejected_peer_read(response.error));
                 }
 
                 Ok(response.data)
@@ -5265,7 +5386,7 @@ impl DiskAPI for RemoteDisk {
                     crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_error(
                         crate::cluster::rpc::runtime_sources::ReadVersionErrorStage::RemoteResponse,
                     );
-                    return Err(response.error.unwrap_or_default().into());
+                    return Err(self.rejected_peer_read(response.error));
                 }
 
                 crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_recv_bytes(
@@ -5299,151 +5420,7 @@ impl DiskAPI for RemoteDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn batch_read_version(&self, req: BatchReadVersionReq) -> Result<Vec<BatchReadVersionResp>> {
-        validate_batch_read_version_item_count(req.items.len())?;
-
-        let mode = batch_metadata_rpc_mode();
-        if !mode.should_attempt() {
-            record_batch_read_version_gate_decision(mode, BATCH_READ_VERSION_GATE_OFF_UNARY);
-            return batch_read_version_one_by_one(self, req).await;
-        }
-        record_batch_read_version_gate_decision(mode, BATCH_READ_VERSION_GATE_ATTEMPT);
-
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            item_count = req.items.len(),
-            batch_metadata_rpc_mode = mode.as_str(),
-            op = "batch_read_version",
-            state = "started",
-            "Remote disk RPC started"
-        );
-        let req = Arc::new(req);
-        let batch_read_version_attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
-        let encode_started = read_version_stage_timer(batch_read_version_attribution_enabled);
-        let batch_read_version_req_bin = Bytes::from(encode_msgpack(req.as_ref())?);
-        record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_REQUEST_ENCODE, encode_started);
-        let batch_rpc_req = Arc::clone(&req);
-        let request_opts = batch_rpc_req.opts;
-        let bulk_body = self.acquire_bulk_body().await?;
-        let batch_result = self
-            .execute_with_timeout_for_op(
-                "batch_read_version",
-                move || async move {
-                    let disk = self.disk_ref().await;
-                    let disk_len = disk.len();
-                    let (mut client, mut policy) = self.get_bulk_client_with_msgpack_policy().await?;
-                    let mut retried_dual_write = false;
-                    let response = loop {
-                        let batch_read_version_req = compat_json(batch_rpc_req.as_ref(), &policy)?;
-                        let request_payload_bytes = batch_read_version_attribution_enabled.then(|| {
-                            batch_read_version_request_payload_len(
-                                batch_rpc_req.as_ref(),
-                                &batch_read_version_req,
-                                &batch_read_version_req_bin,
-                            )
-                        });
-                        let mut request = Request::new(BatchReadVersionRequest {
-                            disk: disk.clone(),
-                            batch_read_version_req,
-                            batch_read_version_req_bin: batch_read_version_req_bin.clone(),
-                        });
-                        policy.guard_request(&mut request);
-                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_request(&request_opts);
-                        if let Some(request_payload_bytes) = request_payload_bytes {
-                            crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_sent_bytes(
-                                request_payload_bytes.saturating_add(disk_len),
-                            );
-                        }
-                        let rpc_started = read_version_stage_timer(batch_read_version_attribution_enabled);
-                        let response_result =
-                            measure_client_rpc(INTERNODE_OPERATION_GRPC_BATCH_READ_VERSION, client.batch_read_version(request))
-                                .await;
-                        match response_result {
-                            Ok(response) => {
-                                record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
-                                break response.into_inner();
-                            }
-                            Err(_) if !retried_dual_write && policy.retry_dual_write_after_local_rejection() => {
-                                record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
-                                retried_dual_write = true;
-                            }
-                            Err(status) if status.code() == Code::Unimplemented => {
-                                record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
-                                if mode.should_fallback_on_unimplemented() {
-                                    record_batch_read_version_gate_decision(mode, BATCH_READ_VERSION_GATE_FALLBACK_UNIMPLEMENTED);
-                                    warn!(
-                                        event = EVENT_REMOTE_DISK_RPC,
-                                        component = LOG_COMPONENT_ECSTORE,
-                                        subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-                                        endpoint = %self.endpoint,
-                                        batch_metadata_rpc_mode = mode.as_str(),
-                                        op = "batch_read_version",
-                                        state = "fallback_unimplemented",
-                                        "Remote disk BatchReadVersion unsupported; falling back to unary read_version"
-                                    );
-                                    return Ok(None);
-                                }
-
-                                record_batch_read_version_gate_decision(mode, BATCH_READ_VERSION_GATE_UNSUPPORTED_NO_FALLBACK);
-                                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_error();
-                                warn!(
-                                    event = EVENT_REMOTE_DISK_RPC,
-                                    component = LOG_COMPONENT_ECSTORE,
-                                    subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-                                    endpoint = %self.endpoint,
-                                    batch_metadata_rpc_mode = mode.as_str(),
-                                    op = "batch_read_version",
-                                    state = "unsupported_no_fallback",
-                                    "Remote disk BatchReadVersion unsupported and explicit batch RPC mode forbids fallback"
-                                );
-                                return Err(Error::from(status));
-                            }
-                            Err(status) => {
-                                record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
-                                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_error();
-                                return Err(Error::from(status));
-                            }
-                        }
-                    };
-
-                    if !response.success {
-                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_error();
-                        return Err(response.error.unwrap_or_default().into());
-                    }
-
-                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_recv_bytes(
-                        batch_read_version_response_payload_len(&response),
-                    );
-                    let decode_started = read_version_stage_timer(batch_read_version_attribution_enabled);
-                    match decode_batch_read_version_response_items(response, &self.endpoint) {
-                        Ok(batch_read_version_resps) => {
-                            record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_RESPONSE_DECODE, decode_started);
-                            Ok(Some(batch_read_version_resps))
-                        }
-                        Err(err) => {
-                            record_batch_read_version_stage(INTERNODE_STAGE_BATCH_READ_VERSION_RESPONSE_DECODE, decode_started);
-                            crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_batch_read_version_error();
-                            Err(err)
-                        }
-                    }
-                },
-                get_max_timeout_duration(),
-            )
-            .await?;
-
-        match batch_result {
-            Some(batch_read_version_resps) => Ok(batch_read_version_resps),
-            // Run the unary fallback outside the batch RPC deadline so each
-            // read_version keeps its own per-op timeout and health accounting
-            // instead of racing the whole batch against one drive timeout.
-            None => {
-                drop(bulk_body);
-                let req = Arc::try_unwrap(req).unwrap_or_else(|req| (*req).clone());
-                batch_read_version_one_by_one(self, req).await
-            }
-        }
+        self.batch_read_version_with_mode(req, batch_metadata_rpc_mode()).await
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -6354,7 +6331,7 @@ impl DiskAPI for RemoteDisk {
                 };
 
                 if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
+                    return Err(self.rejected_peer_read(response.error));
                 }
 
                 crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_multiple_recv_bytes(
@@ -6544,7 +6521,7 @@ impl DiskAPI for RemoteDisk {
 
                 if !response.success {
                     crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
-                    return Err(response.error.unwrap_or_default().into());
+                    return Err(self.rejected_peer_read(response.error));
                 }
 
                 crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_recv_bytes(response.data.len());
@@ -6571,7 +6548,7 @@ impl DiskAPI for RemoteDisk {
                 let response = client.disk_info(request).await?.into_inner();
 
                 if !response.success {
-                    return Err(response.error.unwrap_or_default().into());
+                    return Err(self.rejected_peer_read(response.error));
                 }
 
                 let disk_info = serde_json::from_str::<DiskInfo>(&response.disk_info)?;
@@ -7966,17 +7943,21 @@ mod tests {
             "write_metadata",
             "update_metadata",
             "read_version",
-            "batch_read_version",
+            "batch_read_version_with_mode",
             "read_multiple",
         ] {
             let start = source
                 .find(&format!("async fn {function}("))
                 .unwrap_or_else(|| panic!("missing {function}"));
             let tail = &source[start..];
-            let next_instrument = ["\n    #[tracing::", "instrument"].concat();
-            let end = tail[1..].find(&next_instrument).map_or(tail.len(), |offset| offset + 1);
-            let body = &tail[..end];
-            assert!(body.contains("with_msgpack_policy().await"), "{function} must capture one RPC policy");
+            let (body, _) = tail
+                .split_once("\n    }")
+                .unwrap_or_else(|| panic!("missing end of {function}"));
+            assert_eq!(
+                body.matches("with_msgpack_policy().await").count(),
+                1,
+                "{function} must capture one RPC policy"
+            );
             assert!(
                 body.contains("policy.guard_request(&mut request)"),
                 "{function} must bind the generation guard"
@@ -11475,6 +11456,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_reachability_leaves_suspect_drive_to_disk_info_recovery() {
+        runtime_sources::ensure_test_rpc_secret();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind TCP-only peer");
+        let addr = listener.local_addr().expect("listen address");
+        let endpoint = Endpoint::try_from(format!("http://{addr}/data/rustfs0").as_str()).expect("remote endpoint");
+        let disk = RemoteDisk::new(
+            &endpoint,
+            &DiskOption {
+                cleanup: false,
+                health_check: true,
+            },
+            Arc::new(TcpHttpInternodeDataTransport),
+        )
+        .await
+        .expect("remote disk");
+        disk.health.mark_failure(&endpoint, "test_drive_timeout");
+        assert_eq!(disk.runtime_state(), RuntimeDriveHealthState::Suspect);
+        let last_drive_success = disk.health.last_success.load(Ordering::Relaxed);
+        let completed_before = disk.health.completed_ops();
+
+        disk.enable_health_check();
+        let (stream, _) = time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("active monitor makes a TCP connection")
+            .expect("accept TCP connection");
+        let observed = time::timeout(Duration::from_secs(2), async {
+            while disk.runtime_state() == RuntimeDriveHealthState::Suspect
+                && !disk.recovery_monitor_active.load(Ordering::Acquire)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        assert!(observed.is_ok(), "the TCP-only peer must leave recovery to a drive RPC");
+        assert_ne!(disk.runtime_state(), RuntimeDriveHealthState::Online);
+        assert!(disk.recovery_monitor_active.load(Ordering::Acquire));
+        assert_eq!(disk.health.last_success.load(Ordering::Relaxed), last_drive_success);
+        assert_eq!(disk.health.completed_ops(), completed_before);
+        drop(stream);
+    }
+
+    #[tokio::test]
     async fn test_remote_disk_recovery_requires_disk_rpc_readiness() {
         init_tracing(Level::ERROR);
         runtime_sources::ensure_test_rpc_secret();
@@ -14258,6 +14282,65 @@ mod tests {
         remote_disk.cancel_token.cancel();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn sibling_remote_drive_progress_preserves_channel_but_faults_stalled_drive() {
+        let addr = "http://sibling-drive-progress:9000";
+        let stalled = remote_disk_for_addr(addr).await;
+        let mut sibling_endpoint = stalled.endpoint.clone();
+        sibling_endpoint.url.set_path("/data/rustfs1");
+        let sibling = RemoteDisk::new(
+            &sibling_endpoint,
+            &DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+            Arc::new(TcpHttpInternodeDataTransport),
+        )
+        .await
+        .expect("construct sibling drive on the same peer");
+
+        let channel = TonicEndpoint::from_static(addr).connect_lazy();
+        runtime_sources::cache_test_node_channel(addr.to_owned(), channel).await;
+        let (started, wait_for_start) = tokio::sync::oneshot::channel();
+        let (result, ()) = tokio::join!(
+            stalled.execute_with_timeout(
+                || async {
+                    started.send(()).expect("signal starting disk operation");
+                    std::future::pending::<Result<()>>().await
+                },
+                Duration::from_secs(1),
+            ),
+            async {
+                wait_for_start.await.expect("stalled operation began");
+                sibling
+                    .execute_with_timeout(|| async { Ok(()) }, Duration::ZERO)
+                    .await
+                    .expect("sibling operation completed");
+            },
+        );
+
+        assert_eq!(result, Err(DiskError::Timeout));
+        assert_eq!(stalled.runtime_state(), RuntimeDriveHealthState::Suspect);
+        assert_eq!(sibling.runtime_state(), RuntimeDriveHealthState::Online);
+        assert!(runtime_sources::test_node_channel_is_cached(addr).await);
+        evict_failed_connection_with_reason(addr, ChannelRebuildReason::RpcFailure, ConnectionEvictionLogLevel::Debug).await;
+    }
+
+    #[tokio::test]
+    async fn peer_batch_response_does_not_recover_representative_drive() {
+        let drive = remote_disk_for_addr("http://peer-batch-drive-health:9000").await;
+        drive.health.mark_failure(&drive.endpoint, "test_disk_timeout");
+        let peer_before = drive.host_completed_ops();
+
+        drive
+            .execute_peer_batch_with_timeout("rename_data_batch", || async { Ok(()) }, Duration::from_secs(1))
+            .await
+            .expect("peer returned batch response headers");
+
+        assert_ne!(drive.host_completed_ops(), peer_before);
+        assert_eq!(drive.runtime_state(), RuntimeDriveHealthState::Suspect);
+    }
+
     #[tokio::test]
     async fn test_execute_with_timeout_evicts_cached_connection() {
         let addr = "http://127.0.0.1:59991".to_string();
@@ -15439,107 +15522,105 @@ mod tests {
         peer.stop().await;
     }
 
-    #[test]
-    fn host_timeout_fast_fail_requires_two_distinct_disks_and_clears_on_success() {
-        let addr = "http://127.0.0.1:19390";
-        clear_host_timeout_degradation(addr);
+    #[tokio::test]
+    async fn read_version_miss_proves_peer_progress_without_recovering_the_drive() {
+        runtime_sources::ensure_test_rpc_secret();
+        let path = tempfile::tempdir().expect("create temporary drive");
+        let local = Endpoint::try_from(path.path().to_str().expect("drive path")).expect("local drive endpoint");
+        let drive = crate::disk::new_disk(
+            &local,
+            &DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("create real drive");
+        drive.make_volume("bucket").await.expect("create bucket on the drive");
+        let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new()).await.expect("bind gRPC peer");
+        *peer.peer.verify_disk.lock().expect("read fixture") = Some(drive);
+        let disk = remote_disk_for_addr(&peer.addr).await;
+        let sibling = Endpoint::try_from(format!("{}/another-drive", peer.addr).as_str()).expect("sibling drive endpoint");
+        let host_before = disk.host_completed_ops();
+        disk.health.mark_failure(&disk.endpoint, "test_drive_timeout");
+        assert_eq!(disk.runtime_state(), RuntimeDriveHealthState::Suspect);
+        let drive_before = disk.health.completed_ops();
+        disk.peer_health.record_timeout_if_stalled(&sibling.to_string(), host_before);
 
-        // Single disk timing out once (or repeatedly) must NOT engage host-level fast-fail.
-        record_host_disk_timeout(addr, "http://127.0.0.1:19390/data1");
-        record_host_disk_timeout(addr, "http://127.0.0.1:19390/data1");
-        assert!(
-            !host_timeout_fast_fail_should_bypass(addr),
-            "single timed-out disk must not trip host-level fast-fail"
-        );
+        let error = disk
+            .read_version("bucket", "bucket", "missing", "", &ReadOptions::default())
+            .await
+            .expect_err("the authenticated response preserves the missing-object result");
+        assert_eq!(error, DiskError::FileNotFound);
+        disk.record_straggler_timeout_if_stalled(host_before);
 
-        // Second distinct disk on the same host timing out engages host-level fast-fail
-        // immediately until the periodic re-probe interval elapses.
-        record_host_disk_timeout(addr, "http://127.0.0.1:19390/data2");
-        assert!(is_host_timeout_degraded(addr));
-        assert!(
-            host_timeout_fast_fail_should_bypass(addr),
-            "sibling requests during degradation window must fast-fail immediately"
+        assert!(!disk.peer_health.is_degraded(), "an earlier timeout must not degrade a peer that replied");
+        assert_eq!(
+            disk.host_completed_ops(),
+            host_before + 1,
+            "a complete negative reply proves peer progress once"
         );
+        assert_eq!(
+            disk.health.completed_ops(),
+            drive_before,
+            "a negative reply does not prove drive recovery"
+        );
+        assert_eq!(disk.runtime_state(), RuntimeDriveHealthState::Suspect);
+        let request = BatchReadVersionReq {
+            items: vec![crate::disk::BatchReadVersionItem {
+                org_volume: "bucket".to_string(),
+                volume: "bucket".to_string(),
+                path: "missing".to_string(),
+                version_id: String::new(),
+            }],
+            opts: ReadOptions::default(),
+        };
+        let unsupported = disk
+            .batch_read_version_with_mode(request.clone(), BatchMetadataRpcMode::On)
+            .await
+            .expect_err("explicit batch mode must surface the old peer's Unimplemented response");
+        assert!(matches!(
+            unsupported,
+            DiskError::Io(ref io_error) if embedded_tonic_status(io_error)
+                .is_some_and(|status| status.code() == Code::Unimplemented)
+        ));
 
-        // Any single successful RPC on the host clears degradation immediately.
-        clear_host_timeout_degradation(addr);
-        assert!(!is_host_timeout_degraded(addr));
-        assert!(
-            !host_timeout_fast_fail_should_bypass(addr),
-            "host degradation must clear immediately after a successful RPC"
+        let results = disk
+            .batch_read_version_with_mode(request, BatchMetadataRpcMode::Auto)
+            .await
+            .expect("auto mode falls back to unary for an old peer");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].error_code, DiskError::FileNotFound.to_u32());
+        assert_eq!(disk.health.completed_ops(), drive_before, "falling back is not drive I/O success");
+        assert_eq!(disk.runtime_state(), RuntimeDriveHealthState::Suspect);
+        assert_eq!(
+            disk.host_completed_ops(),
+            host_before + 2,
+            "only the two decoded unary replies count as progress"
         );
+        peer.stop().await;
     }
 
-    #[tokio::test]
-    async fn sibling_drive_progress_preserves_host_channel_without_suppressing_stalled_drive_fault() {
-        async fn make_drive(port: u16, disk_idx: i32) -> RemoteDisk {
-            let url = url::Url::parse(&format!("http://127.0.0.1:{port}/data{disk_idx}")).expect("endpoint url");
-            let endpoint = Endpoint {
-                url,
-                is_local: false,
-                pool_idx: 0,
-                set_idx: 0,
-                disk_idx,
-            };
-            RemoteDisk::new(
-                &endpoint,
-                &DiskOption {
-                    cleanup: false,
-                    health_check: false,
-                },
-                Arc::new(TcpHttpInternodeDataTransport),
-            )
-            .await
-            .expect("remote disk handle")
-        }
+    #[test]
+    fn host_timeout_fast_fail_requires_two_distinct_disks_and_clears_on_success() {
+        let host = PeerHealthState::default();
+        let first = Endpoint::try_from("http://127.0.0.1:19390/data1").expect("first disk endpoint");
+        let second = Endpoint::try_from("http://127.0.0.1:19390/data2").expect("second disk endpoint");
+        let before = host.dispatch_progress();
+        host.record_timeout_if_stalled(&first.to_string(), before);
+        host.record_timeout_if_stalled(&first.to_string(), before);
+        assert!(!host.should_fast_fail_bypass(), "a single timed-out drive does not degrade its host");
 
-        let stalled_drive = make_drive(59985, 0).await;
-        let sibling_drive = make_drive(59985, 1).await;
-        let addr = stalled_drive.addr.clone();
-        clear_host_timeout_degradation(&addr);
+        host.record_timeout_if_stalled(&second.to_string(), before);
+        assert!(host.is_degraded(), "two distinct drives degrade the host");
+        assert!(host.should_fast_fail_bypass(), "the host immediately bypasses sibling operations");
 
-        let dummy_channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:59985").connect_lazy();
-        rustfs_common::cache_connection(addr.clone(), dummy_channel).await;
-        assert!(rustfs_common::has_cached_connection(&addr).await);
-
-        // Start a slow operation on `stalled_drive` while `sibling_drive` on the same host
-        // completes an RPC before `stalled_drive` times out.
-        let sibling_ref = &sibling_drive;
-        let err = stalled_drive
-            .execute_with_timeout_for_op_and_health_action(
-                "write_all",
-                || async move {
-                    sibling_ref
-                        .execute_with_timeout_for_op_and_health_action(
-                            "read_all",
-                            || async { Ok::<(), Error>(()) },
-                            Duration::from_secs(1),
-                            FailureHealthAction::MarkFailure,
-                        )
-                        .await
-                        .expect("sibling drive RPC succeeds");
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    Ok::<(), Error>(())
-                },
-                Duration::from_millis(20),
-                FailureHealthAction::MarkFailure,
-            )
-            .await
-            .expect_err("stalled drive must time out");
-
-        assert!(matches!(err, DiskError::Timeout));
-        assert_ne!(
-            stalled_drive.runtime_state(),
-            RuntimeDriveHealthState::Online,
-            "sibling drive progress must not suppress mark_faulty on the drive that actually timed out"
-        );
-        assert!(
-            rustfs_common::has_cached_connection(&addr).await,
-            "host-level progress from sibling drive must suppress shared-channel eviction"
-        );
-
-        rustfs_protos::evict_failed_connection(&addr).await;
-        clear_host_timeout_degradation(&addr);
+        host.record_success();
+        host.record_timeout_if_stalled(&first.to_string(), before);
+        host.record_timeout_if_stalled(&second.to_string(), before);
+        assert!(!host.should_fast_fail_bypass(), "stale timeouts cannot reopen a recovered host");
+        host.record_timeout_if_stalled(&first.to_string(), host.dispatch_progress());
+        assert!(!host.should_fast_fail_bypass(), "a fresh timeout must not combine with a stale sibling");
     }
 
     async fn make_regression_drive(addr: &str, disk_idx: i32, health_check: bool) -> Arc<RemoteDisk> {
@@ -15925,7 +16006,7 @@ mod tests {
         let d2 = make_regression_drive(&addr, 2, false).await;
 
         // Phase 1a: Single disk `d0` stalls once -> enters `Suspect`.
-        // Bare TCP `monitor_remote_disk_health` connectivity check against open socket must NOT
+        // A bare TCP connectivity check against the peer must not
         // promote `Suspect` back to `Online` or increment `completed_ops` without `disk_info` RPC.
         let _ = d0
             .execute_with_timeout_for_op(
@@ -15940,19 +16021,9 @@ mod tests {
         assert_eq!(d0.runtime_state(), RuntimeDriveHealthState::Suspect);
         let completed_before_tcp = d0.health.completed_ops();
 
-        let health_cancel = CancellationToken::new();
-        let health_task = tokio::spawn(RemoteDisk::monitor_remote_disk_health(
-            addr.clone(),
-            d0.endpoint.clone(),
-            d0.handle_id,
-            Arc::clone(&d0.health),
-            health_cancel.clone(),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(tokio::sync::Mutex::new(None)),
-        ));
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        health_cancel.cancel();
-        let _ = health_task.await;
+        RemoteDisk::perform_connectivity_check(&addr)
+            .await
+            .expect("TCP connectivity to the peer");
 
         let state_after_tcp_only = d0.runtime_state();
         let completed_after_tcp_only = d0.health.completed_ops();
@@ -16449,12 +16520,16 @@ mod tests {
         assert!(state_a.is_degraded());
         assert!(state_b.is_degraded());
 
+        let pre_restart_progress = state_a.dispatch_progress();
         let mut receivers: Vec<_> = (0..4).map(|_| state_a.subscribe_recovery_probe()).collect();
         let audience_a = crate::cluster::rpc::normalize_tonic_rpc_audience("127.0.0.1:29501").expect("valid audience");
         let new_epoch = Uuid::new_v4();
         on_authenticated_peer_boot_epoch_changed(&audience_a, Uuid::new_v4(), new_epoch);
 
         assert!(!state_a.is_degraded(), "restarted peer must clear stale timeout degradation");
+        assert!(!state_a.record_timeout_if_stalled("http://127.0.0.1:29501/d1", pre_restart_progress));
+        assert!(!state_a.record_timeout_if_stalled("http://127.0.0.1:29501/d2", pre_restart_progress));
+        assert!(!state_a.is_degraded(), "pre-restart failures must not re-degrade the peer");
         assert_eq!(state_a.last_restarted_boot_epoch(), Some(new_epoch));
         assert!(state_b.is_degraded(), "independent peer degradation must remain isolated");
         for rx in &mut receivers {
