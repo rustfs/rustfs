@@ -13972,6 +13972,34 @@ impl ECStore {
         target_pool_index: usize,
         expected_data_bytes: usize,
     ) -> Result<()> {
+        self.reconcile_equivalent_decommission_target(owner, target_pool_index, expected_data_bytes, false)
+            .await
+    }
+
+    pub(crate) async fn reconcile_decommission_capacity_for_preexisting_target(
+        &self,
+        owner: DecommissionCapacityOwner,
+        target_pool_index: usize,
+        target: &ObjectInfo,
+    ) -> Result<()> {
+        let expected_data_bytes = usize::try_from(target.size)
+            .map_err(|_| decommission_capacity_blocked_error("preexisting target has unknown committed data size"))?;
+        self.reconcile_equivalent_decommission_target(
+            owner,
+            target_pool_index,
+            expected_data_bytes,
+            data_movement::is_owned_data_movement_target(target),
+        )
+        .await
+    }
+
+    async fn reconcile_equivalent_decommission_target(
+        &self,
+        owner: DecommissionCapacityOwner,
+        target_pool_index: usize,
+        expected_data_bytes: usize,
+        preexisting_migration_copy: bool,
+    ) -> Result<()> {
         let target_guard = self
             .acquire_decommission_capacity_owner_target_guard(owner, target_pool_index)
             .await?;
@@ -14028,7 +14056,9 @@ impl ECStore {
         // incarnation left and the resumed routine adopted. The equivalent
         // committed target proves the commit, so settle that marker into
         // consumption exactly as the lost finalize would have. With neither,
-        // the commit was already charged.
+        // a verified migration copy already present before admission incurs no
+        // new bytes, including when a fresh reservation follows a cancellation.
+        // An ambiguous write still requires evidence that its bytes were charged.
         let owns_pending = target_pending_physical_bytes > 0 && target_pending_mutation_id == Some(mutation_id);
         let settles_marker_only = has_temporary_mutation && !owns_pending;
         if !owns_pending && !has_temporary_mutation {
@@ -14036,14 +14066,15 @@ impl ECStore {
                 event = EVENT_DECOMMISSION_STATE,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_POOLS,
-                state = "equivalent_target_already_charged",
+                state = "equivalent_target_no_unsettled_intent",
                 pool_index = source_pool_index,
                 target_pool_index,
                 other_pending_intent = target_pending_physical_bytes > 0,
+                preexisting_migration_copy,
                 consumption_covers_object = target_consumed_physical_bytes >= expected_target_physical_bytes,
                 "Decommission equivalent target has no unsettled capacity record"
             );
-            if target_consumed_physical_bytes >= expected_target_physical_bytes {
+            if preexisting_migration_copy || target_consumed_physical_bytes >= expected_target_physical_bytes {
                 let mut pool_meta = self.pool_meta.write().await;
                 ensure_pool_meta_write_fence(&pool_meta_guard, "equivalent target idempotent publication")?;
                 publish_decommission_capacity_update(&mut pool_meta, &snapshot, source_pool_index)?;
@@ -19248,6 +19279,14 @@ impl ECStore {
 
         if should_cleanup_decommission_source_entry(decommissioned, fivs.versions.len(), expired) && durable_ilm_record.is_none()
         {
+            #[cfg(feature = "e2e-test-hooks")]
+            data_movement::e2e_barrier::wait(
+                "decommission",
+                bucket.as_str(),
+                entry.name.as_str(),
+                data_movement::e2e_barrier::STAGE_BEFORE_SOURCE_CLEANUP_ADMISSION,
+            )
+            .await?;
             if bucket_incarnation_fence.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
                 return Err(Error::other("decommission bucket incarnation fence was lost before source cleanup"));
             }
@@ -29118,6 +29157,16 @@ mod tests {
             .and_then(|info| info.capacity_reservation.as_ref())
             .expect("the reservation must remain installed");
         assert_eq!(reservation.pending_target_physical_bytes, 0, "no capacity intent may stay pending");
+        let copied_bytes: usize = fixture
+            .seeded
+            .versions
+            .iter()
+            .map(|version| usize::try_from(version.size).unwrap())
+            .sum();
+        assert_eq!(
+            reservation.committed_data_bytes, copied_bytes,
+            "each target version must be charged exactly once"
+        );
         assert!(
             reservation
                 .targets

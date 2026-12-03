@@ -8349,10 +8349,20 @@ mod tests {
     #[test]
     #[serial_test::serial(storage_class_env)]
     fn decommission_listing_accepts_committed_inline_layout_change() {
+        verify_decommission_inline_layout_change(crate::object_api::ShardIntegrityWriteMode::Legacy);
+    }
+
+    #[test]
+    #[serial_test::serial(storage_class_env)]
+    fn protected_decommission_reads_and_lists_committed_inline_layout_change() {
+        verify_decommission_inline_layout_change(crate::object_api::ShardIntegrityWriteMode::Protected);
+    }
+
+    fn verify_decommission_inline_layout_change(mode: crate::object_api::ShardIntegrityWriteMode) {
         // Keep the native migration scenario off the small debug test stack.
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
-            .spawn(|| {
+            .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .worker_threads(2)
@@ -8398,7 +8408,10 @@ mod tests {
                         bucket,
                         object,
                         &mut PutObjReader::from_vec(payload.clone()),
-                        &ObjectOptions::default(),
+                        &ObjectOptions {
+                            shard_integrity_write_mode: Some(mode),
+                            ..Default::default()
+                        },
                     ))
                     .await
                     .expect("write external source");
@@ -8446,6 +8459,7 @@ mod tests {
                         .await
                         .expect("both physical copies must remain readable");
                         assert_eq!(reader.object_info.inlined, pool_index == 0);
+                        assert_eq!(reader.object_info.shard_integrity_write_mode(), mode);
                         assert_eq!(reader.object_info.etag, source.etag);
                         assert_eq!(reader.object_info.mod_time, source.mod_time);
                         let mut actual = Vec::new();
@@ -8456,6 +8470,19 @@ mod tests {
                             .expect("read complete object body");
                         assert_eq!(actual, payload);
                     }
+
+                    let mut reader =
+                        Box::pin(store.get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default()))
+                            .await
+                            .expect("cross-pool GET must select the committed active copy");
+                    let mut body = Vec::new();
+                    reader
+                        .stream
+                        .read_to_end(&mut body)
+                        .await
+                        .expect("verify the selected copy's shards");
+                    assert_eq!(body, payload);
+                    drop(reader);
 
                     Box::pin(store.pools[0].put_object(
                         bucket,
