@@ -2,6 +2,8 @@
 mod catalog_migration_scope;
 #[path = "tests/real_catalog_failures.rs"]
 mod real_catalog_failures;
+#[path = "tests/row_level_snapshot_commits.rs"]
+mod row_level_snapshot_commits;
 
 use super::*;
 use crate::admin::operation::test_support::TestRequest;
@@ -11908,7 +11910,11 @@ fn manifest_rewrite_metadata_bytes(bytes: Vec<u8>, case: &str) -> Vec<u8> {
                         {"name": "key", "type": "int"}, {"name": "value", "type": if is_bound { "bytes" } else { "long" }}
                     ]
                 }}]),
-                Value::Union(1, Box::new(Value::Array(entries))),
+                match case {
+                    "null_metrics" => Value::Union(0, Box::new(Value::Null)),
+                    "append_empty_metrics" => Value::Union(1, Box::new(Value::Array(Vec::new()))),
+                    _ => Value::Union(1, Box::new(Value::Array(entries))),
+                },
             ));
         }
     }
@@ -12116,6 +12122,7 @@ async fn manifest_rewrite_commit_preserves_live_files() {
             "equality_ids",
             "custom_metadata",
             "missing_metric",
+            "append_empty_metrics",
             "reordered_metadata",
             "optional_null",
             "duplicate_file",
@@ -12158,7 +12165,11 @@ async fn manifest_rewrite_commit_preserves_live_files() {
                     let manifest = format!("{location}/metadata/manifest-{snapshot_id}-{index}.avro");
                     let bytes = manifest_rewrite_metadata_bytes(
                         test_manifest_avro_bytes(&[(file, *file_content, *status, *entry_snapshot, *entry_sequence)]),
-                        "unchanged",
+                        if case == "append_empty_metrics" && *file == &added && *status == 1 {
+                            "null_metrics"
+                        } else {
+                            "unchanged"
+                        },
                     );
                     manifests.push((manifest.clone(), bytes.len(), i32::from(*file_content != 0), *entry_sequence));
                     backend
@@ -12250,6 +12261,10 @@ async fn manifest_rewrite_commit_preserves_live_files() {
                 }
                 "omitted_file" | "inherited_manifest" | "inherited_partition_spec" => {
                     rewritten.pop();
+                }
+                "append_empty_metrics" => {
+                    seed_test_manifest_data_files(&backend, "warehouse", &[(&extra, 0, 1, 12, 3)]).await;
+                    rewritten.push((extra.as_str(), 0, 1, 12, Some(3), Some(3)));
                 }
                 "extra_file" => {
                     backend
@@ -12346,6 +12361,9 @@ async fn manifest_rewrite_commit_preserves_live_files() {
                     {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 12, "type": "branch"}
                 ]
             });
+            if case == "append_empty_metrics" {
+                request_json["updates"][0]["snapshot"]["summary"]["operation"] = "append".into();
+            }
             if case == "intermediate_duplicate" {
                 let final_list = format!("{location}/metadata/snap-13.avro");
                 backend
@@ -12421,6 +12439,7 @@ async fn manifest_rewrite_commit_preserves_live_files() {
                     | "inherited_manifest"
                     | "staged_retry"
                     | "reordered_metadata"
+                    | "append_empty_metrics"
                     | "optional_null"
                     | "format_case"
             ) {
@@ -12430,7 +12449,9 @@ async fn manifest_rewrite_commit_preserves_live_files() {
                 let live = load_snapshot_live_files(&backend, "warehouse", &after, &response.metadata, Some(12))
                     .await
                     .unwrap();
-                assert_eq!(live.data_files.len() + live.delete_files.len(), 2);
+                let is_append = case == "append_empty_metrics";
+                assert_eq!(live.data_files.len() + live.delete_files.len(), 2 + usize::from(is_append));
+                assert_eq!(live.data_files.contains_key(&extra), is_append);
                 assert_eq!(live.data_files[&retained].sequence_number, Some(1));
                 let kind = if content == 0 {
                     crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile
@@ -12973,6 +12994,176 @@ async fn row_level_conflict_allows_add_only_overwrite_snapshot() {
 
     assert_eq!(commit.metadata["current-snapshot-id"], 11);
     assert_eq!(commit.metadata["last-sequence-number"], 2);
+}
+
+#[tokio::test]
+async fn noop_overwrite_snapshot_expiration_retains_shared_manifests_and_live_data_files() {
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let bucket = "warehouse";
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
+    let created = create_standard_events_table(&store, &backend, &namespace).await;
+    let location = created.metadata["location"].as_str().expect("table location");
+    let data_file = format!("{location}/data/part-10.parquet");
+    let manifest_10 = format!("{location}/metadata/manifest-10.avro");
+    let snap_10 = format!("{location}/metadata/snap-10.avro");
+    let snap_11 = format!("{location}/metadata/snap-11.avro");
+    seed_test_manifest(&backend, bucket, &manifest_10, &[(&data_file, 0, 1, 10, 1)]).await;
+    seed_test_manifest_list(&backend, bucket, &snap_10, &[&manifest_10], 1, 10).await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        bucket,
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 10,
+                        "sequence-number": 1,
+                        "timestamp-ms": 1000,
+                        "manifest-list": snap_10,
+                        "summary": {"operation": "append"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 10, "type": "branch"}
+            ]
+        }))
+        .expect("append request should parse"),
+    )
+    .await
+    .expect("append should commit");
+
+    seed_test_manifest_list_entries(&backend, bucket, &snap_11, &[(&manifest_10, 1, 10)]).await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        bucket,
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 10}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 11,
+                        "parent-snapshot-id": 10,
+                        "sequence-number": 2,
+                        "timestamp-ms": 2000,
+                        "manifest-list": snap_11,
+                        "summary": {"operation": "overwrite"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 11, "type": "branch"}
+            ]
+        }))
+        .expect("no-op overwrite request should parse"),
+    )
+    .await
+    .expect("no-op overwrite should commit");
+
+    let expiration = table_metadata_maintenance_response(
+        &store,
+        &backend,
+        bucket,
+        &namespace,
+        "events",
+        TableMetadataMaintenanceRequest {
+            retain_recent_metadata_files: 0,
+            delete: false,
+            snapshot_expiration: Some(crate::table_catalog::TableSnapshotExpirationConfig {
+                min_snapshots_to_keep: 1,
+                max_snapshot_age_ms: 1,
+            }),
+            commit_snapshot_expiration: true,
+            compaction: None,
+            commit_compaction: false,
+        },
+    )
+    .await
+    .expect("snapshot expiration after no-op overwrite should succeed");
+    assert_eq!(
+        expiration
+            .snapshot_expiration
+            .as_ref()
+            .expect("expiration report")
+            .expired_snapshot_ids,
+        vec![10]
+    );
+
+    // Prune `metadata-log` on the current metadata (as `write.metadata.previous-versions-max` would)
+    // and backdate objects past the safety window so cleanup evaluates Snapshot 11's live graph alone.
+    let current_entry = store
+        .load_table(bucket, "analytics", "events")
+        .await
+        .expect("table lookup")
+        .expect("table exists");
+    let current_meta_obj = backend
+        .read_object(bucket, &current_entry.metadata_location)
+        .await
+        .expect("read current metadata")
+        .expect("current metadata exists");
+    let mut pruned_metadata: serde_json::Value = serde_json::from_slice(&current_meta_obj.data).expect("decode current metadata");
+    pruned_metadata["metadata-log"] = serde_json::json!([]);
+    backend
+        .put_json(bucket, &current_entry.metadata_location, pruned_metadata)
+        .await;
+    store
+        .put_table_maintenance_config(
+            bucket,
+            "analytics",
+            "events",
+            crate::table_catalog::TableMaintenanceConfig {
+                version: crate::table_catalog::TABLE_MAINTENANCE_CONFIG_VERSION,
+                retain_recent_metadata_files: 0,
+                delete_enabled: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("maintenance delete config should persist");
+    for record in backend.state.lock().await.objects.values_mut() {
+        record.mod_time = Some(OffsetDateTime::UNIX_EPOCH);
+    }
+
+    let cleanup = table_metadata_maintenance_response(
+        &store,
+        &backend,
+        bucket,
+        &namespace,
+        "events",
+        TableMetadataMaintenanceRequest {
+            retain_recent_metadata_files: 0,
+            delete: true,
+            snapshot_expiration: None,
+            commit_snapshot_expiration: false,
+            compaction: None,
+            commit_compaction: false,
+        },
+    )
+    .await
+    .expect("metadata cleanup after parent snapshot expiration should succeed");
+    assert_eq!(cleanup.job.status, crate::table_catalog::TableMetadataMaintenanceJobStatus::Successful);
+    assert!(!cleanup.deletable_metadata_locations.is_empty());
+
+    let snap_10_key = test_snapshot_object_key(bucket, &snap_10);
+    let snap_11_key = test_snapshot_object_key(bucket, &snap_11);
+    let manifest_10_key = test_snapshot_object_key(bucket, &manifest_10);
+    let data_file_key = test_snapshot_object_key(bucket, &data_file);
+    assert_eq!(cleanup.deletable_object_locations, vec![snap_10_key.clone()]);
+    assert!(
+        !backend.object_exists(bucket, &snap_10_key).await.expect("snap-10 lookup"),
+        "expired parent snapshot's manifest-list should be reclaimed once unreferenced"
+    );
+    for retained_key in [&snap_11_key, &manifest_10_key, &data_file_key] {
+        assert!(
+            backend.object_exists(bucket, retained_key).await.expect("retained lookup"),
+            "shared object referenced by surviving no-op overwrite snapshot must remain retained: {retained_key}"
+        );
+    }
 }
 
 #[tokio::test]

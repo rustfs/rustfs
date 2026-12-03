@@ -444,6 +444,15 @@ impl DiskError {
             .is_some_and(|error| error.status().code() == tonic::Code::Cancelled)
     }
 
+    /// Local fail-closed rejection after a peer restart revokes the pinned replay
+    /// capability. The mutation was not sent; a later signed probe can admit it.
+    pub fn io_error_is_replay_capability_changed(error: &io::Error) -> bool {
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<RpcStatusError>())
+            .is_some_and(|error| status_is_replay_capability_changed(error.status()))
+    }
+
     pub(crate) fn clone_rpc_status_io_error(error: &io::Error) -> Option<io::Error> {
         let status = error.get_ref()?.downcast_ref::<RpcStatusError>()?;
         Some(io::Error::new(error.kind(), RpcStatusError(status.0.clone())))
@@ -599,6 +608,12 @@ impl From<DiskError> for std::io::Error {
 /// Both `DiskError` and `StorageError` wrap statuses in this type, so one
 /// downcast recovers the status regardless of which error the status was
 /// converted into first.
+pub(crate) const RPC_PEER_REPLAY_CAPABILITY_CHANGED: &str = "RPC peer replay capability changed";
+
+pub(crate) fn status_is_replay_capability_changed(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Unauthenticated && status.message() == RPC_PEER_REPLAY_CAPABILITY_CHANGED
+}
+
 pub(crate) struct RpcStatusError(tonic::Status);
 
 impl RpcStatusError {

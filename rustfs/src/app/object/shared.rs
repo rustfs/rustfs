@@ -27,6 +27,44 @@ pub(super) const RUSTFS_EXPECTED_CURRENT_VERSION_ID: &str = "x-rustfs-expected-c
 
 pub(super) type S3StdError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+pub(super) async fn object_metadata_action_allowed(req: &RequestEnvelope, action: S3Action) -> S3Result<bool> {
+    // Metadata permissions still bind the owner when a policy explicitly denies them.
+    let mut probe = req.fork_for_authorization();
+    let Some(info) = probe.req_info_mut() else {
+        return Ok(false);
+    };
+    info.suppress_denial_log = true;
+    info.suppress_denial_audit = true;
+    match authorize_request(&mut probe, Action::S3Action(action)).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.code() == &S3ErrorCode::AccessDenied => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) async fn readable_object_tag_count(
+    req: &RequestEnvelope,
+    user_tags: &str,
+    version_requested: bool,
+    replication_check: bool,
+) -> S3Result<Option<i32>> {
+    if user_tags.is_empty() {
+        return Ok(None);
+    }
+    let count = decode_tags(user_tags).len();
+    let action = if version_requested {
+        S3Action::GetObjectVersionTaggingAction
+    } else {
+        S3Action::GetObjectTaggingAction
+    };
+    if count == 0 || !(replication_check || object_metadata_action_allowed(req, action).await?) {
+        return Ok(None);
+    }
+    i32::try_from(count)
+        .map(Some)
+        .map_err(|_| s3_error!(InternalError, "Stored object tag count exceeds the response limit"))
+}
+
 pub(super) async fn read_answer<T>(
     bucket: &str,
     method: &http::Method,

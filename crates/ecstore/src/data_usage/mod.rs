@@ -959,10 +959,21 @@ fn data_usage_contains_bucket(data_usage_info: &DataUsageInfo, bucket: &str) -> 
 }
 
 fn advance_data_usage_last_update(data_usage_info: &mut DataUsageInfo) {
+    let previous = data_usage_info.snapshot_identity();
     let now = SystemTime::now();
     data_usage_info.last_update = Some(match data_usage_info.last_update {
         Some(last_update) if last_update >= now => last_update.checked_add(Duration::from_nanos(1)).unwrap_or(now),
         _ => now,
+    });
+    let current = data_usage_info.snapshot_identity();
+    // Namespace cleanup advances the root revision without rescanning the surviving buckets.
+    // Carry only observations bound to the root we read. Their sources and completion times stay intact.
+    data_usage_info.usage_snapshot_bucket_observations.retain(|_, observation| {
+        if observation.snapshot_identity != previous {
+            return false;
+        }
+        observation.snapshot_identity = current;
+        true
     });
 }
 
@@ -3736,6 +3747,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
             ctx,
             bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
         })
     }
 

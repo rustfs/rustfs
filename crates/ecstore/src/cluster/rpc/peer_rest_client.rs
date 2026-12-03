@@ -18,6 +18,7 @@ use crate::cluster::rpc::client::{
     node_service_time_out_client, tier_mutation_control_time_out_client,
 };
 use crate::cluster::rpc::{set_tonic_canonical_body_digest, set_tonic_mutation_body_digest, verify_tonic_rpc_response_proof};
+use crate::disk::error::status_is_replay_capability_changed;
 use crate::error::{Error, Result};
 use crate::storage_api_contracts::internode::{
     SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION, SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION, SCANNER_ACTIVITY_PROTOCOL_VERSION,
@@ -3155,9 +3156,7 @@ impl PeerRestClient {
 
         let response = match client.load_transition_tier_config(request).await {
             Ok(response) => response.into_inner(),
-            Err(status)
-                if status.code() == tonic::Code::Unauthenticated && status.message() == "RPC peer replay capability changed" =>
-            {
+            Err(status) if status_is_replay_capability_changed(&status) => {
                 // A restart can revoke the pinned capability. A signed read-only probe
                 // lets the peer prove its new epoch without bypassing the mutation guard.
                 let mut probe = Request::new(PingRequest {

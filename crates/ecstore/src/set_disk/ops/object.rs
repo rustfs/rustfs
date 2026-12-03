@@ -11664,12 +11664,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let mut vers = Vec::with_capacity(vers_map.len());
 
         for (_, mut fi_vers) in vers_map {
+            // Apply explicit removals before creating markers. Every versioned
+            // marker has its own response ID and must reach the disk quorum.
             fi_vers.versions.sort_by_key(|a| a.deleted);
-
-            if let Some(index) = fi_vers.versions.iter().position(|fi| fi.deleted) {
-                fi_vers.versions.truncate(index + 1);
-            }
-
             vers.push(fi_vers);
         }
 
@@ -31539,7 +31536,7 @@ mod degraded_missing_delete_tests {
     }
 
     #[tokio::test]
-    async fn degraded_missing_delete_versioned_batch_commits_markers() {
+    async fn degraded_versioned_batch_persists_each_reported_marker_for_repeated_keys() {
         use rustfs_gateway_types::persistence::PersistedVersioningConfiguration;
 
         let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
@@ -31547,6 +31544,21 @@ mod degraded_missing_delete_tests {
         for disk in &disks {
             disk.make_volume(bucket).await.expect("create fixture bucket");
         }
+        let original = set
+            .put_object(
+                bucket,
+                "existing",
+                &mut PutObjReader::from_vec(b"original".to_vec()),
+                &ObjectOptions {
+                    versioned: true,
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("put a version before the batch")
+            .version_id
+            .expect("versioned put has a version ID");
         disks[0].force_offline_for_test();
         let snapshot = Arc::new(DeleteReplicationConfigSnapshot::from_configs_for_test(
             PersistedVersioningConfiguration {
@@ -31555,7 +31567,7 @@ mod degraded_missing_delete_tests {
             },
             None,
         ));
-        let names = ["absent", "never/created/deep/key"];
+        let names = ["absent", "existing", "never/created/deep/key", "absent", "existing", "absent"];
         let (deleted, errors) = set
             .delete_objects(
                 bucket,
@@ -31575,9 +31587,11 @@ mod degraded_missing_delete_tests {
             .await;
         assert!(errors.iter().all(Option::is_none), "versioned missing batch must succeed: {errors:?}");
         assert_eq!(deleted.len(), names.len());
+        let mut markers = std::collections::HashSet::new();
         for (result, name) in deleted.iter().zip(names) {
             assert!(result.delete_marker);
             let version = result.delete_marker_version_id.expect("marker identity must be reported");
+            assert!(markers.insert(version), "each versioned deletion creates its own marker");
             for disk in disks.iter().skip(1) {
                 let persisted = disk
                     .read_version("", bucket, name, &version.to_string(), &crate::disk::ReadOptions::default())
@@ -31586,6 +31600,14 @@ mod degraded_missing_delete_tests {
                 assert!(persisted.deleted);
                 assert_eq!(persisted.version_id, Some(version));
             }
+        }
+        for disk in disks.iter().skip(1) {
+            let data = disk
+                .read_version("", bucket, "existing", &original.to_string(), &crate::disk::ReadOptions::default())
+                .await
+                .expect("original data version");
+            assert!(!data.deleted);
+            assert_eq!(data.version_id, Some(original));
         }
     }
 

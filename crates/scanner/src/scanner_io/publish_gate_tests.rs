@@ -19,6 +19,8 @@ use rustfs_data_usage::{ReplicationAllStats, ReplicationTargetUsage, TierAccount
 const TEST_PLAN_DIGEST: DataUsageScanPlanDigest = DataUsageScanPlanDigest([7; 32]);
 const TEST_COVERAGE_DIGEST: DataUsageScanPlanDigest = DataUsageScanPlanDigest([6; 32]);
 
+mod structural_changes;
+
 #[test]
 fn partial_progress_requires_complete_scope_and_no_hard_failure() {
     for plan_complete in [false, true] {

@@ -123,21 +123,6 @@ fn tagging_directive_is_access(headers: &http::HeaderMap) -> bool {
         .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"ACCESS"))
 }
 
-async fn head_metadata_action_allowed(req: &RequestEnvelope, action: S3Action) -> S3Result<bool> {
-    // Metadata permissions still bind the owner when a policy explicitly denies them.
-    let mut probe = req.fork_for_authorization();
-    let Some(info) = probe.req_info_mut() else {
-        return Ok(false);
-    };
-    info.suppress_denial_log = true;
-    info.suppress_denial_audit = true;
-    match authorize_request(&mut probe, Action::S3Action(action)).await {
-        Ok(()) => Ok(true),
-        Err(err) if err.code() == &S3ErrorCode::AccessDenied => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
 /// Source HEAD seam for the on-demand migration passthrough: production goes
 /// through [`SourceClient`], tests script the answers.
 pub(super) trait OdmHeadSource {
@@ -698,14 +683,6 @@ impl DefaultObjectUsecase {
             .map(|expires| expires.format(RFC1123).map_err(S3Error::internal_error))
             .transpose()?;
 
-        // Calculate tag count from user_tags already in ObjectInfo
-        // This avoids an additional API call since user_tags is already populated by get_object_info
-        let tag_count = if !info.user_tags.is_empty() {
-            let tag_set = decode_tags(&info.user_tags);
-            tag_set.len()
-        } else {
-            0
-        };
         let effective_ec_block_size = info.effective_ec_block_size();
         let dto = gateway_dto::HeadObjectOutput {
             content_length: Some(content_length),
@@ -766,14 +743,7 @@ impl DefaultObjectUsecase {
             response.headers.insert(EC_BLOCK_SIZE_RESPONSE_HEADER, value);
         }
 
-        // Add x-amz-tagging-count header if object has tags
-        // Per S3 API spec, this header should be present in HEAD object response when tags exist
-        let tagging_action = if has_version_id {
-            S3Action::GetObjectVersionTaggingAction
-        } else {
-            S3Action::GetObjectTaggingAction
-        };
-        if tag_count > 0 && (replication_check || head_metadata_action_allowed(&req, tagging_action).await?) {
+        if let Some(tag_count) = readable_object_tag_count(&req, &info.user_tags, has_version_id, replication_check).await? {
             let header_name = http::HeaderName::from_static(AMZ_TAG_COUNT);
             if let Ok(header_value) = tag_count.to_string().parse::<HeaderValue>() {
                 response.headers.insert(header_name, header_value);
@@ -800,7 +770,7 @@ impl DefaultObjectUsecase {
             ]
             .iter()
             .any(|key| metadata_map.contains_key(*key))
-                && head_metadata_action_allowed(&req, S3Action::GetObjectRetentionAction).await?);
+                && object_metadata_action_allowed(&req, S3Action::GetObjectRetentionAction).await?);
         if let Some(retain_date) = metadata_map
             .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)
             .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE))
@@ -822,7 +792,7 @@ impl DefaultObjectUsecase {
         if let Some(legal_hold) = metadata_map
             .get(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER)
             .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_LEGAL_HOLD))
-            && (replication_check || head_metadata_action_allowed(&req, S3Action::GetObjectLegalHoldAction).await?)
+            && (replication_check || object_metadata_action_allowed(&req, S3Action::GetObjectLegalHoldAction).await?)
             && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER.as_bytes())
             && let Ok(header_value) = HeaderValue::from_str(legal_hold)
         {

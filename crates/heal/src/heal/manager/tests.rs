@@ -1218,6 +1218,25 @@ impl HealStorageAPI for MockStorage {
         continuation_token: Option<&str>,
         _include_lifecycle_object_info: bool,
     ) -> Result<(Vec<crate::heal::storage::HealListItem>, Option<String>, bool)> {
+        if bucket.starts_with("admin-bucket-rescan") {
+            if continuation_token.is_some() {
+                let hook = COMPLETED_RETENTION_HOOKS.lock().await[bucket].clone();
+                hook.started.notify_one();
+                hook.execute.notified().await;
+                return Ok((Vec::new(), None, false));
+            }
+            return Ok((
+                vec![crate::heal::storage::HealListItem {
+                    name: "already-visited".to_string(),
+                    version_id: None,
+                    mod_time_unix_nanos: None,
+                    lifecycle_object_info: None,
+                    is_delete_marker: false,
+                }],
+                Some("next".to_string()),
+                true,
+            ));
+        }
         if bucket.starts_with("heal-start-retry-deadline-") {
             if continuation_token.is_some() {
                 let hook = COMPLETED_RETENTION_HOOKS.lock().await[bucket].clone();
@@ -1262,6 +1281,127 @@ impl HealStorageAPI for MockStorage {
             hook.replacement_resume_disk.clone(),
         ))
     }
+}
+
+#[tokio::test]
+async fn admin_bucket_heal_admitted_before_scan_reuses_the_first_pass() {
+    let bucket = "admin-bucket-rescan-pending";
+    let hook = Arc::new(CompletedRetentionHook::default());
+    COMPLETED_RETENTION_HOOKS
+        .lock()
+        .await
+        .insert(bucket.to_string(), hook.clone());
+    let mut request = HealRequest::bucket(bucket.to_string());
+    request.source = HealRequestSource::Admin;
+    request.bucket_incarnation_id = root_recovery::test_bucket_incarnation(bucket);
+    request.options.recursive = true;
+    let task = Arc::new(HealTask::from_request(request, Arc::new(MockStorage)));
+    assert!(task.request_bucket_rescan());
+    assert!(task.request_bucket_rescan());
+
+    let execute = tokio::spawn({
+        let task = task.clone();
+        async move { task.execute().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), hook.started.notified())
+        .await
+        .expect("the first pass should reach the second page");
+    hook.execute.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), execute)
+        .await
+        .expect("a pre-scan merge should finish with the first pass")
+        .expect("executor should not panic")
+        .expect("heal should succeed");
+    assert_eq!(task.get_progress().await.objects_scanned, 1);
+    COMPLETED_RETENTION_HOOKS.lock().await.remove(bucket);
+}
+
+#[tokio::test]
+async fn overlapping_admin_bucket_heal_rescans_before_finishing() {
+    let bucket = "admin-bucket-rescan";
+    let manager = manager_with_policy(HealOverlapPolicy::Merge);
+    let hook = Arc::new(CompletedRetentionHook {
+        pause_before_publish: true,
+        ..Default::default()
+    });
+    let request = || {
+        let mut request = HealRequest::bucket(bucket.to_string());
+        request.source = HealRequestSource::Admin;
+        request.options.recursive = true;
+        request.options.scan_mode = rustfs_heal_contracts::heal_channel::HealScanMode::Deep;
+        request
+    };
+    let first_request = request();
+    let task_id = first_request.id.clone();
+    {
+        let mut hooks = COMPLETED_RETENTION_HOOKS.lock().await;
+        hooks.insert(bucket.to_string(), hook.clone());
+        hooks.insert(task_id.clone(), hook.clone());
+    }
+    let receipt = manager
+        .submit_heal_request_with_receipt(first_request)
+        .await
+        .expect("admit the original bucket heal");
+    assert_eq!(receipt.result, HealAdmissionResult::Accepted);
+    process_manager_queue_once(&manager).await;
+
+    let await_last_page = || async {
+        tokio::time::timeout(Duration::from_secs(5), hook.started.notified())
+            .await
+            .expect("bucket scan must reach the second page");
+    };
+    await_last_page().await;
+    let mut recreated_bucket = request();
+    recreated_bucket.bucket_incarnation_id = Some(Uuid::new_v4());
+    assert_eq!(
+        manager
+            .submit_heal_request_with_receipt(recreated_bucket)
+            .await
+            .expect("decide admission for a recreated bucket")
+            .result,
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+    for _ in 0..2 {
+        let follow_up = manager
+            .submit_heal_request_with_receipt(request())
+            .await
+            .expect("admit an identical new heal after the object was scanned");
+        assert_eq!(follow_up.result, HealAdmissionResult::Merged);
+        assert_eq!(follow_up.task_id, task_id);
+    }
+    hook.execute.notify_one();
+
+    await_last_page().await;
+    let report = manager.get_task_report(&task_id).await.expect("active token");
+    assert_eq!(report.status, HealTaskStatus::Running);
+    let progress = report.progress.expect("progress during the rescan");
+    assert_eq!(progress.objects_scanned, 2, "the receipt counts work across both passes");
+    assert_eq!(progress.progress_state, crate::heal::progress::HealProgressState::Indeterminate);
+    assert!(!progress.ledger_complete, "cumulative counters cannot complete an active rescan");
+    hook.execute.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), hook.before_publish.notified())
+        .await
+        .expect("the second scan must finish without scheduling a third pass");
+    assert_eq!(
+        manager
+            .submit_heal_request_with_receipt(request())
+            .await
+            .expect("decide admission while the original token becomes terminal")
+            .result,
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+    hook.publish.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), hook.handoff.notified())
+        .await
+        .expect("both duplicate requests must coalesce into one additional pass");
+    let report = manager.get_task_report(&task_id).await.expect("completed bucket receipt");
+    assert_eq!(report.status, HealTaskStatus::Completed);
+    assert_eq!(report.progress.expect("bucket progress").objects_scanned, 2);
+    hook.finish.notify_one();
+
+    let mut hooks = COMPLETED_RETENTION_HOOKS.lock().await;
+    hooks.remove(bucket);
+    hooks.remove(&task_id);
 }
 
 async fn assert_heal_start_retry_control_preserves_real_executor_progress(cancel: bool) {

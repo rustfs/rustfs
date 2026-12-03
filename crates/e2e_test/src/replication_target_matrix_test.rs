@@ -135,14 +135,14 @@ enum ObjectShape {
     /// Single-part object uploaded with `x-amz-checksum-sha256`; the replica
     /// must carry the same header (rustfs/backlog#2340).
     Checksummed,
-    /// Single-part SSE-S3 object. Its ETag is a keyed fingerprint, not the
-    /// plaintext MD5 (docs/operations/encrypted-etags.md), while the replica
-    /// travels as plaintext under `x-amz-server-side-encryption: AES256`.
+    /// Single-part SSE-S3 with a content MD5.
     SseS3,
+    /// Single-part SSE-KMS with an opaque ETag on the source.
+    SseKms,
 }
 
 impl ObjectShape {
-    const ALL: [ObjectShape; 9] = [
+    const ALL: [ObjectShape; 10] = [
         ObjectShape::Empty,
         ObjectShape::Plain,
         ObjectShape::Retention,
@@ -152,6 +152,7 @@ impl ObjectShape {
         ObjectShape::OdmPreservedMd5Multipart,
         ObjectShape::Checksummed,
         ObjectShape::SseS3,
+        ObjectShape::SseKms,
     ];
 
     fn key(self) -> &'static str {
@@ -165,6 +166,7 @@ impl ObjectShape {
             ObjectShape::OdmPreservedMd5Multipart => "matrix/odm-preserved-md5.bin",
             ObjectShape::Checksummed => "matrix/checksummed.bin",
             ObjectShape::SseS3 => "matrix/sse-s3.bin",
+            ObjectShape::SseKms => "matrix/sse-kms.bin",
         }
     }
 
@@ -248,22 +250,24 @@ impl ObjectShape {
                     .await?;
                 Ok(body)
             }
-            ObjectShape::SseS3 => {
+            ObjectShape::SseS3 | ObjectShape::SseKms => {
                 let body = payload(56 * 1024, 0x77);
+                let algorithm = if self == ObjectShape::SseS3 {
+                    ServerSideEncryption::Aes256
+                } else {
+                    ServerSideEncryption::AwsKms
+                };
                 let put = client
                     .put_object()
                     .bucket(bucket)
                     .key(key)
                     .body(ByteStream::from(body.clone()))
-                    .server_side_encryption(ServerSideEncryption::Aes256)
+                    .server_side_encryption(algorithm)
                     .send()
                     .await?;
-                // The cell only proves something while the source ETag is
-                // not the content MD5 a generic target reports back.
                 let plaintext_md5 = hex_simd::encode_to_string(Md5::digest(&body), hex_simd::AsciiCase::Lower);
-                if put.e_tag().map(|etag| etag.trim_matches('"')) == Some(plaintext_md5.as_str()) {
-                    return Err("SSE-S3 source ETag is the plaintext MD5; the cell no longer exercises encrypted ETags".into());
-                }
+                let source_etag = put.e_tag().ok_or("managed-SSE write returned no ETag")?.trim_matches('"');
+                assert_eq!(source_etag == plaintext_md5, self == ObjectShape::SseS3, "{self:?}");
                 Ok(body)
             }
         }
@@ -311,7 +315,7 @@ async fn matrix_mint_own_version_ids_redrive_does_not_duplicate() -> TestResult 
     run_redrive_does_not_duplicate(RedriveObjects::Plaintext).await
 }
 
-/// The same re-drives for SSE-S3 objects against a target that also computes
+/// The same re-drives for SSE-KMS objects against a target that also computes
 /// its own ETags (AWS S3). The source ETag is a keyed fingerprint
 /// (docs/operations/encrypted-etags.md) while the replica reports the MD5 of
 /// the plaintext it received, so no exact-ETag lookup can ever find the
@@ -319,18 +323,18 @@ async fn matrix_mint_own_version_ids_redrive_does_not_duplicate() -> TestResult 
 /// without comparing ETags.
 #[tokio::test]
 async fn matrix_mint_own_version_ids_encrypted_redrive_does_not_duplicate() -> TestResult {
-    run_redrive_does_not_duplicate(RedriveObjects::SseS3OnEtagComputingTarget).await
+    run_redrive_does_not_duplicate(RedriveObjects::SseKmsOnEtagComputingTarget).await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RedriveObjects {
     Plaintext,
-    SseS3OnEtagComputingTarget,
+    SseKmsOnEtagComputingTarget,
 }
 
 async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
     init_logging();
-    let encrypted = objects == RedriveObjects::SseS3OnEtagComputingTarget;
+    let encrypted = objects == RedriveObjects::SseKmsOnEtagComputingTarget;
 
     let target = FakeS3Target::start().await?;
     let target_bucket = "matrix-mint-own-redrive-dst".to_string();
@@ -388,7 +392,7 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
             .key(key)
             .body(ByteStream::from(payload(len, fill)));
         let request = if encrypted {
-            request.server_side_encryption(ServerSideEncryption::Aes256)
+            request.server_side_encryption(ServerSideEncryption::AwsKms)
         } else {
             request
         };
@@ -1004,7 +1008,7 @@ async fn run_row(mode: TargetMode) -> TestResult {
     env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
     let env = OdmTestEnv::start_with(OdmEnvOptions {
         env: env_vars,
-        // The SseS3 shape needs a KMS for SSE-S3.
+        // Both managed-SSE shapes use the local KMS.
         local_kms: true,
         ..OdmEnvOptions::default()
     })

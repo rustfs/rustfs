@@ -97,6 +97,15 @@ async fn probe_health_url(client: &Client, health_check_url: &Url) -> TargetHeal
 fn classify_delivery_status(status: StatusCode) -> Result<(), TargetError> {
     if status.is_success() {
         Ok(())
+    } else if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    ) {
+        Err(TargetError::RetryableWebhookStatus(status))
     } else if status.is_redirection() {
         Err(TargetError::Request(format!(
             "Webhook endpoint returned redirect '{}'; redirects are not followed for webhook delivery",
@@ -1327,6 +1336,30 @@ mod tests {
         ] {
             assert!(classify_delivery_status(status).is_err(), "POST {status} must fail");
         }
+    }
+
+    #[test]
+    fn temporary_webhook_http_responses_are_retryable() {
+        use crate::TargetError;
+        use reqwest::StatusCode;
+
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(matches!(
+                classify_delivery_status(status),
+                Err(TargetError::RetryableWebhookStatus(actual)) if actual == status
+            ));
+        }
+        assert!(matches!(
+            classify_delivery_status(StatusCode::FORBIDDEN),
+            Err(TargetError::Authentication(_))
+        ));
+        assert!(matches!(classify_delivery_status(StatusCode::BAD_REQUEST), Err(TargetError::Request(_))));
     }
 
     #[tokio::test]

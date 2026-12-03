@@ -811,6 +811,7 @@ pub struct DistributedLock {
     namespace: Arc<str>,
     /// Quorum size for exclusive/write operations
     quorum: usize,
+    order_object_writes: bool,
 }
 
 type LockAcquireTaskResult = (usize, Result<LockResponse>);
@@ -886,7 +887,12 @@ impl DistributedLock {
             clients,
             namespace,
             quorum: q,
+            order_object_writes: false,
         }
+    }
+
+    pub(crate) fn order_object_writes(&mut self) {
+        self.order_object_writes = true;
     }
 
     /// Get namespace identifier
@@ -2104,8 +2110,9 @@ impl DistributedLock {
             attempt_request.acquire_timeout = self.peer_acquire_timeout(remaining, peer_wait_limit);
             attempt_request.lock_id = LockId::new_unique(&request.resource);
 
-            // An anchor-only refusal can represent a single stale or contended voter.
-            let serialize_on_anchor = exclusive_retry
+            // Object writers start at the anchor. An anchor-only refusal can represent
+            // a single stale or contended voter, so the next attempt may bypass it.
+            let serialize_on_anchor = (exclusive_retry || (self.order_object_writes && request.lock_type == LockType::Exclusive))
                 && !last_failure
                     .as_ref()
                     .is_some_and(|failure| matches!(failure.kind, LockAcquireFailureKind::AnchorContention));
@@ -2479,7 +2486,7 @@ mod batch_retry_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        BatchLockPeerDiagnostics, DEFERRED_UNLOCK_BACKOFF, DistributedLock, LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF,
+        BatchLockPeerDiagnostics, DEFERRED_UNLOCK_BACKOFF, DistributedLock, HeldLockEntry, LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF,
         LOCK_ACQUIRE_SPARE_HEDGES, LOCK_PEER_ACQUIRE_TIMEOUT, LOCK_PEER_WRITER_RETRY_TIMEOUT, LockAcquireFailureKind,
         LockAcquireQuorumFailure, LockAcquireQuorumResult, LockLostSignal, UNLOCK_RETRY_ATTEMPTS, UNLOCK_RETRY_BACKOFF,
         is_definitive_lock_contention, is_remote_lock_rpc_failure, should_warn_lock_failure,
@@ -2950,6 +2957,73 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(counters.iter().filter(|counter| counter.load(Ordering::SeqCst) > 0).count() >= 3);
         drop(guard);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_writer_leaves_other_voters_free_while_waiting_for_the_first_vote() {
+        let peers: Vec<_> = (0..4)
+            .map(|index| {
+                let delay = if index == 0 {
+                    Duration::from_millis(30)
+                } else {
+                    Duration::ZERO
+                };
+                Arc::new(SequencedClient::new(
+                    vec![AcquirePlan::Success { delay }],
+                    Arc::new(Mutex::new(Vec::new())),
+                ))
+            })
+            .collect();
+        let mut lock = DistributedLock::new(
+            "hot-write".to_owned(),
+            peers.iter().map(|peer| peer.clone() as Arc<dyn LockClient>).collect(),
+            3,
+        );
+        lock.order_object_writes();
+        let writer = tokio::spawn(async move {
+            let request = LockRequest::new(ObjectKey::new("bucket", "hot"), LockType::Exclusive, "writer")
+                .with_acquire_timeout(Duration::from_secs(5));
+            lock.acquire_guard(&request).await
+        });
+        while peers[0].requested_acquires.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(10)).await;
+        assert!(
+            peers[1..]
+                .iter()
+                .all(|peer| peer.requested_acquires.load(Ordering::SeqCst) == 0)
+        );
+        let guard = writer.await.expect("writer task").expect("acquire").expect("write quorum");
+        assert_eq!(guard.entries.len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn contended_write_retry_can_form_a_quorum_without_the_first_voter() {
+        let peers = (0..4)
+            .map(|index| {
+                let delay = if index == 0 { Duration::from_secs(30) } else { Duration::ZERO };
+                Arc::new(SequencedClient::new(
+                    vec![AcquirePlan::Success { delay }],
+                    Arc::new(Mutex::new(Vec::new())),
+                )) as Arc<dyn LockClient>
+            })
+            .collect();
+        let lock = DistributedLock::new("hot-write-fallback".to_owned(), peers, 3);
+        let budget = Duration::from_secs(2);
+        let request =
+            LockRequest::new(ObjectKey::new("bucket", "hot"), LockType::Exclusive, "writer").with_acquire_timeout(budget);
+        let started = Instant::now();
+        let votes = lock
+            .acquire_lock_quorum_once(&request, started + budget, true)
+            .await
+            .expect("retry round");
+        let LockAcquireQuorumResult::Granted(votes) = votes else {
+            panic!("the remaining voters should form quorum");
+        };
+        assert_eq!(votes.len(), 3);
+        assert!(started.elapsed() < budget);
+        DistributedLock::release_entries(votes.iter().map(HeldLockEntry::release_entry).collect(), "test_ordered_retry").await;
     }
 
     #[tokio::test(start_paused = true)]
