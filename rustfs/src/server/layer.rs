@@ -2977,6 +2977,8 @@ pub(in crate::server) mod tests {
     #[tokio::test]
     #[serial]
     async fn public_readiness_aliases_use_the_installed_object_progress() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
         async_with_vars(
             [
                 (rustfs_config::ENV_HEALTH_ENDPOINT_ENABLE, Some("true")),
@@ -3052,13 +3054,15 @@ pub(in crate::server) mod tests {
                 assert!(payload.get("degradedReasons").is_none());
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
 
+                let recorder = DebuggingRecorder::new();
+                let _recorder = metrics::set_default_local_recorder(&recorder);
                 drop(stalled);
                 for (read_stall, write_stall) in [(true, false), (false, true), (false, false)] {
                     let read_stall = read_stall.then(|| object_traffic_health.track_read_storage().expect("read tracking"));
                     let write_stall = write_stall.then(|| object_traffic_health.track_write_storage().expect("write tracking"));
-                    for (path, stalled) in [
-                        (MINIO_HEALTH_CLUSTER_READ_PATH, read_stall.is_some()),
-                        (MINIO_HEALTH_CLUSTER_PATH, write_stall.is_some()),
+                    for (path, probe, stalled) in [
+                        (MINIO_HEALTH_CLUSTER_READ_PATH, "read", read_stall.is_some()),
+                        (MINIO_HEALTH_CLUSTER_PATH, "write", write_stall.is_some()),
                     ] {
                         let response = service
                             .call(
@@ -3076,6 +3080,24 @@ pub(in crate::server) mod tests {
                             StatusCode::OK
                         };
                         assert_eq!(response.status(), status, "{path}");
+                        let gauge = recorder
+                            .snapshotter()
+                            .snapshot()
+                            .into_vec()
+                            .into_iter()
+                            .find_map(|(key, _, _, value)| {
+                                (key.key().name() == "rustfs_cluster_health_ready"
+                                    && key
+                                        .key()
+                                        .labels()
+                                        .any(|label| label.key() == "probe" && label.value() == probe))
+                                .then_some(value)
+                            });
+                        let ready = if stalled { 0.0 } else { 1.0 };
+                        assert!(
+                            matches!(gauge, Some(DebugValue::Gauge(value)) if value.into_inner() == ready),
+                            "{path} returned {status}, cluster health gauge was {gauge:?}"
+                        );
                     }
                 }
 
