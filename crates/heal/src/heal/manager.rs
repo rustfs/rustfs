@@ -2579,6 +2579,32 @@ impl HealManager {
                 Self::duplicate_admission_for_request(&request, &config)
             };
             if matches!(admission, HealAdmissionResult::Merged)
+                && source == HealRequestSource::Admin
+                && matches!(&request.heal_type, HealType::Bucket { .. })
+            {
+                let covers_request = |source, incarnation, options| {
+                    source == HealRequestSource::Admin
+                        && incarnation == request.bucket_incarnation_id
+                        && admin_heal_options_compatible(&request.options, options)
+                };
+                let covered = match duplicate_state {
+                    "active" => active_heals.get(&merged_task_id).is_some_and(|task| {
+                        covers_request(task.source, task.bucket_incarnation_id, &task.options) && task.request_bucket_rescan()
+                    }),
+                    "queued" => queue
+                        .requests()
+                        .find(|owner| owner.id == merged_task_id)
+                        .is_some_and(|owner| covers_request(owner.source, owner.bucket_incarnation_id, &owner.options)),
+                    _ => retrying_heals.get(&merged_task_id).is_some_and(|retry| {
+                        let owner = &retry.request;
+                        covers_request(owner.source, owner.bucket_incarnation_id, &owner.options)
+                    }),
+                };
+                if !covered {
+                    admission = HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning);
+                }
+            }
+            if matches!(admission, HealAdmissionResult::Merged)
                 && request.source == HealRequestSource::AutoHeal
                 && !request.heal_endpoints.is_empty()
             {

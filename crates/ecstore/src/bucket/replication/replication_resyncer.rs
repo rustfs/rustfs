@@ -2431,6 +2431,8 @@ pub(crate) enum DeleteReplicationAttempt {
     /// target failure is recorded in the persisted state for the scanner, and
     /// a force delete or delete-marker purge journals its own intent.
     Unfinished,
+    /// The per-object replication lock could not be taken before contacting any target.
+    LockDeferred,
     /// A source-side lock or read kept the attempt from running, or from
     /// persisting its result. Nothing durable records that, so the caller must
     /// keep the delete for a later attempt.
@@ -2447,15 +2449,15 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
     dobj: DeletedObjectReplicationInfo,
     storage: Arc<S>,
 ) -> bool {
-    replicate_delete_attempt(dobj, storage).await == DeleteReplicationAttempt::Completed
+    replicate_delete_attempt(&dobj, storage).await == DeleteReplicationAttempt::Completed
 }
 
 pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
-    dobj: DeletedObjectReplicationInfo,
+    dobj: &DeletedObjectReplicationInfo,
     storage: Arc<S>,
 ) -> DeleteReplicationAttempt {
     if dobj.delete_object.force_delete {
-        return DeleteReplicationAttempt::from_finished(replicate_force_delete_to_targets(&dobj, storage).await);
+        return DeleteReplicationAttempt::from_finished(replicate_force_delete_to_targets(dobj, storage).await);
     }
 
     let bucket = dobj.bucket.clone();
@@ -2548,7 +2550,7 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
                 // purge-intent replay landing here on purpose). Purge instead
                 // of just skipping; the result decides whether an MRF replay
                 // may acknowledge the entry.
-                return DeleteReplicationAttempt::from_finished(purge_stale_delete_marker_targets(&bucket, &dobj).await);
+                return DeleteReplicationAttempt::from_finished(purge_stale_delete_marker_targets(&bucket, dobj).await);
             }
             Err(err) => {
                 // A transient source error (lock timeout, IO error) must not
@@ -2617,7 +2619,7 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
                 user_agent: "Internal: [Replication]".to_string(),
                 ..Default::default()
             });
-            return DeleteReplicationAttempt::SourceDeferred;
+            return DeleteReplicationAttempt::LockDeferred;
         }
     };
 
@@ -2648,7 +2650,7 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
                 user_agent: "Internal: [Replication]".to_string(),
                 ..Default::default()
             });
-            return DeleteReplicationAttempt::SourceDeferred;
+            return DeleteReplicationAttempt::LockDeferred;
         }
     };
 
@@ -2658,7 +2660,7 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
         targets: Vec::with_capacity(dsc.targets_map.len()),
     };
 
-    let purge_source = version_purge_source(&storage, &bucket, &dobj, &dsc).await.map(Arc::new);
+    let purge_source = version_purge_source(&storage, &bucket, dobj, &dsc).await.map(Arc::new);
     let configured_arns = if is_version_delete_replication(&dobj.delete_object) {
         configured_replication_arns(&bucket).await
     } else {
@@ -2691,7 +2693,7 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
         {
             rinfos
                 .targets
-                .push(abandoned_purge_target_info(&bucket, &dobj, &tgt_entry.arn));
+                .push(abandoned_purge_target_info(&bucket, dobj, &tgt_entry.arn));
             continue;
         }
 
@@ -2706,7 +2708,7 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
                 reason = "target_client_missing",
                 "Skipping replication delete because target client is unavailable"
             );
-            rinfos.targets.push(unavailable_delete_target_info(&dobj, &tgt_entry.arn));
+            rinfos.targets.push(unavailable_delete_target_info(dobj, &tgt_entry.arn));
             continue;
         };
 
@@ -4113,7 +4115,7 @@ async fn replicate_delete_to_target(
 }
 
 pub async fn replicate_object<S: ReplicationStorage>(roi: ReplicateObjectInfo, storage: Arc<S>) -> ReplicationState {
-    replicate_object_with_outcome(roi, storage).await.0
+    replicate_object_with_outcome(&roi, storage).await.0
 }
 
 enum ReplicationStatePersistOutcome {
@@ -4263,14 +4265,14 @@ async fn persist_replication_state_if_current<S: ReplicationStorage>(
 }
 
 pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
-    roi: ReplicateObjectInfo,
+    roi: &ReplicateObjectInfo,
     storage: Arc<S>,
 ) -> (ReplicationState, ReplicationAttemptDisposition) {
     // Conflicting compatibility aliases, empty opaque timestamps, and invalid
     // mutation UUIDs are corruption, not evidence that another generation
     // superseded this task. Fail before any target I/O and keep the MRF entry
     // retryable instead of repeatedly transmitting and then acknowledging it.
-    if let Some(outcome) = replication_attempt_preflight(&roi) {
+    if let Some(outcome) = replication_attempt_preflight(roi) {
         return outcome;
     }
 
@@ -4303,7 +4305,7 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
                 user_agent: "Internal: [Replication]".to_string(),
                 ..Default::default()
             });
-            return (roi.replication_state.unwrap_or_default(), ReplicationAttemptDisposition::Retry);
+            return (roi.replication_state.clone().unwrap_or_default(), ReplicationAttemptDisposition::Retry);
         }
     };
     let obj_lock_guard = match obj_ns_lock.get_write_lock(ReplicationLockTiming::acquire_timeout()).await {
@@ -4327,7 +4329,7 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
                 user_agent: "Internal: [Replication]".to_string(),
                 ..Default::default()
             });
-            return (roi.replication_state.unwrap_or_default(), ReplicationAttemptDisposition::Retry);
+            return (roi.replication_state.clone().unwrap_or_default(), ReplicationAttemptDisposition::Retry);
         }
     };
 
@@ -4355,14 +4357,14 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
                 reason = "target_client_missing",
                 "Replication target client unavailable"
             );
-            rinfos.targets.push(unavailable_object_target_info(&roi, &arn));
+            rinfos.targets.push(unavailable_object_target_info(roi, &arn));
             continue;
         };
 
         let roi_clone = roi.clone();
         let storage_clone = storage.clone();
         join_set.spawn(async move {
-            if roi.op_type == ReplicationType::Object {
+            if roi_clone.op_type == ReplicationType::Object {
                 roi_clone.replicate_object(storage_clone, tgt_client).await
             } else {
                 roi_clone.replicate_all(storage_clone, tgt_client).await
@@ -4425,7 +4427,7 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
     let writeback_mode = replication_status_writeback_mode(state_update_needed);
 
     match persist_replication_state_if_current(
-        &roi,
+        roi,
         &storage,
         &obj_lock_guard,
         ReplicationStatusWriteback {

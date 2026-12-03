@@ -434,6 +434,33 @@ struct ServerInfoResponse {
 struct StorageInfoResponse {
     info: StorageInfo,
     admin_discovery: SystemAdminDiscovery,
+    backend: StorageInfoDriveCounts,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageInfoDriveCounts {
+    online_disks: usize,
+    offline_disks: usize,
+    unknown_disks: usize,
+}
+
+impl StorageInfoResponse {
+    fn new(mut info: StorageInfo, admin_discovery: SystemAdminDiscovery) -> Self {
+        let (online, offline, unknown) = rustfs_ecstore::api::admin::get_online_offline_disks_stats(&info.disks);
+        let backend = StorageInfoDriveCounts {
+            online_disks: online.sum(),
+            offline_disks: offline.sum(),
+            unknown_disks: unknown.sum(),
+        };
+        info.backend.online_disks = online;
+        info.backend.offline_disks = offline;
+        Self {
+            info,
+            admin_discovery,
+            backend,
+        }
+    }
 }
 
 /// madmin clients (`mc admin info`, `mc admin replicate resync`) reach these
@@ -658,10 +685,7 @@ impl Operation for StorageInfoHandler {
 
         let usecase = default_admin_usecase();
         let info = usecase.execute_query_storage_info().await.map_err(S3Error::from)?;
-        let response = StorageInfoResponse {
-            info,
-            admin_discovery: system_admin_discovery(&usecase),
-        };
+        let response = StorageInfoResponse::new(info, system_admin_discovery(&usecase));
 
         let data = encode_storage_info_response(req.uri().path(), &response).map_err(|e| {
             log_system_request_failed!("query_storage_info", "serialize_storage_info_failed", e);
@@ -1888,10 +1912,7 @@ mod tests {
     #[test]
     fn storage_info_response_exposes_admin_discovery_paths() {
         let usecase = DefaultAdminUsecase::without_context();
-        let response = super::StorageInfoResponse {
-            info: StorageInfo::default(),
-            admin_discovery: system_admin_discovery(&usecase),
-        };
+        let response = super::StorageInfoResponse::new(StorageInfo::default(), system_admin_discovery(&usecase));
 
         let value = serde_json::to_value(response).expect("storage info response should serialize");
         assert_eq!(value["admin_discovery"]["runtimeCapabilities"], "/rustfs/admin/v4/runtime/capabilities");
@@ -1986,22 +2007,49 @@ mod tests {
 
     #[test]
     fn storage_info_wire_shape_depends_on_admin_prefix() {
-        let response = super::StorageInfoResponse {
-            info: StorageInfo::default(),
-            admin_discovery: system_admin_discovery(&DefaultAdminUsecase::without_context()),
+        let mut info = StorageInfo {
+            disks: [
+                ("online", "ok"),
+                ("offline", rustfs_madmin::ITEM_OFFLINE),
+                ("unreachable", rustfs_madmin::ITEM_UNKNOWN),
+            ]
+            .into_iter()
+            .map(|(endpoint, state)| rustfs_madmin::Disk {
+                endpoint: endpoint.to_string(),
+                state: state.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
         };
+        let discovery = || system_admin_discovery(&DefaultAdminUsecase::without_context());
+        let response = super::StorageInfoResponse::new(info.clone(), discovery());
 
         let body =
             super::encode_storage_info_response("/minio/admin/v3/storageinfo", &response).expect("storage info should encode");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
         assert!(value["disks"].is_array(), "madmin body must be a bare StorageInfo: {value}");
         assert!(value.get("info").is_none() && value.get("admin_discovery").is_none());
+        assert_eq!(value["backend"]["OfflineDisks"]["offline"], 1);
+        assert_eq!(value["backend"]["OfflineDisks"]["unreachable"], 0);
 
         let body =
             super::encode_storage_info_response("/rustfs/admin/v3/storageinfo", &response).expect("storage info should encode");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
         assert!(value["info"]["disks"].is_array(), "RustFS body must keep the envelope: {value}");
         assert_eq!(value["admin_discovery"]["clusterSnapshot"], "/rustfs/admin/v4/cluster/snapshot");
+        assert_eq!(value["backend"]["onlineDisks"], 1);
+        assert_eq!(value["backend"]["offlineDisks"], 1);
+        assert_eq!(value["backend"]["unknownDisks"], 1);
+
+        info.disks[1].state = info.disks[0].state.clone();
+        let healed = super::StorageInfoResponse::new(info, discovery());
+        let body = super::encode_storage_info_response("/rustfs/admin/v3/storageinfo", &healed)
+            .expect("recovered storage info should encode");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
+        assert_eq!(value["backend"]["onlineDisks"], 2);
+        assert_eq!(value["backend"]["offlineDisks"], 0);
+        assert_eq!(value["backend"]["unknownDisks"], 1);
     }
 
     #[test]

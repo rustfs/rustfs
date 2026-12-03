@@ -957,7 +957,7 @@ async fn replay_mrf_object_entry<S: ReplicationStorage>(
         Some(queue_replication_heal(&entry.bucket, oi, entry.retry_count.max(0) as u32).await)
     } else {
         let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type());
-        if replicate_object_with_outcome(roi, storage.clone())
+        if replicate_object_with_outcome(&roi, storage.clone())
             .await
             .1
             .consumes_mrf_entry()
@@ -1000,7 +1000,7 @@ async fn replay_mrf_metadata_entry<S: ReplicationStorage>(
         Some(queue_replication_metadata(&entry.bucket, oi, entry.retry_count.max(0) as u32).await)
     } else {
         let roi = admitted_mrf_replicate_object(oi, entry, ReplicationType::Metadata);
-        if replicate_object_with_outcome(roi, storage.clone())
+        if replicate_object_with_outcome(&roi, storage.clone())
             .await
             .1
             .consumes_mrf_entry()
@@ -2566,7 +2566,10 @@ async fn process_replication_operation<S: ReplicationStorage>(
         ReplicationOperation::Object(obj_info) => {
             let _backlog = ReplicationBacklogGuard::for_object(stats, obj_info.as_ref());
             let _in_flight = ReplicationInFlightGuard::new(in_flight, obj_info.as_ref());
-            replicate_object(*obj_info, storage).await;
+            let (_, disposition) = replicate_object_with_outcome(&obj_info, storage).await;
+            if !disposition.consumes_mrf_entry() {
+                queue_mrf_save_entry(mrf_save_tx, obj_info.to_mrf_entry(), "object_retry").await;
+            }
         }
         ReplicationOperation::Delete(del_info) => {
             let _backlog = ReplicationBacklogGuard::for_delete(stats, del_info.as_ref());
@@ -2574,9 +2577,15 @@ async fn process_replication_operation<S: ReplicationStorage>(
             // still held (a bulk delete keeps its key locks until the whole
             // batch commits) must not cost the replication: journal it for
             // the next MRF replay.
-            let retry_entry = del_info.to_mrf_entry();
-            if replicate_delete_attempt(*del_info, storage).await == DeleteReplicationAttempt::SourceDeferred {
-                queue_mrf_save_entry(mrf_save_tx, retry_entry, "delete_source_deferred").await;
+            let mut outcome = replicate_delete_attempt(&del_info, storage.clone()).await;
+            if outcome == DeleteReplicationAttempt::LockDeferred {
+                // Give a competing operation one chance to release the lock.
+                // A retry here cannot repeat a remote delete from this attempt.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                outcome = replicate_delete_attempt(&del_info, storage).await;
+            }
+            if matches!(outcome, DeleteReplicationAttempt::LockDeferred | DeleteReplicationAttempt::SourceDeferred) {
+                queue_mrf_save_entry(mrf_save_tx, del_info.to_mrf_entry(), "delete_source_deferred").await;
             }
         }
     }
@@ -3559,6 +3568,7 @@ mod tests {
         allow_first_read: Notify,
         read_count: AtomicUsize,
         delete_storage_calls: AtomicUsize,
+        replication_lock_failures: AtomicUsize,
         delete_error: StdMutex<EcstoreError>,
         replay_stamp: StdMutex<Option<Vec<u8>>>,
         reported_size: StdMutex<Option<i64>>,
@@ -3967,6 +3977,17 @@ mod tests {
 
         async fn new_ns_lock(&self, bucket: &str, object: &str) -> Result<Self::NamespaceLock, Self::Error> {
             self.shared.delete_storage_calls.fetch_add(1, Ordering::SeqCst);
+            if object.starts_with("/[replicate]/")
+                && self
+                    .shared
+                    .replication_lock_failures
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
+                    .is_ok()
+            {
+                return Err(EcstoreError::Lock(rustfs_lock::LockError::internal(
+                    "replication lock unavailable".to_string(),
+                )));
+            }
             let lock =
                 rustfs_lock::NamespaceLock::with_local_manager("load-resync-test".to_string(), self.shared.lock_manager.clone());
             Ok(rustfs_lock::NamespaceLockWrapper::new(
@@ -4386,6 +4407,7 @@ mod tests {
             allow_first_read: Notify::new(),
             read_count: AtomicUsize::new(0),
             delete_storage_calls: AtomicUsize::new(0),
+            replication_lock_failures: AtomicUsize::new(0),
             delete_error: StdMutex::new(EcstoreError::NotImplemented),
             replay_stamp: StdMutex::new(None),
             reported_size: StdMutex::new(None),
@@ -4542,6 +4564,13 @@ mod tests {
     ) -> Vec<MrfReplicateEntry> {
         let shared = empty_resync_shared_state();
         *shared.delete_error.lock().expect("delete error lock should not be poisoned") = writeback_error;
+        run_delete_worker_and_collect_mrf(delete, shared).await
+    }
+
+    async fn run_delete_worker_and_collect_mrf(
+        delete: DeletedObjectReplicationInfo,
+        shared: Arc<LoadResyncSharedState>,
+    ) -> Vec<MrfReplicateEntry> {
         let storage = Arc::new(LoadResyncNodeStore::new("delete-worker-journal", shared));
         let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(4);
 
@@ -4560,6 +4589,65 @@ mod tests {
             journaled.push(entry);
         }
         journaled
+    }
+
+    #[tokio::test]
+    async fn delete_worker_retries_the_replication_lock_once_before_journaling() {
+        let arn = "arn:test";
+        for (failed_locks, expect_mrf) in [(1, false), (3, true)] {
+            let shared = empty_resync_shared_state();
+            shared.replication_lock_failures.store(failed_locks, Ordering::SeqCst);
+            *shared.delete_error.lock().expect("delete error lock should not be poisoned") =
+                EcstoreError::ObjectNotFound("source".to_string(), "purged".to_string());
+            let version_id = Uuid::new_v4();
+            let delete = purged_on_target_delete(arn, version_id, VersionPurgeStatusType::Complete);
+            let journaled = run_delete_worker_and_collect_mrf(delete, shared.clone()).await;
+
+            assert_eq!(journaled.len(), usize::from(expect_mrf));
+            assert_eq!(shared.replication_lock_failures.load(Ordering::SeqCst), failed_locks.saturating_sub(2));
+            if let Some(entry) = journaled.first() {
+                assert_eq!(entry.version_id, Some(version_id));
+                assert_eq!(entry.target_arns, [arn]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn object_worker_journals_retryable_attempt_with_original_admission() {
+        let storage = Arc::new(LoadResyncNodeStore::new("object-worker-journal", empty_resync_shared_state()));
+        let (mrf_save_tx, mut mrf_save_rx) = mpsc::channel(4);
+        let version_id = Uuid::new_v4();
+        let arn = "arn:rustfs:replication:admitted-target";
+        let request = ReplicateObjectInfo {
+            bucket: "source".to_string(),
+            name: "object".to_string(),
+            version_id: Some(version_id),
+            dsc: test_replicate_decision(&[arn]),
+            op_type: ReplicationType::Metadata,
+            replication_generation: ReplicationGenerationSnapshot {
+                invalid: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        process_replication_operation(
+            ReplicationOperation::Object(Box::new(request)),
+            Arc::new(ReplicationStats::new()),
+            storage,
+            Arc::new(ReplicationInFlight::default()),
+            &mrf_save_tx,
+        )
+        .await;
+
+        let entry = mrf_save_rx
+            .try_recv()
+            .expect("retryable metadata work must be kept for MRF replay");
+        assert_eq!((entry.bucket.as_str(), entry.object.as_str()), ("source", "object"));
+        assert_eq!(entry.op, MrfOpKind::Metadata);
+        assert_eq!(entry.version_id, Some(version_id));
+        assert_eq!(entry.target_arns, [arn]);
+        assert!(mrf_save_rx.try_recv().is_err());
     }
 
     fn purged_on_target_delete(
@@ -5830,6 +5918,7 @@ mod tests {
                 allow_first_read: Notify::new(),
                 read_count: AtomicUsize::new(0),
                 delete_storage_calls: AtomicUsize::new(0),
+                replication_lock_failures: AtomicUsize::new(0),
                 delete_error: StdMutex::new(EcstoreError::NotImplemented),
                 replay_stamp: StdMutex::new(None),
                 reported_size: StdMutex::new(None),
