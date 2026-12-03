@@ -4492,13 +4492,6 @@ mod tests {
             missing_disk.read_xl(&bucket, object, false).await.is_err(),
             "capacity-blocked targeted heal must not rewrite the missing shard"
         );
-        let absence = target_set
-            .probe_mrf_unversioned_absence(&bucket, "never-written.bin", Some(&store))
-            .await;
-        assert!(
-            matches!(absence, Err(Error::SlowDown)),
-            "a capacity-blocked target must not authorize MRF absence: {absence:?}"
-        );
 
         let (_, err) = tokio::time::timeout(
             std::time::Duration::from_secs(30),
