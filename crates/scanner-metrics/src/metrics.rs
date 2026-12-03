@@ -1120,6 +1120,9 @@ pub struct Metrics {
     scanner_checkpoint: Mutex<Option<ScannerCheckpointReport>>,
     scanner_checkpoints_persisted: Mutex<BTreeMap<(usize, usize), ScannerPersistedCheckpointReport>>,
     scanner_checkpoint_save_failures: AtomicU64,
+    scanner_progress_prepare_timeouts: AtomicU64,
+    scanner_progress_writes: AtomicU64,
+    scanner_progress_write_failures: AtomicU64,
     scanner_checkpoint_used: AtomicU64,
     scanner_checkpoint_cleared: AtomicU64,
     scanner_checkpoint_ignored: AtomicU64,
@@ -1717,6 +1720,13 @@ pub struct ScannerMetricsReport {
     pub scan_checkpoint_save_failures: u64,
     #[serde(default)]
     pub scan_checkpoint_used: u64,
+    /// Initial/display progress failures do not invalidate a saved checkpoint.
+    #[serde(default)]
+    pub scan_progress_prepare_timeouts: u64,
+    #[serde(default)]
+    pub scan_progress_writes: u64,
+    #[serde(default)]
+    pub scan_progress_write_failures: u64,
     #[serde(default)]
     pub scan_checkpoint_cleared: u64,
     #[serde(default)]
@@ -2337,6 +2347,9 @@ impl Metrics {
             scanner_checkpoint: Mutex::new(None),
             scanner_checkpoints_persisted: Mutex::new(BTreeMap::new()),
             scanner_checkpoint_save_failures: AtomicU64::new(0),
+            scanner_progress_prepare_timeouts: AtomicU64::new(0),
+            scanner_progress_writes: AtomicU64::new(0),
+            scanner_progress_write_failures: AtomicU64::new(0),
             scanner_checkpoint_used: AtomicU64::new(0),
             scanner_checkpoint_cleared: AtomicU64::new(0),
             scanner_checkpoint_ignored: AtomicU64::new(0),
@@ -2703,6 +2716,18 @@ impl Metrics {
         self.update_scanner_checkpoint_event(SCANNER_CHECKPOINT_EVENT_USED);
     }
 
+    pub fn record_scanner_progress_prepare_timeout(&self) {
+        self.scanner_progress_prepare_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_scanner_progress_write(&self, success: bool) {
+        if success {
+            self.scanner_progress_writes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.scanner_progress_write_failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn record_scanner_checkpoint_cleared(&self) {
         self.scanner_checkpoint_cleared.fetch_add(1, Ordering::Relaxed);
         match self.scanner_checkpoint.lock() {
@@ -2869,6 +2894,19 @@ impl Metrics {
         if let Some(counters) = self.scanner_replication_repair_work.get(kind.index()) {
             counters.add(work);
         }
+    }
+
+    /// Record the site runtime's durable admission decision. Replaying an existing operation does not queue a new run.
+    pub fn record_site_resync_admission<E>(&self, result: &Result<bool, E>) {
+        let work = ScannerSourceWorkUpdate {
+            checked: 1,
+            queued: u64::from(matches!(result, Ok(true))),
+            skipped: u64::from(matches!(result, Ok(false))),
+            missed: u64::from(result.is_err()),
+            ..Default::default()
+        };
+        self.record_scanner_source_work(ScannerWorkSource::SiteReplication, work);
+        self.record_scanner_replication_repair_work(ScannerReplicationRepairKind::SiteActiveResync, work);
     }
 
     fn record_last_cycle_scanner_source_work(&self, source: ScannerWorkSource, work: ScannerSourceWorkUpdate) {
@@ -4109,6 +4147,9 @@ impl Metrics {
             .collect();
         m.scan_checkpoint_save_failures = self.scanner_checkpoint_save_failures.load(Ordering::Relaxed);
         m.scan_checkpoint_used = self.scanner_checkpoint_used.load(Ordering::Relaxed);
+        m.scan_progress_prepare_timeouts = self.scanner_progress_prepare_timeouts.load(Ordering::Relaxed);
+        m.scan_progress_writes = self.scanner_progress_writes.load(Ordering::Relaxed);
+        m.scan_progress_write_failures = self.scanner_progress_write_failures.load(Ordering::Relaxed);
         m.scan_checkpoint_cleared = self.scanner_checkpoint_cleared.load(Ordering::Relaxed);
         m.scan_checkpoint_ignored = self.scanner_checkpoint_ignored.load(Ordering::Relaxed);
         m.scan_checkpoint_stale = self.scanner_checkpoint_stale.load(Ordering::Relaxed);
@@ -4354,6 +4395,36 @@ mod tests {
         assert_eq!(value["collected_at"].as_str(), Some("2023-11-14T22:13:20.123456Z"));
         assert_eq!(value["current_started"].as_str(), Some("2023-11-14T22:12:20Z"));
         assert_eq!(value["cycles_completed_at"][0].as_str(), Some("2023-11-14T22:14:20.987654Z"));
+    }
+
+    #[tokio::test]
+    async fn site_resync_admission_distinguishes_new_work_replays_and_rejections() {
+        let metrics = Metrics::new();
+        for admission in [Ok(true), Ok(false), Err(())] {
+            metrics.record_site_resync_admission(&admission);
+        }
+        let report = metrics.report().await;
+        let site = report
+            .source_work
+            .iter()
+            .find(|work| work.source == "site_replication")
+            .unwrap();
+        let active = report
+            .replication_repair
+            .iter()
+            .find(|work| work.kind == "active_resync")
+            .unwrap();
+        assert_eq!((site.checked, site.queued, site.skipped, site.missed, site.executed), (3, 1, 1, 1, 0));
+        assert_eq!(
+            (active.checked, active.queued, active.skipped, active.missed, active.executed),
+            (3, 1, 1, 1, 0)
+        );
+        let bucket = report
+            .source_work
+            .iter()
+            .find(|work| work.source == "bucket_replication")
+            .unwrap();
+        assert_eq!((bucket.checked, bucket.queued), (0, 0));
     }
 
     #[tokio::test]
@@ -6312,8 +6383,23 @@ mod tests {
         assert_eq!(report.usage_publication.pending_bucket_count, None);
         let mut legacy = serde_json::to_value(report).expect("serialize scanner report");
         legacy.as_object_mut().expect("report object").remove("usage_publication");
+        for field in [
+            "scan_progress_prepare_timeouts",
+            "scan_progress_writes",
+            "scan_progress_write_failures",
+        ] {
+            legacy.as_object_mut().expect("report object").remove(field);
+        }
         let legacy: ScannerMetricsReport = serde_json::from_value(legacy).expect("decode legacy report");
         assert_eq!(legacy.usage_publication, ScannerUsagePublicationStatus::default());
+        assert_eq!(
+            (
+                legacy.scan_progress_prepare_timeouts,
+                legacy.scan_progress_writes,
+                legacy.scan_progress_write_failures
+            ),
+            (0, 0, 0)
+        );
     }
 
     #[test]

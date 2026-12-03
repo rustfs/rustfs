@@ -102,9 +102,14 @@ async fn accept_peer(listener: TcpListener) -> io::Result<TcpStream> {
     Ok(socket)
 }
 
-async fn delayed_response_peer(listener: TcpListener, ready: mpsc::Sender<()>, error_resets: Arc<AtomicUsize>) -> io::Result<()> {
+async fn delayed_response_peer(
+    listener: TcpListener,
+    ready: mpsc::Sender<()>,
+    error_resets: Arc<AtomicUsize>,
+    concurrency_limit: usize,
+) -> io::Result<()> {
     let mut socket = accept_peer(listener).await?;
-    let mut cancelled = Vec::with_capacity(INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT);
+    let mut cancelled = Vec::with_capacity(concurrency_limit);
     let mut resets = HashSet::new();
     let mut probe = None;
     loop {
@@ -118,9 +123,9 @@ async fn delayed_response_peer(listener: TcpListener, ready: mpsc::Sender<()>, e
                 let credit = u32::try_from(frame.payload.len()).expect("bounded DATA frame").to_be_bytes();
                 write_frame(&mut socket, WINDOW_UPDATE, 0, 0, &credit).await?;
             }
-            HEADERS if cancelled.len() < INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT => {
+            HEADERS if cancelled.len() < concurrency_limit => {
                 cancelled.push(frame.stream);
-                if cancelled.len() == INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT {
+                if cancelled.len() == concurrency_limit {
                     ready.send(()).await.map_err(|_| io::Error::other("test driver stopped"))?;
                 }
             }
@@ -140,7 +145,7 @@ async fn delayed_response_peer(listener: TcpListener, ready: mpsc::Sender<()>, e
             _ => {}
         }
         if let Some(stream) = probe
-            && resets.len() == INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT
+            && resets.len() == concurrency_limit
         {
             // A raw peer controls bytes already in flight at cancellation. A normal
             // server would consume RST_STREAM and suppress these delayed responses.
@@ -155,12 +160,12 @@ async fn delayed_response_peer(listener: TcpListener, ready: mpsc::Sender<()>, e
     }
 }
 
-async fn assert_cancelled_responses_are_ignored(bulk: bool) {
+async fn assert_cancelled_responses_are_ignored(bulk: bool, concurrency_limit: usize) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind isolated peer");
     let address = format!("http://{}", listener.local_addr().expect("peer address"));
     let (ready_tx, mut ready_rx) = mpsc::channel(1);
     let error_resets = Arc::new(AtomicUsize::new(0));
-    let peer = tokio::spawn(delayed_response_peer(listener, ready_tx, error_resets.clone()));
+    let peer = tokio::spawn(delayed_response_peer(listener, ready_tx, error_resets.clone(), concurrency_limit));
     let cache_key = if bulk {
         super::bulk_cache_key(&address, 0)
     } else {
@@ -173,7 +178,7 @@ async fn assert_cancelled_responses_are_ignored(bulk: bool) {
         let mut client = node_service::node_service_client::NodeServiceClient::new(channel);
         for batch in 0..BATCHES {
             let mut requests = JoinSet::new();
-            for _ in 0..INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT {
+            for _ in 0..concurrency_limit {
                 let mut pending_client = client.clone();
                 requests.spawn(async move { pending_client.read_version(node_service::ReadVersionRequest::default()).await });
             }
@@ -203,14 +208,14 @@ async fn assert_cancelled_responses_are_ignored(bulk: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_metadata_responses_keep_the_shared_channel_usable() {
-    assert_cancelled_responses_are_ignored(false).await;
+    assert_cancelled_responses_are_ignored(false, INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_metadata_responses_keep_the_bulk_channel_usable() {
     temp_env::async_with_vars(
         [(rustfs_config::ENV_INTERNODE_BULK_CONCURRENCY_LIMIT, Some("64"))],
-        assert_cancelled_responses_are_ignored(true),
+        assert_cancelled_responses_are_ignored(true, 64),
     )
     .await;
 }

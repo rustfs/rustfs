@@ -27,7 +27,7 @@ async fn settle_namespace_commits(store: &ECStore) {
 }
 
 async fn complete_candidate(store: &Arc<ECStore>, cycle: u64) -> (crate::scanner_io::ScannerCycleResult, DataUsageInfo) {
-    let (result, candidate) = candidate_with_budget(store, cycle, Some(8)).await;
+    let (result, candidate) = candidate_with_budget(store, cycle, Some(8), None).await;
     assert_eq!(result.status, ScannerCycleStatus::Complete);
     let candidate = candidate.expect("complete scanner snapshot");
     assert!(candidate.usage_snapshot_complete);
@@ -41,6 +41,7 @@ async fn candidate_with_budget(
     store: &Arc<ECStore>,
     cycle: u64,
     max_objects: Option<u64>,
+    persisted_usage_baseline: Option<Bytes>,
 ) -> (crate::scanner_io::ScannerCycleResult, Option<DataUsageInfo>) {
     settle_namespace_commits(store).await;
     let ctx = CancellationToken::new();
@@ -66,7 +67,8 @@ async fn candidate_with_budget(
             leader_epoch: PROOF_EPOCH,
             scan_mode: HealScanMode::Normal,
             scan_scope: ScannerBucketScanScope::default(),
-            persisted_usage_baseline: None,
+            persisted_usage_baseline,
+            completed_bucket_baseline: Ok(None),
             observed_usage_candidate: None,
             requires_full_scan: true,
             service_cohort: None,
@@ -301,6 +303,7 @@ async fn scoped_ack_publication_observed_candidate_reuse_requires_a_new_root_pro
             scan_mode: HealScanMode::Normal,
             scan_scope: ScannerBucketScanScope::default(),
             persisted_usage_baseline: root_before.clone().map(Bytes::from),
+            completed_bucket_baseline: Ok(None),
             observed_usage_candidate: Some(Bytes::from(observed)),
             requires_full_scan: false,
             service_cohort: None,
@@ -410,7 +413,11 @@ async fn scoped_ack_publication_stale_root_cas_keeps_dirty_after_bucket_save() {
 #[tokio::test]
 #[serial]
 async fn scoped_ack_publication_cannot_transfer_proof_between_real_scan_results() {
-    let (_directory, store) = candidate_store().await;
+    assert!(dirty_buckets_after_mismatched_root_proof().await > 0);
+}
+
+async fn dirty_buckets_after_mismatched_root_proof() -> usize {
+    let (directory, store) = candidate_store().await;
     let (first_scan, first_candidate) = complete_candidate(&store, PROOF_CYCLE).await;
     let (second_scan, second_candidate) = complete_candidate(&store, PROOF_CYCLE).await;
     assert_eq!(first_candidate.scanner_epoch, second_candidate.scanner_epoch);
@@ -434,6 +441,11 @@ async fn scoped_ack_publication_cannot_transfer_proof_between_real_scan_results(
     );
 
     crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+    drop(store);
+    let fixture_path = directory.path().to_path_buf();
+    directory.close().expect("remove mismatched root fixture");
+    assert!(!fixture_path.exists());
+    dirty.len()
 }
 
 #[tokio::test]
@@ -729,6 +741,7 @@ async fn usage_budget_post_walk_stop_publishes_exact_root_before_ack() {
             scan_mode: HealScanMode::Normal,
             scan_scope: ScannerBucketScanScope::default(),
             persisted_usage_baseline: None,
+            completed_bucket_baseline: Ok(None),
             observed_usage_candidate: None,
             requires_full_scan: true,
             service_cohort: None,
@@ -787,6 +800,7 @@ async fn usage_budget_post_walk_owner_loss_prevents_candidate_and_ack() {
             scan_mode: HealScanMode::Normal,
             scan_scope: ScannerBucketScanScope::default(),
             persisted_usage_baseline: None,
+            completed_bucket_baseline: Ok(None),
             observed_usage_candidate: None,
             requires_full_scan: true,
             service_cohort: None,
@@ -878,9 +892,7 @@ async fn usage_companion_write_failure_retains_dirty_responsibility() {
     println!("usage_cleanup: {}", serde_json::json!({"case_id": "USAGE-13", "status": "PASS"}));
 }
 
-#[tokio::test]
-#[serial]
-async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source() {
+async fn all_source_ack_publication_evidence() -> serde_json::Value {
     crate::scanner_io::clear_dirty_usage_buckets_for_tests();
     let (directory, store) = setup_scanner_cycle_store_with_pool_count(false, 2).await;
     store
@@ -906,7 +918,12 @@ async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source()
     assert_eq!(fresh.usage_snapshot_set_states.len(), 2);
     assert_eq!(fresh.buckets_usage[PROOF_BUCKET].objects_count, 2);
     assert_eq!(fresh.buckets_usage[PROOF_BUCKET].size, 10);
+    let fresh_certificate = fresh.buckets_usage[PROOF_BUCKET]
+        .usage_certification
+        .expect("fresh bucket certificate");
     let fresh_bytes = serde_json::to_vec(&fresh).expect("exact all-source root");
+    assert!(read_root(&store).await.0.is_none());
+    assert!(crate::scanner_io::dirty_usage_buckets_pending());
     let publication = publish_candidate(&store, &fresh_scan, fresh, None).await;
     assert_eq!(publication.outcome(), DataUsagePersistOutcome::Saved);
     assert_eq!(read_root(&store).await.0.as_deref(), Some(fresh_bytes.as_slice()));
@@ -916,7 +933,12 @@ async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source()
     assert!(!crate::scanner_io::dirty_usage_buckets_pending());
 
     crate::scanner_io::record_dirty_usage_bucket(PROOF_BUCKET);
-    let (_, _) = candidate_with_budget(&store, PROOF_CYCLE + 1, Some(1)).await;
+    let baseline = read_data_usage_persist_baseline(store.clone())
+        .await
+        .expect("read the published root")
+        .data
+        .expect("prior root");
+    let (_, _) = candidate_with_budget(&store, PROOF_CYCLE + 1, Some(1), Some(baseline.clone())).await;
     let cache_name = path_join_buf(&[PROOF_BUCKET, DATA_USAGE_CACHE_NAME]);
     let mut mixed_source = None;
     for (index, pool) in store.pools.iter().enumerate() {
@@ -941,7 +963,7 @@ async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source()
     }
     let mixed_source = mixed_source.expect("the count stop must retain a real source checkpoint");
     let dirty = crate::scanner_io::dirty_usage_buckets_for_tests();
-    let (scan, candidate) = candidate_with_budget(&store, PROOF_CYCLE + 2, None).await;
+    let (scan, candidate) = candidate_with_budget(&store, PROOF_CYCLE + 2, None, Some(baseline)).await;
     assert_eq!(
         scan.status,
         ScannerCycleStatus::Complete,
@@ -951,13 +973,18 @@ async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source()
     assert_eq!(candidate.usage_snapshot_set_states.len(), 2);
     assert_eq!(candidate.usage_snapshot_pending_buckets, vec![PROOF_BUCKET.to_string()]);
     assert_eq!(candidate.usage_snapshot_converged, Some(false));
-    assert_eq!(candidate.buckets_usage[PROOF_BUCKET].objects_count, 2);
-    assert!(
-        candidate.buckets_usage[PROOF_BUCKET].usage_certification.is_none(),
-        "mixed source values cannot acquire a current certificate"
+    let carried = &candidate.buckets_usage[PROOF_BUCKET];
+    assert_eq!((carried.objects_count, carried.size), (2, 10));
+    assert_eq!(carried.usage_value_state, Some(rustfs_data_usage::BucketUsageValueState::Carried));
+    assert_eq!(
+        carried.usage_certification,
+        Some(fresh_certificate),
+        "mixed sources must retain the old certificate"
     );
+    let pending_bytes = serde_json::to_vec(&candidate).expect("exact non-fresh root");
     let publication = publish_candidate(&store, &scan, candidate, None).await;
     assert_eq!(publication.outcome(), DataUsagePersistOutcome::Saved);
+    assert_eq!(read_root(&store).await.0.as_deref(), Some(pending_bytes.as_slice()));
     let (_, pending, remote) = finalize_scanner_cycle_result(scan, publication);
     assert!(pending);
     assert!(remote.is_empty());
@@ -976,6 +1003,13 @@ async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source()
     let fixture_path = directory.path().to_path_buf();
     directory.close().expect("remove all-source acknowledgement fixture");
     assert!(!fixture_path.exists());
+    evidence
+}
+
+#[tokio::test]
+#[serial]
+async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source() {
+    let evidence = all_source_ack_publication_evidence().await;
     println!(
         "usage_assertion: {}",
         serde_json::json!({
@@ -983,4 +1017,36 @@ async fn usage_durable_root_ack_requires_fresh_contributions_from_every_source()
         })
     );
     println!("usage_cleanup: {}", serde_json::json!({"case_id": "USAGE-13", "status": "PASS"}));
+}
+
+#[test]
+fn paced_peer_retry_requires_durable_scoped_entries_and_no_pending_maintenance() {
+    let entry = crate::storage_api::EcstoreScannerScopedDirtyUsageAckEntry {
+        bucket: PROOF_BUCKET.to_owned(),
+        bucket_incarnation: uuid::Uuid::from_u128(1),
+        generation: 7,
+    };
+    let scoped = |entries| ScannerDirtyUsageAcknowledgement {
+        host: "peer:9000".to_owned(),
+        instance_id: "peer-instance".to_owned(),
+        kind: ScannerDirtyUsageAcknowledgementKind::Scoped {
+            owner_id: "peer-owner".to_owned(),
+            entries,
+        },
+    };
+    let generation = ScannerDirtyUsageAcknowledgement {
+        host: "peer:9000".to_owned(),
+        instance_id: "peer-instance".to_owned(),
+        kind: ScannerDirtyUsageAcknowledgementKind::Generation(7),
+    };
+    let certified = [scoped(vec![entry])];
+    assert_eq!(
+        ScannerScopeRetry::after_durable_ack(true, false, &certified),
+        Some(ScannerScopeRetry::RetainedPeerUsage)
+    );
+    assert_eq!(ScannerScopeRetry::after_durable_ack(false, false, &certified), None);
+    assert_eq!(ScannerScopeRetry::after_durable_ack(true, true, &certified), None);
+    assert_eq!(ScannerScopeRetry::after_durable_ack(true, false, &[]), None);
+    assert_eq!(ScannerScopeRetry::after_durable_ack(true, false, &[generation]), None);
+    assert_eq!(ScannerScopeRetry::after_durable_ack(true, false, &[scoped(vec![])]), None);
 }

@@ -4444,8 +4444,7 @@ async fn test_signed_put_object_extract_preserves_sse_c() -> Result<(), Box<dyn 
 
     let bucket = "extract-sse-c";
     let archive_key = "bundle.tar";
-    let extracted_key = "nested/file.txt";
-    let expected_body = b"extract-sse-c-body".to_vec();
+    let members: [(&str, &[u8]); 2] = [("nested/file.txt", b"extract-sse-c-body"), ("second.txt", b"another member")];
     let customer_key = "01234567890123456789012345678901";
     let customer_key_b64 = base64_simd::STANDARD.encode_to_string(customer_key);
     let customer_key_md5 = sse_customer_key_md5_base64(customer_key);
@@ -4453,7 +4452,7 @@ async fn test_signed_put_object_extract_preserves_sse_c() -> Result<(), Box<dyn 
     let client = env.create_s3_client();
     client.create_bucket().bucket(bucket).send().await?;
 
-    let archive = make_tar(&[(extracted_key, expected_body.as_slice())], &[]).await;
+    let archive = make_tar(&members, &[]).await;
 
     client
         .put_object()
@@ -4473,28 +4472,30 @@ async fn test_signed_put_object_extract_preserves_sse_c() -> Result<(), Box<dyn 
         .send()
         .await?;
 
-    let extracted = client
-        .head_object()
-        .bucket(bucket)
-        .key("extract-root/nested/file.txt")
-        .sse_customer_algorithm("AES256")
-        .sse_customer_key(customer_key_b64.clone())
-        .sse_customer_key_md5(customer_key_md5.clone())
-        .send()
-        .await?;
-    assert_eq!(extracted.sse_customer_algorithm(), Some("AES256"));
+    for (key, expected) in members {
+        let object = format!("extract-root/{key}");
+        let extracted = client
+            .head_object()
+            .bucket(bucket)
+            .key(&object)
+            .sse_customer_algorithm("AES256")
+            .sse_customer_key(customer_key_b64.clone())
+            .sse_customer_key_md5(customer_key_md5.clone())
+            .send()
+            .await?;
+        assert_eq!(extracted.sse_customer_algorithm(), Some("AES256"));
 
-    let fetched = client
-        .get_object()
-        .bucket(bucket)
-        .key("extract-root/nested/file.txt")
-        .sse_customer_algorithm("AES256")
-        .sse_customer_key(customer_key_b64)
-        .sse_customer_key_md5(customer_key_md5)
-        .send()
-        .await?;
-    let actual_body = fetched.body.collect().await?.into_bytes().to_vec();
-    assert_eq!(actual_body, expected_body);
+        let fetched = client
+            .get_object()
+            .bucket(bucket)
+            .key(&object)
+            .sse_customer_algorithm("AES256")
+            .sse_customer_key(customer_key_b64.clone())
+            .sse_customer_key_md5(customer_key_md5.clone())
+            .send()
+            .await?;
+        assert_eq!(fetched.body.collect().await?.into_bytes().as_ref(), expected);
+    }
 
     Ok(())
 }

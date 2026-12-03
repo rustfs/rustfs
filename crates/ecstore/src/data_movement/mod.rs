@@ -33,6 +33,9 @@ use crate::storage_api_contracts::{
 };
 use crate::store::{DecommissionFixedReadAnchor, ECStore, SourceCleanupMutationFence};
 use bytes::Bytes;
+use rustfs_filemeta::shard_integrity::{
+    SUFFIX_INLINE_INTEGRITY, SUFFIX_SHARD_INTEGRITY, SUFFIX_UPLOAD_INTEGRITY, descriptor_from_metadata,
+};
 use rustfs_filemeta::{FileInfo, FileInfoVersions, ObjectPartInfo};
 use rustfs_rio::{EtagResolvable, HashReader, HashReaderDetector, Index, TryGetIndex};
 use rustfs_utils::http::{
@@ -369,6 +372,14 @@ fn data_movement_user_defined(object_info: &ObjectInfo) -> HashMap<String, Strin
     user_defined.remove(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM);
     user_defined.remove(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE);
     insert_data_movement_checksum(&mut user_defined, object_info);
+    rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX);
+    if let Some(logical_rev) = object_info.logical_body_revision() {
+        rustfs_utils::http::insert_str(
+            &mut user_defined,
+            crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+            logical_rev.to_string(),
+        );
+    }
     if !object_info.user_tags.is_empty() {
         user_defined.insert(AMZ_OBJECT_TAGGING.to_string(), (*object_info.user_tags).clone());
     }
@@ -995,7 +1006,59 @@ fn data_movement_publication_marker_valid(object_info: &ObjectInfo) -> bool {
     .is_ok()
 }
 
-fn is_data_movement_rewritten_metadata(object_info: &ObjectInfo, key: &str, normalize_compression_size: bool) -> bool {
+fn data_movement_logical_body_revision_marker_presence(object_info: &ObjectInfo) -> Option<bool> {
+    let mut found: Option<uuid::Uuid> = None;
+    for (key, value) in object_info.user_defined.iter() {
+        if !is_data_movement_internal_metadata(key, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX) {
+            continue;
+        }
+        let parsed = uuid::Uuid::parse_str(value.trim()).ok().filter(|id| !id.is_nil())?;
+        if found.is_some_and(|existing| existing != parsed) {
+            return None;
+        }
+        found = Some(parsed);
+    }
+    if found.is_some() && object_info.data_dir.is_none_or(|dir| dir.is_nil()) {
+        return None;
+    }
+    Some(found.is_some())
+}
+
+/// Only validated, independently encoded copies can compare without their
+/// physical proofs. Keep the raw fields in same-copy and unmarked comparisons.
+fn has_valid_migrated_shard_proofs(info: &ObjectInfo) -> bool {
+    let Ok(Some(commitments)) = descriptor_from_metadata(&info.user_defined) else {
+        return false;
+    };
+    let Some(first) = commitments.first() else { return false };
+    if usize::from(first.layout.data) != info.data_blocks
+        || usize::from(first.layout.parity) != info.parity_blocks
+        || usize::try_from(first.layout.block_size).ok() != info.ec_block_size
+        || commitments.len() != info.parts.len()
+        || rustfs_utils::http::contains_key_str(&info.user_defined, SUFFIX_UPLOAD_INTEGRITY)
+        || !commitments.iter().zip(info.parts.iter()).all(|(proof, part)| {
+            part.integrity.as_ref() == Some(proof)
+                && usize::try_from(proof.number).ok() == Some(part.number)
+                && usize::try_from(proof.size).ok() == Some(part.size)
+        })
+    {
+        return false;
+    }
+    if rustfs_utils::http::contains_key_str(&info.user_defined, SUFFIX_INLINE_INTEGRITY) {
+        return commitments.len() == 1
+            && rustfs_utils::http::get_consistent_str(&info.user_defined, SUFFIX_INLINE_INTEGRITY)
+                .and_then(|value| crate::io_support::shard_integrity::decode_inline_index(first, value))
+                .is_some();
+    }
+    !info.inlined
+}
+
+fn is_data_movement_rewritten_metadata(
+    object_info: &ObjectInfo,
+    key: &str,
+    normalize_compression_size: bool,
+    independent_shard_proofs: bool,
+) -> bool {
     [
         SUFFIX_DATA_MOVED,
         SUFFIX_DATA_MOVED_TAGS,
@@ -1006,9 +1069,14 @@ fn is_data_movement_rewritten_metadata(object_info: &ObjectInfo, key: &str, norm
         // Inline placement is local to each physical copy, like its data directory.
         rustfs_utils::http::SUFFIX_INLINE_DATA,
         crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX,
+        crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
     ]
     .iter()
     .any(|suffix| is_data_movement_internal_metadata(key, suffix))
+        || (independent_shard_proofs
+            && [SUFFIX_SHARD_INTEGRITY, SUFFIX_INLINE_INTEGRITY]
+                .iter()
+                .any(|suffix| is_data_movement_internal_metadata(key, suffix)))
         || crate::disk::multipart_source::is_publication_metadata_key(key)
         || is_data_movement_rewritten_transition_metadata(object_info, key)
         || key == rustfs_rio::RUSTFS_MULTIPART_CHECKSUM
@@ -1061,17 +1129,48 @@ pub(crate) fn is_equivalent_data_movement_metadata(
     {
         return false;
     }
+    let source_logical_rev_marker = data_movement_logical_body_revision_marker_presence(source);
+    let target_logical_rev_marker = data_movement_logical_body_revision_marker_presence(target);
+    if !is_compatible_data_movement_marker_presence(source_logical_rev_marker, target_logical_rev_marker) {
+        return false;
+    }
+    if (source_logical_rev_marker == Some(true) || target_logical_rev_marker == Some(true))
+        && source.logical_body_revision() != target.logical_body_revision()
+    {
+        return false;
+    }
+
+    let independent_shard_proofs = source.data_dir != target.data_dir
+        && source.data_dir.is_some_and(|dir| !dir.is_nil())
+        && target.data_dir.is_some_and(|dir| !dir.is_nil())
+        && (source.shard_integrity_write_mode() == crate::object_api::ShardIntegrityWriteMode::Protected
+            || target.shard_integrity_write_mode() == crate::object_api::ShardIntegrityWriteMode::Protected)
+        && is_owned_data_movement_target(target);
+    if independent_shard_proofs && !(has_valid_migrated_shard_proofs(source) && has_valid_migrated_shard_proofs(target)) {
+        return false;
+    }
 
     source
         .user_defined
         .iter()
-        .filter(|(key, _)| !is_data_movement_rewritten_metadata(source, key, normalize_compression_size))
+        .filter(|(key, _)| {
+            !is_data_movement_rewritten_metadata(source, key, normalize_compression_size, independent_shard_proofs)
+        })
         .all(|(key, value)| target.user_defined.get(key) == Some(value))
         && target
             .user_defined
             .iter()
-            .filter(|(key, _)| !is_data_movement_rewritten_metadata(target, key, normalize_compression_size))
+            .filter(|(key, _)| {
+                !is_data_movement_rewritten_metadata(target, key, normalize_compression_size, independent_shard_proofs)
+            })
             .all(|(key, value)| source.user_defined.get(key) == Some(value))
+}
+
+/// A listing can encounter either physical copy first. Migration verification
+/// itself remains directional so it still detects metadata lost on the target.
+pub(crate) fn equivalent_listed_object_versions(left: &ObjectInfo, right: &ObjectInfo) -> bool {
+    is_equivalent_data_movement_object_identity(left, right, true, true)
+        || is_equivalent_data_movement_object_identity(right, left, true, true)
 }
 
 pub(crate) fn is_equivalent_data_movement_object_identity(
@@ -1672,20 +1771,50 @@ async fn find_equivalent_multipart_target(
     if !is_equivalent_data_movement_object_identity(object_info, &target, true, compare_part_checksums) {
         return None;
     }
-    let object = encode_dir_object(object_info.name.as_str());
-    store
-        .pools
-        .get(target_pool_idx)?
-        .get_disks_by_key(object.as_str())
-        .holds_version_on_write_quorum(
-            bucket,
-            object.as_str(),
-            object_info.version_id.unwrap_or_else(uuid::Uuid::nil),
-            target.data_dir,
-        )
+    data_movement_target_has_write_quorum(store, target_pool_idx, bucket, &target)
         .await
         .ok()?
         .then_some(target_pool_idx)
+}
+
+async fn data_movement_target_has_write_quorum(
+    store: &ECStore,
+    pool_idx: usize,
+    bucket: &str,
+    target: &ObjectInfo,
+) -> Result<bool> {
+    let object = encode_dir_object(&target.name);
+    let pool = store
+        .pools
+        .get(pool_idx)
+        .ok_or_else(|| Error::other_with_context("unknown data movement target pool", format!("pool index {pool_idx}")))?;
+    pool.get_disks_by_key(&object)
+        .holds_version_on_write_quorum(bucket, &object, target.version_id.unwrap_or_else(uuid::Uuid::nil), target.data_dir)
+        .await
+}
+
+/// Inspect the exact version before admitting a target write. A retry can
+/// inherit a settled copy from this reservation or from a canceled one.
+pub(crate) async fn reconcile_existing_decommission_copy(
+    store: &ECStore,
+    target_pool_idx: usize,
+    bucket: &str,
+    source: &ObjectInfo,
+    owner: DecommissionCapacityOwner,
+) -> Result<Option<ObjectInfo>> {
+    let Some(target) = find_data_movement_target_info(store, target_pool_idx, bucket, source).await? else {
+        return Ok(None);
+    };
+    if !is_equivalent_data_movement_object_identity(source, &target, true, data_movement_part_checksum_writer_enabled()) {
+        return Ok(None);
+    }
+    if !data_movement_target_has_write_quorum(store, target_pool_idx, bucket, &target).await? {
+        return Err(Error::ErasureWriteQuorum);
+    }
+    store
+        .reconcile_decommission_capacity_for_preexisting_target(owner, target_pool_idx, &target)
+        .await?;
+    Ok(Some(target))
 }
 
 /// How a data-movement copy settled on its target pool.
@@ -1721,7 +1850,7 @@ fn resolve_data_movement_overwrite_resume_result(
 }
 
 #[cfg(test)]
-fn resolve_data_movement_overwrite_resume_result_for(
+pub(crate) fn resolve_data_movement_overwrite_resume_result_for(
     err: &Error,
     target_result: Result<Option<ObjectInfo>>,
     source: &ObjectInfo,
@@ -1747,7 +1876,7 @@ fn resolve_data_movement_overwrite_resume_copy(
     src_pool_idx: usize,
     target_pool_idx: usize,
     compare_part_checksums: bool,
-) -> Result<Option<DataMovementCopy>> {
+) -> Result<Option<(DataMovementCopy, ObjectInfo)>> {
     if scanner_backlog::is_scanner_pause_backlog(&source.bucket, &source.name)
         || !should_check_data_movement_overwrite_resume(err)
         || !should_check_data_movement_resume_target(src_pool_idx, target_pool_idx)
@@ -1763,12 +1892,12 @@ fn resolve_data_movement_overwrite_resume_copy(
         || (compare_part_checksums && is_legacy_data_movement_checksum_target(source, &target))
         || is_data_movement_upload_takeover_target(source, &target, compare_part_checksums)
     {
-        return Ok(Some(DataMovementCopy::Committed));
+        return Ok(Some((DataMovementCopy::Committed, target)));
     }
 
     Ok(
         (matches!(err, Error::PreconditionFailed) && is_superseding_unversioned_data_movement_object(source, &target))
-            .then_some(DataMovementCopy::Superseded),
+            .then_some((DataMovementCopy::Superseded, target)),
     )
 }
 
@@ -1792,17 +1921,25 @@ async fn should_treat_data_movement_overwrite_as_complete(
     }
     let (src_pool_idx, target_pool_idx) = pool_indices;
 
-    let copy = resolve_data_movement_overwrite_resume_copy(
+    let Some((copy, target)) = resolve_data_movement_overwrite_resume_copy(
         err,
         find_data_movement_target_info(store, target_pool_idx, bucket, object_info).await,
         object_info,
         src_pool_idx,
         target_pool_idx,
         compare_part_checksums,
-    )?;
-    if copy.is_some()
-        && let Some(owner) = capacity.owner
+    )?
+    else {
+        return Ok(None);
+    };
+
+    // A read-quorum match alone cannot authorize accounting or source deletion.
+    if copy == DataMovementCopy::Committed
+        && !data_movement_target_has_write_quorum(store, target_pool_idx, bucket, &target).await?
     {
+        return Err(Error::ErasureWriteQuorum);
+    }
+    if let Some(owner) = capacity.owner {
         let expected_data_bytes = capacity
             .expected_data_bytes
             .ok_or_else(|| Error::other("equivalent data-movement target cannot reconcile unknown committed data size"))?;
@@ -1810,7 +1947,7 @@ async fn should_treat_data_movement_overwrite_as_complete(
             .reconcile_decommission_capacity_after_equivalent_target(owner, target_pool_idx, expected_data_bytes)
             .await?;
     }
-    Ok(copy)
+    Ok(Some(copy))
 }
 
 fn data_movement_part_stage_error(
@@ -1890,7 +2027,10 @@ pub(crate) async fn migrate_decommission_object(
     let current = current
         .map_err(|err| data_movement_source_read_error(&bucket, &source.name, err))?
         .ok_or(Error::FileNotFound)?;
-    if !is_equivalent_data_movement_object_identity(&source, &current, true, false) {
+    if source.data_dir != current.data_dir
+        || source.inlined != current.inlined
+        || !is_equivalent_data_movement_object_identity(&source, &current, true, false)
+    {
         return Err(Error::FileNotFound);
     }
 
@@ -2015,15 +2155,10 @@ async fn migrate_object_inner(
                 .select_data_movement_pool_idx(&bucket, &object_info.name, -1, &new_multipart_opts, false)
                 .await?;
             if existing_target_pool_idx != pool_idx
-                && let Some(target) =
-                    find_data_movement_target_info(store.as_ref(), existing_target_pool_idx, &bucket, &object_info).await?
-                && is_equivalent_data_movement_object_identity(&object_info, &target, true, preserve_part_checksums)
+                && reconcile_existing_decommission_copy(store.as_ref(), existing_target_pool_idx, &bucket, &object_info, owner)
+                    .await?
+                    .is_some()
             {
-                let expected_data_bytes = capacity_expected_data_bytes
-                    .ok_or_else(|| Error::other("equivalent multipart target cannot reconcile unknown committed data size"))?;
-                store
-                    .reconcile_decommission_capacity_after_equivalent_target(owner, existing_target_pool_idx, expected_data_bytes)
-                    .await?;
                 info!(
                     "{op_label}: multipart upload restart reconciled equivalent target for {}/{}",
                     bucket.as_str(),
@@ -2478,6 +2613,65 @@ async fn migrate_object_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn protected_decommission_retry_requires_target_write_quorum() {
+        use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::storage_api_contracts::object::ObjectIO as _;
+
+        let (_dirs, store, _peer) =
+            Box::pin(crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None)).await;
+        let bucket = "protected-decommission-quorum";
+        let object = "object";
+        Box::pin(store.make_bucket(bucket, &MakeBucketOptions::default()))
+            .await
+            .expect("create bucket");
+        let incarnation = store.bucket_incarnation_id(bucket).await.expect("bucket incarnation");
+        let pool = &store.pools[1];
+        let set = pool.get_disks_by_key(object);
+        let disks = set.disk_inventory().await;
+        assert_eq!(disks.len(), 2);
+        Box::pin(pool.put_object(
+            bucket,
+            object,
+            &mut PutObjReader::from_vec(b"protected".to_vec()),
+            &ObjectOptions {
+                expected_bucket_incarnation_id: Some(incarnation),
+                shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Protected),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("commit on both target disks");
+        let version = pool
+            .get_object_info(bucket, object, &ObjectOptions::default())
+            .await
+            .expect("published version");
+        let adjudicate = || {
+            should_treat_data_movement_overwrite_as_complete(
+                &store,
+                (0, 1),
+                bucket,
+                &version,
+                &Error::PreconditionFailed,
+                true,
+                DataMovementOverwriteCapacity {
+                    owner: None,
+                    expected_data_bytes: Some(9),
+                },
+            )
+        };
+        set.disks.write().await[1] = None;
+        assert!(
+            find_data_movement_target_info(&store, 1, bucket, &version)
+                .await
+                .expect("read quorum")
+                .is_some()
+        );
+        assert_eq!(adjudicate().await, Err(Error::ErasureWriteQuorum));
+        set.disks.write().await[1] = disks[1].clone();
+        assert_eq!(adjudicate().await, Ok(Some(DataMovementCopy::Committed)));
+    }
 
     #[test]
     fn data_movement_retains_source_shard_integrity_mode() {
@@ -3827,7 +4021,8 @@ mod tests {
                 1,
                 false,
             )
-            .expect("actual equivalent target resolves the failed create-only condition"),
+            .expect("actual equivalent target resolves the failed create-only condition")
+            .map(|(copy, _)| copy),
             Some(DataMovementCopy::Committed)
         );
         for set in [&source_set, &target_set] {
@@ -4996,6 +5191,7 @@ mod tests {
         let classify = |err: &Error, target: &ObjectInfo, source: &ObjectInfo| {
             resolve_data_movement_overwrite_resume_copy(err, Ok(Some(target.clone())), source, 0, 1, true)
                 .expect("the target should be evaluated")
+                .map(|(copy, _)| copy)
         };
         let overwrite = Error::DataMovementOverwriteErr("bucket".to_string(), "object".to_string(), "version".to_string());
         let mut source = overwrite_equivalence_source();
@@ -5222,5 +5418,76 @@ mod tests {
             .expect("non-overwrite errors should not query target equivalence");
 
         assert!(!result);
+    }
+
+    #[test]
+    fn test_data_movement_preserves_logical_body_revision_across_hops_and_passes_equivalence() {
+        let d1 = Uuid::from_u128(0x1111);
+        let d2 = Uuid::from_u128(0x2222);
+        let d3 = Uuid::from_u128(0x3333);
+        let source = ObjectInfo {
+            bucket: "vec-bucket".to_string(),
+            name: "manifest.json".to_string(),
+            size: 64,
+            actual_size: 64,
+            etag: Some("etag-1".to_string()),
+            mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+            data_dir: Some(d1),
+            ..Default::default()
+        };
+        assert_eq!(source.logical_body_revision(), Some(d1));
+
+        let hop1 = ObjectInfo {
+            data_dir: Some(d2),
+            user_defined: Arc::new(data_movement_user_defined(&source)),
+            ..source.clone()
+        };
+        assert_eq!(hop1.logical_body_revision(), Some(d1));
+        assert!(is_equivalent_data_movement_object(&source, &hop1));
+
+        let hop2 = ObjectInfo {
+            data_dir: Some(d3),
+            user_defined: Arc::new(data_movement_user_defined(&hop1)),
+            ..hop1.clone()
+        };
+        assert_eq!(hop2.logical_body_revision(), Some(d1));
+        assert!(is_equivalent_data_movement_object(&hop1, &hop2));
+        assert!(is_equivalent_data_movement_object(&source, &hop2));
+
+        // Dropping the marker after the object has already been migrated must fail equivalence.
+        let dropped_marker = ObjectInfo {
+            data_dir: Some(d3),
+            user_defined: Arc::new(HashMap::new()),
+            ..hop1.clone()
+        };
+        assert!(!is_equivalent_data_movement_object(&hop1, &dropped_marker));
+
+        // Mismatched or malformed logical body revision markers must fail equivalence.
+        let mut wrong_meta = data_movement_user_defined(&source);
+        rustfs_utils::http::metadata_compat::remove_str(&mut wrong_meta, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX);
+        rustfs_utils::http::insert_str(
+            &mut wrong_meta,
+            crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+            Uuid::from_u128(0x9999).to_string(),
+        );
+        let wrong_rev = ObjectInfo {
+            data_dir: Some(d2),
+            user_defined: Arc::new(wrong_meta),
+            ..source.clone()
+        };
+        assert!(!is_equivalent_data_movement_object(&source, &wrong_rev));
+
+        let mut malformed_meta = HashMap::new();
+        rustfs_utils::http::insert_str(
+            &mut malformed_meta,
+            crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+            "not-a-valid-uuid".to_string(),
+        );
+        let malformed = ObjectInfo {
+            data_dir: Some(d2),
+            user_defined: Arc::new(malformed_meta),
+            ..source.clone()
+        };
+        assert!(!is_equivalent_data_movement_object(&source, &malformed));
     }
 }

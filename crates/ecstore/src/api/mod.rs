@@ -28,7 +28,9 @@ pub mod diagnostic {
 }
 
 pub mod admin {
-    pub use crate::diagnostics::admin_server_info::{get_local_server_property, get_server_info, get_server_info_with_inventory};
+    pub use crate::diagnostics::admin_server_info::{
+        get_local_server_property, get_online_offline_disks_stats, get_server_info, get_server_info_with_inventory,
+    };
 }
 
 pub mod bitrot {
@@ -192,8 +194,8 @@ pub mod bucket {
             BUCKET_REPLICATION_CONFIG, BUCKET_REQUEST_PAYMENT_CONFIG, BUCKET_SSECONFIG, BUCKET_TABLE_CATALOG_META_PREFIX,
             BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX, BUCKET_TABLE_CONFIG, BUCKET_TABLE_RESERVED_PREFIX, BUCKET_TAGGING_CONFIG,
             BUCKET_TARGETS_FILE, BUCKET_VECTOR_STORAGE_PREFIX, BUCKET_VERSIONING_CONFIG, BUCKET_WEBSITE_CONFIG, BucketMetadata,
-            ConfigState, OBJECT_LOCK_CONFIG, UnreadableBucketConfig, is_unreadable_config_error, load_bucket_metadata,
-            table_catalog_path_hash, unreadable_config_refusal,
+            ConfigState, OBJECT_LOCK_CONFIG, UnreadableBucketConfig, is_unreadable_config_error, is_vector_pagination_session,
+            load_bucket_metadata, table_catalog_path_hash, unreadable_config_refusal,
         };
         pub use crate::bucket::metadata::{
             BUCKET_DURABILITY_CONFIG, BUCKET_ETAG_CONFIG, BUCKET_ON_DEMAND_MIGRATION_CONFIG, MAX_SWIFT_METADATA_COUNT,
@@ -453,8 +455,9 @@ pub mod data_usage {
     };
     #[cfg(feature = "test-util")]
     pub use crate::data_usage::seed_bucket_usage_memory_for_test;
+    pub use crate::data_usage::{AdminUsageSnapshot, load_admin_usage_snapshot};
     pub use crate::data_usage::{
-        BucketUsagePendingReason, BucketUsageStatus, BucketUsageUnavailableReason, DATA_USAGE_CACHE_NAME,
+        BucketUsagePendingReason, BucketUsageStatus, BucketUsageUnavailableReason, DATA_USAGE_CACHE_NAME, PutUsageReceipt,
         apply_bucket_usage_memory_overlay, compute_bucket_usage, init_compression_total_memory_from_backend,
         invalidate_admin_data_usage_snapshot_cache, invalidate_data_usage_snapshot_cache, live_bucket_usage_computations,
         load_admin_data_usage_from_backend_cached, load_admin_data_usage_with_memory_overlay,

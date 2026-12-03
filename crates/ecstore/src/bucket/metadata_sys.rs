@@ -31,6 +31,7 @@ use crate::storage_api_contracts::heal::HealOperations as _;
 use crate::storage_api_contracts::namespace::NamespaceLocking as _;
 use crate::store::{ECStore, await_bucket_namespace_operation};
 use futures::future::join_all;
+use futures::{StreamExt, stream::FuturesUnordered};
 use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration as CORSConfiguration, PersistedTagging as Tagging};
 use rustfs_gateway_types::persistence::{
     PersistedAccelerateConfiguration as AccelerateConfiguration,
@@ -51,7 +52,7 @@ use std::{
 };
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, RwLock};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 use uuid::Uuid;
@@ -351,6 +352,7 @@ pub async fn remove_bucket_metadata_if_absent(api: Arc<ECStore>, bucket: &str) -
         return Ok(false);
     }
     await_bucket_namespace_operation(Some(&namespace_guard), bucket, "peer bucket metadata removal", async {
+        api.ctx.bucket_validation_caches.invalidate(bucket);
         Ok(sys.remove(bucket).await)
     })
     .await
@@ -4232,6 +4234,70 @@ impl BucketMetadataSys {
         }
     }
 
+    /// Read configured quota limits for observability, in input order.
+    ///
+    /// An unavailable or unset limit is reported as zero. Cache misses use the
+    /// regular metadata lookup, including its namespace and publication fences.
+    /// Returns `None` after the observation's deadline. Already admitted reads
+    /// finish their metadata publication before the result is discarded.
+    pub async fn quota_limits_for_metrics<'a>(
+        &self,
+        mut buckets: impl ExactSizeIterator<Item = &'a str> + Send,
+        deadline: Option<Instant>,
+    ) -> Option<Vec<u64>> {
+        const CACHE_BATCH_SIZE: usize = 256;
+        const MAX_COLD_READS: usize = 4;
+
+        let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        if expired() {
+            return None;
+        }
+        let mut limits = Vec::with_capacity(buckets.len());
+        let mut missing = Vec::new();
+        while buckets.len() != 0 {
+            // Read only the quota field under the map lock. Release it between
+            // batches and before acquiring any lazy-load or namespace locks.
+            let cached = self.metadata_map.read().await;
+            if expired() {
+                return None;
+            }
+            for bucket in buckets.by_ref().take(CACHE_BATCH_SIZE) {
+                let limit = match cached.get(bucket) {
+                    Some(metadata) => metadata
+                        .quota_config
+                        .as_ref()
+                        .and_then(BucketQuota::get_quota_limit)
+                        .unwrap_or(0),
+                    None => {
+                        missing.push((limits.len(), bucket));
+                        0
+                    }
+                };
+                limits.push(limit);
+            }
+        }
+
+        let mut missing = missing.into_iter();
+        let mut reads = FuturesUnordered::new();
+        loop {
+            for (index, bucket) in missing.by_ref().take_while(|_| !expired()).take(MAX_COLD_READS - reads.len()) {
+                reads.push(async move {
+                    let limit = self
+                        .get_quota_config(bucket)
+                        .await
+                        .ok()
+                        .and_then(|(quota, _)| quota.get_quota_limit());
+                    (index, limit.unwrap_or(0))
+                });
+            }
+            let Some((index, limit)) = reads.next().await else {
+                break;
+            };
+            limits[index] = limit;
+        }
+        (!expired()).then_some(limits)
+    }
+
     async fn cached_quota_config_and_incarnation(&self, bucket: &str) -> Result<Option<CachedQuotaMetadataSnapshot>> {
         let metadata = {
             let metadata_map = self.metadata_map.read().await;
@@ -6613,6 +6679,92 @@ mod tests {
             replacement_incarnation,
             "peer reload must converge the complete cached metadata snapshot"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn metrics_quota_batch_reads_cache_and_falls_back_to_persisted_limits() {
+        use std::sync::atomic::Ordering;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let cold = "metrics-quota-cold";
+        store
+            .make_bucket(cold, &MakeBucketOptions::default())
+            .await
+            .expect("create cold quota fixture");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(cold)
+            .await
+            .expect("read cold bucket incarnation");
+        store
+            .update_bucket_metadata_config_for_incarnation_validated(
+                cold,
+                "quota.json",
+                br#"{"quota":4096}"#.to_vec(),
+                incarnation,
+                || Ok(()),
+            )
+            .await
+            .expect("persist cold quota fixture");
+
+        let sys = BucketMetadataSys::new(store.clone());
+        let warm = "metrics-quota-warm";
+        let mut cached = BucketMetadata::new(warm);
+        cached.quota_config = Some(BucketQuota::new(Some(2048)));
+        let invalid = "metrics-quota-invalid";
+        let mut malformed = BucketMetadata::new(invalid);
+        malformed.quota_config_json = b"{not-json".to_vec();
+        sys.metadata_map.write().await.extend([
+            (warm.to_string(), Arc::new(cached)),
+            (invalid.to_string(), Arc::new(malformed)),
+        ]);
+
+        let buckets = [cold, warm, invalid, warm];
+        assert_eq!(
+            sys.quota_limits_for_metrics(buckets.into_iter(), None).await,
+            Some(vec![4096, 2048, 0, 2048])
+        );
+        assert_eq!(sys.lazy_disk_loads.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            sys.quota_limits_for_metrics(buckets.into_iter(), None).await,
+            Some(vec![4096, 2048, 0, 2048])
+        );
+        assert_eq!(
+            sys.quota_limits_for_metrics(std::iter::repeat_n(warm, 257), None).await,
+            Some(vec![2048; 257]),
+        );
+        assert_eq!(sys.lazy_disk_loads.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn expired_metrics_quota_batch_drains_admitted_reads_without_starting_more() {
+        use std::sync::atomic::Ordering;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let sys = BucketMetadataSys::new(store.clone());
+        let names = ["expired-q1", "expired-q2", "expired-q3", "expired-q4", "expired-q5"];
+        let mut guards = Vec::new();
+        for name in &names[..4] {
+            guards.push(sys.lazy_load_lock(name).lock_owned().await);
+        }
+
+        tokio::time::pause();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut batch = std::pin::pin!(sys.quota_limits_for_metrics(names.into_iter(), Some(deadline)));
+        assert!(futures::poll!(&mut batch).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        // The deadline alone cannot cancel a read holding or awaiting a metadata lock.
+        assert!(futures::poll!(&mut batch).is_pending());
+        assert_eq!(sys.lazy_disk_loads.load(Ordering::Relaxed), 0);
+        drop(guards);
+        tokio::time::resume();
+
+        assert_eq!(batch.await, None);
+        assert_eq!(sys.lazy_disk_loads.load(Ordering::Relaxed), 4);
+        assert_eq!(sys.quota_limits_for_metrics([names[4]].into_iter(), Some(deadline)).await, None,);
+        assert_eq!(sys.lazy_disk_loads.load(Ordering::Relaxed), 4);
     }
 
     #[tokio::test]

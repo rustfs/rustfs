@@ -404,16 +404,17 @@ fn scanner_heal_source(scan_mode: HealScanMode) -> ScannerWorkSource {
 fn record_scanner_heal_admission(metrics: &Metrics, scan_mode: HealScanMode, admission: Result<HealAdmissionResult, ()>) -> bool {
     let (work, admitted) = match admission {
         Ok(HealAdmissionResult::Accepted) => (ScannerSourceWorkUpdate::queued(1), true),
-        Ok(HealAdmissionResult::Merged) => (
+        // Duplicate work and remembered terminal outcomes intentionally skip this request.
+        Ok(result @ (HealAdmissionResult::Merged | HealAdmissionResult::Dropped(HealAdmissionDropReason::PolicyDropped))) => (
             ScannerSourceWorkUpdate {
                 skipped: 1,
                 ..Default::default()
             },
-            true,
+            result.is_admitted(),
         ),
         Ok(HealAdmissionResult::Full | HealAdmissionResult::Dropped(_)) | Err(_) => (ScannerSourceWorkUpdate::missed(1), false),
     };
-    metrics.record_scanner_source_work(scanner_heal_source(scan_mode), work);
+    metrics.record_scanner_source_work(scanner_heal_source(scan_mode), ScannerSourceWorkUpdate { checked: 1, ..work });
     admitted
 }
 
@@ -3250,7 +3251,10 @@ pub(crate) async fn scan_data_folder_scoped(
     cache.info.tier_registry_generation = Some(tier_registry.generation);
 
     let resume_frontier = cache.validated_scan_frontier().map(clone_cache_value);
-    if resume_frontier.is_some() {
+    // `scan_checkpoint_used` means a durable position was adopted, not that a
+    // receipt proved the whole prefix. Directory work and cursor-only resumes
+    // still continue this bucket, so they must be visible to operators.
+    if resume_frontier.is_some() || cache.has_validated_directory_position() {
         global_metrics().record_scanner_checkpoint_used();
     }
     let bucket_name = clone_cache_value(&cache.info.name);

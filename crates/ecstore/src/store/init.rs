@@ -789,6 +789,7 @@ impl ECStore {
             // this point) and later reads share one cell.
             ctx: instance_ctx.clone(),
             bucket_fence_registry: std::sync::Arc::default(),
+            bucket_validation: Default::default(),
         });
 
         // Only set it when this instance's deployment ID is not yet configured
@@ -6135,6 +6136,351 @@ mod tests {
     }
 
     #[cfg(feature = "test-util")]
+    async fn stage_multipart_on_first_pool(
+        store: &crate::store::ECStore,
+        bucket: &str,
+        key: &str,
+        bytes: &[u8],
+        opts: &ObjectOptions,
+    ) -> (String, Vec<crate::storage_api_contracts::multipart::CompletePart>) {
+        use crate::storage_api_contracts::multipart::CompletePart;
+
+        let pool = &store.pools[0];
+        let upload = pool
+            .new_multipart_upload(bucket, key, opts)
+            .await
+            .expect("stage upload in pool 0");
+        let part = pool
+            .put_object_part(bucket, key, &upload.upload_id, 1, &mut PutObjReader::from_vec(bytes.to_vec()), opts)
+            .await
+            .expect("stage the part");
+        (
+            upload.upload_id,
+            vec![CompletePart {
+                part_num: part.part_num,
+                etag: part.etag,
+                ..Default::default()
+            }],
+        )
+    }
+
+    #[cfg(feature = "test-util")]
+    async fn seed_multipart_predecessors(
+        store: &crate::store::ECStore,
+        bucket: &str,
+        key: &str,
+        named_predecessor: bool,
+    ) -> (ObjectInfo, ObjectInfo) {
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                crate::bucket::metadata::OBJECT_LOCK_CONFIG,
+                b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>".to_vec(),
+            )
+            .await
+            .expect("enable Object Lock");
+        let peer = &store.pools[1];
+        let old = peer
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(vec![1; 20]),
+                &ObjectOptions {
+                    versioned: named_predecessor,
+                    user_defined: HashMap::from([(
+                        rustfs_filemeta::metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(),
+                        "ON".to_owned(),
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write protected predecessor in pool 1");
+        let head = peer
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(vec![2; 10]),
+                &ObjectOptions {
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write a newer unprotected version in pool 1");
+        (old, head)
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(storage_class_env)]
+    async fn unconditional_multipart_checks_the_historical_null_for_object_lock_and_quota() {
+        let dirs = tempfile::tempdir().expect("store directory");
+        let (_ctx, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(dirs.path(), "mpu-null-predecessor", &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("mpu-null-{}", Uuid::new_v4().simple());
+        let key = "object";
+        let (old, head) = seed_multipart_predecessors(&store, &bucket, key, false).await;
+        let mut opts = ObjectOptions {
+            version_suspended: true,
+            ..Default::default()
+        };
+        assert!(opts.set_quota_admission(30, 30));
+        let (upload, parts) = stage_multipart_on_first_pool(&store, &bucket, key, &[3; 20], &opts).await;
+        let denied = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &upload, parts.clone(), &opts)
+            .await
+            .expect_err("the historical null is under legal hold in pool 1");
+        assert!(matches!(denied, StorageError::PrefixAccessDenied(_, _)));
+        let null = ObjectOptions {
+            version_id: Some(Uuid::nil().to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            store.pools[1]
+                .get_object_info(&bucket, key, &null)
+                .await
+                .expect("preserved null")
+                .etag,
+            old.etag
+        );
+        assert_eq!(
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("unchanged head")
+                .version_id,
+            head.version_id
+        );
+        store.pools[1]
+            .get_disks_by_key(key)
+            .put_object_metadata(
+                &bucket,
+                key,
+                &ObjectOptions {
+                    eval_metadata: Some(HashMap::from([(
+                        rustfs_filemeta::metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(),
+                        "OFF".to_owned(),
+                    )])),
+                    ..null
+                },
+            )
+            .await
+            .expect("release the legal hold on the historical null");
+        let completed = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &upload, parts, &opts)
+            .await
+            .expect("retry the same upload and replace 20 bytes in a full bucket");
+        assert!(completed.version_id.is_none_or(|id| id.is_nil()));
+        assert_ne!(completed.etag, old.etag);
+        assert!(completed.mod_time > head.mod_time);
+        assert_eq!(completed.put_usage.expect("replacement usage").replaced_size(), 20);
+        assert_eq!(
+            store.pools[1]
+                .get_object_info(
+                    &bucket,
+                    key,
+                    &ObjectOptions {
+                        version_id: Some(head.version_id.expect("named head").to_string()),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .expect("preserved named version")
+                .etag,
+            head.etag
+        );
+        shutdown.cancel();
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(storage_class_env)]
+    async fn multipart_reads_remote_history_only_for_an_explicit_named_replacement() {
+        use crate::disk::lifecycle_test_io::Observer;
+        use crate::storage_api_contracts::object::HTTPPreconditions;
+
+        let dirs = tempfile::tempdir().expect("store directory");
+        let (_ctx, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(dirs.path(), "mpu-named-predecessor", &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("mpu-named-{}", Uuid::new_v4().simple());
+        let key = "object";
+        let (old, head) = seed_multipart_predecessors(&store, &bucket, key, true).await;
+        let old_id = old.version_id.expect("named predecessor");
+        let opts = ObjectOptions {
+            versioned: true,
+            ..Default::default()
+        };
+        let (explicit, explicit_parts) = stage_multipart_on_first_pool(
+            &store,
+            &bucket,
+            key,
+            b"replace the retained version",
+            &ObjectOptions {
+                version_id: Some(old_id.to_string()),
+                ..opts.clone()
+            },
+        )
+        .await;
+        let (fresh, fresh_parts) = stage_multipart_on_first_pool(&store, &bucket, key, b"new version", &opts).await;
+        let reads = Observer::new(&bucket);
+        let condition = ObjectOptions {
+            http_preconditions: Some(HTTPPreconditions {
+                if_match: Some(head.etag.expect("current ETag")),
+                ..Default::default()
+            }),
+            ..opts.clone()
+        };
+        let completed = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &fresh, fresh_parts, &condition)
+            .await
+            .expect("publish a fresh named version beside a retained historical version");
+        let id = completed.version_id.expect("fresh UUID");
+        assert_ne!(id, old_id);
+        assert_ne!(Some(id), head.version_id);
+        assert_eq!(completed.put_usage.expect("usage for fresh version").replaced_size(), 0);
+        assert!(
+            reads.snapshot().reads.iter().all(|name| name != key),
+            "a live head proves a fresh version appends without reading the complete history"
+        );
+        let denied = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &explicit, explicit_parts, &opts)
+            .await
+            .expect_err("the version requested at initiation remains protected");
+        assert!(matches!(denied, StorageError::PrefixAccessDenied(_, _)));
+        assert!(
+            reads.snapshot().reads.iter().any(|name| name == key),
+            "an explicit historical replacement must be located before publication"
+        );
+        assert_eq!(
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("preserved fresh head")
+                .version_id,
+            Some(id)
+        );
+        shutdown.cancel();
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(storage_class_env)]
+    async fn conditional_multipart_matches_the_current_pool_and_rechecks_concurrent_writes() {
+        use crate::set_disk::{MultipartCommitBarrier, MultipartCommitPause};
+        use crate::storage_api_contracts::object::HTTPPreconditions;
+
+        let if_match = |info: &ObjectInfo| ObjectOptions {
+            http_preconditions: Some(HTTPPreconditions {
+                if_match: Some(info.etag.clone().expect("object ETag")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let dirs = tempfile::tempdir().expect("store directory");
+        let (_ctx, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(dirs.path(), "conditional-mpu-writes", &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("conditional-mpu-{}", uuid::Uuid::new_v4().simple());
+        let key = "object";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let write_peer = async |body: &[u8], mod_time| {
+            store.pools[1]
+                .put_object(
+                    &bucket,
+                    key,
+                    &mut PutObjReader::from_vec(body.to_vec()),
+                    &ObjectOptions {
+                        mod_time: Some(mod_time),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("write on the other pool")
+        };
+        let future_time = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let existing = write_peer(b"old", future_time).await;
+        let (upload, parts) =
+            stage_multipart_on_first_pool(&store, &bucket, key, b"first completion", &ObjectOptions::default()).await;
+        let first = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &upload, parts, &if_match(&existing))
+            .await
+            .expect("match the object in pool 1 and publish the upload in pool 0");
+        assert!(first.mod_time > existing.mod_time);
+        assert_eq!(
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("current completion")
+                .etag,
+            first.etag
+        );
+
+        let (upload, parts) =
+            stage_multipart_on_first_pool(&store, &bucket, key, b"retryable completion", &ObjectOptions::default()).await;
+        let paused = MultipartCommitBarrier::install(&bucket, key, MultipartCommitPause::BeforeConditionalNamespace);
+        let complete = tokio::spawn({
+            let (store, bucket, upload, parts, condition) =
+                (store.clone(), bucket.clone(), upload.clone(), parts.clone(), if_match(&first));
+            async move {
+                store
+                    .complete_multipart_upload(&bucket, key, &upload, parts, &condition)
+                    .await
+            }
+        });
+        paused.wait_until_paused().await;
+        let winner = write_peer(b"concurrent write", future_time + time::Duration::seconds(1)).await;
+        drop(paused);
+        assert_eq!(
+            complete
+                .await
+                .expect("completion task")
+                .expect_err("the concurrent write changed the current ETag"),
+            StorageError::PreconditionFailed
+        );
+        assert_eq!(
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("concurrent winner")
+                .etag,
+            winner.etag
+        );
+        let retry = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &upload, parts.clone(), &if_match(&winner))
+            .await
+            .expect("retry the same staged upload with the current ETag");
+        assert!(retry.mod_time > winner.mod_time);
+        let replay = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &upload, parts, &if_match(&retry))
+            .await
+            .expect("a matching condition may replay the published upload");
+        assert!(replay.multipart_completion_replayed);
+        assert_eq!(replay.data_dir, retry.data_dir);
+        assert!(replay.put_usage.is_none());
+        shutdown.cancel();
+    }
+
+    #[cfg(feature = "test-util")]
     #[tokio::test]
     #[serial_test::serial(storage_class_env)]
     async fn conditional_multipart_must_not_commit_against_an_older_readable_pool() {
@@ -8018,10 +8364,20 @@ mod tests {
     #[test]
     #[serial_test::serial(storage_class_env)]
     fn decommission_listing_accepts_committed_inline_layout_change() {
+        verify_decommission_inline_layout_change(crate::object_api::ShardIntegrityWriteMode::Legacy);
+    }
+
+    #[test]
+    #[serial_test::serial(storage_class_env)]
+    fn protected_decommission_reads_and_lists_committed_inline_layout_change() {
+        verify_decommission_inline_layout_change(crate::object_api::ShardIntegrityWriteMode::Protected);
+    }
+
+    fn verify_decommission_inline_layout_change(mode: crate::object_api::ShardIntegrityWriteMode) {
         // Keep the native migration scenario off the small debug test stack.
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
-            .spawn(|| {
+            .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .worker_threads(2)
@@ -8067,7 +8423,10 @@ mod tests {
                         bucket,
                         object,
                         &mut PutObjReader::from_vec(payload.clone()),
-                        &ObjectOptions::default(),
+                        &ObjectOptions {
+                            shard_integrity_write_mode: Some(mode),
+                            ..Default::default()
+                        },
                     ))
                     .await
                     .expect("write external source");
@@ -8115,6 +8474,7 @@ mod tests {
                         .await
                         .expect("both physical copies must remain readable");
                         assert_eq!(reader.object_info.inlined, pool_index == 0);
+                        assert_eq!(reader.object_info.shard_integrity_write_mode(), mode);
                         assert_eq!(reader.object_info.etag, source.etag);
                         assert_eq!(reader.object_info.mod_time, source.mod_time);
                         let mut actual = Vec::new();
@@ -8125,6 +8485,19 @@ mod tests {
                             .expect("read complete object body");
                         assert_eq!(actual, payload);
                     }
+
+                    let mut reader =
+                        Box::pin(store.get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default()))
+                            .await
+                            .expect("cross-pool GET must select the committed active copy");
+                    let mut body = Vec::new();
+                    reader
+                        .stream
+                        .read_to_end(&mut body)
+                        .await
+                        .expect("verify the selected copy's shards");
+                    assert_eq!(body, payload);
+                    drop(reader);
 
                     Box::pin(store.pools[0].put_object(
                         bucket,
@@ -21830,6 +22203,66 @@ mod tests {
                 "disk {disk} must hold neither metadata, rollback backup nor data of the deleted object: {object_dir:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(storage_class_env)]
+    async fn bulk_delete_releases_completed_keys_while_an_unrelated_disk_transaction_waits() {
+        let temp = tempfile::tempdir().expect("temporary store");
+        let root = temp.path().canonicalize().expect("canonical disk root");
+        let (_ctx, store, _shutdown) =
+            without_storage_class_env(build_isolated_test_store(&root, "batch-key-lifetime", &[1])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("batch-lock-{}", uuid::Uuid::new_v4());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        for key in ["a-done", "z-held"] {
+            let mut body = PutObjReader::from_vec(b"before delete".to_vec());
+            store
+                .put_object(&bucket, key, &mut body, &ObjectOptions::default())
+                .await
+                .expect("seed object");
+        }
+        let disk = root.join("pool0/set0/disk0").join(&bucket);
+        let held_path = disk.join("z-held");
+        let done_meta = disk.join("a-done/xl.meta");
+        assert!(done_meta.is_file() && held_path.join("xl.meta").is_file());
+        let held = crate::disk::os::acquire_metadata_mutation_lease(&held_path, None).await;
+        let keys: Vec<_> = std::iter::once("a-done".to_owned())
+            .chain((0..32).map(|i| format!("middle-{i:02}")))
+            .chain(std::iter::once("z-held".to_owned()))
+            .collect();
+        let objects = keys
+            .iter()
+            .map(|name| crate::storage_api_contracts::object::ObjectToDelete {
+                object_name: name.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let service = Arc::clone(&store);
+        let name = bucket.clone();
+        let deletion = tokio::spawn(async move { service.delete_objects(&name, objects, ObjectOptions::default()).await });
+        let completed_key = tokio::time::timeout(Duration::from_secs(12), async {
+            while tokio::fs::try_exists(&done_meta).await.expect("observe completed key") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let lock = store.handle_new_ns_lock(&bucket, "a-done").await.expect("completed key lock");
+            lock.get_write_lock_quiet(Duration::from_secs(30))
+                .await
+                .expect("reuse completed key");
+        })
+        .await;
+        assert!(held_path.join("xl.meta").is_file(), "the held object must stay intact");
+        drop(held);
+        let (deleted, errors) = deletion.await.expect("join bulk delete");
+        assert!(errors.iter().all(Option::is_none), "{errors:?}");
+        assert_eq!(
+            deleted.iter().map(|v| &v.object_name).collect::<Vec<_>>(),
+            keys.iter().collect::<Vec<_>>()
+        );
+        assert!(completed_key.is_ok(), "a stalled disk transaction kept an unrelated completed key locked");
     }
 
     // #6898: a DeleteObjects request dropped between the per-disk commit and the

@@ -142,7 +142,7 @@ const DECOMMISSION_ENTRY_CONCURRENCY_DEFAULT_CAP: usize = 8;
 const DECOMMISSION_ENTRY_CONCURRENCY_HARD_CAP: usize = 64;
 const DECOMMISSION_ENTRY_WORKERS_PER_SET: usize = 2;
 const DECOMMISSION_CAPACITY_SNAPSHOT_CONCURRENCY: usize = 4;
-const DECOMMISSION_META_PREFIXES: [&str; 3] = [CONFIG_PREFIX, BUCKET_META_PREFIX, ILM_META_PREFIX];
+const DECOMMISSION_META_PREFIXES: [&str; 5] = [CONFIG_PREFIX, BUCKET_META_PREFIX, ILM_META_PREFIX, "s3tables", "s3vectors"];
 const DECOMMISSION_CAPACITY_LEGACY_MODEL_VERSION: u16 = 1;
 const DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION: u16 = 2;
 #[cfg(test)]
@@ -13686,17 +13686,6 @@ impl ECStore {
         target_pool_indices: &[usize],
         admission: DecommissionCapacityAdmission,
     ) -> Result<rustfs_lock::NamespaceLockGuard> {
-        Ok(self
-            .acquire_external_decommission_capacity_fence_with_active_source(target_pool_indices, admission)
-            .await?
-            .0)
-    }
-
-    pub(crate) async fn acquire_external_decommission_capacity_fence_with_active_source(
-        &self,
-        target_pool_indices: &[usize],
-        admission: DecommissionCapacityAdmission,
-    ) -> Result<(rustfs_lock::NamespaceLockGuard, bool)> {
         let save_guard = self.pool_meta_save_gate.read().await;
         let (pool_meta_guard, snapshot) = self
             .acquire_pool_meta_read_guard(&save_guard, "target capacity admission failed")
@@ -13717,9 +13706,7 @@ impl ECStore {
         for target_pool_index in target_pool_indices.iter().copied() {
             ensure_external_decommission_target_admission(&snapshot, target_pool_index, admission)?;
         }
-        let has_active_source = pool_meta_has_active_decommission(&snapshot);
-        drop(save_guard);
-        Ok((pool_meta_guard, has_active_source))
+        Ok(pool_meta_guard)
     }
 
     /// Fence healing of the pool metadata object itself without recursively
@@ -13747,16 +13734,12 @@ impl ECStore {
         Ok((pool_meta_guard, admissions, save_guard))
     }
 
-    pub(crate) async fn acquire_decommission_capacity_release_fence_with_active_source(
-        &self,
-    ) -> Result<(rustfs_lock::NamespaceLockGuard, bool)> {
+    pub(crate) async fn acquire_decommission_capacity_release_fence(&self) -> Result<rustfs_lock::NamespaceLockGuard> {
         let save_guard = self.pool_meta_save_gate.read().await;
-        let (pool_meta_guard, snapshot) = self
+        let (pool_meta_guard, _) = self
             .acquire_pool_meta_read_guard(&save_guard, "capacity release fence failed")
             .await?;
-        let has_active_source = pool_meta_has_active_decommission(&snapshot);
-        drop(save_guard);
-        Ok((pool_meta_guard, has_active_source))
+        Ok(pool_meta_guard)
     }
 
     pub(crate) async fn run_decommission_capacity_admitted_mutation<T, F, Fut>(
@@ -13991,6 +13974,34 @@ impl ECStore {
         target_pool_index: usize,
         expected_data_bytes: usize,
     ) -> Result<()> {
+        self.reconcile_equivalent_decommission_target(owner, target_pool_index, expected_data_bytes, false)
+            .await
+    }
+
+    pub(crate) async fn reconcile_decommission_capacity_for_preexisting_target(
+        &self,
+        owner: DecommissionCapacityOwner,
+        target_pool_index: usize,
+        target: &ObjectInfo,
+    ) -> Result<()> {
+        let expected_data_bytes = usize::try_from(target.size)
+            .map_err(|_| decommission_capacity_blocked_error("preexisting target has unknown committed data size"))?;
+        self.reconcile_equivalent_decommission_target(
+            owner,
+            target_pool_index,
+            expected_data_bytes,
+            data_movement::is_owned_data_movement_target(target),
+        )
+        .await
+    }
+
+    async fn reconcile_equivalent_decommission_target(
+        &self,
+        owner: DecommissionCapacityOwner,
+        target_pool_index: usize,
+        expected_data_bytes: usize,
+        preexisting_migration_copy: bool,
+    ) -> Result<()> {
         let target_guard = self
             .acquire_decommission_capacity_owner_target_guard(owner, target_pool_index)
             .await?;
@@ -14047,7 +14058,9 @@ impl ECStore {
         // incarnation left and the resumed routine adopted. The equivalent
         // committed target proves the commit, so settle that marker into
         // consumption exactly as the lost finalize would have. With neither,
-        // the commit was already charged.
+        // a verified migration copy already present before admission incurs no
+        // new bytes, including when a fresh reservation follows a cancellation.
+        // An ambiguous write still requires evidence that its bytes were charged.
         let owns_pending = target_pending_physical_bytes > 0 && target_pending_mutation_id == Some(mutation_id);
         let settles_marker_only = has_temporary_mutation && !owns_pending;
         if !owns_pending && !has_temporary_mutation {
@@ -14055,14 +14068,15 @@ impl ECStore {
                 event = EVENT_DECOMMISSION_STATE,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_POOLS,
-                state = "equivalent_target_already_charged",
+                state = "equivalent_target_no_unsettled_intent",
                 pool_index = source_pool_index,
                 target_pool_index,
                 other_pending_intent = target_pending_physical_bytes > 0,
+                preexisting_migration_copy,
                 consumption_covers_object = target_consumed_physical_bytes >= expected_target_physical_bytes,
                 "Decommission equivalent target has no unsettled capacity record"
             );
-            if target_consumed_physical_bytes >= expected_target_physical_bytes {
+            if preexisting_migration_copy || target_consumed_physical_bytes >= expected_target_physical_bytes {
                 let mut pool_meta = self.pool_meta.write().await;
                 ensure_pool_meta_write_fence(&pool_meta_guard, "equivalent target idempotent publication")?;
                 publish_decommission_capacity_update(&mut pool_meta, &snapshot, source_pool_index)?;
@@ -19267,6 +19281,14 @@ impl ECStore {
 
         if should_cleanup_decommission_source_entry(decommissioned, fivs.versions.len(), expired) && durable_ilm_record.is_none()
         {
+            #[cfg(feature = "e2e-test-hooks")]
+            data_movement::e2e_barrier::wait(
+                "decommission",
+                bucket.as_str(),
+                entry.name.as_str(),
+                data_movement::e2e_barrier::STAGE_BEFORE_SOURCE_CLEANUP_ADMISSION,
+            )
+            .await?;
             if bucket_incarnation_fence.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
                 return Err(Error::other("decommission bucket incarnation fence was lost before source cleanup"));
             }
@@ -22579,6 +22601,7 @@ mod tests {
             "buckets/.usage.v2.json",
             "buckets/.usage.v2.json.bkp",
             "buckets/.usage.observed.json",
+            "buckets/.usage.buckets.json",
             "buckets/.usage-progress.json",
             "buckets/photos/.usage-progress.json.bkp",
             "buckets/photos/.usage-progress.json.extra",
@@ -22659,6 +22682,7 @@ mod tests {
         let controls = [
             (RUSTFS_META_BUCKET, "buckets/.usage.v2.json"),
             (RUSTFS_META_BUCKET, "buckets/.usage.observed.json"),
+            (RUSTFS_META_BUCKET, "buckets/.usage.buckets.json"),
             (RUSTFS_META_BUCKET, "buckets/photos/.usage-progress.json.bkp"),
             (RUSTFS_META_BUCKET, "buckets/photos/.usage-cache.bin.extra"),
             (user_bucket, "ordinary-object"),
@@ -22908,6 +22932,7 @@ mod tests {
             "buckets/photos/.usage-cache.bin.bkp.extra",
             "buckets/.usage.v2.json",
             "buckets/.usage.observed.json",
+            "buckets/.usage.buckets.json",
             "buckets/photos/.usage-progress.json.bkp",
         ] {
             let source_set = store.pools[0].get_disks_by_key(object);
@@ -28018,7 +28043,7 @@ mod tests {
             .expect("hold the namespace writer while the read-only admission waits");
         let admission = tokio::spawn({
             let store = store.clone();
-            async move { store.acquire_decommission_capacity_release_fence_with_active_source().await }
+            async move { store.acquire_decommission_capacity_release_fence().await }
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -28067,7 +28092,7 @@ mod tests {
         );
 
         drop(writer);
-        let (read_fence, _) = tokio::time::timeout(std::time::Duration::from_secs(10), admission)
+        let read_fence = tokio::time::timeout(std::time::Duration::from_secs(10), admission)
             .await
             .expect("the read-only admission must finish after releasing the namespace writer")
             .expect("the admission task must not panic")
@@ -29134,6 +29159,16 @@ mod tests {
             .and_then(|info| info.capacity_reservation.as_ref())
             .expect("the reservation must remain installed");
         assert_eq!(reservation.pending_target_physical_bytes, 0, "no capacity intent may stay pending");
+        let copied_bytes: usize = fixture
+            .seeded
+            .versions
+            .iter()
+            .map(|version| usize::try_from(version.size).unwrap())
+            .sum();
+        assert_eq!(
+            reservation.committed_data_bytes, copied_bytes,
+            "each target version must be charged exactly once"
+        );
         assert!(
             reservation
                 .targets
@@ -31538,6 +31573,7 @@ mod pools_tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::new(super::PoolMetaWriteState::for_test_bootstrap()),
             ctx,
             bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
         })
     }
 
@@ -43367,6 +43403,12 @@ mod pools_tests {
             err.to_string()
                 .contains("failed to start decommission routines: scheduled 1 of 2 expected workers")
         );
+    }
+
+    #[test]
+    fn test_decommission_meta_prefixes_include_s3tables_and_s3vectors() {
+        assert!(super::DECOMMISSION_META_PREFIXES.contains(&"s3tables"));
+        assert!(super::DECOMMISSION_META_PREFIXES.contains(&"s3vectors"));
     }
 
     #[test]

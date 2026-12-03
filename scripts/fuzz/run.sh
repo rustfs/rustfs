@@ -31,11 +31,12 @@
 #   SKIP_BUILD      — set to 1 to skip build phase (default: 0)
 #   USE_PREBUILT_BINARY — set to 1 to run a prebuilt fuzz binary directly
 #   PREBUILT_BINARY_DIR — directory containing prebuilt fuzz binaries
+#   FUZZ_CODEGEN_UNITS — optional positive integer passed as --codegen-units to cargo-fuzz
 
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd)
 FUZZ_DIR="$REPO_ROOT/fuzz"
 MAX_TOTAL_TIME=${MAX_TOTAL_TIME:-60}
 FUZZ_SEED=${FUZZ_SEED:-}
@@ -45,6 +46,7 @@ BUILD_ONLY=${BUILD_ONLY:-0}
 SKIP_BUILD=${SKIP_BUILD:-0}
 USE_PREBUILT_BINARY=${USE_PREBUILT_BINARY:-0}
 PREBUILT_BINARY_DIR=${PREBUILT_BINARY_DIR:-}
+FUZZ_CODEGEN_UNITS=${FUZZ_CODEGEN_UNITS:-}
 
 case "$MAX_TOTAL_TIME" in
     ''|0*|*[!0-9]*)
@@ -62,6 +64,15 @@ if [ -n "$FUZZ_SEED" ]; then
     esac
 fi
 
+if [ -n "$FUZZ_CODEGEN_UNITS" ]; then
+    case "$FUZZ_CODEGEN_UNITS" in
+        0*|*[!0-9]*)
+            echo "FUZZ_CODEGEN_UNITS must be a positive decimal integer without leading zeroes: $FUZZ_CODEGEN_UNITS" >&2
+            exit 1
+            ;;
+    esac
+fi
+
 cd "$FUZZ_DIR"
 mkdir -p "$ARTIFACT_ROOT"
 
@@ -70,6 +81,7 @@ mkdir -p "$ARTIFACT_ROOT"
 # files are `mod` submodules of their parent targets, not standalone bins.
 targets="archive_extract bucket_validation fuzz_bitrot_framing fuzz_filemeta_decode fuzz_iam_policy_eval fuzz_kms_envelope fuzz_s3_select_sql fuzz_s3_sigv4_and_xml local_metadata notify_xml path_containment policy_ingress sigv4_request"
 registered_targets="$targets"
+core_targets=$(printf '%s\n' "$registered_targets" | sed 's/ fuzz_s3_select_sql / /')
 if [ -n "$FUZZ_TARGET" ]; then
     requested=$(printf '%s' "$FUZZ_TARGET" | tr ',' ' ')
     validated=""
@@ -122,20 +134,39 @@ print(f"{len(files)} {h.hexdigest()}")
 PY
 }
 
-# Phase 1: build (unless skipped)
-if [ "$SKIP_BUILD" != "1" ]; then
-    set --
+cargo_fuzz_target() {
+    fuzz_command=$1
+    fuzz_name=$2
+    shift 2
+    case "$fuzz_name" in
+        fuzz_s3_select_sql) fuzz_feature=s3-select ;;
+        *) fuzz_feature=core ;;
+    esac
+    set -- --no-default-features --features "$fuzz_feature" ${fuzz_name:+"$fuzz_name"} "$@"
     if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-        set -- --target-dir "$CARGO_TARGET_DIR"
+        set -- --target-dir "$CARGO_TARGET_DIR" "$@"
     fi
-    if [ "$targets" = "$registered_targets" ]; then
-        # A single Cargo invocation shares the instrumented dependency build across all harnesses.
-        echo "==> cargo +nightly fuzz build (all registered targets)"
-        cargo +nightly fuzz build "$@"
+    if [ -n "$FUZZ_CODEGEN_UNITS" ]; then
+        set -- --codegen-units "$FUZZ_CODEGEN_UNITS" "$@"
+    fi
+    cargo +nightly fuzz "$fuzz_command" "$@"
+}
+
+# Keep DataFusion out of the non-Select builds, including when the trusted
+# selection expands to the full manifest. Each group reuses its dependency build.
+if [ "$SKIP_BUILD" != "1" ]; then
+    if [ "$targets" = "$registered_targets" ] || [ "$targets" = "$core_targets" ]; then
+        # With one group enabled, Cargo's --bins skips the other group.
+        echo "==> cargo +nightly fuzz build (core targets)"
+        cargo_fuzz_target build ""
+        if [ "$targets" = "$registered_targets" ]; then
+            echo "==> cargo +nightly fuzz build fuzz_s3_select_sql"
+            cargo_fuzz_target build fuzz_s3_select_sql
+        fi
     else
         for target in $targets; do
             echo "==> cargo +nightly fuzz build $target"
-            cargo +nightly fuzz build "$@" "$target"
+            cargo_fuzz_target build "$target"
         done
     fi
 fi
@@ -208,11 +239,7 @@ for target in $targets; do
     else
         echo "==> cargo +nightly fuzz run $target (-max_total_time=$MAX_TOTAL_TIME, -seed=$seed, -artifact_prefix=$artifact_dir/)"
         set +e
-        if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-            cargo +nightly fuzz run --target-dir "$CARGO_TARGET_DIR" "$target" -- -max_total_time="$MAX_TOTAL_TIME" -seed="$seed" -artifact_prefix="$artifact_dir/"
-        else
-            cargo +nightly fuzz run "$target" -- -max_total_time="$MAX_TOTAL_TIME" -seed="$seed" -artifact_prefix="$artifact_dir/"
-        fi
+        cargo_fuzz_target run "$target" -- -max_total_time="$MAX_TOTAL_TIME" -seed="$seed" -artifact_prefix="$artifact_dir/"
         exit_code=$?
         set -e
     fi

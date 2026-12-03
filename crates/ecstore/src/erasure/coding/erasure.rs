@@ -22,6 +22,7 @@ use crate::erasure::codec::shard_buf::ShardBytes;
 use bytes::{Bytes, BytesMut};
 use reed_solomon_simd;
 use rustfs_erasure_codec::galois_8::ReedSolomon;
+use rustfs_utils::HashAlgorithm;
 use smallvec::SmallVec;
 use std::{
     collections::HashMap,
@@ -37,14 +38,12 @@ pub(crate) struct EncodedBlock {
     shard_size: usize,
 }
 
-impl EncodedBlock {
-    fn empty() -> Self {
-        Self {
-            data: Bytes::new(),
-            shard_size: 0,
-        }
-    }
+pub(crate) struct MutableEncodedBlock {
+    data: BytesMut,
+    shard_size: usize,
+}
 
+impl EncodedBlock {
     pub(crate) fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
@@ -76,6 +75,58 @@ impl EncodedBlock {
             shards.push(self.data.split_to(self.shard_size));
         }
         shards
+    }
+}
+
+impl MutableEncodedBlock {
+    fn freeze(self) -> EncodedBlock {
+        EncodedBlock {
+            data: self.data.freeze(),
+            shard_size: self.shard_size,
+        }
+    }
+
+    pub(crate) fn shards(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        debug_assert!(self.shard_size > 0, "only non-empty encoded blocks reach shard writers");
+        debug_assert_eq!(self.data.len() % self.shard_size, 0);
+        self.data.chunks_exact(self.shard_size)
+    }
+
+    pub(crate) fn into_inline_shards(self) -> io::Result<Vec<Bytes>> {
+        if self.data.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        debug_assert!(self.shard_size > 0, "non-empty encoded blocks have a shard size");
+        debug_assert_eq!(self.data.len() % self.shard_size, 0);
+        let shard_count = self.data.len() / self.shard_size;
+        let hash_algorithm = HashAlgorithm::HighwayHash256S;
+        let hash_size = hash_algorithm.size();
+        let frame_size = self
+            .shard_size
+            .checked_add(hash_size)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "inline shard frame size overflows usize"))?;
+        let framed_size = shard_count
+            .checked_mul(frame_size)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "inline shard frames exceed usize"))?;
+        let mut data = self.data;
+        data.resize(framed_size, 0);
+
+        // Expand from the last shard so each move only overwrites raw shards
+        // whose payload has already reached its final, hash-prefixed location.
+        for index in (0..shard_count).rev() {
+            let source = index * self.shard_size;
+            let frame = index * frame_size;
+            data.copy_within(source..source + self.shard_size, frame + hash_size);
+            let (hash, payload) = data[frame..frame + frame_size].split_at_mut(hash_size);
+            hash.copy_from_slice(hash_algorithm.hash_encode(payload).as_ref());
+        }
+
+        let mut shards = Vec::with_capacity(shard_count);
+        for _ in 0..shard_count {
+            shards.push(data.split_to(frame_size).freeze());
+        }
+        Ok(shards)
     }
 }
 
@@ -1077,7 +1128,12 @@ impl Erasure {
         self.encode_buffer(data_buffer, data_len)
     }
 
-    fn encode_buffer(&self, mut data_buffer: BytesMut, data_len: usize) -> io::Result<EncodedBlock> {
+    fn encode_buffer(&self, data_buffer: BytesMut, data_len: usize) -> io::Result<EncodedBlock> {
+        self.encode_buffer_mut(data_buffer, data_len).map(MutableEncodedBlock::freeze)
+    }
+
+    #[hotpath::measure(impl_type = "Erasure")]
+    pub(crate) fn encode_buffer_mut(&self, mut data_buffer: BytesMut, data_len: usize) -> io::Result<MutableEncodedBlock> {
         let shard_size_fn = if self.uses_legacy {
             calc_shard_size_legacy
         } else {
@@ -1085,7 +1141,10 @@ impl Erasure {
         };
         let per_shard_size = shard_size_fn(data_len, self.data_shards);
         if per_shard_size == 0 {
-            return Ok(EncodedBlock::empty());
+            return Ok(MutableEncodedBlock {
+                data: BytesMut::new(),
+                shard_size: 0,
+            });
         }
         let need_total_size = per_shard_size * self.total_shard_count();
 
@@ -1112,8 +1171,8 @@ impl Erasure {
             }
         }
 
-        Ok(EncodedBlock {
-            data: data_buffer.freeze(),
+        Ok(MutableEncodedBlock {
+            data: data_buffer,
             shard_size: per_shard_size,
         })
     }
@@ -1315,17 +1374,16 @@ impl Erasure {
             calc_shard_size(self.block_size, self.data_shards)
         }
     }
-    /// Calculate the total erasure file size for a given original size.
-    // Returns the final erasure size from the original size
+    /// Calculate the logical shard file size before bitrot framing.
     pub fn shard_file_size(&self, total_length: i64) -> i64 {
-        if total_length == 0 {
-            return 0;
-        }
-        if total_length < 0 {
+        if total_length <= 0 {
             return total_length;
         }
+        let total_length = usize::try_from(total_length).unwrap_or(usize::MAX);
+        i64::try_from(self.shard_file_size_bytes(total_length)).unwrap_or(i64::MAX)
+    }
 
-        let total_length = total_length as usize;
+    fn shard_file_size_bytes(&self, total_length: usize) -> usize {
         let shard_size_fn = if self.uses_legacy {
             calc_shard_size_legacy
         } else {
@@ -1335,21 +1393,24 @@ impl Erasure {
         let num_shards = total_length / self.block_size;
         let last_block_size = total_length % self.block_size;
         let last_shard_size = shard_size_fn(last_block_size, self.data_shards);
-        (num_shards * self.shard_size() + last_shard_size) as i64
+        num_shards.saturating_mul(self.shard_size()).saturating_add(last_shard_size)
     }
 
-    /// Calculate the offset in the erasure file where reading begins.
-    // Returns the offset in the erasure file where reading begins
+    /// Return the exclusive logical shard offset for the requested object bytes.
+    /// Only stripes touched by the range are included, clipped to the final partial stripe.
+    /// An empty range ends at the start of its stripe.
     pub fn shard_file_offset(&self, start_offset: usize, length: usize, total_length: usize) -> usize {
-        let shard_size = self.shard_size();
-        let shard_file_size = self.shard_file_size(total_length as i64) as usize;
-        let end_shard = (start_offset + length) / self.block_size;
-        let mut till_offset = end_shard * shard_size + shard_size;
-        if till_offset > shard_file_size {
-            till_offset = shard_file_size;
+        let end = start_offset.saturating_add(length).min(total_length);
+        let end_stripe = if length == 0 {
+            end / self.block_size
+        } else {
+            end.div_ceil(self.block_size)
+        };
+        if end_stripe <= total_length / self.block_size {
+            end_stripe.saturating_mul(self.shard_size())
+        } else {
+            self.shard_file_size_bytes(total_length)
         }
-
-        till_offset
     }
 
     /// Encode all data from a reader in blocks, calling an async callback for each encoded block.
@@ -2039,6 +2100,27 @@ mod tests {
             .verify_data_and_parity(&[Some(Vec::new())])
             .expect_err("wrong shard count must fail verification");
         assert!(err.to_string().contains("invalid shard count"));
+    }
+
+    #[test]
+    fn inline_shards_reuse_the_bytesmut_ingest_allocation() {
+        for uses_legacy in [false, true] {
+            let erasure = Erasure::new_with_options(2, 2, 128 * 1024, uses_legacy);
+            let payload: Vec<_> = (0_u8..=250).cycle().take(128 * 1024).collect();
+            let frame_size = erasure.encoded_capacity_for_data_len(payload.len())
+                + erasure.total_shard_count() * HashAlgorithm::HighwayHash256S.size();
+            let mut buffer = BytesMut::with_capacity(frame_size);
+            buffer.extend_from_slice(&payload);
+            let allocation = buffer.as_ptr();
+            let block = erasure
+                .encode_buffer_mut(buffer, payload.len())
+                .expect("preallocated data must encode");
+            let shards = block.into_inline_shards().expect("inline framing must succeed");
+
+            assert_eq!(shards.len(), erasure.total_shard_count());
+            assert_eq!(shards[0].as_ptr(), allocation, "inline framing must retain the encoded allocation");
+            assert_eq!(shards.iter().map(Bytes::len).sum::<usize>(), frame_size);
+        }
     }
 
     #[test]
@@ -2830,14 +2912,19 @@ mod tests {
 
     #[test]
     fn test_shard_file_offset() {
-        let erasure = Erasure::new(8, 8, 1024 * 1024);
-        let offset = erasure.shard_file_offset(0, 86, 86);
-        println!("offset={offset}");
-        assert!(offset > 0);
-
-        let total_length = erasure.shard_file_size(86);
-        println!("total_length={total_length}");
-        assert!(total_length > 0);
+        const BLOCK: usize = 256 * 1024;
+        const TOTAL: usize = 3 * BLOCK + 19;
+        for legacy in [false, true] {
+            let erasure = Erasure::try_new_with_options(3, 3, BLOCK, legacy).expect("supported erasure layout");
+            let shard_size = erasure.shard_size();
+            let tail = if legacy { 8 } else { 7 };
+            assert_eq!(erasure.shard_file_offset(0, 0, TOTAL), 0);
+            assert_eq!(erasure.shard_file_offset(BLOCK + 1, 0, TOTAL), shard_size);
+            assert_eq!(erasure.shard_file_offset(BLOCK + 7, BLOCK - 7, TOTAL), 2 * shard_size);
+            assert_eq!(erasure.shard_file_offset(BLOCK + 7, BLOCK - 6, TOTAL), 3 * shard_size);
+            assert_eq!(erasure.shard_file_offset(3 * BLOCK, 1, TOTAL), 3 * shard_size + tail);
+            assert_eq!(erasure.shard_file_offset(0, TOTAL, TOTAL), 3 * shard_size + tail);
+        }
     }
 
     #[tokio::test]

@@ -22,6 +22,43 @@ use std::sync::{
 };
 use std::time::Duration;
 
+#[tokio::test]
+async fn borrowed_catalog_guard_requires_identical_write_backends() {
+    let manager = Arc::new(GlobalLockManager::new());
+    let local = NamespaceLock::with_local_manager("first".into(), manager.clone());
+    assert!(local.shares_write_backend(&NamespaceLock::with_local_manager("second".into(), manager)));
+    let unrelated = NamespaceLock::with_local_manager("first".into(), Arc::new(GlobalLockManager::new()));
+    assert!(!local.shares_write_backend(&unrelated));
+
+    let clients: Vec<Arc<dyn LockClient>> = vec![Arc::new(FailingClient), Arc::new(FailingClient)];
+    let distributed = NamespaceLock::with_clients_and_quorum("first".into(), clients.clone(), 2);
+    let reordered = vec![clients[1].clone(), clients[0].clone()];
+    assert!(distributed.shares_write_backend(&NamespaceLock::with_clients_and_quorum("second".into(), reordered, 2)));
+    let repeated = NamespaceLock::with_clients_and_quorum("second".into(), vec![clients[0].clone(), clients[0].clone()], 2);
+    assert!(!distributed.shares_write_backend(&repeated));
+    assert!(!repeated.shares_write_backend(&repeated));
+    assert!(!distributed.shares_write_backend(&NamespaceLock::with_clients_and_quorum("first".into(), clients, 1)));
+    assert!(!distributed.shares_write_backend(&local));
+}
+
+#[tokio::test]
+async fn extending_a_local_write_rejects_only_the_held_key_and_manager() {
+    let key = ObjectKey::new("bucket", "object");
+    let manager = || Arc::new(GlobalLockManager::Enabled(Arc::new(crate::FastObjectLockManager::new())));
+    let wrapper = |manager| {
+        NamespaceLockWrapper::new(NamespaceLock::with_local_manager("local".into(), manager), key.clone(), "writer".into())
+    };
+    let original = wrapper(manager());
+    let other = wrapper(manager());
+    let timeout = Duration::from_secs(10);
+    let held = [Arc::new(original.get_write_lock(timeout).await.unwrap())];
+    let result = tokio::time::timeout(Duration::from_millis(200), original.get_write_lock_extending(timeout, &held))
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(LockError::AlreadyLocked { .. })));
+    assert!(other.get_write_lock_extending(timeout, &held).await.is_ok());
+}
+
 #[derive(Debug, Default)]
 struct FailingClient;
 
@@ -1032,6 +1069,42 @@ async fn test_namespace_lock_distributed_reclaims_expired_same_resource_after_fa
         flaky_clients.iter().all(|client| client.release_attempts() >= 1),
         "unlock retries should have been attempted before TTL-based reclamation"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_ingress_nodes_contending_for_one_hot_write_key() {
+    let clients = (0..4)
+        .map(|_| Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new()))) as Arc<dyn LockClient>)
+        .collect::<Vec<_>>();
+    let coordinators = (0..4)
+        .map(|_| Arc::new(NamespaceLock::Distributed(DistributedLock::new("hot-key".to_owned(), clients.clone(), 3))))
+        .collect::<Vec<_>>();
+    let ready = Arc::new(tokio::sync::Barrier::new(32));
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut writers = tokio::task::JoinSet::new();
+    for i in 0..32 {
+        let coordinator = coordinators[i % coordinators.len()].clone();
+        let ready = ready.clone();
+        let active = active.clone();
+        writers.spawn(async move {
+            ready.wait().await;
+            let guard = coordinator
+                .get_write_lock(ObjectKey::new("bucket", "same-key"), &format!("writer-{i}"), Duration::from_secs(5))
+                .await?;
+            assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(active.fetch_sub(1, Ordering::SeqCst), 1);
+            drop(guard);
+            Ok::<(), crate::LockError>(())
+        });
+    }
+    let mut completed = 0;
+    while let Some(result) = writers.join_next().await {
+        if result.expect("writer task").is_ok() {
+            completed += 1;
+        }
+    }
+    assert_eq!(completed, 32);
 }
 
 #[tokio::test]

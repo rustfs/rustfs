@@ -14,7 +14,7 @@
 
 //! PutObject gateway registration and native request/response projection.
 
-use super::{OpRow, Served, row};
+use super::{OpRow, Served, preserve_opaque_header, row};
 use crate::app::RequestEnvelope;
 use crate::app::multipart_usecase::{DefaultMultipartUsecase, UploadPartTarget, UploadPartWriteInput, UploadPartWriteOutput};
 use crate::app::object::FrameTrailers;
@@ -275,6 +275,7 @@ fn native_output(output: PutObjectWriteOutput) -> S3Result<Resp<dto::PutObject>>
             output.checksum_crc64nvme,
         ],
     )?;
+    preserve_opaque_header(&mut headers, rustfs_utils::http::AMZ_EXPIRATION, output.expiration.as_deref());
     let dto = dto::PutObjectOutput {
         e_tag: crate::app::dto_values::stored_etag(
             output

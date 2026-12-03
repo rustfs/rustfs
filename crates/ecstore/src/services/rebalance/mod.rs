@@ -104,6 +104,7 @@ pub async fn test_store_with_persisted_rebalance_meta(
         pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
         ctx,
         bucket_fence_registry: std::sync::Arc::default(),
+        bucket_validation: Default::default(),
     });
     (temp_dirs, store)
 }
@@ -349,6 +350,7 @@ async fn test_pool_stores_with_contexts(
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::new(pool_meta_write_state.independent_clone_for_test()),
             ctx: store_ctx,
             bucket_fence_registry: std::sync::Arc::default(),
+            bucket_validation: Default::default(),
         })
     };
     let store = make_store(ctx, pools);

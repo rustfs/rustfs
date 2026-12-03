@@ -227,7 +227,6 @@ pub(crate) mod concurrency_consumer {
     pub(crate) use super::super::concurrency::{
         ConcurrencyManager, DiskReadAdmission, ForegroundWriteAdmission, GetObjectGuard, IoQueueStatus, IoStrategy,
         PutObjectGuard, SNOWBALL_STAGING_BYTES_LIMIT, get_concurrency_aware_buffer_size, get_concurrency_manager,
-        get_put_concurrency_aware_buffer_size,
     };
 }
 
@@ -256,10 +255,6 @@ pub(crate) mod ecfs_consumer {
 
 pub(crate) mod s3_support_consumer {
     pub(crate) mod contract {
-        pub(crate) mod bucket {
-            pub(crate) use super::super::super::contract::bucket::{BucketOperations, BucketOptions};
-        }
-
         pub(crate) mod multipart {
             pub(crate) use super::super::super::contract::multipart::MAX_MULTIPART_PART_NUMBER;
         }
@@ -532,7 +527,9 @@ pub(crate) mod test_consumer {
 }
 
 pub(crate) mod ecstore_admin {
-    pub(crate) use rustfs_ecstore::api::admin::{get_local_server_property, get_server_info_with_inventory};
+    pub(crate) use rustfs_ecstore::api::admin::{
+        get_local_server_property, get_online_offline_disks_stats, get_server_info_with_inventory,
+    };
 }
 
 pub(crate) mod ecstore_bucket {
@@ -583,7 +580,7 @@ pub(crate) mod ecstore_config {
 pub(crate) mod ecstore_data_usage {
     pub(crate) use rustfs_ecstore::api::data_usage::{
         BucketUsagePendingReason, BucketUsageStatus, get_bucket_usage_memory, init_compression_total_memory_from_backend,
-        load_admin_data_usage_from_backend_cached, load_admin_data_usage_with_memory_overlay,
+        load_admin_data_usage_from_backend_cached, load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot,
         load_bucket_scan_progress_for_admin, load_bucket_usage_certification_from_backend_cached, load_data_usage_from_backend,
         lookup_degraded_bucket_usage_baseline, quota_object_size, record_bucket_delete_marker_memory,
         record_bucket_object_delete_memory, record_bucket_object_version_write_memory, record_bucket_object_write_memory,
@@ -2164,8 +2161,8 @@ pub(crate) async fn get_bucket_metadata(bucket: &str) -> Result<Arc<BucketMetada
 
 pub(crate) mod managed {
     pub(crate) use super::BucketMetadata;
-    pub(crate) use super::ecstore_bucket::metadata::BUCKET_VECTOR_STORAGE_PREFIX;
     pub(crate) use super::ecstore_bucket::metadata::{BUCKET_TAGGING_CONFIG, ConfigState};
+    pub(crate) use super::ecstore_bucket::metadata::{BUCKET_VECTOR_STORAGE_PREFIX, is_vector_pagination_session};
     pub(crate) use super::storage_contracts::DeleteAccounting;
     use super::storage_contracts::MakeBucketOptions;
     pub(crate) use super::storage_contracts::bucket::{

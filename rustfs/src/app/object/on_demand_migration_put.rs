@@ -1180,7 +1180,7 @@ mod tests {
             &stored.user_defined,
             "replicate=yes".to_string(),
             stored.replication_status.clone(),
-            ObjectOptions::default(),
+            false,
         )
         .await;
         assert!(

@@ -37,7 +37,7 @@ use std::{
     collections::VecDeque,
     future::Future,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -422,6 +422,14 @@ pub struct HealResultWindow {
     pub lagged: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BucketHealPass {
+    Pending,
+    Running,
+    RescanRequested,
+    Closed,
+}
+
 #[derive(Clone)]
 pub struct HealTask {
     /// Task ID
@@ -438,6 +446,7 @@ pub struct HealTask {
     pub source: HealRequestSource,
     /// Number of recoverable retry attempts already scheduled for this task.
     pub retry_attempts: u32,
+    bucket_heal_pass: Option<Arc<Mutex<BucketHealPass>>>,
     /// Endpoints of the disks being rebuilt (see `HealRequest::heal_endpoints`).
     pub heal_endpoints: Vec<String>,
     /// Durable resume anchor injected by the manager for an existing automatic
@@ -508,6 +517,9 @@ impl HealTask {
     }
 
     pub fn from_request(request: HealRequest, storage: Arc<dyn HealStorageAPI>) -> Self {
+        let bucket_heal_pass = (request.source == HealRequestSource::Admin
+            && matches!(&request.heal_type, HealType::Bucket { .. }))
+        .then(|| Arc::new(Mutex::new(BucketHealPass::Pending)));
         Self {
             id: request.id,
             heal_type: request.heal_type,
@@ -517,6 +529,7 @@ impl HealTask {
             priority: request.priority,
             source: request.source,
             retry_attempts: request.retry_attempts,
+            bucket_heal_pass,
             heal_endpoints: request.heal_endpoints,
             replacement_resume_endpoint: None,
             replacement_resume_disk: Arc::new(RwLock::new(None)),
@@ -1143,7 +1156,7 @@ impl HealTask {
                     object,
                     version_id,
                 } => self.heal_object(bucket, object, version_id.as_deref()).await,
-                HealType::Bucket { bucket } => self.heal_bucket(bucket).await,
+                HealType::Bucket { bucket } => self.heal_bucket_with_rescans(bucket).await,
                 HealType::Prefix { bucket, prefix } => self.heal_prefix(bucket, prefix).await,
 
                 HealType::Metadata { bucket, object } => self.heal_metadata(bucket, object).await,

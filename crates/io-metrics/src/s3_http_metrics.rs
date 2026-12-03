@@ -37,6 +37,7 @@ pub type S3HttpCompletionObserverEnabled = fn() -> bool;
 
 const METRIC: &str = "rustfs_s3_http_requests_total";
 const LOCK_FAILURE_METRIC: &str = "rustfs_s3_lock_failures_total";
+const S3_503_RESPONSES_METRIC: &str = "rustfs_s3_503_responses_total";
 const ENTRY_TO_DISPATCH_METRIC: &str = "rustfs_s3_http_entry_to_dispatch_duration_seconds";
 const METHODS: [&str; 10] = [
     "GET", "PUT", "POST", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT", "TRACE", "OTHER",
@@ -238,6 +239,20 @@ pub fn record_s3_http_lock_failure(resource_class: &'static str, mode: &'static 
         )
         .increment(1);
     });
+}
+
+/// Record an HTTP 503 S3 refusal classified by S3 error code and bounded subcause.
+pub fn record_s3_http_503_response(s3_code: &'static str, subcause: &'static str) {
+    let op_label = CURRENT_OPERATION
+        .try_with(|current| operation_label(current.get().operation))
+        .unwrap_or("unknown");
+    metrics::counter!(
+        S3_503_RESPONSES_METRIC,
+        "op" => op_label,
+        "code" => s3_code,
+        "subcause" => subcause
+    )
+    .increment(1);
 }
 
 /// An external request is counted exactly once: at response headers, at a

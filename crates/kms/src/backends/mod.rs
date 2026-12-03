@@ -294,6 +294,13 @@ pub(crate) fn list_keys_page_size(limit: Option<u32>) -> Option<usize> {
     }
 }
 
+/// Drop directory entries (such as Vault KV2 version sub-paths `"my-key/"` or
+/// Vault Transit BYOK `"import/"`) from a key listing; only real key records
+/// may be listed.
+pub(crate) fn filter_key_directory_entries(keys: Vec<String>) -> Vec<String> {
+    keys.into_iter().filter(|key| !key.ends_with('/')).collect()
+}
+
 /// The response to a request for zero keys.
 ///
 /// `truncated` is false even when keys exist: a zero-length page carries no

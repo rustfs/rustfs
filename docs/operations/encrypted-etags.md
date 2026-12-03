@@ -3,15 +3,26 @@
 **Use this when:** upgrading encrypted storage or investigating missing ETags
 in object listings after an upgrade.
 
-New encrypted writes use a keyed fingerprint for the ETag rather than the
-plaintext MD5. Single-part and part ETags are 32-character hexadecimal values;
-completed multipart ETags retain their digest-and-part-count form. They stay
-stable for the stored object. Request MD5 and checksum validation still apply
-to the original plaintext. Encryption and decryption formats do not change.
+New single-part SSE-S3 writes return the MD5 of the original bytes, including
+when a bucket default selects AES256. Clients such as rclone use this value to
+verify uploads. SSE-S3 parts use the same content MD5 and their completed
+ETag combines the part digests and part count. SSE-C and SSE-KMS writes use
+keyed fingerprints. Request checksums cover the original plaintext in every
+mode. [Amazon S3 ETag semantics](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Object.html)
 
 ## Listings and older objects
 
-ListObjects, ListObjectsV2, and ListObjectVersions omit the optional ETag field for encrypted objects whose metadata does not attest to the protected format. This includes older encrypted objects and preserved source ETags without that proof. New single-part encrypted writes carry the internal format marker and expose their protected ETag in listings. Completed encrypted multipart uploads also carry that marker when every selected part has quorum-backed proof that its stored ETag came from the encryption reader and the final ETag is the aggregate of those parts. Unencrypted listings retain their existing ETags.
+ListObjects, ListObjectsV2 and ListObjectVersions expose the stored ETag of an
+SSE-S3 object created through the new writer. The same ETag appears on GET and
+HEAD and in conditional requests. Earlier versions keep their stored ETags
+and listing visibility, including opaque SSE-S3 fingerprints. Old writers can
+omit the listing ETag for objects created by a new SSE-S3 writer during a
+rolling upgrade. Older encrypted objects without a format marker require HEAD.
+
+SSE-C and SSE-KMS expose keyed ETags in listings when the producer recorded
+the protected format. Completed multipart uploads can attest an opaque ETag
+when every selected part has quorum-backed proof and the final ETag matches
+the aggregate of those parts.
 
 Each new encrypted part records its producer proof in optional part metadata. Older part metadata defaults to unproven. Mixing proven and unproven selected parts, or preserving a different source ETag, keeps the completed object unproven. The proof is checked during completion using the existing part metadata reads, so listings need no additional object reads or KMS requests. Internal same-version data movement, including rebalance and decommission, retains an existing source proof when quorum-validated staging metadata and the completed object agree on the version and preserved ETag. Tier restore also retains the proof for the same version and ETag when it commits under the matching restore operation. Sources without proof continue to require authorized HEAD access or a credentialed rewrite.
 
@@ -21,10 +32,9 @@ Clients that require an ETag for unproven objects must issue an authorized HeadO
 
 Bucket and site replication forward the stored ETag on `x-rustfs-source-etag`
 (with its `x-minio-source-*` twin). A target that adopts it (RustFS, MinIO)
-reports the fingerprint for the replica; a target that computes its own ETag
-(AWS S3 and most compatible stores) reports the MD5 of the plaintext it
-received, which never equals the fingerprint. The post-PUT replica ETag audit
-therefore skips encrypted sources. Managed-SSE sources forward no checksum on
+reports that ETag for the replica. A target that computes its own ETag can
+return a different value for SSE-KMS or for an older SSE-S3 source. The
+post-PUT replica ETag audit skips encrypted sources. Managed-SSE sources forward no checksum on
 the replication PUT either, so a target that transforms their payload is not
 detected. See
 `docs/operations/replication-outbound-transport.md`.
@@ -62,8 +72,9 @@ already copied to backups, logs, caches, or replicas. Restrict access to those
 copies separately. Rolling back to an older server also restores its listing
 behavior, so keep the upgraded listing protection on every serving node.
 
-To obtain a protected ETag, read the object with its encryption credentials and
-write it through the upgraded encryption path. Verify the resulting plaintext
+To migrate an older SSE-S3 object to a content MD5, read it with authorization
+and upload it through the new SSE-S3 writer. SSE-C and SSE-KMS use the same
+procedure to migrate to a protected ETag. Verify the resulting plaintext
 and application references before retiring an old copy. A server-side copy
 that preserves the source ETag is insufficient.
 

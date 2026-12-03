@@ -19,7 +19,9 @@ pub(crate) use admin_bucket_identity::current_admin_bucket_incarnations;
 pub use admin_bucket_identity::verified_account_bucket_usage;
 pub mod local_snapshot;
 mod scan_progress;
+mod snapshot_view;
 pub use scan_progress::load_bucket_scan_progress_for_admin;
+pub use snapshot_view::{AdminUsageSnapshot, load_admin_usage_snapshot};
 
 use crate::storage_api_contracts::{
     bucket::{BucketOperations as _, BucketOptions},
@@ -637,7 +639,7 @@ fn stale_data_usage_persist_reason_for_source(
 /// Store data usage info to backend storage
 #[instrument(skip(store))]
 pub async fn store_data_usage_in_backend(data_usage_info: DataUsageInfo, store: Arc<ECStore>) -> Result<(), Error> {
-    reject_admin_usage_projection(&data_usage_info)?;
+    reject_display_only_usage(&data_usage_info)?;
     if data_usage_info.usage_snapshot_converged == Some(false) {
         return Err(Error::other(
             "nonconverged data usage observations cannot replace the quota-authoritative snapshot",
@@ -667,7 +669,7 @@ async fn save_data_usage_in_backend(
     store: Arc<ECStore>,
     expected_publication_epoch: u64,
 ) -> Result<(), Error> {
-    reject_admin_usage_projection(&data_usage_info)?;
+    reject_display_only_usage(&data_usage_info)?;
     let data =
         serde_json::to_vec(&data_usage_info).map_err(|e| Error::other(format!("Failed to serialize data usage info: {e}")))?;
 
@@ -957,10 +959,21 @@ fn data_usage_contains_bucket(data_usage_info: &DataUsageInfo, bucket: &str) -> 
 }
 
 fn advance_data_usage_last_update(data_usage_info: &mut DataUsageInfo) {
+    let previous = data_usage_info.snapshot_identity();
     let now = SystemTime::now();
     data_usage_info.last_update = Some(match data_usage_info.last_update {
         Some(last_update) if last_update >= now => last_update.checked_add(Duration::from_nanos(1)).unwrap_or(now),
         _ => now,
+    });
+    let current = data_usage_info.snapshot_identity();
+    // Namespace cleanup advances the root revision without rescanning the surviving buckets.
+    // Carry only observations bound to the root we read. Their sources and completion times stay intact.
+    data_usage_info.usage_snapshot_bucket_observations.retain(|_, observation| {
+        if observation.snapshot_identity != previous {
+            return false;
+        }
+        observation.snapshot_identity = current;
+        true
     });
 }
 
@@ -1282,14 +1295,17 @@ fn parse_usage_snapshot(buf: &[u8]) -> Result<DataUsageInfo, Error> {
             e.column()
         ))
     })?;
-    reject_admin_usage_projection(&info)?;
+    reject_display_only_usage(&info)?;
     for usage in info.buckets_usage.values_mut() {
         usage.normalize_usage_provenance();
     }
     Ok(info)
 }
 
-fn reject_admin_usage_projection(info: &DataUsageInfo) -> Result<(), Error> {
+fn reject_display_only_usage(info: &DataUsageInfo) -> Result<(), Error> {
+    if info.usage_snapshot_certified_buckets.is_some() {
+        return Err(Error::other("completed-bucket sidecar is not a namespace baseline"));
+    }
     if info.usage_snapshot_admin_projection {
         return Err(Error::other("admin usage projections cannot be persisted or used as a storage baseline"));
     }
@@ -2121,6 +2137,9 @@ impl BucketUsageAccumulator {
 }
 
 pub fn quota_object_size(object: &ObjectInfo) -> Result<u64, Error> {
+    if crate::bucket::metadata::is_vector_pagination_session(&object.bucket, &object.name) {
+        return Ok(0);
+    }
     // A compressed object may carry -1 while the transformed size is unknown
     // (legacy streaming sentinel). In that case the persisted physical size
     // is still a valid accounting floor; every other negative value is corrupt.
@@ -2460,54 +2479,84 @@ pub async fn seed_bucket_usage_memory_for_test(bucket: &str, size: u64) {
     .await;
 }
 
+/// A successful PUT's change to logical bucket usage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PutUsageReceipt {
+    had_live_version: bool,
+    replaced: ReplacedVersion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplacedVersion {
+    Absent,
+    DeleteMarker,
+    Data(u64),
+}
+
+impl PutUsageReceipt {
+    pub(crate) fn from_predecessors(had_live_version: bool, replaced: Option<&ObjectInfo>) -> Result<Self, Error> {
+        let replaced = match replaced {
+            None => ReplacedVersion::Absent,
+            Some(info) if info.delete_marker => ReplacedVersion::DeleteMarker,
+            Some(info) => ReplacedVersion::Data(quota_object_size(info)?),
+        };
+        Ok(Self {
+            had_live_version,
+            replaced,
+        })
+    }
+
+    pub(crate) fn replaced_size(&self) -> u64 {
+        match self.replaced {
+            ReplacedVersion::Data(size) => size,
+            ReplacedVersion::Absent | ReplacedVersion::DeleteMarker => 0,
+        }
+    }
+
+    /// Apply this committed version change to the bucket's immediate usage counters.
+    pub async fn record(self, bucket: &str, new_size: u64) {
+        ensure_bucket_usage_cached(bucket).await;
+        let mut cache = memory_cache().write().await;
+        let entry = cache
+            .entry(bucket.to_owned())
+            .or_insert_with(|| cached_bucket_usage_now(BucketUsageInfo::default()));
+        entry.usage.size = entry.usage.size.saturating_sub(self.replaced_size()).saturating_add(new_size);
+        if !self.had_live_version {
+            entry.usage.objects_count = entry.usage.objects_count.saturating_add(1);
+        }
+        if !matches!(self.replaced, ReplacedVersion::Data(_)) {
+            entry.usage.versions_count = entry.usage.versions_count.saturating_add(1);
+        }
+        if self.replaced == ReplacedVersion::DeleteMarker {
+            entry.usage.delete_markers_count = entry.usage.delete_markers_count.saturating_sub(1);
+        }
+        let now = SystemTime::now();
+        entry.refreshed_at = now;
+        entry.usage_updated_at = now;
+        entry.dirty = true;
+        entry.stale_snapshot_pending = false;
+        entry.pending_scanner_position = None;
+    }
+}
+
 /// Fast in-memory update for immediate quota and admin usage consistency.
 pub async fn record_bucket_object_write_memory(bucket: &str, previous_current_size: Option<u64>, new_size: u64) {
-    record_bucket_object_write_memory_inner(bucket, previous_current_size, new_size, false).await;
+    PutUsageReceipt {
+        had_live_version: previous_current_size.is_some(),
+        replaced: previous_current_size.map_or(ReplacedVersion::Absent, ReplacedVersion::Data),
+    }
+    .record(bucket, new_size)
+    .await;
 }
 
 /// Fast in-memory update for versioned object writes.
 pub async fn record_bucket_object_version_write_memory(bucket: &str, previous_current_size: Option<u64>, new_size: u64) {
-    record_bucket_object_write_memory_inner(bucket, previous_current_size, new_size, true).await;
-}
-
-async fn record_bucket_object_write_memory_inner(
-    bucket: &str,
-    previous_current_size: Option<u64>,
-    new_size: u64,
-    creates_new_version: bool,
-) {
-    ensure_bucket_usage_cached(bucket).await;
-
-    let mut cache = memory_cache().write().await;
-    let entry = cache
-        .entry(bucket.to_string())
-        .or_insert_with(|| cached_bucket_usage_now(BucketUsageInfo::default()));
-
-    if creates_new_version {
-        entry.usage.size = entry.usage.size.saturating_add(new_size);
-        if previous_current_size.is_none() {
-            entry.usage.objects_count = entry.usage.objects_count.saturating_add(1);
-        }
-        entry.usage.versions_count = entry.usage.versions_count.saturating_add(1);
-    } else {
-        match previous_current_size {
-            Some(previous_size) => {
-                entry.usage.size = entry.usage.size.saturating_sub(previous_size).saturating_add(new_size);
-            }
-            None => {
-                entry.usage.size = entry.usage.size.saturating_add(new_size);
-                entry.usage.objects_count = entry.usage.objects_count.saturating_add(1);
-                entry.usage.versions_count = entry.usage.versions_count.saturating_add(1);
-            }
-        }
+    PutUsageReceipt {
+        had_live_version: previous_current_size.is_some(),
+        replaced: ReplacedVersion::Absent,
     }
-
-    let now = SystemTime::now();
-    entry.refreshed_at = now;
-    entry.usage_updated_at = now;
-    entry.dirty = true;
-    entry.stale_snapshot_pending = false;
-    entry.pending_scanner_position = None;
+    .record(bucket, new_size)
+    .await;
 }
 
 /// Degraded in-memory update for an object write whose previous current size
@@ -3698,6 +3747,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
             ctx,
             bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
         })
     }
 
@@ -5791,6 +5841,26 @@ mod tests {
     }
 
     #[test]
+    fn quota_exempt_sessions_require_the_vector_storage_bucket_and_session_key() {
+        let table = uuid::Uuid::new_v4();
+        let session = "b".repeat(64);
+        let key = format!(".rustfs-table/{table}/query-results/{session}.session");
+        let size = |bucket: &str, name: &str| {
+            quota_object_size(&ObjectInfo {
+                bucket: bucket.to_owned(),
+                name: name.to_owned(),
+                size: 17,
+                ..Default::default()
+            })
+            .expect("quota size")
+        };
+        assert_eq!(size("rustfs-v-abc", &key), 0);
+        assert_eq!(size("general-bucket", &key), 17);
+        assert_eq!(size("rustfs-v-abc", &key.replace("/query-results/", "/dataset/")), 17);
+        assert_eq!(size("rustfs-v-abc", &key.replace(&session, "other")), 17);
+    }
+
+    #[test]
     fn quota_object_size_accepts_compressed_unknown_actual_size_sentinel() {
         let mut metadata = HashMap::new();
         rustfs_utils::http::insert_str(
@@ -7436,6 +7506,46 @@ mod tests {
                 .map(|usage| { (usage.objects_count, usage.versions_count, usage.delete_markers_count, usage.size,) }),
             Some((2, 2, 1, 30))
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn put_usage_charges_the_replaced_version_and_counts_markers_separately() {
+        let bucket = "put-usage-versions";
+        let baseline = BucketUsageInfo {
+            objects_count: 1,
+            versions_count: 2,
+            size: 90,
+            ..Default::default()
+        };
+        let null = ObjectInfo {
+            size: 20,
+            actual_size: 20,
+            ..Default::default()
+        };
+        let marker = ObjectInfo {
+            delete_marker: true,
+            ..Default::default()
+        };
+        for (mut initial, had_live, replaced, expected) in [
+            (baseline.clone(), true, Some(&null), (100, 1, 2, 0)),
+            (baseline.clone(), true, None, (120, 1, 3, 0)),
+            (baseline, true, Some(&marker), (120, 1, 3, 0)),
+            (BucketUsageInfo::default(), false, Some(&marker), (30, 1, 1, 0)),
+        ] {
+            initial.delete_markers_count = u64::from(replaced.is_some_and(|version| version.delete_marker));
+            clear_usage_memory_cache_for_test().await;
+            replace_bucket_usage_memory_from_authoritative(bucket, initial, SystemTime::now()).await;
+            let receipt = PutUsageReceipt::from_predecessors(had_live, replaced).expect("valid version sizes");
+            receipt.record(bucket, 30).await;
+            let cache = memory_cache().read().await;
+            let usage = &cache[bucket].usage;
+            assert_eq!(
+                (usage.size, usage.objects_count, usage.versions_count, usage.delete_markers_count),
+                expected
+            );
+        }
+        clear_usage_memory_cache_for_test().await;
     }
 
     #[tokio::test]

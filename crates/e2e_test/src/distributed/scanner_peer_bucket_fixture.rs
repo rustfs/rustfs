@@ -570,10 +570,7 @@ impl PeerBucketRun {
             dist,
             buckets,
             objects: Vec::new(),
-            barrier: ScannerBarrier {
-                directory: barrier_dir,
-                nonce,
-            },
+            barrier: ScannerBarrier::new(barrier_dir, nonce),
             topology: Value::Null,
             artifacts,
             keep_artifacts,
@@ -1353,12 +1350,16 @@ impl Drop for PeerBucketRun {
     }
 }
 
-pub(super) struct ScannerBarrier {
+pub(crate) struct ScannerBarrier {
     directory: PathBuf,
     nonce: String,
 }
 
 impl ScannerBarrier {
+    pub(crate) fn new(directory: PathBuf, nonce: String) -> Self {
+        Self { directory, nonce }
+    }
+
     pub fn enable_worker_observation(&self, pid: u32, gate: &Value) -> TestResult {
         let stage = "before_start_snapshot";
         if gate["nonce"].as_str() != Some(self.nonce.as_str())

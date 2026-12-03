@@ -91,9 +91,9 @@ pub enum HealProgressState {
 pub struct HealProgress {
     #[serde(default)]
     pub kind: HealProgressKind,
-    /// Objects scanned
+    /// Object scans completed across all passes of this task.
     pub objects_scanned: u64,
-    /// Objects healed
+    /// Object repairs completed across all passes of this task.
     pub objects_healed: u64,
     /// Objects failed
     pub objects_failed: u64,

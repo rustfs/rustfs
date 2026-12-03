@@ -532,6 +532,7 @@ mod decommission_lock_order_tests {
             ),
             ctx,
             bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
         });
         crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
         (store, refresh_calls)
@@ -4148,6 +4149,97 @@ mod decommission_lock_order_tests {
             .expect("decommission activation should proceed after the commit releases its probe")
             .expect("decommission activation should not panic")
             .expect("decommission activation should commit after the probe release");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn waiting_put_does_not_hold_capacity_needed_by_conditional_commit_and_activation() {
+        use crate::set_disk::{PutObjectCommitBarrier, PutObjectCommitPause};
+        use crate::storage_api_contracts::object::HTTPPreconditions;
+        run_large_stack_current_thread_async_test("staged-put-activation", || async {
+            let (_dirs, store, _peer) = test_three_pool_stores_with_isolated_node_contexts(None).await;
+            let bucket = test_bucket("staged-put-activation");
+            let object = "entry";
+            store.make_bucket(&bucket, &MakeBucketOptions::default()).await.unwrap();
+            let seeded = store.pools[2]
+                .put_object(
+                    &bucket,
+                    object,
+                    &mut PutObjReader::from_vec(b"before".to_vec()),
+                    &ObjectOptions::default(),
+                )
+                .await
+                .unwrap();
+            let layout = DecommissionErasureLayout { data: 1, parity: 0 };
+            set_decommission_capacity_info_overrides_for_test(
+                store.id,
+                vec![vec![
+                    DecommissionPoolCapacityInfo::for_test(0, layout, 0, 1024, 1024),
+                    DecommissionPoolCapacityInfo::for_test(1, layout, 1024, 1024, 0),
+                    DecommissionPoolCapacityInfo::for_test(2, layout, 1024, 1024, 0),
+                ]],
+            );
+
+            let after = PutObjectCommitBarrier::install(&bucket, object, PutObjectCommitPause::AfterNamespace);
+            let conditional_store = Arc::clone(&store);
+            let conditional_bucket = bucket.clone();
+            let conditional = tokio::spawn(async move {
+                conditional_store
+                    .put_object(
+                        &conditional_bucket,
+                        object,
+                        &mut PutObjReader::from_vec(b"conditional".to_vec()),
+                        &ObjectOptions {
+                            http_preconditions: Some(HTTPPreconditions {
+                                if_match: seeded.etag,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            });
+            after.wait_until_paused().await;
+            let before = PutObjectCommitBarrier::install(&bucket, object, PutObjectCommitPause::BeforeNamespace);
+            let ordinary_store = Arc::clone(&store);
+            let ordinary_bucket = bucket.clone();
+            let ordinary = tokio::spawn(async move {
+                ordinary_store.pools[2]
+                    .put_object(
+                        &ordinary_bucket,
+                        object,
+                        &mut PutObjReader::from_vec(b"ordinary".to_vec()),
+                        &ObjectOptions {
+                            decommission_capacity_admission: Some(Arc::clone(&ordinary_store)),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            });
+            before.wait_until_paused().await;
+            before.release_and_wait_until_namespace_pending().await;
+            assert!(!before.namespace_acquired());
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                store.save_current_pool_meta_for_decommission_start(&[0], Vec::new()),
+            )
+            .await
+            .expect("an object-lock waiter must leave capacity available to activation")
+            .expect("activate decommission of a separate source");
+            drop(after);
+            drop(before);
+            conditional
+                .await
+                .unwrap()
+                .expect("publish under the active capacity reservation");
+            let written = ordinary.await.unwrap().expect("publish the queued PUT");
+            let visible = store
+                .get_object_info(&bucket, object, &ObjectOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(visible.etag, written.etag);
+        });
     }
 
     #[test]

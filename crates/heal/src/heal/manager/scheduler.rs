@@ -645,7 +645,7 @@ impl HealManager {
 
                                 let active_duplicate_task_id = {
                                     let active_heals_guard = retry_active_heals.lock().await;
-                                    active_heal_for_dedup_key(&active_heals_guard, &retry_key).map(|(task_id, _)| task_id)
+                                    active_heal_for_dedup_key(&active_heals_guard, &retry_key)
                                 };
                                 if let Some(active_duplicate_task_id) = active_duplicate_task_id {
                                     retrying_heals_for_spawn.lock().await.remove(&retry_request_id);

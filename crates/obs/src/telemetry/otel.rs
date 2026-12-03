@@ -1612,6 +1612,8 @@ mod tests {
         tokio::task::spawn_blocking(move || {
             Command::new(env::current_exe().expect("resolve test executable"))
                 .args(["--exact", &test_name, "--nocapture"])
+                // Exercise the configured logger level even when the parent filters out INFO.
+                .env_remove("RUST_LOG")
                 .env_remove("HTTP_PROXY")
                 .env_remove("HTTPS_PROXY")
                 .env_remove("http_proxy")

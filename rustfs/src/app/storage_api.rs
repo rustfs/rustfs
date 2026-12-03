@@ -1202,7 +1202,7 @@ pub(crate) mod bucket {
             user_defined: &HashMap<String, String>,
             user_tags: String,
             status: ReplicationStatusType,
-            opts: crate::storage::storage_api::StorageObjectOptions,
+            replication_request: bool,
         ) -> ReplicateDecision {
             must_replicate_with_type(
                 bucket,
@@ -1210,7 +1210,7 @@ pub(crate) mod bucket {
                 user_defined,
                 user_tags,
                 status,
-                opts,
+                replication_request,
                 replication_contracts::ReplicationType::Object,
             )
             .await
@@ -1222,7 +1222,7 @@ pub(crate) mod bucket {
             user_defined: &HashMap<String, String>,
             user_tags: String,
             status: ReplicationStatusType,
-            opts: crate::storage::storage_api::StorageObjectOptions,
+            replication_request: bool,
         ) -> ReplicateDecision {
             must_replicate_with_type(
                 bucket,
@@ -1230,7 +1230,7 @@ pub(crate) mod bucket {
                 user_defined,
                 user_tags,
                 status,
-                opts,
+                replication_request,
                 replication_contracts::ReplicationType::Metadata,
             )
             .await
@@ -1242,12 +1242,13 @@ pub(crate) mod bucket {
             user_defined: &HashMap<String, String>,
             user_tags: String,
             status: ReplicationStatusType,
-            opts: crate::storage::storage_api::StorageObjectOptions,
+            replication_request: bool,
             op_type: replication_contracts::ReplicationType,
         ) -> ReplicateDecision {
             #[cfg(test)]
             MUST_REPLICATE_OBJECT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mopts = ReplicationObjectBridge::must_replicate_options(user_defined, user_tags, status, op_type, opts);
+            let mopts =
+                ReplicationObjectBridge::must_replicate_options(user_defined, user_tags, status, op_type, replication_request);
             ReplicationObjectBridge::must_replicate(bucket, object, mopts).await
         }
 
@@ -1489,7 +1490,6 @@ pub(crate) mod concurrency {
     pub(crate) use crate::storage::storage_api::concurrency_consumer::{
         ConcurrencyManager, DiskReadAdmission, ForegroundWriteAdmission, GetObjectGuard, IoQueueStatus, IoStrategy,
         PutObjectGuard, SNOWBALL_STAGING_BYTES_LIMIT, get_concurrency_aware_buffer_size, get_concurrency_manager,
-        get_put_concurrency_aware_buffer_size,
     };
 }
 
@@ -1627,7 +1627,6 @@ pub(crate) mod admin_usecase {
 }
 
 pub(crate) mod managed {
-    pub(crate) use crate::storage::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX;
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::managed::ManagedTableId;
     pub(crate) use crate::storage::storage_api::managed::delete_managed_bucket_with_precheck_and_preparation;
@@ -1638,6 +1637,7 @@ pub(crate) mod managed {
         acquire_bucket_incarnation_fence, get_bucket_metadata, make_managed_bucket, mutate_managed_bucket_config_with_precheck,
         validate_bucket_incarnation_fence,
     };
+    pub(crate) use crate::storage::storage_api::managed::{BUCKET_VECTOR_STORAGE_PREFIX, is_vector_pagination_session};
     pub(crate) use crate::storage::storage_api::managed::{DeleteAccounting, HealOpts};
 }
 
@@ -1803,6 +1803,7 @@ pub(crate) mod multipart_usecase {
 
     pub(crate) use super::{
         access, bucket, compression, data_usage, error, helper, io, options, request_context, s3_api, set_disk, sse,
+        storage_class,
     };
     pub(crate) use crate::storage::storage_api::{
         DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY,

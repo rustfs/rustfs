@@ -70,6 +70,8 @@ pub struct PartInfo {
     pub size: usize,
     pub etag: Option<String>,
     pub actual_size: i64,
+    /// Checksums recorded when the part was uploaded, keyed by algorithm name.
+    pub checksums: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Default)]

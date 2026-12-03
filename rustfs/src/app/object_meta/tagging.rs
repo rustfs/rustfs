@@ -229,7 +229,7 @@ impl ObjectMetaUsecase {
             &existing.user_defined,
             tags.clone(),
             existing.replication_status,
-            opts.clone(),
+            opts.replication_request,
         )
         .await;
         if decision.replicate_any() {
@@ -350,7 +350,7 @@ impl ObjectMetaUsecase {
             &existing_object_info.user_defined,
             String::new(),
             existing_object_info.replication_status.clone(),
-            opts.clone(),
+            opts.replication_request,
         )
         .await;
         if dsc.replicate_any() {

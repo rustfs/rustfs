@@ -30,6 +30,6 @@ mod event_name;
 mod region;
 
 pub use body::{Body, BodyTooLarge};
-pub use error::{S3Error, S3ErrorCode, S3ErrorParts, S3Result, StdError};
+pub use error::{S3Error, S3ErrorCode, S3ErrorParts, S3Result, StdError, error_source_ref, shared_error_source};
 pub use event_name::{EventName, ParseEventNameError, deserialize_persisted_event_name, event_schema_version};
 pub use region::{InvalidRegion, Region};

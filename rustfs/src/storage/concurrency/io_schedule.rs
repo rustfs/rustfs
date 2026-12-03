@@ -1358,12 +1358,12 @@ pub fn get_concurrency_aware_buffer_size(file_size: i64, base_buffer_size: usize
 }
 
 pub fn get_put_concurrency_aware_buffer_size(file_size: i64, base_buffer_size: usize) -> usize {
-    let concurrent_requests = ACTIVE_PUT_REQUESTS.load(Ordering::Relaxed);
+    metrics::gauge!("rustfs_concurrent_put_requests").set(super::PutObjectGuard::active_s3_count() as f64);
+    active_put_buffer_size(file_size, base_buffer_size)
+}
 
-    {
-        use metrics::gauge;
-        gauge!("rustfs_concurrent_put_requests").set(concurrent_requests as f64);
-    }
+pub(super) fn active_put_buffer_size(file_size: i64, base_buffer_size: usize) -> usize {
+    let concurrent_requests = ACTIVE_PUT_REQUESTS.load(Ordering::Relaxed);
 
     compute_concurrency_aware_buffer_size(file_size, base_buffer_size, concurrent_requests, load_concurrency_thresholds())
 }

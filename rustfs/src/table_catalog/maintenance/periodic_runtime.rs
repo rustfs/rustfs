@@ -597,6 +597,8 @@ fn observe_vector_pass(result: Result<VectorMaintenancePassReport, ()>, degraded
                 subsystem = LOG_SUBSYSTEM,
                 result = "failed",
                 failed = report.failed,
+                manual_review = report.manual_review,
+                first_error = ?report.first_error,
                 "Vector maintenance work failed"
             );
             *degraded = true;

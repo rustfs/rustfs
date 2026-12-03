@@ -49,6 +49,7 @@ use tokio::time::{Duration, advance};
 
 const TEST_DEFAULT_SCANNER_CYCLE_SECS: u64 = 24 * 60 * 60;
 
+mod certified_bucket_snapshot;
 mod cycle_budget_publication;
 pub(super) mod cycle_persist_failure;
 mod gate_self_heal;
@@ -375,6 +376,47 @@ async fn restarted_main_loop_completes_durable_pause_backlog_catch_up() {
 
     global_metrics().set_cycle(None).await;
     crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+}
+
+#[tokio::test]
+#[serial]
+async fn running_main_loop_reports_claimed_epoch_across_restart() {
+    let (_temp_dir, store) = setup_scanner_cycle_store().await;
+    let mut previous_epoch = 0;
+    let mut previous_cycle = 0;
+    for _ in 0..2 {
+        let ctx = CancellationToken::new();
+        let ready = ScannerRuntimeObservedProbe::install(&store, false);
+        let task = tokio::spawn(run_data_scanner(ctx.clone(), store.clone()));
+        let (epoch, cycle) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                ready.wait().await;
+                if let Ok((epoch, cycle)) = read_scanner_status_fence(store.clone()).await
+                    && epoch > previous_epoch
+                    && cycle.next > previous_cycle
+                {
+                    break (epoch, cycle.next);
+                }
+            }
+        })
+        .await
+        .expect("each scanner leadership claim must advance a persisted cycle");
+        let status = scanner_cycle_recovery_status();
+
+        ctx.cancel();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("scanner must stop after cancellation")
+            .expect("scanner task must not panic")
+            .expect("scanner must exit cleanly");
+        drop(ready);
+
+        assert_eq!(status.state, "healthy");
+        assert_eq!(status.leader_epoch, Some(epoch));
+        assert_eq!(scanner_cycle_recovery_status().leader_epoch, None);
+        previous_epoch = epoch;
+        previous_cycle = cycle;
+    }
 }
 
 #[tokio::test]
@@ -1918,7 +1960,7 @@ async fn assert_bootstrap_authority_during_pending_put(drives_per_set: usize) {
             ScannerCycleScheduling {
                 requires_full_scan: true,
                 service_cohort: None,
-                scope_fallback: None,
+                scope_retry: None,
             },
         ),
     )
@@ -2006,7 +2048,7 @@ async fn assert_bootstrap_authority_during_pending_put(drives_per_set: usize) {
                     true,
                 ),
                 service_cohort: None,
-                scope_fallback: None,
+                scope_retry: None,
             },
         ),
     )
@@ -4681,15 +4723,40 @@ fn scanner_startup_treats_incomplete_usage_snapshot_as_cold() {
     legacy.usage_snapshot_complete = false;
 
     assert!(data_usage_info_is_cold(&legacy));
-    assert!(!data_usage_info_is_cold(&complete_usage_with_bucket_count(
-        Some(std::time::SystemTime::now()),
-        1,
-    )));
+    let mut certified = complete_usage_with_bucket_count(Some(std::time::SystemTime::now()), 1);
+    certified
+        .buckets_usage
+        .get_mut("bucket-0")
+        .expect("test bucket should be present")
+        .bucket_incarnation = Some(Uuid::from_u128(1).to_string());
+    assert!(!data_usage_info_is_cold(&certified));
     assert!(!data_usage_info_is_cold(&DataUsageInfo {
         last_update: Some(std::time::SystemTime::now()),
         usage_snapshot_complete: true,
         ..Default::default()
     }));
+}
+
+#[test]
+fn scanner_startup_treats_legacy_bucket_identity_as_cold() {
+    let legacy = complete_usage_with_bucket_count(Some(std::time::SystemTime::now()), 1);
+    assert!(data_usage_info_is_cold(&legacy));
+    assert!(usage_cache_needs_prompt_scan(&legacy, None));
+
+    let mut invalid = legacy.clone();
+    invalid
+        .buckets_usage
+        .get_mut("bucket-0")
+        .expect("test bucket should be present")
+        .bucket_incarnation = Some("not-a-uuid".to_owned());
+    assert!(data_usage_info_is_cold(&invalid));
+
+    let mut nil = legacy;
+    nil.buckets_usage
+        .get_mut("bucket-0")
+        .expect("test bucket should be present")
+        .bucket_incarnation = Some(Uuid::nil().to_string());
+    assert!(data_usage_info_is_cold(&nil));
 }
 
 #[test]
@@ -6100,6 +6167,26 @@ async fn scanner_usage_state_reset_bootstrap_survives_stale_cleanup_slots_after_
         persisted_usage_floor(store).await.is_err(),
         "bootstrap marker must still not become an authoritative usage floor"
     );
+}
+
+#[test]
+fn scanner_bootstrap_snapshot_recognizes_durable_generation_and_incarnation_history() {
+    let mut marker = scanner_usage_bootstrap_marker(std::time::SystemTime::UNIX_EPOCH, Some(9));
+    assert!(data_usage_info_is_bootstrap_pending(&marker));
+    marker.usage_snapshot_initial_bootstrap = true;
+    marker.usage_snapshot_initial_view_version = Some(1);
+    marker
+        .usage_snapshot_noninitial_buckets
+        .insert("small".into(), Uuid::from_u128(1).to_string());
+    let reopened: DataUsageInfo =
+        serde_json::from_slice(&serde_json::to_vec(&marker).expect("marker should encode")).expect("marker should reopen");
+    assert!(data_usage_info_is_bootstrap_pending(&reopened));
+    assert_eq!(reopened.usage_snapshot_rebuild_generation, marker.usage_snapshot_rebuild_generation);
+    let mut legacy = scanner_usage_bootstrap_marker(std::time::SystemTime::UNIX_EPOCH, Some(9));
+    legacy.usage_snapshot_rebuild_generation = None;
+    assert!(data_usage_info_is_bootstrap_pending(&legacy));
+    marker.objects_total_count = 1;
+    assert!(!data_usage_info_is_bootstrap_pending(&marker));
 }
 
 #[tokio::test]

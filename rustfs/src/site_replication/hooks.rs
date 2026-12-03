@@ -504,7 +504,8 @@ pub(crate) fn site_replication_bootstrap_plan(
                 is_delete_req: false,
                 user_req: Some(AddOrUpdateUserReq {
                     secret_key,
-                    policy: user.policy_name.clone(),
+                    // Policy mappings follow the identities and carry their own timestamps.
+                    policy: None,
                     status,
                 }),
                 api_version: Some(SITE_REPL_API_VERSION.to_string()),

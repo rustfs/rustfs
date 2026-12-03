@@ -556,6 +556,19 @@ pub(crate) async fn setup_local_scanner_store(pool_count: usize, drives_per_set:
     (temp_dir, store)
 }
 
+// The RPC entry point resolves a process-wide store. Serial worker tests share the resolver,
+// but each test owns its store and can drop the entire disk fixture.
+fn select_test_rpc_store(store: &Arc<ECStore>) {
+    static CURRENT: StdMutex<std::sync::Weak<ECStore>> = StdMutex::new(std::sync::Weak::new());
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        assert!(crate::storage_api::owner::ecstore_set_object_store_resolver(Arc::new(|| {
+            CURRENT.lock().unwrap().upgrade()
+        })));
+    });
+    *CURRENT.lock().unwrap() = Arc::downgrade(store);
+}
+
 #[tokio::test]
 async fn epoch_fenced_cache_save_uses_background_admission_on_every_disk() {
     #[derive(Clone)]
@@ -1558,6 +1571,7 @@ async fn scoped_scan_production_entry_preserves_deep_and_full_maintenance_work()
                     scan_mode,
                     scan_scope: requested_scope,
                     persisted_usage_baseline: baseline,
+                    completed_bucket_baseline: Ok(None),
                     observed_usage_candidate: None,
                     requires_full_scan,
                     resolved_scope_observer: Some(observer),
@@ -1652,6 +1666,7 @@ async fn scoped_scan_same_cycle_maintenance_rewalks_after_root_delivery_failure(
                     scan_mode: HealScanMode::Normal,
                     scan_scope: ScannerBucketScanScope::default(),
                     persisted_usage_baseline: None,
+                    completed_bucket_baseline: Ok(None),
                     observed_usage_candidate: None,
                     requires_full_scan: false,
                     resolved_scope_observer: None,
@@ -1709,6 +1724,7 @@ async fn scoped_scan_same_cycle_maintenance_rewalks_after_root_delivery_failure(
                     scan_mode,
                     scan_scope: ScannerBucketScanScope::default(),
                     persisted_usage_baseline: None,
+                    completed_bucket_baseline: Ok(None),
                     observed_usage_candidate: None,
                     requires_full_scan,
                     resolved_scope_observer: None,
@@ -5876,6 +5892,7 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
                 scan_mode: HealScanMode::Normal,
                 scan_scope: ScannerBucketScanScope::default(),
                 persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
                 observed_usage_candidate: None,
                 requires_full_scan: true,
                 service_cohort: None,
@@ -5986,6 +6003,7 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
                 scan_mode: HealScanMode::Normal,
                 scan_scope: ScannerBucketScanScope::default(),
                 persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
                 observed_usage_candidate: None,
                 requires_full_scan: true,
                 service_cohort: None,
@@ -6172,6 +6190,7 @@ async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> ScannerCycleStatus 
                 scan_mode: HealScanMode::Normal,
                 scan_scope: ScannerBucketScanScope::default(),
                 persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
                 observed_usage_candidate: None,
                 requires_full_scan: true,
                 resolved_scope_observer: None,

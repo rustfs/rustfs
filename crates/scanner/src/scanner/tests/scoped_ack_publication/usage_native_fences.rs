@@ -5,6 +5,84 @@ use super::*;
 
 #[tokio::test]
 #[serial]
+async fn decommission_keeps_stale_certificates_and_observations_out_of_both_publication_routes() {
+    let (directory, store) = candidate_store().await;
+    let (first_scan, first) = complete_candidate(&store, PROOF_CYCLE).await;
+    let certificate = first.buckets_usage[PROOF_BUCKET]
+        .usage_certification
+        .expect("measured baseline");
+    assert_eq!(
+        publish_candidate(&store, &first_scan, first, None).await.outcome(),
+        DataUsagePersistOutcome::Saved
+    );
+    let baseline = read_root(&store).await;
+    let companion_path = DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str();
+    let previous_companion = read_config_with_revision(store.clone(), companion_path).await.unwrap();
+
+    let mut reader = PutObjReader::from_vec(b"second".to_vec());
+    store.pools[0].disk_set[0]
+        .put_object(PROOF_BUCKET, "second", &mut reader, &ObjectOptions::default())
+        .await
+        .unwrap();
+    crate::scanner_io::record_dirty_usage_bucket(PROOF_BUCKET);
+    let (scan, candidate) = complete_candidate(&store, PROOF_CYCLE + 1).await;
+    assert_eq!(candidate.buckets_usage[PROOF_BUCKET].objects_count, 2);
+    assert_ne!(candidate.buckets_usage[PROOF_BUCKET].usage_certification, Some(certificate));
+    let mut observation = candidate.clone();
+    observation.usage_snapshot_converged = Some(false);
+    observation.usage_snapshot_observational = true;
+    observation.buckets_usage.get_mut(PROOF_BUCKET).unwrap().mark_observed();
+    let dirty_before = crate::scanner_io::dirty_usage_buckets_for_tests();
+
+    store.pool_meta.write().await.pools[0].decommission = Some(crate::storage_api::owner::EcstorePoolDecommissionInfo {
+        failed: true,
+        ..Default::default()
+    });
+    for pending in [candidate, observation.clone()] {
+        let result = publish_candidate(&store, &scan, pending, None).await;
+        assert_eq!(result.outcome(), DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::DataMovement));
+        assert_eq!(read_root(&store).await, baseline);
+        assert_eq!(
+            read_config_with_revision(store.clone(), companion_path).await.unwrap(),
+            previous_companion
+        );
+        assert_eq!(crate::scanner_io::dirty_usage_buckets_for_tests(), dirty_before);
+    }
+    let published: DataUsageInfo = serde_json::from_slice(baseline.0.as_ref().unwrap()).unwrap();
+    assert_eq!(published.buckets_usage[PROOF_BUCKET].objects_count, 1);
+    assert_eq!(published.buckets_usage[PROOF_BUCKET].usage_certification, Some(certificate));
+    store.pool_meta.write().await.pools[0].decommission = None;
+    let released = publish_candidate(&store, &scan, observation, None).await;
+    assert!(!matches!(
+        released.outcome(),
+        DataUsagePersistOutcome::Deferred(_) | DataUsagePersistOutcome::Failed
+    ));
+    let companion = read_config_with_revision(store.clone(), companion_path).await.unwrap();
+    assert_ne!(companion, previous_companion, "the same observation is writable once the fence clears");
+    let observed: DataUsageInfo = serde_json::from_slice(companion.0.as_ref().unwrap()).unwrap();
+    assert_eq!(observed.buckets_usage[PROOF_BUCKET].objects_count, 2);
+    assert!(observed.buckets_usage[PROOF_BUCKET].usage_certification.is_none());
+    assert_eq!(read_root(&store).await, baseline);
+
+    crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+    drop(store);
+    let path = directory.path().to_owned();
+    directory.close().expect("remove publication fixtures");
+    assert!(!path.exists());
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-15","assertion_id":"USAGE-15-A02","status":"PASS",
+            "evidence":{"decommission_fenced":["primary","observed companion"],"certified_objects":1,"candidate_objects":2,
+                "retained_dirty_buckets":dirty_before.len(),"companion_released_after_fence":true}})
+    );
+    println!(
+        "usage_cleanup: {}",
+        serde_json::json!({"case_id":"USAGE-15","status":"PASS","fixture_removed":true})
+    );
+}
+
+#[tokio::test]
+#[serial]
 async fn usage_drain_lease_and_epoch_loss_reject_real_root_without_restarting_deadline() {
     // The real disk transition uses the production grace, not the 50 ms
     // test-only coordinator shortcut. Both phases retain this one deadline.

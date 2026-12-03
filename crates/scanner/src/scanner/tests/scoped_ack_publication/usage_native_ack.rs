@@ -157,3 +157,19 @@ async fn usage_duplicate_lost_and_reordered_ack_retains_post_walk_mutations() {
     );
     println!("usage_cleanup: {}", serde_json::json!({"case_id": "USAGE-14", "status": "PASS"}));
 }
+
+#[tokio::test]
+#[serial]
+async fn usage_pending_bucket_never_falls_back_to_a_generation_ack() {
+    let retained = dirty_buckets_after_mismatched_root_proof().await;
+    assert!(retained > 0);
+    let sources = all_source_ack_publication_evidence().await;
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({
+            "case_id": "USAGE-14", "assertion_id": "USAGE-14-A02", "status": "PASS",
+            "evidence": {"retained_after_mismatched_root": retained, "source_publication": sources},
+        })
+    );
+    println!("usage_cleanup: {}", serde_json::json!({"case_id": "USAGE-14", "status": "PASS"}));
+}

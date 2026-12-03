@@ -40,6 +40,36 @@ use rustfs_gateway::{
 use rustfs_gateway_types::{ETag, ErrorCode, Timestamp, TimestampFormat};
 use rustfs_s3_types::S3Error;
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::future::Future;
+
+tokio::task_local! {
+    static CURRENT_503_SUBCAUSE: Cell<Option<&'static str>>;
+}
+
+/// Runs `future` with a task-local slot that captures the fine-grained subcause of any HTTP 503
+/// rendered by [`handler_error`] so [`crate::server::gateway_stack::GatewayStack::call`] can
+/// emit `x-rustfs-503-subcause` on the outer response without widening the gateway's closed
+/// inner `x-rustfs-error-cause` set.
+pub(in crate::server) async fn scope_503_subcause<F: Future>(future: F) -> (F::Output, Option<&'static str>) {
+    CURRENT_503_SUBCAUSE
+        .scope(Cell::new(None), async move {
+            let out = future.await;
+            let subcause = CURRENT_503_SUBCAUSE.try_with(Cell::get).ok().flatten();
+            (out, subcause)
+        })
+        .await
+}
+
+fn s3_code_metric_label(code: &rustfs_s3_types::S3ErrorCode) -> &'static str {
+    match code.as_str() {
+        "ServiceUnavailable" => "ServiceUnavailable",
+        "SlowDown" => "SlowDown",
+        "SlowDownRead" => "SlowDownRead",
+        "Busy" => "Busy",
+        _ => "Other503",
+    }
+}
 
 const LOG_COMPONENT_STORAGE: &str = "storage";
 const LOG_SUBSYSTEM_OBJECT: &str = "object";
@@ -146,14 +176,21 @@ fn sanitize_gateway_error_message(message: Cow<'static, str>) -> Cow<'static, st
 /// message (the code's legacy default when the error carries none), and every response header it
 /// carries. A custom code without a status is answered `500`, as the legacy writer answers it.
 pub(crate) fn handler_error(error: S3Error) -> HandlerError {
-    let parts = error.into_parts();
     // A custom code nobody gave a status is answered `500` with its own code and message, as the
     // legacy writer answers it (it falls back to 500 when neither the error nor its code has a
     // status); peers read the code from that body, e.g. the tier handlers' `TierNotFound`.
-    let status = parts
-        .status
-        .or_else(|| parts.code.status_code())
-        .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+    let status = error.status_code().unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+    if status == http::StatusCode::SERVICE_UNAVAILABLE {
+        let subcause = crate::error::classify_s3_503_subcause(
+            error.code(),
+            error.message(),
+            error.headers(),
+            error.source().map(|source| source as _),
+        );
+        rustfs_io_metrics::s3_http_metrics::record_s3_http_503_response(s3_code_metric_label(error.code()), subcause);
+        let _ = CURRENT_503_SUBCAUSE.try_with(|slot| slot.set(Some(subcause)));
+    }
+    let parts = error.into_parts();
     // A declared code compares equal to the custom code of the same spelling and status.
     let code = ErrorCode::custom(parts.code.as_str().to_owned(), status);
     let headers = parts.headers.unwrap_or_default();

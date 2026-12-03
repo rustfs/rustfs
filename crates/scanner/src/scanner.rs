@@ -23,9 +23,9 @@ use self::heal_info::{
     resolve_background_heal_info_for_cycle, save_background_heal_info_for_epoch, scanner_bitrot_start_for_cycle,
 };
 use crate::data_usage_define::{
-    BACKGROUND_HEAL_INFO_PATH, DATA_USAGE_BLOOM_NAME_PATH, DATA_USAGE_OBJ_NAME_PATH, DATA_USAGE_OBSERVED_OBJ_NAME_PATH,
-    DATA_USAGE_RECOVERY_PATH, DataUsageCache, DataUsageCacheRevision, LEGACY_DATA_USAGE_OBJ_NAME_PATH, read_config_revision,
-    read_config_with_revision,
+    BACKGROUND_HEAL_INFO_PATH, DATA_USAGE_BLOOM_NAME_PATH, DATA_USAGE_CERTIFIED_BUCKETS_OBJ_NAME_PATH, DATA_USAGE_OBJ_NAME_PATH,
+    DATA_USAGE_OBSERVED_OBJ_NAME_PATH, DATA_USAGE_RECOVERY_PATH, DataUsageCache, DataUsageCacheRevision,
+    LEGACY_DATA_USAGE_OBJ_NAME_PATH, read_config_revision, read_config_with_revision,
 };
 use crate::runtime_config::{
     ScannerRuntimeConfig, ScannerRuntimeConfigSource, refresh_scanner_runtime_config_from_global, scanner_bitrot_cycle,
@@ -76,11 +76,10 @@ use crate::storage_api::scan::{
 use crate::{
     DiskError, ECStore, EcstoreError, ListPathRawOptions, RUSTFS_META_BUCKET, SCANNER_PUBLICATION_EPOCH_CHANGED,
     ScannerLifecycleConfigExt as _, ScannerReplicationConfigExt as _, delete_config_with_publication_admission_for_epoch,
-    get_lifecycle_config, get_replication_config, invalidate_admin_data_usage_snapshot_cache,
-    invalidate_data_usage_snapshot_cache, list_path_raw, read_config, replace_bucket_usage_memory_from_info, save_config,
-    save_config_shared_with_preconditions_and_lease_fence_and_scope, save_config_with_preconditions,
-    save_config_with_publication_admission_for_epoch, scanner_publication_admission_for_epoch, scanner_publication_epoch,
-    scanner_publication_epoch_changed,
+    invalidate_admin_data_usage_snapshot_cache, invalidate_data_usage_snapshot_cache, list_path_raw, read_config,
+    replace_bucket_usage_memory_from_info, save_config, save_config_shared_with_preconditions_and_lease_fence_and_scope,
+    save_config_with_preconditions, save_config_with_publication_admission_for_epoch, scanner_publication_admission_for_epoch,
+    scanner_publication_epoch, scanner_publication_epoch_changed,
 };
 
 const LOG_COMPONENT_SCANNER: &str = "scanner";
@@ -654,7 +653,20 @@ where
 }
 
 fn data_usage_info_is_cold(info: &DataUsageInfo) -> bool {
-    !info.is_complete_bucket_usage_snapshot()
+    if !info.is_complete_bucket_usage_snapshot() {
+        return true;
+    }
+
+    // A complete snapshot from before bucket incarnations were persisted is
+    // readable, but it is not safe to reuse after a cold restart. The admin
+    // projection intentionally drops those values when it cannot bind them
+    // to the current storage identity, so force a scan to recertify them.
+    info.buckets_usage.values().any(|usage| {
+        usage
+            .bucket_incarnation
+            .as_deref()
+            .is_none_or(|incarnation| Uuid::parse_str(incarnation).map_or(true, |id| id.is_nil()))
+    })
 }
 
 pub(super) fn data_usage_info_has_persisted_baseline_identity(info: &DataUsageInfo) -> bool {
@@ -676,11 +688,20 @@ pub(super) fn data_usage_info_has_persisted_baseline_identity(info: &DataUsageIn
 }
 
 pub(super) fn data_usage_info_is_bootstrap_pending(info: &DataUsageInfo) -> bool {
-    let Some(last_update) = info.last_update else {
+    if !matches!(info.usage_snapshot_initial_view_version, None | Some(1))
+        || (info.usage_snapshot_initial_bootstrap && info.usage_snapshot_initial_view_version != Some(1))
+        || info
+            .usage_snapshot_rebuild_generation
+            .as_deref()
+            .is_some_and(|generation| Uuid::parse_str(generation).map_or(true, |id| id.is_nil()))
+        || info
+            .usage_snapshot_noninitial_buckets
+            .iter()
+            .any(|(bucket, incarnation)| bucket.is_empty() || Uuid::parse_str(incarnation).map_or(true, |id| id.is_nil()))
+    {
         return false;
-    };
-
-    info == &scanner_usage_bootstrap_marker(last_update, info.scanner_epoch)
+    }
+    info.has_usage_bootstrap_marker_shape()
 }
 
 pub(super) fn scanner_usage_bootstrap_marker(last_update: std::time::SystemTime, scanner_epoch: Option<u64>) -> DataUsageInfo {
@@ -689,6 +710,7 @@ pub(super) fn scanner_usage_bootstrap_marker(last_update: std::time::SystemTime,
         scanner_epoch,
         usage_snapshot_converged: Some(false),
         usage_snapshot_bootstrap_pending: true,
+        usage_snapshot_rebuild_generation: Some(uuid::Uuid::new_v4().to_string()),
         ..Default::default()
     }
 }
@@ -1348,12 +1370,12 @@ impl ScannerMaintenanceFeatures {
         observed_generation: Option<u64>,
         current_generation: u64,
         wake: ScannerCycleWakeReason,
-        superseded_retry: bool,
+        scoped_retry: bool,
     ) -> bool {
         self.needs_regular_cycle()
             || observed_generation != Some(current_generation)
             || !(matches!(wake, ScannerCycleWakeReason::DirtyUsage | ScannerCycleWakeReason::ClusterActivity)
-                || (wake == ScannerCycleWakeReason::Timer && superseded_retry))
+                || (wake == ScannerCycleWakeReason::Timer && scoped_retry))
     }
 }
 
@@ -1470,9 +1492,28 @@ where
         }
     };
 
+    if buckets.is_empty() {
+        return features;
+    }
+    let metadata = match storeapi.scanner_bucket_metadata_sys().await {
+        Ok(metadata) => metadata,
+        Err(err) => {
+            warn!(
+                target: "rustfs::scanner",
+                event = EVENT_SCANNER_RUNTIME_CONFIG,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_RUNTIME,
+                state = "maintenance_feature_inspect_failed",
+                error = %err,
+                "Scanner could not load bucket metadata for this store"
+            );
+            features.inspection_failed = true;
+            return features;
+        }
+    };
     for bucket in buckets {
         if !features.lifecycle {
-            match get_lifecycle_config(&bucket.name).await {
+            match metadata.get_lifecycle_config(&bucket.name).await {
                 Ok((lifecycle, _)) => {
                     features.lifecycle = lifecycle.has_active_rules("");
                 }
@@ -1494,7 +1535,7 @@ where
         }
 
         if !features.replication {
-            match get_replication_config(&bucket.name).await {
+            match metadata.get_replication_config(&bucket.name).await {
                 Ok((replication, _)) => {
                     features.replication = replication.has_active_rules("", true);
                 }
@@ -1901,23 +1942,44 @@ async fn mark_scan_cycle_idle(cycle_info: &mut CurrentCycle, cycle_metrics_guard
 struct ScannerCycleScheduling {
     requires_full_scan: bool,
     service_cohort: Option<Arc<StdMutex<crate::scanner_io::ScannerServiceCohort>>>,
-    /// Receives the reason when a `Complete` cycle walked every bucket in
-    /// place of an eligible dirty-bucket scope.
-    scope_fallback: Option<Arc<ScannerScopeFallbackSlot>>,
+    /// Records whether a completed cycle has a reason to try a scoped retry.
+    scope_retry: Option<Arc<ScannerScopeRetrySlot>>,
 }
 
-/// Hand-off from a cycle to the leader loop: while dirty buckets remain after
-/// a full-namespace fallback, the next cycle is paced by a bounded retry
-/// schedule, not by the immediate dirty-usage wake that scoped cycles use.
-#[derive(Debug, Default)]
-struct ScannerScopeFallbackSlot(StdMutex<Option<crate::scanner_io::ScannerScopeFallbackReason>>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScannerScopeRetry {
+    FullWalkFallback,
+    RetainedPeerUsage,
+}
 
-impl ScannerScopeFallbackSlot {
-    fn set(&self, reason: Option<crate::scanner_io::ScannerScopeFallbackReason>) {
-        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = reason;
+impl ScannerScopeRetry {
+    fn after_durable_ack(
+        remaining_peer_usage: bool,
+        maintenance_pending: bool,
+        acknowledgements: &[ScannerDirtyUsageAcknowledgement],
+    ) -> Option<Self> {
+        if remaining_peer_usage
+            && !maintenance_pending
+            && acknowledgements.iter().any(
+                |ack| matches!(&ack.kind, ScannerDirtyUsageAcknowledgementKind::Scoped { entries, .. } if !entries.is_empty()),
+            )
+        {
+            Some(Self::RetainedPeerUsage)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ScannerScopeRetrySlot(StdMutex<Option<ScannerScopeRetry>>);
+
+impl ScannerScopeRetrySlot {
+    fn set(&self, retry: Option<ScannerScopeRetry>) {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = retry;
     }
 
-    fn take(&self) -> Option<crate::scanner_io::ScannerScopeFallbackReason> {
+    fn take(&self) -> Option<ScannerScopeRetry> {
         self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
     }
 }
@@ -1944,7 +2006,7 @@ where
         ScannerCycleScheduling {
             requires_full_scan: true,
             service_cohort: None,
-            scope_fallback: None,
+            scope_retry: None,
         },
     )
     .await
@@ -2108,6 +2170,15 @@ where
     let baseline_publication_epoch = baseline_publication_guard.epoch();
     let usage_persist_baseline_result = read_data_usage_persist_baseline(storeapi.clone()).await;
     let observed_usage_candidate_result = read_config(storeapi.clone(), DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str()).await;
+    let completed_bucket_baseline = match tokio::time::timeout(
+        Duration::from_secs(2),
+        read_config_with_revision(storeapi.clone(), DATA_USAGE_CERTIFIED_BUCKETS_OBJ_NAME_PATH.as_str()),
+    )
+    .await
+    {
+        Ok(Ok((bytes, _revision))) => Ok(bytes.map(Bytes::from)),
+        _ => Err(()),
+    };
     drop(baseline_publication_guard);
     let usage_persist_baseline = match usage_persist_baseline_result {
         Ok(baseline) => baseline,
@@ -2167,6 +2238,7 @@ where
             scan_mode,
             scan_scope: crate::scanner_io::ScannerBucketScanScope::default(),
             persisted_usage_baseline: usage_persist_baseline.data.clone(),
+            completed_bucket_baseline,
             observed_usage_candidate,
             requires_full_scan: scheduling.requires_full_scan,
             service_cohort: scheduling.service_cohort,
@@ -2181,12 +2253,13 @@ where
         },
     )
     .await;
-    if let Some(slot) = &scheduling.scope_fallback {
+    if let Some(slot) = &scheduling.scope_retry {
         slot.set(
             scan_result
                 .as_ref()
                 .ok()
-                .and_then(ScannerCycleResult::completed_scope_fallback),
+                .and_then(ScannerCycleResult::completed_scope_fallback)
+                .map(|_| ScannerScopeRetry::FullWalkFallback),
         );
     }
     let publication_plan = scan_result
@@ -2665,8 +2738,12 @@ where
         mark_scan_cycle_idle(cycle_info, &mut cycle_metrics_guard).await;
         return ScannerCycleOutcome::Failed;
     }
+    let remaining_peer_usage = scan_cycle_result.has_remote_dirty_usage_pending();
+    let maintenance_pending = unresolved_heal_work || scan_cycle_result.has_pending_maintenance_work();
     let (completion_outcome, scanner_pending_maintenance_work, remote_dirty_usage_acknowledgements) =
         finalize_scanner_cycle_result(scan_cycle_result, usage_publication_result);
+    let peer_scope_retry =
+        ScannerScopeRetry::after_durable_ack(remaining_peer_usage, maintenance_pending, &remote_dirty_usage_acknowledgements);
     #[cfg(feature = "e2e-test-hooks")]
     if let Some(mut observation) = durable_observation {
         observation["acks"] = crate::e2e_barrier::acknowledgement_observations(&remote_dirty_usage_acknowledgements);
@@ -3001,6 +3078,9 @@ where
     );
 
     cycle_metrics_guard.finish(cycle_info.clone()).await;
+    if let (Some(slot), Some(retry)) = (&scheduling.scope_retry, peer_scope_retry) {
+        slot.set(Some(retry));
+    }
     scanner_cycle_outcome_with_pending_maintenance(ScannerCycleOutcome::Completed, pending_maintenance_work)
 }
 
@@ -3258,7 +3338,8 @@ where
     let mut deferred_backoff = ScannerRetryBackoff::default();
     let mut scope_fallback_backoff = ScannerRetryBackoff::default();
     let mut pending_maintenance_backoff = ScannerRetryBackoff::default();
-    let scope_fallback_slot = Arc::new(ScannerScopeFallbackSlot::default());
+    let scope_retry_slot = Arc::new(ScannerScopeRetrySlot::default());
+    let mut retry_retained_peer_usage = false;
     let initial_runtime_config = resolve_scanner_runtime_config();
     if clean_idle_topology_supported && maintenance_generation_seen.is_none() {
         let Some((features, generation)) = detect_stable_scanner_maintenance_features(&ctx, &storeapi).await else {
@@ -3442,6 +3523,11 @@ where
         finish_scanner_leader_iteration(true, "lost", String::new()).await;
         return Ok(());
     }
+    if ctx.is_cancelled() {
+        global_metrics().set_cycle(None).await;
+        finish_scanner_leader_iteration(false, "stopped", String::new()).await;
+        return Ok(());
+    }
     if !leadership_claimed {
         let observation = current_scanner_pause_backlog_observation(&storeapi).await;
         pause_backlog.observe(observation).await;
@@ -3469,6 +3555,7 @@ where
         finish_scanner_leader_iteration(false, "epoch_claim_failed", "leadership epoch claim failed".to_string()).await;
         return Ok(());
     }
+    let _published_leader_epoch = ActiveScannerLeaderEpoch::publish(leader_epoch);
     let service_cohort = previous
         .filter(|previous| previous.matches_claim(&previous_revision, leader_epoch))
         .map(|previous| previous.cohort)
@@ -3540,7 +3627,7 @@ where
                 ScannerCycleScheduling {
                     requires_full_scan: true,
                     service_cohort: Some(service_cohort.clone()),
-                    scope_fallback: None,
+                    scope_retry: None,
                 },
             ),
             guard.lock_lost_notified(),
@@ -3888,10 +3975,12 @@ where
                         maintenance_generation_seen,
                         scanner_maintenance_generation(),
                         wake_reason,
-                        superseded_retry_interval.is_some() || scope_fallback_retry_interval.is_some(),
+                        superseded_retry_interval.is_some()
+                            || scope_fallback_retry_interval.is_some()
+                            || retry_retained_peer_usage,
                     ),
                     service_cohort: Some(service_cohort.clone()),
-                    scope_fallback: Some(scope_fallback_slot.clone()),
+                    scope_retry: Some(scope_retry_slot.clone()),
                 },
             ),
             guard.lock_lost_notified(),
@@ -3950,13 +4039,18 @@ where
         ));
         // Writes that land after the walk would otherwise wake the next full
         // walk immediately; with no dirty bucket left there is nothing to pace.
-        let scope_fallback = scope_fallback_slot.take().filter(|_| {
-            matches!(
+        let scope_retry = scope_retry_slot.take();
+        let scope_fallback = scope_retry == Some(ScannerScopeRetry::FullWalkFallback)
+            && matches!(
                 outcome,
                 ScannerCycleOutcome::Completed | ScannerCycleOutcome::CompletedWithPendingMaintenance
-            ) && dirty_usage_buckets_pending()
-        });
-        scope_fallback_backoff.record_retryable_cycle(scope_fallback.is_some());
+            )
+            && dirty_usage_buckets_pending();
+        scope_fallback_backoff.record_retryable_cycle(scope_fallback);
+        // Keep the pending-work delay. On that timer, take a fresh peer snapshot
+        // when the last durable root left only scoped dirty usage to reconcile.
+        retry_retained_peer_usage = scope_retry == Some(ScannerScopeRetry::RetainedPeerUsage)
+            && outcome == ScannerCycleOutcome::CompletedWithPendingMaintenance;
         pending_maintenance_backoff.record_retryable_cycle(outcome == ScannerCycleOutcome::CompletedWithPendingMaintenance);
         dirty_usage_generation_seen = dirty_generation_before_cycle;
         if guard.is_lock_lost() {
@@ -4180,10 +4274,14 @@ enum ScannerCyclePublicationPlan {
     ProgressOnly,
     Observational,
     Authoritative,
+    CertifiedBuckets,
 }
 
 impl ScannerCyclePublicationPlan {
     fn for_result(result: &ScannerCycleResult) -> Self {
+        if result.has_certified_bucket_update() {
+            return Self::CertifiedBuckets;
+        }
         match (result.has_usage_update(), result.status) {
             (false, _) => Self::ProgressOnly,
             (
@@ -4205,7 +4303,7 @@ impl ScannerCyclePublicationPlan {
     }
 
     fn uses_observational_lease(self) -> bool {
-        self != Self::Authoritative
+        !matches!(self, Self::Authoritative | Self::CertifiedBuckets)
     }
 
     async fn await_leases<T, E, F, Fut>(
@@ -4235,6 +4333,7 @@ impl ScannerCyclePublicationPlan {
                 Self::ProgressOnly => "progress_only",
                 Self::Observational => "observational",
                 Self::Authoritative => "authoritative",
+                Self::CertifiedBuckets => "certified_buckets",
             },
             "Scanner is acquiring peer publication proof"
         );

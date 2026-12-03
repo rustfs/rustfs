@@ -1162,10 +1162,16 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             .lease
             .as_ref()
             .ok_or_else(|| maintenance_error("heartbeat requires lease"))?;
-        let now = OffsetDateTime::now_utc();
-        if now < vector_maintenance_timestamp(&previous.heartbeat_at)?
-            || now >= vector_maintenance_timestamp(&previous.expires_at)?
-        {
+        let raw_now = OffsetDateTime::now_utc();
+        let prev_heartbeat = vector_maintenance_timestamp(&previous.heartbeat_at)?;
+        let expires_at = vector_maintenance_timestamp(&previous.expires_at)?;
+        if raw_now + Duration::seconds(60) < prev_heartbeat || raw_now >= expires_at {
+            return Err(TableCatalogStoreError::Unavailable(
+                "maintenance heartbeat clock or lease is invalid".into(),
+            ));
+        }
+        let now = raw_now.max(prev_heartbeat);
+        if now >= expires_at {
             return Err(TableCatalogStoreError::Unavailable(
                 "maintenance heartbeat clock or lease is invalid".into(),
             ));

@@ -21,6 +21,7 @@ use self::commit::lock_rename_commit_directories;
 
 mod commit;
 pub(super) mod delete_recovery;
+pub(crate) use delete_recovery::DiscoverySession;
 mod delete_reserve;
 #[cfg(all(unix, test))]
 #[path = "fd_cache_tests.rs"]
@@ -131,12 +132,26 @@ const PART_METADATA_READ_CONCURRENCY: usize = 8;
 const DELETE_VERSION_PREPARE_CONCURRENCY: usize = 8;
 
 fn delete_version_batch_concurrency(versions: &[FileInfoVersions], opts: &DeleteOptions) -> usize {
-    if !cfg!(target_os = "linux") || !opts.recoverable_delete || opts.undo_write || opts.undo_delete || versions.len() < 2 {
+    if !cfg!(any(target_os = "linux", target_os = "macos"))
+        || !opts.recoverable_delete
+        || opts.undo_write
+        || opts.undo_delete
+        || versions.len() < 2
+    {
         return 1;
     }
     let mut names = HashSet::with_capacity(versions.len());
     for version in versions {
         let name = version.name.as_str();
+        // A macOS volume may fold case and normalize Unicode. Only schedule
+        // names from an unambiguous on-disk alphabet concurrently there.
+        #[cfg(target_os = "macos")]
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+        {
+            return 1;
+        }
         if name.split('/').any(|segment| matches!(segment, "" | "." | "..")) || !names.insert(name) {
             return 1;
         }
@@ -1731,7 +1746,7 @@ async fn remove_windows_empty_directory(directory: LockedEmptyDirectory) -> std:
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle};
 
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         let disposition_size = u32::try_from(std::mem::size_of_val(&disposition))
             .map_err(|_| std::io::Error::other("FILE_DISPOSITION_INFO size exceeds the Win32 API limit"))?;
         let handle = directory.handle.as_raw_handle();
@@ -10304,7 +10319,14 @@ impl LocalDisk {
 
                 if fi.deleted && force_del_marker {
                     return self
-                        .write_missing_delete_marker(volume, path, fi, file_path.as_path(), &opts, namespace_owner.clone())
+                        .write_missing_delete_markers(
+                            volume,
+                            path,
+                            std::slice::from_ref(&fi),
+                            file_path.as_path(),
+                            &opts,
+                            namespace_owner.clone(),
+                        )
                         .await;
                 }
 
@@ -11953,11 +11975,11 @@ impl LocalDisk {
         Ok((bytes, modtime))
     }
 
-    async fn write_missing_delete_marker(
+    async fn write_missing_delete_markers(
         &self,
         volume: &str,
         path: &str,
-        fi: FileInfo,
+        markers: &[FileInfo],
         object_dir: &Path,
         opts: &DeleteOptions,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
@@ -11973,6 +11995,9 @@ impl LocalDisk {
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(to_file_error(err).into()),
         }
+        for marker in markers {
+            marker.validate_for_metadata_read()?;
+        }
         let mut recovery_target = None;
         if let Some(rollback_dir) = rollback_dir {
             if opts.recoverable_delete {
@@ -11981,7 +12006,7 @@ impl LocalDisk {
                         volume,
                         path,
                         None,
-                        std::slice::from_ref(&fi),
+                        markers,
                         None,
                         delete_recovery::DeletePreparationContext {
                             transaction: rollback_dir,
@@ -12003,23 +12028,32 @@ impl LocalDisk {
                 .await?;
             }
         }
-        let committed = if let Some(target) = recovery_target {
-            async {
-                fi.validate_for_metadata_read()?;
-                self.write_all_meta_with_namespace_owner(
-                    volume,
-                    &format!("{path}/{STORAGE_FORMAT_FILE}"),
-                    target.into(),
-                    true,
-                    namespace_owner.clone(),
-                )
-                .await
-            }
+        let committed = async {
+            let target = match (recovery_target, markers) {
+                (Some(target), _) => target,
+                (None, [marker]) => {
+                    return self
+                        .write_metadata_with_namespace_owner(volume, path, marker.clone(), namespace_owner.clone())
+                        .await;
+                }
+                (None, _) => {
+                    let mut meta = FileMeta::new();
+                    for marker in markers {
+                        meta.add_version(marker.clone())?;
+                    }
+                    meta.marshal_msg()?
+                }
+            };
+            self.write_all_meta_with_namespace_owner(
+                volume,
+                &format!("{path}/{STORAGE_FORMAT_FILE}"),
+                target.into(),
+                true,
+                namespace_owner.clone(),
+            )
             .await
-        } else {
-            self.write_metadata_with_namespace_owner(volume, path, fi, namespace_owner.clone())
-                .await
-        };
+        }
+        .await;
         if let Err(err) = committed {
             if let Some(rollback_dir) = rollback_dir
                 && let Err(restore_err) = restore_delete_rollback_with_namespace_owner(
@@ -12138,11 +12172,12 @@ impl LocalDisk {
                     .await;
                 // `deleted` alone can be an explicit marker purge; only
                 // `mark_deleted` may create metadata that was not present.
-                let Some(delete_marker) = fis.iter().find(|fi| fi.deleted && fi.mark_deleted).cloned() else {
+                let markers: Vec<_> = fis.iter().filter(|fi| fi.deleted && fi.mark_deleted).cloned().collect();
+                if markers.is_empty() {
                     return Err(DiskError::FileNotFound);
-                };
+                }
                 return self
-                    .write_missing_delete_marker(volume, path, delete_marker, object_dir, opts, namespace_owner.clone())
+                    .write_missing_delete_markers(volume, path, &markers, object_dir, opts, namespace_owner.clone())
                     .await;
             }
             Err(err) => return Err(err),
@@ -15253,11 +15288,12 @@ async fn batch_shard_pread_blocking(requests: Vec<PermittedShardPreadRequest>) -
                         metrics.as_deref(),
                         LocalBatchReadStage::Read,
                         || {
-                            // Preload the requested window before reading it. Kernel
-                            // readahead is advisory and may still extend past the
-                            // window, so the tail is reclaimed after the read below.
+                            // Preload just this window. Disable automatic readahead
+                            // on this descriptor so pread does not start a second
+                            // read past the window while the explicit hint is in flight.
                             #[cfg(target_os = "linux")]
                             if let (Ok(start), Ok(len)) = (u64::try_from(offset), u64::try_from(length)) {
+                                let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::Random);
                                 let _ = rustix::fs::fadvise(
                                     &file,
                                     start,
@@ -18064,7 +18100,7 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn update_metadata(&self, volume: &str, path: &str, fi: FileInfo, opts: &UpdateMetadataOpts) -> Result<()> {
-        let status_only = super::usage_watch::status_only_metadata_update(&fi, opts);
+        let status_only_candidate = super::usage_watch::status_only_metadata_candidate(&fi, opts);
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), volume, path)?;
         pool_meta_native::reject_raw_path(&self.root, volume, path)?;
         let object_path = self.get_object_path(volume, path)?;
@@ -18084,7 +18120,9 @@ impl DiskAPI for LocalDisk {
                 .await;
         }
         let source_owner = self.multipart_source_owner(volume, path, false, true, None).await?;
-        let source_owner = if status_only {
+        // A status-only candidate takes usage ownership below, once the stored
+        // version shows whether the update changes anything usage observes.
+        let source_owner = if status_only_candidate {
             source_owner
         } else {
             self.usage_watch_binding.owner(volume, source_owner)
@@ -18117,6 +18155,8 @@ impl DiskAPI for LocalDisk {
                 let replace_user_metadata = opts.replace_user_metadata;
                 let has_version_id = fi.version_id.is_some();
                 let publication_root = self.publication_root.clone();
+                let usage_watch_binding = Arc::clone(&self.usage_watch_binding);
+                let usage_bucket = volume.to_string();
                 let lease = os::acquire_namespace_mutation_lease_with_owner(&xl_file_path, namespace_owner).await;
                 return os::run_blocking_namespace_operation_with_sync(
                     lease,
@@ -18132,13 +18172,20 @@ impl DiskAPI for LocalDisk {
                         if !FileMeta::is_xl2_v1_format(&buf) {
                             return Ok(Err(DiskError::FileVersionNotFound));
                         }
-                        let wbuf = match FileMeta::load(&buf).and_then(|mut xl_meta| {
+                        let (wbuf, status_only) = match FileMeta::load(&buf).and_then(|mut xl_meta| {
+                            let stored = status_only_candidate.then(|| xl_meta.clone());
                             xl_meta.update_object_version_with_opts(fi, replace_user_metadata)?;
-                            xl_meta.marshal_msg()
+                            let status_only =
+                                stored.is_some_and(|stored| super::usage_watch::status_only_metadata_change(&stored, &xl_meta));
+                            Ok((xl_meta.marshal_msg()?, status_only))
                         }) {
-                            Ok(wbuf) => wbuf,
+                            Ok(update) => update,
                             Err(err) => return Ok(Err(err.into())),
                         };
+                        // Held until the rename below has finished.
+                        let _usage_owner = (status_only_candidate && !status_only)
+                            .then(|| usage_watch_binding.owner(&usage_bucket, None))
+                            .flatten();
                         if let Some(parent) = tmp_file_path.parent() {
                             std::fs::create_dir_all(parent)?;
                         }
@@ -18176,9 +18223,16 @@ impl DiskAPI for LocalDisk {
             }
 
             let mut xl_meta = FileMeta::load(buf.as_ref())?;
+            let stored = status_only_candidate.then(|| xl_meta.clone());
 
             xl_meta.update_object_version_with_opts(fi, opts.replace_user_metadata)?;
 
+            let namespace_owner = match stored {
+                Some(stored) if !super::usage_watch::status_only_metadata_change(&stored, &xl_meta) => {
+                    self.usage_watch_binding.owner(volume, namespace_owner)
+                }
+                _ => namespace_owner,
+            };
             let wbuf = xl_meta.marshal_msg()?;
 
             return self
