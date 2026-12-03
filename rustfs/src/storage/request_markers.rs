@@ -95,7 +95,3 @@ pub(crate) enum PermissionProbeRequestFact {
     IfMatch = 2,
     IfNoneMatch = 4,
 }
-
-/// Marks a request as an internal website-hosting read.
-#[derive(Clone)]
-pub(crate) struct WebsiteRead;

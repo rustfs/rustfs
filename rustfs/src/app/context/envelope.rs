@@ -40,7 +40,6 @@ use crate::app::storage_api::context::{
 };
 use crate::auth::{VerifiedPresignedRequest, VerifiedSigV4Request};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
-use crate::storage::request_markers::WebsiteRead;
 use http::{Extensions, HeaderMap, Method, StatusCode, Uri};
 use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_s3_ops::S3Operation;
@@ -195,7 +194,6 @@ pub struct RequestEnvelope {
     // Attached by routing and signature verification.
     verified_sigv4: Option<VerifiedSigV4Request>,
     verified_presigned: Option<VerifiedPresignedRequest>,
-    website_read: Option<WebsiteRead>,
     /// S3 REST reads of the current object condition missing-key responses on ListBucket.
     pub(in crate::app) check_list_bucket_on_missing_key: bool,
     post_object: Option<PostObjectRequestMarker>,
@@ -250,7 +248,6 @@ impl RequestEnvelope {
             body_read_control: extensions.remove(),
             verified_sigv4: extensions.remove(),
             verified_presigned: extensions.remove(),
-            website_read: extensions.remove(),
             check_list_bucket_on_missing_key: false,
             post_object: extensions.remove(),
             gateway_post: false,
@@ -302,7 +299,6 @@ impl RequestEnvelope {
             body_read_control: self.body_read_control.clone(),
             verified_sigv4: self.verified_sigv4,
             verified_presigned: self.verified_presigned,
-            website_read: self.website_read.clone(),
             check_list_bucket_on_missing_key: self.check_list_bucket_on_missing_key,
             post_object: self.post_object.clone(),
             gateway_post: self.gateway_post,
@@ -487,10 +483,6 @@ impl RequestEnvelope {
 
     pub(crate) fn verified_presigned(&self) -> Option<&VerifiedPresignedRequest> {
         self.verified_presigned.as_ref()
-    }
-
-    pub(crate) fn website_read(&self) -> Option<&WebsiteRead> {
-        self.website_read.as_ref()
     }
 
     pub(crate) fn post_object(&self) -> Option<&PostObjectRequestMarker> {
@@ -1005,7 +997,6 @@ mod tests {
         extensions.insert(BodyReadControl::default());
         extensions.insert(VerifiedSigV4Request);
         extensions.insert(VerifiedPresignedRequest);
-        extensions.insert(WebsiteRead);
         extensions.insert(PostObjectRequestMarker);
         extensions.insert(PostObjectPolicyHeaders(form_headers));
         extensions.insert(ReqInfo {
@@ -1052,7 +1043,6 @@ mod tests {
         assert!(envelope.body_read_control().is_some());
         assert!(envelope.verified_sigv4().is_some());
         assert!(envelope.verified_presigned().is_some());
-        assert!(envelope.website_read().is_some());
         assert!(envelope.post_object().is_some());
         assert_eq!(
             envelope
@@ -1194,7 +1184,6 @@ mod tests {
         extensions.insert(BodyReadControl::default());
         extensions.insert(VerifiedSigV4Request);
         extensions.insert(VerifiedPresignedRequest);
-        extensions.insert(WebsiteRead);
         extensions.insert(PostObjectRequestMarker);
         extensions.insert(ReqInfo {
             bucket: Some("req-info-bucket".to_owned()),
@@ -1226,7 +1215,6 @@ mod tests {
         assert!(envelope.body_read_control().is_none(), "body_read_control");
         assert!(envelope.verified_sigv4().is_none(), "verified_sigv4");
         assert!(envelope.verified_presigned().is_none(), "verified_presigned");
-        assert!(envelope.website_read().is_none(), "website_read");
         assert!(envelope.post_object().is_none(), "post_object");
         assert!(envelope.req_info().is_none(), "req_info");
         assert!(envelope.bucket_generation().is_none(), "bucket_generation");
@@ -1282,7 +1270,6 @@ mod tests {
         assert!(envelope.body_read_control().is_some(), "body_read_control");
         assert!(envelope.verified_sigv4().is_some(), "verified_sigv4");
         assert!(envelope.verified_presigned().is_some(), "verified_presigned");
-        assert!(envelope.website_read().is_some(), "website_read");
         assert!(envelope.post_object().is_some(), "post_object");
         assert_eq!(envelope.req_info().and_then(|info| info.bucket.as_deref()), Some("req-info-bucket"));
         assert_payload_for("bucket_generation", envelope.bucket_generation(), "generation-bucket");

@@ -17,8 +17,7 @@
 //! Responsible for: [`WebsiteHost`], the one copy of the website rules both S3 stacks serve —
 //! the `Host` that selects a bucket, the index and error documents, the redirect rules and the
 //! object's own redirect location — read anonymously through the owned GetObject and HeadObject
-//! authorization and use cases, marking each GetObject with `WebsiteRead` so it reports the
-//! object's redirect location.
+//! authorization and use cases.
 //! NOT responsible for: where the stack mounts the host (`server/stack.rs`), or any object read
 //! itself (the use cases).
 //! Upstream: the gateway stack's website service. Downstream: the
@@ -30,7 +29,6 @@ use crate::app::runtime_sources::ServerContextSlot;
 use crate::app::{Answered, RequestEnvelope, RequestHead};
 use crate::storage::access_owned::object_read::{authorize_get_object, authorize_head_object};
 use crate::storage::req_info::ReqInfo;
-use crate::storage::request_markers::WebsiteRead;
 use crate::storage::{get_bucket_website_config_for_store, validate_website_configuration};
 use http::header::{CONTENT_TYPE, HOST, HeaderName};
 use http::{Extensions, HeaderMap, HeaderValue, Method, Response, StatusCode, Uri};
@@ -148,7 +146,7 @@ impl WebsiteRequest {
     }
 
     /// An anonymous read of `bucket/key`: no credentials and no owner, whatever the request carried.
-    fn envelope(&self, method: Method, headers: HeaderMap, bucket: &str, key: &str, website_read: bool) -> RequestEnvelope {
+    fn envelope(&self, method: Method, headers: HeaderMap, bucket: &str, key: &str) -> RequestEnvelope {
         let mut extensions = self.extensions.clone();
         extensions.insert(Arc::clone(&self.server_ctx));
         let mut req_info = extensions.remove::<ReqInfo>().unwrap_or_default();
@@ -158,9 +156,6 @@ impl WebsiteRequest {
         req_info.object = Some(key.to_owned());
         req_info.version_id = None;
         extensions.insert(req_info);
-        if website_read {
-            extensions.insert(WebsiteRead);
-        }
         let head = RequestHead {
             method,
             uri: self.uri.clone(),
@@ -183,7 +178,7 @@ impl WebsiteRequest {
         } else {
             (None, without_conditions(&self.headers))
         };
-        let mut envelope = self.envelope(Method::GET, headers, bucket, key, true);
+        let mut envelope = self.envelope(Method::GET, headers, bucket, key);
         authorize_get_object(&self.server_ctx, &mut envelope, bucket, key, None).await?;
         record_s3_op(S3Operation::GetObject);
         let fields = GetObjectFields {
@@ -200,7 +195,7 @@ impl WebsiteRequest {
 
     /// The redirect location HeadObject reports for `bucket/key`, read unconditionally.
     async fn head_redirect(&self, bucket: &str, key: &str) -> S3Result<Option<String>> {
-        let mut envelope = self.envelope(Method::HEAD, without_conditions(&self.headers), bucket, key, false);
+        let mut envelope = self.envelope(Method::HEAD, without_conditions(&self.headers), bucket, key);
         authorize_head_object(&self.server_ctx, &mut envelope, bucket, key, None).await?;
         record_s3_op(S3Operation::HeadObject);
         let fields = HeadObjectFields {

@@ -4603,9 +4603,7 @@ impl DefaultObjectUsecase {
                 content_range,
                 parts_count,
                 metadata: metadata.unwrap_or_default().into_iter().collect(),
-                website_redirect_location: envelope
-                    .website_read()
-                    .and_then(|_| info.user_defined.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned()),
+                website_redirect_location: info.user_defined.get(AMZ_WEBSITE_REDIRECT_LOCATION).cloned(),
                 server_side_encryption: server_side_encryption.map(gateway_dto::ServerSideEncryption::custom),
                 sse_customer_algorithm,
                 sse_customer_key_md5,
@@ -5029,11 +5027,7 @@ impl DefaultObjectUsecase {
         {
             // Active-active replication lag window: proxy the GET to a
             // replication target (backlog#1675 P1-5).
-            if let Some(mut output) = Self::proxy_get_object_to_replication_targets(&envelope, &input, &bucket, &key, &opts).await
-            {
-                if envelope.website_read().is_none() {
-                    output.dto.website_redirect_location = None;
-                }
+            if let Some(output) = Self::proxy_get_object_to_replication_targets(&envelope, &input, &bucket, &key, &opts).await {
                 lifecycle.finish_ok();
                 let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), output).await;
                 inject_accept_ranges_header(&mut response.headers);
@@ -5049,10 +5043,7 @@ impl DefaultObjectUsecase {
                 .await
             {
                 None => {}
-                Some(OdmGetOutcome::Respond(Ok(mut output))) => {
-                    if envelope.website_read().is_none() {
-                        output.dto.website_redirect_location = None;
-                    }
+                Some(OdmGetOutcome::Respond(Ok(output))) => {
                     lifecycle.finish_ok();
                     let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), *output).await;
                     mark_on_demand_migration_response(&mut response.headers);

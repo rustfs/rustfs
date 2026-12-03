@@ -135,8 +135,10 @@ async fn website_host_serves_pages_without_changing_s3_reads() -> TestResult {
     assert!(!plain_range_error.text().await?.contains("<Error>"));
 
     let ordinary = s3.get_object().bucket(bucket).key("move").send().await?;
+    assert_eq!(ordinary.website_redirect_location(), Some("/new-page"));
     assert_eq!(ordinary.body.collect().await?.into_bytes(), "ordinary redirect object");
     let ranged = s3.get_object().bucket(bucket).key("move").range("bytes=0-7").send().await?;
+    assert_eq!(ranged.website_redirect_location(), Some("/new-page"));
     assert_eq!(ranged.body.collect().await?.into_bytes(), "ordinary");
     let head_object = s3.head_object().bucket(bucket).key("move").send().await?;
     let etag = head_object.e_tag().expect("object ETag");
@@ -150,6 +152,7 @@ async fn website_host_serves_pages_without_changing_s3_reads() -> TestResult {
         .await?;
     let presigned_read = http.get(presigned.uri().to_string()).send().await?;
     assert_eq!(presigned_read.status(), 200);
+    assert_eq!(presigned_read.headers()["x-amz-website-redirect-location"], "/new-page");
     assert_eq!(presigned_read.text().await?, "ordinary redirect object");
     let listed = s3.list_objects_v2().bucket(bucket).send().await?;
     assert!(listed.contents().iter().any(|object| object.key() == Some("index.html")));
