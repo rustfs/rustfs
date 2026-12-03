@@ -468,13 +468,6 @@ debug = 0
 strip = "symbols"
 split-debuginfo = "off"
 
-# Keep `codegen-units = 1` across storage, erasure-coding, crypto, and I/O
-# workspace crates while letting the top-level `rustfs` server crate (forced to
-# recompile on every release/nightly build via `touch rustfs/build.rs`) fan out
-# LLVM codegen and ThinLTO across multi-core release runners.
-[profile.release.package.rustfs]
-codegen-units = 16
-
 [profile.production]
 inherits = "release"
 
