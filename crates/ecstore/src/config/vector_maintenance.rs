@@ -25,7 +25,7 @@ pub(super) static DEFAULT_KVS: LazyLock<KVS> = LazyLock::new(|| {
     KVS(vec![
         KV {
             key: ENABLE_KEY.into(),
-            value: "on".into(),
+            value: default_enable(),
             hidden_if_empty: false,
         },
         KV {
@@ -78,7 +78,7 @@ struct Scalars {
 }
 
 fn default_enable() -> String {
-    "on".into()
+    rustfs_config::DEFAULT_S3VECTORS_MAINTENANCE_ENABLE.to_string()
 }
 
 #[derive(Deserialize)]

@@ -898,13 +898,10 @@ mod vector_runtime_tests {
     }
 
     #[tokio::test]
-    async fn vector_disabled_spawn_does_not_start_discovery() {
+    async fn vector_default_spawn_does_not_start_discovery() {
         let source = Source::new(vec![]);
         let runtime = spawn_vector_maintenance(
-            VectorMaintenanceRuntimeConfig {
-                enabled: false,
-                ..Default::default()
-            },
+            VectorMaintenanceRuntimeConfig::default(),
             ServerContextSlot::new(),
             TestCatalogObjectBackend::default(),
             VectorMaintenanceExecutionContext {
