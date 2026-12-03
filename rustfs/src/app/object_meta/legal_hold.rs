@@ -102,7 +102,7 @@ impl ObjectMetaUsecase {
                 &info.user_defined,
                 info.user_tags.as_ref().clone(),
                 popts.delete_marker_replication_status(),
-                popts.clone(),
+                popts.replication_request,
             )
             .await
         } else {

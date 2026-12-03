@@ -396,9 +396,9 @@ pub(crate) fn get_must_replicate_options(
     user_tags: String,
     status: ReplicationStatusType,
     op_type: ReplicationType,
-    opts: ObjectOptions,
+    replication_request: bool,
 ) -> MustReplicateOptions {
-    MustReplicateOptions::new(user_defined, user_tags, op_type, opts.replication_request).with_replication_status(status)
+    MustReplicateOptions::new(user_defined, user_tags, op_type, replication_request).with_replication_status(status)
 }
 
 pub(crate) async fn check_replicate_delete(
@@ -716,10 +716,7 @@ mod tests {
             "env=prod".to_string(),
             ReplicationStatusType::Empty,
             ReplicationType::Metadata,
-            ObjectOptions {
-                replication_request: true,
-                ..Default::default()
-            },
+            true,
         );
 
         assert!(options.is_metadata_replication());
