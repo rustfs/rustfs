@@ -132,6 +132,7 @@ tokio::task_local! {
 struct RequestScopeState {
     operation: usize,
     entry_started: Option<Instant>,
+    subcause_503: Option<&'static str>,
 }
 
 impl RequestScopeState {
@@ -140,6 +141,7 @@ impl RequestScopeState {
         Self {
             operation,
             entry_started: None,
+            subcause_503: None,
         }
     }
 }
@@ -241,18 +243,14 @@ pub fn record_s3_http_lock_failure(resource_class: &'static str, mode: &'static 
     });
 }
 
-/// Record an HTTP 503 S3 refusal classified by S3 error code and bounded subcause.
-pub fn record_s3_http_503_response(s3_code: &'static str, subcause: &'static str) {
-    let op_label = CURRENT_OPERATION
-        .try_with(|current| operation_label(current.get().operation))
-        .unwrap_or("unknown");
-    metrics::counter!(
-        S3_503_RESPONSES_METRIC,
-        "op" => op_label,
-        "code" => s3_code,
-        "subcause" => subcause
-    )
-    .increment(1);
+/// Capture a bounded 503 subcause while its typed error is still available.
+pub fn observe_s3_http_503_subcause(classify: impl FnOnce() -> &'static str) {
+    let _ = CURRENT_OPERATION.try_with(|current| {
+        let subcause = classify();
+        let mut state = current.get();
+        state.subcause_503 = Some(subcause);
+        current.set(state);
+    });
 }
 
 /// An external request is counted exactly once: at response headers, at a
@@ -264,6 +262,7 @@ pub struct S3HttpRequestGuard {
     completion: Option<(S3HttpCompletionObserver, Instant)>,
     finished: bool,
     entry_started: Option<Instant>,
+    subcause_503: Option<&'static str>,
 }
 
 impl S3HttpRequestGuard {
@@ -286,6 +285,7 @@ impl S3HttpRequestGuard {
                 .and_then(|(enabled, observer)| enabled().then(|| (*observer, Instant::now()))),
             finished: false,
             entry_started: crate::metrics_enabled().then(Instant::now),
+            subcause_503: None,
         }
     }
 
@@ -307,11 +307,13 @@ impl S3HttpRequestGuard {
                 let state = CURRENT_OPERATION.with(Cell::get);
                 self.0.operation = state.operation;
                 self.0.entry_started = state.entry_started;
+                self.0.subcause_503 = state.subcause_503;
             }
         }
         let state = RequestScopeState {
             operation: self.operation,
             entry_started: self.entry_started,
+            subcause_503: self.subcause_503,
         };
         CURRENT_OPERATION.sync_scope(Cell::new(state), || {
             let _copy_back = CopyBack(self);
@@ -325,6 +327,22 @@ impl S3HttpRequestGuard {
             _ => 5,
         };
         self.finish(outcome);
+    }
+
+    /// The subcause observed before the gateway rendered the error.
+    pub fn subcause_503(&self) -> Option<&'static str> {
+        self.subcause_503
+    }
+
+    /// Record a final external S3 response with HTTP status 503.
+    pub fn record_503_response(&self, code: &'static str, subcause: &'static str) {
+        metrics::counter!(
+            S3_503_RESPONSES_METRIC,
+            "op" => operation_label(self.operation),
+            "code" => code,
+            "subcause" => subcause
+        )
+        .increment(1);
     }
 
     pub fn service_error(&mut self) {
