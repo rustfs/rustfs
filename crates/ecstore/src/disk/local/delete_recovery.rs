@@ -1597,7 +1597,7 @@ fn link_from_dir_fd(
 }
 
 #[cfg(unix)]
-fn rename_into_dir_fd(
+pub(super) fn rename_into_dir_fd(
     src_path: &Path,
     dst_dir_fd: Option<&std::fs::File>,
     dst_name: &str,
@@ -1610,7 +1610,7 @@ fn rename_into_dir_fd(
 }
 
 #[cfg(not(unix))]
-fn rename_into_dir_fd(
+pub(super) fn rename_into_dir_fd(
     src_path: &Path,
     _dst_dir_fd: Option<&std::fs::File>,
     _dst_name: &str,
@@ -1631,7 +1631,7 @@ fn child_regular_file_exists_in_dir(dir_fd: Option<&std::fs::File>, child_name: 
 }
 
 #[cfg(unix)]
-fn unlink_child_file(dir_fd: Option<&std::fs::File>, child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
+pub(super) fn unlink_child_file(dir_fd: Option<&std::fs::File>, child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
     if let Some(d_fd) = dir_fd {
         return rustix::fs::unlinkat(d_fd, child_name, rustix::fs::AtFlags::empty()).map_err(std::io::Error::from);
     }
@@ -1639,7 +1639,7 @@ fn unlink_child_file(dir_fd: Option<&std::fs::File>, child_name: &str, fallback_
 }
 
 #[cfg(not(unix))]
-fn unlink_child_file(_dir_fd: Option<&std::fs::File>, _child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
+pub(super) fn unlink_child_file(_dir_fd: Option<&std::fs::File>, _child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(fallback_path)
 }
 
@@ -2692,7 +2692,7 @@ impl LocalDisk {
                     finished: false,
                 };
                 write_delete_rollback_file(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     &root,
                     transaction,
@@ -2721,7 +2721,7 @@ impl LocalDisk {
                     finished: false,
                 };
                 write_delete_rollback_file(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     &root,
                     transaction,
@@ -2761,7 +2761,7 @@ impl LocalDisk {
                 finished: false,
             };
             write_delete_rollback_file(
-                self.io_root(),
+                &self.publication_root,
                 volume,
                 &root,
                 transaction,
@@ -2959,7 +2959,7 @@ impl LocalDisk {
                 };
                 let inspect_after = (!cfg!(feature = "e2e-test-hooks")).then_some(object);
                 let inspected = write_delete_rollback_files(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     &root,
                     transaction,
@@ -3090,7 +3090,7 @@ impl LocalDisk {
                     &[STORAGE_FORMAT_FILE_BACKUP, DELETE_MARKER_ROLLBACK_FILE]
                 };
                 if let Some(inspected) = write_delete_rollback_files(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     &root,
                     transaction,
@@ -8195,6 +8195,36 @@ mod tests {
             .await
             .expect("unchanged proof");
         assert_eq!(full.inspection.fingerprint, unchanged.fingerprint);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn delete_recovery_receipt_publication_rejects_replaced_transaction_directory() {
+        let (_temp, disk, _, _) = fixture().await;
+        let transaction = Uuid::new_v4();
+        let prepared = apply(&disk, transaction).await;
+        let rollback = disk
+            .io_get_object_path("recovery", "object")
+            .expect("object root")
+            .join(transaction.to_string());
+        let moved = rollback.with_extension("moved");
+        let receipt = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
+        let original = rollback.clone();
+        set_owned_file_before_open(&receipt, move || {
+            std::fs::rename(&original, &moved).expect("move original transaction directory");
+            std::fs::create_dir(&original).expect("create replacement directory");
+        });
+        let result = disk
+            .settle_delete_transaction(
+                "recovery",
+                "object",
+                transaction,
+                prepared.fingerprint,
+                DeleteRecoveryAction::PublishCommit,
+            )
+            .await;
+        assert_eq!(result.expect_err("a detached transaction must not vote"), DiskError::OutdatedXLMeta);
+        assert!(!receipt.exists(), "publication must never write into the replacement directory");
     }
 
     #[tokio::test]

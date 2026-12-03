@@ -1012,22 +1012,8 @@ fn restore_part_transaction_file(current: &Path, backup: &Path, absent: &Path, r
     }
 }
 
-#[cfg(all(test, not(windows)))]
-async fn write_metadata_rollback_backup(object_dir: &Path, rollback_dir: Uuid, data: &[u8]) -> Result<()> {
-    write_delete_rollback_file(
-        object_dir.parent().unwrap_or(object_dir),
-        "test-backup",
-        object_dir,
-        rollback_dir,
-        STORAGE_FORMAT_FILE_BACKUP,
-        data,
-        None,
-    )
-    .await
-}
-
 async fn write_delete_rollback_file(
-    io_root: &Path,
+    publication_root: &os::PublicationRoot,
     volume: &str,
     object_dir: &Path,
     rollback_dir: Uuid,
@@ -1035,14 +1021,23 @@ async fn write_delete_rollback_file(
     data: &[u8],
     namespace_owner: Option<Arc<dyn Send + Sync>>,
 ) -> Result<()> {
-    write_delete_rollback_files(io_root, volume, object_dir, rollback_dir, &[], &[(name, data)], None, namespace_owner)
-        .await
-        .map(|_| ())
+    write_delete_rollback_files(
+        publication_root,
+        volume,
+        object_dir,
+        rollback_dir,
+        &[],
+        &[(name, data)],
+        None,
+        namespace_owner,
+    )
+    .await
+    .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn write_delete_rollback_files(
-    io_root: &Path,
+    publication_root: &os::PublicationRoot,
     volume: &str,
     object_dir: &Path,
     rollback_dir: Uuid,
@@ -1057,7 +1052,7 @@ async fn write_delete_rollback_files(
     for &name in remove_before_publish {
         let path = backup_dir.join(name);
         let lease = os::acquire_namespace_mutation_lease_with_owner(&path, namespace_owner.clone()).await;
-        removed_entries.push((path, lease));
+        removed_entries.push((name, path, lease));
     }
     let mut entries = Vec::with_capacity(files.len());
     // Publication and cleanup both acquire FINISHED before the quorum receipt.
@@ -1074,11 +1069,17 @@ async fn write_delete_rollback_files(
     let Some(first_lease) = entries
         .first()
         .map(|(_, _, _, lease)| Arc::clone(lease))
-        .or_else(|| removed_entries.first().map(|(_, lease)| Arc::clone(lease)))
+        .or_else(|| removed_entries.first().map(|(_, _, lease)| Arc::clone(lease)))
     else {
         return Ok(None);
     };
     let sync = effective_durability(volume).syncs_recovery_protocol_state();
+    #[cfg(target_os = "linux")]
+    let io_root = publication_root.io_path();
+    #[cfg(not(target_os = "linux"))]
+    let io_root = publication_root.path();
+    #[cfg(target_os = "linux")]
+    let publication_root = publication_root.clone();
     let staging_root = io_root.join(RUSTFS_META_TMP_BUCKET);
     let io_root = io_root.to_path_buf();
     let object_dir_buf = object_dir.to_path_buf();
@@ -1086,24 +1087,49 @@ async fn write_delete_rollback_files(
     let inspect_object = inspect_object.map(str::to_owned);
     let recovery_scope = delete_recovery::recovery_operation_scope();
     os::run_blocking_namespace_operation_with_sync(first_lease, sync, move || {
-        for (path, _) in &removed_entries {
-            reject_local_disk_symlink_components(&io_root, path).map_err(std::io::Error::from)?;
-        }
-        for (_, path, _, _) in &entries {
+        #[cfg(target_os = "linux")]
+        let backup_fd = match publication_root.open_directory(&backup_dir) {
+            Ok(dir) => Some(dir),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let backup_fd: Option<std::fs::File> = None;
+        for (name, path) in removed_entries
+            .iter()
+            .map(|(name, path, _)| (*name, path))
+            .chain(entries.iter().map(|(name, path, _, _)| (*name, path)))
+        {
+            #[cfg(target_os = "linux")]
+            if let Some(fd) = &backup_fd {
+                use rustix::fs::{AtFlags, FileType, statat};
+                match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                        return Err(DiskError::InvalidPath.into());
+                    }
+                    Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+                    Err(err) => return Err(err.into()),
+                }
+                continue;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = name;
             reject_local_disk_symlink_components(&io_root, path).map_err(std::io::Error::from)?;
         }
         reject_local_disk_symlink_components(&io_root, &staging_root).map_err(std::io::Error::from)?;
-        for (path, _) in &removed_entries {
+        for (name, path, _) in &removed_entries {
             #[cfg(all(any(test, feature = "test-util"), not(windows)))]
             os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, path);
-            match std::fs::remove_file(path) {
+            match delete_recovery::unlink_child_file(backup_fd.as_ref(), name, path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
             }
         }
-        let backup_dir_existed = backup_dir.is_dir();
-        std::fs::create_dir_all(&backup_dir)?;
+        let backup_dir_existed = backup_fd.is_some() || backup_dir.is_dir();
+        if backup_fd.is_none() {
+            std::fs::create_dir_all(&backup_dir)?;
+        }
         std::fs::create_dir_all(&staging_root)?;
         // tempfile's Windows `persist` hands both the staged and the final path
         // straight to `MoveFileExW`, bypassing std's long-path handling, so a
@@ -1134,20 +1160,15 @@ async fn write_delete_rollback_files(
             // Close the writer before publishing via std::fs::rename, which applies
             // verbatim long-path normalization and POSIX-semantics replacement on Windows.
             drop(staged);
-            std::fs::rename(&staged_path, &destination)?;
+            delete_recovery::rename_into_dir_fd(&staged_path, backup_fd.as_ref(), name, &destination)?;
         }
         if sync {
-            os::fsync_dir_std(&backup_dir)?;
+            os::fsync_directory_handle_std(&backup_dir, backup_fd.as_ref())?;
             if !backup_dir_existed && let Some(parent) = backup_dir.parent() {
                 os::fsync_dir_std(parent)?;
             }
         }
         drop(staging_dir);
-        if entries.iter().any(|(name, _, _, _)| *name == DELETE_QUORUM_COMMITTED_FILE)
-            && let Some(scope) = recovery_scope.as_ref()
-        {
-            scope.receipt_published();
-        }
         let inspected = inspect_object
             .map(|object| {
                 delete_recovery::inspection_with_markers_bounded(
@@ -1160,6 +1181,18 @@ async fn write_delete_rollback_files(
                 .map(|(state, _)| state)
             })
             .transpose();
+        // Rebind before a durable publication can vote in the coordinator.
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = &backup_fd
+            && !os::same_inode(fd, &publication_root.open_directory(&backup_dir)?)?
+        {
+            return Err(DiskError::OutdatedXLMeta.into());
+        }
+        if entries.iter().any(|(name, _, _, _)| *name == DELETE_QUORUM_COMMITTED_FILE)
+            && let Some(scope) = recovery_scope.as_ref()
+        {
+            scope.receipt_published();
+        }
         drop((removed_entries, entries, inspect_lease));
         Ok(inspected)
     })
@@ -10377,7 +10410,7 @@ impl LocalDisk {
                     .await?;
             } else {
                 write_delete_rollback_file(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     file_path.as_path(),
                     rollback_dir,
@@ -12017,7 +12050,7 @@ impl LocalDisk {
                     .await?;
             } else {
                 write_delete_rollback_file(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     object_dir,
                     rollback_dir,
@@ -12225,7 +12258,7 @@ impl LocalDisk {
                     .await?;
             } else {
                 write_delete_rollback_file(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     object_dir,
                     rollback_dir,
@@ -24657,9 +24690,17 @@ mod test {
             let stage = match case {
                 "backup" => {
                     fs::write(&xl_path, test_meta(new.clone())).await.expect("current metadata");
-                    write_metadata_rollback_backup(&object_dir, rollback_dir, &old_meta)
-                        .await
-                        .expect("rollback backup");
+                    write_delete_rollback_file(
+                        &disk.publication_root,
+                        bucket,
+                        &object_dir,
+                        rollback_dir,
+                        STORAGE_FORMAT_FILE_BACKUP,
+                        &old_meta,
+                        None,
+                    )
+                    .await
+                    .expect("rollback backup");
                     opts.old_data_dir = Some(rollback_dir);
                     hooks::Stage::Rename
                 }
