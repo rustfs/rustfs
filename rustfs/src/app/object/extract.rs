@@ -855,7 +855,7 @@ where
     let foreground_permit = match manager.admit_snowball_foreground_write(member.actual_size).await {
         Ok(ForegroundWriteAdmission::Disabled) => None,
         Ok(ForegroundWriteAdmission::Admitted(permit)) => Some(permit),
-        Ok(ForegroundWriteAdmission::Rejected) => {
+        Ok(ForegroundWriteAdmission::Rejected(_)) => {
             return ExtractCommitOutcome {
                 archive_seq,
                 event: None,
@@ -2267,7 +2267,7 @@ impl DefaultObjectUsecase {
                 // its own logical size against the same foreground PUT policy.
                 drop(permit);
             }
-            ForegroundWriteAdmission::Rejected => {
+            ForegroundWriteAdmission::Rejected(_) => {
                 counter!("rustfs.put_object.foreground_admission.total", "result" => "rejected").increment(1);
                 return Err(S3Error::with_message(
                     S3ErrorCode::SlowDown,

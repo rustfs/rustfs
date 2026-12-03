@@ -190,6 +190,95 @@ pub fn record_object_lock_diag_slow_hold(op: &'static str, mode: &'static str) {
     .increment(1);
 }
 
+#[inline(always)]
+const fn contended_label(contended: bool) -> &'static str {
+    if contended { "true" } else { "false" }
+}
+
+/// Record object commit lock wait time (`提交锁等待时间`) and its local initiator-queue subset,
+/// partitioned strictly by bounded `op` and `contended="true"|"false"` labels (retaining
+/// `contended="false"` ordinary non-hot objects as control).
+#[inline(always)]
+pub fn record_commit_lock_wait(op: &'static str, contended: bool, wait: Duration, local_queue_wait: Duration) {
+    use metrics::histogram;
+    let contended = contended_label(contended);
+    histogram!(
+        "rustfs_commit_lock_wait_seconds",
+        "op" => op,
+        "contended" => contended
+    )
+    .record(wait.as_secs_f64());
+    histogram!(
+        "rustfs_commit_lock_local_queue_wait_seconds",
+        "op" => op,
+        "contended" => contended
+    )
+    .record(local_queue_wait.as_secs_f64());
+}
+
+/// Record object commit lock hold duration (`持锁时间`) from grant to guard release.
+#[inline(always)]
+pub fn record_commit_lock_hold(op: &'static str, contended: bool, hold: Duration) {
+    use metrics::histogram;
+    histogram!(
+        "rustfs_commit_lock_hold_seconds",
+        "op" => op,
+        "contended" => contended_label(contended)
+    )
+    .record(hold.as_secs_f64());
+}
+
+/// Record under-lock rename duration (`持锁 rename 时间`) for PUT commits.
+#[inline(always)]
+pub fn record_commit_lock_held_rename(contended: bool, duration: Duration) {
+    use metrics::histogram;
+    histogram!(
+        "rustfs_commit_lock_held_rename_seconds",
+        "contended" => contended_label(contended)
+    )
+    .record(duration.as_secs_f64());
+}
+
+/// Record actual voting RPCs dispatched per successful commit (`每次成功提交实际发出的投票 RPC 次数`),
+/// preserving `contended="false"` ordinary non-hot objects as control.
+#[inline(always)]
+pub fn record_commit_vote_rpcs(op: &'static str, contended: bool, vote_rpcs: u64) {
+    use metrics::{counter, histogram};
+    let contended = contended_label(contended);
+    histogram!(
+        "rustfs_commit_vote_rpcs_per_commit",
+        "op" => op,
+        "contended" => contended
+    )
+    .record(vote_rpcs as f64);
+    counter!(
+        "rustfs_commit_vote_rpcs_dispatched_total",
+        "op" => op,
+        "contended" => contended
+    )
+    .increment(vote_rpcs);
+    counter!(
+        "rustfs_commits_succeeded_total",
+        "op" => op,
+        "contended" => contended
+    )
+    .increment(1);
+}
+
+/// Record a write rejected because the bounded per-object local commit queue reached capacity.
+#[inline(always)]
+pub fn record_commit_lock_local_queue_rejected(op: &'static str) {
+    use metrics::counter;
+    counter!("rustfs_commit_lock_local_queue_rejected_total", "op" => op).increment(1);
+}
+
+/// Record a write waiter cancelled while waiting in the per-object local commit queue.
+#[inline(always)]
+pub fn record_commit_lock_local_queue_canceled(op: &'static str) {
+    use metrics::counter;
+    counter!("rustfs_commit_lock_local_queue_canceled_total", "op" => op).increment(1);
+}
+
 /// Lock statistics summary.
 #[derive(Debug, Clone, Default)]
 pub struct LockMetricsSummary {
@@ -264,6 +353,14 @@ mod tests {
             record_remote_lock_rpc_late_completion("lock", "success");
             record_remote_lock_late_release("released");
             record_object_lock_acquire_failure("put_object_commit", "write", "system_metadata", "timeout");
+            record_commit_lock_wait("put_object_commit", false, Duration::from_millis(1), Duration::ZERO);
+            record_commit_lock_wait("put_object_commit", true, Duration::from_millis(15), Duration::from_millis(8));
+            record_commit_lock_hold("put_object_commit", false, Duration::from_millis(3));
+            record_commit_lock_held_rename(true, Duration::from_millis(2));
+            record_commit_vote_rpcs("put_object_commit", false, 4);
+            record_commit_vote_rpcs("put_object_commit", true, 5);
+            record_commit_lock_local_queue_rejected("put_object_commit");
+            record_commit_lock_local_queue_canceled("put_object_commit");
         });
 
         let emitted: std::collections::HashSet<String> = snapshotter
@@ -288,6 +385,15 @@ mod tests {
             "rustfs_remote_lock_rpc_late_completions_total",
             "rustfs_remote_lock_late_releases_total",
             "rustfs_object_lock_acquire_failures_total",
+            "rustfs_commit_lock_wait_seconds",
+            "rustfs_commit_lock_local_queue_wait_seconds",
+            "rustfs_commit_lock_hold_seconds",
+            "rustfs_commit_lock_held_rename_seconds",
+            "rustfs_commit_vote_rpcs_per_commit",
+            "rustfs_commit_vote_rpcs_dispatched_total",
+            "rustfs_commits_succeeded_total",
+            "rustfs_commit_lock_local_queue_rejected_total",
+            "rustfs_commit_lock_local_queue_canceled_total",
         ] {
             assert!(emitted.contains(expected), "{expected} must be emitted by its record helper");
         }

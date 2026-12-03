@@ -276,6 +276,7 @@ impl Sets {
             Some(name) => name,
             None => runtime_sources::local_node_name().await,
         };
+        let pool_commit_lock_wait_queue = Arc::new(crate::set_disk::CommitLockWaitQueue::new());
 
         for i in 0..set_count {
             let mut set_drive = Vec::with_capacity(set_drive_count);
@@ -336,7 +337,7 @@ impl Sets {
                 .cloned()
                 .unwrap_or_else(|| pool_lockers.clone());
 
-            let set_disks = SetDisks::new_with_instance_ctx(
+            let mut set_disks = SetDisks::new_with_instance_ctx(
                 resolved_node_name.clone(),
                 Arc::new(RwLock::new(set_drive)),
                 set_drive_count,
@@ -349,6 +350,7 @@ impl Sets {
                 instance_ctx.clone(),
             )
             .await;
+            Arc::make_mut(&mut set_disks).set_shared_commit_lock_wait_queue(Arc::clone(&pool_commit_lock_wait_queue));
 
             disk_set.push(set_disks);
         }

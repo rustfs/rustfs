@@ -6042,6 +6042,7 @@ impl SetDisks {
                 commit_namespace_lock_fence.clone(),
                 commit_bucket_lifecycle_lock_fence.clone(),
             ));
+            let commit_rename_started = Instant::now();
             let mut rename_result = SetDisks::rename_data_owned_with_fence(
                 &commit_disks,
                 (RUSTFS_META_MULTIPART_BUCKET, &commit_upload_id_path),
@@ -6057,7 +6058,17 @@ impl SetDisks {
                     ),
             )
             .await;
+            let commit_rename_elapsed = commit_rename_started.elapsed();
             if let Ok(rename_commit) = rename_result.as_mut() {
+                if let Some(guard) = _object_lock_guard.as_deref() {
+                    let contended = guard.contended();
+                    rustfs_io_metrics::record_commit_lock_held_rename(contended, commit_rename_elapsed);
+                    rustfs_io_metrics::record_commit_vote_rpcs(
+                        "complete_multipart_upload_commit",
+                        contended,
+                        u64::from(guard.vote_rpcs_dispatched()),
+                    );
+                }
                 commit_set.record_capacity_scope_if_needed(commit_capacity_scope_token, rename_commit.capacity_disks());
                 debug_assert!(
                     rename_commit.tail_drain.is_none(),

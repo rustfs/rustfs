@@ -500,12 +500,20 @@ impl DefaultObjectUsecase {
                 counter!("rustfs.upload_part.foreground_admission.total", "result" => "admitted").increment(1);
                 Some(permit)
             }
-            ForegroundWriteAdmission::Rejected => {
-                counter!("rustfs.upload_part.foreground_admission.total", "result" => "rejected").increment(1);
+            ForegroundWriteAdmission::Rejected(reason) => {
+                counter!(
+                    "rustfs.upload_part.foreground_admission.total",
+                    "result" => "rejected",
+                    "reason" => reason.as_str()
+                )
+                .increment(1);
                 return Err(ApiError {
                     code: S3ErrorCode::SlowDown,
                     message: "foreground write concurrency limit reached, please reduce your request rate".to_string(),
-                    source: None,
+                    source: Some(Box::new(crate::error::ForegroundWriteAdmissionError {
+                        op: crate::error::ForegroundWriteAdmissionOp::MultipartPart,
+                        reason,
+                    })),
                 });
             }
         };

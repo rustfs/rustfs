@@ -265,7 +265,24 @@ impl DefaultMultipartUsecase {
     ) -> S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)> {
         let owner = self.clone();
         run_owned_mutation(async move {
-            Box::pin(owner.execute_complete_multipart_upload_owned(envelope, input, multipart_upload, origin)).await
+            let complete_stage_guard = rustfs_io_metrics::record_foreground_write_admitted(
+                rustfs_io_metrics::ForegroundWriteOp::CompleteMultipartUpload,
+            );
+            match Box::pin(owner.execute_complete_multipart_upload_owned(envelope, input, multipart_upload, origin)).await {
+                Ok((output, obj_info)) => {
+                    let committed_bytes = if obj_info.multipart_completion_replayed {
+                        0
+                    } else {
+                        u64::try_from(obj_info.get_actual_size().unwrap_or(obj_info.size).max(0)).unwrap_or(0)
+                    };
+                    complete_stage_guard.complete_ok(committed_bytes);
+                    Ok((output, obj_info))
+                }
+                Err(err) => {
+                    complete_stage_guard.fail(crate::error::classify_post_admission_write_failure(&err));
+                    Err(err)
+                }
+            }
         })
         .await
     }

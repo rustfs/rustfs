@@ -1767,6 +1767,12 @@ impl Disk {
         }
     }
 
+    pub fn request_recovery_probe(&self) {
+        if let Disk::Remote(remote_disk) = self {
+            remote_disk.request_recovery_probe();
+        }
+    }
+
     pub(crate) async fn probe_quorum_recovery_if_faulty(&self) -> bool {
         match self {
             Disk::Remote(remote_disk) => remote_disk.probe_quorum_recovery_if_faulty().await,
