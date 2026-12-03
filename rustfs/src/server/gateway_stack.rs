@@ -385,6 +385,17 @@ impl GatewayStack {
         // `Connection` is an HTTP/1 header; HTTP/2 and HTTP/3 forbid it and end only the stream.
         let http1 = request.version() < http::Version::HTTP_2;
         let is_head = request.method() == http::Method::HEAD;
+        let is_s3_write = !self.control_plane
+            && matches!(*request.method(), http::Method::PUT | http::Method::POST | http::Method::DELETE);
+        let write_fence_request_id = if is_s3_write {
+            request
+                .extensions()
+                .get::<RequestContext>()
+                .and_then(host_request_id)
+                .map(|id| id.request_id().as_str().to_owned())
+        } else {
+            None
+        };
         let service = match self.object_lambda_fallback.as_ref() {
             Some(fallback) if crate::admin::router::object_lambda_target(request.method(), request.uri()).is_some() => {
                 fallback.clone()
@@ -400,6 +411,12 @@ impl GatewayStack {
             if let Some(message) = unsigned_extension_refusal {
                 let request_id = refusal_request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
                 return unsigned_extension_header_response(&message, &request_id, is_head, http1);
+            }
+            if is_s3_write
+                && let Err(message) = crate::pool_reload::wait_or_fence_s3_write_during_cutover(None).await
+            {
+                let request_id = write_fence_request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+                return topology_cutover_write_fence_response(&message, &request_id, http1);
             }
             // The service's own entry, not its tower adapter: the adapter reads a body the handler
             // left unread in a detached task of its own, which takes the body away from
@@ -441,6 +458,32 @@ fn unsigned_extension_header_response(
     let headers = response.headers_mut();
     headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/xml"));
     headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(content_length));
+    if let Ok(value) = http::HeaderValue::from_str(request_id) {
+        headers.insert(http::header::HeaderName::from_static("x-amz-request-id"), value);
+    }
+    if http1 {
+        headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+    }
+    response
+}
+
+/// Renders an S3 `503 ServiceUnavailable` response when writes are fenced during an
+/// unresolved distributed pool topology cutover.
+fn topology_cutover_write_fence_response(
+    message: &str,
+    request_id: &str,
+    http1: bool,
+) -> Response<rustfs_gateway::Body> {
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>ServiceUnavailable</Code><Message>{message}</Message><RequestId>{request_id}</RequestId></Error>"
+    );
+    let content_length = xml.len();
+    let mut response = Response::new(rustfs_gateway::Body::from_bytes(bytes::Bytes::from(xml)));
+    *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
+    let headers = response.headers_mut();
+    headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/xml"));
+    headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(content_length));
+    headers.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("1"));
     if let Ok(value) = http::HeaderValue::from_str(request_id) {
         headers.insert(http::header::HeaderName::from_static("x-amz-request-id"), value);
     }

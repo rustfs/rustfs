@@ -236,29 +236,31 @@ impl PoolEndpointList {
 
         let server_addr = check_local_server_addr(server_addr)?;
 
-        // For single arg, return single drive EC setup.
+        // For single arg, return single drive EC setup (path-style directly, or
+        // ellipsis URL-style via the normal distributed host-resolution path below
+        // so single-drive URL pools can later expand cleanly to `1x1 + 1x1`).
         if disks_layout.is_single_drive_layout() {
-            if local_endpoint_host.is_some() {
-                return Err(unsupported_explicit_host());
-            }
-
             let mut endpoint = Endpoint::try_from(disks_layout.get_single_drive_layout())?;
-            endpoint.update_is_local(server_addr.port())?;
+            if endpoint.get_type() == EndpointType::Path {
+                if local_endpoint_host.is_some() {
+                    return Err(unsupported_explicit_host());
+                }
 
-            if endpoint.get_type() != EndpointType::Path {
+                endpoint.update_is_local(server_addr.port())?;
+                endpoint.set_pool_index(0);
+                endpoint.set_set_index(0);
+                endpoint.set_disk_index(0);
+
+                // TODO(backlog): check for cross-device mounts in single-drive setup
+
+                return Ok(Self {
+                    inner: vec![Endpoints::from(vec![endpoint])],
+                    setup_type: SetupType::ErasureSD,
+                });
+            }
+            if disks_layout.legacy {
                 return Err(Error::other("use path style endpoint for single node setup"));
             }
-
-            endpoint.set_pool_index(0);
-            endpoint.set_set_index(0);
-            endpoint.set_disk_index(0);
-
-            // TODO(backlog): check for cross-device mounts in single-drive setup
-
-            return Ok(Self {
-                inner: vec![Endpoints::from(vec![endpoint])],
-                setup_type: SetupType::ErasureSD,
-            });
         }
 
         let mut pool_endpoints = Vec::<Endpoints>::with_capacity(disks_layout.pools.len());
@@ -420,8 +422,15 @@ impl PoolEndpointList {
         }
 
         let setup_type = match pool_endpoint_list.as_ref()[0].as_ref()[0].get_type() {
-            EndpointType::Path => SetupType::Erasure,
+            EndpointType::Path => {
+                if total_endpoints == 1 {
+                    SetupType::ErasureSD
+                } else {
+                    SetupType::Erasure
+                }
+            }
             EndpointType::Url => match unique_args.len() {
+                1 if total_endpoints == 1 => SetupType::ErasureSD,
                 1 => SetupType::Erasure,
                 _ => SetupType::DistErasure,
             },
@@ -1227,6 +1236,18 @@ impl EndpointServerPools {
     pub async fn from_volumes(server_addr: &str, endpoints: Vec<String>) -> Result<(EndpointServerPools, SetupType)> {
         let layouts = DisksLayout::from_volumes(endpoints.as_slice())?;
 
+        Self::create_server_endpoints(server_addr, &layouts).await
+    }
+
+    pub async fn from_volumes_with_set_drive_count(
+        server_addr: &str,
+        endpoints: Vec<String>,
+        set_drive_count: Option<usize>,
+    ) -> Result<(EndpointServerPools, SetupType)> {
+        let layouts = match set_drive_count {
+            Some(width) => DisksLayout::from_volumes_with_set_drive_count(endpoints.as_slice(), width)?,
+            None => DisksLayout::from_volumes(endpoints.as_slice())?,
+        };
         Self::create_server_endpoints(server_addr, &layouts).await
     }
     /// validates and creates new endpoints from input args, supports

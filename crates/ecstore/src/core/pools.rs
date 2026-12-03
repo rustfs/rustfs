@@ -11188,6 +11188,7 @@ impl PoolMeta {
         struct PoolInfo {
             position: usize,
             completed: bool,
+            unresolved: usize,
             #[allow(dead_code, reason = "written but never read back (backlog#1823)")]
             decom_started: bool,
         }
@@ -11196,10 +11197,12 @@ impl PoolMeta {
         for (idx, pool) in self.pools.iter().enumerate() {
             let mut complete = false;
             let mut decom_started = false;
+            let mut unresolved = 0usize;
             if let Some(decommission) = &pool.decommission {
                 if decommission.complete {
                     complete = true;
                 }
+                unresolved = decommission.unresolved_entries.len();
                 decom_started = true;
             }
             remembered_pools.insert(
@@ -11207,6 +11210,7 @@ impl PoolMeta {
                 PoolInfo {
                     position: idx,
                     completed: complete,
+                    unresolved,
                     decom_started,
                 },
             );
@@ -11222,23 +11226,115 @@ impl PoolMeta {
         // even when its command line still matches the current topology.
         let mut update = !self.pool_ids_are_indexed();
 
-        // Determine whether the selected pool should be removed from the retired list.
-        for k in specified_pools.keys() {
-            if let Some(pi) = remembered_pools.get(k) {
-                ensure_pool_not_left_in_cmdline_after_decommission(pi.position, k, pi.completed)?;
+        // Allow single-pool canonical cmd_line promotion (e.g. `/data/rustfs1` ->
+        // `/data/rustfs{1...1}` or `http://node1:9000/data/rustfs{1...1}`, or
+        // `/data/rustfs{1...4}` -> `http://node1:9000/data/rustfs{1...4}`) when
+        // pool 0 stays on a single host with identical expanded file paths in exact order.
+        let single_pool_path_promotion = self.pools.len() == 1
+            && !self.pools[0].cmd_line.contains("://")
+            && self.pools[0].decommission.is_none()
+            && !specified_pools.contains_key(&self.pools[0].cmd_line)
+            && pools.first().is_some_and(|p0| {
+                let unique_hosts: HashSet<String> = p0
+                    .endpoints
+                    .endpoints
+                    .as_ref()
+                    .iter()
+                    .map(|ep| ep.host_port())
+                    .collect();
+                if unique_hosts.len() > 1 {
+                    return false;
+                }
+                let Ok(old_layout) = crate::layout::disks_layout::DisksLayout::from_volumes(&[&self.pools[0].cmd_line]) else {
+                    return false;
+                };
+                let old_paths: Vec<String> = old_layout
+                    .pools
+                    .first()
+                    .into_iter()
+                    .flat_map(|pool| pool.iter().flatten().cloned())
+                    .collect();
+                let new_paths: Vec<String> = p0
+                    .endpoints
+                    .endpoints
+                    .as_ref()
+                    .iter()
+                    .map(|ep| ep.get_file_path())
+                    .collect();
+                !old_paths.is_empty() && old_paths == new_paths
+            });
+
+        let mut added_indices = Vec::new();
+        let mut retained_old_positions = Vec::new();
+        let mut removed_remembered = Vec::new();
+
+        for (idx, pool) in pools.iter().enumerate() {
+            let cmd = &pool.endpoints.cmd_line;
+            if let Some(pi) = remembered_pools.get(cmd) {
+                ensure_pool_not_left_in_cmdline_after_decommission(pi.position, cmd, pi.completed)?;
+                retained_old_positions.push((pi.position, idx, cmd.as_str()));
+            } else if single_pool_path_promotion && idx == 0 {
+                retained_old_positions.push((0, 0, cmd.as_str()));
+                update = true;
             } else {
-                // If the previous pool no longer exists, allow updates because a new pool may have been added.
+                added_indices.push((idx, cmd.as_str()));
                 update = true;
             }
         }
 
-        if specified_pools.len() == remembered_pools.len() {
-            for (k, pi) in remembered_pools.iter() {
-                if let Some(pos) = specified_pools.get(k)
-                    && *pos != pi.position
-                {
-                    update = true; // Pool order changed, allow the update.
+        for (idx, pool) in self.pools.iter().enumerate() {
+            if !specified_pools.contains_key(&pool.cmd_line) && !(single_pool_path_promotion && idx == 0) {
+                removed_remembered.push((idx, pool.cmd_line.as_str()));
+                update = true;
+            }
+        }
+
+        // Enforce strict relative ordering of retained pools (matches hot-reload rules).
+        for pair in retained_old_positions.windows(2) {
+            if pair[0].0 >= pair[1].0 {
+                return Err(Error::other(format!(
+                    "pool order drift detected on startup: surviving pool `{}` (was index {}) cannot precede `{}` (was index {})",
+                    pair[1].2, pair[1].0, pair[0].2, pair[0].0
+                )));
+            }
+        }
+
+        // Forbid simultaneous pool addition and pool removal on startup.
+        if !self.pools.is_empty() && !added_indices.is_empty() && !removed_remembered.is_empty() {
+            return Err(Error::other(
+                "cannot simultaneously add new pools and remove existing pools on startup; execute expansion and decommission removal separately",
+            ));
+        }
+
+        // On expansion, all existing pools must form an intact prefix before newly appended pools.
+        if !self.pools.is_empty() && !added_indices.is_empty() {
+            if retained_old_positions.len() != self.pools.len() {
+                return Err(Error::other(
+                    "existing pools must remain intact when expanding storage pools",
+                ));
+            }
+            for (old_pos, new_pos, cmd) in &retained_old_positions {
+                if old_pos != new_pos {
+                    return Err(Error::other(format!(
+                        "existing pool `{cmd}` moved from index {old_pos} to {new_pos}; new pools must be appended after existing pools"
+                    )));
                 }
+            }
+        }
+
+        // On removal, every removed pool must have completed decommission with zero unresolved entries.
+        for (old_pos, cmd) in &removed_remembered {
+            let pi = remembered_pools.get(*cmd).expect("remembered pool entry exists");
+            if !pi.completed {
+                return Err(Error::other(format!(
+                    "pool({old_pos}) = `{cmd}` was removed from configuration before decommission completed"
+                )));
+            }
+            if pi.unresolved > 0 {
+                return Err(Error::other(format!(
+                    "pool({old_pos}) = `{cmd}` still has {} unresolved decommission entries and cannot be removed",
+                    pi.unresolved
+                )));
             }
         }
 

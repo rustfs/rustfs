@@ -608,6 +608,7 @@ pub(crate) mod table {
 
 pub(crate) mod pool_reload {
     pub(crate) use crate::storage::storage_api::ecstore_config::com::{read_config, save_config};
+    pub(crate) use crate::storage::storage_api::ecstore_config::storageclass;
     pub(crate) use crate::storage::storage_api::ecstore_layout::{EndpointServerPools, SetupType};
     pub(crate) use crate::storage::storage_api::ecstore_notification::{
         NotificationSys, has_decommission_target_fence_fleet_proof, trigger_fleet_capability_probe_refresh,

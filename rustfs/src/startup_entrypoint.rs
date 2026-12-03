@@ -2134,6 +2134,11 @@ async fn run_server(
         }
     };
 
+    if let Err(err) = crate::pool_reload::verify_startup_peer_topology_agreement(&server_ctx, &store, &endpoint_pools).await {
+        crate::pool_reload::unregister_runtime(&server_ctx);
+        return Err(err);
+    }
+
     #[cfg(feature = "e2e-test-hooks")]
     if let Ok(nonce) = std::env::var("RUSTFS_E2E_STARTUP_CAS_NONCE") {
         let nonce = uuid::Uuid::parse_str(&nonce).map_err(Error::other)?;

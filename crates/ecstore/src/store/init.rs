@@ -480,6 +480,59 @@ async fn resume_rebalance_after_init(store: Arc<ECStore>, rx: CancellationToken)
     }
 }
 
+fn validate_uniform_pool_stripe_and_parity(
+    endpoint_pools: &EndpointServerPools,
+    config: &storageclass::Config,
+) -> Result<()> {
+    let pools = endpoint_pools.as_ref();
+    let Some(first_pool) = pools.first() else {
+        return Err(Error::other("storage topology requires at least one pool"));
+    };
+    let expected_width = first_pool.drives_per_set;
+    let expected_standard = config
+        .parity_for_pool(storageclass::STANDARD, 0, expected_width)
+        .unwrap_or_else(|| storageclass::default_parity_count(expected_width));
+    let expected_rrs = config
+        .parity_for_pool(storageclass::RRS, 0, expected_width)
+        .unwrap_or(if expected_width == 1 {
+            0
+        } else {
+            storageclass::DEFAULT_RRS_PARITY
+        });
+
+    for (pool_idx, pool) in pools.iter().enumerate().skip(1) {
+        if pool.drives_per_set != expected_width {
+            return Err(Error::other(format!(
+                "erasure stripe width mismatch across storage pools: pool {pool_idx} (`{}`) has {} drive(s) per erasure set, expected {} matching pool 0 (`{}`)",
+                pool.cmd_line, pool.drives_per_set, expected_width, first_pool.cmd_line
+            )));
+        }
+        let standard = config
+            .parity_for_pool(storageclass::STANDARD, pool_idx, pool.drives_per_set)
+            .unwrap_or_else(|| storageclass::default_parity_count(pool.drives_per_set));
+        if standard != expected_standard {
+            return Err(Error::other(format!(
+                "storage class parity mismatch across storage pools: pool {pool_idx} (`{}`) resolves STANDARD EC:{standard}, expected EC:{expected_standard} matching pool 0",
+                pool.cmd_line
+            )));
+        }
+        let rrs = config
+            .parity_for_pool(storageclass::RRS, pool_idx, pool.drives_per_set)
+            .unwrap_or(if pool.drives_per_set == 1 {
+                0
+            } else {
+                storageclass::DEFAULT_RRS_PARITY
+            });
+        if rrs != expected_rrs {
+            return Err(Error::other(format!(
+                "storage class parity mismatch across storage pools: pool {pool_idx} (`{}`) resolves RRS EC:{rrs}, expected EC:{expected_rrs} matching pool 0",
+                pool.cmd_line
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl ECStore {
     /// Shutdown token owned by this store instance.
     pub fn background_cancel_token(&self) -> Option<CancellationToken> {
@@ -506,7 +559,9 @@ impl ECStore {
                 merged.insert(kv.key.clone(), kv.value.clone());
             }
         }
-        storageclass::lookup_config_for_pools(&merged, &drive_counts)
+        let config = storageclass::lookup_config_for_pools(&merged, &drive_counts)?;
+        validate_uniform_pool_stripe_and_parity(endpoint_pools, &config)?;
+        Ok(config)
     }
 
     /// Validate storage-class parity settings against `endpoint_pools`, applying
@@ -515,12 +570,12 @@ impl ECStore {
         endpoint_pools: &EndpointServerPools,
         standard_override: Option<&str>,
         rrs_override: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<storageclass::Config> {
         let drive_counts = startup_pool_drive_counts(endpoint_pools);
         let merged = runtime_sources::server_config()
             .and_then(|cfg| cfg.get_value(crate::config::com::STORAGE_CLASS_SUB_SYS, rustfs_config::DEFAULT_DELIMITER))
             .unwrap_or_default();
-        storageclass::lookup_config_for_pools_with_overrides(
+        let config = storageclass::lookup_config_for_pools_with_overrides(
             &merged,
             &drive_counts,
             standard_override
@@ -528,8 +583,9 @@ impl ECStore {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
             rrs_override.map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned),
-        )
-        .map(|_| ())
+        )?;
+        validate_uniform_pool_stripe_and_parity(endpoint_pools, &config)?;
+        Ok(config)
     }
 
     /// Whether this `ECStore` generation has been superseded by a newer live
@@ -592,6 +648,7 @@ impl ECStore {
         instance_ctx.bind_multipart_proof_topology(&endpoint_pools)?;
 
         let mut deployment_id = None;
+        let mut expected_on_disk_stripe_width: Option<usize> = None;
         let mut pool_meta_bootstrap_authorities = Vec::new();
 
         // let (endpoint_pools, _) = EndpointServerPools::create_server_endpoints(address.as_str(), &layouts)?;
@@ -720,6 +777,16 @@ impl ECStore {
             // `None` when it merely read a format another node created.
             pool_meta_bootstrap_authorities.push(loaded_format.pool_meta_bootstrap_authority);
             let fm = loaded_format.format;
+            let on_disk_stripe_width = fm.erasure.sets.first().map_or(0, Vec::len);
+            if let Some(expected_width) = expected_on_disk_stripe_width {
+                if on_disk_stripe_width != expected_width {
+                    return Err(Error::other(format!(
+                        "store init failed: erasure stripe width mismatch across pools (pool {i} on-disk format has {on_disk_stripe_width} drives/set, expected {expected_width} matching pool 0)"
+                    )));
+                }
+            } else {
+                expected_on_disk_stripe_width = Some(on_disk_stripe_width);
+            }
 
             // Format loading succeeded, enable health monitoring on all disks
             for disk in disks.iter().flatten() {

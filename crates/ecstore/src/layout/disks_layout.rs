@@ -117,17 +117,20 @@ pub struct DisksLayout {
 
 impl DisksLayout {
     pub fn from_volumes<T: AsRef<str>>(args: &[T]) -> Result<Self> {
-        if args.is_empty() {
-            return Err(Error::other("Invalid argument"));
-        }
-
-        let is_ellipses = args.iter().any(|v| has_ellipses(&[v]));
-
         let set_drive_count_env = env::var(ENV_RUSTFS_ERASURE_SET_DRIVE_COUNT).unwrap_or_else(|err| {
             debug!("{} not set use default:0, {:?}", ENV_RUSTFS_ERASURE_SET_DRIVE_COUNT, err);
             "0".to_string()
         });
         let set_drive_count: usize = set_drive_count_env.parse().map_err(Error::other)?;
+        Self::from_volumes_with_set_drive_count(args, set_drive_count)
+    }
+
+    pub fn from_volumes_with_set_drive_count<T: AsRef<str>>(args: &[T], set_drive_count: usize) -> Result<Self> {
+        if args.is_empty() {
+            return Err(Error::other("Invalid argument"));
+        }
+
+        let is_ellipses = args.iter().any(|v| has_ellipses(&[v]));
 
         // None of the args have ellipses use the old style.
         if !is_ellipses {
@@ -146,7 +149,7 @@ impl DisksLayout {
         for arg in args.iter() {
             if !has_ellipses(&[arg]) && args.len() > 1 {
                 return Err(Error::other(
-                    "all args must have ellipses for pool expansion (Invalid arguments specified); each pool must expand to at least 2 drive endpoints on one or more nodes; a single-drive pool cannot be added to a multi-pool deployment",
+                    "all args must have ellipses for pool expansion (Invalid arguments specified)",
                 ));
             }
 
@@ -373,13 +376,15 @@ fn possible_set_counts_with_symmetry(set_counts: &[usize], arg_patterns: &[ArgPa
     let mut new_set_counts: HashSet<usize> = HashSet::new();
 
     for &ss in set_counts {
-        let mut symmetry = false;
+        let mut symmetry = true;
         for arg_pattern in arg_patterns {
             for p in arg_pattern.as_ref().iter() {
-                if p.len() > ss {
-                    symmetry = (p.len() % ss) == 0;
+                if p.len() == 0 {
+                    symmetry = false;
+                } else if p.len() > ss {
+                    symmetry &= (p.len() % ss) == 0;
                 } else {
-                    symmetry = (ss % p.len()) == 0;
+                    symmetry &= (ss % p.len()) == 0;
                 }
             }
         }
@@ -410,11 +415,31 @@ fn get_set_indexes<T: AsRef<str>>(
     }
 
     for &size in total_sizes {
-        if size < SET_SIZES[0] {
+        if size == 0 {
             return Err(Error::other(PoolDriveCountError::BelowMinimum { size }));
         }
-        if size < set_drive_count {
+        if set_drive_count > 0 && size < set_drive_count {
             return Err(Error::other(PoolDriveCountError::BelowSetWidth { size, set_drive_count }));
+        }
+    }
+
+    // Singleton ellipsis pools (e.g. `http://node1:9000/data/rustfs{1...1}` or
+    // `1x1 + another 1x1`) represent valid W=1 (EC:0) single-drive pools when
+    // no explicit width > 1 is requested. Explicit `RUSTFS_ERASURE_SET_DRIVE_COUNT=1`
+    // on multi-drive pools remains rejected below because `1` is not in `SET_SIZES`.
+    if total_sizes.iter().all(|&size| size == 1) {
+        if set_drive_count > 1 {
+            return Err(Error::other(PoolDriveCountError::BelowSetWidth {
+                size: 1,
+                set_drive_count,
+            }));
+        }
+        return Ok(vec![vec![1]; total_sizes.len()]);
+    }
+
+    for &size in total_sizes {
+        if size < SET_SIZES[0] {
+            return Err(Error::other(PoolDriveCountError::BelowMinimum { size }));
         }
     }
 
@@ -1020,32 +1045,35 @@ mod test {
                 let message = err.to_string();
 
                 assert!(message.contains("all args must have ellipses for pool expansion"), "{message}");
-                assert!(message.contains("at least 2 drive endpoints"), "{message}");
             }
         });
     }
 
     #[test]
-    fn pool_expansion_rejects_singleton_ellipsis_pool_with_notice() {
+    fn pool_expansion_accepts_singleton_ellipsis_1x1_and_4x4_plus_4x8_multiset() {
         temp_env::with_var(ENV_RUSTFS_ERASURE_SET_DRIVE_COUNT, Some("0"), || {
-            for singleton in ["http://node{3...3}:9000/data", "http://node3:9000/data{1...1}"] {
-                for volumes in [
-                    vec!["http://node{1...2}:9000/data", singleton],
-                    vec![singleton, "http://node{1...2}:9000/data"],
-                    vec![singleton],
-                ] {
-                    let err = DisksLayout::from_volumes(&volumes).expect_err("a singleton range still contains one drive");
-                    let message = err.to_string();
-
-                    assert_eq!(err.kind(), std::io::ErrorKind::Other);
-                    assert!(matches!(
-                        err.get_ref().and_then(|source| source.downcast_ref::<PoolDriveCountError>()),
-                        Some(PoolDriveCountError::BelowMinimum { size: 1 })
-                    ));
-                    assert!(message.contains("at least 2 drive endpoints"), "{message}");
-                    assert!(message.contains("single local path without ellipses"), "{message}");
+            for volumes in [
+                ["http://node1:9000/data{1...1}", "http://node2:9000/data{1...1}"],
+                ["http://node{1...1}:9000/data", "http://node{2...2}:9000/data"],
+            ] {
+                let layout = DisksLayout::from_volumes(&volumes).expect("1x1 + 1x1 singleton ellipsis pools must be valid");
+                assert_eq!(layout.pools.len(), 2);
+                for idx in 0..2 {
+                    assert_eq!(layout.get_set_count(idx), 1);
+                    assert_eq!(layout.get_drives_per_set(idx), 1);
                 }
             }
+
+            let layout_4x8 = DisksLayout::from_volumes(&[
+                "http://node{1...4}:9000/data/rustfs{1...4}",
+                "http://node{5...8}:9000/data/rustfs{1...8}",
+            ])
+            .expect("4x4 + 4x8 must form 1x16 + 2x16");
+            assert_eq!(layout_4x8.pools.len(), 2);
+            assert_eq!(layout_4x8.get_set_count(0), 1);
+            assert_eq!(layout_4x8.get_drives_per_set(0), 16);
+            assert_eq!(layout_4x8.get_set_count(1), 2);
+            assert_eq!(layout_4x8.get_drives_per_set(1), 16);
         });
     }
 

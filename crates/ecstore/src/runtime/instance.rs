@@ -294,6 +294,10 @@ pub struct InstanceContext {
     /// Set once startup disk format discovery/creation and local disk-ID map
     /// prewarming have completed (before entering `pool_join_standby`).
     startup_formats_ready: AtomicBool,
+    /// Ensures the distributed `BucketMetadataSys` background refresh loop is
+    /// spawned at most once (either at `DistErasure` boot or upon live
+    /// `Erasure`/`ErasureSD` -> `DistErasure` hot-reload).
+    bucket_metadata_refresh_started: AtomicBool,
     /// Instant wakeup notifier for a node waiting in `pool_join_standby` once
     /// the elected pool writer commits `pool.bin`.
     pool_join_wakeup: Notify,
@@ -528,6 +532,7 @@ impl InstanceContext {
             active_generation_cancel: std::sync::Mutex::new(None),
             movement_start_gate: Arc::new(Mutex::new(())),
             startup_formats_ready: AtomicBool::new(false),
+            bucket_metadata_refresh_started: AtomicBool::new(false),
             pool_join_wakeup: Notify::new(),
             multipart_proof_topology: OnceLock::new(),
             tier_config_mgr: OnceLock::new(),
@@ -1363,6 +1368,14 @@ impl InstanceContext {
             .lock()
             .expect("bucket_metadata_sys lock poisoned")
             .clone()
+    }
+
+    /// Claim one-shot ownership of spawning the distributed bucket metadata
+    /// refresh loop for this instance. Returns `true` only on the first call.
+    pub(crate) fn claim_bucket_metadata_refresh_loop(&self) -> bool {
+        self.bucket_metadata_refresh_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// Rebind this instance's bucket metadata system to a newly hot-reloaded
