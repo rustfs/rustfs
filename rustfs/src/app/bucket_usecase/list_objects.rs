@@ -98,7 +98,7 @@ impl DefaultBucketUsecase {
         let request = PageRequest {
             bucket: input.bucket.as_str().to_owned(),
             params: parse_list_objects_v2_params(input.prefix, input.delimiter, input.max_keys, None, input.marker.clone())?,
-            fetch_owner: false,
+            fetch_owner: true,
             list_through: false,
         };
         let page = self.list_objects_page(&mut envelope, &request).await?;
@@ -282,7 +282,7 @@ fn list_objects_output(
     let cursor = info.next_continuation_token.as_deref().filter(|_| cursor_is_a_key);
     let next_marker = list_objects_next_marker(&info, cursor);
     let is_truncated = info.is_truncated;
-    let (contents, common_prefixes) = page_entries(info.objects, info.prefixes, false)?;
+    let (contents, common_prefixes) = page_entries(info.objects, info.prefixes, true)?;
     Ok(gateway_dto::ListObjectsOutput {
         is_truncated,
         marker: marker.unwrap_or_default(),
@@ -673,6 +673,19 @@ mod tests {
             })
             .collect();
         assert_eq!(unheld, [("no-time", true, false), ("no-class", false, true), ("both", false, false)]);
+    }
+
+    #[test]
+    fn list_objects_v1_includes_an_owner_for_each_object() {
+        let listing = page(vec![object("first"), object("second")], &["prefix/"]);
+        let output = list_objects_output(listing, "bucket", params(None, None), None, true, None).expect("a representable page");
+
+        let expected = dto_values::owner();
+        assert_eq!(output.contents.len(), 2);
+        for object in output.contents {
+            assert_eq!(object.owner.expect("V1 lists the owner").id, expected.id);
+        }
+        assert_eq!(output.common_prefixes.len(), 1);
     }
 
     #[test]
