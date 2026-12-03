@@ -65,6 +65,86 @@ fn companion_snapshot(bucket: &str, incarnation: uuid::Uuid) -> DataUsageInfo {
     snapshot
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn strict_snapshot_observations_require_visible_current_all_source_traversals() {
+    use crate::bucket::metadata::save_bucket_incarnation;
+    use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+    use crate::config::com::save_config;
+    use crate::storage_api_contracts::bucket::MakeBucketOptions;
+
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let name = "hot-observation";
+    let allowed = [String::from(name)];
+    store.make_bucket(name, &MakeBucketOptions::default()).await.unwrap();
+    let id = store.bucket_incarnation_id_from_disk(name).await.unwrap();
+    let mut root = companion_snapshot(name, id);
+    let save = |path: &'static str, value: &DataUsageInfo| save_config(store.clone(), path, serde_json::to_vec(value).unwrap());
+    save(DATA_USAGE_OBJ_NAME_PATH.as_str(), &root).await.unwrap();
+    let view = load_admin_usage_snapshot(store.clone(), &allowed).await.unwrap();
+    assert_eq!(view.usage.buckets_usage[name].size, 100);
+    assert!(view.observed_buckets.is_empty(), "the carried certificate wins");
+
+    root.buckets_usage.clear();
+    root.bucket_sizes.clear();
+    root.buckets_count = 0;
+    root.calculate_totals();
+    save(DATA_USAGE_OBJ_NAME_PATH.as_str(), &root).await.unwrap();
+    let view = load_admin_usage_snapshot(store.clone(), &allowed).await.unwrap();
+    assert_eq!((view.observed_buckets[name].objects, view.observed_buckets[name].size), (25, 250));
+    assert_eq!(view.unmeasured_buckets, allowed);
+    assert_eq!(view.usage.objects_total_size, 0);
+    assert!(view.usage.buckets_usage.is_empty());
+    assert!(view.usage.usage_snapshot_bucket_observations.is_empty());
+    let hidden = load_admin_usage_snapshot(store.clone(), &[]).await.unwrap();
+    assert!(hidden.observed_buckets.is_empty());
+    assert!(hidden.unmeasured_buckets.is_empty());
+
+    let mut observed = root.clone();
+    root.usage_snapshot_bucket_observations.clear();
+    save(DATA_USAGE_OBJ_NAME_PATH.as_str(), &root).await.unwrap();
+    // The superseded-cycle writer clears pending names even when all sources finished.
+    observed.usage_snapshot_observational = true;
+    observed.usage_snapshot_pending_buckets.clear();
+    observed.usage_snapshot_pending_bucket_count = 0;
+    observed.scanner_cycle = Some(10);
+    observed.last_update = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(60));
+    let identity = observed.snapshot_identity();
+    observed
+        .usage_snapshot_bucket_observations
+        .get_mut(name)
+        .unwrap()
+        .snapshot_identity = identity;
+    save(DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(), &observed).await.unwrap();
+    let unbound = load_admin_usage_snapshot(store.clone(), &allowed).await.unwrap();
+    assert!(unbound.observed_buckets.is_empty());
+    observed.usage_snapshot_authoritative_baseline = Some(root.snapshot_identity());
+    save(DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(), &observed).await.unwrap();
+    let bound = load_admin_usage_snapshot(store.clone(), &allowed).await.unwrap();
+    assert_eq!(
+        bound.observed_buckets[name].completed_at,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(40)
+    );
+    assert_eq!(bound.usage.objects_total_size, 0);
+
+    let mut missing = observed.clone();
+    missing.usage_snapshot_set_states.push(DataUsageSnapshotSetState {
+        set_index: 1,
+        ..missing.usage_snapshot_set_states[0].clone()
+    });
+    save(DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(), &missing).await.unwrap();
+    let incomplete = load_admin_usage_snapshot(store.clone(), &allowed).await.unwrap();
+    assert!(incomplete.observed_buckets.is_empty());
+    save(DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(), &observed).await.unwrap();
+    save_bucket_incarnation(store.clone(), name, uuid::Uuid::new_v4())
+        .await
+        .unwrap();
+    let recreated = load_admin_usage_snapshot(store, &allowed).await.unwrap();
+    assert!(recreated.observed_buckets.is_empty());
+    assert_eq!(recreated.unmeasured_buckets, allowed);
+}
+
 #[test]
 fn companion_cannot_backfill_quota_and_projection_is_rejected_at_storage_boundaries() {
     let incarnation = uuid::Uuid::from_u128(31);
