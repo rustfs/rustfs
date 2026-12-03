@@ -3868,6 +3868,7 @@ impl PublishingMultipartCapabilities {
 }
 
 struct RenameRollbackOwnership {
+    write_quorum: usize,
     receipt: Option<RenameRollbackReceipt>,
     namespace_commit_guard: Option<Arc<crate::runtime::instance::NamespaceCommitGuard>>,
 }
@@ -3910,6 +3911,24 @@ fn rename_rollback_task_outcome(
     }
 }
 
+fn rename_provably_below_quorum(
+    slots: usize,
+    errors: &[Option<DiskError>],
+    dispatch: &[RenameDispatchState],
+    write_quorum: usize,
+) -> bool {
+    // A timeout or an unobserved/aborted task can already have published.
+    slots == errors.len()
+        && slots == dispatch.len()
+        && write_quorum <= slots
+        && errors
+            .iter()
+            .zip(dispatch)
+            .filter(|(err, state)| err.is_none() || matches!(state, RenameDispatchState::MayHavePublished))
+            .count()
+            < write_quorum
+}
+
 async fn rollback_failed_rename(
     disks: &[Option<DiskStore>],
     file_infos: Vec<FileInfo>,
@@ -3920,9 +3939,11 @@ async fn rollback_failed_rename(
     ownership: RenameRollbackOwnership,
 ) {
     let RenameRollbackOwnership {
+        write_quorum,
         receipt,
         namespace_commit_guard,
     } = ownership;
+    let definitively_failed = rename_provably_below_quorum(disks.len(), errs, dispatch_states, write_quorum);
     let owned_disks = disks.to_vec();
     let owned_errs = errs.to_vec();
     let owned_dispatch_states = dispatch_states.to_vec();
@@ -3976,6 +3997,11 @@ async fn rollback_failed_rename(
                 SetDisks::rename_fanout_barrier(&object, disk_index, rename_fanout_barrier_phase::ROLLBACK).await;
                 #[cfg(test)]
                 rollback_fault_injection::before_undo(&object, disk_index)?;
+                let record_failed_overwrite = definitively_failed
+                    && rollback_dir.is_some()
+                    && !crate::bucket::utils::is_meta_bucketname(&bucket)
+                    && fi.version_id.is_none_or(|id| id.is_nil())
+                    && !fi.deleted;
                 disk.undo_write_with_namespace_owner(
                     &bucket,
                     &object,
@@ -3983,6 +4009,7 @@ async fn rollback_failed_rename(
                     DeleteOptions {
                         undo_write: true,
                         old_data_dir: rollback_dir,
+                        record_failed_overwrite,
                         ..Default::default()
                     },
                     disk_namespace_commit_guard.map(|owner| owner as Arc<dyn Send + Sync>),
@@ -5344,6 +5371,7 @@ impl SetDisks {
                         &data_dirs,
                         (&paths.dst_bucket, &paths.dst_object),
                         RenameRollbackOwnership {
+                            write_quorum,
                             receipt: rollback_receipt,
                             namespace_commit_guard,
                         },
@@ -5918,6 +5946,7 @@ impl SetDisks {
                     &data_dirs,
                     (dst_bucket, dst_object),
                     RenameRollbackOwnership {
+                        write_quorum,
                         receipt: rollback_receipt,
                         namespace_commit_guard,
                     },
@@ -8867,6 +8896,36 @@ pub(crate) mod rename_fanout_barrier {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_overwrite_receipts_exclude_indeterminate_quorum_and_incomplete_inventory() {
+        use super::{
+            DiskError,
+            RenameDispatchState::{MayHavePublished, NotDispatched, RejectedBeforePublication},
+            rename_provably_below_quorum,
+        };
+        let errors = [
+            None,
+            None,
+            Some(DiskError::Timeout),
+            Some(DiskError::Timeout),
+            Some(DiskError::DiskNotFound),
+            Some(DiskError::DiskNotFound),
+        ];
+        let mut dispatch = [
+            MayHavePublished,
+            MayHavePublished,
+            MayHavePublished,
+            MayHavePublished,
+            NotDispatched,
+            RejectedBeforePublication,
+        ];
+        assert!(!rename_provably_below_quorum(6, &errors, &dispatch, 4));
+        dispatch[3] = RejectedBeforePublication;
+        assert!(rename_provably_below_quorum(6, &errors, &dispatch, 4));
+        assert!(!rename_provably_below_quorum(6, &errors[..5], &dispatch, 4));
+        assert!(!rename_provably_below_quorum(6, &errors, &dispatch[..5], 4));
+    }
+
     use crate::disk::error::HEAL_DANGLING_DELETE_GRACE_MESSAGE;
     use crate::disk::local::{DurabilityMode, durability_mode_override};
 
@@ -11038,7 +11097,11 @@ mod tests {
         let bucket = "metadata-slowtail-early-stop-bucket";
         let object = "objects/metadata-slowtail-early-stop-object";
         let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
-        install_metadata_fanout_fileinfo(&disks, bucket, object, None).await;
+        // Install two generations on two drives each. No three replies can
+        // establish the quorum that permits cancelling an otherwise healthy tail.
+        let (first, second) = disks.split_at(DISKS / 2);
+        install_metadata_fanout_fileinfo(first, bucket, object, None).await;
+        install_metadata_fanout_fileinfo(second, bucket, object, None).await;
 
         temp_env::async_with_vars(
             [
@@ -11051,16 +11114,19 @@ mod tests {
                 (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_OBJECT_PREFIX, Some("objects/")),
             ],
             async {
+                let slow_fault = rename_fanout_barrier::arm(object, 3, rename_fanout_barrier::PHASE_METADATA_SLOWTAIL_FAULT);
                 let mut read_with_data = Box::pin(SetDisks::read_all_fileinfo_observed(
                     &disks, bucket, bucket, object, "", true, false, false, true, 2,
                 ));
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(40), &mut read_with_data)
-                        .await
-                        .is_err(),
-                    "early-stop metadata fanout must still wait for the injected slow response after fallback to full wait"
-                );
-                let (parts_metadata, errs, diagnostics) = tokio::time::timeout(Duration::from_secs(2), read_with_data)
+                tokio::select! {
+                    _ = &mut read_with_data => panic!("split metadata completed before the slow response"),
+                    result = tokio::time::timeout(BARRIER_PAUSE_GUARD, slow_fault.wait_until_paused()) => {
+                        result.expect("slowtail hook must run");
+                    }
+                }
+                assert!(futures::poll!(read_with_data.as_mut()).is_pending());
+                slow_fault.release();
+                let (parts_metadata, errs, diagnostics) = tokio::time::timeout(BARRIER_PAUSE_GUARD, read_with_data)
                     .await
                     .expect("injected early-stop slowtail should eventually complete")
                     .expect("early-stop metadata fanout should resolve");

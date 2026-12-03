@@ -34,6 +34,7 @@ pub(super) struct IncompleteOverwriteSlotRollback {
     pub(super) slot_index: usize,
     pub(super) rollback_dir: Uuid,
     pub(super) undo_file_info: FileInfo,
+    pub(super) proof: disk::OverwriteRollbackProof,
 }
 
 pub(super) struct IncompleteOverwriteResolution {
@@ -834,7 +835,14 @@ impl SetDisks {
         {
             return false;
         }
-        if errs.iter().any(Option::is_some) || !parts_metadata.iter().all(file_info_is_valid_for_metadata) {
+        if errs.iter().any(Option::is_some)
+            || !parts_metadata.iter().all(|fi| {
+                file_info_is_valid_for_metadata(fi)
+                    && fi.version_id.is_none_or(|id| id.is_nil())
+                    && fi.num_versions <= 1
+                    && !fi.deleted
+            })
+        {
             return false;
         }
         Self::newest_live_generation_below_write_quorum(parts_metadata, errs, self.default_write_quorum()).is_some()
@@ -871,9 +879,9 @@ impl SetDisks {
     /// Resolve a split null-version set left behind when an unversioned
     /// overwrite failed below write quorum and `undo_write` was indeterminate
     /// or failed on a subset of drives. With every drive in the set answering,
-    /// any newest live generation below write quorum never committed; restoring
-    /// those drives' preserved `<rollback_dir>/xl.meta.bkp` recovers the prior
-    /// committed version when the combined set reaches valid read quorum.
+    /// modification times only order candidate inspection. The aborted writer's
+    /// durable receipt must bind both metadata files and the reconstructed
+    /// predecessor itself must be present on a write quorum of distinct slots.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn discover_incomplete_overwrite_rollbacks(
         &self,
@@ -930,7 +938,7 @@ impl SetDisks {
                     include_part_checksums,
                 )
                 .await?;
-                let Some((rollback_dir, bkp_fi)) = loaded else {
+                let Some((rollback_dir, bkp_fi, proof)) = loaded else {
                     continue;
                 };
                 let mut undo_file_info = live_fi.clone();
@@ -943,6 +951,7 @@ impl SetDisks {
                     slot_index,
                     rollback_dir,
                     undo_file_info,
+                    proof,
                 });
                 step_rolled_back = true;
             }
@@ -951,13 +960,25 @@ impl SetDisks {
                 break;
             }
 
-            if let Ok((read_quorum, _)) =
+            if let Ok((_, write_quorum)) =
                 Self::object_quorum_from_meta(&candidate_metadata, &candidate_errs, self.default_parity_count)
-                && let Ok(read_quorum) = usize::try_from(read_quorum)
-                && reduce_read_quorum_errs(&candidate_errs, OBJECT_OP_IGNORED_ERRS, read_quorum).is_none()
+                && let Ok(write_quorum) = usize::try_from(write_quorum)
                 && let Ok((online_disks, fi)) =
-                    Self::select_valid_fileinfo(disks, &candidate_metadata, &candidate_errs, read_quorum)
+                    Self::select_valid_fileinfo(disks, &candidate_metadata, &candidate_errs, write_quorum)
             {
+                let selected = Self::file_info_quorum_key(&fi);
+                let mut copies = 0;
+                for (index, candidate) in candidate_metadata.iter().enumerate() {
+                    if Self::file_info_quorum_key(candidate) == selected {
+                        copies += 1;
+                    } else if rolled_back_slots[index] {
+                        // Never restore a slot to a different predecessor.
+                        return None;
+                    }
+                }
+                if copies < fi.write_quorum(default_write_quorum) {
+                    continue;
+                }
                 return Some(IncompleteOverwriteResolution {
                     online_disks,
                     fi,
@@ -978,7 +999,7 @@ impl SetDisks {
         live_fi: &FileInfo,
         read_data: bool,
         include_part_checksums: bool,
-    ) -> Option<Option<(Uuid, FileInfo)>> {
+    ) -> Option<Option<(Uuid, FileInfo, disk::OverwriteRollbackProof)>> {
         let entries = match disk.list_dir("", bucket, disk_object, -1).await {
             Ok(entries) => entries,
             Err(
@@ -988,7 +1009,8 @@ impl SetDisks {
         };
 
         let live_key = Self::file_info_quorum_key(live_fi);
-        let mut best: Option<(Uuid, FileInfo)> = None;
+        let mut best = None;
+        let mut live_bytes = None;
 
         for entry in entries {
             if !entry.ends_with(SLASH_SEPARATOR) {
@@ -1009,7 +1031,9 @@ impl SetDisks {
                 Err(_) => return None,
             };
 
-            if !sub_entries.iter().any(|name| name == crate::disk::STORAGE_FORMAT_FILE_BACKUP) {
+            if !sub_entries.iter().any(|name| name == disk::OVERWRITE_ABORT_RECEIPT)
+                || !sub_entries.iter().any(|name| name == crate::disk::STORAGE_FORMAT_FILE_BACKUP)
+            {
                 continue;
             }
             if sub_entries.iter().any(|name| {
@@ -1038,9 +1062,56 @@ impl SetDisks {
                 Err(_) => return None,
             };
 
+            let current = match &live_bytes {
+                Some(bytes) => bytes,
+                None => {
+                    let bytes = disk
+                        .read_all(bucket, &format!("{disk_object}/{}", disk::STORAGE_FORMAT_FILE))
+                        .await
+                        .ok()?;
+                    let actual = rustfs_filemeta::get_file_info(
+                        &bytes,
+                        bucket,
+                        object,
+                        "",
+                        rustfs_filemeta::FileInfoOpts {
+                            data: read_data,
+                            include_free_versions: false,
+                            include_part_checksums,
+                        },
+                    )
+                    .ok()?;
+                    if actual.version_id.is_some_and(|id| !id.is_nil())
+                        || actual.num_versions > 1
+                        || actual.deleted
+                        || actual.mod_time != live_fi.mod_time
+                        || actual.data_dir != live_fi.data_dir
+                        || actual.get_etag() != live_fi.get_etag()
+                    {
+                        return None;
+                    }
+                    live_bytes.insert(bytes)
+                }
+            };
+            let proof = disk::OverwriteRollbackProof::from_metadata(current, &bkp_bytes);
+            let receipt = match disk
+                .read_all(bucket, &format!("{sub_path}/{}", disk::OVERWRITE_ABORT_RECEIPT))
+                .await
+            {
+                Ok(receipt) => receipt,
+                Err(DiskError::FileNotFound | DiskError::PathNotFound) => continue,
+                Err(_) => return None,
+            };
+            if receipt.as_ref() != proof.receipt() {
+                continue;
+            }
+
             let Ok(bkp_meta) = rustfs_filemeta::FileMeta::load(&bkp_bytes) else {
                 continue;
             };
+            if bkp_meta.versions.len() != 1 || bkp_meta.versions[0].header.version_id.is_some_and(|id| !id.is_nil()) {
+                continue;
+            }
             let expected_dir = bkp_meta
                 .find_unshared_data_dir_for_version(Some(Uuid::nil()))
                 .unwrap_or_else(|| crate::disk::local::inline_metadata_rollback_dir(Uuid::nil(), &bkp_meta));
@@ -1072,7 +1143,8 @@ impl SetDisks {
                 bkp_fi.set_inline_data();
             }
             if !file_info_is_valid_for_metadata(&bkp_fi)
-                || bkp_fi.mod_time > live_fi.mod_time
+                || bkp_fi.version_id.is_some_and(|id| !id.is_nil())
+                || bkp_fi.deleted
                 || Self::file_info_quorum_key(&bkp_fi) == live_key
             {
                 continue;
@@ -1093,9 +1165,11 @@ impl SetDisks {
                 }
             }
 
-            if best.as_ref().is_none_or(|(_, prev)| bkp_fi.mod_time > prev.mod_time) {
-                best = Some((candidate_dir, bkp_fi));
+            if best.is_some() {
+                // Two matching predecessor receipts for one live image disagree.
+                return None;
             }
+            best = Some((candidate_dir, bkp_fi, proof));
         }
 
         Some(best)

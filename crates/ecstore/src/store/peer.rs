@@ -166,7 +166,7 @@ impl ECStore {
     }
 
     pub async fn delete_local_version_at_incarnation(
-        &self,
+        self: &Arc<Self>,
         disk_ref: &str,
         target: (&str, &str),
         fi: FileInfo,
@@ -174,11 +174,33 @@ impl ECStore {
         opts: DeleteOptions,
         expected: Uuid,
     ) -> DiskResult<()> {
-        if expected.is_nil() || opts.undo_write || self.ctx.lock_manager().is_disabled() {
+        if expected.is_nil()
+            || (opts.undo_write && opts.expected_overwrite.is_none())
+            || (opts.expected_overwrite.is_some() && (!opts.undo_write || force_del_marker))
+            || opts.record_failed_overwrite
+            || self.ctx.lock_manager().is_disabled()
+        {
             return Err(DiskError::other("invalid incarnation-bound heal deletion"));
         }
         if crate::disk::remote_io_admission::active() {
             local_disk_candidate(&self.ctx, disk_ref).await?;
+        }
+        if opts.expected_overwrite.is_some() {
+            let disk_ref = disk_ref.to_owned();
+            let path = target.1.to_owned();
+            return self
+                .run_bucket_heal_at_incarnation(target.0, expected, &Default::default(), move |store, volume, _| async move {
+                    let (disk, id) = local_disk_candidate(&store.ctx, &disk_ref).await?;
+                    let owner = admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await?;
+                    let scope =
+                        super::bucket_heal_scope(&volume).ok_or_else(|| StorageError::other("missing overwrite repair scope"))?;
+                    scope.check()?;
+                    disk.undo_write_with_namespace_owner(&volume, &path, fi, opts, Some(Arc::new((scope, owner))))
+                        .await
+                        .map_err(Into::into)
+                })
+                .await
+                .map_err(|error| DiskError::other(error.to_string()));
         }
         let fence = Arc::new(
             self.acquire_bucket_incarnation_fence(target.0, expected)

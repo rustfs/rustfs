@@ -1100,7 +1100,8 @@ impl NodeService {
         {
             return Err(Status::invalid_argument("retired marker deletion requires a non-nil bucket incarnation"));
         }
-        let request = request.into_inner();
+        let envelope = request;
+        let request = envelope.get_ref();
         let file_info = match decode_msgpack_or_json::<FileInfo>(&request.file_info_bin, &request.file_info, "FileInfo") {
             Ok(file_info) => file_info,
             Err(err) => {
@@ -1123,6 +1124,15 @@ impl NodeService {
         };
         let has_pool_meta_cas =
             rustfs_utils::http::metadata_compat::contains_key_str(&file_info.metadata, POOL_META_NATIVE_CAS_METADATA_SUFFIX);
+        if opts.record_failed_overwrite || opts.expected_overwrite.is_some() {
+            let body = rustfs_protos::canonical_delete_version_request_body(request)
+                .map_err(|_| Status::invalid_argument("invalid overwrite rollback body"))?;
+            verify_tonic_canonical_body_digest(&envelope, &body)
+                .map_err(|_| Status::permission_denied("overwrite rollback requires body-bound v2 authentication"))?;
+        }
+        if opts.expected_overwrite.is_some() && request.bucket_incarnation_id.is_empty() {
+            return Err(Status::invalid_argument("overwrite repair requires a bucket incarnation"));
+        }
         if has_pool_meta_cas != pool_meta_undo {
             return Err(Status::invalid_argument("protected pool metadata undo requires UndoPoolMetaWrite"));
         }

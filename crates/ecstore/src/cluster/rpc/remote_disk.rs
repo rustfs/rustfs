@@ -4424,6 +4424,12 @@ impl DiskAPI for RemoteDisk {
                 {
                     return Err(DiskError::UnsupportedDisk);
                 }
+                // Older servers reject all incarnation-bound undo operations.
+                // Sending a guarded repair over legacy DeleteVersion would lose its CAS.
+                if opts.expected_overwrite.is_some() && crate::store::bucket_heal_scope(volume).is_none() {
+                    return Err(DiskError::UnsupportedDisk);
+                }
+                let requires_rollback_proof = opts.record_failed_overwrite || opts.expected_overwrite.is_some();
                 let file_info = serde_json::to_string(&fi)?;
                 let opts = serde_json::to_string(&opts)?;
 
@@ -4443,7 +4449,7 @@ impl DiskAPI for RemoteDisk {
                 });
                 let canonical_body = rustfs_protos::canonical_delete_version_request_body(request.get_ref());
                 let incarnation_bound = !request.get_ref().bucket_incarnation_id.is_empty();
-                if incarnation_bound || pool_meta_undo {
+                if incarnation_bound || pool_meta_undo || requires_rollback_proof {
                     let body = canonical_body.map_err(|_| Error::other("delete-version body length cannot be represented"))?;
                     crate::cluster::rpc::set_tonic_canonical_body_digest(&mut request, &body).map_err(Error::other)?;
                 } else {
