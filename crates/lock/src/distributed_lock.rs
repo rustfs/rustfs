@@ -2392,6 +2392,7 @@ impl DistributedLock {
         tokio::pin!(hedge_timer, deadline_timer);
 
         while !round.pending.is_empty() {
+            let waiting_on_anchor = anchor_serialized && next_client_index == hard_failures + 1;
             let next_retry = retries.iter().filter_map(|retry| retry.deadline).min();
             let next_result = tokio::select! {
                 biased;
@@ -2417,7 +2418,7 @@ impl DistributedLock {
                     let now = Instant::now();
                     if now < quorum_deadline {
                         // A silent anchor should not force one timer interval per voter.
-                        let target_pending = if anchor_serialized && next_client_index == 1 {
+                        let target_pending = if waiting_on_anchor {
                             required_quorum.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
                         } else {
                             round.pending.len().saturating_add(1)
@@ -2462,7 +2463,7 @@ impl DistributedLock {
                             had_voter_contention = true;
                             // Before a hedge starts, let the anchor arbitrate contention
                             // without acquiring partial votes at the remaining peers.
-                            if anchor_serialized && idx == 0 && next_client_index == 1 {
+                            if waiting_on_anchor && idx + 1 == next_client_index {
                                 return Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
                                     error,
                                     achieved: 0,
@@ -2555,11 +2556,18 @@ impl DistributedLock {
             }
 
             let needed = required_quorum.saturating_sub(round.grants.len());
+            // If every voter contacted so far is down, let the next voter order
+            // competing writers before the rest of the quorum takes partial locks.
+            let target_pending = if anchor_serialized && next_client_index == hard_failures {
+                1
+            } else {
+                needed.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
+            };
             self.spawn_lock_requests_until(
                 &mut round.pending,
                 request,
                 &mut next_client_index,
-                needed.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES),
+                target_pending,
                 quorum_deadline,
                 &mut dispatched_vote_rpcs,
             );
