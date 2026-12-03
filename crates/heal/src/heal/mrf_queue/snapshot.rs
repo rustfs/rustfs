@@ -407,10 +407,39 @@ pub async fn publish_committed_snapshot_with_companion(
     limit: usize,
     companion: Option<(&[&str; 2], &[u8], usize)>,
 ) -> Result<SnapshotPublication, SnapshotError> {
-    publish_committed_snapshot_with_companion_guarded(disks, owner, sequence, payload, limit, companion, |_| {
-        std::future::ready(true)
-    })
+    publish_committed_snapshot_with_companion_guarded(
+        disks,
+        owner,
+        sequence,
+        SnapshotPayload::Borrowed(payload),
+        limit,
+        companion.map(|(paths, bytes, limit)| (paths, SnapshotPayload::Borrowed(bytes), limit)),
+        |_| std::future::ready(true),
+    )
     .await
+}
+
+pub(super) enum SnapshotPayload<'a> {
+    Borrowed(&'a [u8]),
+    Shared(&'a EcstoreDiskBytes),
+}
+
+impl AsRef<[u8]> for SnapshotPayload<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Shared(bytes) => bytes.as_ref(),
+        }
+    }
+}
+
+impl SnapshotPayload<'_> {
+    fn into_shared(self) -> EcstoreDiskBytes {
+        match self {
+            Self::Borrowed(bytes) => EcstoreDiskBytes::copy_from_slice(bytes),
+            Self::Shared(bytes) => bytes.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -426,9 +455,9 @@ pub(super) async fn publish_committed_snapshot_with_companion_guarded<G, F>(
     disks: &[EcstoreDiskStore],
     owner: Uuid,
     sequence: u64,
-    payload: &[u8],
+    payload: SnapshotPayload<'_>,
     limit: usize,
-    companion: Option<(&[&str; 2], &[u8], usize)>,
+    companion: Option<(&[&str; 2], SnapshotPayload<'_>, usize)>,
     commit_allowed: G,
 ) -> Result<SnapshotPublication, SnapshotError>
 where
@@ -444,10 +473,10 @@ where
     if owner.is_nil() || sequence == 0 || sequence == u64::MAX {
         return Err(SnapshotError::Corrupt);
     }
-    if payload.len() > limit {
+    if payload.as_ref().len() > limit {
         return Err(SnapshotError::TooLarge);
     }
-    if !journal_is_complete(payload) {
+    if !journal_is_complete(payload.as_ref()) {
         return Err(SnapshotError::Corrupt);
     }
     // Endpoint aliases can share the same canonical local root and CAS lock.
@@ -457,9 +486,9 @@ where
         return Err(SnapshotError::Conflict);
     }
     let slot = current.as_ref().map_or(0, |snapshot| 1usize.saturating_sub(snapshot.slot()));
-    let manifest = EcstoreDiskBytes::from(Manifest::encode(owner, sequence, payload)?);
-    let payload = EcstoreDiskBytes::copy_from_slice(payload);
-    let companion = companion.map(|(paths, bytes, limit)| (paths, EcstoreDiskBytes::copy_from_slice(bytes), limit));
+    let manifest = EcstoreDiskBytes::from(Manifest::encode(owner, sequence, payload.as_ref())?);
+    let payload = payload.into_shared();
+    let companion = companion.map(|(paths, bytes, limit)| (paths, bytes.into_shared(), limit));
     // Share encoded bodies across replicas; parallel fsync must not multiply
     // the large payload/lifecycle allocations. CAS steps stay ordered per disk.
     let manifest = &manifest;
@@ -1686,9 +1715,9 @@ mod tests {
                 std::slice::from_ref(&store),
                 owner,
                 2,
-                &next,
+                SnapshotPayload::Borrowed(&next),
                 4096,
-                Some((&COMPANIONS, b"new-state", 4096)),
+                Some((&COMPANIONS, SnapshotPayload::Borrowed(b"new-state"), 4096)),
                 |_| std::future::ready(calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < allowed_checks),
             )
             .await;
@@ -1739,9 +1768,9 @@ mod tests {
             &disks,
             owner,
             2,
-            &next,
+            SnapshotPayload::Borrowed(&next),
             4096,
-            Some((&COMPANIONS, b"new-state", 4096)),
+            Some((&COMPANIONS, SnapshotPayload::Borrowed(b"new-state"), 4096)),
             |_| std::future::ready(calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2),
         )
         .await
