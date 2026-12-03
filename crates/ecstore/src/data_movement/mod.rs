@@ -1787,7 +1787,7 @@ async fn data_movement_target_has_write_quorum(
     let pool = store
         .pools
         .get(pool_idx)
-        .ok_or_else(|| Error::other(format!("unknown data movement target pool {pool_idx}")))?;
+        .ok_or_else(|| Error::other_with_context("unknown data movement target pool", format!("pool index {pool_idx}")))?;
     pool.get_disks_by_key(&object)
         .holds_version_on_write_quorum(bucket, &object, target.version_id.unwrap_or_else(uuid::Uuid::nil), target.data_dir)
         .await
