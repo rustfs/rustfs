@@ -219,6 +219,13 @@ setup = 'lifecycle-large-stack'
 filter = 'package(rustfs) & (test(=app::object::get::tests::conditional_get_304_uses_metadata_without_decoding_damaged_data) | test(=app::delete_objects_stat_gating_test::batch_delete_can_purge_an_explicit_delete_marker_version))'
 setup = 'ecstore-large-stack'
 
+# This object-lock fixture still runs on the default Linux test thread and
+# overflowed it (SIGABRT: "has overflowed its stack") on workspace run 46896004124.
+# The snowball and typed-admin fixtures from that run now start their own 8 MiB threads.
+[[profile.default.scripts]]
+filter = 'package(rustfs) & test(=server::gateway_stack::object_lock_tests::object_lock_round_trips_the_default_retention)'
+setup = 'ecstore-large-stack'
+
 # These heal fixtures compose deep real-store recovery futures that can
 # overflow the default Linux test-thread stack.
 [[profile.default.scripts]]
@@ -612,6 +619,13 @@ setup = 'lifecycle-large-stack'
 # Linux test-thread stack while composing real-store futures.
 [[profile.ci.scripts]]
 filter = 'package(rustfs) & (test(=app::object::get::tests::conditional_get_304_uses_metadata_without_decoding_damaged_data) | test(=app::delete_objects_stat_gating_test::batch_delete_can_purge_an_explicit_delete_marker_version))'
+setup = 'ecstore-large-stack'
+
+# This object-lock fixture still runs on the default Linux test thread and
+# overflowed it (SIGABRT: "has overflowed its stack") on workspace run 46896004124.
+# The snowball and typed-admin fixtures from that run now start their own 8 MiB threads.
+[[profile.ci.scripts]]
+filter = 'package(rustfs) & test(=server::gateway_stack::object_lock_tests::object_lock_round_trips_the_default_retention)'
 setup = 'ecstore-large-stack'
 
 # These heal fixtures compose deep real-store recovery futures that can

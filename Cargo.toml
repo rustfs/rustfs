@@ -359,7 +359,7 @@ percent-encoding = "2.3.2"
 # CLI needs its own QR encoder. No default features: the image/render backends
 # pull in an image stack this only needs SVG and text output from.
 qrcode-rs = { version = "2.2.1", default-features = false, features = ["std", "svg"] }
-pin-project-lite = "0.2.18"
+pin-project-lite = "0.2.19"
 pretty_assertions = "1.4.1"
 rand = { version = "0.10.4" }
 ratelimit = "2.0.0"
