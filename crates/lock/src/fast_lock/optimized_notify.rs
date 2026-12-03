@@ -89,31 +89,31 @@ impl OptimizedNotify {
     /// Register and wait for reader notification, re-checking `already_acquired` after registration
     /// so an unlock between the fast check and listener registration cannot be lost.
     pub async fn wait_for_read_unless(&self, mut try_acquire: impl FnMut() -> bool) -> bool {
-        let _guard = WaiterCountGuard::new(&self.reader_waiters);
         let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % READER_NOTIFY_POOL.len();
         let notified = READER_NOTIFY_POOL[pool_index].notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        let _guard = WaiterCountGuard::new(&self.reader_waiters);
         if try_acquire() {
             return true;
         }
         notified.await;
-        false
+        try_acquire()
     }
 
     /// Register and wait for writer notification, re-checking `try_acquire` after registration
     /// so an unlock between the fast check and listener registration cannot be lost.
     pub async fn wait_for_write_unless(&self, mut try_acquire: impl FnMut() -> bool) -> bool {
-        let _guard = WaiterCountGuard::new(&self.writer_waiters);
         let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % WRITER_NOTIFY_POOL.len();
         let notified = WRITER_NOTIFY_POOL[pool_index].notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        let _guard = WaiterCountGuard::new(&self.writer_waiters);
         if try_acquire() {
             return true;
         }
         notified.await;
-        false
+        try_acquire()
     }
 
     /// Wait for reader notification

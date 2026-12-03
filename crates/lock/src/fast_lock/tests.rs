@@ -719,4 +719,90 @@ mod fast_lock_tests {
             .expect("Should acquire write lock after all read locks released");
         assert!(write_guard.release());
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn phase_fair_reader_batching_prevents_reader_starvation_under_continuous_writers() {
+        let manager = Arc::new(create_test_manager());
+        let key = ObjectKey::new("hot-bucket", "hot-object");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writers_completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Hold initial exclusive lock and queue 6 continuous writers that keep `writers_waiting > 0`
+        // across every release for 400ms (each writer holds the lock for 15ms).
+        let mut initial_writer = manager
+            .acquire_write_lock(key.clone(), Arc::from("writer-init"))
+            .await
+            .expect("initial writer lock");
+
+        let mut writer_handles = Vec::new();
+        for w in 0..6 {
+            let mgr = Arc::clone(&manager);
+            let k = key.clone();
+            let stop_flag = Arc::clone(&stop);
+            let done_counter = Arc::clone(&writers_completed);
+            writer_handles.push(tokio::spawn(async move {
+                let owner: Arc<str> = Arc::from(format!("writer-{w}"));
+                while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    let req = ObjectLockRequest::new_write(k.clone(), owner.clone()).with_acquire_timeout(Duration::from_secs(2));
+                    if let Ok(mut guard) = mgr.acquire_lock(req).await {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        done_counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        let _ = guard.release();
+                    }
+                }
+            }));
+        }
+
+        // Allow all 6 writers to register as waiting writers (`writers_waiting == 6`).
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Release initial writer so the continuous writer chain is running at full saturation.
+        assert!(initial_writer.release());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // Now launch 8 concurrent shared readers (`GetObject` / `HeadObject`) with a 120ms timeout.
+        // With 6 continuous 15ms writers (`writers_waiting > 0` continuously), strict writer preference
+        // starves all 8 readers past 120ms (`LockResult::Timeout`), whereas phase-fair reader batching
+        // admits the waiting reader batch on the very next writer release (~15-30ms) while still letting
+        // writers make continuous progress afterwards.
+        let mut reader_handles = Vec::new();
+        for r in 0..8 {
+            let mgr = Arc::clone(&manager);
+            let k = key.clone();
+            reader_handles.push(tokio::spawn(async move {
+                let owner: Arc<str> = Arc::from(format!("reader-{r}"));
+                let req = ObjectLockRequest::new_read(k, owner).with_acquire_timeout(Duration::from_millis(120));
+                let mut guard = mgr.acquire_lock(req).await?;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                assert!(guard.release());
+                Ok::<(), LockResult>(())
+            }));
+        }
+
+        let mut reader_timeouts = 0usize;
+        for h in reader_handles {
+            if h.await.expect("reader join").is_err() {
+                reader_timeouts += 1;
+            }
+        }
+
+        // Verify writers continue acquiring and completing after the reader batch releases.
+        let writers_after_readers_before = writers_completed.load(std::sync::atomic::Ordering::Acquire);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let writers_after_readers_after = writers_completed.load(std::sync::atomic::Ordering::Acquire);
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        for h in writer_handles {
+            let _ = h.await;
+        }
+
+        assert_eq!(
+            reader_timeouts, 0,
+            "shared readers starved behind continuous waiting writers ({reader_timeouts}/8 timed out)"
+        );
+        assert!(
+            writers_after_readers_after > writers_after_readers_before,
+            "writers must continue progressing after reader batch completes"
+        );
+    }
 }

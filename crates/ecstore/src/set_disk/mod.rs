@@ -577,7 +577,7 @@ impl Drop for CommitWaitSlotGuard {
     }
 }
 
-struct LocalCommitQueueGuard {
+pub(crate) struct LocalCommitQueueGuard {
     queue: Arc<CommitLockWaitQueue>,
     shard_idx: usize,
     key: ObjectKey,
@@ -5834,7 +5834,7 @@ impl SetDisks {
         .with_attempt(attempt))
     }
 
-    async fn acquire_write_lock_with_local_queue(
+    pub(crate) async fn acquire_write_lock_with_local_queue(
         &self,
         op: &'static str,
         ns_lock: &NamespaceLockWrapper,
@@ -6084,6 +6084,10 @@ impl SetDisks {
     #[allow(dead_code)] // Read by tests; consumed by later slices.
     pub(crate) fn instance_ctx(&self) -> &Arc<InstanceContext> {
         &self.ctx
+    }
+
+    pub(crate) fn set_shared_commit_lock_wait_queue(&mut self, queue: Arc<CommitLockWaitQueue>) {
+        self.commit_lock_wait_queue = queue;
     }
 
     pub(crate) fn multipart_proof_verification_context(&self) -> crate::disk::multipart_source::ProofVerificationContext {

@@ -115,7 +115,11 @@ impl Drop for WaiterCounterGuard {
             return;
         }
         match self.mode {
-            LockMode::Shared => self.state.atomic_state.dec_readers_waiting(),
+            LockMode::Shared => {
+                if self.state.atomic_state.dec_readers_waiting_closing_turn() {
+                    self.state.optimized_notify.notify_writer();
+                }
+            }
             LockMode::Exclusive => self.state.atomic_state.dec_writers_waiting(),
         }
     }
