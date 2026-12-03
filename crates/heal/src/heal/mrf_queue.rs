@@ -531,7 +531,34 @@ fn encode_intent_to_writer(intent: &MrfIntent, out: &mut impl Write) -> io::Resu
     Ok(true)
 }
 
-fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
+struct JournalRecord<'a> {
+    bucket: &'a str,
+    object: &'a str,
+    version_id: Option<[u8; 16]>,
+    kind: MrfKind,
+    delete_marker_purge: Option<MrfDeleteMarkerPurge>,
+    scope: Option<rustfs_common::mrf_channel::MrfScope>,
+    enqueued_at_ms: u64,
+    attempts: u8,
+}
+
+impl From<JournalRecord<'_>> for MrfIntent {
+    fn from(record: JournalRecord<'_>) -> Self {
+        Self {
+            bucket: record.bucket.into(),
+            object: record.object.into(),
+            version_id: record.version_id,
+            kind: record.kind,
+            delete_marker_purge: record.delete_marker_purge,
+            scope: record.scope,
+            lease: None,
+            enqueued_at_ms: record.enqueued_at_ms,
+            attempts: record.attempts,
+        }
+    }
+}
+
+fn decode_one(data: &[u8]) -> Option<(JournalRecord<'_>, usize)> {
     if data.len() < MRF_RECORD_FIXED_HEAD + 8 {
         return None;
     }
@@ -598,8 +625,8 @@ fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
     if data.len() < identity_end {
         return None;
     }
-    let bucket = std::sync::Arc::from(std::str::from_utf8(&data[cursor..cursor + bucket_len]).ok()?);
-    let object = std::sync::Arc::from(std::str::from_utf8(&data[cursor + bucket_len..identity_end]).ok()?);
+    let bucket = std::str::from_utf8(&data[cursor..cursor + bucket_len]).ok()?;
+    let object = std::str::from_utf8(&data[cursor + bucket_len..identity_end]).ok()?;
     let (delete_marker_purge, body_end) = if kind == MrfKind::DeleteMarkerPurge {
         const PURGE_FIXED: usize = 16 + 16 + 32 + 4;
         if data.len() < identity_end.checked_add(PURGE_FIXED)? {
@@ -641,7 +668,7 @@ fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
         return None;
     }
     Some((
-        MrfIntent {
+        JournalRecord {
             bucket,
             object,
             version_id,
@@ -652,7 +679,6 @@ fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
             } else {
                 scope
             },
-            lease: None,
             enqueued_at_ms,
             attempts,
         },
@@ -660,21 +686,29 @@ fn decode_one(data: &[u8]) -> Option<(MrfIntent, usize)> {
     ))
 }
 
-/// Decode a whole journal, stopping at the first torn or corrupt record.
-/// Returns the decoded intents and the number of trailing bytes discarded.
-pub(crate) fn decode_journal(data: &[u8]) -> (Vec<MrfIntent>, usize) {
-    let mut intents = Vec::new();
+fn scan_journal(data: &[u8], mut visit: impl FnMut(JournalRecord<'_>)) -> usize {
     let mut cursor = 0usize;
     while cursor < data.len() {
         match decode_one(&data[cursor..]) {
-            Some((intent, consumed)) => {
-                intents.push(intent);
+            Some((record, consumed)) => {
+                visit(record);
                 cursor += consumed;
             }
             None => break,
         }
     }
-    let truncated = data.len() - cursor;
+    data.len() - cursor
+}
+
+fn journal_is_complete(data: &[u8]) -> bool {
+    scan_journal(data, |_| {}) == 0
+}
+
+/// Decode a whole journal, stopping at the first torn or corrupt record.
+/// Returns the decoded intents and the number of trailing bytes discarded.
+pub(crate) fn decode_journal(data: &[u8]) -> (Vec<MrfIntent>, usize) {
+    let mut intents = Vec::new();
+    let truncated = scan_journal(data, |record| intents.push(record.into()));
     (intents, truncated)
 }
 
@@ -2832,6 +2866,7 @@ mod tests {
     }
 
     fn assert_journal_record_rejected(record: &[u8]) {
+        assert!(!journal_is_complete(record));
         let (decoded, truncated) = decode_journal(record);
         assert!(decoded.is_empty());
         assert_eq!(truncated, record.len());
@@ -4462,6 +4497,16 @@ mod tests {
         for intent in &intents {
             encode_intent(intent, &mut buf);
         }
+        let mut borrowed_records = 0;
+        assert_eq!(
+            scan_journal(&buf, |record| {
+                assert!(buf.as_ptr_range().contains(&record.bucket.as_ptr()));
+                assert!(buf.as_ptr_range().contains(&record.object.as_ptr()));
+                borrowed_records += 1;
+            }),
+            0
+        );
+        assert_eq!(borrowed_records, intents.len());
         let (decoded, truncated) = decode_journal(&buf);
         assert_eq!(truncated, 0);
         assert_eq!(decoded.len(), intents.len());

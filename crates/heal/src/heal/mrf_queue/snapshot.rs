@@ -28,7 +28,9 @@
 //! One surviving committed replica supports process restart recovery only;
 //! this reader does not establish a replication quorum or a power-loss policy.
 
-use super::{MRF_JOURNAL_PATH, MRF_SCOPED_JOURNAL_PATH, decode_journal, distinct_journal_disks, journal_disk_io};
+#[cfg(test)]
+use super::decode_journal;
+use super::{MRF_JOURNAL_PATH, MRF_SCOPED_JOURNAL_PATH, distinct_journal_disks, journal_disk_io, journal_is_complete};
 use crate::heal::RUSTFS_META_BUCKET;
 use crate::heal::storage_api::owner::{
     EcstoreConditionalFileUpdate, EcstoreDiskAPI, EcstoreDiskBytes, EcstoreDiskError, EcstoreDiskStore,
@@ -171,7 +173,7 @@ impl CommittedSnapshot {
         if payload.len() != manifest.payload_len || checksum != manifest.payload_digest {
             return Err(SnapshotError::Corrupt);
         }
-        if decode_journal(&payload).1 != 0 {
+        if !journal_is_complete(&payload) {
             return Err(SnapshotError::Corrupt);
         }
         Ok(Self { manifest, payload, slot })
@@ -419,7 +421,7 @@ where
     if payload.len() > limit {
         return Err(SnapshotError::TooLarge);
     }
-    if decode_journal(payload).1 != 0 {
+    if !journal_is_complete(payload) {
         return Err(SnapshotError::Corrupt);
     }
     // Endpoint aliases can share the same canonical local root and CAS lock.
@@ -641,7 +643,7 @@ async fn read_legacy(disks: &[EcstoreDiskStore], path: &str, limit: usize) -> Re
     let mut incomplete: Option<Vec<u8>> = None;
     for disk in disks {
         match read_bounded(disk, path, limit).await {
-            Ok(Some(payload)) if decode_journal(&payload).1 == 0 => {
+            Ok(Some(payload)) if journal_is_complete(&payload) => {
                 if selected.as_ref().is_some_and(|current| *current != payload) {
                     // Legacy snapshots have no sequence. There is no evidence
                     // that the first, longest or nonempty replica is newest.

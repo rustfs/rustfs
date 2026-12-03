@@ -79,6 +79,7 @@ const EVENT_REPLICATION_IN_FLIGHT_SKIPPED: &str = "replication_in_flight_skipped
 const EVENT_REPLICATION_RESYNC_LOAD_SKIPPED: &str = "replication_resync_load_skipped";
 const EVENT_REPLICATION_RESYNC_RECOVERED: &str = "replication_resync_recovered";
 const EVENT_REPLICATION_MRF_QUEUE_UNAVAILABLE: &str = "replication_mrf_queue_unavailable";
+const EVENT_REPLICATION_MRF_SOURCE_LOOKUP_FAILED: &str = "replication_mrf_source_lookup_failed";
 const DELETE_BATCH_ADMISSION_CONCURRENCY: usize = 16;
 const METRIC_DELETE_BATCH_ITEMS_TOTAL: &str = "rustfs_replication_delete_batch_items_total";
 const METRIC_DELETE_BATCH_SIZE: &str = "rustfs_replication_delete_batch_size";
@@ -758,10 +759,9 @@ async fn replay_mrf_entry<S: ReplicationStorage>(
 ) -> Option<ReplicationQueueAdmission> {
     match entry.op {
         MrfOpKind::Delete => replay_mrf_delete_entry(entry, storage, retry_entries).await,
-        MrfOpKind::Object | MrfOpKind::Heal | MrfOpKind::ExistingObject => {
+        MrfOpKind::Object | MrfOpKind::Heal | MrfOpKind::ExistingObject | MrfOpKind::Metadata => {
             replay_mrf_object_entry(entry, storage, retry_entries).await
         }
-        MrfOpKind::Metadata => replay_mrf_metadata_entry(entry, storage, retry_entries).await,
     }
 }
 
@@ -924,7 +924,7 @@ fn reconstructed_heal_delete_info(
     }
 }
 
-/// Replays an Object/Heal/ExistingObject MRF entry against the live source object.
+/// Replays an object or metadata MRF entry against the live source object.
 async fn replay_mrf_object_entry<S: ReplicationStorage>(
     entry: &MrfReplicateEntry,
     storage: &Arc<S>,
@@ -938,8 +938,10 @@ async fn replay_mrf_object_entry<S: ReplicationStorage>(
         Ok(oi) => oi,
         Err(e) => {
             debug!(
+                event = EVENT_REPLICATION_MRF_SOURCE_LOOKUP_FAILED,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_REPLICATION,
+                operation = ?entry.op,
                 bucket = %entry.bucket,
                 object = %entry.object,
                 error = %e,
@@ -954,52 +956,13 @@ async fn replay_mrf_object_entry<S: ReplicationStorage>(
     if entry.target_arns.is_empty() {
         // Legacy entries predate target admission persistence. They cannot
         // be safely attributed, so retain the old live-config fallback.
-        Some(queue_replication_heal(&entry.bucket, oi, entry.retry_count.max(0) as u32).await)
+        let retry_count = entry.retry_count.max(0) as u32;
+        Some(match entry.op {
+            MrfOpKind::Metadata => queue_replication_metadata(&entry.bucket, oi, retry_count).await,
+            _ => queue_replication_heal(&entry.bucket, oi, retry_count).await,
+        })
     } else {
         let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type());
-        if replicate_object_with_outcome(&roi, storage.clone())
-            .await
-            .1
-            .consumes_mrf_entry()
-        {
-            Some(ReplicationQueueAdmission::Queued)
-        } else {
-            Some(ReplicationQueueAdmission::Missed)
-        }
-    }
-}
-
-/// Replays a metadata-kind MRF entry against the live source object.
-async fn replay_mrf_metadata_entry<S: ReplicationStorage>(
-    entry: &MrfReplicateEntry,
-    storage: &Arc<S>,
-    retry_entries: &mut Vec<MrfReplicateEntry>,
-) -> Option<ReplicationQueueAdmission> {
-    let opts = ObjectOptions {
-        version_id: entry.version_id.map(|u| u.to_string()),
-        ..Default::default()
-    };
-    let oi = match storage.get_object_info(&entry.bucket, &entry.object, &opts).await {
-        Ok(oi) => oi,
-        Err(e) => {
-            debug!(
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                bucket = %entry.bucket,
-                object = %entry.object,
-                error = %e,
-                "MRF metadata recovery: source object lookup failed"
-            );
-            if should_retry_mrf_source_lookup(&e) {
-                retry_entries.push(entry.clone());
-            }
-            return None;
-        }
-    };
-    if entry.target_arns.is_empty() {
-        Some(queue_replication_metadata(&entry.bucket, oi, entry.retry_count.max(0) as u32).await)
-    } else {
-        let roi = admitted_mrf_replicate_object(oi, entry, ReplicationType::Metadata);
         if replicate_object_with_outcome(&roi, storage.clone())
             .await
             .1
@@ -6024,12 +5987,33 @@ mod tests {
         assert!(should_retry_mrf_source_lookup(&EcstoreError::Unexpected));
     }
 
-    #[test]
-    fn mrf_metadata_replay_source_lookup_discards_missing_objects_and_retries_transient_errors() {
-        for error in [EcstoreError::FileNotFound, EcstoreError::FileVersionNotFound] {
-            assert!(!should_retry_mrf_source_lookup(&error));
+    #[tokio::test]
+    async fn mrf_object_and_metadata_replay_preserve_admission_on_source_lookup_failure() {
+        let shared = empty_resync_shared_state();
+        let storage = Arc::new(LoadResyncNodeStore::new("object-and-metadata-replay", shared.clone()));
+        for op in [
+            MrfOpKind::Object,
+            MrfOpKind::Heal,
+            MrfOpKind::ExistingObject,
+            MrfOpKind::Metadata,
+        ] {
+            let entry = MrfReplicateEntry {
+                bucket: "source".to_string(),
+                object: "object".to_string(),
+                version_id: Some(Uuid::new_v4()),
+                op,
+                target_arns: vec!["arn:rustfs:replication:admitted-target".to_string()],
+                ..Default::default()
+            };
+            let mut retained = Vec::new();
+            assert_eq!(replay_mrf_entry(&entry, &storage, &mut retained).await, None);
+            assert_eq!(retained, [entry]);
         }
-        assert!(should_retry_mrf_source_lookup(&EcstoreError::Unexpected));
+        assert_eq!(
+            shared.delete_storage_calls.load(Ordering::SeqCst),
+            4,
+            "one source lookup per replay operation"
+        );
     }
 
     #[tokio::test]
