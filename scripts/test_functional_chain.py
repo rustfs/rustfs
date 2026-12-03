@@ -345,6 +345,7 @@ sys.exit(int(os.environ.get(kind.upper() + '_FAIL', '0')))
         source = (candidate.ROOT / '.github/workflows/rustfs-validation-tools.yml').read_text()
         self.assertIn('            native-tools/ecstore-native-tests\n', source)
         self.assertIn('            native-tools/ecstore-race-native-tests\n', source)
+        self.assertIn('            native-tools/rustfs-race-native-tests\n', source)
 
 
 class PersistenceToolsWorkflowTests(unittest.TestCase):
