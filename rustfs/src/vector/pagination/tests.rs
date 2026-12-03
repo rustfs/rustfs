@@ -161,9 +161,17 @@ fn token_and_session_decoders_reject_duplicates_and_tolerate_additive_rolling_up
     let parsed_unsigned = ParsedToken::parse(&unsigned_extra_token).unwrap();
     assert!(session.verify(&parsed_unsigned, &session.state.binding, 1100).is_err());
 
-    // Persisted session JSON with additive rolling-upgrade fields and legacy row_id alias decodes cleanly.
+    // The v1 query token signs the canonical JSON containing the persisted row_id.
+    assert_eq!(
+        hex_simd::encode_to_string(original.claims.state_digest, hex_simd::AsciiCase::Lower),
+        "848336776012c4e114c3eb6152c726c7730807842737fcaa0ffb738597855fc7"
+    );
     let encoded = session.encode().unwrap();
     let mut json: serde_json::Value = serde_json::from_slice(&encoded[40..]).unwrap();
+    assert_eq!(
+        json["results"]["matches"][1],
+        serde_json::json!({"key": "key-1", "row_id": 1, "distance_bits": 1.0_f64.to_bits()})
+    );
     json["future_session_hint"] = serde_json::json!("v2-node");
     json["binding"]["future_binding_flag"] = serde_json::json!(true);
     json["results"]["matches"][0]["future_match_field"] = serde_json::json!(7);

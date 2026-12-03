@@ -312,9 +312,17 @@ impl ManagedObjectStore {
         expected: TableCatalogObjectMetadata,
     ) -> object_store_lance::Result<GetResult> {
         let key = CatalogObjectKey::try_new(location.to_string()).map_err(|source| object_error(source.into()))?;
-        let actual = if !options.head && expected.body_revision.is_some() && expected.etag.is_some() {
-            expected.clone()
-        } else {
+        let range = options
+            .range
+            .as_ref()
+            .map_or(Ok(0..expected.size), |range| range.as_range(expected.size));
+        let has_body = range.as_ref().is_ok_and(|range| !range.is_empty());
+        let conditional = options.if_match.is_some()
+            || options.if_none_match.is_some()
+            || options.if_modified_since.is_some()
+            || options.if_unmodified_since.is_some();
+        // Empty and conditional responses can finish before a revision-bound range read checks the object.
+        let actual = if options.head || !has_body || conditional || expected.etag.is_none() {
             self.access
                 .check(key.as_str(), ManagedObjectOperation::Head)
                 .map_err(|source| object_error(source.into()))?;
@@ -325,6 +333,8 @@ impl ManagedObjectStore {
                 }));
             }
             actual
+        } else {
+            expected
         };
         let revision = require_revision(actual.body_revision).map_err(object_error)?;
         let meta = object_meta(location, &actual).map_err(object_error)?;
@@ -339,21 +349,15 @@ impl ManagedObjectStore {
                 source: "Dataset body revision differs".into(),
             });
         }
-        let range = options
-            .range
-            .as_ref()
-            .map(|range| range.as_range(meta.size))
-            .transpose()
-            .map_err(|source| object_store_lance::Error::Generic {
-                store: "RustFS managed Lance objects",
-                source: Box::new(source),
-            })?
-            .unwrap_or(0..meta.size);
+        let range = range.map_err(|source| object_store_lance::Error::Generic {
+            store: "RustFS managed Lance objects",
+            source: Box::new(source),
+        })?;
         let stream_end = if options.head { range.start } else { range.end };
         let objects = self.objects.clone();
         let access = self.access.clone();
         let permits = self.read_permits.clone();
-        let expected_etag = expected.etag;
+        let expected_etag = actual.etag;
         let control = self.control.get().cloned();
         let io_owner = match &control {
             Some(control) => Some(Arc::new(control.acquire_io().await.map_err(|error| object_error(error.into()))?)),
@@ -425,6 +429,16 @@ impl ManagedObjectStore {
     pub(super) fn bind_reference(&self, reference: &CatalogMetadataRef) -> Result<(), LanceManifestError> {
         self.access
             .check(reference.object_key().as_str(), ManagedObjectOperation::Get)?;
+        if !reference
+            .object_key()
+            .as_str()
+            .strip_prefix(self.access.allowed_prefix())
+            .is_some_and(|relative| relative.starts_with("_versions/"))
+        {
+            return Err(LanceManifestError::ReferenceMismatch {
+                reason: "manifest reference is outside the Dataset versions directory",
+            });
+        }
         require_revision(reference.body_revision().map(|revision| revision.as_uuid()))?;
         self.check_length(reference.content_length())?;
         let path = Path::from(reference.object_key().as_str());
@@ -923,7 +937,11 @@ impl ObjectStore for ManagedObjectStore {
         if let Some(reference) = self.data_reference(location).map_err(object_error)? {
             let result = self.get_data(location, options, reference).await?;
             let length = result.range.end - result.range.start;
-            let Some(control) = self.control.get().filter(|_| length > DATA_READ_CHUNK_BYTES) else {
+            let Some(control) = self
+                .control
+                .get()
+                .filter(|_| operation != ManagedObjectOperation::Head && length > DATA_READ_CHUNK_BYTES)
+            else {
                 return Ok(result);
             };
             let reservation = control.reserve_memory(length).map_err(|error| object_error(error.into()))?;
@@ -1131,12 +1149,9 @@ fn data_metadata_reference(
 }
 
 impl ManagedObjectStore {
-    pub(super) async fn exact_data_reference(&self, key: &CatalogObjectKey) -> Result<CatalogMetadataRef, LanceManifestError> {
-        let metadata = self
-            .data_reference(&Path::from(key.as_str()))?
-            .ok_or(LanceManifestError::ReferenceMismatch {
-                reason: "reference closure contains an unbound object",
-            })?;
+    /// Data-file evidence binds physical object metadata. Manifest references carry a digest of the bytes.
+    pub(super) fn gc_data_reference(&self, key: &CatalogObjectKey) -> Result<CatalogMetadataRef, LanceManifestError> {
+        let metadata = self.bound_data_metadata(key)?;
         let revision = require_revision(metadata.body_revision)?;
         data_metadata_reference(key.clone(), metadata.size, revision, metadata.etag)
     }

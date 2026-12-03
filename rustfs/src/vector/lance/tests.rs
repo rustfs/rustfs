@@ -301,6 +301,7 @@ async fn lance_primitive_list_retains_outer_nullability() {
 struct TestManagedObjects {
     objects: Arc<std::sync::Mutex<HashMap<String, crate::table_catalog::TableCatalogObject>>>,
     gets: Arc<std::sync::atomic::AtomicUsize>,
+    heads: Arc<std::sync::atomic::AtomicUsize>,
     deny_create: Arc<std::sync::atomic::AtomicBool>,
     ranges: Arc<std::sync::Mutex<Vec<Option<std::ops::Range<u64>>>>>,
 }
@@ -398,6 +399,7 @@ impl super::ManagedManifestObjects for TestManagedObjects {
         key: &crate::table_catalog::CatalogObjectKey,
     ) -> Result<crate::table_catalog::TableCatalogObjectMetadata, LanceManifestError> {
         access.check(key.as_str(), crate::storage_api::vector::ManagedObjectOperation::Head)?;
+        self.heads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let objects = self.objects.lock().unwrap();
         let object = objects.get(key.as_str()).ok_or_else(|| LanceManifestError::ObjectNotFound {
             key: key.as_str().into(),
@@ -1418,6 +1420,58 @@ async fn managed_data_put_and_streamed_ranges_preserve_exact_identity() {
             .is_err()
     );
     assert_eq!(store.get(&path).await.unwrap().bytes().await.unwrap(), data);
+}
+
+#[tokio::test]
+async fn cached_data_reads_verify_replaced_and_missing_objects() {
+    use object_store_lance::{Error, GetOptions, GetRange, ObjectStore as _};
+    use std::sync::atomic::Ordering;
+
+    let objects = Arc::new(TestManagedObjects::default());
+    let store = super::object_store::ManagedObjectStore::new(objects.clone(), dataset_access(), io_limits());
+    for (path, bytes) in [
+        (native_data_path(1), Bytes::new()),
+        (native_data_path(2), Bytes::from_static(b"original")),
+    ] {
+        store.put(&path, bytes.clone().into()).await.unwrap();
+        let mut options = vec![
+            GetOptions::new().with_head(true),
+            GetOptions::new().with_range(Some(GetRange::Suffix(0))),
+            GetOptions::new().with_if_none_match(Some("*")),
+        ];
+        if bytes.is_empty() {
+            options.push(GetOptions::default());
+        } else {
+            let heads = objects.heads.load(Ordering::SeqCst);
+            assert_eq!(store.get_range(&path, 0..4).await.unwrap(), bytes.slice(..4));
+            assert_eq!(objects.heads.load(Ordering::SeqCst), heads);
+        }
+        for option in &options {
+            let result = store.get_opts(&path, option.clone()).await;
+            if option.if_none_match.is_some() {
+                assert!(matches!(result, Err(Error::NotModified { .. })));
+            } else {
+                assert!(result.unwrap().bytes().await.unwrap().is_empty());
+            }
+        }
+
+        objects.objects.lock().unwrap().get_mut(path.as_ref()).unwrap().body_revision = Some(uuid::Uuid::new_v4());
+        for option in &options {
+            assert!(matches!(store.get_opts(&path, option.clone()).await, Err(Error::Generic { source, .. })
+                if matches!(source.downcast_ref::<LanceManifestError>(), Some(LanceManifestError::ReferenceMismatch { .. }))));
+        }
+        if !bytes.is_empty() {
+            assert!(store.get_range(&path, 0..4).await.is_err());
+        }
+
+        objects.objects.lock().unwrap().remove(path.as_ref()).unwrap();
+        for option in options {
+            assert!(matches!(store.get_opts(&path, option).await, Err(Error::NotFound { .. })));
+        }
+        if !bytes.is_empty() {
+            assert!(matches!(store.get_range(&path, 0..4).await, Err(Error::NotFound { .. })));
+        }
+    }
 }
 
 #[tokio::test]
@@ -4723,6 +4777,41 @@ fn maintenance_index_paths_reject_external_and_duplicate_layouts() {
 }
 
 #[tokio::test]
+async fn maintenance_head_reads_large_object_metadata_with_small_memory_budget() {
+    use crate::table_catalog::{VectorMaintenanceBudgets, VectorMaintenanceControl, VectorMaintenanceRuntimeConfig};
+    use object_store_lance::{GetOptions, ObjectStore as _};
+    use std::sync::atomic::Ordering;
+
+    let objects = Arc::new(TestManagedObjects::default());
+    let store = super::object_store::ManagedObjectStore::new(objects.clone(), dataset_access(), io_limits());
+    let path = native_data_path(91);
+    let body = Bytes::from(vec![1; 2 * 1024 * 1024]);
+    let size = body.len() as u64;
+    let put = store.put(&path, body.into()).await.unwrap();
+    let config = VectorMaintenanceRuntimeConfig {
+        memory_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+        ..Default::default()
+    };
+    store
+        .set_maintenance_control(VectorMaintenanceControl::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            VectorMaintenanceBudgets::new(&config, None).unwrap(),
+        ))
+        .unwrap();
+
+    let heads = objects.heads.load(Ordering::SeqCst);
+    let gets = objects.gets.load(Ordering::SeqCst);
+    let result = store.get_opts(&path, GetOptions::new().with_head(true)).await.unwrap();
+    assert_eq!(result.meta.size, size);
+    assert_eq!(result.meta.e_tag, put.e_tag);
+    assert_eq!(result.meta.version, put.version);
+    assert!(result.bytes().await.unwrap().is_empty());
+    assert_eq!(objects.heads.load(Ordering::SeqCst), heads + 1);
+    assert_eq!(objects.gets.load(Ordering::SeqCst), gets);
+}
+
+#[tokio::test]
 async fn maintenance_budget_follows_cloned_read_buffers_and_open_streams() {
     use crate::table_catalog::*;
     let objects = Arc::new(TestManagedObjects::default());
@@ -6023,17 +6112,30 @@ async fn collect_references_deduplicates_shared_files_and_rejects_competing_revi
         .collect_references(head.metadata(), head.format_descriptor())
         .await
         .unwrap();
-    assert!(closure.len() >= 9);
-    {
-        let state = fixture.backend.state.lock().await;
-        for key in &data_keys {
-            let after = state.read_attempts.get(&(bucket.clone(), key.clone())).copied().unwrap_or(0);
-            assert_eq!(
-                after - reads_before[key],
-                0,
-                "shared data file {key} must not be streamed during metadata-bound reference collection"
-            );
-        }
+    assert!(closure.contains(head.metadata()));
+    let state = fixture.backend.state.lock().await;
+    assert_eq!(
+        head.metadata().content_sha256(),
+        CatalogContentSha256::digest(&state.objects[&(bucket.clone(), head.metadata().object_key().as_str().to_owned())].data)
+    );
+    let data_refs: Vec<_> = closure
+        .iter()
+        .filter(|r| r.object_key().as_str().contains("/data/"))
+        .collect();
+    assert_eq!(data_refs.len(), data_keys.len());
+    for reference in data_refs {
+        let key = reference.object_key().as_str();
+        let stored_key = (bucket.clone(), key.to_owned());
+        let stored = &state.objects[&stored_key];
+        assert_eq!(reference.body_revision().map(|r| r.as_uuid()), stored.body_revision);
+        assert_eq!(reference.content_length(), stored.data.len() as u64);
+        assert_eq!(reference.etag(), Some(stored.etag.as_str()));
+        assert_ne!(reference.content_sha256(), CatalogContentSha256::digest(&stored.data));
+        assert_eq!(
+            state.read_attempts.get(&stored_key).copied().unwrap_or(0),
+            reads_before[key],
+            "shared data file {key} must not be streamed during metadata-bound reference collection"
+        );
     }
 }
 

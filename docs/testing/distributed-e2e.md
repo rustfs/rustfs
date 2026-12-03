@@ -108,7 +108,7 @@ Membership is pinned by `.config/e2e-distributed-selection.txt`. Update the Linu
 
 ## Native Catalog fault acceptance
 
-The `catalog-fault-worker` feature of `e2e_test` enables the Catalog-specific four-process suite. It uses a RustFS library test executable, so each process runs the normal startup and ECStore with the test-only Lance preparation and Catalog driver available. The dedicated [workflow](../../.github/workflows/e2e-catalog-fault.yml) builds and runs this executable through [e2e_catalog_worker.py](../../scripts/e2e_catalog_worker.py). Ordinary production builds retain their existing E2E identity and entry point.
+The `catalog-fault-worker` feature of `e2e_test` enables the Catalog-specific four-process suite. It uses a RustFS library test executable, so each process runs the normal startup and ECStore with the test-only Lance preparation and Catalog driver available. The dedicated [workflow](../../.github/workflows/e2e-catalog-fault.yml) builds and runs this executable through [e2e_catalog_worker.py](../../scripts/e2e_catalog_worker.py). On the hosted Linux runner, nextest lists and executes tests as the runner user. Its case launcher uses noninteractive sudo for the three D07 loop-device recovery cases, creating their private receipts and launching each worker as root. The workflow returns ownership of device evidence to the runner before uploading it.
 
 ```bash
 CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0 make -j4 -f - <<'MAKE'
@@ -121,7 +121,7 @@ export RUSTFS_CATALOG_FAULT_ARTIFACT_DIR="${PWD}/target/catalog-fault-artifacts"
 CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0 make -j4 -f - <<'MAKE'
 .PHONY: catalog-fault
 catalog-fault:
-	python3 scripts/e2e_catalog_worker.py run -- cargo nextest run --locked -p e2e_test --features catalog-fault-worker --profile e2e-distributed -E 'test(distributed::catalog_fault_acceptance_test::)' --test-threads 1 --retries 0 --no-tests fail
+	CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 $(CURDIR)/scripts/e2e_catalog_worker.py ci-case --" python3 scripts/e2e_catalog_worker.py run -- cargo nextest run --locked -p e2e_test --features catalog-fault-worker --profile e2e-distributed -E 'test(distributed::catalog_fault_acceptance_test::)' --test-threads 1 --retries 0 --no-tests fail
 MAKE
 ```
 

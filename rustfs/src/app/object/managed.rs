@@ -18,6 +18,7 @@ use crate::storage::storage_api::ecstore_object::{
 };
 use std::collections::VecDeque;
 use std::ops::Range;
+use zeroize::Zeroizing;
 
 const MANAGED_OBJECT_READ_CACHE_CAPACITY: usize = 256;
 
@@ -29,14 +30,8 @@ pub(crate) enum ManagedEncryption {
 }
 
 struct CachedDekMaterial {
-    key_bytes: [u8; 32],
+    key_bytes: Zeroizing<[u8; 32]>,
     mode: ReadEncryptionMode,
-}
-
-impl Drop for CachedDekMaterial {
-    fn drop(&mut self) {
-        self.key_bytes.fill(0);
-    }
 }
 
 struct CachedManagedReadEncryptionResolver {
@@ -70,7 +65,7 @@ impl ObjectEncryptionResolver for CachedManagedReadEncryptionResolver {
             .await;
         }
         Ok(self.material.as_ref().map(|material| ReadEncryptionMaterial {
-            key_bytes: material.key_bytes,
+            key_bytes: *material.key_bytes,
             mode: material.mode,
         }))
     }
@@ -1066,7 +1061,7 @@ impl DefaultObjectUsecase {
                     expected_raw_metadata: info.user_defined.clone(),
                     principal: principal.clone(),
                     material: Some(CachedDekMaterial {
-                        key_bytes: material.key_bytes,
+                        key_bytes: Zeroizing::new(material.key_bytes),
                         mode,
                     }),
                 });
@@ -3340,6 +3335,17 @@ pub(super) mod tests {
             assert!(managed_range(Some(range), 7).is_err());
         }
         assert_eq!(managed_range(None, 0).expect("empty object").1, 0);
+    }
+
+    #[test]
+    fn cached_dek_bytes_require_zeroization_on_drop() {
+        fn requires_zeroize_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
+
+        let material = CachedDekMaterial {
+            key_bytes: [0x5a; 32].into(),
+            mode: ReadEncryptionMode::Object,
+        };
+        requires_zeroize_on_drop(&material.key_bytes);
     }
 
     #[test]
