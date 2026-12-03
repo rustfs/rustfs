@@ -3997,11 +3997,15 @@ async fn rollback_failed_rename(
                 SetDisks::rename_fanout_barrier(&object, disk_index, rename_fanout_barrier_phase::ROLLBACK).await;
                 #[cfg(test)]
                 rollback_fault_injection::before_undo(&object, disk_index)?;
-                let record_failed_overwrite = definitively_failed
-                    && rollback_dir.is_some()
+                let original_overwrite = (rollback_dir.is_some()
                     && !crate::bucket::utils::is_meta_bucketname(&bucket)
                     && fi.version_id.is_none_or(|id| id.is_nil())
-                    && !fi.deleted;
+                    && !fi.deleted)
+                    .then_some(if definitively_failed {
+                        disk::OriginalOverwriteUndo::RecordAbort
+                    } else {
+                        disk::OriginalOverwriteUndo::CheckGeneration
+                    });
                 disk.undo_write_with_namespace_owner(
                     &bucket,
                     &object,
@@ -4009,7 +4013,7 @@ async fn rollback_failed_rename(
                     DeleteOptions {
                         undo_write: true,
                         old_data_dir: rollback_dir,
-                        record_failed_overwrite,
+                        original_overwrite,
                         ..Default::default()
                     },
                     disk_namespace_commit_guard.map(|owner| owner as Arc<dyn Send + Sync>),

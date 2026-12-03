@@ -598,8 +598,6 @@ pub(crate) mod ecstore_data_usage {
 
 #[allow(unused_imports)]
 pub(crate) mod ecstore_disk {
-    #[cfg(test)]
-    pub(crate) use rustfs_ecstore::api::disk::wait_for_multipart_index_bootstrap;
     pub(crate) use rustfs_ecstore::api::disk::{
         BUCKET_META_PREFIX, BatchReadVersionReq, BatchReadVersionResp, BoundedDeleteRecoveryDiscovery,
         BoundedDeleteRecoveryInspection, BoundedDeleteRecoverySettlement, BoundedDeleteRecoverySettlementReply, CheckPartsResp,
@@ -624,6 +622,8 @@ pub(crate) mod ecstore_disk {
         MULTIPART_INDEX_RPC_MAX_BYTES, MULTIPART_INDEX_RPC_MAX_REQUEST_BYTES, MultipartIndexPage, MultipartIndexRpcReply,
         MultipartIndexRpcRequest,
     };
+    #[cfg(test)]
+    pub(crate) use rustfs_ecstore::api::disk::{OriginalOverwriteUndo, wait_for_multipart_index_bootstrap};
     pub(crate) use rustfs_ecstore::api::disk::{endpoint, error, error_reduce};
 }
 

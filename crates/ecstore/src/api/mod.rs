@@ -475,7 +475,6 @@ pub mod disk {
     pub use crate::cluster::rpc::background_pipe::{BackgroundPipeReader, BackgroundPipeWriter, background_pipe};
     pub use crate::cluster::rpc::background_reader_stream::BackgroundReaderStream;
     pub use crate::disk::BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION;
-    pub use crate::disk::ReplacementMount;
     pub use crate::disk::background_memory::BackgroundEncodeBuffer;
     pub use crate::disk::disk_store::get_object_disk_read_timeout;
     #[cfg(feature = "test-util")]
@@ -517,6 +516,7 @@ pub mod disk {
         BackgroundMemoryBudget, PhysicalDiskBinding, PhysicalDiskPlan, PhysicalDiskSample, PhysicalDiskSampler,
         PhysicalResourcePlan, RemoteBackgroundIo, with_background_resource_unit, with_remote_background_io,
     };
+    pub use crate::disk::{OriginalOverwriteUndo, ReplacementMount};
     pub use bytes::Bytes;
     pub use endpoint::Endpoint;
     pub use error::DiskError;

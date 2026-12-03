@@ -175,9 +175,9 @@ impl ECStore {
         expected: Uuid,
     ) -> DiskResult<()> {
         if expected.is_nil()
-            || (opts.undo_write && opts.expected_overwrite.is_none())
-            || (opts.expected_overwrite.is_some() && (!opts.undo_write || force_del_marker))
-            || opts.record_failed_overwrite
+            || (opts.undo_write && opts.expected_overwrite.is_none() && opts.original_overwrite.is_none())
+            || ((opts.expected_overwrite.is_some() || opts.original_overwrite.is_some())
+                && (!opts.undo_write || force_del_marker))
             || self.ctx.lock_manager().is_disabled()
         {
             return Err(DiskError::other("invalid incarnation-bound heal deletion"));
@@ -185,7 +185,7 @@ impl ECStore {
         if crate::disk::remote_io_admission::active() {
             local_disk_candidate(&self.ctx, disk_ref).await?;
         }
-        if opts.expected_overwrite.is_some() {
+        if opts.expected_overwrite.is_some() || opts.original_overwrite.is_some() {
             let disk_ref = disk_ref.to_owned();
             let path = target.1.to_owned();
             return self

@@ -2074,7 +2074,15 @@ impl Node for NodeService {
         &self,
         request: Request<DeleteVersionRequest>,
     ) -> Result<Response<DeleteVersionResponse>, Status> {
-        self.handle_delete_version(request, false, true).await
+        self.handle_delete_version(request, disk::DeleteVersionRpc::PoolUndo).await
+    }
+
+    async fn undo_failed_overwrite(
+        &self,
+        request: Request<DeleteVersionRequest>,
+    ) -> Result<Response<DeleteVersionResponse>, Status> {
+        self.handle_delete_version(request, disk::DeleteVersionRpc::FailedOverwrite)
+            .await
     }
 
     async fn pool_meta_native_recovery(
@@ -2182,7 +2190,7 @@ impl Node for NodeService {
         if !request.get_ref().bucket_incarnation_id.is_empty() {
             return Err(Status::invalid_argument("incarnation-bound delete requires DeleteVersionAtIncarnation"));
         }
-        self.handle_delete_version(request, false, false).await
+        self.handle_delete_version(request, disk::DeleteVersionRpc::Ordinary).await
     }
 
     async fn delete_version_at_incarnation(
@@ -2197,7 +2205,7 @@ impl Node for NodeService {
         {
             return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
         }
-        self.handle_delete_version(request, false, false).await
+        self.handle_delete_version(request, disk::DeleteVersionRpc::Ordinary).await
     }
 
     async fn delete_retired_marker(
@@ -2212,7 +2220,8 @@ impl Node for NodeService {
         {
             return Err(Status::invalid_argument("bucket incarnation must be a non-nil UUID"));
         }
-        self.handle_delete_version(request, true, false).await
+        self.handle_delete_version(request, disk::DeleteVersionRpc::RetiredMarker)
+            .await
     }
 
     async fn guarded_delete_versions(
@@ -5707,6 +5716,11 @@ mod tests {
         );
         assert_gated!(
             undo_pool_meta_write,
+            DeleteVersionRequest::default(),
+            rustfs_protos::canonical_delete_version_request_body
+        );
+        assert_gated!(
+            undo_failed_overwrite,
             DeleteVersionRequest::default(),
             rustfs_protos::canonical_delete_version_request_body
         );
@@ -10995,6 +11009,40 @@ mod tests {
         assert!(!read_response.success);
         assert!(read_response.error.is_some());
         assert!(read_response.raw_file_info.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_overwrite_receipt_cannot_cross_the_legacy_delete_rpc_boundary() {
+        use crate::storage::storage_api::ecstore_disk::DeleteOptions;
+        let service = create_test_node_service();
+        for registration in [false, true] {
+            let options = DeleteOptions {
+                undo_write: true,
+                old_data_dir: Some(Uuid::new_v4()),
+                original_overwrite: registration
+                    .then_some(crate::storage::storage_api::ecstore_disk::OriginalOverwriteUndo::RecordAbort),
+                ..Default::default()
+            };
+            let mut request = Request::new(DeleteVersionRequest {
+                volume: "bucket".into(),
+                path: "object".into(),
+                opts: serde_json::to_string(&options).expect("encode options"),
+                file_info: serde_json::to_string(&rustfs_filemeta::FileInfo::default()).expect("encode generation"),
+                ..Default::default()
+            });
+            let body = rustfs_protos::canonical_delete_version_request_body(request.get_ref()).expect("canonical undo");
+            set_tonic_canonical_body_digest(&mut request, &body).expect("sign undo");
+            mark_v2_authenticated(&mut request);
+            let response = if registration {
+                service.delete_version(request).await
+            } else {
+                service.undo_failed_overwrite(request).await
+            };
+            assert_eq!(
+                response.expect_err("method and operation do not agree").code(),
+                tonic::Code::InvalidArgument
+            );
+        }
     }
 
     #[tokio::test]
