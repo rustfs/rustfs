@@ -31,13 +31,13 @@ use std::sync::Arc;
 #[path = "heal_lock_wait_tests.rs"]
 mod heal_lock_wait_tests;
 
-pub(super) struct ExternalHealCommit {
+struct ExternalHealCommit {
     namespace: Option<crate::store::ObjectLockDiagGuard>,
     capacity: rustfs_lock::NamespaceLockGuard,
 }
 
 impl ExternalHealCommit {
-    pub(super) fn is_lock_lost(&self) -> bool {
+    fn is_lock_lost(&self) -> bool {
         self.capacity.is_lock_lost() || self.namespace.as_ref().is_some_and(|owner| owner.is_lock_lost())
     }
 }
@@ -1050,7 +1050,7 @@ impl SetDisks {
         .with_attempt(attempt))
     }
 
-    pub(super) async fn admit_external_heal_commit(
+    async fn admit_external_heal_commit(
         &self,
         store: &crate::store::ECStore,
         bucket: &str,

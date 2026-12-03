@@ -3313,7 +3313,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn mrf_unversioned_absence_reuses_multipool_namespace_admission() {
+    async fn mrf_unversioned_absence_can_share_multipool_read_admission() {
         let (_temp_dir, store, shutdown) = multi_pool_heal_store().await;
         let bucket = format!("mrf-absence-{}", Uuid::new_v4().simple());
         let object = "target.bin";
@@ -3322,14 +3322,23 @@ mod tests {
             .await
             .expect("create bucket in both pools");
         let target = store.pools[1].get_disks(0);
+        let fixed_set = store.pools[0].get_disks(0);
+        let read_lock = fixed_set
+            .new_ns_lock(&bucket, object)
+            .await
+            .expect("open the fixed namespace")
+            .get_read_lock(get_lock_acquire_timeout())
+            .await
+            .expect("hold a concurrent reader");
         let absent = tokio::time::timeout(
             Duration::from_secs(10),
             target.probe_mrf_unversioned_absence(&bucket, object, Some(&store)),
         )
         .await
-        .expect("the target namespace must not be acquired twice")
+        .expect("the absence probe must coexist with a reader")
         .expect("read the empty target set");
         assert!(absent);
+        drop(read_lock);
         target
             .put_object(
                 &bucket,
