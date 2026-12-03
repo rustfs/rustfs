@@ -1803,6 +1803,7 @@ pub(crate) mod multipart_usecase {
 
     pub(crate) use super::{
         access, bucket, compression, data_usage, error, helper, io, options, request_context, s3_api, set_disk, sse,
+        storage_class,
     };
     pub(crate) use crate::storage::storage_api::{
         DEFAULT_EC_BLOCK_SIZE, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX, EC_BLOCK_SIZE_HINT_METADATA_KEY,
