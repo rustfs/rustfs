@@ -102,8 +102,11 @@ impl<'a> WaitingReader<'a> {
 
 impl Drop for WaitingReader<'_> {
     fn drop(&mut self) {
-        if self.counted {
-            self.state.atomic_state.dec_readers_waiting();
+        if self.counted
+            && self.state.atomic_state.dec_readers_waiting_closing_turn()
+            && let Some(queue) = self.state.admission.get()
+        {
+            queue.changed.notify_waiters();
         }
     }
 }
@@ -121,6 +124,11 @@ impl LockShard {
 
     /// Acquire lock with fast path optimization
     pub async fn acquire_lock(&self, request: &ObjectLockRequest) -> Result<(), LockResult> {
+        self.acquire_lock_with_contended(request).await.map(|_| ())
+    }
+
+    /// Acquire lock and report whether acquisition waited behind contention.
+    pub(crate) async fn acquire_lock_with_contended(&self, request: &ObjectLockRequest) -> Result<bool, LockResult> {
         if publication::applies(&request.key) {
             return self.acquire_queued(request, Instant::now(), request.acquire_timeout).await;
         }
@@ -128,14 +136,14 @@ impl LockShard {
         // Try fast path first without sampling Instant::now()
         if let Some(_state) = self.try_fast_path(request) {
             self.metrics.record_fast_path_success();
-            return Ok(());
+            return Ok(false);
         }
 
         let started = Instant::now();
         let budget = self.calculate_adaptive_timeout(request);
         match request.mode {
             LockMode::Exclusive => self.acquire_queued(request, started, budget).await,
-            LockMode::Shared => self.acquire_read_slow_path(request, started, budget).await,
+            LockMode::Shared => self.acquire_read_slow_path(request, started, budget).await.map(|()| true),
         }
     }
 
@@ -154,7 +162,7 @@ impl LockShard {
         ticket
     }
 
-    async fn acquire_queued(&self, request: &ObjectLockRequest, started: Instant, budget: Duration) -> Result<(), LockResult> {
+    async fn acquire_queued(&self, request: &ObjectLockRequest, started: Instant, budget: Duration) -> Result<bool, LockResult> {
         let Some(ticket) = self.admission_ticket(request) else {
             return Err(LockResult::Timeout);
         };
@@ -170,7 +178,7 @@ impl LockShard {
             }
             if ticket.try_acquire(request) {
                 self.metrics.record_slow_path_success();
-                return Ok(());
+                return Ok(!first_attempt);
             }
             first_attempt = false;
             if remaining.is_zero() || timeout(remaining, notified).await.is_err() {
@@ -329,7 +337,18 @@ impl LockShard {
 
                 if backoff_duration < remaining {
                     let _reader = WaitingReader::new(&state);
-                    let _ = timeout(backoff_duration, state.optimized_notify.wait_for_read()).await;
+                    if timeout(
+                        backoff_duration,
+                        state
+                            .optimized_notify
+                            .wait_for_read_unless(|| self.try_fast_path(request).is_some()),
+                    )
+                    .await
+                    .unwrap_or(false)
+                    {
+                        self.metrics.record_slow_path_success();
+                        return Ok(());
+                    }
                     retry_count += 1;
                     continue;
                 }
@@ -341,7 +360,18 @@ impl LockShard {
             let wait = remaining.min(NOTIFY_WAIT_CAP);
             let _reader = WaitingReader::new(&state);
             // A capped wait only re-polls. The request deadline above decides timeout.
-            let _ = timeout(wait, state.optimized_notify.wait_for_read()).await;
+            if timeout(
+                wait,
+                state
+                    .optimized_notify
+                    .wait_for_read_unless(|| self.try_fast_path(request).is_some()),
+            )
+            .await
+            .unwrap_or(false)
+            {
+                self.metrics.record_slow_path_success();
+                return Ok(());
+            }
             retry_count += 1;
         }
     }

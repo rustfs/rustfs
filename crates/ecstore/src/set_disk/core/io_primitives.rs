@@ -4870,6 +4870,9 @@ impl SetDisks {
                 completion: Ok(Err(error)),
             };
         }
+        if let Some(Disk::Remote(remote)) = admitted.prepared.context.disk.as_deref() {
+            remote.record_operation_outcome_progress(&result);
+        }
         observation.finish(&result);
         SlotRenameOutcome {
             slot,

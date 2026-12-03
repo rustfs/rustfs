@@ -225,8 +225,9 @@ pub(crate) mod concurrency_consumer {
     #[cfg(test)]
     pub(crate) use super::super::concurrency::SNOWBALL_MEMBER_COMMIT_LIMIT;
     pub(crate) use super::super::concurrency::{
-        ConcurrencyManager, DiskReadAdmission, ForegroundWriteAdmission, GetObjectGuard, IoQueueStatus, IoStrategy,
-        PutObjectGuard, SNOWBALL_STAGING_BYTES_LIMIT, get_concurrency_aware_buffer_size, get_concurrency_manager,
+        ConcurrencyManager, CopyInLockReconcile, CopyPrelockAdmission, DiskReadAdmission, ForegroundWriteAdmission,
+        ForegroundWriteRejectionReason, GetObjectGuard, IoQueueStatus, IoStrategy, PutObjectGuard, SNOWBALL_STAGING_BYTES_LIMIT,
+        get_concurrency_aware_buffer_size, get_concurrency_manager,
     };
 }
 

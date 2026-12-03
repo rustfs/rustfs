@@ -826,6 +826,8 @@ pub struct DiskHealthTracker {
     /// Authoritative atomically published runtime/status pair.
     state_snapshot: AtomicU64,
     transition_lock: std::sync::Mutex<()>,
+    /// Last authenticated peer boot epoch observed while this drive was Online.
+    last_online_boot_epoch: std::sync::Mutex<Option<Uuid>>,
     #[cfg(test)]
     test_forced_offline: AtomicBool,
 }
@@ -1223,6 +1225,28 @@ impl TimedActionSlot {
     }
 }
 
+/// Returns `true` when a `DiskError` is a definitive domain reply proving that the target
+/// drive itself executed the operation (missing object/version/volume, path validation, or
+/// conditional/version constraint), rather than a timeout, transport failure, or drive fault.
+pub(crate) fn is_drive_domain_error_progress(err: &DiskError) -> bool {
+    matches!(
+        err,
+        DiskError::FileNotFound
+            | DiskError::FileVersionNotFound
+            | DiskError::PathNotFound
+            | DiskError::VolumeNotFound
+            | DiskError::VolumeExists
+            | DiskError::VolumeNotEmpty
+            | DiskError::IsNotRegular
+            | DiskError::FileNameTooLong
+            | DiskError::InvalidPath
+            | DiskError::MethodNotAllowed
+            | DiskError::ConditionalDeleteConflict
+            | DiskError::MaxVersionsExceeded
+            | DiskError::NoHealRequired
+    )
+}
+
 pub(crate) struct DiskHealthWaitingGuard<'a> {
     health: &'a DiskHealthTracker,
 }
@@ -1256,9 +1280,30 @@ impl DiskHealthTracker {
             last_capacity_probe_unix_secs: AtomicI64::new(0),
             state_snapshot: AtomicU64::new(pack_health_state(RuntimeDriveHealthState::Online, DISK_HEALTH_OK)),
             transition_lock: std::sync::Mutex::new(()),
+            last_online_boot_epoch: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_forced_offline: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn record_online_boot_epoch(&self, boot_epoch: Option<Uuid>) {
+        let Some(epoch) = boot_epoch else {
+            return;
+        };
+        if self.runtime_state() != RuntimeDriveHealthState::Online {
+            return;
+        }
+        *self
+            .last_online_boot_epoch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(epoch);
+    }
+
+    pub(crate) fn last_online_boot_epoch(&self) -> Option<Uuid> {
+        *self
+            .last_online_boot_epoch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Log a successful operation
@@ -1285,6 +1330,7 @@ impl DiskHealthTracker {
 
     pub(crate) fn metric_epoch_for_reconnect(&self) -> Self {
         let health = Self::new();
+        health.record_online_boot_epoch(self.last_online_boot_epoch());
         // Explicit test faults stay attached to the drive across handle renewal.
         #[cfg(test)]
         if self.test_forced_offline.load(Ordering::Acquire) {
@@ -1376,15 +1422,11 @@ impl DiskHealthTracker {
         Some(Duration::from_secs(now.saturating_sub(offline_since as u64)))
     }
 
-    pub fn mark_failure(&self, endpoint: &Endpoint, reason: &'static str) -> bool {
-        self.record_failure(endpoint, reason, None).unwrap_or(false)
-    }
-
-    fn record_failure(&self, endpoint: &Endpoint, reason: &'static str, completed_before: Option<u64>) -> Option<bool> {
-        let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if completed_before.is_some_and(|before| self.completed_ops() != before) {
-            return None;
-        }
+    fn mark_failure_transition_locked(
+        &self,
+        endpoint: &Endpoint,
+        reason: &'static str,
+    ) -> (RuntimeDriveHealthState, RuntimeDriveHealthState) {
         let current = self.runtime_state();
         let now = current_unix_secs();
         let next = match current {
@@ -1412,9 +1454,27 @@ impl DiskHealthTracker {
             RuntimeDriveHealthState::Offline => RuntimeDriveHealthState::Offline,
         };
 
-        let became_offline = next == RuntimeDriveHealthState::Offline && current != RuntimeDriveHealthState::Offline;
         self.transition_state(endpoint, current, next, reason);
-        Some(became_offline)
+        (current, next)
+    }
+
+    pub fn mark_failure(&self, endpoint: &Endpoint, reason: &'static str) -> bool {
+        let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (current, next) = self.mark_failure_transition_locked(endpoint, reason);
+        next == RuntimeDriveHealthState::Offline && current != RuntimeDriveHealthState::Offline
+    }
+
+    pub(crate) fn mark_failure_transition_unless_progressed(
+        &self,
+        endpoint: &Endpoint,
+        reason: &'static str,
+        completed_before: u64,
+    ) -> Option<(RuntimeDriveHealthState, RuntimeDriveHealthState)> {
+        let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.completed_ops() != completed_before {
+            return None;
+        }
+        Some(self.mark_failure_transition_locked(endpoint, reason))
     }
 
     /// Record a foreground timeout failure only when no sibling operation on this drive
@@ -1427,7 +1487,8 @@ impl DiskHealthTracker {
         reason: &'static str,
         completed_before: u64,
     ) -> Option<bool> {
-        self.record_failure(endpoint, reason, Some(completed_before))
+        self.mark_failure_transition_unless_progressed(endpoint, reason, completed_before)
+            .map(|(current, next)| next == RuntimeDriveHealthState::Offline && current != RuntimeDriveHealthState::Offline)
     }
 
     #[allow(dead_code, reason = "asserted by this file's tests (backlog#1823)")]
@@ -1468,13 +1529,7 @@ impl DiskHealthTracker {
         record_drive_runtime_state(endpoint, RuntimeDriveHealthState::Online);
     }
 
-    pub fn mark_recovery_success(&self, endpoint: &Endpoint, reason: &'static str) -> bool {
-        #[cfg(test)]
-        if self.test_forced_offline.load(Ordering::Acquire) {
-            return false;
-        }
-        let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let current = self.runtime_state();
+    fn mark_recovery_success_locked(&self, endpoint: &Endpoint, reason: &'static str, current: RuntimeDriveHealthState) -> bool {
         let next = match current {
             RuntimeDriveHealthState::Online => RuntimeDriveHealthState::Online,
             RuntimeDriveHealthState::Suspect => RuntimeDriveHealthState::Online,
@@ -1498,10 +1553,20 @@ impl DiskHealthTracker {
             self.consecutive_successes.store(0, Ordering::Release);
         }
         self.transition_state(endpoint, current, next, reason);
-        if became_online {
-            self.log_success();
-        }
+        // Every successful post-outage recovery probe (including `Offline -> Returning`) proves
+        // new drive progress so pre-recovery stragglers cannot knock `Returning` back to `Offline`.
+        self.log_success();
         became_online
+    }
+
+    pub fn mark_recovery_success(&self, endpoint: &Endpoint, reason: &'static str) -> bool {
+        #[cfg(test)]
+        if self.test_forced_offline.load(Ordering::Acquire) {
+            return false;
+        }
+        let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = self.runtime_state();
+        self.mark_recovery_success_locked(endpoint, reason, current)
     }
 
     /// Promote an offline/returning/suspect drive directly to `Online` once an authenticated peer
@@ -1522,10 +1587,29 @@ impl DiskHealthTracker {
     }
 
     pub fn record_operation_success(&self, endpoint: &Endpoint, reason: &'static str) {
-        if self.runtime_state() == RuntimeDriveHealthState::Online {
+        #[cfg(test)]
+        if self.test_forced_offline.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = self.runtime_state();
+        if current == RuntimeDriveHealthState::Online {
             self.log_success();
         } else {
-            self.mark_recovery_success(endpoint, reason);
+            self.mark_recovery_success_locked(endpoint, reason, current);
+        }
+    }
+
+    /// Advance drive progress for a definitive domain error (e.g. `FileNotFound`) without
+    /// promoting a `Suspect`/`Returning` handle to `Online`.
+    pub fn record_domain_progress(&self) {
+        #[cfg(test)]
+        if self.test_forced_offline.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.transition_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.runtime_state() == RuntimeDriveHealthState::Online {
+            self.log_success();
         }
     }
 
@@ -2830,6 +2914,10 @@ impl LocalDiskWrapper {
                 super::remote_io_admission::record_progress();
                 self.health.record_operation_success(&self.endpoint(), "operation_success");
                 self.metrics.record_mutation_success(mutation);
+            } else if let Err(ref err) = result
+                && is_drive_domain_error_progress(err)
+            {
+                self.health.record_domain_progress();
             }
             return result;
         }
@@ -2853,6 +2941,10 @@ impl LocalDiskWrapper {
                     super::remote_io_admission::record_progress();
                     self.health.record_operation_success(&self.endpoint(), "operation_success");
                     self.metrics.record_mutation_success(mutation);
+                } else if let Err(ref err) = operation_result
+                    && is_drive_domain_error_progress(err)
+                {
+                    self.health.record_domain_progress();
                 }
                 operation_result
             }

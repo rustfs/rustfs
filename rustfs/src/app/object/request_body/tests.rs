@@ -491,7 +491,7 @@ async fn upload_progress_reclaims_foreground_and_multipart_admission_after_trick
         assert!(poll!(owner.as_mut()).is_pending());
         assert!(matches!(
             manager.admit_put_object(65536).await.unwrap(),
-            ForegroundWriteAdmission::Rejected
+            ForegroundWriteAdmission::Rejected(_)
         ));
         for _ in 0..5 {
             tokio::time::advance(Duration::from_secs(10)).await;
@@ -533,7 +533,7 @@ async fn upload_progress_does_not_release_an_owned_commit_during_storage_io_or_c
     tokio::time::advance(Duration::from_secs(3600)).await;
     assert!(matches!(
         manager.admit_put_object(65536).await.unwrap(),
-        ForegroundWriteAdmission::Rejected
+        ForegroundWriteAdmission::Rejected(_)
     ));
     sender.send(Ok(Bytes::from_static(b"y"))).unwrap();
     release.send(()).unwrap();

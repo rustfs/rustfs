@@ -6157,6 +6157,9 @@ impl SetDisks {
             let commit_object = object.to_owned();
             let commit_tmp_dir = tmp_dir.clone();
             let commit_rollback_receipt = rollback_receipt.clone();
+            let commit_lock_telemetry = object_lock_guard
+                .as_ref()
+                .map(|guard| (guard.contended(), guard.vote_rpcs_dispatched()));
             let commit_object_lock_guard = object_lock_guard.take();
             let commit_decommission_object_lock_guard = std::mem::take(&mut decommission_object_lock_guard);
             let commit_publication_guard = publication_commit_guard.take();
@@ -6498,6 +6501,7 @@ impl SetDisks {
                     commit_before_rename_started,
                 );
                 let lock_held_rename_started = rustfs_io_metrics::put_stage_timer();
+                let commit_rename_started = Instant::now();
                 let mut rename_result = SetDisks::rename_data_owned_with_fence(
                     &commit_disks,
                     (RUSTFS_META_TMP_BUCKET, commit_tmp_dir.as_str()),
@@ -6518,6 +6522,13 @@ impl SetDisks {
                     ),
                 )
                 .await;
+                let commit_rename_elapsed = commit_rename_started.elapsed();
+                if rename_result.is_ok()
+                    && let Some((contended, vote_rpcs)) = commit_lock_telemetry
+                {
+                    rustfs_io_metrics::record_commit_lock_held_rename(contended, commit_rename_elapsed);
+                    rustfs_io_metrics::record_commit_vote_rpcs("put_object_commit", contended, u64::from(vote_rpcs));
+                }
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_RENAME,
                     lock_held_rename_started,
@@ -12380,6 +12391,17 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         } else {
             None
         };
+        let record_delete_vote_rpcs = || {
+            if let Some(guard) = _lock_guard.as_deref() {
+                let tx_stats = transaction_guard
+                    .as_deref()
+                    .map(rustfs_lock::NamespaceLockGuard::acquire_stats);
+                let contended = guard.contended() || tx_stats.is_some_and(|stats| stats.contended);
+                let rpcs =
+                    u64::from(guard.vote_rpcs_dispatched()) + tx_stats.map_or(0, |stats| u64::from(stats.vote_rpcs_dispatched));
+                rustfs_io_metrics::record_commit_vote_rpcs("delete_object", contended, rpcs);
+            }
+        };
         if opts.delete_prefix {
             let destructive_dispatch_phase = opts.lifecycle_delete_all.as_ref().is_none_or(|request| {
                 matches!(
@@ -12682,6 +12704,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         if let Some(scope) = scanner_publication_commit_scope.as_ref() {
                             let _ = scope.mark_committed();
                         }
+                        record_delete_vote_rpcs();
                         return Ok(ObjectInfo::default());
                     }
                 }
@@ -12737,6 +12760,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             if let Some(scope) = scanner_publication_commit_scope.as_ref() {
                 let _ = scope.mark_committed();
             }
+            record_delete_vote_rpcs();
             return Ok(ObjectInfo::from_file_info(&dfi, bucket, object, opts.versioned || opts.version_suspended));
         }
 
@@ -12869,6 +12893,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             if let Some(scope) = scanner_publication_commit_scope.as_ref() {
                 let _ = scope.mark_committed();
             }
+            record_delete_vote_rpcs();
             return Ok(oi);
         }
 
@@ -12942,6 +12967,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         if let Some(scope) = scanner_publication_commit_scope.as_ref() {
             let _ = scope.mark_committed();
         }
+        record_delete_vote_rpcs();
         Ok(obj_info)
     }
 
