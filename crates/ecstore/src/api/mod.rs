@@ -36,6 +36,7 @@ pub mod bitrot {
 }
 
 pub mod bucket {
+    pub use crate::store::BucketIncarnationFenceGuard;
     pub mod bandwidth {
         pub mod monitor {
             pub use crate::bucket::bandwidth::monitor::{BandwidthDetails, Monitor};
@@ -190,9 +191,9 @@ pub mod bucket {
             BUCKET_NOTIFICATION_CONFIG, BUCKET_POLICY_CONFIG, BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG, BUCKET_QUOTA_CONFIG_FILE,
             BUCKET_REPLICATION_CONFIG, BUCKET_REQUEST_PAYMENT_CONFIG, BUCKET_SSECONFIG, BUCKET_TABLE_CATALOG_META_PREFIX,
             BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX, BUCKET_TABLE_CONFIG, BUCKET_TABLE_RESERVED_PREFIX, BUCKET_TAGGING_CONFIG,
-            BUCKET_TARGETS_FILE, BUCKET_VERSIONING_CONFIG, BUCKET_WEBSITE_CONFIG, BucketMetadata, ConfigState,
-            OBJECT_LOCK_CONFIG, UnreadableBucketConfig, is_unreadable_config_error, load_bucket_metadata,
-            table_catalog_path_hash, unreadable_config_refusal,
+            BUCKET_TARGETS_FILE, BUCKET_VECTOR_STORAGE_PREFIX, BUCKET_VERSIONING_CONFIG, BUCKET_WEBSITE_CONFIG, BucketMetadata,
+            ConfigState, OBJECT_LOCK_CONFIG, UnreadableBucketConfig, is_unreadable_config_error, is_vector_pagination_session,
+            load_bucket_metadata, table_catalog_path_hash, unreadable_config_refusal,
         };
         pub use crate::bucket::metadata::{
             BUCKET_DURABILITY_CONFIG, BUCKET_ETAG_CONFIG, BUCKET_ON_DEMAND_MIGRATION_CONFIG, MAX_SWIFT_METADATA_COUNT,
@@ -248,8 +249,8 @@ pub mod bucket {
 
     pub mod migration {
         pub use crate::bucket::migration::{
-            LegacyBlobDecryptFn, migration_startup_error, try_migrate_bucket_metadata, try_migrate_bucket_metadata_for_buckets,
-            try_migrate_iam_config,
+            LegacyBlobDecryptFn, LegacyIamBlobDecryptFn, migration_startup_error, try_migrate_bucket_metadata,
+            try_migrate_bucket_metadata_for_buckets, try_migrate_iam_config,
         };
     }
 
@@ -291,8 +292,9 @@ pub mod bucket {
 
     pub mod remote_s3_client {
         pub use crate::bucket::remote_s3_client::{
-            PathStyle, RemoteCredentials, RemoteS3ClientError, RemoteS3EndpointSpec, RemoteS3RetryPolicy, build_remote_s3_client,
-            build_remote_s3_config, validate_remote_endpoint, validate_target_ca_pem,
+            PathStyle, RemoteCredentials, RemoteS3ClientError, RemoteS3EndpointSpec, RemoteS3RetryPolicy,
+            build_remote_endpoint_dns_resolver, build_remote_s3_client, build_remote_s3_config, validate_remote_endpoint,
+            validate_target_ca_pem,
         };
     }
 
@@ -451,8 +453,9 @@ pub mod data_usage {
     };
     #[cfg(feature = "test-util")]
     pub use crate::data_usage::seed_bucket_usage_memory_for_test;
+    pub use crate::data_usage::{AdminUsageSnapshot, load_admin_usage_snapshot};
     pub use crate::data_usage::{
-        BucketUsagePendingReason, BucketUsageStatus, BucketUsageUnavailableReason, DATA_USAGE_CACHE_NAME,
+        BucketUsagePendingReason, BucketUsageStatus, BucketUsageUnavailableReason, DATA_USAGE_CACHE_NAME, PutUsageReceipt,
         apply_bucket_usage_memory_overlay, compute_bucket_usage, init_compression_total_memory_from_backend,
         invalidate_admin_data_usage_snapshot_cache, invalidate_data_usage_snapshot_cache, live_bucket_usage_computations,
         load_admin_data_usage_from_backend_cached, load_admin_data_usage_with_memory_overlay,
@@ -593,12 +596,13 @@ pub mod notification {
         ScannerPublicationLeaseGrant, acquire_cross_pool_fence_fleet_proof, acquire_ilm_recovery_export_fleet_proof,
         acquire_legacy_transition_state_reconcile_fleet_proof, acquire_mrf_lifecycle_writer_fleet_proof,
         configured_fleet_topology_fingerprint, cross_pool_fence_fleet_proof_matches, get_global_notification_sys,
-        ilm_recovery_export_fleet_proof_matches, ilm_recovery_export_local_process_epoch,
-        ilm_recovery_export_member_epochs_sha256, ilm_recovery_export_topology_generation,
-        legacy_transition_state_reconcile_fleet_proof_matches, mrf_lifecycle_reader_local_process_epoch,
-        mrf_lifecycle_writer_fleet_proof_current, mrf_lifecycle_writer_fleet_proof_matches, new_global_notification_sys,
-        scanner_peer_transport_error_message_is_retryable, start_remote_version_state_fleet_probe,
-        with_mrf_lifecycle_writer_fleet_proof,
+        has_decommission_target_fence_fleet_proof, ilm_recovery_export_fleet_proof_matches,
+        ilm_recovery_export_local_process_epoch, ilm_recovery_export_member_epochs_sha256,
+        ilm_recovery_export_topology_generation, legacy_transition_state_reconcile_fleet_proof_matches,
+        mrf_lifecycle_reader_local_process_epoch, mrf_lifecycle_writer_fleet_proof_current,
+        mrf_lifecycle_writer_fleet_proof_matches, new_global_notification_sys, replace_global_notification_sys,
+        replace_remote_version_state_probe_topology, scanner_peer_transport_error_message_is_retryable,
+        start_remote_version_state_fleet_probe, trigger_fleet_capability_probe_refresh, with_mrf_lifecycle_writer_fleet_proof,
     };
     #[cfg(any(test, feature = "test-util"))]
     pub use crate::services::notification_sys::{
@@ -669,6 +673,7 @@ pub mod rio {
 }
 
 pub mod rpc {
+    pub use crate::cluster::rpc::{current_propagated_request_id, in_propagated_request_id, with_captured_request_id};
     #[cfg(all(feature = "test-util", feature = "internode-transport"))]
     pub mod test_util {
         /// Build a remote disk using a controlled transport and no health monitor.
@@ -707,12 +712,14 @@ pub mod rpc {
     }
     pub use crate::cluster::rpc::{
         AuthenticatedChannel, KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION,
-        NetworkPeerProbeClient, NetworkPeerProbeError, NetworkPeerProbeMeasurement, NetworkPeerTarget, PEER_RESTDRY_RUN,
-        PEER_RESTSIGNAL, PEER_RESTSUB_SYS, PeerRestClient, PeerS3Client, RpcReplayCacheAdmissionError, S3PeerSys,
-        SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, ScannerBucketListing, ScannerDirtyUsageAcknowledgement,
-        ScannerPeerActivity, ScannerPeerDirtyUsageBucket, ScannerPeerDirtyUsageSnapshot, ScannerPublicationLease,
-        ScannerScopedDirtyUsageAckEntry, TONIC_RPC_PREFIX, TonicInterceptor, build_put_file_auth_trailer,
-        check_and_record_signed_rpc_nonce, decode_heal_bucket_rpc_options, encode_heal_bucket_rpc_options, gen_signature_headers,
+        NetworkPeerProbeClient, NetworkPeerProbeError, NetworkPeerProbeMeasurement, NetworkPeerTarget, PEER_REST_POOL_RELOAD_OP,
+        PEER_REST_POOL_RELOAD_PAYLOAD, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM,
+        PeerRestClient, PeerS3Client, RpcReplayCacheAdmissionError, S3PeerSys, SERVICE_SIGNAL_REFRESH_CONFIG,
+        SERVICE_SIGNAL_RELOAD_DYNAMIC, ScannerBucketListing, ScannerDirtyUsageAcknowledgement, ScannerPeerActivity,
+        ScannerPeerDirtyUsageBucket, ScannerPeerDirtyUsageSnapshot, ScannerPublicationLease, ScannerScopedDirtyUsageAckEntry,
+        StreamResponseAuthDomain, TONIC_RPC_PREFIX, TonicInterceptor, build_put_file_auth_trailer,
+        check_and_record_signed_rpc_nonce, check_and_record_signed_rpc_nonce_for_peer, decode_heal_bucket_rpc_options,
+        encode_heal_bucket_rpc_options, encode_stream_auth_data_frame, encode_stream_auth_eof_frame, gen_signature_headers,
         gen_tonic_replay_scope_headers, gen_tonic_signature_headers, gen_tonic_signature_interceptor,
         node_service_time_out_client, node_service_time_out_client_no_auth, normalize_tonic_rpc_audience,
         rpc_auth_is_resource_exhausted, rpc_background_admission, set_tonic_canonical_body_digest, sign_ns_scanner_capability,
@@ -725,9 +732,10 @@ pub mod rpc {
         verify_ns_scanner_capability_with_durable_progress, verify_ns_scanner_capability_with_tier_registry_generation,
         verify_ns_scanner_capability_with_usage_capabilities, verify_ns_scanner_tier_registry_preflight_capability,
         verify_ns_scanner_usage_watch_capability, verify_put_file_auth_trailer, verify_put_file_capability, verify_rpc_signature,
-        verify_tonic_boot_epoch_response, verify_tonic_canonical_body_digest, verify_tonic_mutation_body_digest,
-        verify_tonic_mutation_body_digest_reject_unsigned, verify_tonic_rpc_response_proof, verify_tonic_rpc_signature,
-        verify_tonic_rpc_signature_with_bootstrap,
+        verify_stream_auth_data_frame, verify_stream_auth_eof_frame, verify_tonic_boot_epoch_response,
+        verify_tonic_canonical_body_digest, verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned,
+        verify_tonic_rpc_response_proof, verify_tonic_rpc_signature, verify_tonic_rpc_signature_with_bootstrap,
+        verify_tonic_rpc_signature_with_bootstrap_and_peer,
     };
 }
 
@@ -773,10 +781,13 @@ pub mod storage {
     #[cfg(feature = "internode-transport")]
     pub use crate::store::external_rpc_disk;
     pub use crate::store::{
-        BootstrapLocalTarget, ECStore, SCANNER_PUBLICATION_LEASE_TTL_MS, ScannerDataMovementPauseStatus, all_local_disk,
-        all_local_disk_path, find_local_disk_by_ref, find_local_disk_by_ref_for_rpc, find_local_disk_by_ref_for_scanner_rpc,
-        init_local_disks, init_local_disks_with_instance_ctx, init_lock_clients, prewarm_local_disk_id_map,
-        prewarm_local_disk_id_map_with_instance_ctx,
+        BootstrapLocalTarget, CandidateDiskFormatState, CandidateDiskProbe, CandidateDiskProbeReport, DynamicECStoreHandle,
+        ECStore, PoolGeometrySummary, SCANNER_PUBLICATION_LEASE_TTL_MS, ScannerDataMovementPauseStatus, TopologyDiff,
+        TopologyReloadMode, TopologyReloadOutcome, TopologyTransitionKind, all_local_disk, all_local_disk_path,
+        analyze_topology_transition, find_local_disk_by_ref, find_local_disk_by_ref_for_rpc,
+        find_local_disk_by_ref_for_scanner_rpc, init_local_disks, init_local_disks_with_instance_ctx, init_lock_clients,
+        prewarm_local_disk_id_map, prewarm_local_disk_id_map_with_instance_ctx, refresh_local_disks_for_topology_reload,
+        refresh_lock_clients, summarize_endpoint_pools, summarize_pool_geometry,
     };
     pub use crate::store::{HealObjectAbsenceProof, HealObjectStorageResult};
 }
@@ -830,4 +841,21 @@ pub mod tier {
             register_mock_tier_backend, wait_for_free_version_absence,
         };
     }
+}
+
+#[cfg(feature = "dst")]
+pub mod dst {
+    pub use crate::disk::dst_sim::{DstSimDisk, DstSimSetFixture, dst_object_options, make_dst_sim_set_disks};
+    pub use crate::disk::format::{DistributionAlgoVersion, FormatBackend, FormatErasureV3, FormatErasureVersion, FormatV3};
+    pub use crate::disk::{
+        CHECK_PART_DISK_NOT_FOUND, CHECK_PART_FILE_CORRUPT, CHECK_PART_FILE_NOT_FOUND, CHECK_PART_SUCCESS, CHECK_PART_UNKNOWN,
+        CHECK_PART_VOLUME_NOT_FOUND,
+    };
+    pub use crate::store::init_format::{load_format_erasure, save_format_file};
+    pub use rustfs_dst_faults::crash::{CrashPoint, CrashRegistry};
+    pub use rustfs_dst_runtime::{
+        disk::{CrashSemantics, DiskError as SimDiskError, DiskFaultConfig, DiskIo, SimDiskIo},
+        rng::{RngSource, SimRng},
+    };
+    pub use rustfs_heal_contracts::heal_channel::{DriveState, HealOpts, HealScanMode};
 }

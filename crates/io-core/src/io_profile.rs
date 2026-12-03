@@ -40,12 +40,17 @@ impl FromStr for StorageMedia {
     type Err = ();
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "nvme" => Ok(Self::Nvme),
-            "ssd" => Ok(Self::Ssd),
-            "hdd" => Ok(Self::Hdd),
-            "unknown" => Ok(Self::Unknown),
-            _ => Err(()),
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("nvme") {
+            Ok(Self::Nvme)
+        } else if trimmed.eq_ignore_ascii_case("ssd") {
+            Ok(Self::Ssd)
+        } else if trimmed.eq_ignore_ascii_case("hdd") {
+            Ok(Self::Hdd)
+        } else if trimmed.eq_ignore_ascii_case("unknown") {
+            Ok(Self::Unknown)
+        } else {
+            Err(())
         }
     }
 }
@@ -157,23 +162,23 @@ impl IoPatternDetector {
     }
 
     pub fn current_pattern(&self) -> AccessPattern {
-        if self.history.len() < 2 {
+        let mut iter = self.history.iter().copied();
+        let Some((mut prev_offset, mut prev_len)) = iter.next() else {
             return AccessPattern::Unknown;
-        }
+        };
 
-        let history = self.history.iter().copied().collect::<Vec<_>>();
         let mut sequential = 0usize;
         let mut random = 0usize;
 
-        for window in history.windows(2) {
-            let (prev_offset, prev_len) = window[0];
-            let (curr_offset, _) = window[1];
+        for (curr_offset, curr_len) in iter {
             let prev_end = prev_offset.saturating_add(prev_len);
             if curr_offset.abs_diff(prev_end) <= self.sequential_step_tolerance_bytes {
                 sequential += 1;
             } else {
                 random += 1;
             }
+            prev_offset = curr_offset;
+            prev_len = curr_len;
         }
 
         match (sequential, random) {

@@ -21,6 +21,7 @@ use self::commit::lock_rename_commit_directories;
 
 mod commit;
 pub(super) mod delete_recovery;
+pub(crate) use delete_recovery::DiscoverySession;
 mod delete_reserve;
 #[cfg(all(unix, test))]
 #[path = "fd_cache_tests.rs"]
@@ -1731,7 +1732,7 @@ async fn remove_windows_empty_directory(directory: LockedEmptyDirectory) -> std:
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle};
 
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         let disposition_size = u32::try_from(std::mem::size_of_val(&disposition))
             .map_err(|_| std::io::Error::other("FILE_DISPOSITION_INFO size exceeds the Win32 API limit"))?;
         let handle = directory.handle.as_raw_handle();
@@ -3948,11 +3949,21 @@ fn run_format_probe_hook(path: &Path, read: bool) {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct CachedSlotCohort {
+    pub disk_id: Uuid,
+    pub data: Bytes,
+    pub set: usize,
+    pub physical_slot: usize,
+    pub disk_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone)]
 pub struct FormatInfo {
     pub id: Option<Uuid>,
     pub data: Bytes,
     pub file_info: Option<Metadata>,
     pub last_check: Option<OffsetDateTime>,
+    pub(crate) slot_cohort: Option<CachedSlotCohort>,
 }
 
 fn read_format_control_record(
@@ -8384,6 +8395,7 @@ pub struct LocalDisk {
     // handles while separating replacement roots at the same configured path.
     format_control_key: PathBuf,
     pub endpoint: Endpoint,
+    endpoint_pool_idx: std::sync::atomic::AtomicI32,
     pub disk_info_cache: Arc<Cache<DiskInfo>>,
     pub scanning: Arc<AtomicU32>,
     pub rotational: bool,
@@ -8652,6 +8664,16 @@ impl LocalDisk {
             .unwrap_or(crate::disk::multipart_source::ProofVerificationContext::RpcOnly)
     }
 
+    pub(crate) fn current_endpoint(&self) -> Endpoint {
+        let mut ep = self.endpoint.clone();
+        ep.pool_idx = self.endpoint_pool_idx.load(Ordering::Acquire);
+        ep
+    }
+
+    pub(crate) fn set_pool_index(&self, pool_idx: i32) {
+        self.endpoint_pool_idx.store(pool_idx, Ordering::Release);
+    }
+
     pub(crate) fn bind_multipart_proof_authority(
         &self,
         authority: &crate::disk::multipart_source::ProofVerificationContext,
@@ -8663,7 +8685,7 @@ impl LocalDisk {
                 Err(DiskError::ConditionalDeleteConflict)
             };
         }
-        authority.validate_endpoint(&self.endpoint)?;
+        authority.validate_endpoint(&self.current_endpoint())?;
         let stored = self.multipart_proof_authority.get_or_init(|| authority.clone());
         if !stored.same_authority(authority) {
             return Err(DiskError::ConditionalDeleteConflict);
@@ -8867,6 +8889,7 @@ impl LocalDisk {
         let mut id = None;
         // let mut format_legacy = false;
         let mut format_last_check = None;
+        let mut slot_cohort = None;
 
         if !format_data.is_empty() {
             let s = format_data.as_ref();
@@ -8880,6 +8903,15 @@ impl LocalDisk {
             id = Some(fm.erasure.this);
             // format_legacy = fm.erasure.distribution_algo == DistributionAlgoVersion::V1;
             format_last_check = Some(OffsetDateTime::now_utc());
+            if let Some(cohort) = fm.erasure.sets.get(set_idx) {
+                slot_cohort = Some(CachedSlotCohort {
+                    disk_id: fm.erasure.this,
+                    data: format_data.clone(),
+                    set: set_idx,
+                    physical_slot: disk_idx,
+                    disk_ids: cohort.clone(),
+                });
+            }
         }
 
         let format_info = FormatInfo {
@@ -8887,6 +8919,7 @@ impl LocalDisk {
             data: format_data,
             file_info: format_meta,
             last_check: format_last_check,
+            slot_cohort,
         };
         let root_clone = root.clone();
         let update_fn: UpdateFn<DiskInfo> = Box::new(move || {
@@ -8965,6 +8998,7 @@ impl LocalDisk {
             #[cfg(target_os = "linux")]
             mount_lease_identity,
             endpoint: ep.clone(),
+            endpoint_pool_idx: std::sync::atomic::AtomicI32::new(ep.pool_idx),
             format_path,
             io_format_path,
             format_info: Arc::new(RwLock::new(format_info)),
@@ -9832,13 +9866,16 @@ impl LocalDisk {
 
         pool_meta_native::reject_raw_path(&self.root, volume, path)?;
         crate::hp_guard!("LocalDisk::write_metadata");
+        let mut validated_multipart_recovery = None;
         if volume == super::RUSTFS_META_MULTIPART_BUCKET {
-            let recovery = self.io_get_object_path(volume, &format!("{path}/{}", super::MULTIPART_RECOVERY_DIR))?;
-            match std::fs::symlink_metadata(recovery) {
+            let (volume_dir, recovery) =
+                self.io_get_bucket_and_object_path(volume, &format!("{path}/{}", super::MULTIPART_RECOVERY_DIR))?;
+            match std::fs::symlink_metadata(&recovery) {
                 Ok(_) => return Err(DiskError::FileNotFound),
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(to_file_error(error).into()),
             }
+            validated_multipart_recovery = Some((volume_dir, recovery));
         }
         fi.validate_for_metadata_read()?;
         let initial_source = if volume == RUSTFS_META_MULTIPART_BUCKET {
@@ -9853,13 +9890,31 @@ impl LocalDisk {
         } else {
             false
         };
-        let source_admission = self.multipart_source_admission(volume, path, false, initial_source)?;
-        if volume == super::RUSTFS_META_MULTIPART_BUCKET
-            && let Some(ref admission) = source_admission
-        {
-            multipart_source_state::invalidate_active_multipart_source_head(admission.source());
-        }
-        let p = self.io_get_object_path(volume, format!("{path}/{STORAGE_FORMAT_FILE}").as_str())?;
+        let xl_rel_path = format!("{path}/{STORAGE_FORMAT_FILE}");
+        let (source_admission, volume_dir, p) = if let Some((volume_dir, recovery)) = validated_multipart_recovery {
+            let Some(upload_dir) = recovery.parent() else {
+                return Err(DiskError::InvalidPath);
+            };
+            let admission =
+                self.multipart_source_admission_with_validated_dir(volume, path, false, initial_source, upload_dir)?;
+            if let Some(ref admission) = admission {
+                multipart_source_state::invalidate_active_multipart_source_head(admission.source());
+            }
+            let p = recovery.with_file_name(STORAGE_FORMAT_FILE);
+            if std::fs::symlink_metadata(&p).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(DiskError::InvalidPath);
+            }
+            #[cfg(debug_assertions)]
+            if let Ok((expected_vol, expected_p)) = self.io_get_bucket_and_object_path(volume, &xl_rel_path) {
+                debug_assert_eq!(volume_dir, expected_vol);
+                debug_assert_eq!(p, expected_p);
+            }
+            (admission, volume_dir, p)
+        } else {
+            let admission = self.multipart_source_admission(volume, path, false, initial_source)?;
+            let (volume_dir, p) = self.io_get_bucket_and_object_path(volume, &xl_rel_path)?;
+            (admission, volume_dir, p)
+        };
 
         let mut meta = FileMeta::new();
         if !fi.fresh {
@@ -9877,15 +9932,18 @@ impl LocalDisk {
 
         // Atomic temp+rename: this path also rewrites live xl.meta (delete markers,
         // decommission), where an in-place truncate would expose torn metadata.
-        self.write_all_meta_with_source_admission(
-            volume,
-            format!("{path}/{STORAGE_FORMAT_FILE}").as_str(),
-            fm_bytes.clone(),
-            true,
-            namespace_owner.clone(),
-            source_admission.clone(),
-        )
-        .await?;
+        let precomputed_stamp = self
+            .write_all_meta_with_source_admission_and_paths(
+                volume,
+                xl_rel_path.as_str(),
+                fm_bytes.clone(),
+                true,
+                namespace_owner.clone(),
+                source_admission.clone(),
+                Some((volume_dir, p)),
+                initial_source,
+            )
+            .await?;
 
         if initial_source
             && let Some(admission) = source_admission
@@ -9901,7 +9959,12 @@ impl LocalDisk {
                 },
             )
         {
-            multipart_source_state::put_active_multipart_source_head(admission.source(), fm_bytes, cached_fi);
+            multipart_source_state::put_active_multipart_source_head_with_stamp(
+                admission.source(),
+                fm_bytes,
+                cached_fi,
+                precomputed_stamp,
+            );
         }
         drop(namespace_owner);
 
@@ -10663,6 +10726,20 @@ impl LocalDisk {
         immediate_purge: bool,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<()> {
+        self.move_to_trash_with_namespace_owner_and_options(delete_path, recursive, immediate_purge, namespace_owner, None, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn move_to_trash_with_namespace_owner_and_options(
+        &self,
+        delete_path: &PathBuf,
+        recursive: bool,
+        immediate_purge: bool,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        prechecked_multipart: Option<Option<multipart_source_abort::OrdinaryMultipartDeleteCheck>>,
+        prune_until_base: Option<&Path>,
+    ) -> Result<bool> {
         if let Some(name) = delete_path.file_name().and_then(|n| n.to_str())
             && let Some((_, gen_str)) = name.split_once(".integrity.")
             && let Ok(generation) = Uuid::parse_str(gen_str)
@@ -10674,12 +10751,15 @@ impl LocalDisk {
             && !delete_path.to_string_lossy().ends_with(SLASH_SEPARATOR)
             && os::rename_source_is_missing(delete_path, &self.publication_root)
         {
-            return Ok(());
+            return Ok(false);
         }
 
         // TODO(backlog): make disk space checks and trash cleanup event-driven instead of poll-based
 
-        let multipart_check = self.multipart_delete_check(delete_path, true)?;
+        let multipart_check = match prechecked_multipart {
+            Some(prechecked) => prechecked,
+            None => self.multipart_delete_check(delete_path, true)?,
+        };
         if let Some(check) = &multipart_check {
             multipart_source_state::invalidate_active_multipart_source_head(check.source());
         }
@@ -10689,6 +10769,7 @@ impl LocalDisk {
         } else {
             self.io_get_bucket_and_object_path(RUSTFS_META_TMP_DELETED_BUCKET, &trash_key)?
         };
+        let mut ancestors_pruned = false;
         let err = if let Some(check) = &multipart_check {
             if !recursive {
                 let delete_path_owned = delete_path.clone();
@@ -10737,21 +10818,69 @@ impl LocalDisk {
                 let base_dir = trash_base_dir;
                 let root = self.publication_root.clone();
                 let callback = check.callback();
+                #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                let has_hooks = os::prepared_publication_test_hooks::has_any_hooks();
+                #[cfg(not(all(any(test, feature = "test-util"), not(windows))))]
+                let has_hooks = false;
+                let inline_prune_base = prune_until_base
+                    .filter(|base| !has_hooks && !is_root_path(base) && delete_path.as_path() == check.source())
+                    .map(Path::to_path_buf);
                 let lease = os::acquire_namespace_mutation_lease_with_owner(&trash_path_owned, namespace_owner.clone()).await;
-                os::run_blocking_namespace_operation(lease, move || {
-                    os::rename_all_with_precondition_and_parent_sync_std(
+                match os::run_blocking_namespace_operation(lease, move || -> std::io::Result<Result<bool>> {
+                    if let Err(err) = os::rename_all_with_precondition_and_parent_sync_std(
                         &delete_path_owned,
                         &trash_path_owned,
                         &base_dir,
                         &root,
                         Some(callback.as_ref()),
                         false,
-                    )?;
-                    Ok(())
+                    ) {
+                        return Ok(Err(Error::from(to_file_error(err))));
+                    }
+                    let Some(prune_base) = inline_prune_base else {
+                        return Ok(Ok(false));
+                    };
+                    #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                    if os::prepared_publication_test_hooks::has_any_hooks() {
+                        return Ok(Ok(false));
+                    }
+                    let mut current = delete_path_owned.parent();
+                    while let Some(dir_path) = current.filter(|parent| *parent != prune_base && parent.starts_with(&prune_base)) {
+                        if std::fs::symlink_metadata(dir_path.join(STORAGE_FORMAT_FILE)).is_ok() {
+                            break;
+                        }
+                        match std::fs::remove_dir(dir_path) {
+                            Ok(()) => current = dir_path.parent(),
+                            Err(err) if is_dir_not_empty_error(&err) => break,
+                            Err(err) if is_benign_object_rmdir_error(&err) => current = dir_path.parent(),
+                            Err(err) => {
+                                warn!(
+                                    event = EVENT_DISK_LOCAL_DELETE_FAILED,
+                                    component = LOG_COMPONENT_ECSTORE,
+                                    subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                                    path = ?dir_path,
+                                    operation = "remove_dir",
+                                    error_kind = %err.kind(),
+                                    "Disk local delete failed"
+                                );
+                                return Ok(Err(Error::other(FileAccessDeniedWithContext {
+                                    path: dir_path.to_path_buf(),
+                                    source: err,
+                                })));
+                            }
+                        }
+                    }
+                    Ok(Ok(true))
                 })
                 .await
-                .map_err(|error| Error::from(to_file_error(error)))
-                .err()
+                {
+                    Ok(Ok(pruned)) => {
+                        ancestors_pruned = pruned;
+                        None
+                    }
+                    Ok(Err(disk_err)) => Some(disk_err),
+                    Err(io_err) => Some(Error::from(to_file_error(io_err))),
+                }
             }
         } else if recursive {
             os::rename_all_ignore_missing_source_with_owner(
@@ -10807,7 +10936,7 @@ impl LocalDisk {
                     remove_std(delete_path).map_err(to_file_error)?;
                 }
 
-                return Ok(());
+                return Ok(false);
             }
 
             // Missing sources are folded into `None` above. Any remaining error is
@@ -10815,7 +10944,7 @@ impl LocalDisk {
             return Err(err);
         }
 
-        Ok(())
+        Ok(ancestors_pruned)
     }
 
     #[tracing::instrument(name = "delete", level = "trace", skip_all)]
@@ -10836,7 +10965,7 @@ impl LocalDisk {
             crate::io_support::shard_integrity::invalidate_verified_stripe_records(generation);
         }
         if volume == RUSTFS_META_MULTIPART_BUCKET
-            && let Ok(source_dir) = self.io_get_object_path(volume, multipart_staging::upload_scope_root(path, true))
+            && let Ok(source_dir) = self.io_get_object_open_path(volume, multipart_staging::upload_scope_root(path, true))
         {
             multipart_source_state::invalidate_active_multipart_source_head(&source_dir);
         }
@@ -10850,8 +10979,8 @@ impl LocalDisk {
                 .and_then(|(_, id)| Uuid::parse_str(id).ok())
                 .is_some_and(|id| !id.is_nil());
         if volume == RUSTFS_META_MULTIPART_BUCKET
-            && let Some(check) = self.multipart_delete_check(&self.io_get_object_path(volume, path)?, opt.recursive)?
             && (opt.orphan_data_dir || is_version_delete_path)
+            && let Some(check) = self.multipart_delete_check(&self.io_get_object_path(volume, path)?, opt.recursive)?
         {
             self.validate_multipart_delete_admission(check, namespace_owner.clone())
                 .await?;
@@ -11074,7 +11203,7 @@ impl LocalDisk {
         }
 
         check_path_length(file_path.to_string_lossy().as_ref())?;
-        let multipart_check = self.multipart_delete_check(&file_path, opt.recursive)?;
+        let mut multipart_check = self.multipart_delete_check_prevalidated(&file_path, opt.recursive)?;
         if !source_owner.is_validated()
             && (opt.orphan_data_dir || opt.old_data_dir.is_some() || !opt.recursive)
             && let Some(check) = &multipart_check
@@ -11163,8 +11292,9 @@ impl LocalDisk {
             let sync = effective_durability(volume).syncs_recovery_protocol_state();
             let keep_rollback_witnesses = opt.recoverable_delete;
             let recovery_scope = delete_recovery::recovery_operation_scope();
+            let multipart_check_for_old = multipart_check.take();
             os::run_blocking_namespace_operation_with_sync(lease, sync, move || {
-                if let Some(check) = &multipart_check {
+                if let Some(check) = &multipart_check_for_old {
                     check.callback()()?;
                 }
                 let entries = match std::fs::read_dir(&data_path) {
@@ -11247,13 +11377,15 @@ impl LocalDisk {
             })?;
             recursive = false;
         }
-        self.delete_file_with_namespace_owner(
+        let prechecked_multipart = recursive.then_some(multipart_check);
+        self.delete_file_with_namespace_owner_and_multipart_check(
             &volume_dir,
             &file_path,
             recursive,
             opt.immediate,
             namespace_owner,
             staging_cleanup,
+            prechecked_multipart,
         )
         .await?;
         // A deleted shard must not remain readable through the io_uring fd cache.
@@ -11276,6 +11408,28 @@ impl LocalDisk {
         immediate_purge: bool,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
         staging_cleanup: Option<&'a StagingCleanupLease>,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.delete_file_with_namespace_owner_and_multipart_check(
+            base_path,
+            delete_path,
+            recursive,
+            immediate_purge,
+            namespace_owner,
+            staging_cleanup,
+            None,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn delete_file_with_namespace_owner_and_multipart_check<'a>(
+        &'a self,
+        base_path: &'a Path,
+        delete_path: &'a PathBuf,
+        recursive: bool,
+        immediate_purge: bool,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        staging_cleanup: Option<&'a StagingCleanupLease>,
+        prechecked_multipart: Option<Option<multipart_source_abort::OrdinaryMultipartDeleteCheck>>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             // debug!("delete_file {:?}\n base_path:{:?}", &delete_path, &base_path);
@@ -11388,8 +11542,17 @@ impl LocalDisk {
                 };
             }
 
+            let mut ancestors_pruned = false;
             if recursive {
-                self.move_to_trash_with_namespace_owner(delete_path, recursive, immediate_purge, namespace_owner.clone())
+                ancestors_pruned = self
+                    .move_to_trash_with_namespace_owner_and_options(
+                        delete_path,
+                        recursive,
+                        immediate_purge,
+                        namespace_owner.clone(),
+                        prechecked_multipart,
+                        staging_cleanup.is_none().then_some(base_path),
+                    )
                     .await?;
             } else if staging_cleanup.is_some_and(|staging| staging.io_prefix == *delete_path) || delete_path.is_dir() {
                 // debug!("delete_file remove_dir {:?}", &delete_path);
@@ -11464,9 +11627,10 @@ impl LocalDisk {
                 }
             }
 
-            if let Some(dir_path) = delete_path
-                .parent()
-                .filter(|parent| *parent != base_path && parent.starts_with(base_path))
+            if !ancestors_pruned
+                && let Some(dir_path) = delete_path
+                    .parent()
+                    .filter(|parent| *parent != base_path && parent.starts_with(base_path))
                 && (!recursive || (std::fs::symlink_metadata(dir_path.join(STORAGE_FORMAT_FILE)).is_err() && dir_path.is_dir()))
             {
                 self.delete_file_with_namespace_owner(
@@ -12514,6 +12678,23 @@ impl LocalDisk {
         namespace_owner: Option<Arc<dyn Send + Sync>>,
         admission: Option<multipart_staging::MultipartSourceAdmission>,
     ) -> Result<()> {
+        self.write_all_meta_with_source_admission_and_paths(volume, path, buf, sync, namespace_owner, admission, None, false)
+            .await
+            .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_all_meta_with_source_admission_and_paths(
+        &self,
+        volume: &str,
+        path: &str,
+        buf: Bytes,
+        sync: bool,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        admission: Option<multipart_staging::MultipartSourceAdmission>,
+        prevalidated_dst: Option<(PathBuf, PathBuf)>,
+        capture_initial_stamp: bool,
+    ) -> Result<Option<multipart_source_state::FileStamp>> {
         multipart_staging::reject_reserved_anchor(path)?;
         let fuse_with_admission = admission.is_some() && !crash_inject::is_armed(CrashPoint::MetaWriteAfterTmpBeforeRename, path);
         // Held until the staging root is published, by the filesystem work
@@ -12529,12 +12710,14 @@ impl LocalDisk {
         } else {
             None
         };
-        let volume_dir = self.io_get_bucket_path(volume)?;
-        let file_path = self.io_get_object_path(volume, path)?;
+        let (volume_dir, file_path) = match prevalidated_dst {
+            Some(paths) => paths,
+            None => self.io_get_bucket_and_object_path(volume, path)?,
+        };
         check_path_length(file_path.to_string_lossy().as_ref())?;
 
-        let tmp_volume_dir = self.io_get_bucket_path(RUSTFS_META_TMP_BUCKET)?;
-        let tmp_file_path = self.io_get_object_path(RUSTFS_META_TMP_BUCKET, Uuid::new_v4().to_string().as_str())?;
+        let (tmp_volume_dir, tmp_file_path) =
+            self.io_get_bucket_and_object_path(RUSTFS_META_TMP_BUCKET, Uuid::new_v4().to_string().as_str())?;
 
         let durability = effective_durability(volume);
 
@@ -12550,7 +12733,7 @@ impl LocalDisk {
             let precondition = admission.as_ref().map(|a| a.precondition());
             let root = self.publication_root.clone();
             let lease = os::acquire_namespace_mutation_lease_with_owner(&file_path, namespace_owner).await;
-            os::run_blocking_namespace_operation_with_sync(lease, uses_sync_lane, move || {
+            let precomputed_stamp = os::run_blocking_namespace_operation_with_sync(lease, uses_sync_lane, move || {
                 let _index_pin = prepared_index.map(|record| record.run_std()).transpose()?;
                 #[cfg(test)]
                 if let Some(pin) = &_index_pin {
@@ -12564,6 +12747,19 @@ impl LocalDisk {
                 if sync_file {
                     file.sync_data()?;
                 }
+                #[cfg(all(unix, any(test, feature = "test-util"), not(windows)))]
+                let hooks_active = os::prepared_publication_test_hooks::has_any_hooks();
+                #[cfg(not(all(unix, any(test, feature = "test-util"), not(windows))))]
+                let hooks_active = false;
+                #[cfg(unix)]
+                let stamp = (capture_initial_stamp && !hooks_active)
+                    .then(|| multipart_source_state::FileStamp::from_file(&file))
+                    .flatten();
+                #[cfg(not(unix))]
+                let stamp = {
+                    let _ = (capture_initial_stamp, hooks_active);
+                    None
+                };
                 drop(file);
                 os::rename_all_with_precondition_and_parent_sync_std(
                     &tmp_file_path,
@@ -12572,11 +12768,12 @@ impl LocalDisk {
                     &root,
                     precondition.as_deref(),
                     sync_directory,
-                )
+                )?;
+                Ok(stamp)
             })
             .await
             .map_err(to_file_error)?;
-            return Ok(());
+            return Ok(precomputed_stamp);
         }
 
         // The tmp file is renamed to its final location right below, so only
@@ -12623,7 +12820,7 @@ impl LocalDisk {
                 .map_err(to_file_error)?;
         }
 
-        Ok(())
+        Ok(None)
     }
 
     // write_all_public for trail
@@ -12641,6 +12838,7 @@ impl LocalDisk {
         if volume == RUSTFS_META_BUCKET && path == super::FORMAT_CONFIG_FILE {
             let mut format_info = self.format_info.write().await;
             format_info.data.clone_from(&data);
+            format_info.slot_cohort = None;
         }
 
         let volume_dir = self.io_get_bucket_path(volume)?;
@@ -15288,7 +15486,7 @@ impl DiskAPI for LocalDisk {
     }
 
     fn endpoint(&self) -> Endpoint {
-        self.endpoint.clone()
+        self.current_endpoint()
     }
 
     async fn close(&self) -> Result<()> {
@@ -15312,14 +15510,9 @@ impl DiskAPI for LocalDisk {
     }
 
     fn get_disk_location(&self) -> DiskLocation {
+        let pool_idx = self.endpoint_pool_idx.load(Ordering::Acquire);
         DiskLocation {
-            pool_idx: {
-                if self.endpoint.pool_idx < 0 {
-                    None
-                } else {
-                    Some(self.endpoint.pool_idx as usize)
-                }
-            },
+            pool_idx: { if pool_idx < 0 { None } else { Some(pool_idx as usize) } },
             set_idx: {
                 if self.endpoint.set_idx < 0 {
                     None
@@ -15339,21 +15532,18 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn get_disk_id(&self) -> Result<Option<Uuid>> {
-        let format_info = {
+        let (id, cached_file_info) = {
             let format_info = self.format_info.read().await;
-            format_info.clone()
-        };
-
-        let id = format_info.id;
-
-        if format_info.file_info.is_some() && id.is_some() {
-            // Reuse the cached disk id only when the cached format check is fresh.
-            if let Some(last_check) = format_info.last_check
+            let id = format_info.id;
+            if format_info.file_info.is_some()
+                && id.is_some()
+                && let Some(last_check) = format_info.last_check
                 && last_check.unix_timestamp() + 1 >= OffsetDateTime::now_utc().unix_timestamp()
             {
                 return Ok(id);
             }
-        }
+            (id, format_info.file_info.clone())
+        };
 
         let file_meta = match self.check_format_json().await {
             Ok(meta) => meta,
@@ -15364,12 +15554,13 @@ impl DiskAPI for LocalDisk {
                     format_info.data = Bytes::new();
                     format_info.file_info = None;
                     format_info.last_check = None;
+                    format_info.slot_cohort = None;
                 }
                 return Err(err);
             }
         };
 
-        if let Some(file_info) = &format_info.file_info
+        if let Some(file_info) = &cached_file_info
             && super::fs::same_file(&file_meta, file_info)
         {
             let mut format_info = self.format_info.write().await;
@@ -15402,11 +15593,21 @@ impl DiskAPI for LocalDisk {
             return Err(DiskError::InconsistentDisk);
         }
 
+        let data_bytes: Bytes = b.into();
+        let slot_cohort = fm.erasure.sets.get(m).map(|cohort| CachedSlotCohort {
+            disk_id,
+            data: data_bytes.clone(),
+            set: m,
+            physical_slot: n,
+            disk_ids: cohort.clone(),
+        });
+
         let mut format_info = self.format_info.write().await;
         format_info.id = Some(disk_id);
         format_info.file_info = Some(file_meta);
-        format_info.data = b.into();
+        format_info.data = data_bytes;
         format_info.last_check = Some(OffsetDateTime::now_utc());
+        format_info.slot_cohort = slot_cohort;
         drop(format_info);
 
         Ok(Some(disk_id))
@@ -15463,6 +15664,7 @@ impl DiskAPI for LocalDisk {
                         format_info.id = None;
                         format_info.file_info = None;
                         format_info.last_check = None;
+                        format_info.slot_cohort = None;
                     }
                 };
                 // The native owner outlives a cancelled RPC. Both invalidations
@@ -15795,37 +15997,43 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn read_parts(&self, bucket: &str, paths: &[String]) -> Result<Vec<ObjectPartInfo>> {
-        if bucket == RUSTFS_META_MULTIPART_BUCKET && !paths.is_empty() {
-            let permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
-            let resolve = self.part_path_resolver();
-            let keys = paths.to_owned();
-            let cached = spawn_blocking_with_disk_io_permit(permit, move || {
-                let mut parts = Vec::with_capacity(keys.len());
-                let mut verified = None;
-                for key in &keys {
-                    let num = Path::new(key)
-                        .file_name()?
-                        .to_str()?
-                        .strip_prefix("part.")?
-                        .strip_suffix(".meta")?
-                        .parse()
-                        .ok()?;
-                    let scope = multipart_staging::upload_scope_root(key, true);
-                    let same_head = verified.as_ref().is_some_and(|(prev, _)| *prev == scope);
-                    if !same_head {
-                        verified = Some((scope, resolve(RUSTFS_META_MULTIPART_BUCKET, scope).ok()?));
+        if bucket == RUSTFS_META_MULTIPART_BUCKET
+            && let Some(first_key) = paths.first()
+            && let Some((first_scope, first_dir, first_num)) = multipart_staging::parse_canonical_part_meta_key(first_key)
+        {
+            let (_, first_source) = build_local_disk_object_path(self.io_root(), RUSTFS_META_MULTIPART_BUCKET, first_scope);
+            if multipart_source_state::has_cached_active_multipart_source_part(&first_source, first_dir, first_num) {
+                let permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
+                let resolve = self.part_path_resolver();
+                let keys = paths.to_owned();
+                let cached = spawn_blocking_with_disk_io_permit(permit, move || {
+                    let mut parts = Vec::with_capacity(keys.len());
+                    let mut verified: Option<(&str, &str, PathBuf)> = None;
+                    for key in &keys {
+                        let (scope, dir_str, num) = multipart_staging::parse_canonical_part_meta_key(key)?;
+                        let same_head = verified
+                            .as_ref()
+                            .is_some_and(|(prev_scope, prev_dir, _)| *prev_scope == scope && *prev_dir == dir_str);
+                        if !same_head {
+                            let resolved_data_dir = resolve(RUSTFS_META_MULTIPART_BUCKET, &format!("{scope}/{dir_str}")).ok()?;
+                            let source = resolved_data_dir.parent()?.to_path_buf();
+                            verified = Some((scope, dir_str, source));
+                        }
+                        let (_, expected_dir, source) = verified.as_ref()?;
+                        parts.push(multipart_source_state::get_active_multipart_source_part_with_head_in_dir(
+                            source,
+                            Some(*expected_dir),
+                            num,
+                            same_head,
+                        )?);
                     }
-                    let (_, source) = verified.as_ref()?;
-                    parts.push(multipart_source_state::get_active_multipart_source_part_with_head(
-                        source, num, same_head,
-                    )?);
+                    Some(parts)
+                })
+                .await
+                .map_err(DiskError::from)?;
+                if let Some(parts) = cached {
+                    return Ok(parts);
                 }
-                Some(parts)
-            })
-            .await
-            .map_err(DiskError::from)?;
-            if let Some(parts) = cached {
-                return Ok(parts);
             }
         }
         let volume_dir = self.io_get_bucket_path(bucket)?;
@@ -15966,11 +16174,21 @@ impl DiskAPI for LocalDisk {
 
         let durability = effective_durability(dst_volume);
         let part = ObjectPartInfo::unmarshal(&meta)?;
+        if part.number == 0
+            || dst_file_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("part."))
+                .filter(|s| !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<usize>().ok())
+                != Some(part.number)
+        {
+            return Err(DiskError::FileCorrupt);
+        }
         let integrity_prep = if let Some(integrity) = part.integrity.clone() {
             integrity.validate()?;
             if usize::try_from(integrity.number).map_err(|_| DiskError::FileCorrupt)? != part.number
                 || usize::try_from(integrity.size).map_err(|_| DiskError::FileCorrupt)? != part.size
-                || dst_file_path.file_name().and_then(|name| name.to_str()) != Some(format!("part.{}", part.number).as_str())
             {
                 return Err(DiskError::FileCorrupt);
             }
@@ -15987,9 +16205,8 @@ impl DiskAPI for LocalDisk {
         let sync = durability.syncs_data_shards() || durability.syncs_metadata_files() || durability.syncs_commit_directories();
         let publication_root = self.publication_root.clone();
         let admission_source = admission.as_ref().map(|a| a.source().to_path_buf());
-        if let Some(ref source) = admission_source {
-            multipart_source_state::begin_active_multipart_part_transaction(source, part.number);
-        }
+        let admission_source_for_err = admission_source.clone();
+        let part_number = part.number;
         os::record_native_publication(&transaction_path);
         let txn_namespace_lock = os::lookup_namespace_mutation_lock(&transaction_path);
         let lease = os::acquire_namespace_mutation_lease_with_lock_and_queue(
@@ -15998,358 +16215,370 @@ impl DiskAPI for LocalDisk {
             source_owner,
         )
         .await;
-        let res = os::run_blocking_namespace_operation_with_sync(
+        let res = match os::run_blocking_namespace_operation_with_sync(
             lease,
             sync,
             move || -> std::io::Result<Result<(PathBuf, PreparedPartTxnReceipt)>> {
-                if let Some(ref admission) = admission
-                    && let Err(err) = admission.validate()
-                {
-                    return Ok(Err(to_file_error(err).into()));
+                if let Some(ref source) = admission_source {
+                    multipart_source_state::begin_active_multipart_part_transaction(source, part_number);
                 }
-                let Some(transaction_parent) = transaction_path.parent() else {
-                    return Ok(Err(DiskError::InvalidPath));
-                };
-                #[cfg(all(any(test, feature = "test-util"), not(windows)))]
-                let has_hooks = os::prepared_publication_test_hooks::has_any_hooks();
-                #[cfg(not(all(any(test, feature = "test-util"), not(windows))))]
-                let has_hooks = false;
-                let precondition = has_hooks
-                    .then(|| admission.as_ref().map(|check| check.precondition()))
-                    .flatten();
-
-                #[cfg(unix)]
-                let src_parent_fd = (!has_hooks)
-                    .then(|| {
-                        src_file_path
-                            .parent()
-                            .and_then(|p| open_part_dir_fd(&publication_root, p).ok())
-                    })
-                    .flatten()
-                    .map(Arc::new);
-                #[cfg(not(unix))]
-                let src_parent_fd: Option<Arc<std::fs::File>> = None;
-
-                #[cfg(unix)]
-                let (mut txn_parent_fd, txn_parent_missing) = if !has_hooks {
-                    match open_part_dir_fd(&publication_root, transaction_parent) {
-                        Ok(fd) => (Some(Arc::new(fd)), false),
-                        Err(err) if err.kind() == ErrorKind::NotFound => (None, true),
-                        Err(_) => (None, false),
-                    }
-                } else {
-                    (None, false)
-                };
-                #[cfg(not(unix))]
-                let (txn_parent_fd, txn_parent_missing): (Option<Arc<std::fs::File>>, bool) = (None, false);
-
-                #[cfg(unix)]
-                let src_is_file = if let (Some(src_p_fd), Some(src_name)) = (src_parent_fd.as_deref(), src_file_path.file_name())
-                {
-                    use rustix::fs::{AtFlags, FileType, statat};
-                    match statat(src_p_fd, src_name, AtFlags::SYMLINK_NOFOLLOW) {
-                        Ok(stat) => FileType::from_raw_mode(stat.st_mode).is_file(),
-                        Err(err) => return Ok(Err(to_file_error(std::io::Error::from(err)).into())),
-                    }
-                } else {
-                    match std::fs::symlink_metadata(&src_file_path) {
-                        Ok(source) => source.is_file(),
-                        Err(err) => return Ok(Err(to_file_error(err).into())),
-                    }
-                };
-                #[cfg(not(unix))]
-                let src_is_file = match std::fs::symlink_metadata(&src_file_path) {
-                    Ok(source) => source.is_file(),
-                    Err(err) => return Ok(Err(to_file_error(err).into())),
-                };
-                if !src_is_file {
-                    return Ok(Err(DiskError::FileAccessDenied));
-                }
-
-                #[cfg(unix)]
-                if !txn_parent_missing {
-                    if let (Some(txn_p_fd), Some(tx_name)) = (txn_parent_fd.as_deref(), transaction_path.file_name()) {
-                        use rustix::fs::{AtFlags, FileType, statat};
-                        match statat(txn_p_fd, tx_name, AtFlags::SYMLINK_NOFOLLOW) {
-                            Err(rustix::io::Errno::NOENT) => {}
-                            Ok(stat) if FileType::from_raw_mode(stat.st_mode).is_symlink() => {
-                                return Ok(Err(DiskError::InvalidPath));
-                            }
-                            Ok(_) => return Ok(Err(DiskError::FileAccessDenied)),
-                            Err(err) => return Ok(Err(to_file_error(std::io::Error::from(err)).into())),
-                        }
-                    } else {
-                        match std::fs::symlink_metadata(&transaction_path) {
-                            Err(err) if err.kind() == ErrorKind::NotFound => {}
-                            Ok(m) if m.file_type().is_symlink() => return Ok(Err(DiskError::InvalidPath)),
-                            Ok(_) => return Ok(Err(DiskError::FileAccessDenied)),
-                            Err(err) => return Ok(Err(to_file_error(err).into())),
-                        }
-                    }
-                }
-                #[cfg(not(unix))]
-                let _ = txn_parent_missing;
-                #[cfg(not(unix))]
-                match std::fs::symlink_metadata(&transaction_path) {
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Ok(m) if m.file_type().is_symlink() => return Ok(Err(DiskError::InvalidPath)),
-                    Ok(_) => return Ok(Err(DiskError::FileAccessDenied)),
-                    Err(err) => return Ok(Err(to_file_error(err).into())),
-                }
-                let mut created_transaction_parent = false;
-                if let Some((integrity, source, destination, expected_len)) = integrity_prep {
-                    let presynced_proof = take_presynced_tmp_file(&source);
-                    // A presync receipt skips the sync after validating the proof bound to this transaction.
-                    let verify_and_sync = (|| -> std::io::Result<bool> {
-                        #[cfg(unix)]
-                        let mut file = if let (Some(src_p_fd), Some(src_name)) = (src_parent_fd.as_deref(), source.file_name()) {
-                            use rustix::fs::{Mode, OFlags, openat};
-                            match openat(
-                                src_p_fd,
-                                src_name,
-                                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                                Mode::empty(),
-                            ) {
-                                Ok(fd) => std::fs::File::from(fd),
-                                Err(rustix::io::Errno::LOOP | rustix::io::Errno::ISDIR) => return Ok(false),
-                                Err(err) => return Err(std::io::Error::from(err)),
-                            }
-                        } else {
-                            let stat = std::fs::symlink_metadata(&source)?;
-                            if !stat.is_file() || stat.len() != expected_len {
-                                return Ok(false);
-                            }
-                            os::open_file_for_sync_std(&source)?
-                        };
-                        #[cfg(not(unix))]
-                        let mut file = {
-                            let stat = std::fs::symlink_metadata(&source)?;
-                            if !stat.is_file() || stat.len() != expected_len {
-                                return Ok(false);
-                            }
-                            os::open_file_for_sync_std(&source)?
-                        };
-                        #[cfg(unix)]
-                        if src_parent_fd.is_some() {
-                            let stat = file.metadata()?;
-                            if !stat.is_file() || stat.len() != expected_len {
-                                return Ok(false);
-                            }
-                        }
-                        let mut header = [0u8; rustfs_filemeta::shard_integrity::INDEX_HEADER_SIZE];
-                        std::io::Read::read_exact(&mut file, &mut header)?;
-                        if header != integrity.index_header() {
-                            return Ok(false);
-                        }
-                        if durability.syncs_data_shards() && !presynced_proof {
-                            file.sync_all()?;
-                        }
-                        Ok(true)
-                    })();
-                    match verify_and_sync {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(Err(DiskError::FileCorrupt)),
-                        Err(err) => return Ok(Err(to_file_error(err).into())),
-                    }
-                    // Publish the immutable generation before preparing the part switch.
-                    // Rollback retains the old generation; an unreferenced new index is
-                    // reclaimed with the upload directory if preparation is interrupted.
-                    // Defer the parent directory fsync to the transaction_parent fsync
-                    // below when both live in the same parent directory.
-                    let same_parent = destination.parent() == transaction_path.parent();
-                    #[cfg(unix)]
-                    if !has_hooks && same_parent && txn_parent_missing && txn_parent_fd.is_none() {
-                        txn_parent_fd = create_and_open_part_dir_fd(&publication_root, transaction_parent)
-                            .ok()
-                            .map(Arc::new);
-                    }
-                    #[cfg(unix)]
-                    let fast_idx_renamed = if !has_hooks
-                        && same_parent
-                        && let (Some(src_p_fd), Some(dst_p_fd), Some(src_name), Some(dst_name)) = (
-                            src_parent_fd.as_deref(),
-                            txn_parent_fd.as_deref(),
-                            source.file_name(),
-                            destination.file_name(),
-                        ) {
-                        #[cfg(test)]
-                        if let Err(err) = os::multipart_source_syscall_failures::check(
-                            os::multipart_source_syscall_failures::Stage::Rename,
-                            &destination,
-                        ) {
-                            return Ok(Err(to_file_error(err).into()));
-                        }
-                        os::record_native_publication(&destination);
-                        match rustix::fs::renameat(src_p_fd, src_name, dst_p_fd, dst_name) {
-                            Ok(()) => true,
-                            Err(err) => return Ok(Err(to_file_error(std::io::Error::from(err)).into())),
-                        }
-                    } else {
-                        false
-                    };
-                    #[cfg(not(unix))]
-                    let fast_idx_renamed = false;
-
-                    if !fast_idx_renamed
-                        && let Err(err) = os::rename_all_with_precondition_and_parent_sync_std(
-                            &source,
-                            &destination,
-                            &dst_volume_dir,
-                            &publication_root,
-                            precondition.as_deref(),
-                            durability.syncs_commit_directories() && !same_parent,
-                        )
+                let inner_res: std::io::Result<Result<(PathBuf, PreparedPartTxnReceipt)>> = (|| {
+                    if let Some(ref admission) = admission
+                        && let Err(err) = admission.validate()
                     {
                         return Ok(Err(to_file_error(err).into()));
                     }
-                    created_transaction_parent = same_parent;
-                }
+                    let Some(transaction_parent) = transaction_path.parent() else {
+                        return Ok(Err(DiskError::InvalidPath));
+                    };
+                    #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                    let has_hooks = os::prepared_publication_test_hooks::has_any_hooks();
+                    #[cfg(not(all(any(test, feature = "test-util"), not(windows))))]
+                    let has_hooks = false;
+                    let precondition = has_hooks
+                        .then(|| admission.as_ref().map(|check| check.precondition()))
+                        .flatten();
 
-                #[cfg(unix)]
-                if txn_parent_fd.is_none() {
-                    if !has_hooks && txn_parent_missing {
-                        txn_parent_fd = create_and_open_part_dir_fd(&publication_root, transaction_parent)
-                            .ok()
-                            .map(Arc::new);
-                    }
-                    if txn_parent_fd.is_none() {
-                        txn_parent_fd = match open_part_dir_fd(&publication_root, transaction_parent) {
-                            Ok(fd) => Some(Arc::new(fd)),
-                            Err(err) if err.kind() == ErrorKind::NotFound => {
-                                if let Err(err) = std::fs::create_dir_all(transaction_parent) {
-                                    return Ok(Err(to_file_error(err).into()));
-                                }
-                                open_part_dir_fd(&publication_root, transaction_parent).ok().map(Arc::new)
+                    #[cfg(unix)]
+                    let src_parent_fd = (!has_hooks)
+                        .then(|| {
+                            src_file_path
+                                .parent()
+                                .and_then(|p| open_part_dir_fd(&publication_root, p).ok())
+                        })
+                        .flatten()
+                        .map(Arc::new);
+                    #[cfg(not(unix))]
+                    let src_parent_fd: Option<Arc<std::fs::File>> = None;
+
+                    #[cfg(unix)]
+                    let (mut txn_parent_fd, txn_parent_missing) = if !has_hooks {
+                        match open_part_dir_fd(&publication_root, transaction_parent) {
+                            Ok(fd) => (Some(Arc::new(fd)), false),
+                            Err(err) if err.kind() == ErrorKind::NotFound => (None, true),
+                            Err(_) => (None, false),
+                        }
+                    } else {
+                        (None, false)
+                    };
+                    #[cfg(not(unix))]
+                    let (txn_parent_fd, txn_parent_missing): (Option<Arc<std::fs::File>>, bool) = (None, false);
+
+                    #[cfg(unix)]
+                    let src_is_file =
+                        if let (Some(src_p_fd), Some(src_name)) = (src_parent_fd.as_deref(), src_file_path.file_name()) {
+                            use rustix::fs::{AtFlags, FileType, statat};
+                            match statat(src_p_fd, src_name, AtFlags::SYMLINK_NOFOLLOW) {
+                                Ok(stat) => FileType::from_raw_mode(stat.st_mode).is_file(),
+                                Err(err) => return Ok(Err(to_file_error(std::io::Error::from(err)).into())),
                             }
-                            Err(_) => {
-                                if !created_transaction_parent && let Err(err) = std::fs::create_dir_all(transaction_parent) {
-                                    return Ok(Err(to_file_error(err).into()));
-                                }
-                                None
+                        } else {
+                            match std::fs::symlink_metadata(&src_file_path) {
+                                Ok(source) => source.is_file(),
+                                Err(err) => return Ok(Err(to_file_error(err).into())),
                             }
                         };
+                    #[cfg(not(unix))]
+                    let src_is_file = match std::fs::symlink_metadata(&src_file_path) {
+                        Ok(source) => source.is_file(),
+                        Err(err) => return Ok(Err(to_file_error(err).into())),
+                    };
+                    if !src_is_file {
+                        return Ok(Err(DiskError::FileAccessDenied));
                     }
-                }
-                #[cfg(not(unix))]
-                if !created_transaction_parent && let Err(err) = std::fs::create_dir_all(transaction_parent) {
-                    return Ok(Err(to_file_error(err).into()));
-                }
-                let staging_name = format!(".part-txn-{}", Uuid::new_v4());
-                let staging_path = transaction_parent.join(&staging_name);
-                let txn_dir_fd = match mkdir_and_open_part_txn_dir(txn_parent_fd.as_deref(), &staging_name, &staging_path) {
-                    Ok(fd) => fd,
-                    Err(err) => return Ok(Err(to_file_error(err).into())),
-                };
 
-                let prepare_result = (|| -> std::io::Result<(bool, bool)> {
-                    // Create new.meta first inside the private staging directory (which is
-                    // published atomically by rename_in_same_dir_fd below) so absent old-part
-                    // markers can share its immutable inode via linkat instead of allocating
-                    // a second inode with openat(O_CREAT) + close.
-                    let new_meta_path = staging_path.join(PART_TRANSACTION_NEW_META);
-                    let mut new_meta = create_new_in_dir_fd(txn_dir_fd.as_deref(), PART_TRANSACTION_NEW_META, &new_meta_path)?;
-                    std::io::Write::write_all(&mut new_meta, &meta)?;
-                    if durability.syncs_metadata_files() {
-                        new_meta.sync_data()?;
+                    #[cfg(unix)]
+                    if !txn_parent_missing {
+                        if let (Some(txn_p_fd), Some(tx_name)) = (txn_parent_fd.as_deref(), transaction_path.file_name()) {
+                            use rustix::fs::{AtFlags, FileType, statat};
+                            match statat(txn_p_fd, tx_name, AtFlags::SYMLINK_NOFOLLOW) {
+                                Err(rustix::io::Errno::NOENT) => {}
+                                Ok(stat) if FileType::from_raw_mode(stat.st_mode).is_symlink() => {
+                                    return Ok(Err(DiskError::InvalidPath));
+                                }
+                                Ok(_) => return Ok(Err(DiskError::FileAccessDenied)),
+                                Err(err) => return Ok(Err(to_file_error(std::io::Error::from(err)).into())),
+                            }
+                        } else {
+                            match std::fs::symlink_metadata(&transaction_path) {
+                                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                                Ok(m) if m.file_type().is_symlink() => return Ok(Err(DiskError::InvalidPath)),
+                                Ok(_) => return Ok(Err(DiskError::FileAccessDenied)),
+                                Err(err) => return Ok(Err(to_file_error(err).into())),
+                            }
+                        }
                     }
-                    // Windows rejects renaming a directory while one of its children is
-                    // still open, even when the child handle shares delete access.
-                    drop(new_meta);
-                    let _ = link_in_same_dir_fd(
-                        txn_dir_fd.as_deref(),
-                        PART_TRANSACTION_NEW_META,
-                        &new_meta_path,
-                        PART_TRANSACTION_PUBLISH_META,
-                        &staging_path.join(PART_TRANSACTION_PUBLISH_META),
-                    );
+                    #[cfg(not(unix))]
+                    let _ = txn_parent_missing;
+                    #[cfg(not(unix))]
+                    match std::fs::symlink_metadata(&transaction_path) {
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Ok(m) if m.file_type().is_symlink() => return Ok(Err(DiskError::InvalidPath)),
+                        Ok(_) => return Ok(Err(DiskError::FileAccessDenied)),
+                        Err(err) => return Ok(Err(to_file_error(err).into())),
+                    }
+                    let mut created_transaction_parent = false;
+                    if let Some((integrity, source, destination, expected_len)) = integrity_prep {
+                        let presynced_proof = take_presynced_tmp_file(&source);
+                        // A presync receipt skips the sync after validating the proof bound to this transaction.
+                        let verify_and_sync = (|| -> std::io::Result<bool> {
+                            #[cfg(unix)]
+                            let mut file =
+                                if let (Some(src_p_fd), Some(src_name)) = (src_parent_fd.as_deref(), source.file_name()) {
+                                    use rustix::fs::{Mode, OFlags, openat};
+                                    match openat(
+                                        src_p_fd,
+                                        src_name,
+                                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                                        Mode::empty(),
+                                    ) {
+                                        Ok(fd) => std::fs::File::from(fd),
+                                        Err(rustix::io::Errno::LOOP | rustix::io::Errno::ISDIR) => return Ok(false),
+                                        Err(err) => return Err(std::io::Error::from(err)),
+                                    }
+                                } else {
+                                    let stat = std::fs::symlink_metadata(&source)?;
+                                    if !stat.is_file() || stat.len() != expected_len {
+                                        return Ok(false);
+                                    }
+                                    os::open_file_for_sync_std(&source)?
+                                };
+                            #[cfg(not(unix))]
+                            let mut file = {
+                                let stat = std::fs::symlink_metadata(&source)?;
+                                if !stat.is_file() || stat.len() != expected_len {
+                                    return Ok(false);
+                                }
+                                os::open_file_for_sync_std(&source)?
+                            };
+                            #[cfg(unix)]
+                            if src_parent_fd.is_some() {
+                                let stat = file.metadata()?;
+                                if !stat.is_file() || stat.len() != expected_len {
+                                    return Ok(false);
+                                }
+                            }
+                            let mut header = [0u8; rustfs_filemeta::shard_integrity::INDEX_HEADER_SIZE];
+                            std::io::Read::read_exact(&mut file, &mut header)?;
+                            if header != integrity.index_header() {
+                                return Ok(false);
+                            }
+                            if durability.syncs_data_shards() && !presynced_proof {
+                                file.sync_all()?;
+                            }
+                            Ok(true)
+                        })();
+                        match verify_and_sync {
+                            Ok(true) => {}
+                            Ok(false) => return Ok(Err(DiskError::FileCorrupt)),
+                            Err(err) => return Ok(Err(to_file_error(err).into())),
+                        }
+                        // Publish the immutable generation before preparing the part switch.
+                        // Rollback retains the old generation; an unreferenced new index is
+                        // reclaimed with the upload directory if preparation is interrupted.
+                        // Defer the parent directory fsync to the transaction_parent fsync
+                        // below when both live in the same parent directory.
+                        let same_parent = destination.parent() == transaction_path.parent();
+                        #[cfg(unix)]
+                        if !has_hooks && same_parent && txn_parent_missing && txn_parent_fd.is_none() {
+                            txn_parent_fd = create_and_open_part_dir_fd(&publication_root, transaction_parent)
+                                .ok()
+                                .map(Arc::new);
+                        }
+                        #[cfg(unix)]
+                        let fast_idx_renamed = if !has_hooks
+                            && same_parent
+                            && let (Some(src_p_fd), Some(dst_p_fd), Some(src_name), Some(dst_name)) = (
+                                src_parent_fd.as_deref(),
+                                txn_parent_fd.as_deref(),
+                                source.file_name(),
+                                destination.file_name(),
+                            ) {
+                            #[cfg(test)]
+                            if let Err(err) = os::multipart_source_syscall_failures::check(
+                                os::multipart_source_syscall_failures::Stage::Rename,
+                                &destination,
+                            ) {
+                                return Ok(Err(to_file_error(err).into()));
+                            }
+                            os::record_native_publication(&destination);
+                            match rustix::fs::renameat(src_p_fd, src_name, dst_p_fd, dst_name) {
+                                Ok(()) => true,
+                                Err(err) => return Ok(Err(to_file_error(std::io::Error::from(err)).into())),
+                            }
+                        } else {
+                            false
+                        };
+                        #[cfg(not(unix))]
+                        let fast_idx_renamed = false;
 
-                    let old_data_absent = staging_path.join(PART_TRANSACTION_OLD_DATA_ABSENT);
-                    let old_meta_absent = staging_path.join(PART_TRANSACTION_OLD_META_ABSENT);
-                    let absent_link_source = Some((PART_TRANSACTION_NEW_META, new_meta_path.as_path()));
-                    let had_old_data = snapshot_part_transaction_file(
-                        &dst_file_path,
-                        txn_parent_fd.as_deref(),
-                        &staging_path.join(PART_TRANSACTION_OLD_DATA),
-                        txn_dir_fd.as_deref(),
-                        PART_TRANSACTION_OLD_DATA,
-                        &old_data_absent,
-                        PART_TRANSACTION_OLD_DATA_ABSENT,
-                        absent_link_source,
-                    )?;
-                    let had_old_meta = snapshot_part_transaction_file(
-                        &dst_meta_path,
-                        txn_parent_fd.as_deref(),
-                        &staging_path.join(PART_TRANSACTION_OLD_META),
-                        txn_dir_fd.as_deref(),
-                        PART_TRANSACTION_OLD_META,
-                        &old_meta_absent,
-                        PART_TRANSACTION_OLD_META_ABSENT,
-                        absent_link_source,
-                    )?;
-                    let sync_overwrite_backup = durability.syncs_recovery_protocol_state() && (had_old_data || had_old_meta);
-                    if sync_overwrite_backup {
-                        os::fsync_directory_handle_std(&staging_path, txn_dir_fd.as_deref())?;
+                        if !fast_idx_renamed
+                            && let Err(err) = os::rename_all_with_precondition_and_parent_sync_std(
+                                &source,
+                                &destination,
+                                &dst_volume_dir,
+                                &publication_root,
+                                precondition.as_deref(),
+                                durability.syncs_commit_directories() && !same_parent,
+                            )
+                        {
+                            return Ok(Err(to_file_error(err).into()));
+                        }
+                        created_transaction_parent = same_parent;
                     }
-                    rename_in_same_dir_fd(
-                        txn_parent_fd.as_deref(),
-                        Some(&staging_name),
-                        &staging_path,
-                        transaction_path.file_name().and_then(|n| n.to_str()),
-                        &transaction_path,
-                    )?;
-                    if sync_overwrite_backup {
-                        os::fsync_directory_handle_std(transaction_parent, txn_parent_fd.as_deref())?;
-                    }
-                    Ok((had_old_data, had_old_meta))
-                })();
 
-                let (had_old_data, had_old_meta) = match prepare_result {
-                    Ok(flags) => flags,
-                    Err(err) => {
-                        drop(src_parent_fd);
-                        drop(txn_dir_fd);
-                        drop(txn_parent_fd);
-                        let _ = remove_dir_all_if_exists(&staging_path);
+                    #[cfg(unix)]
+                    if txn_parent_fd.is_none() {
+                        if !has_hooks && txn_parent_missing {
+                            txn_parent_fd = create_and_open_part_dir_fd(&publication_root, transaction_parent)
+                                .ok()
+                                .map(Arc::new);
+                        }
+                        if txn_parent_fd.is_none() {
+                            txn_parent_fd = match open_part_dir_fd(&publication_root, transaction_parent) {
+                                Ok(fd) => Some(Arc::new(fd)),
+                                Err(err) if err.kind() == ErrorKind::NotFound => {
+                                    if let Err(err) = std::fs::create_dir_all(transaction_parent) {
+                                        return Ok(Err(to_file_error(err).into()));
+                                    }
+                                    open_part_dir_fd(&publication_root, transaction_parent).ok().map(Arc::new)
+                                }
+                                Err(_) => {
+                                    if !created_transaction_parent && let Err(err) = std::fs::create_dir_all(transaction_parent) {
+                                        return Ok(Err(to_file_error(err).into()));
+                                    }
+                                    None
+                                }
+                            };
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    if !created_transaction_parent && let Err(err) = std::fs::create_dir_all(transaction_parent) {
                         return Ok(Err(to_file_error(err).into()));
                     }
-                };
-                Ok(Ok((
-                    transaction_path.clone(),
-                    PreparedPartTxnReceipt {
-                        src_volume_dir,
-                        dst_volume_dir,
-                        src_file_path,
-                        dst_file_path,
-                        dst_meta_path,
-                        transaction_path,
-                        meta,
-                        part_info: part,
-                        had_old_data,
-                        had_old_meta,
-                        admission,
-                        upload_lock,
-                        txn_namespace_lock,
-                        src_parent_fd,
-                        txn_dir_fd,
-                        txn_parent_fd,
-                    },
-                )))
+                    let staging_name = format!(".part-txn-{}", Uuid::new_v4());
+                    let staging_path = transaction_parent.join(&staging_name);
+                    let txn_dir_fd = match mkdir_and_open_part_txn_dir(txn_parent_fd.as_deref(), &staging_name, &staging_path) {
+                        Ok(fd) => fd,
+                        Err(err) => return Ok(Err(to_file_error(err).into())),
+                    };
+
+                    let prepare_result = (|| -> std::io::Result<(bool, bool)> {
+                        // Create new.meta first inside the private staging directory (which is
+                        // published atomically by rename_in_same_dir_fd below) so absent old-part
+                        // markers can share its immutable inode via linkat instead of allocating
+                        // a second inode with openat(O_CREAT) + close.
+                        let new_meta_path = staging_path.join(PART_TRANSACTION_NEW_META);
+                        let mut new_meta =
+                            create_new_in_dir_fd(txn_dir_fd.as_deref(), PART_TRANSACTION_NEW_META, &new_meta_path)?;
+                        std::io::Write::write_all(&mut new_meta, &meta)?;
+                        if durability.syncs_metadata_files() {
+                            new_meta.sync_data()?;
+                        }
+                        // Windows rejects renaming a directory while one of its children is
+                        // still open, even when the child handle shares delete access.
+                        drop(new_meta);
+                        let _ = link_in_same_dir_fd(
+                            txn_dir_fd.as_deref(),
+                            PART_TRANSACTION_NEW_META,
+                            &new_meta_path,
+                            PART_TRANSACTION_PUBLISH_META,
+                            &staging_path.join(PART_TRANSACTION_PUBLISH_META),
+                        );
+
+                        let old_data_absent = staging_path.join(PART_TRANSACTION_OLD_DATA_ABSENT);
+                        let old_meta_absent = staging_path.join(PART_TRANSACTION_OLD_META_ABSENT);
+                        let absent_link_source = Some((PART_TRANSACTION_NEW_META, new_meta_path.as_path()));
+                        let had_old_data = snapshot_part_transaction_file(
+                            &dst_file_path,
+                            txn_parent_fd.as_deref(),
+                            &staging_path.join(PART_TRANSACTION_OLD_DATA),
+                            txn_dir_fd.as_deref(),
+                            PART_TRANSACTION_OLD_DATA,
+                            &old_data_absent,
+                            PART_TRANSACTION_OLD_DATA_ABSENT,
+                            absent_link_source,
+                        )?;
+                        let had_old_meta = snapshot_part_transaction_file(
+                            &dst_meta_path,
+                            txn_parent_fd.as_deref(),
+                            &staging_path.join(PART_TRANSACTION_OLD_META),
+                            txn_dir_fd.as_deref(),
+                            PART_TRANSACTION_OLD_META,
+                            &old_meta_absent,
+                            PART_TRANSACTION_OLD_META_ABSENT,
+                            absent_link_source,
+                        )?;
+                        let sync_overwrite_backup = durability.syncs_recovery_protocol_state() && (had_old_data || had_old_meta);
+                        if sync_overwrite_backup {
+                            os::fsync_directory_handle_std(&staging_path, txn_dir_fd.as_deref())?;
+                        }
+                        rename_in_same_dir_fd(
+                            txn_parent_fd.as_deref(),
+                            Some(&staging_name),
+                            &staging_path,
+                            transaction_path.file_name().and_then(|n| n.to_str()),
+                            &transaction_path,
+                        )?;
+                        if sync_overwrite_backup {
+                            os::fsync_directory_handle_std(transaction_parent, txn_parent_fd.as_deref())?;
+                        }
+                        Ok((had_old_data, had_old_meta))
+                    })();
+
+                    let (had_old_data, had_old_meta) = match prepare_result {
+                        Ok(flags) => flags,
+                        Err(err) => {
+                            drop(src_parent_fd);
+                            drop(txn_dir_fd);
+                            drop(txn_parent_fd);
+                            let _ = remove_dir_all_if_exists(&staging_path);
+                            return Ok(Err(to_file_error(err).into()));
+                        }
+                    };
+                    Ok(Ok((
+                        transaction_path.clone(),
+                        PreparedPartTxnReceipt {
+                            src_volume_dir,
+                            dst_volume_dir,
+                            src_file_path,
+                            dst_file_path,
+                            dst_meta_path,
+                            transaction_path,
+                            meta,
+                            part_info: part,
+                            had_old_data,
+                            had_old_meta,
+                            admission,
+                            upload_lock,
+                            txn_namespace_lock,
+                            src_parent_fd,
+                            txn_dir_fd,
+                            txn_parent_fd,
+                        },
+                    )))
+                })();
+                if !matches!(inner_res, Ok(Ok(_)))
+                    && let Some(ref source) = admission_source
+                {
+                    multipart_source_state::invalidate_active_multipart_source_head(source);
+                }
+                inner_res
             },
         )
         .await
-        .map_err(to_file_error)?;
-        match res {
-            Ok((txn_path, entry)) => {
-                put_prepared_part_txn_receipt(&txn_path, entry);
-                Ok(())
-            }
+        {
+            Ok(inner) => inner,
             Err(err) => {
-                if let Some(ref source) = admission_source {
+                if let Some(ref source) = admission_source_for_err {
                     multipart_source_state::invalidate_active_multipart_source_head(source);
                 }
-                Err(err)
+                return Err(to_file_error(err).into());
             }
-        }
+        };
+        let (txn_path, entry) = res?;
+        put_prepared_part_txn_receipt(&txn_path, entry);
+        Ok(())
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -16419,6 +16648,7 @@ impl DiskAPI for LocalDisk {
             }
         };
         let admission_source = admission.as_ref().map(|a| a.source().to_path_buf());
+        let admission_source_for_err = admission_source.clone();
         let durability = effective_durability(volume);
         let sync = durability.syncs_recovery_protocol_state();
         let part_number = current_data_path
@@ -16438,150 +16668,161 @@ impl DiskAPI for LocalDisk {
         };
 
         os::record_native_publication(&current_data_path);
-        let res = os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<Result<bool>> {
-            match check_part_txn_dir_in_parent_fd(
-                txn_parent_fd.as_deref(),
-                transaction_path.file_name().and_then(|n| n.to_str()),
-                &transaction_path,
-            )? {
-                Ok(true) => {}
-                Ok(false) => return Ok(Ok(false)),
-                Err(err) => return Ok(Err(err)),
-            }
-
-            if let Some(admission) = admission {
-                match admission.validate_part_settlement(&transaction_path) {
+        let res = match os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<Result<bool>> {
+            let inner_res: std::io::Result<Result<bool>> = (|| {
+                match check_part_txn_dir_in_parent_fd(
+                    txn_parent_fd.as_deref(),
+                    transaction_path.file_name().and_then(|n| n.to_str()),
+                    &transaction_path,
+                )? {
                     Ok(true) => {}
                     Ok(false) => return Ok(Ok(false)),
-                    Err(err) => return Ok(Err(to_file_error(err).into())),
+                    Err(err) => return Ok(Err(err)),
                 }
-            }
-            if action == PartTransactionAction::Rollback {
-                if let Err(err) = std::fs::write(transaction_path.join(PART_TRANSACTION_ROLLBACK), []) {
-                    return Ok(Err(to_file_error(err).into()));
+
+                if let Some(admission) = admission {
+                    match admission.validate_part_settlement(&transaction_path) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(Ok(false)),
+                        Err(err) => return Ok(Err(to_file_error(err).into())),
+                    }
                 }
-                if durability.syncs_recovery_protocol_state()
-                    && let Err(err) = os::fsync_directory_handle_std(&transaction_path, txn_dir_fd.as_deref())
+                if action == PartTransactionAction::Rollback {
+                    if let Err(err) = std::fs::write(transaction_path.join(PART_TRANSACTION_ROLLBACK), []) {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
+                    if durability.syncs_recovery_protocol_state()
+                        && let Err(err) = os::fsync_directory_handle_std(&transaction_path, txn_dir_fd.as_deref())
+                    {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
+                    if let Err(err) = restore_part_transaction_file(
+                        &current_data_path,
+                        &transaction_path.join(PART_TRANSACTION_OLD_DATA),
+                        &transaction_path.join(PART_TRANSACTION_OLD_DATA_ABSENT),
+                        &transaction_path.join("restore.data"),
+                    ) {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
+                    if let Err(err) = restore_part_transaction_file(
+                        &current_meta_path,
+                        &transaction_path.join(PART_TRANSACTION_OLD_META),
+                        &transaction_path.join(PART_TRANSACTION_OLD_META_ABSENT),
+                        &transaction_path.join("restore.meta"),
+                    ) {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
+                    if durability.syncs_recovery_protocol_state()
+                        && let Some(parent) = current_data_path.parent()
+                        && let Err(err) = os::fsync_directory_handle_std(parent, txn_parent_fd.as_deref())
+                    {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
+                }
+
+                let Some(parent) = transaction_path.parent() else {
+                    return Ok(Err(DiskError::InvalidPath));
+                };
+                // Delete only the generation made obsolete by this settled switch.
+                // Check the published metadata before removing either proof, so a
+                // repeated or interrupted settlement cannot remove a live index.
+                let (retained_name, obsolete_name) = match action {
+                    PartTransactionAction::Commit => (PART_TRANSACTION_NEW_META, PART_TRANSACTION_OLD_META),
+                    PartTransactionAction::Rollback => (PART_TRANSACTION_OLD_META, PART_TRANSACTION_NEW_META),
+                };
+                if !(action == PartTransactionAction::Commit && skip_obsolete_read_on_commit && !cfg!(test))
+                    && let Ok(obsolete) = std::fs::read(transaction_path.join(obsolete_name))
+                    && let Ok(obsolete) = ObjectPartInfo::unmarshal(&obsolete)
+                    && let Some(integrity) = obsolete.integrity
+                    && integrity.validate().is_ok()
+                    && usize::try_from(integrity.number).ok() == Some(obsolete.number)
+                    && current_data_path.file_name().and_then(|name| name.to_str())
+                        == Some(format!("part.{}", obsolete.number).as_str())
+                    && let (Ok(current), Ok(retained)) =
+                        (std::fs::read(&current_meta_path), std::fs::read(transaction_path.join(retained_name)))
+                    && current == retained
+                    && ObjectPartInfo::unmarshal(&retained)
+                        .ok()
+                        .and_then(|part| part.integrity)
+                        .as_ref()
+                        != Some(&integrity)
                 {
-                    return Ok(Err(to_file_error(err).into()));
+                    let obsolete_path = parent.join(integrity.file_name());
+                    match unlink_in_dir_fd(txn_parent_fd.as_deref(), &integrity.file_name(), &obsolete_path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == ErrorKind::NotFound => {}
+                        Err(error) => return Ok(Err(to_file_error(error).into())),
+                    }
                 }
-                if let Err(err) = restore_part_transaction_file(
-                    &current_data_path,
-                    &transaction_path.join(PART_TRANSACTION_OLD_DATA),
-                    &transaction_path.join(PART_TRANSACTION_OLD_DATA_ABSENT),
-                    &transaction_path.join("restore.data"),
-                ) {
-                    return Ok(Err(to_file_error(err).into()));
-                }
-                if let Err(err) = restore_part_transaction_file(
-                    &current_meta_path,
-                    &transaction_path.join(PART_TRANSACTION_OLD_META),
-                    &transaction_path.join(PART_TRANSACTION_OLD_META_ABSENT),
-                    &transaction_path.join("restore.meta"),
+                let cleanup_name = format!(".part-txn-settled-{}", Uuid::new_v4());
+                let cleanup_path = parent.join(&cleanup_name);
+                if let Err(err) = rename_in_same_dir_fd(
+                    txn_parent_fd.as_deref(),
+                    transaction_path.file_name().and_then(|n| n.to_str()),
+                    &transaction_path,
+                    Some(&cleanup_name),
+                    &cleanup_path,
                 ) {
                     return Ok(Err(to_file_error(err).into()));
                 }
                 if durability.syncs_recovery_protocol_state()
-                    && let Some(parent) = current_data_path.parent()
                     && let Err(err) = os::fsync_directory_handle_std(parent, txn_parent_fd.as_deref())
                 {
                     return Ok(Err(to_file_error(err).into()));
                 }
-            }
-
-            let Some(parent) = transaction_path.parent() else {
-                return Ok(Err(DiskError::InvalidPath));
-            };
-            // Delete only the generation made obsolete by this settled switch.
-            // Check the published metadata before removing either proof, so a
-            // repeated or interrupted settlement cannot remove a live index.
-            let (retained_name, obsolete_name) = match action {
-                PartTransactionAction::Commit => (PART_TRANSACTION_NEW_META, PART_TRANSACTION_OLD_META),
-                PartTransactionAction::Rollback => (PART_TRANSACTION_OLD_META, PART_TRANSACTION_NEW_META),
-            };
-            if !(action == PartTransactionAction::Commit && skip_obsolete_read_on_commit && !cfg!(test))
-                && let Ok(obsolete) = std::fs::read(transaction_path.join(obsolete_name))
-                && let Ok(obsolete) = ObjectPartInfo::unmarshal(&obsolete)
-                && let Some(integrity) = obsolete.integrity
-                && integrity.validate().is_ok()
-                && usize::try_from(integrity.number).ok() == Some(obsolete.number)
-                && current_data_path.file_name().and_then(|name| name.to_str())
-                    == Some(format!("part.{}", obsolete.number).as_str())
-                && let (Ok(current), Ok(retained)) =
-                    (std::fs::read(&current_meta_path), std::fs::read(transaction_path.join(retained_name)))
-                && current == retained
-                && ObjectPartInfo::unmarshal(&retained)
-                    .ok()
-                    .and_then(|part| part.integrity)
-                    .as_ref()
-                    != Some(&integrity)
-            {
-                let obsolete_path = parent.join(integrity.file_name());
-                match unlink_in_dir_fd(txn_parent_fd.as_deref(), &integrity.file_name(), &obsolete_path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == ErrorKind::NotFound => {}
-                    Err(error) => return Ok(Err(to_file_error(error).into())),
-                }
-            }
-            let cleanup_name = format!(".part-txn-settled-{}", Uuid::new_v4());
-            let cleanup_path = parent.join(&cleanup_name);
-            if let Err(err) = rename_in_same_dir_fd(
-                txn_parent_fd.as_deref(),
-                transaction_path.file_name().and_then(|n| n.to_str()),
-                &transaction_path,
-                Some(&cleanup_name),
-                &cleanup_path,
-            ) {
-                return Ok(Err(to_file_error(err).into()));
-            }
-            if durability.syncs_recovery_protocol_state()
-                && let Err(err) = os::fsync_directory_handle_std(parent, txn_parent_fd.as_deref())
-            {
-                return Ok(Err(to_file_error(err).into()));
-            }
-            if let Some((had_old_data, had_old_meta)) = cached_old_flags.filter(|_| action == PartTransactionAction::Commit) {
-                let old_data_name = if had_old_data {
-                    PART_TRANSACTION_OLD_DATA
+                if let Some((had_old_data, had_old_meta)) = cached_old_flags.filter(|_| action == PartTransactionAction::Commit) {
+                    let old_data_name = if had_old_data {
+                        PART_TRANSACTION_OLD_DATA
+                    } else {
+                        PART_TRANSACTION_OLD_DATA_ABSENT
+                    };
+                    let old_meta_name = if had_old_meta {
+                        PART_TRANSACTION_OLD_META
+                    } else {
+                        PART_TRANSACTION_OLD_META_ABSENT
+                    };
+                    for name in [PART_TRANSACTION_NEW_META, old_data_name, old_meta_name] {
+                        let _ = unlink_in_dir_fd(txn_dir_fd.as_deref(), name, &cleanup_path.join(name));
+                    }
+                    drop(txn_dir_fd.take());
+                    let rmdir_res = rmdir_in_dir_fd(txn_parent_fd.as_deref(), &cleanup_name, &cleanup_path);
+                    drop(txn_parent_fd.take());
+                    if rmdir_res.is_err()
+                        && let Err(err) = remove_dir_all_if_exists(&cleanup_path)
+                    {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
                 } else {
-                    PART_TRANSACTION_OLD_DATA_ABSENT
-                };
-                let old_meta_name = if had_old_meta {
-                    PART_TRANSACTION_OLD_META
-                } else {
-                    PART_TRANSACTION_OLD_META_ABSENT
-                };
-                for name in [PART_TRANSACTION_NEW_META, old_data_name, old_meta_name] {
-                    let _ = unlink_in_dir_fd(txn_dir_fd.as_deref(), name, &cleanup_path.join(name));
+                    drop(txn_dir_fd.take());
+                    drop(txn_parent_fd.take());
+                    if let Err(err) = remove_dir_all_if_exists(&cleanup_path) {
+                        return Ok(Err(to_file_error(err).into()));
+                    }
                 }
-                drop(txn_dir_fd.take());
-                let rmdir_res = rmdir_in_dir_fd(txn_parent_fd.as_deref(), &cleanup_name, &cleanup_path);
-                drop(txn_parent_fd.take());
-                if rmdir_res.is_err()
-                    && let Err(err) = remove_dir_all_if_exists(&cleanup_path)
-                {
-                    return Ok(Err(to_file_error(err).into()));
-                }
-            } else {
-                drop(txn_dir_fd.take());
-                drop(txn_parent_fd.take());
-                if let Err(err) = remove_dir_all_if_exists(&cleanup_path) {
-                    return Ok(Err(to_file_error(err).into()));
-                }
+                Ok(Ok(true))
+            })();
+            if let Some(ref source) = admission_source {
+                let retired_existing_txn = matches!(inner_res, Ok(Ok(true)));
+                let committed = matches!(inner_res, Ok(Ok(_))) && action == PartTransactionAction::Commit;
+                multipart_source_state::finish_active_multipart_part_transaction(
+                    source,
+                    part_number,
+                    committed,
+                    retired_existing_txn,
+                );
             }
-            Ok(Ok(true))
+            inner_res
         })
         .await
-        .map_err(to_file_error)?;
-
-        if let Some(ref source) = admission_source {
-            let retired_existing_txn = matches!(res, Ok(true));
-            multipart_source_state::finish_active_multipart_part_transaction(
-                source,
-                part_number,
-                res.is_ok() && action == PartTransactionAction::Commit,
-                retired_existing_txn,
-            );
-        }
+        {
+            Ok(inner) => inner,
+            Err(err) => {
+                if let Some(ref source) = admission_source_for_err {
+                    multipart_source_state::invalidate_active_multipart_source_head(source);
+                }
+                return Err(to_file_error(err).into());
+            }
+        };
         res?;
 
         self.io_backend.invalidate_cached_fd(volume, path).await;
@@ -17824,7 +18065,7 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn update_metadata(&self, volume: &str, path: &str, fi: FileInfo, opts: &UpdateMetadataOpts) -> Result<()> {
-        let status_only = super::usage_watch::status_only_metadata_update(&fi, opts);
+        let status_only_candidate = super::usage_watch::status_only_metadata_candidate(&fi, opts);
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), volume, path)?;
         pool_meta_native::reject_raw_path(&self.root, volume, path)?;
         let object_path = self.get_object_path(volume, path)?;
@@ -17844,7 +18085,9 @@ impl DiskAPI for LocalDisk {
                 .await;
         }
         let source_owner = self.multipart_source_owner(volume, path, false, true, None).await?;
-        let source_owner = if status_only {
+        // A status-only candidate takes usage ownership below, once the stored
+        // version shows whether the update changes anything usage observes.
+        let source_owner = if status_only_candidate {
             source_owner
         } else {
             self.usage_watch_binding.owner(volume, source_owner)
@@ -17877,6 +18120,8 @@ impl DiskAPI for LocalDisk {
                 let replace_user_metadata = opts.replace_user_metadata;
                 let has_version_id = fi.version_id.is_some();
                 let publication_root = self.publication_root.clone();
+                let usage_watch_binding = Arc::clone(&self.usage_watch_binding);
+                let usage_bucket = volume.to_string();
                 let lease = os::acquire_namespace_mutation_lease_with_owner(&xl_file_path, namespace_owner).await;
                 return os::run_blocking_namespace_operation_with_sync(
                     lease,
@@ -17892,13 +18137,20 @@ impl DiskAPI for LocalDisk {
                         if !FileMeta::is_xl2_v1_format(&buf) {
                             return Ok(Err(DiskError::FileVersionNotFound));
                         }
-                        let wbuf = match FileMeta::load(&buf).and_then(|mut xl_meta| {
+                        let (wbuf, status_only) = match FileMeta::load(&buf).and_then(|mut xl_meta| {
+                            let stored = status_only_candidate.then(|| xl_meta.clone());
                             xl_meta.update_object_version_with_opts(fi, replace_user_metadata)?;
-                            xl_meta.marshal_msg()
+                            let status_only =
+                                stored.is_some_and(|stored| super::usage_watch::status_only_metadata_change(&stored, &xl_meta));
+                            Ok((xl_meta.marshal_msg()?, status_only))
                         }) {
-                            Ok(wbuf) => wbuf,
+                            Ok(update) => update,
                             Err(err) => return Ok(Err(err.into())),
                         };
+                        // Held until the rename below has finished.
+                        let _usage_owner = (status_only_candidate && !status_only)
+                            .then(|| usage_watch_binding.owner(&usage_bucket, None))
+                            .flatten();
                         if let Some(parent) = tmp_file_path.parent() {
                             std::fs::create_dir_all(parent)?;
                         }
@@ -17936,9 +18188,16 @@ impl DiskAPI for LocalDisk {
             }
 
             let mut xl_meta = FileMeta::load(buf.as_ref())?;
+            let stored = status_only_candidate.then(|| xl_meta.clone());
 
             xl_meta.update_object_version_with_opts(fi, opts.replace_user_metadata)?;
 
+            let namespace_owner = match stored {
+                Some(stored) if !super::usage_watch::status_only_metadata_change(&stored, &xl_meta) => {
+                    self.usage_watch_binding.owner(volume, namespace_owner)
+                }
+                _ => namespace_owner,
+            };
             let wbuf = xl_meta.marshal_msg()?;
 
             return self
@@ -18266,6 +18525,7 @@ impl DiskAPI for LocalDisk {
         // VolumeNotEmpty. Only an explicit force delete removes recursively.
         let usage_owner = self.usage_watch_binding.owner(volume, None);
         let physical_path = p.clone();
+        let root_volume_path = self.root.join(volume);
         let physical_volume = volume.to_owned();
         let backend = Arc::clone(&self.io_backend);
         #[cfg(target_os = "linux")]
@@ -18288,6 +18548,8 @@ impl DiskAPI for LocalDisk {
             if result.is_ok() {
                 backend.invalidate_cached_fds_for_volume(&physical_volume);
                 invalidate_bucket_cache(&physical_path);
+                multipart_source_state::invalidate_active_multipart_sources_under(&physical_path);
+                clear_part_txn_receipts_under(&physical_path, &root_volume_path);
             }
             result
         })
@@ -18307,6 +18569,8 @@ impl DiskAPI for LocalDisk {
         // (rustfs/backlog#1177).
         self.io_backend.invalidate_cached_fds_for_volume(volume);
         invalidate_bucket_cache(&p);
+        multipart_source_state::invalidate_active_multipart_sources_under(&p);
+        clear_part_txn_receipts_under(&p, &self.root.join(volume));
 
         Ok(())
     }
@@ -38738,6 +39002,29 @@ mod test {
         eprintln!("SKIP {name}: io_uring unavailable (restricted environment)");
     }
 
+    /// Waits until native reads have retired and `memory` reports exactly
+    /// `used` bytes, returning whether that happened within the deadline.
+    ///
+    /// The driver thread counts a read out of `in_flight` before it drops the
+    /// completed entry, and that entry's owner still holds the read's memory
+    /// receipt. `in_flight == 0` therefore does not mean the receipt has been
+    /// refunded yet. Callers assert the exact figure afterwards, so a timeout
+    /// reports the retained bytes instead of a bare deadline.
+    #[cfg(target_os = "linux")]
+    async fn uring_memory_settled(
+        backend: &UringBackend,
+        memory: &crate::disk::io_admission::BackgroundMemoryBudget,
+        used: u64,
+    ) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while backend.driver.stats().in_flight != 0 || memory.snapshot().used != used {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn uring_open_job_retains_resources_after_cancellation() {
@@ -39054,22 +39341,23 @@ mod test {
                 } else {
                     8192
                 };
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while backend.driver.stats().in_flight != 0 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("native completion retired");
                 let expected = u64::try_from(expected).expect("test capacity");
+                // Chunked reads: the last chunk's owner may still hold its
+                // receipt on top of the assembled result.
+                let retired = uring_memory_settled(&backend, &memory, expected).await;
                 assert_eq!(memory.snapshot().used, expected, "padding remains in the returned allocation");
+                assert!(retired, "native completion retired");
                 let slice = bytes.slice(3..7);
                 drop(bytes);
                 memory.set_sampled_limit(0, Duration::ZERO);
                 assert_eq!(slice.as_ref(), &content[20..24]);
                 assert_eq!(memory.snapshot().used, expected);
                 drop(slice);
+                // Single-operation reads: the owner shares the returned
+                // allocation's receipt, so it is refunded when both are gone.
+                let retired = uring_memory_settled(&backend, &memory, 0).await;
                 assert_eq!(memory.snapshot().used, 0);
+                assert!(retired, "native owner retired");
 
                 // The descriptor cache still reports the original length, so
                 // this failure reaches the native read and returns short data.
@@ -39172,14 +39460,9 @@ mod test {
             assert_eq!(bytes.as_ref(), &[41; 8192]);
             assert_eq!(backend.driver.stats().submitted, submitted + 2);
             drop(bytes);
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while backend.driver.stats().in_flight != 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("native completion retired");
+            let retired = uring_memory_settled(&backend, &memory, 0).await;
             assert_eq!(memory.snapshot().used, 0);
+            assert!(retired, "native completion retired");
             println!("URING_MEMORY_DENIAL_OK");
         });
     }
@@ -42263,10 +42546,19 @@ mod test {
             "LocalDisk::close must purge cached part transaction receipts"
         );
 
+        let meta2 = Bytes::from(
+            ObjectPartInfo {
+                number: 2,
+                size: payload.len(),
+                ..Default::default()
+            }
+            .marshal_msg()
+            .expect("part 2 metadata"),
+        );
         disk.write_all("tmp", "upload2/part.2", payload)
             .await
             .expect("stage second part");
-        disk.prepare_part_transaction("tmp", "upload2/part.2", "bucket", "object/part.2", meta)
+        disk.prepare_part_transaction("tmp", "upload2/part.2", "bucket", "object/part.2", meta2)
             .await
             .expect("prepare second part transaction");
         let txn2_rel = crate::disk::part_transaction_path("object/part.2");
@@ -42672,6 +42964,47 @@ mod test {
                 .map(|part| (part.number, part.size)),
             Some((1, part_payload.len())),
             "ACTIVE_MULTIPART_SOURCE_HEADS must serve committed part metadata after rename_part + settle_part_transaction"
+        );
+
+        // 3b. Recursive multipart upload cleanup must coalesce trash rename and empty <sha256>
+        //     parent pruning into 1 blocking-queue job, and retry on an already-missing upload
+        //     must still prune an orphaned empty <sha256> parent directory.
+        let sha_parent = "6f897928dfe04a87a269ccd9f5a5897d9cbbdf6b55e4d903ef3cbc1125c0cb8f";
+        let jobs_before_mp_cleanup = disk.blocking_queue.submitted_jobs_for_test();
+        disk.delete(
+            RUSTFS_META_MULTIPART_BUCKET,
+            source_root,
+            DeleteOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("recursive multipart upload cleanup");
+        assert_eq!(
+            disk.blocking_queue.submitted_jobs_for_test() - jobs_before_mp_cleanup,
+            1,
+            "recursive multipart upload cleanup must coalesce trash rename and empty <sha256> rmdir into 1 blocking-queue job"
+        );
+        assert!(
+            !mp_dir.join(sha_parent).exists(),
+            "coalesced multipart upload cleanup must prune the emptied <sha256> parent directory"
+        );
+
+        std::fs::create_dir_all(mp_dir.join(sha_parent)).expect("recreate orphaned empty <sha256> directory");
+        disk.delete(
+            RUSTFS_META_MULTIPART_BUCKET,
+            source_root,
+            DeleteOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("replayed recursive multipart upload cleanup on missing upload");
+        assert!(
+            !mp_dir.join(sha_parent).exists(),
+            "replayed multipart upload cleanup on an already-absent upload must still prune the orphaned empty <sha256> directory"
         );
 
         // 4. Deferred org_volume check in read_version must preserve VolumeNotFound precedence

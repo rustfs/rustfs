@@ -21,7 +21,8 @@ This document describes the design and the invariants of RustFS's S3-over-RDMA d
 |---|---|---|
 | Client last hop, cuObject | `rustfs/src/app/object/cuobject.rs`, `crates/cuobject`, `crates/cuobject-sys` | The `cuobject` feature enables `x-amz-rdma-token` transfers. `rustfs-cuobject` manages registered buffers and transfers. `rustfs-cuobject-sys` builds the C++ bridge and links the NVIDIA server SDK. |
 | Client last hop, NIXL | `crates/nixl/src/lib.rs` (`RdmaToken::from_headers`), `crates/nixl/src/remotes.rs`, `crates/nixl/src/mem.rs` | NIXL/UCX transport selected by the `nixl` feature. The client names a registered `dram` or `vram` buffer; the server WRITEs (GET) or READs (PUT) it. |
-| Shared pipeline | `rustfs/src/app/object/cuobject.rs` | Segment fan-out of large GETs, staging chunks, shard arena, completion handling. The same pipeline serves both transports; only the transfer layer differs. |
+| Passive NIXL client SDK | `crates/nixl/src/client.rs` (`RegisteredClientWindow`, `ClientWindowHttp`) | Optional `client-http` feature on `rustfs-nixl`: exclusively owned passive host windows that sign and verify one-shot S3 RDMA control exchanges and quarantine memory on indeterminate outcomes. |
+| Shared pipeline | `rustfs/src/app/object/cuobject.rs` | Segment fan-out of large plain GETs, staging chunks, shard arena, completion handling. The same pipeline serves both transports; compressed and encrypted objects bypass segmented zero-copy emit and stream sequentially over RDMA. |
 | Device health | `crates/nixl/src/devices.rs` | Startup check that leaves out RDMA devices that are down, slow or flapping. |
 | Internode, NIXL | `crates/ecstore/src/cluster/rpc/nixl_internode.rs`, `rustfs/src/storage/rpc/nixl_read.rs` | `RUSTFS_INTERNODE_DATA_TRANSPORT=nixl`: signed control request over HTTP, data over NIXL, for shard reads and writes. |
 | Transport selection | `crates/ecstore/src/cluster/rpc/internode_data_transport.rs` | `tcp-http`, `tcp` or `nixl`. Internode RDMA runs over NIXL. |
@@ -33,7 +34,7 @@ This document describes the design and the invariants of RustFS's S3-over-RDMA d
 ## Design decisions
 
 - **Signed S3 request, RDMA payload.** The client sends a normal signed S3 request whose body is empty. Three headers name its NIXL agent, its agent metadata and one registered buffer. The reply comes back only after the last transfer completed, so the client may use its buffer as soon as the response arrives. Clients sign with `UNSIGNED-PAYLOAD`, because the payload never crosses HTTP.
-- **NIXL/UCX replaced cuObject as the default.** UCX addresses devices by GID, LID and queue-pair numbers carried in the agent metadata. That works on the GPU-side InfiniBand rails without IPoIB or a subnet manager, and on RoCE without `rdma_cm`. cuObject stays as a compile-time alternative.
+- **NIXL/UCX is the preferred compile-time RDMA backend.** Neither `nixl` nor `cuobject` is enabled in default builds; when both features are compiled together, `nixl` takes precedence. UCX addresses devices by GID, LID and queue-pair numbers carried in the agent metadata, which works on GPU-side InfiniBand rails without IPoIB or a subnet manager and on RoCE without `rdma_cm`. cuObject remains a compile-time alternative for NVIDIA GPUDirect Storage `x-amz-rdma-token` clients.
 - **GPU or host memory.** A `vram:<gpu>:<addr>:<len>` buffer works when the client's NIC can reach GPU memory (GPUDirect over dma-buf with the open NVIDIA driver; `nvidia_peermem` is not needed). The server does not need to know which kind it is writing into.
 - **Ranges are first class.** A ranged GET lands at offset 0 of the named buffer. Clients split large objects into ranged requests spread over servers to raise parallelism.
 - **Internode traffic on the same rails.** With `nixl` internode transport, every shard read and write between servers also moves over NIXL. The control request stays on the internode HTTP connection and binds the transfer with a signed metadata digest (and a one-time nonce for writes), so a replayed request cannot redirect a transfer.
@@ -51,7 +52,7 @@ This document describes the design and the invariants of RustFS's S3-over-RDMA d
 
 ## Clients
 
-Clients live outside this repository. Two LLM-serving clients were built against this path and shaped its requirements:
+`crates/nixl` (`client-http` feature, `RegisteredClientWindow`) provides the passive host-window primitive consumed by external Rust clients such as `rustfs/cli`, quarantining registered pages until process exit whenever a transfer lacks a verified completion receipt or pre-DMA conditional rejection. Higher-level LLM-serving clients live outside this repository and shaped this data path's requirements:
 
 - **Model weight loading into GPU memory.** The loader plans a checkpoint into whole-tensor units, fetches each unit with several ranged NIXL GETs spread over the servers straight into GPU memory, and shares it with the other ranks over NCCL. No checkpoint byte touches disk or host memory, so ranged GETs into `vram` buffers and many concurrent requests per client are the hot path.
 - **KV-cache offload.** A hierarchical-cache backend writes groups of KV pages (tens of MB each) once per prefill and reads them back from any node. It needs cheap existence checks, PUTs that return only after the bytes are durable enough for the bucket's durability setting, and ETags that do not cost an MD5 per object, hence per-bucket XXH3 ETags and relaxed durability.

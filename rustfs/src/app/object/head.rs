@@ -53,7 +53,7 @@ pub(crate) struct ResponseEtag {
 impl ResponseEtag {
     pub(crate) fn to_http_header(&self) -> Result<http::HeaderValue, http::header::InvalidHeaderValue> {
         let prefix = if self.weak { "W/" } else { "" };
-        http::HeaderValue::from_str(&format!("{prefix}\"{}\"", self.opaque))
+        http::HeaderValue::from_bytes(format!("{prefix}\"{}\"", self.opaque).as_bytes())
     }
 
     pub(super) fn from_stored(value: &str) -> Self {
@@ -491,14 +491,15 @@ impl DefaultObjectUsecase {
             bucket,
             key,
             version_id,
-            part_number,
+            part_number: raw_part_number,
             range,
-            ..
-        } = input.clone();
+            sse_customer_key,
+            sse_customer_key_md5,
+        } = input;
         // Validate object key
         validate_object_key(&key, "HEAD")?;
         // Parse part number from Option<i32> to Option<usize> with validation
-        let part_number: Option<usize> = parse_part_number_i32_to_usize(part_number, "HEAD")?;
+        let part_number: Option<usize> = parse_part_number_i32_to_usize(raw_part_number, "HEAD")?;
 
         let rs = range.map(byte_range_to_http_range_spec).transpose()?;
 
@@ -527,7 +528,7 @@ impl DefaultObjectUsecase {
             return result;
         }
 
-        let mut opts: ObjectOptions = get_opts(&bucket, &key, version_id, part_number, req.headers())
+        let mut opts: ObjectOptions = get_opts(&bucket, &key, version_id.clone(), part_number, req.headers())
             .await
             .map_err(ApiError::from)?;
         if is_lockless_cache_bucket(&bucket) {
@@ -563,16 +564,23 @@ impl DefaultObjectUsecase {
                     // locally may still be served by proxying the HEAD to a
                     // replication target (backlog#1675 P1-5).
                     if req.object_tag_conditions().is_none()
-                        && let Some(output) =
-                            Self::proxy_head_object_to_replication_targets(&req, &bucket, &key, &opts, input.part_number).await
+                        && let Some(output) = Box::pin(Self::proxy_head_object_to_replication_targets(
+                            &req,
+                            &bucket,
+                            &key,
+                            &opts,
+                            raw_part_number,
+                        ))
+                        .await
                     {
                         let response = read_answer(&bucket, req.method(), req.headers(), output).await;
                         let result = Ok(response);
-                        complete_read(helper.version_id(input.version_id.clone().unwrap_or_default()), &result);
+                        complete_read(helper.version_id(version_id.unwrap_or_default()), &result);
                         return result;
                     }
                     if let Some(miss) = odm_miss
-                        && let Some(result) = Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss).await
+                        && let Some(result) =
+                            Box::pin(Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss)).await
                     {
                         return Self::finish_on_demand_migration_head(&mut req, &bucket, helper, result).await;
                     }
@@ -596,7 +604,7 @@ impl DefaultObjectUsecase {
                 // A latest delete marker is a local miss the source may still
                 // answer when the bucket policy says so.
                 if let Some(miss) = odm_miss
-                    && let Some(result) = Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss).await
+                    && let Some(result) = Box::pin(Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss)).await
                 {
                     return Self::finish_on_demand_migration_head(&mut req, &bucket, helper, result).await;
                 }
@@ -622,10 +630,14 @@ impl DefaultObjectUsecase {
 
             // Validate SSE-C: if the object was encrypted with a customer-provided key,
             // the caller must supply the matching key even for HEAD requests (per S3 spec).
-            validate_ssec_for_read(&info.user_defined, input.sse_customer_key.as_ref(), input.sse_customer_key_md5.as_ref())?;
+            validate_ssec_for_read(&info.user_defined, sse_customer_key.as_ref(), sse_customer_key_md5.as_ref())?;
         }
 
-        let conditions = check_preconditions(req.headers(), &info);
+        // The ETag this response carries is the one the conditions are compared
+        // with: it is the only one a client has seen for this object.
+        let response_etag =
+            crate::storage::sse::read_response_etag(&bucket, &key, &info.user_defined, info.etag.as_deref()).await;
+        let conditions = check_preconditions_with_etag(req.headers(), &info, response_etag.as_deref());
         if conditions.is_err() && !replication_check {
             let principal = SseKmsPrincipal::from_request(&req);
             crate::storage::sse::validate_conditional_read(&bucket, &key, &info.user_defined, req.headers(), principal.as_ref())
@@ -646,15 +658,14 @@ impl DefaultObjectUsecase {
             ApiError::from(e)
         })?;
 
-        let metadata_map = info.user_defined.clone();
-        let sse_customer_algorithm = metadata_map.get("x-amz-server-side-encryption-customer-algorithm").cloned();
-        let server_side_encryption = metadata_map
-            .get("x-amz-server-side-encryption")
-            .filter(|_| sse_customer_algorithm.is_none())
-            .map(|v| gateway_dto::ServerSideEncryption::custom(v.clone()));
-        let sse_customer_key_md5 = metadata_map.get("x-amz-server-side-encryption-customer-key-md5").cloned();
-        let sse_kms_key_id = metadata_map.get("x-amz-server-side-encryption-aws-kms-key-id").cloned();
-        let storage_class = response_storage_class_name(&info, &metadata_map);
+        let metadata_map = &info.user_defined;
+        let HeadSseResponseFields {
+            server_side_encryption,
+            sse_customer_algorithm,
+            sse_customer_key_md5,
+            sse_kms_key_id,
+        } = head_sse_response_fields(metadata_map, sse_customer_key_md5.as_ref());
+        let storage_class = response_storage_class_name(&info, metadata_map);
         // checksum: classify once; additional algorithms (XXHash3/64/128, SHA-512, MD5)
         // land in `extra` and are emitted as raw headers below (s3s has no typed field).
         let ResponseChecksums {
@@ -707,10 +718,7 @@ impl DefaultObjectUsecase {
             website_redirect_location,
             expires: expires.map(Into::into),
             last_modified,
-            metadata: filter_object_metadata(&metadata_map)
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
+            metadata: filter_object_metadata(metadata_map).unwrap_or_default().into_iter().collect(),
             version_id: s3_response_version_id(info.version_id),
             server_side_encryption,
             sse_customer_algorithm,
@@ -732,14 +740,14 @@ impl DefaultObjectUsecase {
         };
         let output = HeadObjectOutputFacts {
             dto,
-            etag: info.etag.as_deref().map(ResponseEtag::from_stored),
+            etag: response_etag.as_deref().map(ResponseEtag::from_stored),
         };
 
-        let version_id = input.version_id.clone().unwrap_or_default();
+        let has_version_id = version_id.is_some();
         if let Some(event_info) = event_info {
             helper = helper.object(event_info);
         }
-        helper = helper.version_id(version_id);
+        helper = helper.version_id(version_id.unwrap_or_default());
 
         // NOTE ON CORS:
         // Bucket-level CORS headers are intentionally applied only for object retrieval
@@ -760,7 +768,7 @@ impl DefaultObjectUsecase {
 
         // Add x-amz-tagging-count header if object has tags
         // Per S3 API spec, this header should be present in HEAD object response when tags exist
-        let tagging_action = if input.version_id.is_some() {
+        let tagging_action = if has_version_id {
             S3Action::GetObjectVersionTaggingAction
         } else {
             S3Action::GetObjectTaggingAction
@@ -849,7 +857,7 @@ impl DefaultObjectUsecase {
             response.headers.insert(header_name, header_value);
         }
         if info.replication_status != ReplicationStatusType::Empty
-            && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_BUCKET_REPLICATION_STATUS.to_ascii_lowercase().as_bytes())
+            && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_BUCKET_REPLICATION_STATUS.as_bytes())
             && let Ok(header_value) = HeaderValue::from_str(info.replication_status.as_str())
         {
             response.headers.insert(header_name, header_value);
@@ -859,6 +867,48 @@ impl DefaultObjectUsecase {
         complete_read(helper, &result);
 
         result
+    }
+}
+
+/// The SSE fields of a HeadObject answer.
+struct HeadSseResponseFields {
+    server_side_encryption: Option<gateway_dto::ServerSideEncryption>,
+    sse_customer_algorithm: Option<String>,
+    sse_customer_key_md5: Option<String>,
+    sse_kms_key_id: Option<String>,
+}
+
+/// Derive the SSE fields of a HeadObject answer from stored metadata.
+///
+/// RustFS persists the public SSE headers with the object and they are answered
+/// as stored. An object that persisted none of them — MinIO synthesizes them
+/// onto each response instead — is classified from its sealed-key slot, with
+/// the request's customer-key MD5 echoed for SSE-C because none is stored.
+fn head_sse_response_fields(
+    metadata: &HashMap<String, String>,
+    request_sse_customer_key_md5: Option<&String>,
+) -> HeadSseResponseFields {
+    if let Some(headers) = crate::storage::sse::classify_unrecorded_sse_response(metadata, request_sse_customer_key_md5) {
+        return HeadSseResponseFields {
+            server_side_encryption: headers
+                .sse_customer_algorithm
+                .is_none()
+                .then(|| gateway_dto::ServerSideEncryption::custom(headers.server_side_encryption)),
+            sse_customer_algorithm: headers.sse_customer_algorithm,
+            sse_customer_key_md5: headers.sse_customer_key_md5,
+            sse_kms_key_id: headers.ssekms_key_id,
+        };
+    }
+
+    let sse_customer_algorithm = metadata.get("x-amz-server-side-encryption-customer-algorithm").cloned();
+    HeadSseResponseFields {
+        server_side_encryption: metadata
+            .get("x-amz-server-side-encryption")
+            .filter(|_| sse_customer_algorithm.is_none())
+            .map(|v| gateway_dto::ServerSideEncryption::custom(v.clone())),
+        sse_customer_algorithm,
+        sse_customer_key_md5: metadata.get("x-amz-server-side-encryption-customer-key-md5").cloned(),
+        sse_kms_key_id: metadata.get("x-amz-server-side-encryption-aws-kms-key-id").cloned(),
     }
 }
 
@@ -914,6 +964,110 @@ mod tests {
 
     fn head_count(state: &BucketOdmState, outcome: OdmOutcome) -> u64 {
         state.stats().snapshot(state.breaker().state()).requests_total["head"][outcome.as_str()]
+    }
+
+    type SseFields<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>, Option<&'a str>);
+
+    /// `(scheme, customer algorithm, customer key MD5, KMS key id)` of a HEAD answer.
+    fn sse_fields(fields: &HeadSseResponseFields) -> SseFields<'_> {
+        (
+            fields.server_side_encryption.as_ref().map(|scheme| scheme.as_str()),
+            fields.sse_customer_algorithm.as_deref(),
+            fields.sse_customer_key_md5.as_deref(),
+            fields.sse_kms_key_id.as_deref(),
+        )
+    }
+
+    fn stored_metadata(entries: &[(&str, &str)]) -> HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn head_answers_the_public_sse_headers_an_object_stores() {
+        let request_md5 = "request-key-md5".to_owned();
+
+        let fields = head_sse_response_fields(&stored_metadata(&[("content-type", "text/plain")]), None);
+        assert_eq!(sse_fields(&fields), (None, None, None, None));
+
+        let sse_s3 = stored_metadata(&[("x-amz-server-side-encryption", "AES256")]);
+        assert_eq!(sse_fields(&head_sse_response_fields(&sse_s3, None)), (Some("AES256"), None, None, None));
+
+        let sse_kms = stored_metadata(&[
+            ("x-amz-server-side-encryption", "aws:kms"),
+            ("x-amz-server-side-encryption-aws-kms-key-id", "finance-key"),
+        ]);
+        assert_eq!(
+            sse_fields(&head_sse_response_fields(&sse_kms, None)),
+            (Some("aws:kms"), None, None, Some("finance-key")),
+            "a recorded key id is answered as recorded"
+        );
+
+        let sse_c = stored_metadata(&[
+            ("x-amz-server-side-encryption", "AES256"),
+            ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+            ("x-amz-server-side-encryption-customer-key-md5", "stored-key-md5"),
+        ]);
+        assert_eq!(
+            sse_fields(&head_sse_response_fields(&sse_c, Some(&request_md5))),
+            (None, Some("AES256"), Some("stored-key-md5"), None),
+            "SSE-C names no managed scheme and answers the stored key MD5"
+        );
+    }
+
+    /// MinIO stores only its sealed-key slots and synthesizes the public headers
+    /// per response; HEAD must report what GET already reports for such objects.
+    #[cfg(feature = "m-compatible")]
+    #[test]
+    fn head_synthesizes_the_sse_headers_minio_never_stored() {
+        use rustfs_utils::http::{
+            MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER,
+            MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER,
+        };
+        let request_md5 = "request-key-md5".to_owned();
+
+        let sse_s3 = stored_metadata(&[
+            (MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER, "sealed"),
+            (MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER, "compat-key"),
+        ]);
+        assert_eq!(sse_fields(&head_sse_response_fields(&sse_s3, None)), (Some("AES256"), None, None, None));
+
+        let sse_kms = stored_metadata(&[
+            (MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER, "sealed"),
+            (MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER, "compat-key"),
+        ]);
+        assert_eq!(
+            sse_fields(&head_sse_response_fields(&sse_kms, None)),
+            (Some("aws:kms"), None, None, Some("arn:aws:kms:compat-key")),
+            "the key id in the form MinIO answered with"
+        );
+
+        let sse_c = stored_metadata(&[(MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER, "sealed")]);
+        assert_eq!(
+            sse_fields(&head_sse_response_fields(&sse_c, Some(&request_md5))),
+            (None, Some("AES256"), Some("request-key-md5"), None),
+            "MinIO stores no customer-key MD5, so the validated request value is echoed"
+        );
+    }
+
+    /// A build that cannot read MinIO's sealed layout does not claim a scheme for it.
+    #[cfg(not(feature = "m-compatible"))]
+    #[test]
+    fn head_reports_no_sse_headers_for_a_minio_sealed_object_without_the_minio_read_path() {
+        use rustfs_utils::http::{
+            MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER,
+            MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER,
+        };
+
+        for slot in [
+            MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER,
+            MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER,
+        ] {
+            let metadata = stored_metadata(&[(slot, "sealed"), (MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER, "compat-key")]);
+            assert_eq!(sse_fields(&head_sse_response_fields(&metadata, None)), (None, None, None, None), "{slot}");
+        }
     }
 
     fn assert_no_head_traffic(state: &BucketOdmState) {

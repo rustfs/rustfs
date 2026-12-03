@@ -36,9 +36,10 @@ pub mod devices;
 mod mem;
 mod remotes;
 
+pub use remotes::PeerRole;
+
 use mem::HostBuffer;
 use std::collections::VecDeque;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -118,6 +119,8 @@ impl ClientMemory {
 #[derive(Debug, Clone)]
 pub struct RdmaToken {
     raw: String,
+    role: PeerRole,
+    expected_metadata_sha256: Option<[u8; 32]>,
     /// The client's agent name.
     pub agent: String,
     /// The client's agent metadata when the request carried it.
@@ -184,6 +187,8 @@ impl RdmaToken {
         }
         Ok(Self {
             raw: format!("{agent}:{}", buffer.trim()),
+            role: PeerRole::S3Client,
+            expected_metadata_sha256: None,
             agent: agent.to_owned(),
             metadata,
             memory,
@@ -191,6 +196,32 @@ impl RdmaToken {
             remote_addr,
             buffer_len,
         })
+    }
+
+    /// Builds an internode peer token bound to a caller-verified SHA-256 metadata digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixlError::Token`] when `metadata_base64` is empty, invalid
+    /// base64, or when the agent or buffer descriptor is malformed.
+    pub fn for_internode(
+        agent: &str,
+        metadata_base64: &str,
+        verified_metadata_sha256: [u8; 32],
+        buffer: &str,
+    ) -> Result<Self, NixlError> {
+        let mut token = Self::from_headers(agent, Some(metadata_base64), buffer)?;
+        if token.metadata.is_none() {
+            return Err(NixlError::Token(format!("agent {agent:?} needs {NIXL_METADATA_HEADER}")));
+        }
+        token.role = PeerRole::Internode;
+        token.expected_metadata_sha256 = Some(verified_metadata_sha256);
+        Ok(token)
+    }
+
+    /// Trust domain of this token (`S3Client` or `Internode`).
+    pub fn role(&self) -> PeerRole {
+        self.role
     }
 
     /// Agent name and buffer, for logs.
@@ -286,7 +317,11 @@ pub struct ArenaRanges {
 
 impl ArenaRanges {
     pub fn total_len(&self) -> usize {
-        self.ranges.iter().map(|(_, len)| *len).sum()
+        self.ranges.iter().fold(0usize, |total, (_, len)| total.saturating_add(*len))
+    }
+
+    pub fn checked_total_len(&self) -> Option<usize> {
+        self.ranges.iter().try_fold(0usize, |total, (_, len)| total.checked_add(*len))
     }
 }
 
@@ -513,12 +548,6 @@ impl std::fmt::Debug for NixlServer {
             .field("chunk_bytes", &self.staging.chunk_bytes)
             .finish()
     }
-}
-
-fn metadata_hash(metadata: &[u8]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    metadata.hash(&mut hasher);
-    hasher.finish()
 }
 
 impl NixlServer {
@@ -819,13 +848,18 @@ impl NixlServer {
         if source.ranges.len() > MAX_SG_RANGES {
             return Err(NixlError::Token("too many scatter-gather ranges".to_owned()));
         }
-        let total = source.total_len();
+        let total = source
+            .checked_total_len()
+            .ok_or_else(|| NixlError::Token("scatter-gather length overflow".to_owned()))?;
         if total == 0 {
             return Ok((0, keep));
         }
         let remote_base = Self::client_window(token, remote_offset, total as u64)?;
         let remote_base =
             usize::try_from(remote_base).map_err(|_| NixlError::Token("remote address exceeds the platform".to_owned()))?;
+        remote_base
+            .checked_add(total)
+            .ok_or_else(|| NixlError::Token("remote address exceeds the platform".to_owned()))?;
         let arena_base = source.arena.buffer.addr();
         for (local_offset, len) in &source.ranges {
             if local_offset.checked_add(*len).is_none_or(|end| end > source.arena.len) {
@@ -903,7 +937,13 @@ impl Engine {
     }
 
     fn admit(&self, mut job: Job, pending: &mut Vec<Pending>, remotes: &mut remotes::RemoteCache) {
-        let lease = match remotes.acquire(&self.agent, &job.token.agent, job.token.metadata.as_deref()) {
+        let lease = match remotes.acquire(
+            &self.agent,
+            job.token.role,
+            &job.token.agent,
+            job.token.metadata.as_deref(),
+            job.token.expected_metadata_sha256,
+        ) {
             Ok(lease) => lease,
             Err(error) => {
                 job.completion.fail(error);
@@ -1084,6 +1124,7 @@ mod tests {
     #[test]
     fn client_window_checks_the_buffer_bounds() {
         let token = RdmaToken::from_headers("a", None, "dram:0:1000:100").expect("token");
+        assert_eq!(token.role(), PeerRole::S3Client);
         assert_eq!(NixlServer::client_window(&token, 40, 60).expect("fits"), 1040);
         assert!(matches!(
             NixlServer::client_window(&token, 50, 60),
@@ -1092,5 +1133,21 @@ mod tests {
                 needed: 110
             })
         ));
+    }
+
+    #[test]
+    fn internode_token_requires_metadata_and_binds_signed_digest() {
+        let raw_md = b"rustfs-peer-1:ib0";
+        let encoded_md = base64_simd::STANDARD.encode_to_string(raw_md);
+        let digest = [0x5a; 32];
+
+        let token =
+            RdmaToken::for_internode("rustfs-peer-1", &encoded_md, digest, "dram:0:0x1000:4096").expect("valid internode token");
+        assert_eq!(token.role(), PeerRole::Internode);
+        assert_eq!(token.expected_metadata_sha256, Some(digest));
+        assert_eq!(token.metadata.as_deref(), Some(&raw_md[..]));
+
+        assert!(RdmaToken::for_internode("rustfs-peer-1", "", digest, "dram:0:0x1000:4096").is_err());
+        assert!(RdmaToken::for_internode("rustfs-peer-1", "   ", digest, "dram:0:0x1000:4096").is_err());
     }
 }

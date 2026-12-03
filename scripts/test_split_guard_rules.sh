@@ -313,7 +313,7 @@ PY
 checked=$((checked + 1))
 if (cd "$FX" && ./scripts/check_logging_guardrails.sh) >"$LOG_OUT" 2>&1; then
   fail "logging guardrails passed after the native GET hot span lost TRACE"
-elif ! grep -qF "execute_get_object_fields must remain TRACE-only" "$LOG_OUT"; then
+elif ! grep -qF "execute_get_object must remain TRACE-only" "$LOG_OUT"; then
   fail "native GET logging guardrails failed for another reason: $(tail -3 "$LOG_OUT")"
 fi
 mv "$FX/.get-source.saved" "$FX/$GET_SOURCE"

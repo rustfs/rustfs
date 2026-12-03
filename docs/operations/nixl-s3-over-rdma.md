@@ -19,17 +19,15 @@ also enabled.
 
 ## Build
 
-- Cargo feature `nixl` on the `rustfs` crate (`--features rdma,nixl`); the
-  `rustfs-nixl` crate depends on the `nixl-sys` binding from the NIXL
-  repository at tag `v1.5.2`.
-- `NIXL_PREFIX` points at a prefix with `include/` (the NIXL C++ headers of
-  that tag) and `lib/` holding `libnixl.so`, `libnixl_build.so`,
-  `libnixl_common.so`, `libserdes.so`, `libstream.so` and
-  `lib/plugins/libplugin_UCX.so`. The `nixl-cu13` wheel ships the libraries
-  (under `site-packages/.nixl_cu13.mesonpy.libs/`); the headers come from the
-  repository. `bindgen` needs `libclang` at build time.
-- At run time the server needs `LD_LIBRARY_PATH` on that `lib/` and
-  `NIXL_PLUGIN_DIR` on `lib/plugins`.
+- Enable the Linux `nixl` Cargo feature on the `rustfs` crate (`cargo build --release -p rustfs --features nixl`). Neither `nixl` nor `cuobject` is enabled in default builds; if both features are passed together, `nixl` takes precedence.
+- `rustfs-nixl` compiles against the workspace `nixl-sys` binding (NIXL `1.5.2` C++ API). Set `NIXL_PREFIX` to an installation prefix containing `include/` and `lib/` (`libnixl.so`, `libnixl_build.so`, `libnixl_common.so`, `libserdes.so`, `libstream.so`, and `lib/plugins/libplugin_UCX.so`, or the multiarch `lib/<triplet>/` layout on Debian/Ubuntu). `bindgen` requires `g++` (C++20) and `libclang` at build time.
+- Set `NIXL_NO_STUBS_FALLBACK=1` for production builds so missing NIXL headers or libraries fail compilation instead of falling back to `nixl-sys`'s `dlopen` stub.
+- At run time, include the NIXL library directory on `LD_LIBRARY_PATH`, point `NIXL_PLUGIN_DIR` at the `plugins` directory containing `libplugin_UCX.so`, and raise the locked-memory limit (`ulimit -l unlimited` or systemd `LimitMEMLOCK=infinity`) so UCX can pin `RUSTFS_NIXL_POOL_BYTES` and `RUSTFS_CUOBJECT_SHARD_ARENA_BYTES`.
+
+```bash
+NIXL_PREFIX=/opt/nvidia/nvda_nixl NIXL_NO_STUBS_FALLBACK=1 \
+  cargo build --release -p rustfs --features nixl
+```
 
 ## Settings
 
@@ -37,7 +35,7 @@ also enabled.
 |---|---|---|
 | `RUSTFS_NIXL_ENABLE` | `false` | Serve requests that carry the NIXL headers over NIXL. |
 | `RUSTFS_NIXL_AGENT_NAME` | `rustfs-<first local endpoint host>` | This node's agent name; must be unique in the cluster. |
-| `RUSTFS_NIXL_UCX_DEVICES` | all devices | Comma-separated UCX device names (`mlx5_9,mlx5_10`; NIXL adds the port); pin the agent to the rails that reach the clients. With `UCX_MAX_RMA_RAILS=2` in the server's environment, UCX stripes every write across two of these ports and the client must have registered its buffer on both of them, or the transfer fails and the GET is declined. |
+| `RUSTFS_NIXL_UCX_DEVICES` | all devices | Comma-separated UCX device names (`mlx5_9,mlx5_10`; NIXL adds the port); pin the agent to the rails that reach the clients. With `UCX_MAX_RMA_RAILS=2` in the server's environment, UCX stripes every write across two of these ports and the client must have registered its buffer on both of them, or the native transfer fails (`InternalError`). |
 | `RUSTFS_NIXL_NUM_WORKERS` | `1` | UCX progress workers of the agent. |
 | `RUSTFS_NIXL_CHUNK_BYTES` | `16 MiB` | Staging chunk, one transfer descriptor at most. |
 | `RUSTFS_NIXL_POOL_BYTES` | `1 GiB` | Registered staging memory. |
@@ -46,14 +44,21 @@ also enabled.
 | `RUSTFS_NIXL_DEVICE_CHECK` | `true` | Check the devices at startup and leave out unhealthy ones (see below). |
 | `RUSTFS_NIXL_DEVICE_MAX_LINK_DROPS` | `16` | Leave out a device whose link dropped this many times more since boot than the quietest device of its link layer; `0` skips this test. |
 | `RUSTFS_NIXL_DEVICE_FLAP_WINDOW_MS` | `3000` | How long the startup check watches the link counters; `0` skips the watch. |
-| `RUSTFS_INTERNODE_DATA_TRANSPORT` | `tcp-http` | `nixl` moves internode shard reads over NIXL too (see below). |
+| `RUSTFS_INTERNODE_DATA_TRANSPORT` | `tcp-http` | `nixl` moves internode shard reads and writes over NIXL (requires the node's NIXL agent; see below). |
 | `RUSTFS_NIXL_INTERNODE_DEPTH` | `4` | Internode chunk requests in flight per remote shard stream. |
-| `RUSTFS_CUOBJECT_PUT_READ_AHEAD` | `4` | Staging chunks read from the client's buffer ahead of the PUT body's consumer; each holds one chunk of the pool. |
 
-The pipeline settings `RUSTFS_CUOBJECT_GET_FANOUT`,
-`RUSTFS_CUOBJECT_GET_FANOUT_MIN_BYTES`, `RUSTFS_CUOBJECT_GET_FANOUT_BUDGET`,
-`RUSTFS_CUOBJECT_INFLIGHT_WRITES` and `RUSTFS_CUOBJECT_SHARD_ARENA_BYTES`
-apply unchanged.
+### Shared pipeline settings
+
+These variables govern the S3-over-RDMA object pipeline for both `nixl` and `cuobject`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RUSTFS_CUOBJECT_INFLIGHT_WRITES` | `3` | Staging chunks kept in flight per GET so decoding overlaps RDMA writes. |
+| `RUSTFS_CUOBJECT_PUT_READ_AHEAD` | `4` | Staging chunks read from the client's buffer ahead of the PUT or UploadPart consumer; each holds one chunk of the pool. |
+| `RUSTFS_CUOBJECT_GET_FANOUT` | `8` | Concurrent erasure-block-aligned segments one plain GET can split into on the server (`1` disables fan-out). Compressed and encrypted objects bypass the segmented sink and stream sequentially over RDMA. |
+| `RUSTFS_CUOBJECT_GET_FANOUT_MIN_BYTES` | `192 MiB` | Smallest segment size (in bytes, rounded up to whole erasure blocks) eligible for its own segment producer. |
+| `RUSTFS_CUOBJECT_GET_FANOUT_BUDGET` | `16` | Total extra segment producers shared fairly across concurrent RDMA GETs on the node (`budget / active_gets`, clamped to `1..=fanout`). |
+| `RUSTFS_CUOBJECT_SHARD_ARENA_BYTES` | `0` | Registered host memory (in bytes, `0` disables; otherwise at least `RUSTFS_ERASURE_SHARD_BYTES`, default `4 MiB`) that the erasure decoder reads shards into so plain data shards are RDMA-written in place without a staging copy. |
 
 ### Large-object PUT tuning
 
@@ -63,7 +68,7 @@ Several settings outside the NIXL variables decide PUT throughput on large hosts
 - `MIMALLOC_ALLOW_THP=0`: with transparent huge pages in `madvise` mode, the allocator's huge-page requests for the per-stripe buffers send the kernel into direct compaction, which took about a third of the CPU during PUTs.
 - `MIMALLOC_PURGE_DELAY=-1`: the allocator keeps freed memory for reuse instead of returning it to the kernel. Every PUT allocates and frees tens of megabytes of stripe and staging buffers, and returning them made the kernel fault in and zero fresh pages, shoot down TLBs and compact memory under its zone lock. Keeping them raised a 4-client PUT of 57 MB objects from about 14 to about 18 GB/s on two servers. The process's resident memory then stays at its peak.
 - `RUSTFS_OBJECT_DATA_CACHE_FILL_ON_PUT=false` for write-heavy buckets such as an LLM KV cache: fill-on-put copies every PUT body that fits the cache entry limit into the object data cache, which cost about 30-40 ms per 57 MB object. Without it, an RDMA PutObject body also stays in the staging chunks it was read into (no copy).
-- `RUSTFS_OBJECT_ETAG_MD5_OFFLOAD_MIN_BYTES` (default 8 MiB, `0` turns it off): bodies at least this large compute their ETag MD5 on a blocking-pool thread while the body streams into the erasure encoder, instead of inline before it. The ETag and the Content-MD5 check are unchanged; the PUT fails before commit on a mismatch.
+- `RUSTFS_OBJECT_ETAG_MD5_OFFLOAD_MIN_BYTES` (default `0`, disabled; set `8388608` for an 8 MiB threshold): when non-zero, bodies at least this large compute their ETag MD5 on a blocking-pool thread while the body streams into the erasure encoder, instead of inline on the request worker. Each offloaded upload holds one blocking-pool thread until its body finishes, so size the threshold against concurrent upload admission. The ETag and Content-MD5 check are unchanged; the PUT fails before commit on a mismatch.
 - `RUSTFS_OBJECT_DIRECT_IO_WRITE_ENABLE=true`: shard files are written with O_DIRECT instead of through the page cache, which otherwise costs a copy into freshly allocated, zeroed cache pages, zone-lock contention and compaction on every write. With four PUT clients on two servers (57 MB objects) it more than doubled the aggregate (7 to 16-21 GB/s) while reads of the just-written objects, now served by the drives, stayed within about 10%. The NIXL internode shard writes finish every file with a writer shutdown, which the direct writer needs to write its trailing sub-alignment bytes.
 - A per-bucket XXH3 ETag for buckets whose clients never treat the ETag as an MD5, such as an LLM KV cache: objects written to the bucket without Content-MD5 get an XXH3-128 ETag in the same 32-hex-digit form, an order of magnitude cheaper to compute. It halved the single-stream PUT of 57 MB objects (105 to 55 ms) but did not raise the saturated aggregate. Other buckets keep MD5 ETags, so ordinary S3 clients (rclone checksums, SDKs that verify an upload against the returned ETag) are unaffected. See "Per-bucket ETag algorithm" below.
 
@@ -97,13 +102,14 @@ Request headers (GET, PUT, UploadPart):
 |---|---|
 | `x-rustfs-nixl-agent` | The client's agent name (printable ASCII, up to 128 bytes). |
 | `x-rustfs-nixl-metadata` | The client's agent metadata (`get_local_md`), base64. Send on each request for reliable reuse across nodes and cache eviction. The server can accept an omitted value while the registration is cached. In-flight requests pin the registration, including timed-out transfers until native completion. The five-minute idle period starts when the last native request finishes. The server checks once a minute and may reclaim idle registrations sooner under cache pressure. |
-| `x-rustfs-nixl-buffer` | `<dram|vram>:<device>:<address>:<length>`: the registered buffer the object (or the requested range) lands in from offset 0, or is read from for a PUT. Address and length are decimal or `0x` hex. |
+| `x-rustfs-nixl-buffer` | `<dram|vram>:<device>:<address>:<length>` (case-insensitive; `host` and `gpu` are accepted aliases): the registered buffer the object (or requested range) lands in from offset 0, or is read from for a PUT or UploadPart. Address and positive length are decimal or `0x` hex. |
 
-Reply headers: `x-amz-rdma-reply` (`200`, `206` for a range, `501` when the
-transfer could not run), `x-amz-rdma-bytes-transferred`. The HTTP body is
-empty; the reply is sent after the last transfer completed, so the client may
-read its buffer as soon as the response arrives. The server never needs the
-client to load the server's metadata.
+Reply headers on a completed RDMA transfer: `x-amz-rdma-reply` (`200` for a full object or upload, `206` for a ranged GET) and `x-amz-rdma-bytes-transferred` (omitted on a 0-byte GET). The HTTP response body is empty (`Content-Length: 0`) and is sent only after the last native transfer completed, so the client may read or reuse its buffer as soon as the response arrives. The server never needs the client to load the server's metadata.
+
+Zero-length and fallback rules:
+- Zero-length buffer descriptors (`length = 0`) are rejected as malformed. To issue an RDMA GET of a 0-byte object, advertise at least a 1-byte registered window; the response carries `x-amz-rdma-reply` with `Content-Length: 0` and omits `x-amz-rdma-bytes-transferred`. Upload 0-byte objects with a normal HTTP PUT without RDMA headers.
+- When the service is disabled or a request carries malformed RDMA headers, `x-amz-rdma-reply` is omitted: a GET falls back to streaming the normal HTTP body, while an empty-body `PutObject` or `UploadPart` is processed as an ordinary 0-byte HTTP write. Clients that probe unknown endpoints or must avoid overwriting an existing key with 0 bytes on a declined request should stage writes through multipart `UploadPart` and call `CompleteMultipartUpload` only after verifying `x-amz-rdma-reply: 200` and `x-amz-rdma-bytes-transferred` on every part (the strategy used by `rc --data-transport auto|rdma`).
+- A GET whose resolved object or range length exceeds the advertised buffer length fails with `InvalidRange` (HTTP 416); native transfer failures surface as `InternalError` (HTTP 500).
 
 ## Device health check
 
@@ -203,9 +209,8 @@ across them; GPU clients register only their GPU's rail.
   reports its transfer complete, and the target verifies every word against
   its offset.
 
-## Validation
+## Validation and observability
 
-Check a transport change with a client that fetches an object into a
-zero-filled GPU or host buffer through this contract and compares it with a
-plain HTTP GET of the same object. Verify with a single round: later rounds
-rewrite the same bytes and mask a transfer that completed early.
+- Check a transport change with a client that fetches an object into a zero-filled GPU (`vram`) or host (`dram`) buffer through this contract and compares it byte-for-byte with a plain HTTP GET of the same object. Verify with a single round: repeated rounds into the same buffer can mask a transfer that completed early. For GPU buffers, GPUDirect RDMA works over kernel `dma-buf` with the open NVIDIA kernel modules (or `nvidia_peermem` on proprietary drivers) without requiring GPUs on the RustFS storage nodes.
+- From the companion `rustfs/cli` repository (`./scripts/build-rdma.sh --release`), validate end-to-end uploads, downloads, and `auto` fallback with `rc --data-transport rdma --rdma-backend nixl cp <src> <alias>/<bucket>/<key>` (or set `UCX_TLS=tcp,self` with `RUSTFS_NIXL_DEVICE_CHECK=false` for software loopback checks without RDMA hardware).
+- Structured log events report lifecycle and refusals under `cuobject_service_state` (`started`, `skipped`, `device_check`), `cuobject_get_rejected` (`token_malformed`), and `nixl_internode_read` (`refused`). Stage summaries record `s3_handler/rdma_transfer`, `cuobject_emit/write_zero_copy`, `cuobject_emit/write_staging`, `cuobject_emit/write_bytes`, `rdma_put_body_wait`, and `nixl_write_file_*`.

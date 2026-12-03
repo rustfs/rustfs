@@ -7,27 +7,61 @@
 use crate::runtime::usage_watch::{UsageWatchMutationGuard, UsageWatchRegistry};
 use std::sync::{Arc, Mutex, Weak};
 
-/// Existing-version replication status writes change neither size nor version
-/// membership. Replication aggregates keep their existing maintenance cadence.
-pub(crate) fn status_only_metadata_update(fi: &rustfs_filemeta::FileInfo, opts: &super::UpdateMetadataOpts) -> bool {
+fn replication_status_class_key(key: &str) -> bool {
     use rustfs_utils::http::*;
+    strip_internal_prefix_preserving_case(key).is_some_and(|suffix| {
+        let suffix = suffix.to_ascii_lowercase();
+        [
+            SUFFIX_REPLICA_STATUS,
+            SUFFIX_REPLICA_TIMESTAMP,
+            SUFFIX_REPLICATION_STATUS,
+            SUFFIX_REPLICATION_TIMESTAMP,
+            SUFFIX_REPLICATION_GENERATION,
+            SUFFIX_REPLICATION_RESET,
+            SUFFIX_PURGESTATUS,
+        ]
+        .contains(&suffix.as_str())
+            // Per-target resync stamps and target-assigned version ids.
+            || suffix.starts_with(SUFFIX_REPLICATION_RESET_ARN_PREFIX)
+            || suffix.starts_with(SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX)
+    })
+}
+
+/// Whether a metadata update may turn out to be status-only. Callers hand the
+/// disk the whole version metadata, so the keys alone cannot settle it; the
+/// decision is made by [`status_only_metadata_change`] against the stored
+/// version once it has been read under the mutation lease.
+pub(crate) fn status_only_metadata_candidate(fi: &rustfs_filemeta::FileInfo, opts: &super::UpdateMetadataOpts) -> bool {
     !opts.replace_user_metadata
         && opts.transition_reconcile.is_none()
-        && !fi.metadata.is_empty()
-        && fi.metadata.keys().all(|key| {
-            strip_internal_prefix_preserving_case(key).is_some_and(|suffix| {
-                [
-                    SUFFIX_REPLICA_STATUS,
-                    SUFFIX_REPLICA_TIMESTAMP,
-                    SUFFIX_REPLICATION_STATUS,
-                    SUFFIX_REPLICATION_TIMESTAMP,
-                    SUFFIX_REPLICATION_GENERATION,
-                    SUFFIX_REPLICATION_RESET,
-                    SUFFIX_PURGESTATUS,
-                ]
-                .iter()
-                .any(|known| suffix.eq_ignore_ascii_case(known))
-            })
+        && fi.metadata.keys().any(|key| replication_status_class_key(key))
+}
+
+/// Existing-version replication status writes change neither size nor version
+/// membership. Replication aggregates keep their existing maintenance cadence.
+///
+/// True only when every stored version is unchanged apart from replication
+/// status-class internal keys. Anything that cannot be compared counts as a
+/// usage-relevant change.
+pub(crate) fn status_only_metadata_change(before: &rustfs_filemeta::FileMeta, after: &rustfs_filemeta::FileMeta) -> bool {
+    fn without_status_keys(version: &rustfs_filemeta::FileMetaShallowVersion) -> Option<rustfs_filemeta::FileMetaVersion> {
+        let mut parsed = version.parse_version_meta().ok()?;
+        if let Some(object) = parsed.object.as_mut() {
+            // Metadata updates also stamp an empty data-movement
+            // acknowledgement; only a non-empty marker carries state.
+            object.meta_sys.retain(|key, value| {
+                !replication_status_class_key(key)
+                    && !(value.is_empty() && rustfs_utils::http::has_internal_suffix(key, rustfs_utils::http::SUFFIX_DATA_MOVED))
+            });
+        }
+        Some(parsed)
+    }
+    before.versions.len() == after.versions.len()
+        && before.versions.iter().zip(&after.versions).all(|(old, new)| {
+            old.meta == new.meta
+                || without_status_keys(old)
+                    .zip(without_status_keys(new))
+                    .is_some_and(|(old, new)| old == new)
         })
 }
 

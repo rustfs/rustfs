@@ -3,8 +3,8 @@ use super::meta::{
     apply_rebalance_save_option, apply_rebalance_terminal_event, classify_rebalance_terminal_event, clone_first_arc,
     complete_rebalance_pools_at_goal, complete_rebalance_pools_with_empty_queue, ensure_valid_rebalance_pool_index,
     has_deferred_rebalance_error, has_rebalance_cleanup_warnings, is_rebalance_in_progress, rebalance_goal_reached,
-    resolve_rebalance_participants, should_preserve_rebalance_stopped_state, should_skip_start_rebalance,
-    validate_start_rebalance_state,
+    resolve_rebalance_participants, should_preserve_rebalance_stopped_state, should_propagate_rebalance_terminal_reload,
+    should_skip_start_rebalance, validate_start_rebalance_state,
 };
 use super::worker::{
     rebalance_max_attempts, resolve_rebalance_bucket_result, resolve_rebalance_meta_save_result,
@@ -22,6 +22,7 @@ use crate::store::ECStore;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use time::OffsetDateTime;
 use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -30,6 +31,44 @@ use tracing::{debug, error, info, warn};
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static REBALANCE_WORKER_WRITE_UPGRADE_BARRIER: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
+#[cfg(test)]
+pub(super) type RebalanceTerminalReloadHook =
+    Arc<dyn Fn(usize, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+#[cfg(test)]
+static REBALANCE_TERMINAL_RELOAD_HOOKS: std::sync::OnceLock<std::sync::Mutex<HashMap<uuid::Uuid, RebalanceTerminalReloadHook>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(super) fn set_rebalance_terminal_reload_hook_for_test(store_id: uuid::Uuid, hook: RebalanceTerminalReloadHook) {
+    REBALANCE_TERMINAL_RELOAD_HOOKS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .expect("rebalance terminal reload hook map should not be poisoned")
+        .insert(store_id, hook);
+}
+
+#[cfg(test)]
+pub(super) fn clear_rebalance_terminal_reload_hook_for_test(store_id: uuid::Uuid) {
+    if let Some(hooks) = REBALANCE_TERMINAL_RELOAD_HOOKS.get() {
+        hooks
+            .lock()
+            .expect("rebalance terminal reload hook map should not be poisoned")
+            .remove(&store_id);
+    }
+}
+
+#[cfg(test)]
+fn clone_rebalance_terminal_reload_hook_for_test(store_id: uuid::Uuid) -> Option<RebalanceTerminalReloadHook> {
+    REBALANCE_TERMINAL_RELOAD_HOOKS.get().and_then(|hooks| {
+        hooks
+            .lock()
+            .expect("rebalance terminal reload hook map should not be poisoned")
+            .get(&store_id)
+            .cloned()
+    })
 }
 
 pub(super) fn should_fail_repeated_rebalance_bucket_defer(
@@ -138,7 +177,10 @@ pub(super) fn rollback_local_rebalance_worker_activation(
 impl ECStore {
     #[tracing::instrument(skip_all)]
     pub async fn start_rebalance(self: &Arc<Self>) -> Result<()> {
+        let movement_start_gate = self.ctx.movement_start_gate();
+        let _instance_start_guard = movement_start_gate.lock().await;
         let _start_guard = self.start_gate.lock().await;
+        self.ensure_not_retired()?;
         let _activation_guard = self.rebalance_activation_write_guard(None, "start rebalance").await?;
         let movement_gate = self.ctx.data_movement_operation_gate();
         let _movement_guard = movement_gate.write().await;
@@ -391,15 +433,22 @@ impl ECStore {
         Ok(true)
     }
 
-    #[tracing::instrument(skip(self, rx))]
-    async fn rebalance_buckets(self: &Arc<Self>, rx: CancellationToken, pool_index: usize, rebalance_id: Arc<str>) -> Result<()> {
+    #[tracing::instrument(level = "trace", skip(self, rx))]
+    pub(super) async fn rebalance_buckets(
+        self: &Arc<Self>,
+        rx: CancellationToken,
+        pool_index: usize,
+        rebalance_id: Arc<str>,
+    ) -> Result<()> {
         ensure_valid_rebalance_pool_index(self.pools.len(), pool_index)?;
 
         let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<Result<()>>(1);
+        let notify_peers_after_terminal_save = Arc::new(AtomicBool::new(false));
 
         // Save rebalance metadata periodically
         let store = self.clone();
         let save_rebalance_id = Arc::clone(&rebalance_id);
+        let save_notify_peers = Arc::clone(&notify_peers_after_terminal_save);
         let save_task = tokio::spawn(async move {
             let mut timer = tokio::time::interval_at(Instant::now() + Duration::from_secs(30), Duration::from_secs(10));
             let mut msg: String;
@@ -414,9 +463,11 @@ impl ECStore {
                         let movement_guard = movement_gate.write().await;
                         let terminal_at = store.next_scanner_data_movement_update(OffsetDateTime::now_utc()).await;
                         let terminal_event = classify_rebalance_terminal_event(result, terminal_at);
+                        let stopped_terminal_event =
+                            matches!(&terminal_event, super::meta::RebalanceTerminalEvent::Stopped { .. });
                         msg = terminal_event.message().to_string();
                         let previous_meta = store.rebalance_meta.read().await.clone();
-                        let terminal_state_present = {
+                        let (terminal_state_present, should_notify_peers) = {
                             let mut rebalance_meta = store.rebalance_meta.write().await;
                             super::control::ensure_rebalance_run_id(
                                 rebalance_meta.as_ref(),
@@ -425,7 +476,9 @@ impl ECStore {
                             )?;
                             if let Some(meta) = rebalance_meta.as_mut() {
                                 let meta_stopped = meta.stopped_at.is_some();
+                                let stop_requested = meta.stop_requested;
                                 if let Some(pool_stat) = meta.pool_stats.get_mut(pool_index) {
+                                    let status_before = pool_stat.info.status;
                                     if matches!(&terminal_event, super::meta::RebalanceTerminalEvent::Completed { .. })
                                         && has_rebalance_cleanup_warnings(pool_stat)
                                     {
@@ -462,12 +515,19 @@ impl ECStore {
                                             terminal_at,
                                         );
                                     }
-                                    true
+                                    let should_notify = should_propagate_rebalance_terminal_reload(
+                                        status_before,
+                                        pool_stat.info.status,
+                                        meta_stopped,
+                                        stop_requested,
+                                        stopped_terminal_event,
+                                    );
+                                    (true, should_notify)
                                 } else {
-                                    false
+                                    (false, false)
                                 }
                             } else {
-                                false
+                                (false, false)
                             }
                         };
 
@@ -490,6 +550,9 @@ impl ECStore {
                             }
                             store.ctx.advance_data_movement_operation_epoch();
                             terminal_state_saved = true;
+                            if should_notify_peers {
+                                save_notify_peers.store(true, Ordering::Release);
+                            }
                         }
                     }
                     _ = timer.tick() => {
@@ -779,10 +842,16 @@ impl ECStore {
             final_result = Err(err);
         }
         drop(done_tx);
-        if let Err(err) = resolve_rebalance_save_task_result(pool_index, save_task.await)
+        let save_result = resolve_rebalance_save_task_result(pool_index, save_task.await);
+        let save_succeeded = save_result.is_ok();
+        if let Err(err) = save_result
             && final_result.is_ok()
         {
             final_result = Err(err);
+        }
+        if save_succeeded && notify_peers_after_terminal_save.load(Ordering::Acquire) {
+            self.propagate_rebalance_terminal_reload(pool_index, rebalance_id.as_ref())
+                .await;
         }
         debug!(
             event = EVENT_REBALANCE_STATE,
@@ -793,6 +862,55 @@ impl ECStore {
             "Rebalance worker result returned"
         );
         final_result
+    }
+
+    async fn propagate_rebalance_terminal_reload(&self, pool_index: usize, rebalance_id: &str) {
+        #[cfg(test)]
+        if let Some(hook) = clone_rebalance_terminal_reload_hook_for_test(self.id) {
+            hook(pool_index, rebalance_id.to_string()).await;
+        }
+
+        let Some(notification_sys) = runtime_sources::notification_sys() else {
+            return;
+        };
+
+        match notification_sys.load_rebalance_meta_failures(false).await {
+            Ok(failures) if failures.is_empty() => {
+                info!(
+                    event = EVENT_REBALANCE_STATE,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REBALANCE,
+                    pool_index,
+                    rebalance_id = %rebalance_id,
+                    state = "terminal_reload_completed",
+                    "Propagated terminal rebalance metadata to peers"
+                );
+            }
+            Ok(failures) => {
+                warn!(
+                    event = EVENT_REBALANCE_STATE,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REBALANCE,
+                    pool_index,
+                    rebalance_id = %rebalance_id,
+                    state = "terminal_reload_failed",
+                    failure_count = failures.len(),
+                    "Rebalance terminal state saved but peer metadata reload reported failures"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    event = EVENT_REBALANCE_STATE,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REBALANCE,
+                    pool_index,
+                    rebalance_id = %rebalance_id,
+                    state = "terminal_reload_failed",
+                    error = %err,
+                    "Rebalance terminal state saved but peer metadata reload failed"
+                );
+            }
+        }
     }
 
     pub(super) async fn check_if_rebalance_done(&self, pool_index: usize, expected_id: &str) -> Result<bool> {
@@ -849,7 +967,7 @@ impl ECStore {
 }
 
 impl ECStore {
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(level = "trace", skip(self))]
     pub async fn save_rebalance_stats(&self, pool_idx: usize, opt: RebalSaveOpt) -> Result<()> {
         let movement_gate = self.ctx.data_movement_operation_gate();
         let _movement_guard = movement_gate.write().await;

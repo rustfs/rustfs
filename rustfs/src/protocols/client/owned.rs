@@ -48,7 +48,7 @@ impl ProtocolStorageClient {
         );
         rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::GetObject);
         self.owned_usecase()
-            .execute_get_object_fields(
+            .execute_get_object(
                 envelope,
                 crate::app::object_usecase::GetObjectFields {
                     bucket: bucket.to_owned(),

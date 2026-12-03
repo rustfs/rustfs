@@ -1,8 +1,6 @@
 # Bucket usage metrics
 
-Use these metrics to collect every bucket's logical usage through the existing
-OpenTelemetry pipeline. RustFS reads the cached scanner usage snapshot once per
-collection; exporting metrics does not enumerate objects or run an inline scan.
+Use these metrics to collect logical bucket usage through the OpenTelemetry pipeline. Cluster totals and supplementary bucket gauges share one cached scanner usage read per cluster tick. The separate bucket collector reads on its own interval. Both collectors read cached quota limits in batches and bound concurrent metadata reads for buckets missing from the cache. Exporting metrics needs neither object enumeration nor an inline scan.
 
 ## Export and query
 
@@ -28,6 +26,8 @@ The following existing gauges carry a `bucket` label:
 |---|---|
 | `rustfs_cluster_usage_buckets_total_bytes` | Logical scanner bytes across retained object versions, including noncurrent versions; excludes delete-marker bytes. |
 | `rustfs_cluster_usage_buckets_objects_count` | Scanner object-entry/key count, separate from version and delete-marker counts. |
+| `rustfs_cluster_usage_buckets_versions_count` | Scanner count of object versions, including delete markers. |
+| `rustfs_cluster_usage_buckets_delete_markers_count` | Scanner count of delete markers. |
 
 Logical usage differs from physical drive usage, which includes erasure-coding
 overhead and can differ because of compression or remote tiering. Object-entry
@@ -85,10 +85,9 @@ Check these gauges on the same reporting node as the bucket values:
   snapshot, `0` when convergence is not confirmed, including observational or
   unknown state. Complete observations can still supply usage during sustained writes.
 
-Before a complete snapshot covers the current bucket namespace, the usage
-collector omits its values. A missing series is unknown; do not replace it with
-zero for accounting. A bucket confirmed empty in a complete snapshot exports
-zero bytes and zero objects.
+The separate bucket collector publishes `rustfs_bucket_usage_objects_total` and `rustfs_bucket_usage_usage_bytes` for buckets with measurements, including validated observational values from the cached admin view. It collects `rustfs_bucket_usage_quota_bytes` independently. A missing measurement is omitted. A measured empty bucket exports zero bytes and zero objects.
+
+Cluster totals and the supplementary bucket usage gauges can use an observational snapshot when a complete live topology listing matches its scanner source set and bucket names, with a usable scanner generation for every source. The convergence gauge is 0 for that view. The publication age applies to the snapshot as a whole, and individual bucket measurements can be older. See [scanner usage provenance](scanner-usage-statistics.md#bucket-value-provenance).
 
 A temporary collection failure preserves the last valid export snapshot.
 RustFS stops exporting that snapshot once collection stalls beyond three times
@@ -98,11 +97,48 @@ The Collector can retain the last sample after export stops; the shipped
 configuration uses a five-minute `metric_expiration`. Prometheus history also
 retains past samples.
 
-If metrics are absent, first check OTLP connectivity and metrics export enablement,
-then the scanner leader's `GET /rustfs/admin/v3/scanner/status` and the admin
-usage snapshot. A shorter scrape interval cannot repair an incomplete scanner
-snapshot. The scanner publication and cache path is shared with the Console's
-usage display.
+If metrics are absent, first check OTLP connectivity and metrics export enablement, then the scanner leader's `GET /rustfs/admin/v3/scanner/status` and the admin usage snapshot. Check that the scanner has published measurements for the buckets you are querying. The scanner publication and cache path is shared with the Console's usage display.
+
+## Remote tier inventory and transition metrics
+
+When at least one remote tier is configured, RustFS exports six OpenTelemetry gauges aligned with `GET /rustfs/admin/v3/tier-stats` (see [tier stats contract](../architecture/tier-stats-contract.md)) from the same cached scanner usage snapshot and local 24-hour transition ring:
+
+| Metric | Labels | Scope | Admin API mapping (`GET /rustfs/admin/v3/tier-stats`) |
+|---|---|---|---|
+| `rustfs_tier_inventory_bytes` | `tier`, `tier_type` | Cluster-wide snapshot | `tiers[].inventory.totalSize` |
+| `rustfs_tier_inventory_objects_count` | `tier`, `tier_type` | Cluster-wide snapshot | `tiers[].inventory.numObjects` |
+| `rustfs_tier_inventory_versions_count` | `tier`, `tier_type` | Cluster-wide snapshot | `tiers[].inventory.numVersions` |
+| `rustfs_tier_inventory_accounted` | *(none)* | Cluster-wide snapshot | `1` when `inventory.status == "accounted"`, else `0` |
+| `rustfs_tier_transitions_last24h_bytes` | `tier`, `tier_type` | Node-local rolling 24h | Node contribution to `tiers[].transitionsLast24h.totalSize` |
+| `rustfs_tier_transitions_last24h_objects_count` | `tier`, `tier_type` | Node-local rolling 24h | Node contribution to `tiers[].transitionsLast24h.numObjects` |
+
+### How bucket usage, local disk capacity, and cold-tier inventory relate
+
+- **Bucket logical usage** (`rustfs_cluster_usage_buckets_total_bytes`) counts logical bytes across retained versions in the bucket, including versions transitioned to remote tiers (excluding delete markers and erasure-coding overhead).
+- **Remote tier inventory** (`rustfs_tier_inventory_bytes`) is the subset of logical bytes currently accounted on a configured remote tier. It excludes local storage classes (`STANDARD`, `REDUCED_REDUNDANCY`) and does not reconcile the entire remote bucket's physical billing total outside RustFS accounting.
+- **Local physical or usable disk capacity** reflects data stored on local cluster drives (including erasure-coding parity and compression) and excludes object payloads already transitioned to remote tiers.
+
+### Querying remote tier gauges
+
+Because every node exports the same cluster-wide inventory snapshot, deduplicate reporting nodes instead of summing them, and guard queries with `rustfs_tier_inventory_accounted == 1`:
+
+```promql
+max by (rustfs_cluster_id, tier, tier_type) (
+  rustfs_tier_inventory_bytes{rustfs_cluster_id="production-a"}
+) and on (rustfs_cluster_id) (
+  max by (rustfs_cluster_id) (rustfs_tier_inventory_accounted{rustfs_cluster_id="production-a"}) == 1
+)
+```
+
+Because each node exports only its own committed transitions from the rolling 24-hour ring (aged forward to the current UTC hour), sum across reporting nodes for the cluster total:
+
+```promql
+sum by (rustfs_cluster_id, tier, tier_type) (
+  rustfs_tier_transitions_last24h_bytes{rustfs_cluster_id="production-a"}
+)
+```
+
+When `inventory.status` is `not-accounted` or `unavailable`, or when a newly configured tier has not yet appeared in the scanner snapshot, RustFS omits `rustfs_tier_inventory_{bytes,objects_count,versions_count}` rather than publishing `0`. When no remote tiers are configured, none of these six gauges are exported.
 
 ## Regression checks
 
@@ -112,6 +148,12 @@ usage, and removal from subsequent exports:
 
 ```bash
 RUSTUP_TOOLCHAIN=stable cargo test -p rustfs-obs actual_sdk_exports_bucket_size_and_object_count_as_current_gauges --lib
+```
+
+The tier SDK regression test verifies accounted remote-tier inventory, decreasing values, tier removal, and withdrawal of inventory gauges when the snapshot becomes unaccounted:
+
+```bash
+RUSTUP_TOOLCHAIN=stable cargo test -p rustfs-obs actual_sdk_exports_tier_inventory_and_transitions_without_fabricating_zeros --lib
 ```
 
 The PromQL fixture checks same-name buckets in separate clusters and multiple

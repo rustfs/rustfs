@@ -99,6 +99,7 @@ pub mod license;
 pub mod memory_observability;
 pub mod module_switches;
 pub mod on_demand_migration;
+pub(crate) mod pool_reload;
 pub mod profiling;
 #[cfg(any(feature = "ftps", feature = "webdav", feature = "sftp"))]
 pub mod protocols;
@@ -137,6 +138,7 @@ pub(crate) mod storage_api;
 pub(crate) mod table_catalog;
 pub mod tls;
 pub mod update;
+pub(crate) mod vector;
 pub mod version;
 pub mod workload_admission;
 

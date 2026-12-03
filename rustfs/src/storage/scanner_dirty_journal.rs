@@ -301,7 +301,14 @@ pub(crate) async fn start_durable_dirty_usage_journal(store: Arc<ECStore>) -> Du
         #[cfg(test)]
         failed_attempts: std::sync::atomic::AtomicU64::new(0),
     });
-    tokio::spawn(run_durable_dirty_usage_journal(store, owner, Arc::downgrade(&shared), changed));
+    let dynamic_store = store.dynamic_handle();
+    drop(store);
+    tokio::spawn(run_durable_dirty_usage_journal(
+        move || dynamic_store.current(),
+        owner,
+        Arc::downgrade(&shared),
+        changed,
+    ));
     DurableDirtyUsageJournal { shared: Some(shared) }
 }
 
@@ -416,7 +423,10 @@ fn encode_owned_replay_record(owner: &str, state: &JournalState) -> Result<Vec<u
     Ok(prefix)
 }
 
-async fn run_durable_dirty_usage_journal(store: Arc<ECStore>, owner: String, shared: Weak<SharedJournal>, changed: Arc<Notify>) {
+async fn run_durable_dirty_usage_journal<F>(store_provider: F, owner: String, shared: Weak<SharedJournal>, changed: Arc<Notify>)
+where
+    F: Fn() -> Arc<ECStore> + Send + 'static,
+{
     let mut next_flush = tokio::time::Instant::now() + DURABLE_DIRTY_USAGE_JOURNAL_FLUSH_INTERVAL;
     loop {
         changed.notified().await;
@@ -431,7 +441,7 @@ async fn run_durable_dirty_usage_journal(store: Arc<ECStore>, owner: String, sha
         };
         drop(current);
         let Some((snapshot, revision)) = snapshot else { continue };
-        let saved = flush_durable_dirty_usage_journal(store.clone(), &owner, &snapshot).await;
+        let saved = flush_durable_dirty_usage_journal(store_provider(), &owner, &snapshot).await;
         next_flush = tokio::time::Instant::now()
             + if saved {
                 DURABLE_DIRTY_USAGE_JOURNAL_FLUSH_INTERVAL
@@ -884,8 +894,9 @@ mod tests {
         let handle = DurableDirtyUsageJournal {
             shared: Some(shared.clone()),
         };
+        let dynamic_handle = env.ecstore.dynamic_handle();
         let worker = tokio::spawn(run_durable_dirty_usage_journal(
-            env.ecstore.clone(),
+            move || dynamic_handle.current(),
             owner.clone(),
             Arc::downgrade(&shared),
             changed.clone(),
@@ -946,8 +957,9 @@ mod tests {
         let handle = DurableDirtyUsageJournal {
             shared: Some(shared.clone()),
         };
+        let dynamic_handle = env.ecstore.dynamic_handle();
         let worker = tokio::spawn(run_durable_dirty_usage_journal(
-            env.ecstore.clone(),
+            move || dynamic_handle.current(),
             owner.clone(),
             Arc::downgrade(&shared),
             changed,

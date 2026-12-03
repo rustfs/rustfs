@@ -30,7 +30,7 @@ pub(crate) use envelope::{authorize_owned_internal_object_request, authorize_own
 pub use global::*;
 pub use handles::*;
 pub use interfaces::*;
-pub use server_slot::ServerContextSlot;
+pub use server_slot::{HealTopologyFingerprintCache, ServerContextSlot};
 
 use super::storage_api::context::bucket::metadata_sys::BucketMetadataSys;
 use super::storage_api::context::runtime::{

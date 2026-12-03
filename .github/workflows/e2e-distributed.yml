@@ -50,6 +50,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
+# Shared compiler environment for hosted server+e2e readers of ci-e2e-distributed-hosted.
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 jobs:
   distributed:
     if: github.repository == 'rustfs/rustfs'

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::disk::{DiskAPI, DiskStore};
+use crate::disk::{DiskAPI, DiskStore, FileReader};
 use crate::erasure::codec::shard_buf::ShardBytes;
 use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -302,6 +302,18 @@ impl PreparedIntegrity {
         volume: &str,
         directory: &str,
     ) -> io::Result<PartIntegrity> {
+        self.write_with_quorum(disks, original_volume, volume, directory, None).await
+    }
+
+    pub(crate) async fn write_with_quorum(
+        self,
+        disks: &mut [Option<DiskStore>],
+        original_volume: &str,
+        volume: &str,
+        directory: &str,
+        post_quorum_quorum: Option<usize>,
+    ) -> io::Result<PartIntegrity> {
+        const INTEGRITY_POST_QUORUM_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
         let length = self.part.index_size().map_err(|_| corrupt())?;
         let length_i64 = i64::try_from(length).map_err(|_| corrupt())?;
         let path = format!("{directory}/{}", self.part.file_name());
@@ -316,6 +328,71 @@ impl PreparedIntegrity {
                 }
                 let payload = Bytes::from(bytes);
                 let prewritten_disks = &self.prewritten_disks;
+                if let Some(quorum) = post_quorum_quorum {
+                    use futures::stream::{FuturesUnordered, StreamExt};
+
+                    let mut succeeded = vec![false; disks.len()];
+                    let mut ok_count = 0usize;
+                    let mut pending = FuturesUnordered::new();
+                    for (idx, disk_opt) in disks.iter().enumerate() {
+                        if prewritten_disks.get(idx).copied().unwrap_or(false) && disk_opt.is_some() {
+                            succeeded[idx] = true;
+                            ok_count = ok_count.saturating_add(1);
+                            continue;
+                        }
+                        let Some(disk) = disk_opt.clone() else {
+                            continue;
+                        };
+                        let path = path.clone();
+                        let payload = payload.clone();
+                        pending.push(async move {
+                            let res = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                                let mut writer = disk
+                                    .create_file(original_volume, volume, &path, length_i64)
+                                    .await
+                                    .map_err(io::Error::other)?;
+                                if let Some(local) = crate::disk::as_lazy_local_file_writer_mut(&mut *writer) {
+                                    local.write_all_bytes(payload).await?;
+                                } else {
+                                    writer.write_all(&payload).await?;
+                                }
+                                writer.shutdown().await
+                            })
+                            .await;
+                            (idx, matches!(res, Ok(Ok(()))))
+                        });
+                    }
+                    let mut grace_deadline = (ok_count >= quorum && !pending.is_empty())
+                        .then(|| tokio::time::Instant::now() + INTEGRITY_POST_QUORUM_GRACE);
+                    loop {
+                        let next = if let Some(deadline) = grace_deadline {
+                            tokio::select! {
+                                biased;
+                                item = pending.next() => item,
+                                _ = tokio::time::sleep_until(deadline) => None,
+                            }
+                        } else {
+                            pending.next().await
+                        };
+                        let Some((idx, ok)) = next else {
+                            break;
+                        };
+                        if ok {
+                            succeeded[idx] = true;
+                            ok_count = ok_count.saturating_add(1);
+                            if grace_deadline.is_none() && ok_count >= quorum && !pending.is_empty() {
+                                grace_deadline = Some(tokio::time::Instant::now() + INTEGRITY_POST_QUORUM_GRACE);
+                            }
+                        }
+                    }
+                    drop(pending);
+                    for (idx, disk_opt) in disks.iter_mut().enumerate() {
+                        if !succeeded[idx] {
+                            *disk_opt = None;
+                        }
+                    }
+                    return Ok(self.part);
+                }
                 futures::future::join_all(disks.iter_mut().enumerate().map(|(idx, disk_opt)| {
                     let path = &path;
                     let payload = payload.clone();
@@ -350,21 +427,64 @@ impl PreparedIntegrity {
             }
             Spool::File(file) => file,
         };
-        let mut writers = futures::future::join_all(disks.iter().map(|disk| async {
-            match disk {
-                Some(disk) => disk
-                    .create_file(original_volume, volume, &path, length_i64)
-                    .await
-                    .map(Some)
-                    .map_err(io::Error::other),
-                None => Ok(None),
+        let mut writers = if let Some(quorum) = post_quorum_quorum {
+            use futures::stream::{FuturesUnordered, StreamExt};
+
+            let mut out: Vec<Option<_>> = std::iter::repeat_with(|| None).take(disks.len()).collect();
+            let mut pending: FuturesUnordered<_> = disks
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, disk)| {
+                    let disk = disk.clone()?;
+                    let path = path.clone();
+                    Some(async move {
+                        let w = disk.create_file(original_volume, volume, &path, length_i64).await.ok();
+                        (idx, w)
+                    })
+                })
+                .collect();
+            let mut ok_count = 0usize;
+            let mut grace_deadline: Option<tokio::time::Instant> = None;
+            loop {
+                let next = if let Some(deadline) = grace_deadline {
+                    tokio::select! {
+                        biased;
+                        item = pending.next() => item,
+                        _ = tokio::time::sleep_until(deadline) => None,
+                    }
+                } else {
+                    pending.next().await
+                };
+                let Some((idx, writer)) = next else {
+                    break;
+                };
+                if writer.is_some() {
+                    ok_count = ok_count.saturating_add(1);
+                }
+                out[idx] = writer;
+                if grace_deadline.is_none() && ok_count >= quorum && !pending.is_empty() {
+                    grace_deadline = Some(tokio::time::Instant::now() + INTEGRITY_POST_QUORUM_GRACE);
+                }
             }
-        }))
-        .await
-        .into_iter()
-        .map(Result::ok)
-        .map(Option::flatten)
-        .collect::<Vec<_>>();
+            drop(pending);
+            out
+        } else {
+            futures::future::join_all(disks.iter().map(|disk| async {
+                match disk {
+                    Some(disk) => disk
+                        .create_file(original_volume, volume, &path, length_i64)
+                        .await
+                        .map(Some)
+                        .map_err(io::Error::other),
+                    None => Ok(None),
+                }
+            }))
+            .await
+            .into_iter()
+            .map(Result::ok)
+            .map(Option::flatten)
+            .collect::<Vec<_>>()
+        };
         // The file has a single owner; duplicated descriptors share offsets.
         file = tokio::task::spawn_blocking(move || {
             file.seek(SeekFrom::Start(0))?;
@@ -412,49 +532,58 @@ impl PreparedIntegrity {
     }
 }
 
-/// A shared, two-stripe cache coalesces the N readers' proof fetches. The only
-/// async lock is held across a bounded read from at most N replicas; it never
-/// nests another lock. A missing local index may use any authenticated replica.
+/// A shared, two-stripe cache coalesces the N readers' external proof fetches.
+/// A missing local index may use any authenticated replica.
 pub(crate) struct PartProofReader {
     pub(crate) part: PartIntegrity,
     sources: Vec<(DiskStore, String)>,
     volume: String,
     inline: Option<Bytes>,
+    read_end: Option<u32>,
     cached: Mutex<ProofCache>,
+}
+
+struct ProofWindow {
+    next: u32,
+    end: u32,
+    reader: FileReader,
 }
 
 #[derive(Default)]
 struct ProofCache {
     records: std::collections::VecDeque<(u32, Bytes)>,
     preferred: usize,
+    window: Option<ProofWindow>,
 }
 
-type VerifiedStripeKey = (uuid::Uuid, [u8; 32], u32);
+// The root is checked against the complete descriptor during authentication.
+// A cache hit must carry the same geometry, part number, size and stripe count.
+type VerifiedStripeKey = (PartIntegrity, u32);
+const MAX_SHARED_CACHE_STRIPES: u32 = 4;
+const PROOF_WINDOW_STRIPES: u32 = 16;
 
 static VERIFIED_STRIPE_RECORDS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<VerifiedStripeKey, Bytes>>> =
     std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
 fn get_verified_stripe_record(part: &PartIntegrity, stripe: u32) -> Option<Bytes> {
-    VERIFIED_STRIPE_RECORDS
-        .lock()
-        .get(&(part.generation, part.root, stripe))
-        .cloned()
+    VERIFIED_STRIPE_RECORDS.lock().get(&(part.clone(), stripe)).cloned()
 }
 
 fn put_verified_stripe_record(part: &PartIntegrity, stripe: u32, record: Bytes) {
     let mut map = VERIFIED_STRIPE_RECORDS.lock();
+    let key = (part.clone(), stripe);
     if map.len() >= 4096
-        && let Some(evict_key) = map.keys().next().copied()
+        && let Some(evict_key) = map.keys().next().cloned()
     {
         map.remove(&evict_key);
     }
-    map.insert((part.generation, part.root, stripe), record);
+    map.insert(key, record);
 }
 
 pub(crate) fn invalidate_verified_stripe_records(generation: uuid::Uuid) {
     VERIFIED_STRIPE_RECORDS
         .lock()
-        .retain(|(stored_gen, _, _), _| *stored_gen != generation);
+        .retain(|(part, _), _| part.generation != generation);
 }
 
 impl PartProofReader {
@@ -487,6 +616,7 @@ impl PartProofReader {
         disks: &[Option<DiskStore>],
         volume: &str,
         object: &str,
+        read_end: Option<u32>,
     ) -> io::Result<Arc<Self>> {
         part.validate().map_err(|_| corrupt())?;
         let mut sources = Vec::with_capacity(disks.len());
@@ -528,78 +658,142 @@ impl PartProofReader {
             sources,
             volume: volume.to_owned(),
             inline,
+            read_end,
             cached: Mutex::new(ProofCache::default()),
         }))
     }
 
     pub(crate) async fn record(&self, stripe: u32) -> io::Result<Bytes> {
         let offset = self.part.record_offset(stripe).map_err(|_| corrupt())?;
-        if let Some(bytes) = get_verified_stripe_record(&self.part, stripe) {
-            return Ok(bytes);
+        let size = self.part.record_size();
+        let end = self.read_end.unwrap_or(self.part.stripes).min(self.part.stripes);
+        if stripe >= end {
+            return Err(corrupt());
+        }
+        // Inline records are immutable and authenticated at construction.
+        if let Some(inline) = &self.inline {
+            return Ok(inline.slice(offset..offset + size));
         }
         let mut cached = self.cached.lock().await;
         if let Some((_, bytes)) = cached.records.iter().find(|(number, _)| *number == stripe) {
             return Ok(bytes.clone());
         }
-        let size = self.part.record_size();
-        let record = if let Some(inline) = &self.inline {
-            inline.slice(offset..offset + size)
+        let share = self.part.stripes <= MAX_SHARED_CACHE_STRIPES;
+        let shared = if share {
+            get_verified_stripe_record(&self.part, stripe)
         } else {
-            let read = |index: usize| async move {
-                let (disk, path) = &self.sources[index];
-                let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                    let mut reader = disk
-                        .read_file_stream(&self.volume, path, offset, size)
-                        .await
-                        .map_err(io::Error::other)?;
-                    let mut bytes = vec![0; size];
-                    reader.read_exact(&mut bytes).await?;
-                    self.part.verify_record(stripe, &bytes).map_err(|_| corrupt())?;
-                    io::Result::Ok(Bytes::from(bytes))
-                })
-                .await;
-                (index, result)
-            };
-            if self.sources.is_empty() {
-                return Err(corrupt());
-            }
-            let preferred = cached.preferred % self.sources.len();
-            let mut pending = FuturesUnordered::new();
-            pending.push(read(preferred));
-            let first = tokio::select! {
-                result = pending.next() => result,
-                () = tokio::time::sleep(std::time::Duration::from_millis(50)) => None,
-            };
-            let mut found = match first {
-                Some((index, Ok(Ok(bytes)))) => Some((index, bytes)),
-                _ => None,
-            };
-            if found.is_none() {
-                for index in 0..self.sources.len() {
-                    if index != preferred {
-                        pending.push(read(index));
-                    }
-                }
-                while let Some((index, result)) = pending.next().await {
-                    if let Ok(Ok(bytes)) = result {
-                        found = Some((index, bytes));
-                        break;
-                    }
-                }
-            }
-            let (index, bytes) = found.ok_or_else(corrupt)?;
-            cached.preferred = index;
-            bytes
+            None
         };
-        self.part.verify_record(stripe, &record).map_err(|_| corrupt())?;
-        if self.part.stripes <= 4 {
-            put_verified_stripe_record(&self.part, stripe, record.clone());
-        }
+        let record = if let Some(record) = shared {
+            record
+        } else {
+            let window = cached.window.take().filter(|window| window.next == stripe);
+            let end = if share {
+                stripe + 1
+            } else {
+                end.min(stripe.saturating_add(PROOF_WINDOW_STRIPES))
+            };
+            let (replica, record, next_window) = self
+                .read_verified_record(stripe, offset, size, end, cached.preferred, window)
+                .await?;
+            cached.preferred = replica;
+            cached.window = next_window;
+            if share {
+                put_verified_stripe_record(&self.part, stripe, record.clone());
+            }
+            record
+        };
         if cached.records.len() == 2 {
             cached.records.pop_front();
         }
         cached.records.push_back((stripe, record.clone()));
         Ok(record)
+    }
+
+    async fn read_verified_record(
+        &self,
+        stripe: u32,
+        offset: usize,
+        size: usize,
+        end: u32,
+        preferred: usize,
+        window: Option<ProofWindow>,
+    ) -> io::Result<(usize, Bytes, Option<ProofWindow>)> {
+        if self.sources.is_empty() {
+            return Err(corrupt());
+        }
+        let read = |index: usize, window: Option<ProofWindow>| async move {
+            let (disk, path) = &self.sources[index];
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let open = async |end: u32, bytes: &mut [u8]| {
+                    let count = usize::try_from(end - stripe).map_err(|_| corrupt())?;
+                    let length = size.checked_mul(count).ok_or_else(corrupt)?;
+                    #[cfg(test)]
+                    crate::set_disk::disk_call_counters::record_proof_stream_open(path, index);
+                    let reader = disk
+                        .read_file_stream(&self.volume, path, offset, length)
+                        .await
+                        .map_err(crate::disk::error::terminal_read_error_to_io)?;
+                    let mut reader = if count > 1 && disk.is_local() {
+                        Box::new(tokio::io::BufReader::with_capacity(length, reader)) as FileReader
+                    } else {
+                        reader
+                    };
+                    reader.read_exact(bytes).await?;
+                    io::Result::Ok(reader)
+                };
+                let mut bytes = vec![0; size];
+                let next = stripe + 1;
+                let continued = window.is_some();
+                let (end, result) = if let Some(mut window) = window {
+                    let result = window.reader.read_exact(&mut bytes).await.map(|_| window.reader);
+                    (window.end, result)
+                } else {
+                    (end, open(end, &mut bytes).await)
+                };
+                let (end, reader) = match result {
+                    Ok(reader) => (end, reader),
+                    // A truncated window or broken continuation can leave the
+                    // current record readable through a fresh exact request.
+                    Err(error)
+                        if (continued || end > next)
+                            && !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
+                    {
+                        (next, open(next, &mut bytes).await?)
+                    }
+                    Err(error) => return Err(error),
+                };
+                self.part.verify_record(stripe, &bytes).map_err(|_| corrupt())?;
+                let window = (next < end).then_some(ProofWindow { next, end, reader });
+                io::Result::Ok((index, Bytes::from(bytes), window))
+            })
+            .await
+            .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?
+        };
+        let primary = read(preferred, window);
+        tokio::pin!(primary);
+        let mut primary_pending = match tokio::time::timeout(std::time::Duration::from_millis(50), primary.as_mut()).await {
+            Ok(Ok(record)) => return Ok(record),
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        let mut replicas: FuturesUnordered<_> = (0..self.sources.len())
+            .filter(|&index| index != preferred)
+            .map(|index| read(index, None))
+            .collect();
+        while primary_pending || !replicas.is_empty() {
+            let result = tokio::select! {
+                result = &mut primary, if primary_pending => {
+                    primary_pending = false;
+                    result
+                }
+                Some(result) = replicas.next() => result,
+            };
+            if let Ok(record) = result {
+                return Ok(record);
+            }
+        }
+        Err(corrupt())
     }
 
     pub(crate) async fn verify(&self, stripe: u32, index: usize, payload: &[u8]) -> io::Result<()> {
@@ -715,7 +909,7 @@ pub(crate) async fn verify_deep_parts(
     let read_timeout = crate::disk::disk_store::get_object_disk_read_timeout();
     for (part_index, part) in expected.parts.iter().enumerate() {
         let commitment = part.integrity.as_ref().ok_or(DiskError::FileCorrupt)?;
-        let proof = PartProofReader::new(commitment.clone(), files, disks, volume, object).map_err(DiskError::from)?;
+        let proof = PartProofReader::new(commitment.clone(), files, disks, volume, object, None).map_err(DiskError::from)?;
         if commitment.stripes == 0 && commitment.root != commitment.root_digest(&commitment.padding_digest(0)) {
             return Err(DiskError::FileCorrupt);
         }
@@ -855,6 +1049,7 @@ pub(crate) async fn restore_proof_replicas(
             sources: disks.iter().flatten().map(|disk| (disk.clone(), path.clone())).collect(),
             volume: volume.to_owned(),
             inline: None,
+            read_end: None,
             cached: Mutex::new(ProofCache::default()),
         };
         let prepared = PreparedIntegrity::copy_from(&proof).await.map_err(DiskError::from)?;
@@ -939,6 +1134,7 @@ mod tests {
             sources: vec![],
             volume: "bucket".to_owned(),
             inline: Some(bytes),
+            read_end: None,
             cached: Mutex::new(ProofCache::default()),
         });
         let mut verifier = ShardVerifier::new(proof, 0, 0, None).expect("verifier");
@@ -959,6 +1155,7 @@ mod tests {
         let proof = PartProofReader {
             part: prepared.part,
             inline: Some(index),
+            read_end: None,
             sources: Vec::new(),
             volume: String::new(),
             cached: Mutex::new(ProofCache::default()),
@@ -998,36 +1195,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verified_stripe_record_cache_serves_verified_record_and_still_verifies_payload() {
+    async fn verified_stripe_record_cache_requires_exact_part_descriptor_and_verifies_payload() {
         let layout = IntegrityLayout::new(2, 2, 8, false).expect("layout");
         let mut builder = IntegrityBuilder::new(layout, 1).expect("builder");
         let shards = [b"ABCD".as_slice(), b"EFGH", b"IJKL", b"MNOP"];
         builder.push(shards.into_iter()).await.expect("stripe");
-        let prepared = builder.finish(8).await.expect("index");
-        let inline_bytes = prepared.inline_bytes().expect("inline bytes");
+        builder.push(shards.into_iter()).await.expect("next stripe");
+        let prepared = builder.finish(16).await.expect("index");
+        let bytes = prepared.inline_bytes().expect("index bytes");
         let part = prepared.part;
+        let offset = part.record_offset(0).expect("record offset");
+        let record = bytes.slice(offset..offset + part.record_size());
+        part.verify_record(0, &record)
+            .expect("cache admission requires the exact descriptor");
+        put_verified_stripe_record(&part, 0, record);
 
-        let warm_reader = PartProofReader {
-            part: part.clone(),
-            sources: Vec::new(),
-            volume: "bucket".to_owned(),
-            inline: Some(inline_bytes),
-            cached: Mutex::new(ProofCache::default()),
-        };
-        warm_reader.verify(0, 0, shards[0]).await.expect("warm verify");
+        let mut shortened = part.clone();
+        shortened.size = 8;
+        shortened.stripes = 1;
+        let mismatched_reader = PartProofReader::new(shortened, &[], &[], "bucket", "object", None)
+            .expect("the altered descriptor is structurally valid");
         assert!(
-            get_verified_stripe_record(&part, 0).is_some(),
-            "small verified stripe record should populate the verified stripe cache"
+            mismatched_reader.verify(0, 0, shards[0]).await.is_err(),
+            "a matching generation and root must not admit a shortened part"
         );
 
-        let cached_reader = Arc::new(PartProofReader {
-            part,
-            sources: Vec::new(),
-            volume: "bucket".to_owned(),
-            inline: None,
-            cached: Mutex::new(ProofCache::default()),
-        });
+        let cached_reader = PartProofReader::new(part.clone(), &[], &[], "bucket", "object", None).expect("matching descriptor");
         cached_reader.verify(0, 0, shards[0]).await.expect("cached verify");
+        invalidate_verified_stripe_records(part.generation);
+        assert!(get_verified_stripe_record(&part, 0).is_none());
+        cached_reader.verify(0, 0, shards[0]).await.expect("request-local verify");
         assert!(
             cached_reader.verify(0, 0, shards[1]).await.is_err(),
             "cached record must still reject corrupt or mismatched shard payloads"
@@ -1047,6 +1244,7 @@ mod tests {
             sources: Vec::new(),
             volume: "bucket".to_owned(),
             inline: None,
+            read_end: None,
             cached: Mutex::new(ProofCache::default()),
         });
 
@@ -1065,6 +1263,128 @@ mod tests {
             .expect_err("empty proof sources with no inline index must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("shard integrity verification failed"));
+    }
+
+    #[tokio::test]
+    async fn proof_stream_reuses_bounded_windows_and_recovers_from_damaged_replicas() {
+        use crate::set_disk::disk_call_counters;
+        let (_dirs, store) = crate::services::rebalance::test_store_with_persisted_rebalance_meta(Default::default()).await;
+        let disks = store.pools[0].disk_set[0].get_local_disks().await;
+        let volume = "proof-window";
+        let path = "part.integrity";
+        let mut builder = IntegrityBuilder::new(IntegrityLayout::new(1, 1, 8, false).expect("layout"), 1).expect("builder");
+        for _ in 0..20 {
+            builder.push([b"abcdefgh".as_slice(); 2].into_iter()).await.expect("stripe");
+        }
+        let prepared = builder.finish(160).await.expect("index");
+        let bytes = prepared.inline_bytes().expect("small proof index");
+        let part = prepared.part;
+        let sources: Vec<_> = disks.into_iter().flatten().map(|disk| (disk, path.to_owned())).collect();
+        assert_eq!(sources.len(), 2);
+        for (disk, path) in &sources {
+            disk.make_volume(volume).await.expect("create volume");
+            disk.write_all(volume, path, bytes.clone())
+                .await
+                .expect("write full proof index");
+        }
+
+        let proof = PartProofReader {
+            part: part.clone(),
+            sources: vec![sources[0].clone()],
+            volume: volume.to_owned(),
+            inline: None,
+            read_end: Some(19),
+            cached: Mutex::new(ProofCache::default()),
+        };
+        let calls = disk_call_counters::observe(path);
+        for stripe in 2..19 {
+            proof.verify(stripe, 0, b"abcdefgh").await.expect("verify requested stripe");
+        }
+        assert!(proof.cached.lock().await.window.is_none(), "the range ends inside the part");
+        assert!(proof.record(19).await.is_err(), "the request must not fetch a stripe outside its range");
+        assert_eq!(calls.total(disk_call_counters::KIND_PROOF_STREAM_OPEN), 2, "17 stripes need two streams");
+        drop(calls);
+
+        let (mut stalled_writer, stalled_reader) = tokio::io::duplex(64);
+        let hedged = PartProofReader {
+            part: part.clone(),
+            sources: sources.clone(),
+            volume: volume.to_owned(),
+            inline: None,
+            read_end: None,
+            cached: Mutex::new(ProofCache {
+                window: Some(ProofWindow {
+                    next: 2,
+                    end: 18,
+                    reader: Box::new(stalled_reader),
+                }),
+                ..Default::default()
+            }),
+        };
+        hedged
+            .verify(2, 0, b"abcdefgh")
+            .await
+            .expect("a healthy replica must replace a stalled continuation");
+        assert_eq!(hedged.cached.lock().await.preferred, 1);
+        assert_eq!(
+            stalled_writer
+                .write_u8(0)
+                .await
+                .expect_err("the losing continuation must be dropped")
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        let missing_path = "missing-part.integrity";
+        let missing = PartProofReader {
+            part: part.clone(),
+            sources: vec![(sources[0].0.clone(), missing_path.to_owned())],
+            volume: volume.to_owned(),
+            inline: None,
+            read_end: None,
+            cached: Mutex::new(ProofCache::default()),
+        };
+        let calls = disk_call_counters::observe(missing_path);
+        assert!(missing.record(2).await.is_err(), "a missing sidecar cannot authenticate the record");
+        assert_eq!(
+            calls.total(disk_call_counters::KIND_PROOF_STREAM_OPEN),
+            1,
+            "a shorter read cannot open a missing file"
+        );
+        drop(calls);
+
+        let short_end = part.record_offset(4).expect("end of shortened index");
+        let corrupt_offset = part.record_offset(3).expect("record offset");
+        let mut damaged = bytes[..short_end].to_vec();
+        damaged[corrupt_offset] ^= 1;
+        sources[0]
+            .0
+            .write_all(volume, path, Bytes::from(damaged))
+            .await
+            .expect("damage preferred replica");
+        let degraded = PartProofReader {
+            part,
+            sources: vec![sources[0].clone()],
+            volume: volume.to_owned(),
+            inline: None,
+            read_end: None,
+            cached: Mutex::new(ProofCache::default()),
+        };
+        degraded
+            .verify(2, 0, b"abcdefgh")
+            .await
+            .expect("intact record in a truncated replica");
+        {
+            let cached = degraded.cached.lock().await;
+            assert_eq!(cached.preferred, 0, "a truncated suffix must not reject a valid requested record");
+            assert!(cached.window.is_none());
+        }
+        let degraded = PartProofReader { sources, ..degraded };
+        degraded
+            .verify(3, 0, b"abcdefgh")
+            .await
+            .expect("recover the corrupt record from another replica");
+        assert_eq!(degraded.cached.lock().await.preferred, 1);
     }
 
     #[tokio::test]

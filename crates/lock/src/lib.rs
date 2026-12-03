@@ -166,15 +166,28 @@ impl GlobalLockManager {
             Self::Disabled(_) => None,
         }
     }
+
+    /// Acquire a single object lock without `async_trait` future boxing.
+    pub(crate) async fn acquire_lock_fast(&self, request: ObjectLockRequest) -> std::result::Result<FastLockGuard, LockResult> {
+        match self {
+            Self::Enabled(manager) => manager.acquire_lock(request).await,
+            Self::Disabled(manager) => manager.acquire_lock(request).await,
+        }
+    }
+
+    /// Acquire a batch of object locks without `async_trait` future boxing.
+    pub(crate) async fn acquire_locks_batch_fast(&self, batch_request: BatchLockRequest) -> BatchLockResult {
+        match self {
+            Self::Enabled(manager) => manager.acquire_locks_batch(batch_request).await,
+            Self::Disabled(manager) => manager.acquire_locks_batch(batch_request).await,
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl LockManager for GlobalLockManager {
     async fn acquire_lock(&self, request: ObjectLockRequest) -> std::result::Result<FastLockGuard, LockResult> {
-        match self {
-            Self::Enabled(manager) => manager.acquire_lock(request).await,
-            Self::Disabled(manager) => manager.acquire_lock(request).await,
-        }
+        self.acquire_lock_fast(request).await
     }
 
     async fn acquire_read_lock(
@@ -195,15 +208,12 @@ impl LockManager for GlobalLockManager {
     ) -> std::result::Result<FastLockGuard, LockResult> {
         match self {
             Self::Enabled(manager) => manager.acquire_write_lock(key, owner).await,
-            Self::Disabled(manager) => manager.acquire_write_lock(key, owner).await,
+            Self::Disabled(manager) => <DisabledLockManager as LockManager>::acquire_write_lock(manager, key, owner).await,
         }
     }
 
     async fn acquire_locks_batch(&self, batch_request: BatchLockRequest) -> BatchLockResult {
-        match self {
-            Self::Enabled(manager) => manager.acquire_locks_batch(batch_request).await,
-            Self::Disabled(manager) => manager.acquire_locks_batch(batch_request).await,
-        }
+        self.acquire_locks_batch_fast(batch_request).await
     }
 
     fn get_lock_info(&self, key: &ObjectKey) -> Option<ObjectLockInfo> {

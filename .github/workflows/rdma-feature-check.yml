@@ -2,6 +2,8 @@ name: S3-over-RDMA feature check
 
 # Compile the optional RDMA features independently. The cuObject tests link
 # the NVIDIA SDK and exercise the host-side behavior on a CPU runner.
+# Pushes to main are compiled by rdma-build.yml; this workflow keeps the
+# rustfs-nixl unit tests, the cuObject SDK lane, and the weekly run.
 # Not a required check and not part of the `Test and Lint` aggregate.
 
 on:
@@ -29,10 +31,16 @@ concurrency:
   group: rdma-feature-check-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 jobs:
   nixl-check:
     name: cargo check and unit tests (nixl)
-    runs-on: sm-standard-4
+    # Metadata-only check of rustfs plus host-memory unit tests of rustfs-nixl;
+    # needs no RDMA device and fits inside GitHub-hosted disk with the hosted cache.
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -46,7 +54,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-feat-nixl
+          cache-shared-key: ci-e2e-distributed-hosted
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
 
@@ -79,7 +87,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-feat-cuobject
+          cache-shared-key: ci-e2e-distributed-hosted
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
       - name: Check the cuObject crates without the NVIDIA SDK

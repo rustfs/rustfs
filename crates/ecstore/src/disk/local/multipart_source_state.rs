@@ -175,6 +175,36 @@ impl ValidatedOwnedCertificate {
 }
 
 impl LocalDisk {
+    pub(super) async fn get_disk_slot_and_cohort(&self, disk_id: Uuid) -> Result<(usize, usize, Vec<Uuid>)> {
+        {
+            let format_info = self.format_info.read().await;
+            if let Some(cached) = &format_info.slot_cohort
+                && cached.disk_id == disk_id
+                && cached.data.as_ptr() == format_info.data.as_ptr()
+                && cached.data.len() == format_info.data.len()
+            {
+                return Ok((cached.set, cached.physical_slot, cached.disk_ids.clone()));
+            }
+        }
+        let format_bytes = self.format_info.read().await.data.clone();
+        let format = crate::disk::format::FormatV3::try_from(format_bytes.as_ref()).map_err(|_| DiskError::CorruptedBackend)?;
+        let (set, physical_slot) = format.find_disk_index_by_disk_id(disk_id)?;
+        let disk_ids = format.erasure.sets.get(set).ok_or(DiskError::CorruptedBackend)?.clone();
+        {
+            let mut format_info = self.format_info.write().await;
+            if format_info.data.as_ptr() == format_bytes.as_ptr() && format_info.data.len() == format_bytes.len() {
+                format_info.slot_cohort = Some(super::CachedSlotCohort {
+                    disk_id,
+                    data: format_bytes,
+                    set,
+                    physical_slot,
+                    disk_ids: disk_ids.clone(),
+                });
+            }
+        }
+        Ok((set, physical_slot, disk_ids))
+    }
+
     pub(super) async fn open_multipart_source_store(
         &self,
         path: &str,
@@ -195,12 +225,9 @@ impl LocalDisk {
             .await?
             .filter(|id| !id.is_nil())
             .ok_or(DiskError::UnformattedDisk)?;
-        let format = self.format_info.read().await.data.clone();
-        let format = crate::disk::format::FormatV3::try_from(format.as_ref()).map_err(|_| DiskError::CorruptedBackend)?;
-        let (set, physical_slot) = format.find_disk_index_by_disk_id(disk_id)?;
-        let disk_ids = format.erasure.sets.get(set).ok_or(DiskError::CorruptedBackend)?.clone();
+        let (_set, physical_slot, disk_ids) = self.get_disk_slot_and_cohort(disk_id).await?;
         if (self.endpoint.disk_idx >= 0 && self.endpoint.disk_idx as usize != physical_slot)
-            || (self.endpoint.set_idx >= 0 && self.endpoint.set_idx as usize != set)
+            || (self.endpoint.set_idx >= 0 && self.endpoint.set_idx as usize != _set)
         {
             return Err(DiskError::ConditionalDeleteConflict);
         }
@@ -272,7 +299,17 @@ pub(super) struct FileStamp {
 impl FileStamp {
     pub(super) fn from_path(path: &Path) -> Option<Self> {
         let meta = std::fs::symlink_metadata(path).ok()?;
-        Some(Self {
+        Some(Self::from_metadata(&meta))
+    }
+
+    #[cfg(unix)]
+    pub(in crate::disk) fn from_file(file: &std::fs::File) -> Option<Self> {
+        let meta = file.metadata().ok()?;
+        Some(Self::from_metadata(&meta))
+    }
+
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
             len: meta.len(),
             modified: meta.modified().ok(),
             #[cfg(unix)]
@@ -280,7 +317,7 @@ impl FileStamp {
                 use std::os::unix::fs::MetadataExt;
                 meta.ino()
             },
-        })
+        }
     }
 
     #[cfg(unix)]
@@ -314,9 +351,14 @@ const ACTIVE_MULTIPART_SOURCE_HEADS_PER_SHARD: usize = 64;
 static ACTIVE_MULTIPART_SOURCE_HEADS: std::sync::LazyLock<os::ShardedPathCache<ActiveMultipartSourceEntry>> =
     std::sync::LazyLock::new(|| os::ShardedPathCache::new(ACTIVE_MULTIPART_SOURCE_HEADS_PER_SHARD));
 
-pub(super) fn put_active_multipart_source_head(source: impl AsRef<Path>, raw: Bytes, fi: FileInfo) {
+pub(super) fn put_active_multipart_source_head_with_stamp(
+    source: impl AsRef<Path>,
+    raw: Bytes,
+    fi: FileInfo,
+    precomputed_stamp: Option<FileStamp>,
+) {
     let source = source.as_ref();
-    let Some(head_stamp) = FileStamp::from_path(&source.join(STORAGE_FORMAT_FILE)) else {
+    let Some(head_stamp) = precomputed_stamp.or_else(|| FileStamp::from_path(&source.join(STORAGE_FORMAT_FILE))) else {
         return;
     };
     ACTIVE_MULTIPART_SOURCE_HEADS.insert(
@@ -367,10 +409,14 @@ pub(super) fn has_active_multipart_source_head(source: &Path) -> bool {
     true
 }
 
-pub(super) fn has_clean_active_multipart_source(source: &Path) -> bool {
-    let Some((head_stamp, clean)) =
-        ACTIVE_MULTIPART_SOURCE_HEADS.with_get(source, |entry| (entry.head_stamp, entry.unsettled_parts.is_empty()))
-    else {
+pub(super) fn has_clean_active_multipart_source(source: &Path, part_number: Option<usize>) -> bool {
+    let Some((head_stamp, clean)) = ACTIVE_MULTIPART_SOURCE_HEADS.with_get(source, |entry| {
+        let clean = match part_number {
+            Some(num) => !entry.unsettled_parts.contains(&num),
+            None => entry.unsettled_parts.is_empty(),
+        };
+        (entry.head_stamp, clean)
+    }) else {
         return false;
     };
     if !stamp_matches_active_disk(source, head_stamp) {
@@ -378,6 +424,51 @@ pub(super) fn has_clean_active_multipart_source(source: &Path) -> bool {
         return false;
     }
     clean
+}
+
+#[cfg(test)]
+pub(super) fn has_active_multipart_source_matching(
+    source: &Path,
+    expected_data_dir: Option<Uuid>,
+    expected_mod_time: Option<time::OffsetDateTime>,
+) -> bool {
+    if expected_data_dir.is_none_or(|dir| dir.is_nil()) || expected_mod_time.is_none() {
+        return false;
+    }
+    let Some((head_stamp, matches)) = ACTIVE_MULTIPART_SOURCE_HEADS.with_get(source, |entry| {
+        let matches = !entry.fi.deleted && entry.fi.data_dir == expected_data_dir && entry.fi.mod_time == expected_mod_time;
+        (entry.head_stamp, matches)
+    }) else {
+        return false;
+    };
+    if !stamp_matches_active_disk(source, head_stamp) {
+        ACTIVE_MULTIPART_SOURCE_HEADS.remove(source);
+        return false;
+    }
+    matches
+}
+
+pub(super) fn check_active_multipart_source_matching_and_clean_part(
+    source: &Path,
+    expected_data_dir: Option<Uuid>,
+    expected_mod_time: Option<time::OffsetDateTime>,
+    part_number: usize,
+) -> (bool, bool) {
+    if part_number == 0 || expected_data_dir.is_none_or(|dir| dir.is_nil()) || expected_mod_time.is_none() {
+        return (false, false);
+    }
+    let Some((head_stamp, matches, clean)) = ACTIVE_MULTIPART_SOURCE_HEADS.with_get(source, |entry| {
+        let matches = !entry.fi.deleted && entry.fi.data_dir == expected_data_dir && entry.fi.mod_time == expected_mod_time;
+        let clean = !entry.unsettled_parts.contains(&part_number);
+        (entry.head_stamp, matches, clean)
+    }) else {
+        return (false, false);
+    };
+    if !stamp_matches_active_disk(source, head_stamp) {
+        ACTIVE_MULTIPART_SOURCE_HEADS.remove(source);
+        return (false, false);
+    }
+    (matches, matches && clean)
 }
 
 pub(super) fn begin_active_multipart_part_transaction(source: &Path, part_number: usize) {
@@ -432,8 +523,37 @@ pub(super) fn finish_active_multipart_part_transaction(
     ACTIVE_MULTIPART_SOURCE_HEADS.remove_if_mut(source, |entry| !entry.unsettled_parts.remove(&part_number));
 }
 
+#[inline]
+fn data_dir_matches_str(data_dir: Uuid, expected_data_dir: &str) -> bool {
+    let mut buf = Uuid::encode_buffer();
+    data_dir.hyphenated().encode_lower(&mut buf) == expected_data_dir
+}
+
+pub(super) fn has_cached_active_multipart_source_part(source: &Path, expected_data_dir: &str, part_number: usize) -> bool {
+    ACTIVE_MULTIPART_SOURCE_HEADS
+        .with_get(source, |entry| {
+            entry.unsettled_parts.is_empty()
+                && entry
+                    .fi
+                    .data_dir
+                    .filter(|dir| !dir.is_nil())
+                    .is_some_and(|dir| data_dir_matches_str(dir, expected_data_dir))
+                && entry.parts.contains_key(&part_number)
+        })
+        .unwrap_or(false)
+}
+
 pub(super) fn get_active_multipart_source_part_with_head(
     source: &Path,
+    part_number: usize,
+    head_already_verified: bool,
+) -> Option<rustfs_filemeta::ObjectPartInfo> {
+    get_active_multipart_source_part_with_head_in_dir(source, None, part_number, head_already_verified)
+}
+
+pub(super) fn get_active_multipart_source_part_with_head_in_dir(
+    source: &Path,
+    expected_data_dir: Option<&str>,
     part_number: usize,
     head_already_verified: bool,
 ) -> Option<rustfs_filemeta::ObjectPartInfo> {
@@ -443,6 +563,11 @@ pub(super) fn get_active_multipart_source_part_with_head(
                 return None;
             }
             let data_dir = entry.fi.data_dir.filter(|dir| !dir.is_nil())?;
+            if let Some(expected_dir) = expected_data_dir
+                && !data_dir_matches_str(data_dir, expected_dir)
+            {
+                return None;
+            }
             let (expected_stamp, part) = entry.parts.get(&part_number)?;
             Some((entry.head_stamp, data_dir, *expected_stamp, part.clone()))
         })
@@ -998,6 +1123,7 @@ impl SourceStore {
         if certificate.round.round != round || round.is_nil() {
             return Err(DiskError::FileCorrupt);
         }
+        invalidate_active_multipart_source_head(&self.source);
         let raw = encode(certificate)?;
         let digest = raw_sha(&raw);
         let path = certificate_path(&self.source, round, ready);
@@ -1615,10 +1741,8 @@ impl LocalDisk {
         if self.root != proof.root || self.io_root() != proof.base || self.get_disk_id().await? != Some(proof.disk_id) {
             return Err(DiskError::ConditionalDeleteConflict);
         }
-        let format = self.format_info.read().await.data.clone();
-        let format = crate::disk::format::FormatV3::try_from(format.as_ref()).map_err(|_| DiskError::CorruptedBackend)?;
-        let (set, slot) = format.find_disk_index_by_disk_id(proof.disk_id)?;
-        if slot != proof.physical_slot || format.erasure.sets.get(set) != Some(&proof.disk_ids) {
+        let (_set, slot, cohort) = self.get_disk_slot_and_cohort(proof.disk_id).await?;
+        if slot != proof.physical_slot || cohort != proof.disk_ids {
             return Err(DiskError::ConditionalDeleteConflict);
         }
         let volume = proof.publication.lineage.bucket.clone();
@@ -2784,10 +2908,7 @@ impl LocalDisk {
             .await?
             .filter(|id| !id.is_nil())
             .ok_or(DiskError::UnformattedDisk)?;
-        let format = self.format_info.read().await.data.clone();
-        let format = crate::disk::format::FormatV3::try_from(format.as_ref()).map_err(|_| DiskError::CorruptedBackend)?;
-        let (set, slot) = format.find_disk_index_by_disk_id(disk_id)?;
-        let cohort = format.erasure.sets.get(set).ok_or(DiskError::CorruptedBackend)?;
+        let (_set, slot, cohort) = self.get_disk_slot_and_cohort(disk_id).await?;
         if anchor.protocol_version != MULTIPART_SOURCE_PROTOCOL_VERSION
             || anchor.disk_id != disk_id
             || anchor.physical_slot != slot

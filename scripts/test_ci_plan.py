@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -87,7 +88,7 @@ shift 2
         self.repo = Repository(Path(self.temp.name))
 
     def test_dependency_graph_includes_renamed_target_dev_build_and_proc_macro_edges(self):
-        packages, graph = gate.cargo_graph(self.repo.root, self.repo.base)
+        _, graph, members = gate.cargo_graph(self.repo.root, self.repo.base)
         self.assertEqual(graph['consumer'], {'leaf', 'macro'})
         self.assertEqual(gate.closure({'leaf'}, graph, reverse=True), {'leaf', 'consumer', 'rustfs'})
         self.assertEqual(gate.closure({'macro'}, graph, reverse=True), {'macro', 'consumer', 'rustfs'})
@@ -96,8 +97,31 @@ shift 2
         self.assertEqual(plan['proposed']['packages'], ['consumer', 'core', 'leaf', 'rustfs'])
         self.assertFalse(plan['proposed']['connect'])
         self.assertTrue(plan['connect'])
-        self.assertEqual(plan['packages'], sorted(set(packages) - {'e2e_test'}))
+        self.assertEqual(plan['packages'], sorted(members - {'e2e_test'}))
         self.assertEqual(plan['policy']['rollout'], 'shadow')
+
+    def test_excluded_path_dependencies_influence_selection_without_becoming_targets(self):
+        manifest = self.repo.root / 'Cargo.toml'
+        self.repo.write('Cargo.toml', manifest.read_text().replace('[workspace.dependencies]',
+                        'exclude = ["vendor/*"]\n[workspace.dependencies]'))
+        self.repo.write('consumer/Cargo.toml',
+                        (self.repo.root / 'consumer/Cargo.toml').read_text()
+                        + '[dependencies]\nfaults = {path="../vendor/faults"}\nimplicit = {path="../implicit"}\n')
+        self.repo.write('vendor/faults/Cargo.toml', '[package]\nname="faults"\nversion="0.1.0"\n'
+                        '[dependencies]\nruntime = {path="../runtime"}\n')
+        self.repo.write('vendor/runtime/Cargo.toml', '[package]\nname="runtime"\nversion="0.1.0"\n')
+        self.repo.write('implicit/Cargo.toml', '[package]\nname="implicit"\nversion="0.1.0"\n')
+        self.repo.write(gate.POLICY_PATH, json.dumps(dict(self.repo.policy, rollout='enforced')))
+        baseline = self.repo.commit()
+
+        self.repo.write('vendor/runtime/src/lib.rs', '// changed\n')
+        head = self.repo.commit()
+        plan = self.repo.plan(head, base=baseline)
+        self.assertFalse(plan['full_validation'])
+        self.assertEqual(plan['packages'], ['consumer', 'core', 'rustfs'])
+
+        full = self.repo.plan(head, base=baseline, event='push')
+        self.assertEqual(full['packages'], ['consumer', 'core', 'implicit', 'leaf', 'macro', 'rustfs'])
 
     def test_deleted_or_moved_source_keeps_original_dependents(self):
         (self.repo.root / 'leaf/src/lib.rs').rename(self.repo.root / 'core/src/moved.rs')
@@ -351,7 +375,7 @@ shift 2
     def test_actual_workflow_bootstrap_never_executes_pr_policy_and_upgrades_legacy_output(self):
         workflow = gate.workflow_document((Path(gate.__file__).resolve().parent.parent / '.github/workflows/ci.yml').read_text())
         body = next(step['run'] for step in workflow['jobs']['classify-changes']['steps'] if step.get('id') == 'scope')
-        self.repo.write('scripts/ci_gate.py', "import os\nwith open(os.environ['GITHUB_OUTPUT'], 'a') as output: output.write('mode=docs\\npackages=[\"core\"]\\nplan={}\\ngateway_smoke=false\\n')\n")
+        self.repo.write('scripts/ci_gate.py', "import os\nwith open(os.environ['GITHUB_OUTPUT'], 'a') as output: output.write('mode=docs\\npackages=[\"core\"]\\nplan={}\\nplan_contract=11\\n')\n")
         base = self.repo.commit()
         self.repo.write('scripts/ci_gate.py', 'raise SystemExit(71)\n')
         head = self.repo.commit()
@@ -505,7 +529,7 @@ class GateTests(unittest.TestCase):
         stale = self.plan()
         stale['jobs'] = dict(stale['jobs'], **{'connect-feature-boundaries': 'success',
                                               'uring-integration': 'success',
-                                              'test-and-lint-rio-v2': 'success',
+                                              'test-and-lint-m-compatible': 'success',
                                               'test-and-lint-protocols': 'success'})
         stale['not_applicable'] = {job: 'fixture' for job, state in stale['jobs'].items() if state == 'skipped'}
         expected = gate.expected_results('full', 'pull_request', 'refs/heads/main')
@@ -560,6 +584,22 @@ class GateTests(unittest.TestCase):
         jobs[gate.LINT_JOB]['steps'] = [{'run': 'cargo clippy --all-targets -- -D warnings'}]
         jobs[gate.ADVISORIES_JOB]['runs-on'] = 'ubuntu-latest'
         jobs[gate.ADVISORIES_JOB]['steps'] = [{'run': 'python3 scripts/security/check_advisories.py --output artifacts/advisories/advisories-gate.json'}]
+        jobs[gate.SECURITY_INPUT_JOB] = {
+            'name': 'Security Input Gate',
+            'needs': ['classify-changes'],
+            'if': "github.event_name != 'pull_request' || github.event.action != 'closed'",
+            'uses': gate.SECURITY_INPUT_WORKFLOW,
+            'with': {
+                'mode': 'smoke',
+                'targets': 'auto',
+                'max_total_time': '60',
+                'base_sha': '${{ github.event.pull_request.base.sha }}',
+                'head_sha': '${{ github.sha }}',
+                'event_name': '${{ github.event_name }}',
+                'ref_name': '${{ github.ref }}',
+                'ci_mode': '${{ needs.classify-changes.outputs.mode }}',
+            },
+        }
         jobs['workspace-tests']['needs'] = [gate.ARCHIVE_PRODUCER]
         jobs['classify-changes']['steps'] = [{'id': 'scope', 'run': f"grep -q '^plan_contract={gate.PLAN_CONTRACT}$' \"$GITHUB_OUTPUT\""}]
         jobs['test-and-lint-protocols']['strategy'] = {'matrix': {'features': [
@@ -626,9 +666,10 @@ class GateTests(unittest.TestCase):
              'warm-ci-feat-proto builds after an exact cache hit'),
         ]
         warm_key = key(json.loads(original)['cache-warm.yml'], 'warm-ci-dev')['cache-shared-key']
-        readers = [(workflow, job) for workflow in ('ci.yml', 'reference-parity.yml') for job, block in json.loads(original)[workflow].items()
+        reader_workflows = [name for name in json.loads(original) if name != 'cache-warm.yml']
+        readers = [(workflow, job) for workflow in reader_workflows for job, block in json.loads(original)[workflow].items()
                    if any(item.get('with', {}).get('cache-shared-key') == warm_key for item in block.get('steps', []))]
-        self.assertEqual(len(readers), 6)
+        self.assertEqual(len(readers), 14)
         for workflow, job in (('cache-warm.yml', 'warm-ci-dev'), ('ci.yml', 'workspace-clippy'), ('reference-parity.yml', 'build-candidate')):
             mutations.append((lambda d, workflow=workflow, job=job: key(d[workflow], job).update({'cache-shared-key': 'ci-dev-0'}),
                               f'{workflow} {job} uses cache key ci-dev-0; the ci-dev key for these warm commands is {warm_key}'))
@@ -779,6 +820,95 @@ class GateTests(unittest.TestCase):
             changed = copy.deepcopy(workflow)
             mutate(changed)
             self.assertIn(message, self.check(changed), case)
+
+    def test_security_input_gate_lane_gates_every_event_and_validates_contract(self):
+        job = gate.SECURITY_INPUT_JOB
+        self.assertIn(job, gate.ALWAYS_JOBS)
+        for event, mode in (('pull_request', 'docs'), ('pull_request', 'e2e'), ('pull_request', 'full'),
+                            ('push', 'full'), ('push', 'proven'), ('merge_group', 'full'),
+                            ('schedule', 'full'), ('workflow_dispatch', 'full')):
+            plan = self.plan(event, mode)
+            self.assertEqual(plan['jobs'][job], 'success', (event, mode))
+            self.assertEqual(gate.verify_results(self.needs(plan), event, plan['ref']), [])
+            for bad in ('failure', 'cancelled', 'skipped', None):
+                needs = self.needs(plan)
+                needs[job]['result'] = bad
+                errors = gate.verify_results(needs, event, plan['ref'])
+                self.assertTrue(any(error.startswith(f'{job}: expected success') for error in errors), (event, mode, bad, errors))
+        workflow = self.workflow()
+        self.assertEqual(self.check(workflow), [])
+        for case, (mutate, message) in enumerate((
+            (lambda w: w['jobs']['required-checks']['needs'].remove(job), 'required-checks must directly depend on every verification job exactly once'),
+            (lambda w: w['jobs'][job].update({'name': 'Dynamic ${{ github.ref }}'}), f"{job} must keep stable display name 'Security Input Gate'"),
+            (lambda w: w['jobs'][job].update({'uses': './.github/workflows/other.yml'}), f'{job} must call reusable workflow {gate.SECURITY_INPUT_WORKFLOW}'),
+            (lambda w: w['jobs'][job].update({'needs': []}), f'{job} must depend on classify-changes for ci_mode'),
+            (lambda w: w['jobs'][job]['with'].pop('base_sha'), f'{job} missing required with inputs: base_sha'),
+            (lambda w: w['jobs'][job]['with'].update({'shell_cmd': 'id'}), f'{job} has unexpected with inputs: shell_cmd'),
+            (lambda w: w['jobs'][job]['with'].update({'mode': 'nightly'}), f'{job} must invoke fuzz.yml in smoke mode'),
+            (lambda w: w['jobs'][job].update({'continue-on-error': 'true'}), f'{job} cannot convert a validation failure into success'),
+        )):
+            changed = copy.deepcopy(workflow)
+            mutate(changed)
+            self.assertIn(message, self.check(changed), case)
+
+    def test_pull_request_cannot_use_a_changed_scope_selector_to_skip_checks(self):
+        root = Path(gate.__file__).resolve().parent.parent
+        workflow = gate.workflow_document((root / '.github/workflows/fuzz.yml').read_text())
+        step = next(step for step in workflow['jobs']['select-targets']['steps'] if step.get('id') == 'select')
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Repository(Path(directory))
+            selector = 'scripts/fuzz/select_targets.py'
+            for name in (selector, 'fuzz/Cargo.toml'):
+                repo.write(name, (root / name).read_text())
+            base = repo.commit()
+            repo.write('README.md', 'docs only')
+            benign_head = repo.commit()
+            environment = dict(os.environ, CALLER_EVENT='pull_request', CALLER_MODE='smoke', CALLER_TARGETS='auto',
+                               CALLER_BUDGET='60', CALLER_BASE_SHA=base, CALLER_CI_MODE='full',
+                               GITHUB_OUTPUT=str(repo.root / 'outputs'))
+
+            def select(head):
+                subprocess.run(['bash', '-eo', 'pipefail', '-c', step['run']], cwd=repo.root, capture_output=True,
+                               env=dict(environment, CALLER_HEAD_SHA=head), check=True)
+                return json.loads((repo.root / 'artifacts/security-input-gate/selection-manifest.json').read_text())
+
+            self.assertFalse(select(benign_head)['applicable'])
+            repo.write(selector, 'raise RuntimeError("candidate policy executed")')
+            selection = select(repo.commit())
+            self.assertTrue(selection['applicable'])
+            self.assertTrue(selection['run_mutants'])
+            self.assertEqual(selection['reason'], 'unverified_scope_policy')
+            manifest = tomllib.loads((root / 'fuzz/Cargo.toml').read_text())
+            self.assertEqual(selection['targets'], sorted(item['name'] for item in manifest['bin']))
+
+    def test_security_input_jobs_use_the_callers_event(self):
+        root = Path(gate.__file__).resolve().parent.parent
+        caller = gate.workflow_document((root / '.github/workflows/ci.yml').read_text())
+        workflow = gate.workflow_document((root / '.github/workflows/fuzz.yml').read_text())
+        jobs = workflow['jobs']
+        caller_job = caller['jobs'][gate.SECURITY_INPUT_JOB]
+        self.assertNotEqual(caller['concurrency']['group'], workflow['concurrency']['group'])
+        for scope, access in jobs['alert-on-failure']['permissions'].items():
+            self.assertEqual(access, 'read')
+            self.assertEqual(caller_job['permissions'][scope], access)
+        for event, mode, profile, expected in (
+            ('pull_request', 'smoke', '', (True, False, True)),
+            ('merge_group', 'smoke', '', (True, False, True)),
+            ('push', 'smoke', '', (True, False, True)),
+            ('schedule', 'smoke', '', (True, False, True)),
+            ('workflow_dispatch', 'smoke', '', (True, False, True)),
+            ('schedule', '', '', (False, True, False)),
+            ('workflow_dispatch', '', 'both', (True, True, False)),
+            ('workflow_dispatch', '', 'nightly', (False, True, False)),
+            ('workflow_dispatch', '', 'smoke', (True, False, False)),
+        ):
+            context = {'github.repository': 'rustfs/rustfs', 'github.event_name': event, 'inputs.mode': mode,
+                       'github.event.inputs.profile': profile, 'needs.select-targets.outputs.applicable': 'true',
+                       'needs.select-targets.outputs.has_targets': 'true'}
+            with self.subTest(event=event, mode=mode, profile=profile):
+                actual = tuple(gate.condition(jobs[job]['if'], context)
+                               for job in ('pr-fuzz-smoke', 'nightly-fuzz-corpus', 'security-input-gate-verdict'))
+                self.assertEqual(actual, expected)
 
     def test_semantic_yaml_equivalence_and_wiring_boundaries(self):
         workflow = self.workflow()

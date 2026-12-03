@@ -93,6 +93,55 @@ pub async fn init_disks(
     (res, errors)
 }
 
+/// Initialize pool disk handles during staged topology reload without reading
+/// or mutating live `instance_ctx.local_disk_map`.
+pub(crate) async fn init_disks_with_staged_locals(
+    instance_ctx: &InstanceContext,
+    eps: &Endpoints,
+    opt: &DiskOption,
+    staged_locals: &std::collections::HashMap<String, Option<DiskStore>>,
+) -> (Vec<Option<DiskStore>>, Vec<Option<DiskError>>) {
+    let mut futures = Vec::with_capacity(eps.as_ref().len());
+
+    for ep in eps.as_ref().iter() {
+        let staged = if ep.is_local {
+            staged_locals.get(&ep.to_string()).cloned()
+        } else {
+            None
+        };
+        futures.push(async move {
+            if ep.is_local {
+                match staged {
+                    Some(Some(disk)) => Ok(disk),
+                    Some(None) => Err(DiskError::VolumeNotFound),
+                    None => Err(DiskError::DiskNotFound),
+                }
+            } else {
+                crate::disk::new_disk_for_instance(instance_ctx, ep, opt).await
+            }
+        });
+    }
+
+    let mut res = Vec::with_capacity(eps.as_ref().len());
+    let mut errors = Vec::with_capacity(eps.as_ref().len());
+
+    let results = join_all(futures).await;
+    for result in results {
+        match result {
+            Ok(s) => {
+                res.push(Some(s));
+                errors.push(None);
+            }
+            Err(e) => {
+                res.push(None);
+                errors.push(Some(e));
+            }
+        }
+    }
+
+    (res, errors)
+}
+
 #[cfg(test)]
 pub async fn connect_load_init_formats(
     first_disk: bool,
@@ -120,14 +169,46 @@ pub(crate) async fn connect_load_init_formats_with_instance_ctx(
     set_drive_count: usize,
     deployment_id: Option<Uuid>,
 ) -> Result<LoadedFormat> {
+    connect_load_init_formats_inner(instance_ctx, first_disk, disks, set_count, set_drive_count, deployment_id, false).await
+}
+
+pub(crate) async fn connect_load_init_formats_staged(
+    instance_ctx: &Arc<InstanceContext>,
+    first_disk: bool,
+    disks: &mut [Option<DiskStore>],
+    set_count: usize,
+    set_drive_count: usize,
+    deployment_id: Option<Uuid>,
+) -> Result<LoadedFormat> {
+    connect_load_init_formats_inner(instance_ctx, first_disk, disks, set_count, set_drive_count, deployment_id, true).await
+}
+
+async fn connect_load_init_formats_inner(
+    instance_ctx: &Arc<InstanceContext>,
+    first_disk: bool,
+    disks: &mut [Option<DiskStore>],
+    set_count: usize,
+    set_drive_count: usize,
+    deployment_id: Option<Uuid>,
+    staged_mode: bool,
+) -> Result<LoadedFormat> {
     let (formats, errs, unformatted_bootstrap_routes) = load_format_erasure_all_observing_bootstrap_routes(disks, false).await;
 
     check_disk_fatal_errs(&errs)?;
     // Only the elected pool creator may replay a complete durable format plan.
     // Absence of pool metadata or an orphaned format temp file grants no authority.
     if first_disk
-        && let Some(format) =
-            resume_format_bootstrap(instance_ctx, disks, &formats, &errs, set_count, set_drive_count, deployment_id).await?
+        && let Some(format) = resume_format_bootstrap(
+            instance_ctx,
+            disks,
+            &formats,
+            &errs,
+            set_count,
+            set_drive_count,
+            deployment_id,
+            staged_mode,
+        )
+        .await?
     {
         return Ok(LoadedFormat {
             format,
@@ -199,7 +280,16 @@ pub(crate) async fn connect_load_init_formats_with_instance_ctx(
         match try_migrate_format(disks, &formats, set_count, set_drive_count, mode).await {
             Ok(LegacyFormatOutcome::Migrated { format, quorum_members }) => {
                 info!("Migrated format from MinIO config");
-                retain_format_quorum_members(instance_ctx, disks, &format, &quorum_members, None, set_drive_count).await?;
+                retain_format_quorum_members_with_mode(
+                    instance_ctx,
+                    disks,
+                    &format,
+                    &quorum_members,
+                    None,
+                    set_drive_count,
+                    staged_mode,
+                )
+                .await?;
                 return Ok(LoadedFormat {
                     format: *format,
                     pool_meta_bootstrap_authority: PoolMetaBootstrapAuthority::LegacyAdoption,
@@ -219,7 +309,8 @@ pub(crate) async fn connect_load_init_formats_with_instance_ctx(
             Err(e) => return Err(e),
         }
         if first_disk && fresh_bootstrap_proven {
-            let fm = init_format_erasure(instance_ctx, disks, set_count, set_drive_count, deployment_id).await?;
+            let fm = init_format_erasure_with_mode(instance_ctx, disks, set_count, set_drive_count, deployment_id, staged_mode)
+                .await?;
             return Ok(LoadedFormat {
                 format: fm,
                 pool_meta_bootstrap_authority: PoolMetaBootstrapAuthority::Fresh,
@@ -230,13 +321,14 @@ pub(crate) async fn connect_load_init_formats_with_instance_ctx(
     // Resolve legacy migration before admitting native reads. Blank replacement
     // slots contribute no votes and receive no formatting/bootstrap authority.
     if let Some((format, members)) = native_read_candidate {
-        retain_format_quorum_members(
+        retain_format_quorum_members_with_mode(
             instance_ctx,
             disks,
             &format,
             &members,
             Some(&unformatted_bootstrap_routes),
             set_drive_count,
+            staged_mode,
         )
         .await?;
         // Loading an existing format grants no authority to initialize pool
@@ -267,13 +359,14 @@ pub(crate) async fn connect_load_init_formats_with_instance_ctx(
         None => select_format_erasure_in_quorum(&formats, 0)?,
     };
     check_format_erasure_value_for_topology(&fm, formats.len(), set_drive_count)?;
-    retain_format_quorum_members(
+    retain_format_quorum_members_with_mode(
         instance_ctx,
         disks,
         &fm,
         &quorum_members,
         Some(&unformatted_bootstrap_routes),
         set_drive_count,
+        staged_mode,
     )
     .await?;
 
@@ -304,6 +397,7 @@ async fn verified_legacy_adoption_source(
     }
 }
 
+#[allow(dead_code)]
 pub(super) async fn retain_format_quorum_members(
     instance_ctx: &Arc<InstanceContext>,
     disks: &mut [Option<DiskStore>],
@@ -312,6 +406,27 @@ pub(super) async fn retain_format_quorum_members(
     unformatted_bootstrap_routes: Option<&[bool]>,
     set_drive_count: usize,
 ) -> Result<()> {
+    retain_format_quorum_members_with_mode(
+        instance_ctx,
+        disks,
+        format,
+        quorum_members,
+        unformatted_bootstrap_routes,
+        set_drive_count,
+        false,
+    )
+    .await
+}
+
+pub(super) async fn retain_format_quorum_members_with_mode(
+    instance_ctx: &Arc<InstanceContext>,
+    disks: &mut [Option<DiskStore>],
+    format: &FormatV3,
+    quorum_members: &[bool],
+    unformatted_bootstrap_routes: Option<&[bool]>,
+    set_drive_count: usize,
+    staged_mode: bool,
+) -> Result<()> {
     if set_drive_count == 0
         || quorum_members.len() != disks.len()
         || unformatted_bootstrap_routes.is_some_and(|routes| routes.len() != disks.len())
@@ -319,11 +434,15 @@ pub(super) async fn retain_format_quorum_members(
         return Err(Error::CorruptedFormat);
     }
 
-    let pool_idx = disks
-        .iter()
-        .flatten()
-        .map(|disk| disk.endpoint().pool_idx)
-        .find_map(|pool_idx| usize::try_from(pool_idx).ok());
+    let pool_idx = if staged_mode {
+        None
+    } else {
+        disks
+            .iter()
+            .flatten()
+            .map(|disk| disk.endpoint().pool_idx)
+            .find_map(|pool_idx| usize::try_from(pool_idx).ok())
+    };
     let registered_endpoints = if let Some(pool_idx) = pool_idx {
         instance_ctx
             .local_disk_set_drives()
@@ -384,18 +503,28 @@ pub(super) async fn retain_format_quorum_members(
             selected_local_disk_ids.push((disk_id, disk.endpoint().to_string()));
         }
     }
-    if bootstrap_routes.is_empty() {
-        quarantine_local_disks(instance_ctx, &quarantined_endpoints).await?;
-    } else {
-        quarantine_local_disks_preserving_bootstrap_routes(instance_ctx, &quarantined_endpoints, &bootstrap_routes).await?;
+    if !staged_mode {
+        if bootstrap_routes.is_empty() {
+            quarantine_local_disks(instance_ctx, &quarantined_endpoints).await?;
+        } else {
+            quarantine_local_disks_preserving_bootstrap_routes(instance_ctx, &quarantined_endpoints, &bootstrap_routes).await?;
+        }
     }
 
     for (disk, disk_id) in disks.iter().zip(member_disk_ids) {
         if let Some(disk) = disk {
-            disk.set_disk_id_state(disk_id).await?;
+            if staged_mode {
+                // During staged reload, update only the wrapper's in-memory ID
+                // without mutating `instance_ctx.local_disk_id_map` before cutover.
+                disk.set_disk_id(disk_id).await?;
+            } else {
+                disk.set_disk_id_state(disk_id).await?;
+            }
         }
     }
-    reconcile_local_disk_ids(instance_ctx, &local_pool_endpoints, &selected_local_disk_ids).await;
+    if !staged_mode {
+        reconcile_local_disk_ids(instance_ctx, &local_pool_endpoints, &selected_local_disk_ids).await;
+    }
     for (disk, belongs_to_quorum) in disks.iter_mut().zip(quorum_members) {
         if !belongs_to_quorum {
             *disk = None;
@@ -430,12 +559,24 @@ pub fn check_disk_fatal_errs(errs: &[Option<DiskError>]) -> disk::error::Result<
     Ok(())
 }
 
+#[allow(dead_code)]
 async fn init_format_erasure(
     instance_ctx: &Arc<InstanceContext>,
     disks: &mut [Option<DiskStore>],
     set_count: usize,
     set_drive_count: usize,
     deployment_id: Option<Uuid>,
+) -> Result<FormatV3> {
+    init_format_erasure_with_mode(instance_ctx, disks, set_count, set_drive_count, deployment_id, false).await
+}
+
+async fn init_format_erasure_with_mode(
+    instance_ctx: &Arc<InstanceContext>,
+    disks: &mut [Option<DiskStore>],
+    set_count: usize,
+    set_drive_count: usize,
+    deployment_id: Option<Uuid>,
+    staged_mode: bool,
 ) -> Result<FormatV3> {
     let mut fm = FormatV3::new(set_count, set_drive_count);
     if let Some(id) = deployment_id {
@@ -447,7 +588,8 @@ async fn init_format_erasure(
     write_format_file_all(disks, &fms).await?;
     let format = get_format_erasure_in_quorum(&fms, 0)?;
     let quorum_members = vec![true; disks.len()];
-    retain_format_quorum_members(instance_ctx, disks, &format, &quorum_members, None, set_drive_count).await?;
+    retain_format_quorum_members_with_mode(instance_ctx, disks, &format, &quorum_members, None, set_drive_count, staged_mode)
+        .await?;
     Ok(format)
 }
 

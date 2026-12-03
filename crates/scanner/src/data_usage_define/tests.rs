@@ -34,6 +34,20 @@ mod checkpoint_layouts;
 mod save_metrics;
 
 #[test]
+fn quota_exempt_pagination_keeps_physical_bytes_in_scanner_accounting() {
+    let mut summary = SizeSummary::default();
+    let info = ObjectInfo {
+        bucket: "rustfs-v-example".into(),
+        name: format!(".rustfs-table/{}/query-results/{}.session", uuid::Uuid::new_v4(), "a".repeat(64)),
+        size: 79,
+        ..Default::default()
+    };
+    summary.actions_accounting(&info, 64, 64);
+    assert_eq!(summary.total_size, 0);
+    assert_eq!(summary.tier_accounting_proof.physical_total, 79);
+}
+
+#[test]
 fn scoped_scan_coverage_metadata_preserves_map_compatibility() {
     #[derive(serde::Deserialize)]
     struct LegacyInfo {
@@ -224,6 +238,50 @@ impl AsyncRead for PrefixThenErrorReader {
         }
         Poll::Ready(Ok(()))
     }
+}
+
+#[tokio::test]
+async fn cache_body_comparison_requires_exact_bytes_and_verified_eof() {
+    use super::persistence::cache_body_matches;
+
+    let payload = vec![b'x'; 128 * 1024];
+    for (actual, expected, matches) in [
+        (payload.as_slice(), payload.as_slice(), true),
+        (&payload[..payload.len() - 1], payload.as_slice(), false),
+        (payload.as_slice(), &payload[..payload.len() - 1], false),
+        (b"".as_slice(), b"".as_slice(), true),
+        (b"x".as_slice(), b"".as_slice(), false),
+    ] {
+        assert_eq!(
+            cache_body_matches(&mut Cursor::new(actual), expected)
+                .await
+                .expect("compare cache body"),
+            matches,
+            "stored length {}, expected length {}",
+            actual.len(),
+            expected.len()
+        );
+    }
+
+    let mut reader = PrefixThenErrorReader {
+        prefix: Cursor::new(vec![b'y']),
+        failed: false,
+    };
+    assert!(
+        !cache_body_matches(&mut reader, &payload)
+            .await
+            .expect("an already divergent prefix needs no further reads")
+    );
+    assert!(!reader.failed, "the comparison must stop before polling the unread suffix");
+
+    let mut reader = PrefixThenErrorReader {
+        prefix: Cursor::new(payload.clone()),
+        failed: false,
+    };
+    assert!(
+        cache_body_matches(&mut reader, &payload).await.is_err(),
+        "matching bytes cannot establish equality until EOF succeeds"
+    );
 }
 
 #[derive(Debug)]
@@ -2358,7 +2416,7 @@ fn data_usage_cache_prepare_for_scan_fences_leader_epochs() {
 }
 
 #[test]
-fn prepare_bucket_checkpoint_migrates_legacy_epoch_bound_receipt() {
+fn prepare_bucket_checkpoint_preserves_current_and_migrates_legacy_frontiers() {
     let identity = valid_scan_identity();
     let source = DataUsageCacheSource::new(1, 2);
     let mut cache = DataUsageCache {
@@ -2392,7 +2450,9 @@ fn prepare_bucket_checkpoint_migrates_legacy_epoch_bound_receipt() {
             ..Default::default()
         },
     );
-    for legacy_digest in [
+    let current_digest = cache.coverage_prefix_digest("bucket/a").expect("current receipt digest");
+    for saved_digest in [
+        current_digest,
         cache
             .legacy_coverage_prefix_digest("bucket/a")
             .expect("epoch-bound receipt digest"),
@@ -2401,7 +2461,7 @@ fn prepare_bucket_checkpoint_migrates_legacy_epoch_bound_receipt() {
         let mut cache = cache.clone();
         cache.info.scan_coverage_receipt = Some(DataUsageScanCoverageReceipt {
             through: "bucket/a".to_string(),
-            digest: legacy_digest,
+            digest: saved_digest,
         });
         assert_eq!(cache.validated_scan_frontier(), Some("bucket/a"));
         assert_eq!(
@@ -2410,8 +2470,8 @@ fn prepare_bucket_checkpoint_migrates_legacy_epoch_bound_receipt() {
         );
         assert_eq!(cache.info.leader_epoch, 2);
         assert_eq!(cache.validated_scan_frontier(), Some("bucket/a"));
-        let digest = cache.info.scan_coverage_receipt.as_ref().expect("migrated receipt").digest;
-        assert_ne!(digest, legacy_digest);
+        let digest = cache.info.scan_coverage_receipt.as_ref().expect("retained receipt").digest;
+        assert_eq!(digest, current_digest);
         assert_ne!(digest, cache.v2_coverage_prefix_digest("bucket/a").expect("old reader v2 digest"));
         assert_ne!(
             digest,
@@ -2421,6 +2481,11 @@ fn prepare_bucket_checkpoint_migrates_legacy_epoch_bound_receipt() {
         );
         cache.cache.get_mut("bucket/a").expect("covered entry").failed_objects = 1;
         assert!(cache.validated_scan_frontier().is_none(), "tampered health debt invalidates coverage");
+        assert_eq!(
+            cache.prepare_bucket_checkpoint("bucket", 10, 3, source, TEST_PLAN_DIGEST, identity),
+            DataUsageCachePrepareOutcome::Reset
+        );
+        assert!(cache.validated_scan_frontier().is_none());
     }
 }
 
@@ -3104,7 +3169,7 @@ async fn test_retry_save_op_does_not_retry_namespace_lock_errors() {
         let attempts = attempts_clone.clone();
         async move {
             attempts.fetch_add(1, Ordering::SeqCst);
-            Err(StorageError::NamespaceLockQuorumUnavailable {
+            Err::<(), _>(StorageError::NamespaceLockQuorumUnavailable {
                 mode: "write",
                 bucket: RUSTFS_META_BUCKET.to_string(),
                 object: "buckets/.usage-cache.bin".to_string(),
@@ -4142,7 +4207,13 @@ fn durable_progress_rejects_reset_regression_and_uncommitted_discovery() {
     assert!(!before.advanced_from(&committed), "a reset is not progress");
     let mut replaced = committed.clone();
     replaced.identity.as_mut().expect("identity").publication_epoch += 1;
-    assert!(!replaced.advanced_from(&before));
+    assert!(
+        replaced.advanced_from(&before),
+        "a process-local publication epoch change is not cursor regression"
+    );
+    let mut replaced = committed.clone();
+    replaced.identity.as_mut().expect("identity").bucket_incarnation = uuid::Uuid::from_u128(8);
+    assert!(!replaced.advanced_from(&before), "a changed bucket scope is not progress");
     replaced = committed;
     replaced.started_plan = Some(DataUsageScanPlanDigest([99; 32]));
     assert!(!replaced.advanced_from(&before), "plan changes alone cannot earn another turn");

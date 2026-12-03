@@ -14,7 +14,7 @@
 
 //! Gateway registrations for object copy and multipart completion.
 
-use super::object_write::{request_version_id, retain_until};
+use super::object_write::{request_version_id, retain_until_with_offset};
 use super::{OpRow, Served, row};
 use crate::app::multipart_usecase::{UploadPartCopyWriteInput, UploadPartTarget};
 use crate::app::object_usecase::{
@@ -27,7 +27,7 @@ use crate::storage_api::server::http::access::access_owned::object_commit::{
     authorize_upload_part_copy, check_copy_source_owner,
 };
 use rustfs_gateway::{CopySourceForm, Req, Resp, dto};
-use rustfs_gateway_types::{CopySourceValue, ETag};
+use rustfs_gateway_types::CopySourceValue;
 use rustfs_s3_ops::S3Operation;
 use rustfs_s3_types::{S3Result, s3_error};
 use std::sync::Arc;
@@ -85,7 +85,10 @@ impl Served for dto::CopyObject {
             query_version: version_id.as_deref(),
             tagging: input.tagging.as_deref(),
             tagging_directive: input.tagging_directive.as_ref().map(|value| value.as_str()),
-            retain_until: retain_until(input.object_lock_retain_until_date.as_ref())?,
+            retain_until: retain_until_with_offset(
+                input.object_lock_retain_until_date.as_ref(),
+                request.context().object_lock_retain_until_offset_seconds(),
+            )?,
             legal_hold: input.object_lock_legal_hold_status.is_some(),
             retention: input.object_lock_mode.is_some() || input.object_lock_retain_until_date.is_some(),
         };
@@ -94,7 +97,8 @@ impl Served for dto::CopyObject {
 
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
         let source = copy_source(&request)?;
-        let input = copy_input(request.into_input(), source, request_version_id(&envelope))?;
+        let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
+        let input = copy_input(request.into_input(), source, request_version_id(&envelope), retain_until_offset)?;
         let output = DefaultObjectUsecase::with_context(context)
             .execute_copy_object_owned(envelope, input)
             .await?;
@@ -136,8 +140,16 @@ impl Served for dto::UploadPartCopy {
             part_number: input.part_number,
             copy_source: source,
             copy_source_range: input.copy_source_range,
-            copy_source_if_match: copy_condition(input.copy_source_if_match.as_deref())?,
-            copy_source_if_none_match: copy_condition(input.copy_source_if_none_match.as_deref())?,
+            copy_source_if_match: input
+                .copy_source_if_match
+                .as_deref()
+                .map(CopySourceCondition::parse)
+                .transpose()?,
+            copy_source_if_none_match: input
+                .copy_source_if_none_match
+                .as_deref()
+                .map(CopySourceCondition::parse)
+                .transpose()?,
             copy_source_dates: CopySourceDates::new(input.copy_source_if_modified_since, input.copy_source_if_unmodified_since),
             sse_customer_algorithm: input.sse_customer_algorithm,
             sse_customer_key: input.sse_customer_key.map(|key| key.expose_secret().to_owned()),
@@ -191,26 +203,11 @@ fn copy_source<O: rustfs_gateway::Operation<DerivedResources = rustfs_gateway::C
     }))
 }
 
-fn copy_condition(value: Option<&str>) -> S3Result<Option<CopySourceCondition>> {
-    value
-        .map(|value| {
-            let tag =
-                ETag::parse_http_header(value).map_err(|_| s3_error!(InvalidArgument, "Invalid copy source ETag condition"))?;
-            Ok(if tag.is_any() {
-                CopySourceCondition::Any
-            } else if tag.is_weak() {
-                CopySourceCondition::Weak
-            } else {
-                CopySourceCondition::Strong(tag.opaque_tag().to_owned())
-            })
-        })
-        .transpose()
-}
-
 fn copy_input(
     input: dto::CopyObjectInput,
     copy_source: Option<CopySourceValue>,
     version_id: Option<String>,
+    retain_until_offset: Option<i32>,
 ) -> S3Result<CopyObjectWriteInput> {
     Ok(CopyObjectWriteInput {
         copy_source,
@@ -232,8 +229,16 @@ fn copy_input(
         metadata: Some(input.metadata.into_iter().collect()),
         tagging: input.tagging,
         tagging_directive: input.tagging_directive.map(|value| value.as_str().to_owned()),
-        copy_source_if_match: copy_condition(input.copy_source_if_match.as_deref())?,
-        copy_source_if_none_match: copy_condition(input.copy_source_if_none_match.as_deref())?,
+        copy_source_if_match: input
+            .copy_source_if_match
+            .as_deref()
+            .map(CopySourceCondition::parse)
+            .transpose()?,
+        copy_source_if_none_match: input
+            .copy_source_if_none_match
+            .as_deref()
+            .map(CopySourceCondition::parse)
+            .transpose()?,
         copy_source_dates: CopySourceDates::new(input.copy_source_if_modified_since, input.copy_source_if_unmodified_since),
         cache_control: input.cache_control,
         content_disposition: input.content_disposition,
@@ -244,7 +249,10 @@ fn copy_input(
         website_redirect_location: input.website_redirect_location,
         object_lock_legal_hold_status: input.object_lock_legal_hold_status.map(|value| value.as_str().to_owned()),
         object_lock_mode: input.object_lock_mode.map(|value| value.as_str().to_owned()),
-        object_lock_retain_until_date: retain_until(input.object_lock_retain_until_date.as_ref())?,
+        object_lock_retain_until_date: retain_until_with_offset(
+            input.object_lock_retain_until_date.as_ref(),
+            retain_until_offset,
+        )?,
         storage_class: input.storage_class.map(|value| value.as_str().to_owned()),
         checksum_algorithm: input.checksum_algorithm.map(|value| value.as_str().to_owned()),
     })

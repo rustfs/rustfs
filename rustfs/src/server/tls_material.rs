@@ -2383,6 +2383,7 @@ mod tests {
     #[serial_test::serial]
     async fn http3_certificate_reload_updates_handshakes_and_retains_valid_config() {
         use crate::server::http3::tests::{client_endpoint, connect};
+        ensure_rustls_crypto_provider();
         let dir = TempDir::new().expect("TLS directory");
         write_test_cert_pair(dir.path(), "localhost");
         let snapshot = load_tls_material(dir.path().to_str().expect("TLS path"))

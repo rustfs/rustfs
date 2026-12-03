@@ -200,11 +200,15 @@ pub(crate) mod server {
             RemoteBackgroundIo, ServerContextSlot, TONIC_RPC_PREFIX, normalize_tonic_rpc_audience,
             rpc_auth_is_resource_exhausted, rpc_background_admission, tonic_boot_epoch_challenge,
             tonic_boot_epoch_response_headers_with_msgpack_capability, tonic_msgpack_manifest_capability_requested,
-            tonic_rpc_auth_failure_reason, verify_tonic_rpc_signature_with_bootstrap, with_remote_background_io,
+            tonic_rpc_auth_failure_reason, verify_tonic_rpc_signature_with_bootstrap_and_peer, with_remote_background_io,
         };
 
         pub(crate) fn try_current_local_node_name() -> Option<String> {
             crate::storage::storage_api::try_current_local_node_name()
+        }
+
+        pub(crate) fn get_global_endpoints_opt() -> Option<crate::storage::storage_api::EndpointServerPools> {
+            crate::storage::storage_api::get_global_endpoints_opt()
         }
 
         #[cfg(test)]
@@ -259,14 +263,16 @@ pub(crate) mod server {
 
         pub(crate) mod tonic_service {
             #[cfg(test)]
+            pub(crate) use crate::storage::storage_api::tonic_service_consumer::make_scanner_control_server;
+            #[cfg(test)]
             pub(crate) use crate::storage::storage_api::tonic_service_consumer::make_server;
             #[cfg(test)]
             pub(crate) use crate::storage::storage_api::tonic_service_consumer::{
                 heal_topology_fingerprint, make_heal_control_server_for_source,
             };
             pub(crate) use crate::storage::storage_api::tonic_service_consumer::{
-                make_heal_control_server_with_cache, make_scanner_control_server, make_server_for_slot,
-                make_tier_mutation_control_server,
+                make_heal_control_server_with_cache, make_scanner_control_server_for_slot, make_server_for_slot,
+                make_tier_mutation_control_server_for_slot,
             };
         }
     }
@@ -283,7 +289,7 @@ pub(crate) mod server {
 
         pub(crate) mod request_context {
             pub(crate) use crate::storage::storage_api::request_context_consumer::{
-                RequestContext, extract_request_id_from_headers, spawn_traced,
+                RequestContext, extract_request_id_from_headers, in_propagated_request_id, spawn_traced,
             };
         }
     }
@@ -470,6 +476,29 @@ pub(crate) mod startup {
 
     pub(crate) mod services {
         pub(crate) use super::super::storage_contracts::StorageAdminApi;
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::StorageError;
+        #[cfg(all(test, unix))]
+        pub(crate) use crate::storage::storage_api::access_consumer::ReqInfo;
+        #[cfg(all(test, unix))]
+        pub(crate) use crate::storage::storage_api::contract::bucket::MakeBucketOptions;
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::contract::bucket::{BucketOperations, DeleteBucketOptions};
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::managed::ManagedObjectAccess;
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::managed::ManagedObjectOperation;
+        #[cfg(all(test, unix))]
+        pub(crate) use crate::storage::storage_api::managed::{
+            AccountNamespaceId, BucketHandle, BucketIncarnation, BucketKind, BucketPublicName, ManagedTableId,
+            make_managed_bucket,
+        };
+        #[cfg(all(test, unix))]
+        pub(crate) use crate::storage::storage_api::request_context_consumer::RequestContext;
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::test_consumer::sse::{
+            RecordingKmsKeyAuthorizer, TestAuthorizationHooks, kms_sse_dek_provider_for_test, set_sse_dek_provider_for_test,
+        };
         pub(crate) use crate::storage::storage_api::{ECStore, EndpointServerPools, ServerContextSlot};
     }
 
@@ -485,6 +514,7 @@ pub(crate) mod startup {
         pub(crate) use crate::storage::storage_api::ecstore_config::storageclass::{
             INLINE_BLOCK_ENV, OPTIMIZE_ENV, RRS_ENV, STANDARD_ENV,
         };
+        pub(crate) use crate::storage::storage_api::ecstore_storage::DynamicECStoreHandle;
         #[cfg(feature = "internode-transport")]
         pub(crate) use crate::storage::storage_api::rpc_consumer::{
             ExternalControlService, InstalledControlService, InternodeDataTransport, PeerControlClient,
@@ -510,7 +540,24 @@ pub(crate) mod workload {
     }
 }
 
+pub(crate) mod vector {
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::managed::{
+        AccountNamespaceId, BucketIncarnation, BucketPublicName, StorageBucketId,
+    };
+    pub(crate) use crate::storage::storage_api::managed::{
+        BucketHandle, BucketIdentityError, BucketKind, ManagedObjectAccess, ManagedObjectOperation, ManagedTableId,
+    };
+}
+
 pub(crate) mod table {
+    pub(crate) mod managed {
+        pub(crate) use crate::storage::storage_api::managed::{
+            AccountNamespaceId, BucketHandle, BucketIncarnation, BucketIncarnationFenceGuard, BucketKind, BucketPublicName,
+            ManagedBucketStorage, ManagedTableId, StorageBucketId,
+        };
+    }
+
     pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::check_valid_bucket_name_strict;
     pub(crate) use crate::storage::storage_api::ecstore_object::{WriteCommitGuard, WriteCompletion};
     pub(crate) use crate::storage::storage_api::request_context_consumer::spawn_traced_join;
@@ -552,8 +599,26 @@ pub(crate) mod table {
 
     #[cfg(test)]
     pub(crate) mod test_support {
-        pub(crate) use crate::storage::storage_api::contract::bucket::{BucketOperations, MakeBucketOptions};
+        pub(crate) use crate::storage::storage_api::contract::bucket::{
+            BUCKET_LIFECYCLE_LOCK_OBJECT, BucketOperations, MakeBucketOptions,
+        };
+        pub(crate) use crate::storage::storage_api::managed::HealOpts;
     }
+}
+
+pub(crate) mod pool_reload {
+    pub(crate) use crate::storage::storage_api::ecstore_config::com::{read_config, save_config};
+    pub(crate) use crate::storage::storage_api::ecstore_layout::{EndpointServerPools, SetupType};
+    pub(crate) use crate::storage::storage_api::ecstore_notification::{
+        NotificationSys, has_decommission_target_fence_fleet_proof, trigger_fleet_capability_probe_refresh,
+    };
+    pub(crate) use crate::storage::storage_api::ecstore_rpc::PeerRestClient;
+    pub(crate) use crate::storage::storage_api::ecstore_storage::{
+        CandidateDiskFormatState, CandidateDiskProbeReport, ECStore, PoolGeometrySummary, TopologyDiff, TopologyReloadMode,
+        TopologyTransitionKind, analyze_topology_transition, summarize_endpoint_pools,
+    };
+    pub(crate) use crate::storage::storage_api::heal_control_startup_consumer::compute_heal_topology_fingerprint;
+    pub(crate) use crate::storage::storage_api::{StorageError, get_global_notification_sys};
 }
 
 pub(crate) mod on_demand_migration {
@@ -572,6 +637,7 @@ pub(crate) mod on_demand_migration {
     pub(crate) use crate::storage::storage_api::ecstore_error::Error as StorageError;
     pub(crate) use crate::storage::storage_api::ecstore_object::WriteCompletion;
     pub(crate) use crate::storage::storage_api::ecstore_set_disk::get_lock_acquire_timeout;
+    pub(crate) use crate::storage::storage_api::ecstore_storage::DynamicECStoreHandle;
 
     #[cfg(test)]
     pub(crate) mod test_support {

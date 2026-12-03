@@ -104,12 +104,15 @@ fn manifest_data_file_metadata(value: &apache_avro::types::Value) -> TableCatalo
         {
             format.make_ascii_uppercase();
         }
-        // Iceberg maps with integer keys are encoded as Avro arrays; their entry order has no meaning.
+        // Iceberg maps with integer keys are encoded as Avro arrays; empty maps match null and entry order has no meaning.
         if matches!(
             name.as_str(),
             "column_sizes" | "value_counts" | "null_value_counts" | "nan_value_counts" | "lower_bounds" | "upper_bounds"
         ) && let Value::Array(entries) = &mut value
         {
+            if entries.is_empty() {
+                continue;
+            }
             entries.sort_by_key(|entry| avro_record_field(entry, "key").and_then(avro_i32_value));
         }
         metadata.insert(name, value);

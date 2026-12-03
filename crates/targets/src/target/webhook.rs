@@ -583,6 +583,10 @@ impl<E> Target<E> for WebhookTarget<E>
 where
     E: PluginEvent,
 {
+    fn replays_queued_payload(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> TargetID {
         self.id.clone()
     }

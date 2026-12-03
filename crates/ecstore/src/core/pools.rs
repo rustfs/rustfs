@@ -142,7 +142,7 @@ const DECOMMISSION_ENTRY_CONCURRENCY_DEFAULT_CAP: usize = 8;
 const DECOMMISSION_ENTRY_CONCURRENCY_HARD_CAP: usize = 64;
 const DECOMMISSION_ENTRY_WORKERS_PER_SET: usize = 2;
 const DECOMMISSION_CAPACITY_SNAPSHOT_CONCURRENCY: usize = 4;
-const DECOMMISSION_META_PREFIXES: [&str; 3] = [CONFIG_PREFIX, BUCKET_META_PREFIX, ILM_META_PREFIX];
+const DECOMMISSION_META_PREFIXES: [&str; 5] = [CONFIG_PREFIX, BUCKET_META_PREFIX, ILM_META_PREFIX, "s3tables", "s3vectors"];
 const DECOMMISSION_CAPACITY_LEGACY_MODEL_VERSION: u16 = 1;
 const DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION: u16 = 2;
 #[cfg(test)]
@@ -1164,25 +1164,80 @@ fn capacity_target_physical_bytes(data_bytes: usize, layout: DecommissionErasure
     Ok(capacity_mul_div_ceil(data_bytes, layout.width(), layout.data))
 }
 
+fn directory_owned_bytes_excluding_meta_sync(root: &std::path::Path) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if dir == root && name.to_string_lossy() == crate::disk::RUSTFS_META_BUCKET {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(usize::try_from(meta.len()).unwrap_or(usize::MAX));
+            }
+        }
+    }
+    total
+}
+
 async fn decommission_owned_physical_usage(sets: &Sets, layout: DecommissionErasureLayout) -> HashMap<i32, usize> {
+    let bypass_shared_mount_check = rustfs_utils::get_env_bool_with_aliases(
+        rustfs_config::ENV_UNSAFE_BYPASS_DISK_CHECK,
+        &[rustfs_config::ENV_MINIO_CI],
+        rustfs_config::DEFAULT_UNSAFE_BYPASS_DISK_CHECK,
+    );
     let mut usage = HashMap::with_capacity(sets.disk_set.len());
     for (set_index, set) in sets.disk_set.iter().enumerate() {
-        let Ok(cache) = load_data_usage_cache(set.as_ref(), DATA_USAGE_CACHE_NAME).await else {
+        let Ok(set_index_i32) = i32::try_from(set_index) else {
             continue;
         };
-        let data_usage = cache.dui(DATA_USAGE_ROOT, &[]);
-        if !data_usage.is_complete_bucket_usage_snapshot() {
-            continue;
+        if let Ok(cache) = load_data_usage_cache(set.as_ref(), DATA_USAGE_CACHE_NAME).await {
+            let data_usage = cache.dui(DATA_USAGE_ROOT, &[]);
+            if data_usage.is_complete_bucket_usage_snapshot()
+                && let Ok(logical_bytes) = usize::try_from(data_usage.objects_total_size)
+            {
+                // The data-usage snapshot excludes unrelated files on a shared mount.
+                // Convert logical object bytes to the source set's physical EC footprint.
+                usage.insert(set_index_i32, capacity_mul_div_ceil(logical_bytes, layout.width(), layout.data));
+                continue;
+            }
         }
-        let Ok(logical_bytes) = usize::try_from(data_usage.objects_total_size) else {
-            continue;
-        };
-        let Ok(set_index) = i32::try_from(set_index) else {
-            continue;
-        };
-        // The data-usage snapshot excludes unrelated files on a shared mount.
-        // Convert logical object bytes to the source set's physical EC footprint.
-        usage.insert(set_index, capacity_mul_div_ceil(logical_bytes, layout.width(), layout.data));
+        if bypass_shared_mount_check {
+            let local_roots: Vec<std::path::PathBuf> = sets
+                .endpoints
+                .endpoints
+                .as_ref()
+                .iter()
+                .filter(|ep| ep.is_local && ep.set_idx == set_index_i32)
+                .map(|ep| std::path::PathBuf::from(ep.get_file_path()))
+                .collect();
+            if !local_roots.is_empty()
+                && let Ok(max_drive_bytes) = tokio::task::spawn_blocking(move || {
+                    local_roots
+                        .iter()
+                        .map(|root| directory_owned_bytes_excluding_meta_sync(root))
+                        .max()
+                        .unwrap_or(0)
+                })
+                .await
+            {
+                usage.insert(set_index_i32, max_drive_bytes.saturating_mul(layout.width()));
+            }
+        }
     }
     usage
 }
@@ -13629,17 +13684,6 @@ impl ECStore {
         target_pool_indices: &[usize],
         admission: DecommissionCapacityAdmission,
     ) -> Result<rustfs_lock::NamespaceLockGuard> {
-        Ok(self
-            .acquire_external_decommission_capacity_fence_with_active_source(target_pool_indices, admission)
-            .await?
-            .0)
-    }
-
-    pub(crate) async fn acquire_external_decommission_capacity_fence_with_active_source(
-        &self,
-        target_pool_indices: &[usize],
-        admission: DecommissionCapacityAdmission,
-    ) -> Result<(rustfs_lock::NamespaceLockGuard, bool)> {
         let save_guard = self.pool_meta_save_gate.read().await;
         let (pool_meta_guard, snapshot) = self
             .acquire_pool_meta_read_guard(&save_guard, "target capacity admission failed")
@@ -13660,9 +13704,7 @@ impl ECStore {
         for target_pool_index in target_pool_indices.iter().copied() {
             ensure_external_decommission_target_admission(&snapshot, target_pool_index, admission)?;
         }
-        let has_active_source = pool_meta_has_active_decommission(&snapshot);
-        drop(save_guard);
-        Ok((pool_meta_guard, has_active_source))
+        Ok(pool_meta_guard)
     }
 
     /// Fence healing of the pool metadata object itself without recursively
@@ -13690,16 +13732,12 @@ impl ECStore {
         Ok((pool_meta_guard, admissions, save_guard))
     }
 
-    pub(crate) async fn acquire_decommission_capacity_release_fence_with_active_source(
-        &self,
-    ) -> Result<(rustfs_lock::NamespaceLockGuard, bool)> {
+    pub(crate) async fn acquire_decommission_capacity_release_fence(&self) -> Result<rustfs_lock::NamespaceLockGuard> {
         let save_guard = self.pool_meta_save_gate.read().await;
-        let (pool_meta_guard, snapshot) = self
+        let (pool_meta_guard, _) = self
             .acquire_pool_meta_read_guard(&save_guard, "capacity release fence failed")
             .await?;
-        let has_active_source = pool_meta_has_active_decommission(&snapshot);
-        drop(save_guard);
-        Ok((pool_meta_guard, has_active_source))
+        Ok(pool_meta_guard)
     }
 
     pub(crate) async fn run_decommission_capacity_admitted_mutation<T, F, Fut>(
@@ -15166,6 +15204,31 @@ impl ECStore {
         ensure_pool_meta_write_fence(&pool_meta_guard, "pool metadata save failed")?;
         publish_pool_meta_updates(&mut pool_meta, &outcome.committed, indices);
         ensure_pool_meta_write_fence(&pool_meta_guard, "pool metadata save failed")?;
+        drop(pool_meta);
+        outcome.disarm();
+        Ok(())
+    }
+
+    pub(crate) async fn rollback_pool_meta_after_failed_reload(&self, previous: &PoolMeta) -> Result<()> {
+        let mut save_guard = self.pool_meta_save_gate.write().await;
+        let (pool_meta_guard, _current_on_disk) = self
+            .acquire_pool_meta_write_guard(&mut save_guard, "pool metadata rollback failed")
+            .await?;
+        let mut restored = previous.clone();
+        restored.dont_save = false;
+        let indices: Vec<usize> = (0..restored.pools.len()).collect();
+        let outcome = restored
+            .save_no_lock_armed(
+                self.pools.clone(),
+                &mut save_guard,
+                PoolMetaPersistenceFence::Owned(Arc::clone(&pool_meta_guard)),
+                &indices,
+            )
+            .await?;
+        let mut pool_meta = self.pool_meta.write().await;
+        ensure_pool_meta_write_fence(&pool_meta_guard, "pool metadata rollback failed")?;
+        *pool_meta = outcome.committed.clone();
+        ensure_pool_meta_write_fence(&pool_meta_guard, "pool metadata rollback failed")?;
         drop(pool_meta);
         outcome.disarm();
         Ok(())
@@ -20378,9 +20441,14 @@ impl ECStore {
 
         #[cfg(test)]
         pause_decommission_start_for_test(self.id, DecommissionStartPausePoint::StartGate).await;
+        let movement_start_gate = self.ctx.movement_start_gate();
+        let _instance_start_guard = budget
+            .acquire(DECOMMISSION_ACTIVATION_START_GATE, movement_start_gate.lock())
+            .await?;
         let _start_guard = budget
             .acquire(DECOMMISSION_ACTIVATION_START_GATE, self.start_gate.lock())
             .await?;
+        self.ensure_not_retired()?;
         self.ensure_decommission_rebalance_idle_after_refresh_under_start_gate(budget)
             .await?;
         // Another start may have activated these pools since the unlocked
@@ -22325,7 +22393,7 @@ impl ECStore {
             .map(|_| ())
     }
 
-    #[tracing::instrument(skip(self, rd))]
+    #[tracing::instrument(level = "trace", skip(self, rd))]
     async fn decommission_object(
         self: Arc<Self>,
         pool_idx: usize,
@@ -22492,6 +22560,7 @@ mod tests {
             "buckets/.usage.v2.json",
             "buckets/.usage.v2.json.bkp",
             "buckets/.usage.observed.json",
+            "buckets/.usage.buckets.json",
             "buckets/.usage-progress.json",
             "buckets/photos/.usage-progress.json.bkp",
             "buckets/photos/.usage-progress.json.extra",
@@ -22572,6 +22641,7 @@ mod tests {
         let controls = [
             (RUSTFS_META_BUCKET, "buckets/.usage.v2.json"),
             (RUSTFS_META_BUCKET, "buckets/.usage.observed.json"),
+            (RUSTFS_META_BUCKET, "buckets/.usage.buckets.json"),
             (RUSTFS_META_BUCKET, "buckets/photos/.usage-progress.json.bkp"),
             (RUSTFS_META_BUCKET, "buckets/photos/.usage-cache.bin.extra"),
             (user_bucket, "ordinary-object"),
@@ -22821,6 +22891,7 @@ mod tests {
             "buckets/photos/.usage-cache.bin.bkp.extra",
             "buckets/.usage.v2.json",
             "buckets/.usage.observed.json",
+            "buckets/.usage.buckets.json",
             "buckets/photos/.usage-progress.json.bkp",
         ] {
             let source_set = store.pools[0].get_disks_by_key(object);
@@ -27931,7 +28002,7 @@ mod tests {
             .expect("hold the namespace writer while the read-only admission waits");
         let admission = tokio::spawn({
             let store = store.clone();
-            async move { store.acquire_decommission_capacity_release_fence_with_active_source().await }
+            async move { store.acquire_decommission_capacity_release_fence().await }
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -27980,7 +28051,7 @@ mod tests {
         );
 
         drop(writer);
-        let (read_fence, _) = tokio::time::timeout(std::time::Duration::from_secs(10), admission)
+        let read_fence = tokio::time::timeout(std::time::Duration::from_secs(10), admission)
             .await
             .expect("the read-only admission must finish after releasing the namespace writer")
             .expect("the admission task must not panic")
@@ -30667,7 +30738,7 @@ impl SetDisks {
         Ok(!found)
     }
 
-    #[tracing::instrument(skip(self, store, rx, cb_func, entry_error))]
+    #[tracing::instrument(level = "trace", skip(self, store, rx, cb_func, entry_error))]
     #[allow(clippy::too_many_arguments)]
     async fn list_objects_to_decommission(
         self: &Arc<Self>,
@@ -43280,6 +43351,12 @@ mod pools_tests {
             err.to_string()
                 .contains("failed to start decommission routines: scheduled 1 of 2 expected workers")
         );
+    }
+
+    #[test]
+    fn test_decommission_meta_prefixes_include_s3tables_and_s3vectors() {
+        assert!(super::DECOMMISSION_META_PREFIXES.contains(&"s3tables"));
+        assert!(super::DECOMMISSION_META_PREFIXES.contains(&"s3vectors"));
     }
 
     #[test]

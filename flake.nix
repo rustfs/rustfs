@@ -77,7 +77,7 @@
 
           rustfs = rustPlatform.buildRustPackage {
             pname = "rustfs";
-            version = "1.0.5";
+            version = "1.0.8";
 
             src = ./.;
 
@@ -92,8 +92,15 @@
             ];
 
             buildInputs = with pkgs; [
+              aws-lc
               openssl
+              zstd
             ];
+
+            # Gateway crates include files from their workspace's shared generated directory.
+            prePatch = ''
+              ln -s "$cargoDepsCopy"/rustfs-gateway-core-*/generated "$cargoDepsCopy/../generated"
+            '';
 
             cargoBuildFlags = [
               "--package"

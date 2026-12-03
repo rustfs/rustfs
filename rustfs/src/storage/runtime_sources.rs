@@ -25,7 +25,7 @@ use rustfs_kms::ObjectEncryptionService;
 use rustfs_lock::LockClient;
 use std::sync::Arc;
 
-pub(crate) use crate::runtime_sources::{AppContext, ServerContextSlot};
+pub(crate) use crate::runtime_sources::{AppContext, HealTopologyFingerprintCache, ServerContextSlot};
 #[cfg(test)]
 pub(crate) use crate::runtime_sources::{IamInterface, KmsInterface};
 

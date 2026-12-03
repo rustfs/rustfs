@@ -26,6 +26,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard};
 use tokio_util::sync::CancellationToken;
 
+/// Internal metadata suffix preserving an object's initial logical body revision
+/// across pool data movement (`rebalance` / `decommission`).
+pub const LOGICAL_BODY_REVISION_SUFFIX: &str = "logical-body-revision-v1";
+
 #[derive(Clone)]
 pub struct NamespaceLockFence {
     signals: Arc<Vec<Arc<rustfs_lock::distributed_lock::LockLostSignal>>>,
@@ -1130,6 +1134,7 @@ impl std::fmt::Debug for GetObjectSinkSegments {
 struct GetObjectSinkInner {
     writer: Option<GetObjectSinkWriter>,
     segments: Option<GetObjectSinkSegments>,
+    max_bytes: Option<u64>,
     taken: bool,
 }
 
@@ -1148,6 +1153,7 @@ impl GetObjectSink {
             inner: Arc::new(std::sync::Mutex::new(GetObjectSinkInner {
                 writer: Some(writer),
                 segments: None,
+                max_bytes: None,
                 taken: false,
             })),
         }
@@ -1159,9 +1165,22 @@ impl GetObjectSink {
             inner: Arc::new(std::sync::Mutex::new(GetObjectSinkInner {
                 writer: Some(writer),
                 segments: Some(segments),
+                max_bytes: None,
                 taken: false,
             })),
         }
+    }
+
+    /// Bounds the resolved response byte count accepted before the sink is taken.
+    #[must_use]
+    pub fn with_max_bytes(self, max_bytes: u64) -> Self {
+        self.lock().max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Maximum response byte count this sink can hold, when bounded.
+    pub fn max_bytes(&self) -> Option<u64> {
+        self.lock().max_bytes
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, GetObjectSinkInner> {
@@ -1218,6 +1237,10 @@ impl std::fmt::Debug for GetObjectSink {
 
 #[derive(Default, Clone)]
 pub struct ObjectOptions {
+    /// Exclusive per-operation read resolver. Never persisted or sent over RPC.
+    /// A present resolver failure never falls back to the store resolver.
+    #[doc(hidden)]
+    pub read_encryption_resolver: Option<Arc<dyn ObjectEncryptionResolver>>,
     /// Part copies retain source locks and cannot queue for capped upload staging.
     pub multipart_copy_source_locked: bool,
     #[doc(hidden)]
@@ -1506,6 +1529,7 @@ impl ObjectOptions {
 impl std::fmt::Debug for ObjectOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObjectOptions")
+            .field("read_encryption_resolver", &self.read_encryption_resolver.is_some())
             .field("max_parity", &self.max_parity)
             .field("mod_time", &self.mod_time)
             .field("part_number", &self.part_number)
@@ -1623,6 +1647,14 @@ impl ObjectOptions {
         self.version_id.is_some() || !self.versioned || self.version_suspended
     }
 
+    /// Version slot replaced by a PUT. A fresh named version has no predecessor.
+    pub(crate) fn replaced_version_id(&self) -> crate::error::Result<Option<Uuid>> {
+        if let Some(id) = self.version_id.as_deref() {
+            return Ok(Some(Uuid::parse_str(id)?));
+        }
+        Ok(self.overwrites_existing_version().then(Uuid::nil))
+    }
+
     #[doc(hidden)]
     pub fn add_namespace_lock_lost_signal(&mut self, signal: Arc<rustfs_lock::distributed_lock::LockLostSignal>) {
         #[cfg(test)]
@@ -1723,6 +1755,10 @@ impl ObjectOptions {
             .as_ref()
             .map(|v| v.composite_replication_status())
             .unwrap_or(ReplicationStatusType::Empty)
+    }
+
+    pub(crate) fn is_inbound_multipart_replica(&self) -> bool {
+        self.replication_request || self.delete_marker_replication_status() == ReplicationStatusType::Replica
     }
 
     pub fn put_replication_state(&self) -> ReplicationState {
@@ -1863,6 +1899,8 @@ pub struct ObjectInfo {
     /// published by the same upload. Callers must not repeat quota, replication,
     /// lifecycle, or object-created side effects for that response.
     pub multipart_completion_replayed: bool,
+    /// Logical usage observed under the object locks for this PUT.
+    pub put_usage: Option<crate::data_usage::PutUsageReceipt>,
     /// Previous current version's size observed during `rename_data` commit.
     pub backfilled_old_current_size: Option<crate::disk::OldCurrentSize>,
     /// Persisted EC block size of a local version, projected from its erasure
@@ -1913,6 +1951,7 @@ impl Default for ObjectInfo {
             replication_decision: String::new(),
             checksum: None,
             multipart_completion_replayed: false,
+            put_usage: None,
             backfilled_old_current_size: None,
             ec_block_size: None,
         }
@@ -1958,6 +1997,7 @@ impl Clone for ObjectInfo {
             replication_decision: self.replication_decision.clone(),
             checksum: self.checksum.clone(),
             multipart_completion_replayed: self.multipart_completion_replayed,
+            put_usage: self.put_usage,
             backfilled_old_current_size: self.backfilled_old_current_size,
             ec_block_size: self.ec_block_size,
             expires: self.expires,
@@ -2198,8 +2238,20 @@ impl ObjectInfo {
             && self.transitioned_object.tier.is_empty()
     }
 
+    /// The plaintext size of an encrypted object, when it can be known without
+    /// decrypting: recorded in metadata, or implied by a stored layout this
+    /// build reads.
+    ///
+    /// # Errors
+    ///
+    /// When the recorded size is malformed, or the stored sizes cannot belong
+    /// to the layout the metadata names.
     pub fn encryption_original_size(&self) -> std::io::Result<Option<i64>> {
-        rustfs_utils::http::get_object_encryption_original_size(&self.user_defined)
+        if let Some(size) = rustfs_utils::http::get_object_encryption_original_size(&self.user_defined)? {
+            return Ok(Some(size));
+        }
+
+        super::readers::unrecorded_plaintext_size(self)
     }
 
     pub fn decrypted_size(&self) -> std::io::Result<i64> {
@@ -2264,6 +2316,16 @@ impl ObjectInfo {
         self.get_actual_size()
             .map(|size| if size >= 0 { size } else { self.size.max(0) })
             .unwrap_or_else(|_| self.size.max(0))
+    }
+
+    /// Logical body revision preserved across pool data movement (`rebalance` /
+    /// `decommission`), falling back to physical `data_dir` when no internal
+    /// logical revision marker is present.
+    pub fn logical_body_revision(&self) -> Option<Uuid> {
+        rustfs_utils::http::get_consistent_str(&self.user_defined, LOGICAL_BODY_REVISION_SUFFIX)
+            .and_then(|value| Uuid::parse_str(value.trim()).ok())
+            .filter(|id| !id.is_nil())
+            .or_else(|| self.data_dir.filter(|id| !id.is_nil()))
     }
 
     pub fn from_file_info(fi: &FileInfo, bucket: &str, object: &str, versioned: bool) -> ObjectInfo {
@@ -2804,6 +2866,12 @@ fn versions_after_marker(file_infos: &rustfs_filemeta::FileInfoVersions, marker:
 mod tests {
     use super::*;
 
+    // Tests of code only one build variant compiles live in a module of their own.
+    #[cfg(feature = "m-compatible")]
+    mod m_compatible;
+    #[cfg(not(feature = "m-compatible"))]
+    mod native;
+
     #[test]
     fn replication_status_writeback_condition_remains_indirected() {
         fn assert_indirected(_: &Option<Box<ReplicationStatusWritebackCondition>>) {}
@@ -3324,6 +3392,25 @@ mod tests {
         };
 
         assert_eq!(info.get_actual_size().unwrap(), 77);
+    }
+
+    /// Metadata of an SSE object under MinIO's sealed object key, with nothing
+    /// that records a plaintext size.
+    fn minio_sealed_object_metadata(multipart: bool) -> Arc<HashMap<String, String>> {
+        let mut metadata = HashMap::from([
+            (
+                rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_ALGORITHM_HEADER.to_string(),
+                rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_SEAL_ALGORITHM.to_string(),
+            ),
+            (
+                rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER.to_string(),
+                "sealed-object-key".to_string(),
+            ),
+        ]);
+        if multipart {
+            metadata.insert(rustfs_utils::http::MINIO_INTERNAL_ENCRYPTION_MULTIPART_HEADER.to_string(), String::new());
+        }
+        Arc::new(metadata)
     }
 
     #[test]

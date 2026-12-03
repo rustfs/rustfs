@@ -1693,16 +1693,14 @@ impl FolderScanner {
         snapshot.seal_scan_frontier(self.coverage_frontier.as_deref()).ok()?;
         // A resumed readdir can run before covered subtrees are copied. Keep
         // its durable receipt until this snapshot can represent that coverage.
-        let compacted_work = snapshot
-            .info
-            .scan_directory_work
-            .iter()
-            .filter_map(|directory| directory.progress(&snapshot.info));
-        if self
-            .coverage_frontier
-            .as_deref()
-            .is_some_and(|frontier| !compacted_work.clone().any(|proof| proof.covers(frontier)))
-            && snapshot.info.scan_coverage_receipt.is_none()
+        if snapshot.info.scan_coverage_receipt.is_none()
+            && self.coverage_frontier.as_deref().is_some_and(|frontier| {
+                !snapshot
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .any(|directory| directory.covers_bound_path(&snapshot.info, frontier))
+            })
         {
             return None;
         }
@@ -3225,7 +3223,10 @@ pub(crate) async fn scan_data_folder_scoped(
     cache.info.tier_registry_generation = Some(tier_registry.generation);
 
     let resume_frontier = cache.validated_scan_frontier().map(clone_cache_value);
-    if resume_frontier.is_some() {
+    // `scan_checkpoint_used` means a durable position was adopted, not that a
+    // receipt proved the whole prefix. Directory work and cursor-only resumes
+    // still continue this bucket, so they must be visible to operators.
+    if resume_frontier.is_some() || cache.has_validated_directory_position() {
         global_metrics().record_scanner_checkpoint_used();
     }
     let bucket_name = clone_cache_value(&cache.info.name);

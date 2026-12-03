@@ -52,10 +52,10 @@ class Seam:
 
 
 SEAMS = {
-    "execute_get_object": Seam(
+    "execute_gateway_get_object": Seam(
         batch="C",
         seam_file="rustfs/src/app/test_seams/get_object.rs",
-        entry_method="execute_get_object_fields",
+        entry_method="execute_get_object",
         owners=(
             "rustfs/src/app/object/get.rs",
             "rustfs/src/app/object/head.rs",
@@ -79,7 +79,7 @@ SEAMS = {
         # P2 splits bucket_usecase.rs into bucket_usecase/*.rs; narrow this to the listing file once it exists.
         owner_dirs=("rustfs/src/app/bucket_usecase/",),
     ),
-    "execute_put_object_owned": Seam(
+    "execute_put_object": Seam(
         batch="D",
         seam_file="rustfs/src/app/test_seams/put_object.rs",
         owners=(
@@ -395,10 +395,10 @@ def main(argv: list[str]) -> int:
 
 
 SEAM_BODY = {
-    "execute_get_object": "pub(crate) fn get_object(u: &U, r: R) -> F { u.execute_get_object_fields(r) }\n",
+    "execute_gateway_get_object": "pub(crate) fn get_object(u: &U, r: R) -> F { u.execute_get_object(r) }\n",
     "execute_head_object": "pub(crate) fn head_object(u: &U, r: R) -> F { u.execute_head_object_fields(r) }\n",
     "execute_list_objects_v2": "pub(crate) fn list_objects_v2(u: &U, r: R) -> F { u.execute_list_objects_v2(r) }\n",
-    "execute_put_object_owned": "pub(crate) fn put_object(u: &U, f: &Fs, r: R) -> F { u.execute_put_object_owned(f, r) }\n",
+    "execute_put_object": "pub(crate) fn put_object(u: &U, f: &Fs, r: R) -> F { u.execute_put_object(f, r) }\n",
 }
 
 
@@ -421,7 +421,7 @@ class SelfTest(unittest.TestCase):
                 if owner not in self.files:
                     self.write(owner, "fn owner() {}\n")
         self.write("rustfs/src/app/lifecycle_transition_api_test/mod.rs", "mod put;\nmod delete;\n")
-        self.write("rustfs/src/app/storage.rs", "fn prod(u: &U) { u.execute_get_object(r); }\n")
+        self.write("rustfs/src/app/storage.rs", "fn prod(u: &U) { u.execute_gateway_get_object(r); }\n")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -436,31 +436,31 @@ class SelfTest(unittest.TestCase):
         return check(self.root, sorted(p for p in self.files if p.endswith(".rs")))
 
     def test_external_get_fields_call_fails(self):
-        self.write("rustfs/src/app/storage.rs", "#[cfg(test)] fn t() { u.execute_get_object_fields(r); }")
-        self.assertRegex(" ".join(self.run_check()), "test calls execute_get_object_fields directly")
+        self.write("rustfs/src/app/storage.rs", "#[cfg(test)] fn t() { u.execute_get_object(r); }")
+        self.assertRegex(" ".join(self.run_check()), "test calls execute_get_object directly")
 
     def test_get_fields_seam_missing_call_fails(self):
-        self.write(SEAMS["execute_get_object"].seam_file, "fn get_object() {}")
-        self.assertRegex(" ".join(self.run_check()), "must call execute_get_object_fields exactly once, found 0")
+        self.write(SEAMS["execute_gateway_get_object"].seam_file, "fn get_object() {}")
+        self.assertRegex(" ".join(self.run_check()), "must call execute_get_object exactly once, found 0")
 
     def test_get_fields_seam_duplicate_call_fails(self):
-        self.write(SEAMS["execute_get_object"].seam_file, "fn get_object() { u.execute_get_object_fields(r); u.execute_get_object_fields(r); }")
-        self.assertRegex(" ".join(self.run_check()), "must call execute_get_object_fields exactly once, found 2")
+        self.write(SEAMS["execute_gateway_get_object"].seam_file, "fn get_object() { u.execute_get_object(r); u.execute_get_object(r); }")
+        self.assertRegex(" ".join(self.run_check()), "must call execute_get_object exactly once, found 2")
 
     def test_get_seam_wrapper_instead_of_fields_fails(self):
-        self.write(SEAMS["execute_get_object"].seam_file, "fn get_object() { u.execute_get_object(r); }")
-        self.assertRegex(" ".join(self.run_check()), "must call execute_get_object_fields exactly once, found 0")
+        self.write(SEAMS["execute_gateway_get_object"].seam_file, "fn get_object() { u.execute_gateway_get_object(r); }")
+        self.assertRegex(" ".join(self.run_check()), "must call execute_get_object exactly once, found 0")
 
     def test_get_seam_both_entries_fails(self):
-        self.write(SEAMS["execute_get_object"].seam_file, "fn get_object() { u.execute_get_object_fields(r); u.execute_get_object(r); }")
-        self.assertRegex(" ".join(self.run_check()), "must not call execute_get_object")
+        self.write(SEAMS["execute_gateway_get_object"].seam_file, "fn get_object() { u.execute_get_object(r); u.execute_gateway_get_object(r); }")
+        self.assertRegex(" ".join(self.run_check()), "must not call execute_gateway_get_object")
 
     def test_commented_and_quoted_get_fields_calls_do_not_count(self):
-        self.write(SEAMS["execute_get_object"].seam_file, 'fn get_object() { let s = "u.execute_get_object_fields(r)"; /* u.execute_get_object_fields(r); */ }')
-        self.assertRegex(" ".join(self.run_check()), "must call execute_get_object_fields exactly once, found 0")
+        self.write(SEAMS["execute_gateway_get_object"].seam_file, 'fn get_object() { let s = "u.execute_get_object(r)"; /* u.execute_get_object(r); */ }')
+        self.assertRegex(" ".join(self.run_check()), "must call execute_get_object exactly once, found 0")
 
     def test_get_owners_can_call_both_entries(self):
-        self.write("rustfs/src/app/object/get.rs", "#[cfg(test)] fn t() { u.execute_get_object(r); u.execute_get_object_fields(r); }")
+        self.write("rustfs/src/app/object/get.rs", "#[cfg(test)] fn t() { u.execute_gateway_get_object(r); u.execute_get_object(r); }")
         self.assertEqual(self.run_check(), [])
 
     # -- negative cases: each must fail --
@@ -496,7 +496,7 @@ class SelfTest(unittest.TestCase):
     # -- negative cases: each must fail --
 
     def test_direct_call_in_cfg_test_module_of_non_owner_fails(self):
-        self.write("rustfs/src/app/storage.rs", "fn prod() {}\n#[cfg(test)]\nmod tests {\n    fn t() { u.execute_get_object(r); }\n}\n")
+        self.write("rustfs/src/app/storage.rs", "fn prod() {}\n#[cfg(test)]\nmod tests {\n    fn t() { u.execute_gateway_get_object(r); }\n}\n")
         self.assertEqual(len(self.run_check()), 1)
 
     def test_direct_call_split_across_lines_fails(self):
@@ -508,44 +508,44 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(len(self.run_check()), 1)
 
     def test_file_declared_under_cfg_test_fails(self):
-        self.write("rustfs/src/app/gating_test.rs", "fn t() { u.execute_put_object_owned(&fs, r); }\n")
+        self.write("rustfs/src/app/gating_test.rs", "fn t() { u.execute_put_object(&fs, r); }\n")
         self.assertEqual(len(self.run_check()), 1)
 
     def test_file_whose_ancestor_is_cfg_test_fails(self):
-        self.write("rustfs/src/app/test_seams/extra.rs", "fn t() { u.execute_get_object(r); }\n")
+        self.write("rustfs/src/app/test_seams/extra.rs", "fn t() { u.execute_gateway_get_object(r); }\n")
         self.write("rustfs/src/app/test_seams/mod.rs", self.files["rustfs/src/app/test_seams/mod.rs"] + "mod extra;\n")
         self.assertEqual(len(self.run_check()), 1)
 
     def test_put_from_non_owner_lifecycle_file_fails(self):
-        self.write("rustfs/src/app/lifecycle_transition_api_test/delete.rs", "#[test]\nfn t() { u.execute_put_object_owned(&fs, r); }\n")
+        self.write("rustfs/src/app/lifecycle_transition_api_test/delete.rs", "#[test]\nfn t() { u.execute_put_object(&fs, r); }\n")
         self.write("rustfs/src/app/mod.rs", self.files["rustfs/src/app/mod.rs"].replace("mod lifecycle", "#[cfg(test)]\nmod lifecycle"))
         self.assertEqual(len(self.run_check()), 1)
 
     def test_direct_call_in_test_fn_without_cfg_test_fails(self):
-        self.write("rustfs/src/app/storage.rs", "#[tokio::test]\nasync fn t() { u.execute_get_object(r).await; }\n")
+        self.write("rustfs/src/app/storage.rs", "#[tokio::test]\nasync fn t() { u.execute_gateway_get_object(r).await; }\n")
         self.assertEqual(len(self.run_check()), 1)
 
     def test_integration_test_file_fails(self):
-        self.write("rustfs/tests/oracle.rs", "fn t() { u.execute_get_object(r); }\n")
+        self.write("rustfs/tests/oracle.rs", "fn t() { u.execute_gateway_get_object(r); }\n")
         self.assertEqual(len(self.run_check()), 1)
 
     def test_missing_seam_fails(self):
-        (self.root / SEAMS["execute_get_object"].seam_file).unlink()
-        del self.files[SEAMS["execute_get_object"].seam_file]
-        self.assertRegex(" ".join(self.run_check()), "seam for execute_get_object is missing")
+        (self.root / SEAMS["execute_gateway_get_object"].seam_file).unlink()
+        del self.files[SEAMS["execute_gateway_get_object"].seam_file]
+        self.assertRegex(" ".join(self.run_check()), "seam for execute_gateway_get_object is missing")
 
     def test_seam_that_stopped_wrapping_fails(self):
-        self.write(SEAMS["execute_put_object_owned"].seam_file, "pub(crate) fn put_object() { todo!() }\n")
-        self.assertRegex(" ".join(self.run_check()), "must call execute_put_object_owned exactly once, found 0")
+        self.write(SEAMS["execute_put_object"].seam_file, "pub(crate) fn put_object() { todo!() }\n")
+        self.assertRegex(" ".join(self.run_check()), "must call execute_put_object exactly once, found 0")
 
     def test_missing_owner_file_fails(self):
-        owner = SEAMS["execute_put_object_owned"].owners[0]
+        owner = SEAMS["execute_put_object"].owners[0]
         (self.root / owner).unlink()
         del self.files[owner]
-        self.assertRegex(" ".join(self.run_check()), "owner file of execute_put_object_owned is missing")
+        self.assertRegex(" ".join(self.run_check()), "owner file of execute_put_object is missing")
 
     def test_undeclared_file_with_direct_call_fails_loudly(self):
-        self.write("rustfs/src/app/orphan.rs", "fn t() { u.execute_get_object(r); }\n")
+        self.write("rustfs/src/app/orphan.rs", "fn t() { u.execute_gateway_get_object(r); }\n")
         with self.assertRaisesRegex(InputError, "expected one `mod orphan;`"):
             self.run_check()
 
@@ -563,10 +563,10 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(self.run_check(), [])
 
     def test_owner_test_and_production_calls_pass(self):
-        self.write("rustfs/src/app/object/put.rs", "fn prod() {}\n#[cfg(test)]\nmod tests {\n    fn t() { u.execute_put_object_owned(&fs, r); }\n}\n")
+        self.write("rustfs/src/app/object/put.rs", "fn prod() {}\n#[cfg(test)]\nmod tests {\n    fn t() { u.execute_put_object(&fs, r); }\n}\n")
         self.assertEqual(self.run_check(), [])
 
-    def path_module(self, attributes: str = "", body: str = "fn prod() { u.execute_get_object(r); }\n"):
+    def path_module(self, attributes: str = "", body: str = "fn prod() { u.execute_gateway_get_object(r); }\n"):
         self.write("rustfs/src/app/storage.rs", attributes + '#[path = "moved/mod.rs"]\nmod relocated;\n')
         self.write("rustfs/src/app/moved/mod.rs", body)
 
@@ -576,54 +576,54 @@ class SelfTest(unittest.TestCase):
 
     def test_path_module_from_mod_file_passes(self):
         self.write("rustfs/src/app/mod.rs", self.files["rustfs/src/app/mod.rs"] + '#[path = "elsewhere.rs"]\nmod renamed;\n')
-        self.write("rustfs/src/app/elsewhere.rs", "fn prod() { u.execute_get_object(r); }\n")
+        self.write("rustfs/src/app/elsewhere.rs", "fn prod() { u.execute_gateway_get_object(r); }\n")
         self.assertEqual(self.run_check(), [])
 
     def test_path_module_child_uses_its_file_directory(self):
         self.path_module(body="mod child;\n")
-        self.write("rustfs/src/app/moved/child.rs", "fn prod() { u.execute_get_object(r); }\n")
+        self.write("rustfs/src/app/moved/child.rs", "fn prod() { u.execute_gateway_get_object(r); }\n")
         self.assertEqual(self.run_check(), [])
 
     def test_non_mod_file_default_child_uses_module_directory(self):
         self.write("rustfs/src/app/storage.rs", "mod child;\n")
-        self.write("rustfs/src/app/storage/child.rs", "fn prod() { u.execute_get_object(r); }\n")
+        self.write("rustfs/src/app/storage/child.rs", "fn prod() { u.execute_gateway_get_object(r); }\n")
         self.assertEqual(self.run_check(), [])
 
     def test_attributed_non_mod_file_child_is_a_sibling(self):
         self.write("rustfs/src/app/storage.rs", '#[path = "other.rs"]\nmod renamed;\n')
         self.write("rustfs/src/app/other.rs", "mod child;\n")
-        self.write("rustfs/src/app/child.rs", "fn prod() { u.execute_get_object(r); }\n")
+        self.write("rustfs/src/app/child.rs", "fn prod() { u.execute_gateway_get_object(r); }\n")
         self.assertEqual(self.run_check(), [])
 
     def test_attributed_non_mod_file_child_does_not_use_stem_directory(self):
         self.write("rustfs/src/app/storage.rs", '#[path = "other.rs"]\nmod renamed;\n')
         self.write("rustfs/src/app/other.rs", "mod child;\n")
-        self.write("rustfs/src/app/other/child.rs", "fn prod() { u.execute_get_object(r); }\n")
+        self.write("rustfs/src/app/other/child.rs", "fn prod() { u.execute_gateway_get_object(r); }\n")
         with self.assertRaisesRegex(InputError, "expected one `mod child;`.*found 0"):
             self.run_check()
 
     def test_attributed_non_mod_file_test_ancestor_is_preserved(self):
         self.write("rustfs/src/app/storage.rs", '#[cfg(test)]\n#[path = "other.rs"]\nmod renamed;\n')
         self.write("rustfs/src/app/other.rs", "mod child;\n")
-        self.write("rustfs/src/app/child.rs", "fn t() { u.execute_get_object(r); }\n")
-        self.assertRegex(self.run_check()[0], r"app/child.rs:1: test calls execute_get_object directly")
+        self.write("rustfs/src/app/child.rs", "fn t() { u.execute_gateway_get_object(r); }\n")
+        self.assertRegex(self.run_check()[0], r"app/child.rs:1: test calls execute_gateway_get_object directly")
 
     def test_two_conventional_module_files_are_ambiguous(self):
         self.write("rustfs/src/app/storage.rs", "mod child;\n")
-        self.write("rustfs/src/app/storage/child.rs", "fn prod() { u.execute_get_object(r); }\n")
+        self.write("rustfs/src/app/storage/child.rs", "fn prod() { u.execute_gateway_get_object(r); }\n")
         self.write("rustfs/src/app/storage/child/mod.rs", "fn prod() {}\n")
         with self.assertRaisesRegex(InputError, "ambiguous module files for child"):
             self.run_check()
 
     def test_path_module_cfg_test_still_rejects_direct_call(self):
         self.path_module("#[cfg(test)]\n")
-        self.assertRegex(self.run_check()[0], r"moved/mod.rs:1: test calls execute_get_object directly")
+        self.assertRegex(self.run_check()[0], r"moved/mod.rs:1: test calls execute_gateway_get_object directly")
 
     def test_path_module_test_ancestor_still_rejects_direct_call(self):
         self.path_module(body="mod child;\n")
         self.write("rustfs/src/app/mod.rs", self.files["rustfs/src/app/mod.rs"].replace("mod storage;", "#[cfg(test)]\nmod storage;"))
-        self.write("rustfs/src/app/moved/child.rs", "fn t() { u.execute_get_object(r); }\n")
-        self.assertRegex(self.run_check()[0], r"moved/child.rs:1: test calls execute_get_object directly")
+        self.write("rustfs/src/app/moved/child.rs", "fn t() { u.execute_gateway_get_object(r); }\n")
+        self.assertRegex(self.run_check()[0], r"moved/child.rs:1: test calls execute_gateway_get_object directly")
 
     def test_path_module_test_using_seam_passes(self):
         self.path_module("#[cfg(test)]\n", "fn t() { crate::app::test_seams::get_object(&u, r); }\n")
@@ -644,7 +644,7 @@ class SelfTest(unittest.TestCase):
 
     def test_conventional_and_explicit_owners_are_ambiguous(self):
         self.write("rustfs/src/app/storage.rs", "mod child;\n")
-        self.write("rustfs/src/app/storage/child.rs", "fn prod() { u.execute_get_object(r); }\n")
+        self.write("rustfs/src/app/storage/child.rs", "fn prod() { u.execute_gateway_get_object(r); }\n")
         self.write("rustfs/src/app/mod.rs", self.files["rustfs/src/app/mod.rs"] + '#[path = "storage/child.rs"]\nmod alias;\n')
         with self.assertRaisesRegex(InputError, "expected one `mod child;`.*found 2"):
             self.run_check()
@@ -652,12 +652,12 @@ class SelfTest(unittest.TestCase):
     def test_path_module_normalized_target_and_same_line_attributes(self):
         self.path_module()
         self.write("rustfs/src/app/storage.rs", '#[cfg(test)] #[path = "./moved/../moved/mod.rs"] pub(crate) mod renamed;\n')
-        self.assertRegex(self.run_check()[0], r"moved/mod.rs:1: test calls execute_get_object directly")
+        self.assertRegex(self.run_check()[0], r"moved/mod.rs:1: test calls execute_gateway_get_object directly")
 
     def test_path_module_does_not_declare_conventional_target(self):
         self.write("rustfs/src/app/storage.rs", '#[cfg(test)]\n#[path = "actual.rs"]\nmod nominal;\n')
         self.write("rustfs/src/app/actual.rs", "fn actual() {}\n")
-        self.write("rustfs/src/app/storage/nominal.rs", "fn t() { u.execute_get_object(r); }\n")
+        self.write("rustfs/src/app/storage/nominal.rs", "fn t() { u.execute_gateway_get_object(r); }\n")
         with self.assertRaisesRegex(InputError, "expected one `mod nominal;`.*found 0"):
             self.run_check()
 
@@ -705,13 +705,13 @@ class SelfTest(unittest.TestCase):
             self.run_check()
 
     def test_path_module_parent_cycle_is_rejected(self):
-        self.write("rustfs/src/app/a.rs", '#[path = "b.rs"]\nmod b;\nfn prod() { u.execute_get_object(r); }\n')
+        self.write("rustfs/src/app/a.rs", '#[path = "b.rs"]\nmod b;\nfn prod() { u.execute_gateway_get_object(r); }\n')
         self.write("rustfs/src/app/b.rs", '#[path = "a.rs"]\nmod a;\n')
         with self.assertRaisesRegex(InputError, "cycle in module declarations"):
             self.run_check()
 
     def test_calls_in_comments_and_strings_are_ignored(self):
-        self.write("rustfs/src/app/storage.rs", '#[cfg(test)]\nmod tests {\n    // u.execute_get_object(r)\n    const S: &str = "u.execute_get_object(r)";\n}\n')
+        self.write("rustfs/src/app/storage.rs", '#[cfg(test)]\nmod tests {\n    // u.execute_gateway_get_object(r)\n    const S: &str = "u.execute_gateway_get_object(r)";\n}\n')
         self.assertEqual(self.run_check(), [])
 
 

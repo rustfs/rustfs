@@ -339,8 +339,10 @@ async fn create_multipart_wire(server: RustFSServer, legacy: bool) {
                 if legacy {
                     assert_eq!(date, requested);
                 }
-                let nanos = |value| OffsetDateTime::parse(value, &Rfc3339).unwrap().unix_timestamp_nanos();
-                assert_eq!(nanos(date), nanos(requested));
+                let stored = OffsetDateTime::parse(date, &Rfc3339).unwrap();
+                let requested = OffsetDateTime::parse(requested, &Rfc3339).unwrap();
+                assert_eq!(stored.unix_timestamp_nanos(), requested.unix_timestamp_nanos());
+                assert_eq!(stored.offset(), requested.offset());
             }
             other if expected_refusal(other, legacy).is_some() => {}
             other => panic!("no durable assertion for {other}"),
@@ -653,7 +655,7 @@ async fn create_multipart_encryption(server: RustFSServer, legacy: bool) {
     };
     let uploads = || store.list_multipart_uploads(bucket, "", None, None, None, 100);
     let supplied_md5 = "1B2M2Y8AsgTpgAmY7PhCfg==";
-    if legacy && !cfg!(feature = "rio-v2") {
+    if legacy && !cfg!(feature = "m-compatible") {
         let before = count();
         let output = ssec(supplied_md5).send().await.expect("initiate with the supplied digest");
         let upload_id = output.upload_id().expect("upload ID for the supplied digest");

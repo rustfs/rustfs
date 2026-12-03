@@ -164,6 +164,18 @@ fn rule_replicates(rule: &PersistedReplicationRule, obj: &ObjectOpts) -> bool {
     }
 }
 
+fn replication_filter_requires_tags(filter: &PersistedReplicationFilter) -> bool {
+    filter
+        .tag
+        .as_ref()
+        .is_some_and(|tag| tag.key.as_ref().is_some_and(|key| !key.is_empty()) || tag.value.is_some())
+        || filter
+            .and
+            .as_ref()
+            .and_then(|and| and.tags.as_deref())
+            .is_some_and(|tags| !tags.is_empty())
+}
+
 fn replication_filter_tags_match(filter: &PersistedReplicationFilter, object_tags: &HashMap<String, String>) -> bool {
     let tag_matches = |tag: &PersistedReplicationTag| match (&tag.key, &tag.value) {
         (None, None) => true,
@@ -298,17 +310,19 @@ pub fn active_replication_rule_destination_arns(config: &PersistedReplicationCon
 /// (`arn:{rustfs|minio}:replication::<deployment-id>:<bucket>`), or `None`
 /// for an operator-authored ARN.
 pub fn replication_target_arn_deployment_id(arn: &str) -> Option<String> {
-    let parts: Vec<_> = arn.split(':').collect();
-    if parts.len() == 6
-        && parts[0] == "arn"
-        && matches!(parts[1], "rustfs" | "minio")
-        && parts[2] == "replication"
-        && !parts[4].is_empty()
-    {
-        return Some(parts[4].to_string());
-    }
-
-    None
+    let mut parts = arn.split(':');
+    let (Some("arn"), Some("rustfs" | "minio"), Some("replication"), Some(_region), Some(deployment_id), Some(_bucket), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    (!deployment_id.is_empty()).then(|| deployment_id.to_string())
 }
 
 /// Rule id prefix the site-replication reconciler stamps on the rules it
@@ -660,6 +674,66 @@ pub fn validate_replication_config_structure(
     Ok(())
 }
 
+fn compare_actionable_rules(a: &PersistedReplicationRule, b: &PersistedReplicationRule) -> std::cmp::Ordering {
+    b.priority
+        .cmp(&a.priority)
+        .then_with(|| a.destination.bucket.cmp(&b.destination.bucket))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+fn actionable_rules_refs<'a>(
+    config: &'a PersistedReplicationConfiguration,
+    obj: &ObjectOpts,
+) -> Vec<&'a PersistedReplicationRule> {
+    if obj.name.is_empty() && obj.op_type != ReplicationType::Resync && obj.op_type != ReplicationType::All {
+        return Vec::new();
+    }
+
+    let target_arn = obj.target_arn.trim();
+    let role_arn = config.role.trim();
+    let mut rules = Vec::with_capacity(config.rules.len());
+    let mut decoded_tags: Option<HashMap<String, String>> = None;
+
+    for rule in &config.rules {
+        if rule.status == Status::DISABLED.as_str() {
+            continue;
+        }
+
+        if !obj.target_arn.is_empty() && rule.destination.bucket.trim() != target_arn && role_arn != target_arn {
+            continue;
+        }
+
+        if obj.op_type == ReplicationType::Resync || obj.op_type == ReplicationType::All {
+            rules.push(rule);
+            continue;
+        }
+
+        if let Some(status) = &rule.existing_object_replication
+            && obj.existing_object
+            && status.status == Status::DISABLED.as_str()
+        {
+            continue;
+        }
+
+        if !obj.name.starts_with(rule.prefix()) {
+            continue;
+        }
+
+        if let Some(filter) = &rule.filter
+            && replication_filter_requires_tags(filter)
+        {
+            let object_tags = decoded_tags.get_or_insert_with(|| ReplicationTagFilter::decode_tags_to_map(&obj.user_tags));
+            if replication_filter_tags_match(filter, object_tags) {
+                rules.push(rule);
+            }
+        } else {
+            rules.push(rule);
+        }
+    }
+
+    rules
+}
+
 impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
     /// Check whether any object-replication rules exist
     fn has_existing_object_replication(&self, arn: &str) -> (bool, bool) {
@@ -682,61 +756,14 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
     }
 
     fn filter_actionable_rules(&self, obj: &ObjectOpts) -> Vec<PersistedReplicationRule> {
-        if obj.name.is_empty() && obj.op_type != ReplicationType::Resync && obj.op_type != ReplicationType::All {
-            return vec![];
-        }
-
-        let mut rules = Vec::new();
-
-        for rule in &self.rules {
-            if rule.status == Status::DISABLED.as_str() {
-                continue;
-            }
-
-            if !obj.target_arn.is_empty()
-                && rule.destination.bucket.trim() != obj.target_arn.trim()
-                && self.role.trim() != obj.target_arn.trim()
-            {
-                continue;
-            }
-
-            if obj.op_type == ReplicationType::Resync || obj.op_type == ReplicationType::All {
-                rules.push(rule.clone());
-                continue;
-            }
-
-            if let Some(status) = &rule.existing_object_replication
-                && obj.existing_object
-                && status.status == Status::DISABLED.as_str()
-            {
-                continue;
-            }
-
-            if !obj.name.starts_with(rule.prefix()) {
-                continue;
-            }
-
-            if let Some(filter) = &rule.filter {
-                let object_tags = ReplicationTagFilter::decode_tags_to_map(&obj.user_tags);
-                if replication_filter_tags_match(filter, &object_tags) {
-                    rules.push(rule.clone());
-                }
-            } else {
-                rules.push(rule.clone());
-            }
-        }
+        let mut rules: Vec<PersistedReplicationRule> = actionable_rules_refs(self, obj).into_iter().cloned().collect();
 
         // Highest priority first, like MinIO's `FilterActionableRules`. The
         // tie-breakers make this a total order: a comparator that only
         // orders same-destination pairs is not transitive, and the standard
         // library sort panics on such inputs past its insertion-sort
         // threshold (backlog#2367 C-1).
-        rules.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
-                .then_with(|| a.destination.bucket.cmp(&b.destination.bucket))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        rules.sort_by(compare_actionable_rules);
 
         rules
     }
@@ -748,8 +775,10 @@ impl ReplicationConfigurationExt for PersistedReplicationConfiguration {
 
     /// Determine whether an object should be replicated
     fn replicate(&self, obj: &ObjectOpts) -> bool {
-        let rules = self.filter_actionable_rules(obj);
-        rules.first().is_some_and(|rule| rule_replicates(rule, obj))
+        actionable_rules_refs(self, obj)
+            .into_iter()
+            .min_by(|a, b| compare_actionable_rules(a, b))
+            .is_some_and(|rule| rule_replicates(rule, obj))
     }
 
     /// Check for an active rule

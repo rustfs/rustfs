@@ -100,7 +100,7 @@ fn not_initialized() -> ApiError {
 /// Build the header view of an internal write so header-driven policy
 /// (content-type detection, compressibility, standard metadata capture) runs
 /// unchanged.
-fn internal_put_headers(content_headers: &HashMap<String, String>) -> Result<HeaderMap, ApiError> {
+pub(super) fn internal_put_headers(content_headers: &HashMap<String, String>) -> Result<HeaderMap, ApiError> {
     let mut headers = HeaderMap::with_capacity(content_headers.len());
     for (name, value) in content_headers {
         let name = HeaderName::from_bytes(name.as_bytes())
@@ -116,7 +116,7 @@ fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|value| value.to_str().ok()).map(ToOwned::to_owned)
 }
 
-fn internal_put_content_input(headers: &HeaderMap, tags: Option<String>) -> PutObjectContentInput {
+pub(super) fn internal_put_content_input(headers: &HeaderMap, tags: Option<String>) -> PutObjectContentInput {
     PutObjectContentInput {
         cache_control: header_string(headers, "cache-control"),
         content_disposition: header_string(headers, "content-disposition"),
@@ -332,7 +332,7 @@ impl DefaultObjectUsecase {
                 emit_events,
                 preserve_delete_marker,
                 expected_bucket_incarnation_id,
-                table_publication_guard,
+                table_publication_guard: table_publication_guard.map(Box::new),
             },
         };
         let committed = self
@@ -973,7 +973,7 @@ mod tests {
         let metadata = &stored.user_defined;
         assert_eq!(metadata.get("content-type").map(String::as_str), Some("text/plain"));
         assert_eq!(metadata.get("cache-control").map(String::as_str), Some("max-age=60"));
-        assert_eq!(metadata.get("origin").map(String::as_str), Some("unit-test"));
+        assert_eq!(visible_user_metadata(metadata, "origin").as_deref(), Some("unit-test"));
         assert_eq!(stored.user_tags.as_str(), "team=storage", "tags must be committed as object tags");
         for suffix in [
             SUFFIX_ODM_SOURCE,
@@ -1224,7 +1224,7 @@ mod tests {
             .await
             .expect("completed multipart object must be readable");
         assert_eq!(stored.user_defined.get("content-type").map(String::as_str), Some("text/plain"));
-        assert_eq!(stored.user_defined.get("origin").map(String::as_str), Some("unit-test"));
+        assert_eq!(visible_user_metadata(&stored.user_defined, "origin").as_deref(), Some("unit-test"));
         assert!(contains_key_str(&stored.user_defined, SUFFIX_ODM_SOURCE));
 
         let aborted_upload_id = Box::pin(usecase.internal_create_multipart_upload(&ctx))

@@ -161,9 +161,9 @@ pub(crate) async fn init_startup_storage_runtime(
     endpoint_pools: &EndpointServerPools,
     readiness: Arc<GlobalReadiness>,
     instance_ctx: Arc<InstanceContext>,
+    ctx: CancellationToken,
 ) -> Result<StartupStorageRuntime> {
     rustfs_scanner::register_scanner_pause_backlog_retirement();
-    let ctx = CancellationToken::new();
     let handoff = consume_read_only_scanner_handoff(&instance_ctx, endpoint_pools, server_addr).await?;
 
     debug!(

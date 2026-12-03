@@ -42,6 +42,10 @@ use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+const LOG_COMPONENT_TARGETS: &str = "targets";
+const LOG_SUBSYSTEM_MYSQL: &str = "mysql";
+const EVENT_MYSQL_REPLAY_DROPPED: &str = "mysql_replay_dropped";
+
 /// Bounds `pool.get_conn()` so an unreachable MySQL server (or an exhausted
 /// pool) cannot block the delivery thread indefinitely. A timeout maps to
 /// `TargetError::Timeout`, a connectivity error, so the payload stays queued
@@ -968,6 +972,10 @@ impl<E> Target<E> for MySqlTarget<E>
 where
     E: PluginEvent,
 {
+    fn replays_queued_payload(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> TargetID {
         self.id.clone()
     }
@@ -1034,22 +1042,19 @@ where
         match extract_event_time(&body) {
             Ok(_) => {}
             Err(_) => {
-                // If the payload is missing the required eventTime field or it
-                // cannot be parsed, we consider it corrupted and drop it to
-                // avoid blocking the queue with undeliverable entries.
-                error!(
-                    target_id = %self.id,
-                    key = %key,
-                    "Corrupted queued MySQL payload: missing or invalid Records[0].eventTime; dropping entry"
-                );
-
-                // attempt to delete the corrupted entry from the store if possible
-                if let Some(store) = &self.store
-                    && let Err(e) = delete_stored_payload(store.as_ref(), &key)
-                {
-                    error!(target_id = %self.id, key=%key, error = %e, "Failed to delete corrupted queue entry");
+                if let Some(store) = &self.store {
+                    delete_stored_payload(store.as_ref(), &key)?;
                 }
-
+                error!(
+                    event = EVENT_MYSQL_REPLAY_DROPPED,
+                    component = LOG_COMPONENT_TARGETS,
+                    subsystem = LOG_SUBSYSTEM_MYSQL,
+                    result = "dropped",
+                    target_id = %self.id,
+                    replay_key = %key,
+                    reason = "invalid_event_time",
+                    "Invalid MySQL queue entry discarded"
+                );
                 self.delivery_counters.record_final_failure();
                 return Err(TargetError::Dropped(format!(
                     "Dropped corrupted queued MySQL payload {key}: missing or invalid Records[0].eventTime"
@@ -1508,6 +1513,22 @@ mod tests {
         let stored_key = target.store().unwrap().put_raw(&encoded).expect("put raw");
 
         let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let queue_path = std::fs::read_dir(tmpdir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join(stored_key.to_key_string());
+        let saved = queue_path.with_extension("saved");
+        std::fs::rename(&queue_path, &saved).unwrap();
+        std::fs::create_dir(&queue_path).unwrap();
+        let result = rt.block_on(target.send_raw_from_store(stored_key.clone(), body.clone(), meta.clone()));
+        assert!(matches!(result, Err(TargetError::Storage(_))));
+        assert_eq!(target.delivery_snapshot().failed_messages, 0);
+        std::fs::remove_dir(&queue_path).unwrap();
+        std::fs::rename(&saved, &queue_path).unwrap();
+
         let result = rt.block_on(target.send_raw_from_store(stored_key.clone(), body, meta));
 
         match result {

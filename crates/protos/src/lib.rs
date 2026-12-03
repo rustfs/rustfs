@@ -3836,7 +3836,7 @@ fn complete_pending_rebuild_on_cache_hit(dial_addr: &str, cache_key: &str) -> bo
 }
 
 // Limits transport response futures; client RPC metrics separately cover unary body decoding.
-pub const INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT: usize = 64;
+pub const INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT: usize = 256;
 
 // Quorum reads cancel surplus metadata RPCs in bursts. Keep bounded reset state
 // for their in-flight replies through the HTTP/2 grace period without spending
@@ -5058,6 +5058,7 @@ mod tests {
         use tonic::transport::ServerTlsConfig;
 
         let _test_guard = TLS02_TEST_LOCK.lock().await;
+        rustfs_tls_runtime::ensure_crypto_provider().expect("install the configured TLS crypto provider");
         let previous = runtime_sources::outbound_tls_state().await;
         let cases = [
             ("DNS", "127.0.0.1:0", "localhost", "localhost", true),
@@ -5172,6 +5173,7 @@ mod tests {
         use tonic::transport::{Identity, ServerTlsConfig};
 
         let _test_guard = TLS02_TEST_LOCK.lock().await;
+        rustfs_tls_runtime::ensure_crypto_provider().expect("install the configured TLS crypto provider");
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("CA parameters");
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca_key = rcgen::KeyPair::generate().expect("CA key");
@@ -5927,7 +5929,7 @@ mod tests {
                 );
                 assert_eq!(
                     checked_rpc_window(internode_rpc_http2_stream_window()).expect("control setting"),
-                    Some(1024 * 1024)
+                    Some(rustfs_config::DEFAULT_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE)
                 );
             },
         )
@@ -6022,17 +6024,20 @@ mod tests {
     #[tokio::test]
     async fn get_channel_for_class_bulk_reuses_control_cache_when_isolation_disabled() {
         let _test_guard = TLS02_TEST_LOCK.lock().await;
-        // Isolation defaults off, so a Bulk request must reuse the control channel keyed by the
-        // bare address and must NOT create a separate bulk-keyed entry (zero behavior change).
-        let addr = "http://get-channel-isolation-off-test";
-        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
-        cache_connection(addr.to_string(), channel).await;
+        temp_env::async_with_vars([(rustfs_config::ENV_INTERNODE_CHANNEL_ISOLATION, Some("false"))], async {
+            // When isolation is explicitly disabled, a Bulk request must reuse the control channel
+            // keyed by the bare address and must NOT create a separate bulk-keyed entry.
+            let addr = "http://get-channel-isolation-off-test";
+            let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+            cache_connection(addr.to_string(), channel).await;
 
-        let acquired = get_channel_for_class(addr, ChannelClass::Bulk).await;
-        assert!(acquired.is_ok());
-        assert!(!rustfs_common::has_cached_connection(&bulk_cache_key(addr, 0)).await);
+            let acquired = get_channel_for_class(addr, ChannelClass::Bulk).await;
+            assert!(acquired.is_ok());
+            assert!(!rustfs_common::has_cached_connection(&bulk_cache_key(addr, 0)).await);
 
-        evict_failed_connection_with_log_level(addr, ConnectionEvictionLogLevel::Debug).await;
+            evict_failed_connection_with_log_level(addr, ConnectionEvictionLogLevel::Debug).await;
+        })
+        .await;
     }
 }
 

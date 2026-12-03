@@ -297,6 +297,29 @@
       "alert_contract": "scheduled-validation"
     },
     {
+      "workflow": ".github/workflows/rdma-build.yml",
+      "name": "S3-over-RDMA compile",
+      "roles": [
+        "pr",
+        "manual"
+      ],
+      "events": [
+        "pull_request",
+        "push",
+        "workflow_dispatch"
+      ],
+      "cadence": "event",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "none",
+      "result_owner": "rdma-build.yml",
+      "disposition": "retained independent entry",
+      "monitor_reason": "Event-driven or operator-requested work has no periodic freshness obligation.",
+      "origin": "added"
+    },
+    {
       "workflow": ".github/workflows/rdma-feature-check.yml",
       "name": "S3-over-RDMA feature check",
       "roles": [
@@ -843,6 +866,26 @@
       "origin": "added"
     },
     {
+      "workflow": ".github/workflows/e2e-catalog-fault.yml",
+      "name": "e2e-catalog-fault",
+      "roles": [
+        "manual"
+      ],
+      "events": [
+        "workflow_dispatch"
+      ],
+      "cadence": "event",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "none",
+      "result_owner": "e2e-catalog-fault.yml",
+      "disposition": "Runs native Catalog fault scenarios with an identified worker and uploads their evidence on manual dispatch.",
+      "monitor_reason": "Operator-requested fault tests have no periodic freshness obligation.",
+      "origin": "added"
+    },
+    {
       "workflow": ".github/workflows/e2e-distributed.yml",
       "name": "e2e-distributed",
       "roles": [
@@ -1004,12 +1047,12 @@
       "workflow": ".github/workflows/fuzz.yml",
       "name": "Fuzz",
       "roles": [
-        "pr",
+        "reusable",
         "periodic",
         "manual"
       ],
       "events": [
-        "pull_request",
+        "workflow_call",
         "schedule",
         "workflow_dispatch"
       ],
@@ -1194,6 +1237,33 @@
       "disposition": "retained independent entry",
       "failure_owner": "workflow",
       "origin": "baseline",
+      "alert_contract": "scheduled-validation"
+    },
+    {
+      "workflow": ".github/workflows/nightly-rdma.yml",
+      "name": "Nightly RDMA Build",
+      "roles": [
+        "periodic",
+        "manual",
+        "release"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "0 0 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "result_owner": "nightly-rdma.yml",
+      "disposition": "independent RDMA/NIXL nightly package; adds rustfs-nightly-rdma-latest.deb on the shared nightly release without replacing GNU assets or dispatching nightly-candidate-ready",
+      "failure_owner": "workflow",
+      "origin": "added",
       "alert_contract": "scheduled-validation"
     },
     {

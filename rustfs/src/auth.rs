@@ -100,8 +100,11 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 const JWT_ALGORITHM: &str = "Bearer ";
 const SIGN_V2_ALGORITHM: &str = "AWS ";
 const SIGN_V4_ALGORITHM: &str = "AWS4-HMAC-SHA256";
+const SIGN_V4A_ALGORITHM: &str = "AWS4-ECDSA-P256-SHA256";
 const STREAMING_CONTENT_SHA256: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
 const STREAMING_CONTENT_SHA256_TRAILER: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER";
+const STREAMING_V4A_CONTENT_SHA256: &str = "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD";
+const STREAMING_V4A_CONTENT_SHA256_TRAILER: &str = "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER";
 pub(crate) const UNSIGNED_PAYLOAD_TRAILER: &str = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
 const ACTION_HEADER: &str = "Action";
 pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
@@ -113,17 +116,22 @@ pub enum AuthType {
     Unknown,
     Anonymous,
     Presigned,
+    PresignedV4a,
     PresignedV2,
     PostPolicy,
     StreamingSigned,
+    StreamingSignedV4a,
     Signed,
+    SignedV4a,
     SignedV2,
     #[allow(clippy::upper_case_acronyms)]
     JWT,
     #[allow(clippy::upper_case_acronyms)]
     STS,
     StreamingSignedTrailer,
+    StreamingSignedTrailerV4a,
     StreamingUnsignedTrailer,
+    StreamingUnsignedTrailerV4a,
 }
 
 /// Owner status of a validated Keystone identity, shared by both request edges.
@@ -250,9 +258,9 @@ pub async fn check_key_valid_with_context(
         return Err(owned_error!(InternalError, "get_global_action_cred {:?}", IamError::IamSysNotInitialized));
     };
 
-    let sys_cred = cred.clone();
-
-    if !constant_time_eq(&cred.access_key, access_key) {
+    let matched_root = constant_time_eq(&cred.access_key, access_key);
+    let sys_cred = if !matched_root {
+        let root_copy = cred.clone();
         let iam_store = match ctx {
             Some(context) if context.iam().is_ready() => Ok(context.iam().handle()),
             Some(_) => Err(()),
@@ -310,13 +318,16 @@ pub async fn check_key_valid_with_context(
         };
 
         cred = u.credentials;
-    }
+        Some(root_copy)
+    } else {
+        None
+    };
 
     let claims = check_claims_from_token_with_context(session_token, &cred, ctx)?;
 
     cred.claims = if !claims.is_empty() { Some(claims) } else { None };
 
-    let owner = has_root_access(&sys_cred, &cred);
+    let owner = has_root_access(sys_cred.as_ref().unwrap_or(&cred), &cred);
     Ok((cred, owner))
 }
 
@@ -558,6 +569,8 @@ pub(crate) fn get_request_auth_type_with_method_and_query(
         AuthType::PostPolicy
     } else if is_request_presigned_signature_v2(query) {
         AuthType::PresignedV2
+    } else if is_request_presigned_signature_v4a_with_query(query) {
+        AuthType::PresignedV4a
     } else if is_request_presigned_signature_v4_with_query(query) {
         AuthType::Presigned
     } else if is_request_signature_v2(header) {
@@ -571,6 +584,16 @@ pub(crate) fn get_request_auth_type_with_method_and_query(
             AuthType::StreamingUnsignedTrailer
         } else {
             AuthType::Signed
+        }
+    } else if is_request_signature_v4a(header) {
+        if is_request_sign_streaming_v4a(header) {
+            AuthType::StreamingSignedV4a
+        } else if is_request_sign_streaming_trailer_v4a(header) {
+            AuthType::StreamingSignedTrailerV4a
+        } else if is_request_unsigned_trailer_v4(header) {
+            AuthType::StreamingUnsignedTrailerV4a
+        } else {
+            AuthType::SignedV4a
         }
     } else if is_request_jwt(header) {
         AuthType::JWT
@@ -622,6 +645,13 @@ fn is_request_signature_v4(header: &HeaderMap) -> bool {
     get_unique_header_str(header, "authorization").is_some_and(|auth| auth.starts_with(SIGN_V4_ALGORITHM))
 }
 
+/// Verify if request has AWS Signature Version '4a' (`AWS4-ECDSA-P256-SHA256`).
+fn is_request_signature_v4a(header: &HeaderMap) -> bool {
+    get_unique_header_str(header, "authorization")
+        .and_then(|auth| auth.strip_prefix(SIGN_V4A_ALGORITHM))
+        .is_some_and(|rest| rest.starts_with(' '))
+}
+
 /// Verify if request has AWS Signature Version '2'
 ///
 /// # Arguments
@@ -635,37 +665,105 @@ fn is_request_signature_v2(header: &HeaderMap) -> bool {
         .is_some_and(|credential| credential.contains(':'))
 }
 
-/// True when `query` can name a user-metadata parameter at all. A single ASCII
-/// scan, so a request whose query only carries things like `versionId` or a
-/// typed property never pays for a parse.
-fn query_may_carry_user_metadata(query: &str) -> bool {
-    const NEEDLE: &[u8] = b"-meta-";
+/// True when `query` can name any `x-amz-*` query parameter at all. A single
+/// ASCII scan, so a request whose query only carries things like `versionId`
+/// or `uploads` never pays for a parse.
+pub(crate) fn query_may_carry_hoistable_amz_param(query: &str) -> bool {
+    const NEEDLE: &[u8] = b"x-amz-";
     query
         .as_bytes()
         .windows(NEEDLE.len())
         .any(|window| window.eq_ignore_ascii_case(NEEDLE))
 }
 
-/// Restores signature-covered `x-amz-meta-*` user metadata as request headers.
+/// Exact `x-amz-*` request properties that SigV4 presigners hoist into the
+/// query string (`@smithy/signature-v4` `moveHeadersToQuery`) and that RustFS
+/// safely restores as headers after signature verification (rustfs/backlog#3143).
 ///
-/// AWS SDK presigners hoist metadata into the query string, while RustFS's
-/// metadata consumers read headers (rustfs/rustfs#9142). Only user metadata is
-/// restored here. s3s has already parsed typed request properties before this
-/// hook runs; restoring Object Lock, encryption or routing headers here would
-/// bypass the corresponding DTO validation and per-property authorization.
-/// Those properties keep their existing handling (rustfs/backlog#3143).
+/// Explicitly excluded (fail-closed):
+/// - SigV4 authentication parameters (`x-amz-algorithm`, `x-amz-credential`,
+///   `x-amz-date`, `x-amz-expires`, `x-amz-signedheaders`, `x-amz-signature`,
+///   `x-amz-security-token`);
+/// - payload digest / streaming framing headers (`x-amz-content-sha256`,
+///   `x-amz-decoded-content-length`, `x-amz-trailer`) — hoisting
+///   `x-amz-content-sha256` after body construction would disable the storage
+///   layer's query-digest verification (`get_content_sha256_with_query`);
+/// - SSE-C customer key headers (`x-amz-server-side-encryption-customer-*`,
+///   `x-amz-copy-source-server-side-encryption-customer-*`) — customer keys
+///   must arrive as signed headers over TLS, never hoisted from query strings;
+/// - replication-only, governance-bypass, and vendor extension headers
+///   (`x-amz-replication-status`, `x-amz-bypass-governance-retention`,
+///   `x-rustfs-*`, `x-minio-*`).
+const HOISTABLE_SIGNED_QUERY_PARAMS: &[&str] = &[
+    "x-amz-object-lock-mode",
+    "x-amz-object-lock-retain-until-date",
+    "x-amz-object-lock-legal-hold",
+    "x-amz-acl",
+    "x-amz-grant-full-control",
+    "x-amz-grant-read",
+    "x-amz-grant-write",
+    "x-amz-grant-read-acp",
+    "x-amz-grant-write-acp",
+    "x-amz-tagging",
+    "x-amz-tagging-directive",
+    "x-amz-storage-class",
+    "x-amz-website-redirect-location",
+    "x-amz-snowball-auto-extract",
+    "x-amz-copy-source",
+    "x-amz-copy-source-range",
+    "x-amz-copy-source-if-match",
+    "x-amz-copy-source-if-none-match",
+    "x-amz-copy-source-if-modified-since",
+    "x-amz-copy-source-if-unmodified-since",
+    "x-amz-metadata-directive",
+    "x-amz-checksum-crc32",
+    "x-amz-checksum-crc32c",
+    "x-amz-checksum-crc64nvme",
+    "x-amz-checksum-sha1",
+    "x-amz-checksum-sha256",
+    "x-amz-checksum-algorithm",
+    "x-amz-sdk-checksum-algorithm",
+    "x-amz-server-side-encryption",
+    "x-amz-server-side-encryption-aws-kms-key-id",
+    "x-amz-server-side-encryption-context",
+    "x-amz-server-side-encryption-bucket-key-enabled",
+];
+
+pub(crate) fn is_hoistable_signed_query_param(name: &str) -> bool {
+    if !starts_with_ignore_ascii_case(name, "x-amz-") {
+        return false;
+    }
+    starts_with_ignore_ascii_case(name, "x-amz-meta-")
+        || HOISTABLE_SIGNED_QUERY_PARAMS
+            .iter()
+            .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+/// Restores signature-covered hoistable `x-amz-*` request properties from the
+/// query string as request headers (rustfs/rustfs#9142, rustfs/backlog#3143).
 ///
-/// This runs after s3s has verified the signature and before policy evaluation
-/// and the handler read request properties. It must not run earlier: s3s's own
-/// verifier rejects an `x-amz-*` header outside `X-Amz-SignedHeaders`, which is
-/// exactly what a restored parameter becomes.
+/// AWS SDK presigners hoist signable `x-amz-*` headers into the query string
+/// (`moveHeadersToQuery`), while RustFS's policy evaluation and object write
+/// handlers read headers. This covers user metadata (`x-amz-meta-*`) plus the
+/// explicit allowlist of S3 request properties (`x-amz-object-lock-*`,
+/// `x-amz-acl`, `x-amz-grant-*`, `x-amz-tagging`, `x-amz-storage-class`,
+/// `x-amz-website-redirect-location`, `x-amz-copy-source*`,
+/// `x-amz-checksum-*`, `x-amz-snowball-auto-extract`, managed SSE headers).
+///
+/// This runs after signature verification and before policy evaluation and
+/// operation handlers read request properties. It must not run earlier: the
+/// SigV4 verifier rejects an `x-amz-*` header outside `X-Amz-SignedHeaders`,
+/// which is exactly what a restored parameter becomes. Downstream authorization
+/// hooks (`authorize_put_object`, `authorize_copy_object`,
+/// `authorize_create_multipart_upload`) inspect the restored headers so Object
+/// Lock, tagging, ACL/grant, and copy-source permissions and validations apply
+/// identically to wire headers.
 ///
 /// Only a query the SigV4 signature covers is honored. SigV4 signs the
-/// canonical query string (AWS General Reference, "Create a signed AWS API
-/// request"; s3s-sigv4 verifies every parameter except the signature itself),
-/// so its query parameters are as trustworthy as its headers. SigV2's
-/// string-to-sign covers headers plus a fixed subresource list rather than
-/// arbitrary query parameters, so a SigV2 presigned URL keeps validating after
+/// canonical query string (every parameter except `X-Amz-Signature`), so its
+/// query parameters are as trustworthy as its headers. SigV2's string-to-sign
+/// covers headers plus a fixed subresource list rather than arbitrary query
+/// parameters, so a SigV2 presigned URL keeps validating after
 /// `X-Amz-Algorithm`/`X-Amz-Signature` markers are appended to it — those
 /// markers must not be allowed to widen it into accepting query properties the
 /// presigner never authorized. An existing header always wins, so this is purely
@@ -677,32 +775,51 @@ pub fn hoist_signed_query_params(headers: &mut HeaderMap, query: Option<&str>) -
     let Some(query) = query else {
         return Ok(());
     };
-    if !query_may_carry_user_metadata(query) || is_request_signature_v2(headers) {
+    if !query_may_carry_hoistable_amz_param(query) || is_request_signature_v2(headers) {
         return Ok(());
     }
 
-    // One pass over the query: recognize the presigned-SigV4 marker set and
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PresignedAlgorithm {
+        None,
+        V4,
+        V4a,
+    }
+
+    // One pass over the query: recognize the presigned-SigV4/SigV4a marker set and
     // stage user metadata parameters. Nothing is validated
     // or applied until the gate below passes, so a request whose query is not
     // signature-covered is never rejected here.
-    let mut algorithm = false;
+    let mut algorithm = PresignedAlgorithm::None;
+    let mut algorithm_seen = false;
     let mut credential = false;
     let mut signature = false;
+    let mut region_set = false;
     let mut staged: Vec<(String, String)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut duplicate = false;
     for (name, value) in form_urlencoded::parse(query.as_bytes()) {
-        if name.eq_ignore_ascii_case("awsaccesskeyid") {
-            // A SigV2 presigned URL is recognized by its own credential
-            // parameter; the SigV4 markers below can be appended to it without
-            // invalidating the SigV2 signature, so it must not be widened.
+        if name.eq_ignore_ascii_case("awsaccesskeyid") || name.eq_ignore_ascii_case("signature") {
+            // A SigV2 presigned URL is recognized by its own credential or
+            // signature parameter; the SigV4 markers below can be appended to
+            // it without invalidating the SigV2 signature, so it must never be
+            // widened.
             if !value.is_empty() {
                 return Ok(());
             }
             continue;
         }
         if name.eq_ignore_ascii_case("x-amz-algorithm") {
-            algorithm = value == SIGN_V4_ALGORITHM;
+            if algorithm_seen {
+                algorithm = PresignedAlgorithm::None;
+            } else {
+                algorithm_seen = true;
+                algorithm = match value.as_ref() {
+                    SIGN_V4_ALGORITHM => PresignedAlgorithm::V4,
+                    SIGN_V4A_ALGORITHM => PresignedAlgorithm::V4a,
+                    _ => PresignedAlgorithm::None,
+                };
+            }
             continue;
         }
         if name.eq_ignore_ascii_case("x-amz-credential") {
@@ -713,9 +830,14 @@ pub fn hoist_signed_query_params(headers: &mut HeaderMap, query: Option<&str>) -
             signature = !value.is_empty();
             continue;
         }
+        if name.eq_ignore_ascii_case("x-amz-region-set") {
+            region_set = !value.is_empty();
+            continue;
+        }
         // Parameter names keep whatever case the signer used (`X-Amz-Meta-User-Id`
-        // is what a hoist produces), so match the prefix the way `HeaderName` would.
-        if !starts_with_ignore_ascii_case(&name, "x-amz-meta-") {
+        // or `X-Amz-Object-Lock-Mode` is what a hoist produces), so match
+        // case-insensitively the way `HeaderName` would.
+        if !is_hoistable_signed_query_param(&name) {
             continue;
         }
         let stored_name = name.to_ascii_lowercase();
@@ -723,7 +845,12 @@ pub fn hoist_signed_query_params(headers: &mut HeaderMap, query: Option<&str>) -
         staged.push((stored_name, value.into_owned()));
     }
 
-    if !is_request_signature_v4(headers) && !(algorithm && credential && signature) {
+    let presigned_covered = match algorithm {
+        PresignedAlgorithm::V4 => credential && signature,
+        PresignedAlgorithm::V4a => credential && signature && region_set,
+        PresignedAlgorithm::None => false,
+    };
+    if !is_request_signature_v4(headers) && !is_request_signature_v4a(headers) && !presigned_covered {
         return Ok(());
     }
     if duplicate {
@@ -735,8 +862,8 @@ pub fn hoist_signed_query_params(headers: &mut HeaderMap, query: Option<&str>) -
 
     for (name, value) in staged {
         // The read path rebuilds `x-amz-meta-<key>` as a header name and the
-        // value as a header value (s3s `add_opt_metadata`); anything that could
-        // not have arrived as a header would 500 every Head/Get of the object.
+        // value as a header value; anything that could not have arrived as a
+        // header would fail downstream header validation or Head/Get responses.
         let header_name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| owned_error!(InvalidArgument, "Invalid x-amz request parameter name"))?;
         let header_value = HeaderValue::from_bytes(value.as_bytes())
@@ -747,6 +874,26 @@ pub fn hoist_signed_query_params(headers: &mut HeaderMap, query: Option<&str>) -
         headers.insert(header_name, header_value);
     }
     Ok(())
+}
+
+/// Verify request has AWS PreSign Version '4a' (`AWS4-ECDSA-P256-SHA256`) from the decoded query string.
+fn is_request_presigned_signature_v4a_with_query(query: Option<&str>) -> bool {
+    query.is_some_and(|query| {
+        let mut has_signature = false;
+        let mut algorithm: Option<String> = None;
+        let mut duplicate_algorithm = false;
+        for (name, value) in form_urlencoded::parse(query.as_bytes()) {
+            if name == "X-Amz-Signature" {
+                has_signature = true;
+            } else if name == "X-Amz-Algorithm" {
+                if algorithm.is_some() {
+                    duplicate_algorithm = true;
+                }
+                algorithm = Some(value.into_owned());
+            }
+        }
+        has_signature && !duplicate_algorithm && algorithm.as_deref() == Some(SIGN_V4A_ALGORITHM)
+    })
 }
 
 /// Verify request has AWS PreSign Version '4' from the decoded query string.
@@ -782,12 +929,32 @@ fn is_request_sign_streaming_v4(header: &HeaderMap) -> bool {
     false
 }
 
+/// Verify if the request has AWS Streaming Signature Version '4a'
+fn is_request_sign_streaming_v4a(header: &HeaderMap) -> bool {
+    if let Some(content_sha256) = header.get("x-amz-content-sha256")
+        && let Ok(sha256_str) = content_sha256.to_str()
+    {
+        return sha256_str == STREAMING_V4A_CONTENT_SHA256;
+    }
+    false
+}
+
 // Verify if the request has AWS Streaming Signature Version '4' with trailer
 fn is_request_sign_streaming_trailer_v4(header: &HeaderMap) -> bool {
     if let Some(content_sha256) = header.get("x-amz-content-sha256")
         && let Ok(sha256_str) = content_sha256.to_str()
     {
         return sha256_str == STREAMING_CONTENT_SHA256_TRAILER;
+    }
+    false
+}
+
+/// Verify if the request has AWS Streaming Signature Version '4a' with trailer
+fn is_request_sign_streaming_trailer_v4a(header: &HeaderMap) -> bool {
+    if let Some(content_sha256) = header.get("x-amz-content-sha256")
+        && let Ok(sha256_str) = content_sha256.to_str()
+    {
+        return sha256_str == STREAMING_V4A_CONTENT_SHA256_TRAILER;
     }
     false
 }
@@ -915,48 +1082,68 @@ fn reject_unsigned_headers_matching(header: &HeaderMap, query: Option<&str>, che
         let Ok(value) = value.to_str() else {
             continue;
         };
-        let authorization = match rustfs_gateway::sig::SigV4HeaderCoverage::parse(value) {
-            Some(authorization) => authorization,
-            None if value.starts_with(SIGN_V4_ALGORITHM) => {
+        if let Some(authorization) = rustfs_gateway::sig::SigV4HeaderCoverage::parse(value) {
+            if authorization.algorithm() != SIGN_V4_ALGORITHM {
+                warn!(
+                    event = EVENT_SIGV4_UNSUPPORTED_ALGORITHM,
+                    component = LOG_COMPONENT_AUTH,
+                    subsystem = LOG_SUBSYSTEM_REQUEST,
+                    reason = "unsupported_algorithm",
+                    "SigV4 request rejected"
+                );
+                return Err(owned_error!(AccessDenied, "{UNSUPPORTED_SIGV4_ALGORITHM_MESSAGE}"));
+            }
+            reject_uncovered_signed_headers(header, check_header, |name| authorization.covers_header(name))?;
+            continue;
+        }
+        if value.starts_with(SIGN_V4_ALGORITHM) {
+            return Err(owned_error!(AccessDenied, "Invalid SigV4 authorization header"));
+        }
+        if value.starts_with(SIGN_V4A_ALGORITHM) {
+            let Ok(v4a) =
+                rustfs_gateway::sig::SigV4aAuthorization::parse_with(value, rustfs_gateway::sig::ServiceReading::AnyName)
+            else {
                 return Err(owned_error!(AccessDenied, "Invalid SigV4 authorization header"));
-            }
-            None if value.trim_start().starts_with(SIGN_V2_ALGORITHM) => {
-                reject_extension_headers_on_sigv2_request(header)?;
-                continue;
-            }
-            None => continue,
-        };
-        if authorization.algorithm() != SIGN_V4_ALGORITHM {
-            warn!(
-                event = EVENT_SIGV4_UNSUPPORTED_ALGORITHM,
-                component = LOG_COMPONENT_AUTH,
-                subsystem = LOG_SUBSYSTEM_REQUEST,
-                reason = "unsupported_algorithm",
-                "SigV4 request rejected"
-            );
-            return Err(owned_error!(AccessDenied, "{UNSUPPORTED_SIGV4_ALGORITHM_MESSAGE}"));
+            };
+            reject_uncovered_signed_headers(header, check_header, |name| {
+                v4a.signed_headers()
+                    .split(';')
+                    .any(|signed| signed.eq_ignore_ascii_case(name))
+            })?;
+            continue;
         }
-        for name in header.keys() {
-            // `HeaderName` is already lowercase; the verifier looks signed
-            // names up case-insensitively, so compare them the same way.
-            let name = name.as_str();
-            if !check_header(name)
-                || SIGV4_UNSIGNED_ENVELOPE_HEADERS.contains(&name)
-                || PRESIGNED_UNSIGNED_AMZ_HEADER_ALLOWLIST.contains(&name)
-                || authorization.covers_header(name)
-            {
-                continue;
-            }
-            warn!(
-                event = EVENT_SIGV4_UNSIGNED_AMZ_HEADER,
-                component = LOG_COMPONENT_AUTH,
-                subsystem = LOG_SUBSYSTEM_REQUEST,
-                reason = "unsigned_amz_header",
-                header = name,
-                "SigV4 request rejected"
-            );
-            return Err(owned_error!(AccessDenied, "{UNSIGNED_HEADERS_MESSAGE}"));
+        if value.trim_start().starts_with(SIGN_V2_ALGORITHM) {
+            reject_extension_headers_on_sigv2_request(header)?;
         }
+    }
+    Ok(())
+}
+
+fn reject_uncovered_signed_headers(
+    header: &HeaderMap,
+    check_header: fn(&str) -> bool,
+    covers_header: impl Fn(&str) -> bool,
+) -> OwnedResult<()> {
+    for name in header.keys() {
+        // `HeaderName` is already lowercase; the verifier looks signed
+        // names up case-insensitively, so compare them the same way.
+        let name = name.as_str();
+        if !check_header(name)
+            || SIGV4_UNSIGNED_ENVELOPE_HEADERS.contains(&name)
+            || PRESIGNED_UNSIGNED_AMZ_HEADER_ALLOWLIST.contains(&name)
+            || covers_header(name)
+        {
+            continue;
+        }
+        warn!(
+            event = EVENT_SIGV4_UNSIGNED_AMZ_HEADER,
+            component = LOG_COMPONENT_AUTH,
+            subsystem = LOG_SUBSYSTEM_REQUEST,
+            reason = "unsigned_amz_header",
+            header = name,
+            "SigV4 request rejected"
+        );
+        return Err(owned_error!(AccessDenied, "{UNSIGNED_HEADERS_MESSAGE}"));
     }
     Ok(())
 }
@@ -1065,11 +1252,14 @@ fn reject_unsigned_presigned_headers_matching(
         if signed.iter().any(|signed_name| signed_name == name) {
             continue;
         }
-        // The query-hoist layer restores a signed `x-amz-meta-*` query parameter
-        // as a header before this rule runs a second time at the access boundary.
-        // Extension headers (`x-rustfs-*`, `x-minio-*`) are never hoisted from
-        // the query string, so they must always appear in `X-Amz-SignedHeaders`.
-        if !is_extension_header(name) && header_as_signed_query_value(header, query, name) {
+        // The query-hoist layer restores signed, allowlisted `x-amz-*` query
+        // parameters as headers before this rule runs a second time at the
+        // access boundary. Extension headers (`x-rustfs-*`, `x-minio-*`) and
+        // non-hoistable `x-amz-*` headers (e.g. `x-amz-content-sha256`,
+        // `x-amz-replication-status`, SSE-C customer keys) are never hoisted
+        // from the query string, so they must always appear in
+        // `X-Amz-SignedHeaders`.
+        if is_hoistable_signed_query_param(name) && header_as_signed_query_value(header, query, name) {
             continue;
         }
         warn!(
@@ -1087,26 +1277,61 @@ fn reject_unsigned_presigned_headers_matching(
 }
 
 /// True when `name` is a single-valued header whose value is exactly the value
-/// of a same-named query parameter.
+/// of a unique same-named query parameter.
 ///
 /// The SigV4 canonical query string covers every parameter except the signature
-/// itself, so a match proves the value the header carries is authorized. Only
-/// a single-valued header can match: the query-hoist layer never produces a
-/// multi-valued one, and a second value would be unsigned.
+/// itself, so a unique match proves the value the header carries is authorized.
+/// Only a single-valued header matching a single query occurrence can pass: the
+/// query-hoist layer rejects duplicate query keys and never produces a
+/// multi-valued header, so any extra value would be unsigned or conflicting.
 fn header_as_signed_query_value(header: &HeaderMap, query: &str, name: &str) -> bool {
     let mut values = header.get_all(name).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         return false;
     };
-    form_urlencoded::parse(query.as_bytes())
-        .any(|(param, param_value)| param.eq_ignore_ascii_case(name) && param_value.as_bytes() == value.as_bytes())
+    let mut matched = false;
+    for (param, param_value) in form_urlencoded::parse(query.as_bytes()) {
+        if param.eq_ignore_ascii_case(name) {
+            if matched || param_value.as_bytes() != value.as_bytes() {
+                return false;
+            }
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Returns whether `decoded_query` carries all required presigned SigV4 or SigV4a parameters
+/// (requiring `X-Amz-Region-Set` for SigV4a).
+fn is_complete_presigned_v4_or_v4a_query(decoded_query: &[(String, String)]) -> bool {
+    let query_value = |wanted: &str| {
+        decoded_query
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .map(|(_, value)| value.as_str())
+    };
+    let is_v4a = match query_value("x-amz-algorithm") {
+        Some(SIGN_V4_ALGORITHM) => false,
+        Some(SIGN_V4A_ALGORITHM) => true,
+        _ => return false,
+    };
+    let common_present = [
+        "x-amz-date",
+        "x-amz-expires",
+        "x-amz-signedheaders",
+        "x-amz-credential",
+        "x-amz-signature",
+    ]
+    .into_iter()
+    .all(|name| query_value(name).is_some_and(|value| !value.is_empty()));
+    common_present && (!is_v4a || query_value("x-amz-region-set").is_some_and(|value| !value.is_empty()))
 }
 
 /// Parse the RustFS presigned PutObject size capability after authentication.
 ///
-/// The query value is covered by SigV4 when it is present before presigning, but
+/// The query value is covered by SigV4/SigV4a when it is present before presigning, but
 /// the signature does not assign any semantics to the extension. Keep parsing
-/// strict and only enable the capability for a verified SigV4 presigned request.
+/// strict and only enable the capability for a verified SigV4 or SigV4a presigned request.
 pub(crate) fn parse_presigned_put_max_content_length(
     header: &HeaderMap,
     query: Option<&str>,
@@ -1137,27 +1362,13 @@ pub(crate) fn parse_presigned_put_max_content_length(
         return Ok(None);
     };
 
-    let query_value = |wanted: &str| {
-        decoded_query
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
-            .map(|(_, value)| value.as_str())
-    };
-    let is_complete_sigv4_query = [
-        ("x-amz-algorithm", "AWS4-HMAC-SHA256"),
-        ("x-amz-date", ""),
-        ("x-amz-expires", ""),
-        ("x-amz-signedheaders", ""),
-        ("x-amz-credential", ""),
-        ("x-amz-signature", ""),
-    ]
-    .into_iter()
-    .all(|(name, expected)| {
-        query_value(name).is_some_and(|value| !value.is_empty() && (expected.is_empty() || value == expected))
-    });
+    let is_complete_sigv4_query = is_complete_presigned_v4_or_v4a_query(&decoded_query);
     if !verified_presigned
         || !is_complete_sigv4_query
-        || !matches!(get_request_auth_type_with_query(header, Some(query)), AuthType::Presigned)
+        || !matches!(
+            get_request_auth_type_with_query(header, Some(query)),
+            AuthType::Presigned | AuthType::PresignedV4a
+        )
     {
         return Err(owned_error!(
             InvalidRequest,
@@ -1188,9 +1399,9 @@ pub(crate) fn reject_presigned_put_max_content_length_for_other_operation(
     Ok(())
 }
 
-/// Parse the V2 multipart total-size capability after SigV4 authentication.
+/// Parse the V2 multipart total-size capability after SigV4/SigV4a authentication.
 /// Header-authenticated CreateMultipartUpload requests are accepted because the
-/// custom query is covered by the SigV4 canonical request; later multipart
+/// custom query is covered by the SigV4/SigV4a canonical request; later multipart
 /// operations read the immutable value from the upload session metadata.
 pub(crate) fn parse_presigned_multipart_max_total_object_size(
     header: &HeaderMap,
@@ -1226,23 +1437,9 @@ pub(crate) fn parse_presigned_multipart_max_total_object_size(
     };
 
     let auth_type = get_request_auth_type_with_query(header, Some(query));
-    let is_presigned = matches!(auth_type, AuthType::Presigned);
-    let is_header_signed = matches!(auth_type, AuthType::Signed);
-    let complete_presigned_query = [
-        ("x-amz-algorithm", "AWS4-HMAC-SHA256"),
-        ("x-amz-date", ""),
-        ("x-amz-expires", ""),
-        ("x-amz-signedheaders", ""),
-        ("x-amz-credential", ""),
-        ("x-amz-signature", ""),
-    ]
-    .into_iter()
-    .all(|(name, expected)| {
-        decoded_query
-            .iter()
-            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
-            .is_some_and(|(_, candidate)| !candidate.is_empty() && (expected.is_empty() || candidate == expected))
-    });
+    let is_presigned = matches!(auth_type, AuthType::Presigned | AuthType::PresignedV4a);
+    let is_header_signed = matches!(auth_type, AuthType::Signed | AuthType::SignedV4a);
+    let complete_presigned_query = is_complete_presigned_v4_or_v4a_query(&decoded_query);
 
     let authenticated = verified_sigv4 && (is_header_signed || (is_presigned && complete_presigned_query));
     if !authenticated {
@@ -1329,6 +1526,197 @@ mod tests {
             assert_eq!(error.status_code(), Some(http::StatusCode::BAD_REQUEST));
             assert_eq!(error.message(), Some(message));
             assert!(error.source().is_none());
+        }
+    }
+
+    #[test]
+    fn hoist_signed_query_params_widens_sigv4_presigned_properties() {
+        let presigned_base = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKID%2F20261126%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261126T000000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=deadbeef&X-Amz-Security-Token=session-tok";
+        let hoisted_pairs = [
+            ("X-Amz-Meta-Owner", "x-amz-meta-owner", "alice"),
+            ("X-Amz-Object-Lock-Mode", AMZ_OBJECT_LOCK_MODE_LOWER, "GOVERNANCE"),
+            (
+                "X-Amz-Object-Lock-Retain-Until-Date",
+                AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER,
+                "2030-01-01T00:00:00Z",
+            ),
+            ("X-Amz-Object-Lock-Legal-Hold", AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER, "ON"),
+            ("X-Amz-Acl", "x-amz-acl", "private"),
+            ("X-Amz-Grant-Full-Control", "x-amz-grant-full-control", "id=owner-1"),
+            ("X-Amz-Grant-Read", "x-amz-grant-read", "id=reader-1"),
+            ("X-Amz-Grant-Write", "x-amz-grant-write", "id=writer-1"),
+            ("X-Amz-Grant-Read-Acp", "x-amz-grant-read-acp", "id=acp-reader"),
+            ("X-Amz-Grant-Write-Acp", "x-amz-grant-write-acp", "id=acp-writer"),
+            ("X-Amz-Tagging", "x-amz-tagging", "env=prod&team=core"),
+            ("X-Amz-Tagging-Directive", "x-amz-tagging-directive", "REPLACE"),
+            ("X-Amz-Storage-Class", "x-amz-storage-class", "STANDARD_IA"),
+            ("X-Amz-Website-Redirect-Location", "x-amz-website-redirect-location", "/redirect"),
+            ("X-Amz-Snowball-Auto-Extract", "x-amz-snowball-auto-extract", "true"),
+            ("X-Amz-Copy-Source", "x-amz-copy-source", "/src-bucket/src-key"),
+            ("X-Amz-Copy-Source-Range", "x-amz-copy-source-range", "bytes=0-10"),
+            ("X-Amz-Metadata-Directive", "x-amz-metadata-directive", "REPLACE"),
+            (
+                "X-Amz-Checksum-Sha256",
+                "x-amz-checksum-sha256",
+                "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=",
+            ),
+            ("X-Amz-Sdk-Checksum-Algorithm", "x-amz-sdk-checksum-algorithm", "SHA256"),
+            ("X-Amz-Server-Side-Encryption", "x-amz-server-side-encryption", "aws:kms"),
+            (
+                "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id",
+                "x-amz-server-side-encryption-aws-kms-key-id",
+                "kms-key-1",
+            ),
+            (
+                "X-Amz-Server-Side-Encryption-Context",
+                "x-amz-server-side-encryption-context",
+                "eyJhIjoiYiJ9",
+            ),
+        ];
+        let excluded_pairs = [
+            ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+            ("x-amz-replication-status", "REPLICA"),
+            ("x-amz-bypass-governance-retention", "true"),
+            ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+            ("x-amz-server-side-encryption-customer-key", "secret-key"),
+            ("x-rustfs-meta-owner", "mallory"),
+            ("x-rustfs-force-delete", "true"),
+            ("x-minio-force-delete", "true"),
+            ("x-amz-unknown-custom", "dropped"),
+        ];
+
+        let mut query = presigned_base.to_owned();
+        for (raw_name, _, val) in hoisted_pairs {
+            query.push('&');
+            query.push_str(raw_name);
+            query.push('=');
+            query.push_str(&urlencoding::encode(val));
+        }
+        for (raw_name, val) in excluded_pairs {
+            query.push('&');
+            query.push_str(raw_name);
+            query.push('=');
+            query.push_str(&urlencoding::encode(val));
+        }
+
+        let mut headers = HeaderMap::new();
+        // Pre-existing header must always win over a query parameter of the same name.
+        headers.insert("x-amz-storage-class", HeaderValue::from_static("STANDARD"));
+        hoist_signed_query_params(&mut headers, Some(&query)).expect("valid SigV4 presigned query must hoist");
+
+        for (_, lower_name, expected_val) in hoisted_pairs {
+            let expected = if lower_name == "x-amz-storage-class" {
+                "STANDARD"
+            } else {
+                expected_val
+            };
+            assert_eq!(
+                headers.get(lower_name).and_then(|v| v.to_str().ok()),
+                Some(expected),
+                "expected hoisted header {lower_name}"
+            );
+        }
+        for auth_param in [
+            "x-amz-algorithm",
+            "x-amz-credential",
+            "x-amz-date",
+            "x-amz-expires",
+            "x-amz-signedheaders",
+            "x-amz-signature",
+            "x-amz-security-token",
+        ] {
+            assert!(!headers.contains_key(auth_param), "SigV4 auth param {auth_param} must not be hoisted");
+        }
+        for (excluded_name, _) in excluded_pairs {
+            assert!(!headers.contains_key(excluded_name), "excluded param {excluded_name} must not be hoisted");
+        }
+
+        // Duplicate hoisted property (case-insensitive) fails closed without mutating headers.
+        let dup_query = format!("{presigned_base}&x-amz-tagging=a%3D1&X-Amz-Tagging=b%3D2&x-amz-acl=private");
+        let mut dup_headers = HeaderMap::new();
+        let err =
+            hoist_signed_query_params(&mut dup_headers, Some(&dup_query)).expect_err("duplicate x-amz-tagging must be rejected");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+        assert!(dup_headers.is_empty(), "failed duplicate check must not mutate headers");
+    }
+
+    #[test]
+    fn hoist_signed_query_params_does_not_widen_sigv2_or_unsigned_requests() {
+        let payload_params = "x-amz-object-lock-legal-hold=ON&x-amz-object-lock-mode=GOVERNANCE&x-amz-acl=public-read&x-amz-grant-read=id%3D1&x-amz-tagging=k%3Dv&x-amz-storage-class=GLACIER&x-amz-copy-source=%2Fsrc%2Fkey&x-amz-meta-owner=mallory&x-amz-snowball-auto-extract=true";
+        let sigv4_markers = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKID%2F20261126%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=deadbeef";
+
+        // 1. Anonymous / unsigned query.
+        let mut headers = HeaderMap::new();
+        hoist_signed_query_params(&mut headers, Some(payload_params)).expect("unsigned query is ignored");
+        assert!(headers.is_empty());
+
+        // 2. SigV2 Authorization header (even with SigV4 query markers appended).
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::AUTHORIZATION, HeaderValue::from_static("AWS AKID:sigv2"));
+        let query = format!("{sigv4_markers}&{payload_params}");
+        hoist_signed_query_params(&mut headers, Some(&query)).expect("SigV2 Authorization header must not hoist");
+        assert_eq!(headers.len(), 1);
+
+        // 3. SigV2 presigned URL (AWSAccessKeyId + Signature) with appended SigV4 markers.
+        let mut headers = HeaderMap::new();
+        let sigv2_widened = format!("AWSAccessKeyId=AKID&Expires=1893456000&Signature=sigv2&{sigv4_markers}&{payload_params}");
+        hoist_signed_query_params(&mut headers, Some(&sigv2_widened)).expect("SigV2 presigned URL must not hoist");
+        assert!(headers.is_empty());
+
+        // 4. SigV2 Signature marker alone with appended SigV4 markers.
+        let mut headers = HeaderMap::new();
+        let sigv2_sig_only = format!("Signature=sigv2&{sigv4_markers}&{payload_params}");
+        hoist_signed_query_params(&mut headers, Some(&sigv2_sig_only)).expect("SigV2 Signature marker must not hoist");
+        assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn presigned_unsigned_header_guard_accepts_hoisted_properties_and_rejects_smuggling() {
+        let base = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261126T000000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Credential=test%2F20261126%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=signature";
+        let query = format!(
+            "{base}&x-amz-object-lock-mode=GOVERNANCE&x-amz-object-lock-legal-hold=ON&x-amz-acl=private&x-amz-grant-read=id%3Dreader&x-amz-tagging=a%3Db&x-amz-storage-class=STANDARD_IA&x-amz-copy-source=%2Fsrc%2Fkey"
+        );
+
+        let mut headers = HeaderMap::new();
+        hoist_signed_query_params(&mut headers, Some(&query)).expect("hoist signed properties");
+        reject_unsigned_amz_headers_on_presigned_request(&headers, Some(&query))
+            .expect("hoisted signed query properties must pass presigned unsigned-header guard");
+
+        // Tampered header value (does not match signed query) must be denied.
+        let mut tampered = headers.clone();
+        tampered.insert("x-amz-tagging", HeaderValue::from_static("a=evil"));
+        assert_unsigned_headers_denied(reject_unsigned_amz_headers_on_presigned_request(&tampered, Some(&query)));
+
+        // Extra unsigned header not in query or SignedHeaders must be denied.
+        let mut extra = headers.clone();
+        extra.insert("x-amz-website-redirect-location", HeaderValue::from_static("https://evil.example"));
+        assert_unsigned_headers_denied(reject_unsigned_amz_headers_on_presigned_request(&extra, Some(&query)));
+
+        // Multi-valued header (matching query + unsigned second value) must be denied.
+        let mut multi = headers.clone();
+        multi.append("x-amz-acl", HeaderValue::from_static("public-read"));
+        assert_unsigned_headers_denied(reject_unsigned_amz_headers_on_presigned_request(&multi, Some(&query)));
+
+        // Duplicate query parameter must never satisfy the signed-query exemption.
+        let dup_query = format!("{base}&x-amz-tagging=a%3Db&X-Amz-Tagging=c%3Dd");
+        let mut dup_headers = HeaderMap::new();
+        dup_headers.insert("x-amz-tagging", HeaderValue::from_static("a=b"));
+        assert_unsigned_headers_denied(reject_unsigned_amz_headers_on_presigned_request(&dup_headers, Some(&dup_query)));
+
+        // Non-hoistable `x-amz-*` headers cannot bypass X-Amz-SignedHeaders via a matching query parameter.
+        for (name, value) in [
+            ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+            ("x-amz-replication-status", "REPLICA"),
+            ("x-amz-bypass-governance-retention", "true"),
+            ("x-amz-server-side-encryption-customer-key", "secret-key"),
+        ] {
+            let matching_query = format!("{base}&{name}={}", urlencoding::encode(value));
+            let mut smuggled = HeaderMap::new();
+            smuggled.insert(
+                HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                HeaderValue::from_str(value).expect("header value"),
+            );
+            assert_unsigned_headers_denied(reject_unsigned_amz_headers_on_presigned_request(&smuggled, Some(&matching_query)));
         }
     }
 
@@ -2693,6 +3081,195 @@ mod tests {
     }
 
     #[test]
+    fn header_and_presigned_sigv4a_reject_unsigned_amz_and_extension_headers() {
+        use rustfs_gateway::sig::{AmzDate, PayloadMode, SigService, SigV4aSigner, SigningCredentials, SigningRequest};
+        use rustfs_gateway::{Limits, WireRequest};
+
+        let build_v4a = |extra: &[(&str, &str)]| {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::HOST, HeaderValue::from_static("localhost"));
+            for &(name, value) in extra {
+                headers.insert(
+                    HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                    HeaderValue::from_str(value).expect("header value"),
+                );
+            }
+            let probe = http::Request::builder()
+                .method(Method::GET)
+                .uri("/bucket/key")
+                .header(http::header::HOST, "localhost")
+                .body(bytes::Bytes::new())
+                .expect("request");
+            let accepted = WireRequest::accept(probe, &Limits::default()).expect("host");
+            let stamp = AmzDate::parse("20260827T000000Z").expect("stamp");
+            let creds = SigningCredentials::new("AKIAV4ATEST", b"secret-key-for-sigv4a-test").expect("creds");
+            let signer = SigV4aSigner::new(creds, stamp.day(), SigService::S3, "*").expect("signer");
+            let req = SigningRequest::new(
+                &Method::GET,
+                "/bucket/key",
+                "",
+                &headers,
+                accepted.host().raw_for_signing(),
+                PayloadMode::Empty,
+                stamp,
+            );
+            (
+                signer.sign_headers(&req).expect("header sign"),
+                signer.presign(&req, 300).expect("presign"),
+            )
+        };
+
+        let (signed_header, signed_query) = build_v4a(&[]);
+        reject_unsigned_amz_headers_on_sigv4_request(signed_header.headers(), None).expect("clean SigV4a header passes");
+        reject_unsigned_extension_headers_on_signed_request(signed_header.headers(), None)
+            .expect("clean SigV4a header passes extension guard");
+
+        let mut with_unsigned_copy = signed_header.headers().clone();
+        with_unsigned_copy.insert("x-amz-copy-source", HeaderValue::from_static("/src/secret"));
+        assert_unsigned_headers_denied(reject_unsigned_amz_headers_on_sigv4_request(&with_unsigned_copy, None));
+
+        for name in EXTENSION_HEADERS {
+            let mut with_unsigned_ext = signed_header.headers().clone();
+            with_unsigned_ext.insert(name, HeaderValue::from_static("true"));
+            assert_unsigned_headers_denied(reject_unsigned_amz_headers_on_sigv4_request(&with_unsigned_ext, None));
+            assert_unsigned_headers_denied(reject_unsigned_extension_headers_on_signed_request(&with_unsigned_ext, None));
+
+            let (signed_with_ext, presigned_with_ext) = build_v4a(&[(name, "true")]);
+            reject_unsigned_amz_headers_on_sigv4_request(signed_with_ext.headers(), None)
+                .expect("signed SigV4a extension header passes");
+            reject_unsigned_extension_headers_on_signed_request(signed_with_ext.headers(), None)
+                .expect("signed SigV4a extension header passes gateway guard");
+
+            let signed_target = signed_query.target();
+            let (_, raw_query) = signed_target.split_once('?').expect("presigned query");
+            let mut presigned_unsigned_ext = HeaderMap::new();
+            presigned_unsigned_ext.insert(name, HeaderValue::from_static("true"));
+            assert_unsigned_headers_denied(reject_unsigned_extension_headers_on_signed_request(
+                &presigned_unsigned_ext,
+                Some(raw_query),
+            ));
+
+            let ext_target = presigned_with_ext.target();
+            let (_, ext_query) = ext_target.split_once('?').expect("presigned ext query");
+            reject_unsigned_extension_headers_on_signed_request(&presigned_unsigned_ext, Some(ext_query))
+                .expect("signed presigned SigV4a extension header passes");
+        }
+
+        let mut malformed_v4a = HeaderMap::new();
+        malformed_v4a.insert("x-rustfs-force-delete", HeaderValue::from_static("true"));
+        malformed_v4a.insert("authorization", HeaderValue::from_static("AWS4-ECDSA-P256-SHA256 invalid"));
+        let err = reject_unsigned_extension_headers_on_signed_request(&malformed_v4a, None)
+            .expect_err("malformed SigV4a header must fail closed");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+    }
+
+    #[test]
+    fn sigv4a_classification_conditions_hoisting_and_size_caps() {
+        use crate::auth::facts::{AuthzFacts, AuthzPrincipal, AuthzTarget, build_conditions};
+        use rustfs_policy::policy::action::{Action, S3Action};
+
+        const V4A_AUTH: &str = "AWS4-ECDSA-P256-SHA256 Credential=AKIAV4A/20260827/s3/aws4_request, SignedHeaders=host;x-amz-date;x-amz-region-set, Signature=30440220";
+        const V4A_PRESIGNED: &str = "X-Amz-Algorithm=AWS4-ECDSA-P256-SHA256&X-Amz-Credential=AKIAV4A%2F20260827%2Fs3%2Faws4_request&X-Amz-Date=20260827T000000Z&X-Amz-Expires=300&X-Amz-Region-Set=%2A&X-Amz-SignedHeaders=host&X-Amz-Signature=30440220";
+        const V4A_PRESIGNED_NO_REGION: &str = "X-Amz-Algorithm=AWS4-ECDSA-P256-SHA256&X-Amz-Credential=AKIAV4A%2F20260827%2Fs3%2Faws4_request&X-Amz-Date=20260827T000000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=30440220";
+
+        let cred = Credentials {
+            access_key: "AKIAV4A".to_owned(),
+            ..Default::default()
+        };
+        let principal = AuthzPrincipal::new(&cred, "");
+        let target = || AuthzTarget {
+            action: Action::S3Action(S3Action::GetObjectAction),
+            bucket: "bucket",
+            object: "key",
+            version_id: None,
+            location_constraint: None,
+        };
+
+        // 1. Header and streaming SigV4a classify cleanly and emit REST-HEADER + AWS4-ECDSA-P256-SHA256.
+        for (content_sha256, expected_type) in [
+            (None, AuthType::SignedV4a),
+            (Some(STREAMING_V4A_CONTENT_SHA256), AuthType::StreamingSignedV4a),
+            (Some(STREAMING_V4A_CONTENT_SHA256_TRAILER), AuthType::StreamingSignedTrailerV4a),
+            (Some(UNSIGNED_PAYLOAD_TRAILER), AuthType::StreamingUnsignedTrailerV4a),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::AUTHORIZATION, HeaderValue::from_static(V4A_AUTH));
+            if let Some(sha) = content_sha256 {
+                headers.insert("x-amz-content-sha256", HeaderValue::from_static(sha));
+            }
+            assert_eq!(get_request_auth_type_with_query(&headers, None), expected_type, "{content_sha256:?}");
+            let facts = AuthzFacts::from_request_parts(&headers, None, None, None, target(), time::OffsetDateTime::now_utc());
+            let conditions = build_conditions(&principal, &facts);
+            assert_eq!(conditions.get("authType"), Some(&vec!["REST-HEADER".to_owned()]));
+            assert_eq!(conditions.get("signatureversion"), Some(&vec![SIGN_V4A_ALGORITHM.to_owned()]));
+        }
+
+        // 2. Presigned SigV4a emits REST-QUERY-STRING + AWS4-ECDSA-P256-SHA256 (never AWS4-HMAC-SHA256).
+        let empty = HeaderMap::new();
+        assert_eq!(get_request_auth_type_with_query(&empty, Some(V4A_PRESIGNED)), AuthType::PresignedV4a);
+        let facts =
+            AuthzFacts::from_request_parts(&empty, Some(V4A_PRESIGNED), None, None, target(), time::OffsetDateTime::now_utc());
+        let conditions = build_conditions(&principal, &facts);
+        assert_eq!(conditions.get("authType"), Some(&vec!["REST-QUERY-STRING".to_owned()]));
+        assert_eq!(conditions.get("signatureversion"), Some(&vec![SIGN_V4A_ALGORITHM.to_owned()]));
+
+        // 3. hoist_signed_query_params supports header SigV4a and complete presigned SigV4a,
+        //    and refuses to hoist presigned SigV4a missing X-Amz-Region-Set.
+        let mut v4a_header_req = HeaderMap::new();
+        v4a_header_req.insert(http::header::AUTHORIZATION, HeaderValue::from_static(V4A_AUTH));
+        hoist_signed_query_params(&mut v4a_header_req, Some("X-Amz-Meta-Tag=alpha"))
+            .expect("header SigV4a hoists query metadata");
+        assert_eq!(v4a_header_req.get("x-amz-meta-tag"), Some(&HeaderValue::from_static("alpha")));
+
+        let mut v4a_presigned_req = HeaderMap::new();
+        let presigned_meta_query = format!("{V4A_PRESIGNED}&X-Amz-Meta-Tag=beta");
+        hoist_signed_query_params(&mut v4a_presigned_req, Some(&presigned_meta_query))
+            .expect("presigned SigV4a with region-set hoists query metadata");
+        assert_eq!(v4a_presigned_req.get("x-amz-meta-tag"), Some(&HeaderValue::from_static("beta")));
+
+        let mut missing_region_req = HeaderMap::new();
+        let missing_region_query = format!("{V4A_PRESIGNED_NO_REGION}&X-Amz-Meta-Tag=gamma");
+        hoist_signed_query_params(&mut missing_region_req, Some(&missing_region_query))
+            .expect("incomplete presigned SigV4a ignores metadata");
+        assert!(!missing_region_req.contains_key("x-amz-meta-tag"));
+
+        // 4. Upload size-cap parsers accept verified SigV4a (requiring X-Amz-Region-Set when presigned)
+        //    and reject incomplete presigned SigV4a.
+        let put_cap_query = format!("{V4A_PRESIGNED}&{RUSTFS_MAX_CONTENT_LENGTH_QUERY}=4096");
+        assert_eq!(
+            parse_presigned_put_max_content_length(&empty, Some(&put_cap_query), true).expect("presigned SigV4a put cap"),
+            Some(4096)
+        );
+        let incomplete_put_cap = format!("{V4A_PRESIGNED_NO_REGION}&{RUSTFS_MAX_CONTENT_LENGTH_QUERY}=4096");
+        assert_eq!(
+            parse_presigned_put_max_content_length(&empty, Some(&incomplete_put_cap), true)
+                .expect_err("presigned SigV4a without region-set must fail")
+                .code(),
+            &S3ErrorCode::InvalidRequest
+        );
+
+        let mpu_cap_query = format!("{V4A_PRESIGNED}&{RUSTFS_MAX_TOTAL_OBJECT_SIZE_QUERY}=8192");
+        assert_eq!(
+            parse_presigned_multipart_max_total_object_size(&empty, Some(&mpu_cap_query), true)
+                .expect("presigned SigV4a mpu cap"),
+            Some(8192)
+        );
+        let incomplete_mpu_cap = format!("{V4A_PRESIGNED_NO_REGION}&{RUSTFS_MAX_TOTAL_OBJECT_SIZE_QUERY}=8192");
+        assert_eq!(
+            parse_presigned_multipart_max_total_object_size(&empty, Some(&incomplete_mpu_cap), true)
+                .expect_err("presigned SigV4a mpu cap without region-set must fail")
+                .code(),
+            &S3ErrorCode::InvalidRequest
+        );
+        let header_mpu_cap_query = format!("{RUSTFS_MAX_TOTAL_OBJECT_SIZE_QUERY}=16384");
+        assert_eq!(
+            parse_presigned_multipart_max_total_object_size(&v4a_header_req, Some(&header_mpu_cap_query), true)
+                .expect("header SigV4a mpu cap"),
+            Some(16384)
+        );
+    }
+
+    #[test]
     fn sigv2_request_rejects_extension_headers() {
         let sigv2_query = "AWSAccessKeyId=test&Expires=1893456000&Signature=abc";
 
@@ -3937,6 +4514,11 @@ pub(crate) mod legacy_condition_oracle {
             }
             AuthType::Signed => ("REST-HEADER".to_string(), "AWS4-HMAC-SHA256".to_string()),
             AuthType::Presigned => ("REST-QUERY-STRING".to_string(), "AWS4-HMAC-SHA256".to_string()),
+            AuthType::StreamingSignedV4a
+            | AuthType::StreamingSignedTrailerV4a
+            | AuthType::StreamingUnsignedTrailerV4a
+            | AuthType::SignedV4a => ("REST-HEADER".to_string(), "AWS4-ECDSA-P256-SHA256".to_string()),
+            AuthType::PresignedV4a => ("REST-QUERY-STRING".to_string(), "AWS4-ECDSA-P256-SHA256".to_string()),
             AuthType::PostPolicy => ("POST".to_string(), String::new()),
             AuthType::STS => ("STS".to_string(), String::new()),
             AuthType::Anonymous => ("Anonymous".to_string(), String::new()),

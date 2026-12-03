@@ -111,7 +111,8 @@ use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, trace, warn};
 
-const BACKGROUND_WALKDIR_TIMEOUT: TokioDuration = TokioDuration::from_secs(60);
+/// Longest a single drive read of the resync bucket walk may go unanswered.
+const BACKGROUND_WALKDIR_STALL_TIMEOUT: TokioDuration = TokioDuration::from_secs(60);
 const ENV_REPL_RESYNC_MAX_JOBS: &str = "RUSTFS_REPL_RESYNC_MAX_JOBS";
 const DEFAULT_REPL_RESYNC_MAX_JOBS: usize = 2;
 const MAX_REPL_RESYNC_MAX_JOBS: usize = 32;
@@ -1686,7 +1687,7 @@ impl ReplicationResyncer {
         (results_tx, results_fut)
     }
 
-    #[instrument(skip(cancellation_token, storage))]
+    #[instrument(level = "trace", skip(cancellation_token, storage))]
     pub async fn resync_bucket<S: ReplicationStorage>(
         self: Arc<Self>,
         cancellation_token: CancellationToken,
@@ -1892,6 +1893,21 @@ struct ResyncRunState {
     walk_failed: Arc<AtomicBool>,
 }
 
+/// Walk options for the resync bucket walk.
+///
+/// The walk hands entries to the replication workers through a bounded channel,
+/// so it runs for as long as the whole resync does: a total wall-clock budget
+/// would cap the resync itself and fail every bucket that takes longer. Leaving
+/// `walkdir_timeout` unset skips that budget. The stall timeout only bounds
+/// individual drive reads, not time spent blocked on a slow consumer, so a hung
+/// drive still fails the walk.
+fn resync_walk_options() -> WalkOptions {
+    WalkOptions {
+        walkdir_stall_timeout: Some(BACKGROUND_WALKDIR_STALL_TIMEOUT),
+        ..Default::default()
+    }
+}
+
 /// Spawn the bucket walk task that feeds object listings into the resync
 /// dispatch loop, surfacing walk failures through the returned flag.
 fn spawn_resync_walk_task<S: ReplicationStorage>(
@@ -1912,13 +1928,7 @@ fn spawn_resync_walk_task<S: ReplicationStorage>(
     let walk_arn = opts.arn.clone();
     let walk_task = tokio::spawn(async move {
         if let Err(err) = walk_storage
-            .walk(
-                walk_cancellation,
-                &walk_bucket,
-                "",
-                tx,
-                WalkOptions::default().with_walkdir_timeouts(BACKGROUND_WALKDIR_TIMEOUT),
-            )
+            .walk(walk_cancellation, &walk_bucket, "", tx, resync_walk_options())
             .await
         {
             walk_failed_task.store(true, Ordering::Relaxed);
@@ -2412,12 +2422,40 @@ pub async fn replicate_delete<S: ReplicationStorage>(dobj: DeletedObjectReplicat
     let _ = replicate_delete_with_outcome(dobj, storage).await;
 }
 
+/// How one delete replication attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteReplicationAttempt {
+    /// Every admitted target finished and the source state was persisted.
+    Completed,
+    /// The attempt did not finish for a reason another path already owns: a
+    /// target failure is recorded in the persisted state for the scanner, and
+    /// a force delete or delete-marker purge journals its own intent.
+    Unfinished,
+    /// A source-side lock or read kept the attempt from running, or from
+    /// persisting its result. Nothing durable records that, so the caller must
+    /// keep the delete for a later attempt.
+    SourceDeferred,
+}
+
+impl DeleteReplicationAttempt {
+    fn from_finished(finished: bool) -> Self {
+        if finished { Self::Completed } else { Self::Unfinished }
+    }
+}
+
 pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
     dobj: DeletedObjectReplicationInfo,
     storage: Arc<S>,
 ) -> bool {
+    replicate_delete_attempt(dobj, storage).await == DeleteReplicationAttempt::Completed
+}
+
+pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
+    dobj: DeletedObjectReplicationInfo,
+    storage: Arc<S>,
+) -> DeleteReplicationAttempt {
     if dobj.delete_object.force_delete {
-        return replicate_force_delete_to_targets(&dobj, storage).await;
+        return DeleteReplicationAttempt::from_finished(replicate_force_delete_to_targets(&dobj, storage).await);
     }
 
     let bucket = dobj.bucket.clone();
@@ -2462,7 +2500,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                 user_agent: "Internal: [Replication]".to_string(),
                 ..Default::default()
             });
-            return false;
+            return DeleteReplicationAttempt::Unfinished;
         }
     };
     let target_arns = dobj.admitted_target_arns();
@@ -2470,7 +2508,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
         // Batch expiry can return an empty state after removing the source.
         // It owes no remote work or local writeback. Persisted target admission
         // must still be honored even when the live configuration is gone.
-        return true;
+        return DeleteReplicationAttempt::Completed;
     }
 
     if dobj.delete_object.delete_marker
@@ -2492,7 +2530,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                     reason = "source_not_delete_marker",
                     "Skipping stale delete-marker replication"
                 );
-                return true;
+                return DeleteReplicationAttempt::Completed;
             }
             Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {
                 debug!(
@@ -2510,7 +2548,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                 // purge-intent replay landing here on purpose). Purge instead
                 // of just skipping; the result decides whether an MRF replay
                 // may acknowledge the entry.
-                return purge_stale_delete_marker_targets(&bucket, &dobj).await;
+                return DeleteReplicationAttempt::from_finished(purge_stale_delete_marker_targets(&bucket, &dobj).await);
             }
             Err(err) => {
                 // A transient source error (lock timeout, IO error) must not
@@ -2519,7 +2557,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                 // target mint one more delete marker (rustfs#6823). Fail the
                 // entry without touching the target; the MRF replay / heal
                 // scanner retries once the source is readable again.
-                debug!(
+                warn!(
                     event = EVENT_REPLICATION_DELETE_SKIPPED,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
@@ -2544,7 +2582,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                     user_agent: "Internal: [Replication]".to_string(),
                     ..Default::default()
                 });
-                return false;
+                return DeleteReplicationAttempt::SourceDeferred;
             }
         }
     }
@@ -2555,7 +2593,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
     {
         Ok(ns_lock) => ns_lock,
         Err(e) => {
-            debug!(
+            warn!(
                 event = EVENT_REPLICATION_DELETE_SKIPPED,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
@@ -2579,14 +2617,14 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                 user_agent: "Internal: [Replication]".to_string(),
                 ..Default::default()
             });
-            return false;
+            return DeleteReplicationAttempt::SourceDeferred;
         }
     };
 
     let _lock_guard = match ns_lock.get_write_lock(ReplicationLockTiming::acquire_timeout()).await {
         Ok(lock_guard) => lock_guard,
         Err(e) => {
-            debug!(
+            warn!(
                 event = EVENT_REPLICATION_DELETE_SKIPPED,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
@@ -2610,7 +2648,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
                 user_agent: "Internal: [Replication]".to_string(),
                 ..Default::default()
             });
-            return false;
+            return DeleteReplicationAttempt::SourceDeferred;
         }
     };
 
@@ -2848,7 +2886,12 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
         }
     };
 
-    replicate_delete_outcome(
+    if !state_persisted {
+        // The targets were driven, but the result never reached the source
+        // metadata, so a scanner pass would still see the pre-attempt state.
+        return DeleteReplicationAttempt::SourceDeferred;
+    }
+    DeleteReplicationAttempt::from_finished(replicate_delete_outcome(
         expected_targets,
         rinfos.targets.len(),
         state_persisted,
@@ -2856,7 +2899,7 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
         // error returns early above instead of replicating unverified.
         true,
         &replication_status,
-    )
+    ))
 }
 
 /// Reads the source version addressed by `delete_marker_version_id` so a
@@ -9122,6 +9165,91 @@ mod tests {
         resyncer.inc_stats(&status, opts.clone()).await;
 
         assert!(resyncer.target_has_resync_failures(&opts).await);
+    }
+
+    #[test]
+    fn resync_walk_options_keep_only_the_stall_budget() {
+        let opts = resync_walk_options();
+
+        assert_eq!(opts.walkdir_timeout, None, "a total budget would cap the whole resync");
+        assert_eq!(opts.walkdir_stall_timeout, Some(BACKGROUND_WALKDIR_STALL_TIMEOUT));
+    }
+
+    /// The resync walk is throttled by its consumer, so it lasts as long as
+    /// the resync. It must not be failed for outliving a drive walk budget.
+    #[tokio::test]
+    async fn resync_walk_outlives_the_drive_walk_budget_while_its_consumer_is_slow() {
+        use super::super::replication_metadata_boundary::test_support::isolated_store_over_temp_disks;
+        use super::super::replication_storage_boundary::FileInfo;
+        use crate::disk::{Disk, DiskAPI};
+
+        // More entries than the channels between the drives and the consumer
+        // hold, each large enough to fill the per-drive pipe, so every drive
+        // walk blocks on the consumer.
+        const OBJECT_COUNT: usize = 320;
+        const OBJECT_METADATA_BYTES: usize = 16 * 1024;
+        // Stands in for the production total budget so the test does not wait
+        // for it; it only shortens a budget the walk actually arms.
+        const DRIVE_WALK_BUDGET: TokioDuration = TokioDuration::from_millis(250);
+        let bucket = "resync-walk-budget";
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let disks = store.pools[0].disk_set[0].disks.read().await.clone();
+        let mod_time = OffsetDateTime::now_utc();
+        join_all(disks.iter().enumerate().map(|(slot, disk)| async move {
+            let disk = disk.as_ref().expect("fixture drive is online");
+            disk.make_volume(bucket).await.expect("create bucket volume");
+            for index in 0..OBJECT_COUNT {
+                let object = format!("object-{index:04}");
+                let mut file_info = FileInfo::new(&format!("{bucket}/{object}"), 2, 2);
+                file_info.volume = bucket.to_string();
+                file_info.name = object.clone();
+                file_info.mod_time = Some(mod_time);
+                file_info.erasure.index = slot + 1;
+                file_info
+                    .metadata
+                    .insert("etag".to_string(), "e".repeat(OBJECT_METADATA_BYTES));
+                disk.write_metadata("", bucket, &object, file_info)
+                    .await
+                    .expect("persist fixture metadata");
+            }
+        }))
+        .await;
+        let _budgets: Vec<_> = disks
+            .iter()
+            .map(|disk| {
+                let Disk::Local(local) = disk.as_ref().expect("fixture drive is online").as_ref() else {
+                    panic!("fixture drives are local")
+                };
+                local.override_operation_timeout_for_test(DRIVE_WALK_BUDGET)
+            })
+            .collect();
+
+        let opts = ResyncOpts {
+            bucket: bucket.to_string(),
+            arn: "arn:replication::dest".to_string(),
+            resync_id: "run".to_string(),
+            resync_before: None,
+        };
+        let (mut rx, walk_failed, walk_task) = spawn_resync_walk_task(&store, &CancellationToken::new(), &opts);
+
+        // A replication worker that is busy for several walk budgets.
+        tokio::time::sleep(DRIVE_WALK_BUDGET * 4).await;
+        let drain = async {
+            let mut listed = 0;
+            while let Some(entry) = rx.recv().await {
+                assert!(entry.err.is_none(), "walk entry failed: {:?}", entry.err);
+                listed += 1;
+            }
+            listed
+        };
+        let (listed, joined) = tokio::time::timeout(TokioDuration::from_secs(30), async { tokio::join!(drain, walk_task) })
+            .await
+            .expect("resync walk must terminate");
+        joined.expect("resync walk task must not panic");
+
+        assert!(!walk_failed.load(Ordering::Relaxed), "a slow consumer must not fail the resync walk");
+        assert_eq!(listed, OBJECT_COUNT, "the walk must list the whole bucket");
     }
 
     #[tokio::test]

@@ -31,13 +31,26 @@ pub(super) const PREPARED: &str = "delete-prepared";
 pub(super) const TARGET: &str = "delete-target";
 pub(super) const FINISHED: &str = "delete-commit-finished";
 const MAX_METADATA: u64 = 64 * 1024 * 1024;
-struct DiscoverySession {
+#[cfg(target_os = "linux")]
+type DiscoveryEntries = rustix::fs::Dir;
+#[cfg(not(target_os = "linux"))]
+type DiscoveryEntries = std::fs::ReadDir;
+
+#[cfg(any(test, not(target_os = "linux")))]
+fn open_discovery_entries(path: &Path) -> std::io::Result<DiscoveryEntries> {
+    #[cfg(target_os = "linux")]
+    return rustix::fs::Dir::new(open_dir_fd(path)?).map_err(std::io::Error::from);
+    #[cfg(not(target_os = "linux"))]
+    std::fs::read_dir(path)
+}
+
+pub(crate) struct DiscoverySession {
     disk_root: PathBuf,
     volume: String,
     object: Option<String>,
     root: PathBuf,
     _mount: std::fs::File,
-    frames: Vec<(String, std::fs::ReadDir)>,
+    frames: Vec<(String, DiscoveryEntries)>,
     touched: Instant,
     #[cfg(test)]
     metadata_stats: Arc<std::sync::atomic::AtomicUsize>,
@@ -52,6 +65,7 @@ const PLAIN_CHILDREN_PER_BUDGET_ENTRY: u32 = 64;
 /// Entries one step of the resumable (background) discovery may visit. The
 /// foreground bounded protocol has its own, larger per-call allowance.
 const DISCOVERY_STEP_ENTRIES: u32 = 4096;
+const BACKGROUND_DISCOVERY_SLICE: Duration = Duration::from_millis(50);
 
 /// Wall-clock allowance of one bounded discovery call: a third of the drive
 /// timeout that wraps the call (including its wait for a lane worker), capped at
@@ -90,8 +104,23 @@ impl DiscoverySession {
         max_entries: u32,
         should_stop: &dyn Fn() -> bool,
     ) -> std::io::Result<(Vec<DeleteTransactionId>, Option<Self>, u32)> {
+        if should_stop() {
+            return Ok((Vec::new(), Some(self), 0));
+        }
         if self.frames.is_empty() {
-            match std::fs::read_dir(&self.root) {
+            #[cfg(target_os = "linux")]
+            let entries = {
+                use rustix::fs::{Mode, OFlags};
+                let mut relative = PathBuf::from(&self.volume);
+                if let Some(object) = &self.object {
+                    relative.push(object);
+                }
+                os::open_linux_relative(&self._mount, &relative, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
+                    .and_then(|fd| rustix::fs::Dir::new(fd).map_err(std::io::Error::from))
+            };
+            #[cfg(not(target_os = "linux"))]
+            let entries = open_discovery_entries(&self.root);
+            match entries {
                 Ok(entries) => self.frames.push((String::new(), entries)),
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     return Ok((Vec::new(), None, 0));
@@ -99,15 +128,14 @@ impl DiscoverySession {
                 Err(err) => return Err(err),
             }
         }
+        let limit = usize::try_from(limit).map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
         let mut transactions = BTreeSet::new();
         let mut seen_candidates = HashSet::new();
         let mut visited = 0u32;
         let mut skipped_by_name = 0u32;
-        while !self.frames.is_empty()
-            && transactions.len() < usize::try_from(limit).map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?
-            && visited < max_entries
-            && !should_stop()
-        {
+        while !self.frames.is_empty() && transactions.len() < limit && visited < max_entries && !should_stop() {
+            // A valid 1024-byte key can exceed 256 one-byte components.
+            let can_descend = self.frames.len() < 1024;
             let (parent, entries) = self
                 .frames
                 .last_mut()
@@ -119,11 +147,17 @@ impl DiscoverySession {
                     continue;
                 }
             };
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| std::io::Error::from(ErrorKind::InvalidData))?;
-            if !safe_path(&name, false) || name.contains('/') {
+            let name = entry.file_name();
+            #[cfg(target_os = "linux")]
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            let name = name.to_str().ok();
+            #[cfg(not(target_os = "linux"))]
+            let name = name.to_str();
+            let name = name.ok_or_else(|| std::io::Error::from(ErrorKind::InvalidData))?;
+            if !safe_path(name, false) || name.contains('/') {
                 return Err(std::io::Error::from(ErrorKind::InvalidData));
             }
             // An object-scoped scan only ever descends into transaction (UUID)
@@ -136,9 +170,9 @@ impl DiscoverySession {
             // folder prefix with many children, UUID-named or not, can complete.
             if self.object.is_some()
                 && if parent.is_empty() {
-                    !canonical_uuid(&name).is_some_and(|id| !id.is_nil())
+                    !canonical_uuid(name).is_some_and(|id| !id.is_nil())
                 } else {
-                    !may_be_delete_evidence(&name)
+                    !may_be_delete_evidence(name)
                 }
             {
                 skipped_by_name += 1;
@@ -148,115 +182,186 @@ impl DiscoverySession {
                 continue;
             }
             visited += 1;
-            if self.object.is_none() && !may_be_delete_evidence(&name) {
-                let ft = match entry.file_type() {
-                    Ok(ft) => ft,
-                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                    Err(err) => return Err(err),
+            #[cfg(target_os = "linux")]
+            let is_dir = {
+                use rustix::fs::{AtFlags, FileType, statat};
+
+                let kind = entry.file_type();
+                #[cfg(test)]
+                let kind = if FORCE_RAW_DIR_DT_UNKNOWN.with(std::cell::Cell::get) {
+                    FileType::Unknown
+                } else {
+                    kind
                 };
-                if ft.is_symlink() {
-                    return Err(std::io::Error::from(DiskError::InvalidPath));
-                }
-                if !ft.is_dir() && !ft.is_file() {
-                    return Err(std::io::Error::from(ErrorKind::InvalidData));
-                }
-                if ft.is_file() {
-                    continue;
-                }
-            }
-            let relative = if parent.is_empty() {
-                name.clone()
-            } else {
-                format!("{parent}/{name}")
-            };
-            let path = self.root.join(&relative);
-            #[cfg(test)]
-            self.metadata_stats.fetch_add(1, Ordering::Relaxed);
-            reject_local_disk_symlink_components(&self.root, &path).map_err(std::io::Error::from)?;
-            let kind = match std::fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
-            };
-            if !kind.is_dir() && !kind.is_file() {
-                return Err(std::io::Error::from(ErrorKind::InvalidData));
-            }
-            if kind.is_file() {
-                let bound = match self.object.as_deref() {
-                    Some(object) if !parent.is_empty() && !parent.contains('/') => Some((object, parent.as_str())),
-                    Some(_) => None,
-                    None => parent.rsplit_once('/'),
+                let kind = if kind == FileType::Unknown {
+                    #[cfg(test)]
+                    self.metadata_stats.fetch_add(1, Ordering::Relaxed);
+                    match statat(entries.fd()?, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                        Err(rustix::io::Errno::NOENT) => continue,
+                        Err(err) => return Err(err.into()),
+                    }
+                } else {
+                    kind
                 };
-                if let Some((object, id)) = bound {
-                    let transaction =
-                        if [PREPARED, STORAGE_FORMAT_FILE_BACKUP, DELETE_QUORUM_COMMITTED_FILE].contains(&name.as_str()) {
-                            canonical_uuid(id).filter(|id| !id.is_nil())
-                        } else {
-                            [
-                                DELETE_DATA_DIR_MARKER_PREFIX,
-                                RESERVED_DELETE_DATA_DIR_MARKER_PREFIX,
-                                RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX,
-                            ]
-                            .iter()
-                            .find_map(|prefix| delete_transaction_marker_id(&name, prefix))
-                        };
-                    if let Some(transaction) = transaction {
-                        if !seen_candidates.insert((object.to_owned(), transaction)) {
-                            continue;
-                        }
-                        let physical = match self.object.as_ref() {
-                            Some(_) => self.root.clone(),
-                            None => self.root.join(object),
-                        };
-                        if name == STORAGE_FORMAT_FILE_BACKUP
-                            && live_write_backup(&physical, transaction).map_err(std::io::Error::from)?
-                        {
-                            continue;
-                        }
-                        let proof_root = physical.join(transaction.to_string());
-                        if self.object.is_some() {
-                            regular_file_exists(&proof_root.join(PREPARED)).map_err(std::io::Error::from)?;
-                            regular_file_exists(&proof_root.join(DELETE_QUORUM_COMMITTED_FILE)).map_err(std::io::Error::from)?;
-                            transactions.insert((object.to_owned(), transaction));
-                            continue;
-                        }
-                        let prepared = regular_bytes(&proof_root.join(PREPARED)).map_err(std::io::Error::from)?;
-                        // Only a fully bound journal can name a logical
-                        // key. Other records remain discoverable by their
-                        // physical key for canonical inspection to reject.
-                        let record = match prepared {
-                            Some(bytes) => serde_json::from_slice::<DeleteRecoveryJournal>(&bytes).ok(),
-                            None => regular_bytes(&proof_root.join(DELETE_QUORUM_COMMITTED_FILE))
-                                .map_err(std::io::Error::from)?
-                                .filter(|bytes| !bytes.is_empty())
-                                .and_then(|bytes| parse_commit_receipt(&bytes).ok())
-                                .map(|receipt| receipt.journal),
-                        };
-                        let logical = record
-                            .filter(|journal| {
-                                journal.protocol_version == DELETE_RECOVERY_PROTOCOL_VERSION
-                                    && journal.volume == self.volume
-                                    && journal.transaction == transaction
-                                    && safe_path(&journal.object, false)
-                                    && match self.object.as_ref() {
-                                        Some(scope) => scope == &journal.object,
-                                        None => build_local_disk_object_path(&self.root, "", &journal.object).1 == physical,
-                                    }
-                            })
-                            .map_or_else(|| object.to_owned(), |journal| journal.object);
-                        transactions.insert((logical, transaction));
+                match kind {
+                    FileType::Directory => true,
+                    FileType::RegularFile => false,
+                    FileType::Symlink => return Err(std::io::Error::from(DiskError::InvalidPath)),
+                    _ => return Err(std::io::Error::from(ErrorKind::InvalidData)),
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let is_dir = {
+                if self.object.is_none() && !may_be_delete_evidence(name) {
+                    let kind = match entry.file_type() {
+                        Ok(kind) => kind,
+                        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err),
+                    };
+                    if kind.is_file() {
+                        continue;
+                    }
+                    if kind.is_symlink() {
+                        return Err(std::io::Error::from(DiskError::InvalidPath));
+                    }
+                    if !kind.is_dir() {
+                        return Err(std::io::Error::from(ErrorKind::InvalidData));
                     }
                 }
-            } else {
-                if self.object.is_some() && (!parent.is_empty() || !canonical_uuid(&name).is_some_and(|id| !id.is_nil())) {
+
+                let path = self.root.join(parent.as_str()).join(name);
+                #[cfg(test)]
+                self.metadata_stats.fetch_add(1, Ordering::Relaxed);
+                reject_local_disk_symlink_components(&self.root, &path).map_err(std::io::Error::from)?;
+                match std::fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_dir() => true,
+                    Ok(metadata) if metadata.is_file() => false,
+                    Ok(_) => return Err(std::io::Error::from(ErrorKind::InvalidData)),
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                }
+            };
+
+            if is_dir {
+                if self.object.is_some() && (!parent.is_empty() || !canonical_uuid(name).is_some_and(|id| !id.is_nil())) {
                     continue;
                 }
-                // A valid 1024-byte key can exceed 256 one-byte path
-                // components; allow its transaction/data directories too.
-                if self.frames.len() >= 1024 {
+                if !can_descend {
                     return Err(std::io::Error::from(ErrorKind::InvalidData));
                 }
-                self.frames.push((relative, std::fs::read_dir(path)?));
+                let relative = if parent.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{parent}/{name}")
+                };
+                #[cfg(target_os = "linux")]
+                let child = {
+                    use rustix::fs::{Mode, OFlags, openat};
+                    match openat(
+                        entries.fd()?,
+                        entry.file_name(),
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        Ok(fd) => rustix::fs::Dir::new(fd).map_err(std::io::Error::from),
+                        Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                            return Err(std::io::Error::from(DiskError::InvalidPath));
+                        }
+                        Err(err) => Err(err.into()),
+                    }
+                };
+                #[cfg(not(target_os = "linux"))]
+                let child = open_discovery_entries(&self.root.join(&relative));
+                match child {
+                    Ok(entries) => self.frames.push((relative, entries)),
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                }
+                continue;
+            }
+
+            if !may_be_delete_evidence(name) {
+                // Ordinary data and metadata files cannot contribute a recovery hint.
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // Keep canonical, live-path validation for the sparse proof candidates.
+                let path = self.root.join(parent.as_str()).join(name);
+                #[cfg(test)]
+                self.metadata_stats.fetch_add(1, Ordering::Relaxed);
+                reject_local_disk_symlink_components(&self.root, &path).map_err(std::io::Error::from)?;
+                match std::fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_file() => {}
+                    Ok(_) => return Err(std::io::Error::from(ErrorKind::InvalidData)),
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            let bound = match self.object.as_deref() {
+                Some(object) if !parent.is_empty() && !parent.contains('/') => Some((object, parent.as_str())),
+                Some(_) => None,
+                None => parent.rsplit_once('/'),
+            };
+            if let Some((object, id)) = bound {
+                let transaction = if [PREPARED, STORAGE_FORMAT_FILE_BACKUP, DELETE_QUORUM_COMMITTED_FILE].contains(&name) {
+                    canonical_uuid(id).filter(|id| !id.is_nil())
+                } else {
+                    [
+                        DELETE_DATA_DIR_MARKER_PREFIX,
+                        RESERVED_DELETE_DATA_DIR_MARKER_PREFIX,
+                        RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX,
+                    ]
+                    .iter()
+                    .find_map(|prefix| delete_transaction_marker_id(name, prefix))
+                };
+                if let Some(transaction) = transaction {
+                    if !seen_candidates.insert((object.to_owned(), transaction)) {
+                        continue;
+                    }
+                    let physical = match self.object.as_ref() {
+                        Some(_) => self.root.clone(),
+                        None => self.root.join(object),
+                    };
+                    if name == STORAGE_FORMAT_FILE_BACKUP
+                        && live_write_backup(&physical, transaction).map_err(std::io::Error::from)?
+                    {
+                        continue;
+                    }
+                    let proof_root = physical.join(transaction.to_string());
+                    if self.object.is_some() {
+                        regular_file_exists(&proof_root.join(PREPARED)).map_err(std::io::Error::from)?;
+                        regular_file_exists(&proof_root.join(DELETE_QUORUM_COMMITTED_FILE)).map_err(std::io::Error::from)?;
+                        transactions.insert((object.to_owned(), transaction));
+                        continue;
+                    }
+                    let prepared = regular_bytes(&proof_root.join(PREPARED)).map_err(std::io::Error::from)?;
+                    // Only a fully bound journal can name a logical
+                    // key. Other records remain discoverable by their
+                    // physical key for canonical inspection to reject.
+                    let record = match prepared {
+                        Some(bytes) => serde_json::from_slice::<DeleteRecoveryJournal>(&bytes).ok(),
+                        None => regular_bytes(&proof_root.join(DELETE_QUORUM_COMMITTED_FILE))
+                            .map_err(std::io::Error::from)?
+                            .filter(|bytes| !bytes.is_empty())
+                            .and_then(|bytes| parse_commit_receipt(&bytes).ok())
+                            .map(|receipt| receipt.journal),
+                    };
+                    let logical = record
+                        .filter(|journal| {
+                            journal.protocol_version == DELETE_RECOVERY_PROTOCOL_VERSION
+                                && journal.volume == self.volume
+                                && journal.transaction == transaction
+                                && safe_path(&journal.object, false)
+                                && match self.object.as_ref() {
+                                    Some(scope) => scope == &journal.object,
+                                    None => build_local_disk_object_path(&self.root, "", &journal.object).1 == physical,
+                                }
+                        })
+                        .map_or_else(|| object.to_owned(), |journal| journal.object);
+                    transactions.insert((logical, transaction));
+                }
             }
         }
 
@@ -274,10 +379,9 @@ impl DiscoverySession {
             if !transactions.is_empty() {
                 return Ok(true);
             }
-            let Some(mut next) = next else {
+            let Some(next) = next else {
                 return Ok(false);
             };
-            next.touched = Instant::now();
             self = next;
         }
     }
@@ -329,49 +433,67 @@ pub(in crate::disk) fn generation(mut canonical: FileInfo) -> Result<crate::disk
     // Only schema-declared string fields and the inline presence marker are
     // aliases here. Unknown suffixes and opaque binary fields stay distinct.
     use rustfs_utils::http::metadata_compat as compat;
-    for suffix in [
-        compat::SUFFIX_INLINE_DATA,
-        compat::SUFFIX_COMPRESSION,
-        compat::SUFFIX_COMPRESSION_SIZE,
-        compat::SUFFIX_ACTUAL_SIZE,
-        compat::SUFFIX_ACTUAL_OBJECT_SIZE,
-        compat::SUFFIX_ACTUAL_OBJECT_SIZE_CAP,
-        compat::SUFFIX_TRANSITION_STATUS,
-        compat::SUFFIX_TRANSITIONED_OBJECTNAME,
-        compat::SUFFIX_TRANSITION_TIER,
-        compat::SUFFIX_TRANSITIONED_VERSION_STATE,
-        compat::SUFFIX_TRANSITION_TIER_DESTINATION_ID,
-        compat::SUFFIX_PURGESTATUS,
-        compat::SUFFIX_REPLICA_STATUS,
-        compat::SUFFIX_REPLICATION_STATUS,
-        compat::SUFFIX_REPLICA_TIMESTAMP,
-        compat::SUFFIX_REPLICATION_TIMESTAMP,
-        compat::SUFFIX_TAGGING_TIMESTAMP,
-        compat::SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP,
-        compat::SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP,
-    ] {
-        if canonical.metadata.is_empty() {
-            break;
-        }
-        if !compat::contains_key_str(&canonical.metadata, suffix) {
-            continue;
-        }
-        // Identity compares persisted bytes, including a consistently empty field.
-        // Conflicting aliases still cannot identify a unique generation.
-        let rustfs_key = compat::internal_key_rustfs(suffix);
-        let minio_key = format!("{}{suffix}", compat::MINIO_INTERNAL_PREFIX);
-        let mut value = None;
-        for (key, candidate) in &canonical.metadata {
-            if !key.eq_ignore_ascii_case(&rustfs_key) && !key.eq_ignore_ascii_case(&minio_key) {
-                continue;
+    if canonical.metadata.keys().any(|k| compat::is_internal_key(k)) {
+        for suffix in [
+            compat::SUFFIX_INLINE_DATA,
+            compat::SUFFIX_COMPRESSION,
+            compat::SUFFIX_COMPRESSION_SIZE,
+            compat::SUFFIX_ACTUAL_SIZE,
+            compat::SUFFIX_ACTUAL_OBJECT_SIZE,
+            compat::SUFFIX_ACTUAL_OBJECT_SIZE_CAP,
+            compat::SUFFIX_TRANSITION_STATUS,
+            compat::SUFFIX_TRANSITIONED_OBJECTNAME,
+            compat::SUFFIX_TRANSITION_TIER,
+            compat::SUFFIX_TRANSITIONED_VERSION_STATE,
+            compat::SUFFIX_TRANSITION_TIER_DESTINATION_ID,
+            compat::SUFFIX_PURGESTATUS,
+            compat::SUFFIX_REPLICA_STATUS,
+            compat::SUFFIX_REPLICATION_STATUS,
+            compat::SUFFIX_REPLICA_TIMESTAMP,
+            compat::SUFFIX_REPLICATION_TIMESTAMP,
+            compat::SUFFIX_TAGGING_TIMESTAMP,
+            compat::SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP,
+            compat::SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP,
+        ] {
+            // Identity compares persisted bytes, including a consistently empty field.
+            // Conflicting aliases still cannot identify a unique generation.
+            let mut value = None;
+            let mut exact_rustfs = false;
+            let mut exact_minio = false;
+            for (key, candidate) in &canonical.metadata {
+                let is_rustfs = key.len() == compat::RUSTFS_INTERNAL_PREFIX.len() + suffix.len()
+                    && compat::starts_with_ignore_ascii_case(key, compat::RUSTFS_INTERNAL_PREFIX)
+                    && key.as_bytes()[compat::RUSTFS_INTERNAL_PREFIX.len()..].eq_ignore_ascii_case(suffix.as_bytes());
+                let is_minio = !is_rustfs
+                    && key.len() == compat::MINIO_INTERNAL_PREFIX.len() + suffix.len()
+                    && compat::starts_with_ignore_ascii_case(key, compat::MINIO_INTERNAL_PREFIX)
+                    && key.as_bytes()[compat::MINIO_INTERNAL_PREFIX.len()..].eq_ignore_ascii_case(suffix.as_bytes());
+                if !is_rustfs && !is_minio {
+                    continue;
+                }
+                if value.is_some_and(|current: &String| current != candidate) {
+                    return Err(DiskError::FileCorrupt);
+                }
+                value = Some(candidate);
+                if is_rustfs
+                    && key.starts_with(compat::RUSTFS_INTERNAL_PREFIX)
+                    && &key[compat::RUSTFS_INTERNAL_PREFIX.len()..] == suffix
+                {
+                    exact_rustfs = true;
+                } else if is_minio
+                    && key.starts_with(compat::MINIO_INTERNAL_PREFIX)
+                    && &key[compat::MINIO_INTERNAL_PREFIX.len()..] == suffix
+                {
+                    exact_minio = true;
+                }
             }
-            if value.is_some_and(|current: &String| current != candidate) {
-                return Err(DiskError::FileCorrupt);
+            if let Some(value) = value
+                && !(exact_rustfs && exact_minio && !matches!(suffix, compat::SUFFIX_COMPRESSION | compat::SUFFIX_ACTUAL_SIZE))
+            {
+                let value = value.clone();
+                compat::insert_str(&mut canonical.metadata, suffix, value);
             }
-            value = Some(candidate);
         }
-        let value = value.ok_or(DiskError::FileCorrupt)?.clone();
-        compat::insert_str(&mut canonical.metadata, suffix, value);
     }
     fn sort_json_in_place(value: &mut serde_json::Value) {
         match value {
@@ -505,6 +627,69 @@ fn live_write_backup_matches(current: &FileMeta, backup: &FileMeta, transaction:
         }
     }
     Ok(true)
+}
+
+fn has_object_lock_metadata(info: &FileInfo) -> bool {
+    info.metadata.keys().any(|key| {
+        let key = key.to_ascii_lowercase();
+        key.starts_with("x-amz-object-lock-")
+            || rustfs_utils::http::metadata_compat::internal_key_strip_suffix_prefix(&key, "objectlock-").is_some()
+    })
+}
+
+/// An overwrite interrupted after publishing its metadata leaves the previous
+/// generation's backup behind a live successor. Every backed-up version is
+/// still live here, and each one that differs was replaced in place by a
+/// strictly newer unversioned object, so the residue records no removal.
+///
+/// This is only the drive-local half of the proof. The successor may itself be
+/// an uncommitted write, so the set must establish it on every drive before
+/// the backup may be discarded.
+fn superseded_write_backup_matches(current: &FileMeta, backup: &FileMeta, transaction: Uuid) -> Result<bool> {
+    if backup.versions.is_empty() || current.get_data_dirs()?.into_iter().flatten().any(|id| id == transaction) {
+        return Ok(false);
+    }
+    let mut live = HashMap::with_capacity(current.versions.len());
+    for version in &current.versions {
+        let mut info = version.into_fileinfo("", "", true)?;
+        let id = info.version_id.unwrap_or_default();
+        let successor_mod_time = (version.header.version_type == rustfs_filemeta::VersionType::Object && !info.deleted)
+            .then_some(info.mod_time)
+            .flatten();
+        rustfs_utils::http::metadata_compat::remove_str(&mut info.metadata, rustfs_utils::http::metadata_compat::SUFFIX_HEALING);
+        if live.insert(id, (generation(info)?, successor_mod_time)).is_some() {
+            return Err(DiskError::FileCorrupt);
+        }
+    }
+    let mut seen = HashSet::with_capacity(backup.versions.len());
+    let mut replaced = false;
+    for version in &backup.versions {
+        let mut info = version.into_fileinfo("", "", true)?;
+        let id = info.version_id.unwrap_or_default();
+        if !seen.insert(id) {
+            return Err(DiskError::FileCorrupt);
+        }
+        let Some((live_generation, successor_mod_time)) = live.get(&id) else {
+            return Ok(false);
+        };
+        // Tiered and locked versions keep owners that an overwrite does not
+        // obviously transfer; leave those to operator inspection.
+        let replaceable = id.is_nil()
+            && version.header.version_type == rustfs_filemeta::VersionType::Object
+            && !info.deleted
+            && !info.is_remote()
+            && !has_object_lock_metadata(&info);
+        let mod_time = info.mod_time;
+        rustfs_utils::http::metadata_compat::remove_str(&mut info.metadata, rustfs_utils::http::metadata_compat::SUFFIX_HEALING);
+        if *live_generation == generation(info)? {
+            continue;
+        }
+        if !replaceable || !matches!((mod_time, successor_mod_time), (Some(old), Some(new)) if *new > old) {
+            return Ok(false);
+        }
+        replaced = true;
+    }
+    Ok(replaced)
 }
 
 fn journal_bytes(journal: &DeleteRecoveryJournal) -> Result<Vec<u8>> {
@@ -702,15 +887,7 @@ fn explicit_delete_referenced_data_dirs(
             return Ok(None);
         }
         let info = metadata.versions[0].into_fileinfo("", "", false)?;
-        if info.version_id.is_some_and(|id| !id.is_nil())
-            || info.deleted
-            || info.is_remote()
-            || info.metadata.keys().any(|key| {
-                let key = key.to_ascii_lowercase();
-                key.starts_with("x-amz-object-lock-")
-                    || rustfs_utils::http::metadata_compat::internal_key_strip_suffix_prefix(&key, "objectlock-").is_some()
-            })
-        {
+        if info.version_id.is_some_and(|id| !id.is_nil()) || info.deleted || info.is_remote() || has_object_lock_metadata(&info) {
             return Ok(None);
         }
         referenced.extend(metadata.get_data_dirs()?.into_iter().flatten().filter(|id| !id.is_nil()));
@@ -1155,17 +1332,27 @@ pub(super) fn inspection_with_markers_bounded(
     }
     // In-place shard repair leaves a backup in the live data directory.
     // Preserve it without interpreting it as an unfinished delete.
-    let live_write_backup = journal.is_none()
+    let no_delete_evidence = journal.is_none()
         && !any_marker
         && !regular_marker(&rollback.join(DELETE_MARKER_ROLLBACK_FILE))?
         && prepared.is_none()
         && target.is_none()
         && receipt_bytes.is_none()
-        && !finished
+        && !finished;
+    let live_write_backup = no_delete_evidence
         && match (current_meta.as_ref(), before_meta.as_ref()) {
             (Some(current), Some(backup)) => live_write_backup_matches(current, backup, transaction)?,
             _ => false,
         };
+    // The backup of an overwritten generation stays ambiguous on this drive
+    // alone; report that it is superseded so the set can decide.
+    let commit_data_safe = commit_data_safe
+        || (no_delete_evidence
+            && !live_write_backup
+            && match (current_meta.as_ref(), before_meta.as_ref()) {
+                (Some(current), Some(backup)) => superseded_write_backup_matches(current, backup, transaction)?,
+                _ => false,
+            });
     let state = if live_write_backup {
         DeleteRecoveryState::Absent
     } else if journal.is_some() {
@@ -1843,23 +2030,40 @@ impl LocalDisk {
         .await
         .map_err(to_file_error)?
     }
-    /// Local maintenance may pause a page behind recovery backpressure. It
-    /// retains only its own bounded set of cursors; remote callers still have
-    /// the ordinary idle deadline and every resumed page rechecks mount identity.
-    pub(crate) fn renew_delete_recovery_cursor(&self, volume: &str, cursor: &DeleteRecoveryCursor) -> bool {
-        let mut sessions = DISCOVERY_SESSIONS.lock();
-        let Some(session) = sessions.get_mut(&cursor.token) else {
-            return false;
-        };
-        if session.disk_root != self.io_root()
-            || session.volume != volume
-            || session.object.is_some()
-            || session.touched.elapsed() > Duration::from_secs(300)
-        {
-            return false;
+    pub(crate) async fn lock_delete_discovery_bucket(&self, volume: &str) -> Result<Arc<os::NamespaceMutationLease>> {
+        if !safe_path(volume, false) || volume.contains('/') {
+            return Err(DiskError::InvalidPath);
         }
-        session.touched = Instant::now();
-        true
+        let path = build_local_disk_bucket_path(self.io_root(), volume);
+        Ok(os::acquire_namespace_mutation_lease_with_owner(&path, None).await)
+    }
+
+    pub(in crate::disk) fn advance_background_delete_discovery(
+        &self,
+        volume: &str,
+        session: Option<DiscoverySession>,
+        limit: u32,
+        cancel: &tokio_util::sync::CancellationToken,
+        retired: &tokio_util::sync::CancellationToken,
+    ) -> Result<(Vec<DeleteTransactionId>, Option<DiscoverySession>)> {
+        if retired.is_cancelled() {
+            return Err(DiskError::DiskNotFound);
+        }
+        if cancel.is_cancelled() {
+            return Ok((Vec::new(), session));
+        }
+        let path = self.delete_discovery_path(volume, None)?;
+        let session = match session {
+            Some(session) => session,
+            None => self.new_delete_discovery_session(volume, None, &path)?,
+        };
+        self.validate_delete_discovery_owner(&session)?;
+        let deadline = Instant::now() + BACKGROUND_DISCOVERY_SLICE;
+        let should_stop = || cancel.is_cancelled() || retired.is_cancelled() || Instant::now() >= deadline;
+        let (transactions, next, _) = session
+            .advance_bounded(limit, DISCOVERY_STEP_ENTRIES, &should_stop)
+            .map_err(to_file_error)?;
+        Ok((transactions, next))
     }
 
     fn delete_discovery_path(&self, volume: &str, object: Option<&str>) -> Result<PathBuf> {
@@ -1915,7 +2119,7 @@ impl LocalDisk {
     }
 
     fn validate_delete_discovery_owner(&self, session: &DiscoverySession) -> Result<()> {
-        if session.disk_root != self.io_root() || session.touched.elapsed() > Duration::from_secs(300) {
+        if session.disk_root != self.io_root() {
             return Err(DiskError::InvalidPath);
         }
         #[cfg(unix)]
@@ -2009,7 +2213,10 @@ impl LocalDisk {
                 .lock()
                 .remove(&cursor.token)
                 .ok_or(DiskError::FileNotFound)?;
-            if session.volume != volume || session.object.as_deref() != object {
+            if session.volume != volume
+                || session.object.as_deref() != object
+                || session.touched.elapsed() > Duration::from_secs(300)
+            {
                 return Err(DiskError::InvalidPath);
             }
             (cursor.token, session)
@@ -2302,12 +2509,23 @@ impl LocalDisk {
                     .await?
             }
         };
-        let surviving: HashSet<_> = plan
-            .versions
-            .iter()
-            .map(|version| (version.header.version_id, std::mem::discriminant(&version.header.version_type)))
-            .collect();
-        deleted_headers.retain(|header| !surviving.contains(header));
+        if !plan.versions.is_empty() {
+            if plan.versions.len() <= 8 {
+                deleted_headers.retain(|header| {
+                    !plan
+                        .versions
+                        .iter()
+                        .any(|v| (v.header.version_id, std::mem::discriminant(&v.header.version_type)) == *header)
+                });
+            } else {
+                let surviving: HashSet<_> = plan
+                    .versions
+                    .iter()
+                    .map(|version| (version.header.version_id, std::mem::discriminant(&version.header.version_type)))
+                    .collect();
+                deleted_headers.retain(|header| !surviving.contains(header));
+            }
+        }
         let deleted_versions = deleted_headers.into_iter().map(|(id, _)| id.unwrap_or_default()).collect();
         let requests = requests
             .iter()
@@ -2582,11 +2800,55 @@ impl LocalDisk {
             }
         }
         if action == DeleteRecoveryAction::DiscardLegacy {
-            if observed.state != DeleteRecoveryState::LegacyAmbiguous || !observed.explicit_delete_safe {
+            let superseded_write_backup = observed.journal.is_none() && observed.commit_data_safe;
+            if observed.state != DeleteRecoveryState::LegacyAmbiguous
+                || !(observed.explicit_delete_safe || superseded_write_backup)
+            {
                 return Err(DiskError::FileCorrupt);
             }
             let root = self.io_get_object_path(volume, object)?;
             let rollback = root.join(transaction.to_string());
+            if superseded_write_backup {
+                let lease = os::acquire_namespace_mutation_lease_with_owner(&root, owner.clone()).await;
+                let sync = effective_durability(volume).syncs_recovery_protocol_state();
+                let current_path = root.join(STORAGE_FORMAT_FILE);
+                // Only the backup is removed. The replaced generation's parts
+                // become a plain orphan data directory, which the set reclaims
+                // once no drive's metadata references it.
+                os::run_blocking_namespace_operation_with_sync(lease, true, move || {
+                    Ok((|| {
+                        let backup_path = rollback.join(STORAGE_FORMAT_FILE_BACKUP);
+                        let load = |path: &Path| -> Result<Option<FileMeta>> {
+                            Ok(regular_metadata_bytes(path)?.as_deref().map(FileMeta::load).transpose()?)
+                        };
+                        let (Some(current), Some(backup)) = (load(&current_path)?, load(&backup_path)?) else {
+                            return Err(DiskError::FileCorrupt);
+                        };
+                        if !superseded_write_backup_matches(&current, &backup, transaction)? {
+                            return Err(DiskError::FileCorrupt);
+                        }
+                        std::fs::remove_file(&backup_path).map_err(to_file_error)?;
+                        match std::fs::remove_dir(&rollback) {
+                            Ok(()) => {}
+                            Err(err) if is_benign_object_rmdir_error(&err) => {}
+                            Err(err) => return Err(to_file_error(err).into()),
+                        }
+                        if sync {
+                            for dir in [rollback.as_path(), rollback.parent().unwrap_or(&rollback)] {
+                                match os::fsync_dir_std(dir) {
+                                    Ok(()) => {}
+                                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                                    Err(err) => return Err(to_file_error(err).into()),
+                                }
+                            }
+                        }
+                        Ok(())
+                    })())
+                })
+                .await
+                .map_err(to_file_error)??;
+                return self.delete_recovery_inspect_owned(volume, object, transaction, owner).await;
+            }
             let plan_root = root.clone();
             let missing = observed.current_digest.is_none();
             let lease = os::acquire_namespace_mutation_lease_with_owner(&root, owner.clone()).await;
@@ -3177,12 +3439,23 @@ impl LocalDisk {
                             check_path_length(old_path.to_string_lossy().as_ref())?;
                             old_path_to_verify = Some(old_path);
                         }
-                        let surviving: HashSet<_> = meta
-                            .versions
-                            .iter()
-                            .map(|v| (v.header.version_id, std::mem::discriminant(&v.header.version_type)))
-                            .collect();
-                        deleted_headers.retain(|header| !surviving.contains(header));
+                        if !meta.versions.is_empty() {
+                            if meta.versions.len() <= 8 {
+                                deleted_headers.retain(|header| {
+                                    !meta
+                                        .versions
+                                        .iter()
+                                        .any(|v| (v.header.version_id, std::mem::discriminant(&v.header.version_type)) == *header)
+                                });
+                            } else {
+                                let surviving: HashSet<_> = meta
+                                    .versions
+                                    .iter()
+                                    .map(|v| (v.header.version_id, std::mem::discriminant(&v.header.version_type)))
+                                    .collect();
+                                deleted_headers.retain(|header| !surviving.contains(header));
+                            }
+                        }
                         let deleted_versions = deleted_headers.into_iter().map(|(id, _)| id.unwrap_or_default()).collect();
                         let target = (!meta.versions.is_empty()).then(|| meta.marshal_msg()).transpose()?;
                         let DeleteObjectDirScanOutcome {
@@ -4959,6 +5232,132 @@ mod tests {
                 backup.find_version(Some(free_id)).expect("retained free-version owner").1,
                 free,
                 "{change}: ordinary-object readability cannot release remote ownership"
+            );
+        }
+    }
+
+    /// rustfs/rustfs#9671: an interrupted overwrite leaves the replaced
+    /// generation's backup behind live metadata that no longer names its
+    /// directory. The drive reports that shape without resolving it alone.
+    #[tokio::test]
+    async fn delete_recovery_superseded_write_backup_is_reported_and_discarded_on_request() {
+        for shape in [
+            "superseded",
+            "same-mod-time",
+            "marker-successor",
+            "versioned",
+            "locked",
+            "missing-version",
+            "delete-evidence",
+        ] {
+            let (_temp, disk, _, _) = fixture().await;
+            let root = disk.io_get_object_path("recovery", "object").expect("object path");
+            let transaction = Uuid::new_v4();
+            let id = if shape == "versioned" { Uuid::new_v4() } else { Uuid::nil() };
+            let mut old = test_file_info("object", id, Some(transaction), None);
+            old.mod_time = Some(OffsetDateTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000));
+            if shape == "locked" {
+                old.metadata.insert("x-amz-object-lock-legal-hold".into(), "ON".into());
+            }
+            let mut backup = FileMeta::new();
+            backup.add_version(old.clone()).expect("replaced generation");
+            if shape == "missing-version" {
+                let mut sibling = test_file_info("object", Uuid::new_v4(), Some(Uuid::new_v4()), None);
+                sibling.mod_time = old.mod_time;
+                backup.add_version(sibling).expect("backed-up sibling the live metadata lost");
+            }
+            let backup_bytes = backup.marshal_msg().expect("encode backup");
+            let rollback = root.join(transaction.to_string());
+            fs::create_dir_all(&rollback).await.expect("replaced data directory");
+            fs::write(rollback.join("part.1"), b"replaced shard")
+                .await
+                .expect("replaced shard");
+            fs::write(rollback.join(STORAGE_FORMAT_FILE_BACKUP), &backup_bytes)
+                .await
+                .expect("retained backup");
+            if shape == "delete-evidence" {
+                fs::write(rollback.join(DELETE_QUORUM_COMMITTED_FILE), [])
+                    .await
+                    .expect("legacy receipt");
+            }
+
+            let mut successor = test_file_info("object", id, Some(Uuid::new_v4()), None);
+            successor.mod_time = old.mod_time.map(|time| time + std::time::Duration::from_secs(1));
+            match shape {
+                "same-mod-time" => successor.mod_time = old.mod_time,
+                "marker-successor" => {
+                    successor = FileInfo {
+                        name: "object".to_owned(),
+                        version_id: Some(id),
+                        deleted: true,
+                        mod_time: successor.mod_time,
+                        ..Default::default()
+                    };
+                }
+                _ => {}
+            }
+            let current_bytes = test_meta(successor);
+            fs::write(root.join(STORAGE_FORMAT_FILE), &current_bytes)
+                .await
+                .expect("live successor");
+
+            let state = disk
+                .inspect_delete_transaction("recovery", "object", transaction)
+                .await
+                .expect("inspect overwrite residue");
+            assert_eq!(
+                state.state,
+                DeleteRecoveryState::LegacyAmbiguous,
+                "{shape}: one drive cannot prove its successor is committed"
+            );
+            assert!(state.journal.is_none(), "{shape}");
+            assert!(!state.explicit_delete_safe, "{shape}: live metadata forbids explicit legacy discard");
+            assert_eq!(state.commit_data_safe, shape == "superseded", "{shape}");
+            assert!(
+                disk.discover_delete_transactions("recovery", Some("object"), None, 128)
+                    .await
+                    .expect("discover residue")
+                    .transactions
+                    .iter()
+                    .any(|found| found.transaction == transaction),
+                "{shape}: the residue stays discoverable until the set decides"
+            );
+
+            let discarded = disk
+                .settle_delete_transaction(
+                    "recovery",
+                    "object",
+                    transaction,
+                    state.fingerprint,
+                    DeleteRecoveryAction::DiscardLegacy,
+                )
+                .await;
+            if shape != "superseded" {
+                assert!(discarded.is_err(), "{shape}: unproven residue must not be discarded");
+                assert_eq!(
+                    fs::read(rollback.join(STORAGE_FORMAT_FILE_BACKUP))
+                        .await
+                        .expect("retained backup bytes"),
+                    backup_bytes,
+                    "{shape}"
+                );
+                continue;
+            }
+            let discarded = discarded.expect("discard superseded backup");
+            assert_eq!(discarded.state, DeleteRecoveryState::Absent);
+            assert!(!rollback.join(STORAGE_FORMAT_FILE_BACKUP).exists());
+            assert_eq!(
+                fs::read(rollback.join("part.1")).await.expect("replaced shard survives"),
+                b"replaced shard",
+                "only the set may reclaim the replaced generation's parts"
+            );
+            assert_eq!(fs::read(root.join(STORAGE_FORMAT_FILE)).await.expect("live metadata"), current_bytes);
+            assert!(
+                disk.discover_delete_transactions("recovery", Some("object"), None, 128)
+                    .await
+                    .expect("discover after discard")
+                    .transactions
+                    .is_empty()
             );
         }
     }
@@ -7465,10 +7864,6 @@ mod tests {
                 .expect("bounded discovery continues");
             found.extend(page.transactions.into_iter().map(|id| (id.object, id.transaction)));
             cursor = page.next;
-            if let Some(cursor) = cursor.as_ref() {
-                assert!(!disk.renew_delete_recovery_cursor("different-bucket", cursor));
-                assert!(disk.renew_delete_recovery_cursor("recovery", cursor));
-            }
             if cursor.is_none() {
                 break;
             }
@@ -8049,8 +8444,8 @@ mod tests {
         // Seed a valid DFS continuation so this assertion is independent of
         // filesystem directory ordering: the large empty frame runs first.
         session.frames = vec![
-            (transaction.to_string(), std::fs::read_dir(&proof).expect("later evidence frame")),
-            (filler_id, std::fs::read_dir(&filler).expect("empty intermediate frame")),
+            (transaction.to_string(), open_discovery_entries(&proof).expect("later evidence frame")),
+            (filler_id, open_discovery_entries(&filler).expect("empty intermediate frame")),
         ];
         assert!(
             session
@@ -8657,6 +9052,23 @@ mod tests {
                 .await
                 .is_err()
         );
+        #[cfg(target_os = "linux")]
+        {
+            let prefix = temp.path().join("recovery/prefix");
+            fs::create_dir_all(prefix.join("key")).await.expect("object directory");
+            fs::create_dir(outside.path().join("key"))
+                .await
+                .expect("outside object directory");
+            let path = disk
+                .delete_discovery_path("recovery", Some("prefix/key"))
+                .expect("validated key path");
+            let session = disk
+                .new_delete_discovery_session("recovery", Some("prefix/key"), &path)
+                .expect("unopened key session");
+            fs::remove_dir_all(&prefix).await.expect("remove original prefix");
+            symlink(outside.path(), &prefix).expect("replace a parent after validation");
+            assert!(session.advance(16).is_err(), "the real root open must reject a replaced ancestor");
+        }
         assert_eq!(
             fs::read(outside.path().join("sentinel"))
                 .await
@@ -8690,13 +9102,36 @@ mod tests {
         assert!(transactions.is_empty());
         assert!(next.is_none());
         let stats = stats_counter.load(Ordering::Relaxed);
-        // fixture() pre-creates recovery/object (1 directory + 1 xl.meta); with 32 obj-XX + 32 data_dir directories,
-        // only the 65 directories reach symlink_metadata, while all 65 regular files (xl.meta and part.1) are skipped
-        // via DirEntry::file_type() with 0 stats.
-        assert_eq!(
-            stats, 65,
-            "bucket-wide discovery must skip inert regular files without symlink_metadata stats"
-        );
+        // The fixture has 65 directories and 65 regular files. An ordinary
+        // Linux walk uses d_type and opens directories relative to the parent FD.
+        #[cfg(target_os = "linux")]
+        {
+            let expected = match open_discovery_entries(&bucket_root).expect("read dirents").find_map(|entry| {
+                let entry = entry.expect("dirent");
+                (!matches!(entry.file_name().to_bytes(), b"." | b"..")).then(|| entry.file_type())
+            }) {
+                Some(rustix::fs::FileType::Unknown) => 130,
+                Some(_) => 0,
+                None => panic!("the fixture contains directories"),
+            };
+            assert_eq!(stats, expected, "known directory types must skip path-based metadata checks");
+
+            let session = disk
+                .new_delete_discovery_session("recovery", None, &disc_path)
+                .expect("discovery session with unknown dirent types");
+            let fallback_stats = Arc::clone(&session.metadata_stats);
+            let result = FORCE_RAW_DIR_DT_UNKNOWN.with(|flag| {
+                let previous = flag.replace(true);
+                let result = session.advance(16);
+                flag.set(previous);
+                result
+            });
+            let (transactions, next) = result.expect("unknown directory types use no-follow statat");
+            assert!(transactions.is_empty() && next.is_none());
+            assert_eq!(fallback_stats.load(Ordering::Relaxed), 130, "one parent-relative stat per unknown entry");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(stats, 65, "the portable walk skips metadata checks for ordinary files");
 
         // A symlink with an inert file name ("part.1") inside a bucket-wide walk must still fail closed with InvalidPath.
         let outside = tempfile::tempdir().expect("outside dir");

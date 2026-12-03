@@ -212,10 +212,16 @@ impl Analyzer {
             event.node = Some(std::sync::Arc::from(redact::hash_value(node).as_str()));
         }
 
-        let level_key = event.level.map_or_else(|| "no_level".to_string(), |l| l.to_string());
-        *self.level_counts.entry(level_key).or_insert(0) += 1;
+        let level_key = event.level.map_or("no_level", LogLevel::as_str);
+        if let Some(count) = self.level_counts.get_mut(level_key) {
+            *count += 1;
+        } else {
+            self.level_counts.insert(level_key.to_string(), 1);
+        }
 
-        if let Some(node) = event.node.as_deref() {
+        if let Some(node) = event.node.as_deref()
+            && !self.nodes.contains(node)
+        {
             self.nodes.insert(node.to_string());
         }
 
@@ -226,14 +232,13 @@ impl Analyzer {
             });
             self.offsets.insert(format_offset(&ts));
             if let Some(node) = event.node.as_deref() {
-                self.node_ranges
-                    .entry(node.to_string())
-                    .and_modify(|(min, max, count)| {
-                        *min = min.clone().min(ts.clone());
-                        *max = max.clone().max(ts.clone());
-                        *count += 1;
-                    })
-                    .or_insert((ts.clone(), ts.clone(), 1));
+                if let Some((min, max, count)) = self.node_ranges.get_mut(node) {
+                    *min = min.clone().min(ts.clone());
+                    *max = max.clone().max(ts.clone());
+                    *count += 1;
+                } else {
+                    self.node_ranges.insert(node.to_string(), (ts.clone(), ts.clone(), 1));
+                }
             }
             let bucket = self
                 .minute_buckets

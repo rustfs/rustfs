@@ -66,7 +66,6 @@ use crate::{
         delimited_table::{DelimitedFormat, DelimitedSelectTable},
         json_document_table::JsonDocumentTable,
         json_lines_schema,
-        parquet_table::ParquetSelectTable,
     },
     execution::factory::QueryExecutionFactoryRef,
     instance::{DEFAULT_MAX_CONCURRENT_QUERIES, DEFAULT_QUERY_TIMEOUT_SECS},
@@ -428,13 +427,26 @@ impl SimpleQueryDispatcher {
         tracker: &QueryExecutionTracker,
     ) -> QueryResult<MetadataProvider> {
         if self.input.request.input_serialization.parquet.is_some() {
-            let query_guard = tracker.query_guard().ok_or(QueryError::Cancel)?;
-            let provider = ParquetSelectTable::try_new(session.inner(), self.input.as_ref(), Some(query_guard)).await?;
-            let current_session_table_provider = self.build_table_handle_provider()?;
-            let metadata_provider =
-                MetadataProvider::new(provider, current_session_table_provider, self.func_manager.clone(), session.clone());
+            #[cfg(feature = "parquet")]
+            {
+                let query_guard = tracker.query_guard().ok_or(QueryError::Cancel)?;
+                let provider = crate::dispatcher::parquet_table::ParquetSelectTable::try_new(
+                    session.inner(),
+                    self.input.as_ref(),
+                    Some(query_guard),
+                )
+                .await?;
+                let current_session_table_provider = self.build_table_handle_provider()?;
+                let metadata_provider =
+                    MetadataProvider::new(provider, current_session_table_provider, self.func_manager.clone(), session.clone());
 
-            return Ok(metadata_provider);
+                return Ok(metadata_provider);
+            }
+            #[cfg(not(feature = "parquet"))]
+            {
+                let _ = tracker;
+                return Err(rustfs_s3select_api::SelectError::InvalidDataSource.into());
+            }
         }
 
         if is_json_document_input(&self.input) {

@@ -42,7 +42,14 @@ impl GetObjectReadCondition for ConditionalRead {
         if metadata.bucket != self.bucket || metadata.object != self.object || metadata.delete_marker {
             return false;
         }
-        evaluate_read_preconditions(&self.headers, metadata.etag, metadata.mod_time).is_err()
+        // A stored ETag in sealed form is not the one the client was answered
+        // with, and telling which one it was can need a key. Such a read is
+        // never ended here on an ETag condition: the request layer decides it
+        // against the ETag the response carries.
+        let etag_decided_later = (self.headers.contains_key(http::header::IF_MATCH)
+            || self.headers.contains_key(http::header::IF_NONE_MATCH))
+            && crate::storage::sse::stored_etag_may_be_sealed(metadata.etag);
+        (!etag_decided_later && evaluate_read_preconditions(&self.headers, metadata.etag, metadata.mod_time).is_err())
             || self
                 .part_number
                 .is_some_and(|number| number > 1 && !metadata.parts.iter().any(|part| part.number == number))
@@ -206,33 +213,22 @@ impl Drop for ColdFillDiskPermitMetric {
 }
 
 struct GetObjectDiskPermit {
-    permit: Option<OwnedSemaphorePermit>,
-    metric: Option<ColdFillDiskPermitMetric>,
+    _permit: OwnedSemaphorePermit,
+    _metric: Option<ColdFillDiskPermitMetric>,
 }
 
 impl GetObjectDiskPermit {
     fn new(permit: OwnedSemaphorePermit) -> Self {
         Self {
-            permit: Some(permit),
-            metric: current_cold_fill_disk_permit_owner().map(ColdFillDiskPermitMetric::new),
+            _permit: permit,
+            _metric: current_cold_fill_disk_permit_owner().map(ColdFillDiskPermitMetric::new),
         }
-    }
-
-    fn release(&mut self) {
-        self.permit.take();
-        self.metric.take();
     }
 }
 
 impl From<OwnedSemaphorePermit> for GetObjectDiskPermit {
     fn from(permit: OwnedSemaphorePermit) -> Self {
         Self::new(permit)
-    }
-}
-
-impl Drop for GetObjectDiskPermit {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 
@@ -385,6 +381,8 @@ struct GetObjectReadSetup {
 struct GetObjectPreparedRead {
     io_planning: GetObjectIoPlanning,
     read_setup: GetObjectReadSetup,
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    rdma_sink: Option<super::cuobject::StagingSinkHandle>,
 }
 
 struct GetObjectStrategyContext {
@@ -699,8 +697,7 @@ const GET_DISK_READ_MIN_WINDOW_BYTES: usize = 64 * 1024;
 struct DiskReadLease<R> {
     reader: Option<Pin<Box<R>>>,
     permit: Option<GetObjectDiskPermit>,
-    pending: bool,
-    pending_capacity: usize,
+    pending: Option<PendingDiskRead>,
     closed: bool,
     expired: bool,
     abandoned: tokio_util::sync::CancellationToken,
@@ -709,7 +706,11 @@ struct DiskReadLease<R> {
     window_bytes: usize,
     idle_timeout: Duration,
     progress_window: Duration,
-    waker: Option<std::task::Waker>,
+}
+
+struct PendingDiskRead {
+    capacity: usize,
+    waker: std::task::Waker,
 }
 
 impl<R> DiskReadLease<R> {
@@ -762,10 +763,9 @@ impl<R> DiskReadLeaseControl<R> {
             let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             state.closed = true;
             state.abandoned.cancel();
-            state.pending = false;
             state.reader.take();
             state.permit.take();
-            state.waker.take()
+            state.pending.take().map(|read| read.waker)
         };
         if let Some(waker) = waker {
             waker.wake();
@@ -796,8 +796,7 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
         let lease = Arc::new(Mutex::new(DiskReadLease {
             reader: Some(Box::pin(inner)),
             permit: Some(disk_permit),
-            pending: false,
-            pending_capacity: 0,
+            pending: None,
             closed: false,
             expired: false,
             abandoned: tokio_util::sync::CancellationToken::new(),
@@ -806,7 +805,6 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
             window_bytes: 0,
             idle_timeout,
             progress_window: idle_timeout.saturating_mul(2),
-            waker: None,
         }));
         let changed = Arc::new(tokio::sync::Notify::new());
         tokio::spawn(Self::watch(lease.clone(), changed.clone()));
@@ -814,7 +812,7 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
     }
 
     async fn watch(lease: Arc<Mutex<DiskReadLease<R>>>, changed: Arc<tokio::sync::Notify>) {
-        let (reader, permit, pending_capacity, waker, abandoned) = loop {
+        let (reader, permit, pending, abandoned) = loop {
             let next_check = {
                 let mut state = lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if !state.closed {
@@ -822,13 +820,7 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
                 }
                 if state.closed || state.expired {
                     state.closed = true;
-                    break (
-                        state.reader.take(),
-                        state.permit.take(),
-                        state.pending.then_some(state.pending_capacity),
-                        state.waker.take(),
-                        state.abandoned.clone(),
-                    );
+                    break (state.reader.take(), state.permit.take(), state.pending.take(), state.abandoned.clone());
                 }
                 state.next_check_delay(tokio::time::Instant::now())
             };
@@ -837,9 +829,10 @@ impl<R: AsyncRead + Send + 'static> DiskReadPermitReader<R> {
                 _ = changed.notified() => {},
             }
         };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        let pending_capacity = pending.map(|read| {
+            read.waker.wake();
+            read.capacity
+        });
         if let Some(mut reader) = reader {
             if let Some(capacity) = pending_capacity {
                 // A cancelled response must not release disk admission while a
@@ -880,15 +873,14 @@ impl<R: AsyncRead> AsyncRead for DiskReadPermitReader<R> {
         if state.closed {
             return Poll::Ready(Ok(()));
         }
-        state.waker = Some(cx.waker().clone());
         let filled_before = buf.filled().len();
-        state.pending_capacity = buf.remaining();
+        let capacity = buf.remaining();
         let poll = match state.reader.as_mut() {
             Some(reader) => reader.as_mut().poll_read(cx, buf),
             None => return Poll::Ready(Ok(())),
         };
-        state.pending = poll.is_pending();
         if let Poll::Ready(result) = &poll {
+            state.pending = None;
             let progress = buf.filled().len() - filled_before;
             if result.is_err() || progress == 0 {
                 state.closed = true;
@@ -900,6 +892,14 @@ impl<R: AsyncRead> AsyncRead for DiskReadPermitReader<R> {
                 state.last_progress = tokio::time::Instant::now();
                 state.window_bytes = state.window_bytes.saturating_add(progress);
             }
+        } else if let Some(read) = state.pending.as_mut() {
+            read.capacity = capacity;
+            read.waker.clone_from(cx.waker());
+        } else {
+            state.pending = Some(PendingDiskRead {
+                capacity,
+                waker: cx.waker().clone(),
+            });
         }
         poll
     }
@@ -909,7 +909,7 @@ impl<R> Drop for DiskReadPermitReader<R> {
     fn drop(&mut self) {
         let mut state = self.lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.closed = true;
-        if !state.pending {
+        if state.pending.is_none() {
             state.reader.take();
             state.permit.take();
         }
@@ -1408,6 +1408,25 @@ fn retain_cold_fill_producer_for_matching_plan(
     if current == &GetObjectBodyCachePlan::Cacheable(expected.clone()) {
         Some(producer)
     } else {
+        producer.bypass();
+        None
+    }
+}
+
+async fn authorize_cold_fill_producer_or_bypass(
+    producer: ColdFillProducer,
+    principal: Option<&SseKmsPrincipal>,
+    metadata: &HashMap<String, String>,
+) -> Option<ColdFillProducer> {
+    if authorize_sse_kms_object_read(principal, metadata).await.is_ok() {
+        Some(producer)
+    } else {
+        // Bypass the shared cold-fill session rather than relinquishing or
+        // finishing with a shared error: relinquishing would promote a follower
+        // while keeping the denied producer waiting for the follower's plaintext,
+        // and publishing a shared error would wrongly deny an authorized
+        // follower. Bypass forces every participant onto its own independent
+        // pre-unwrap authorization path.
         producer.bypass();
         None
     }
@@ -2083,16 +2102,17 @@ struct GetObjectResumeIdentity {
 }
 
 impl GetObjectResumeIdentity {
+    fn matches_metadata(&self, info: &ObjectInfo) -> bool {
+        self.version_id == info.version_id && self.mod_time == info.mod_time && self.etag == info.etag
+    }
+
     fn matches(&self, info: &ObjectInfo, emitted: usize) -> bool {
         let expected_size = if self.range_dependent_size {
             self.size - emitted as i64
         } else {
             self.size
         };
-        self.version_id == info.version_id
-            && self.mod_time == info.mod_time
-            && expected_size == info.size
-            && self.etag == info.etag
+        self.matches_metadata(info) && expected_size == info.size
     }
 }
 
@@ -2106,6 +2126,7 @@ struct GetObjectResumeContext {
     key: String,
     opts: ObjectOptions,
     ssec_headers: HeaderMap,
+    principal: Option<SseKmsPrincipal>,
     // Resolved plaintext offsets of the committed response body, captured
     // after `HTTPRangeSpec::get_offset_length`: suffix ranges and partNumber
     // GETs are already resolved to absolute offsets at that point, so the
@@ -2141,6 +2162,7 @@ impl GetObjectResumeContext {
             key: key.to_string(),
             opts,
             ssec_headers,
+            principal: None,
             range_start,
             range_end,
             identity: GetObjectResumeIdentity {
@@ -2151,6 +2173,11 @@ impl GetObjectResumeContext {
                 range_dependent_size: info.is_encrypted() || info.is_compressed(),
             },
         }
+    }
+
+    fn with_principal(mut self, principal: Option<SseKmsPrincipal>) -> Self {
+        self.principal = principal;
+        self
     }
 
     fn resume_range(range_start: i64, range_end: i64, emitted: usize) -> Option<HTTPRangeSpec> {
@@ -2185,9 +2212,9 @@ impl GetObjectResumeContext {
                 }
             })?;
         let range = Self::resume_range(self.range_start, self.range_end, emitted);
-        let reader = self
+        let prepared = self
             .store
-            .get_object_reader(&self.bucket, &self.key, range, self.ssec_headers.clone(), &self.opts)
+            .prepare_get_object_reader(&self.bucket, &self.key, range, self.ssec_headers.clone(), &self.opts)
             .await
             .map_err(|err| {
                 debug!(
@@ -2198,6 +2225,29 @@ impl GetObjectResumeContext {
                 );
                 GetObjectResumeFailure::Retryable
             })?;
+        if !self.identity.matches_metadata(prepared.object_info()) {
+            warn!(
+                bucket = %self.bucket,
+                object = %self.key,
+                "GetObject mid-stream resume resolved a different object version; refusing to splice content"
+            );
+            return Err(GetObjectResumeFailure::Fatal);
+        }
+        if authorize_sse_kms_object_read(self.principal.as_ref(), &prepared.object_info().user_defined)
+            .await
+            .is_err()
+        {
+            return Err(GetObjectResumeFailure::Fatal);
+        }
+        let reader = prepared.into_reader().await.map_err(|err| {
+            debug!(
+                bucket = %self.bucket,
+                object = %self.key,
+                error = %err,
+                "GetObject mid-stream resume reopen failed"
+            );
+            GetObjectResumeFailure::Retryable
+        })?;
         if !self.identity.matches(&reader.object_info, emitted) {
             warn!(
                 bucket = %self.bucket,
@@ -2375,7 +2425,109 @@ fn should_buffer_get_object_in_memory_with_threshold(
     response_content_length <= effective_threshold
 }
 
+pub(super) struct ManagedReadInput<'a> {
+    pub context: &'a super::managed::ManagedObjectContext,
+    pub key: &'a str,
+    pub opts: &'a ObjectOptions,
+    pub range: Option<HTTPRangeSpec>,
+    pub expected: &'a ObjectInfo,
+    pub max_bytes: usize,
+    pub principal: &'a SseKmsPrincipal,
+    pub request_id: &'a str,
+}
+
 impl DefaultObjectUsecase {
+    /// Bounded managed reads use local storage, the ordinary read admission, and SSE checks.
+    /// There is no missing-object fallback to an external source.
+    pub(super) async fn managed_read_bytes_core(
+        &self,
+        input: ManagedReadInput<'_>,
+    ) -> Result<(ObjectInfo, Bytes), super::managed::ManagedObjectError> {
+        use super::managed::ManagedObjectError;
+        use tokio::io::AsyncReadExt as _;
+        let ManagedReadInput {
+            context,
+            key,
+            opts,
+            range,
+            expected,
+            max_bytes,
+            principal,
+            request_id,
+        } = input;
+        let bucket = context.access.bucket().storage_bucket_id().as_str();
+        let mut opts = opts.clone();
+        if principal.is_managed_maintenance() {
+            opts.read_encryption_resolver = Some(crate::app::storage_api::object_usecase::sse::managed_read_encryption_resolver(
+                bucket.to_owned(),
+                key.to_owned(),
+                principal.clone(),
+            ));
+        }
+        let bootstrap = self.init_get_object_bootstrap(bucket, key, request_id)?;
+        let manager = get_concurrency_manager();
+        let _admission = Self::acquire_get_object_io_planning(
+            manager,
+            Some(GetObjectRequestTimeout {
+                wrapper: &bootstrap.wrapper,
+                policy: &bootstrap.timeout_config,
+            }),
+            bucket,
+            key,
+        )
+        .await?;
+        let store = self
+            .object_store()
+            .ok_or_else(|| ApiError::invalid_request("object store is not initialized"))?;
+        let read = async {
+            let reader = store
+                .get_object_reader(bucket, key, range.clone(), HeaderMap::new(), &opts)
+                .await
+                .map_err(ApiError::from)?;
+            let revision = expected
+                .logical_body_revision()
+                .ok_or(ManagedObjectError::MissingBodyRevision)?;
+            context
+                .validate_object(&reader.object_info, key, Some(revision), principal)
+                .await?;
+            let full_size = reader.object_info.get_actual_size().map_err(ApiError::from)?;
+            let selected_size = match range.as_ref() {
+                Some(range) => range.get_offset_length(full_size).map_err(ApiError::from)?.1,
+                None => full_size,
+            };
+            let selected_size = usize::try_from(selected_size).map_err(|_| ManagedObjectError::SizeLimitExceeded)?;
+            if selected_size > max_bytes {
+                return Err(ManagedObjectError::SizeLimitExceeded);
+            }
+            let bytes = if let Some(bytes) = reader.buffered_body {
+                bytes
+            } else {
+                let limit = u64::try_from(selected_size)
+                    .map_err(|_| ManagedObjectError::SizeLimitExceeded)?
+                    .checked_add(1)
+                    .ok_or(ManagedObjectError::SizeLimitExceeded)?;
+                let mut bytes = Vec::with_capacity(selected_size);
+                let mut stream = reader.stream.take(limit);
+                tokio::time::timeout(get_object_disk_read_timeout(), stream.read_to_end(&mut bytes))
+                    .await
+                    .map_err(|_| ApiError::from(io::Error::new(io::ErrorKind::TimedOut, "managed object read timed out")))?
+                    .map_err(ApiError::from)?;
+                Bytes::from(bytes)
+            };
+            if bytes.len() != selected_size {
+                return Err(ApiError::from(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "managed object length differs from metadata",
+                ))
+                .into());
+            }
+            Ok((reader.object_info, bytes))
+        };
+        tokio::time::timeout(bootstrap.timeout_config.get_object_timeout, read)
+            .await
+            .map_err(|_| ApiError::from(io::Error::new(io::ErrorKind::TimedOut, "managed object read budget expired")))?
+    }
+
     fn with_get_object_conditions<F: std::future::Future>(
         envelope: &RequestEnvelope,
         input: &GetObjectFields,
@@ -2608,7 +2760,16 @@ impl DefaultObjectUsecase {
                 input.version_id.as_deref(),
             ));
         }
-        let result = check_preconditions(envelope.headers(), info)
+        // An ETag condition is compared with the ETag the response carries,
+        // the only one a client has seen for this object, and a 304 carries
+        // that ETag whichever condition produced it. Resolving it can cost a
+        // key unwrap, so an unconditional request skips it.
+        let response_etag = if has_read_preconditions(envelope.headers()) {
+            crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref()).await
+        } else {
+            None
+        };
+        let result = check_preconditions_with_etag(envelope.headers(), info, response_etag.as_deref().or(info.etag.as_deref()))
             .map_err(|mut error| {
                 if error.message().is_none()
                     && let Some(message) = error.code().default_message()
@@ -2859,6 +3020,52 @@ impl DefaultObjectUsecase {
         })
     }
 
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    fn ensure_rdma_token_fits_object(
+        rdma_token: Option<&super::cuobject::RdmaToken>,
+        rs: &Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+        info: &ObjectInfo,
+    ) -> S3Result<()> {
+        if let Some(token) = rdma_token
+            && let Some(expected) = get_object_body_cache_plaintext_len(rs, opts, info)
+            && u64::try_from(expected).is_ok_and(|needed| needed > token.buffer_len)
+        {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidRange,
+                format!(
+                    "rdma token buffer ({} bytes) is smaller than the response ({expected} bytes)",
+                    token.buffer_len
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+    async fn prepare_rdma_sink_for_object(
+        bucket: &str,
+        key: &str,
+        rdma_token: Option<&super::cuobject::RdmaToken>,
+        rs: &Option<HTTPRangeSpec>,
+        opts: &ObjectOptions,
+        info: &ObjectInfo,
+    ) -> S3Result<(
+        Option<crate::app::storage_api::object_usecase::StorageGetObjectSink>,
+        Option<super::cuobject::StagingSinkHandle>,
+    )> {
+        let Some(token) = rdma_token else {
+            return Ok((None, None));
+        };
+        Self::ensure_rdma_token_fits_object(Some(token), rs, opts, info)?;
+        if info.is_compressed() || info.is_encrypted() {
+            return Ok((None, None));
+        }
+        let handle = super::cuobject::StagingSinkHandle::new(bucket, key, token).await?;
+        let sink = handle.sink().with_max_bytes(token.buffer_len);
+        Ok((Some(sink), Some(handle)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn prepare_get_object_read_execution(
         &self,
@@ -2878,9 +3085,12 @@ impl DefaultObjectUsecase {
         let read_start = std::time::Instant::now();
         let read_stage_start = rustfs_io_metrics::get_stage_metrics_enabled().then_some(read_start);
         let store_headers = project_ssec_transport_headers(envelope.headers());
+        let read_principal = SseKmsPrincipal::from_request(envelope);
         let cache_adapter = self.object_data_cache();
         let conditional = has_read_preconditions(envelope.headers());
-        if cache_adapter.is_disabled() || !cache_adapter.materialize_fill_enabled() {
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        let rdma_token = super::cuobject::rdma_token_for_request(envelope.headers());
+        if cache_adapter.is_disabled() {
             let io_planning = Self::acquire_get_object_io_planning(
                 manager,
                 Some(GetObjectRequestTimeout {
@@ -2891,21 +3101,60 @@ impl DefaultObjectUsecase {
                 key,
             )
             .await?;
+            let prepared = track_object_read_setup(
+                object_traffic_health.as_deref(),
+                Self::with_get_object_conditions(
+                    envelope,
+                    input,
+                    part_number,
+                    store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
+                ),
+            )
+            .await
+            .map_err(map_get_object_reader_error)?;
+            // Authorize `kms:Decrypt` on the prepared metadata snapshot before
+            // entering `into_reader()`, which unwraps the stored DEK inside
+            // ecstore without a request principal (rustfs/backlog#2702).
+            authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            if conditional {
+                Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
+            }
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let (sink, rdma_sink) =
+                Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info()).await?;
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let prepared = prepared.with_sink(sink);
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
                     envelope,
                     input,
                     part_number,
-                    store.get_object_reader(bucket, key, rs.clone(), store_headers, opts),
+                    prepared.with_headers(store_headers).into_reader(),
                 ),
             )
             .await
             .map_err(map_get_object_reader_error)?;
-            let read_setup =
-                Self::finish_get_object_read(envelope, input, manager, bucket, key, rs, part_number, read_start, reader, true)
-                    .await?;
-            return Ok(GetObjectPreparedRead { io_planning, read_setup });
+            let read_setup = Self::finish_get_object_read(
+                envelope,
+                input,
+                manager,
+                bucket,
+                key,
+                rs,
+                part_number,
+                read_start,
+                reader,
+                true,
+                read_principal.as_ref(),
+            )
+            .await?;
+            return Ok(GetObjectPreparedRead {
+                io_planning,
+                read_setup,
+                #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                rdma_sink,
+            });
         }
 
         // Preserve the legacy metadata-fanout bound without making followers
@@ -2928,12 +3177,17 @@ impl DefaultObjectUsecase {
         )
         .await
         .map_err(map_get_object_reader_error)?;
+        // Authorize `kms:Decrypt` before conditional checks, cache hits, cold
+        // fills, or `into_reader()` DEK unwrapping (rustfs/backlog#2702).
+        authorize_sse_kms_object_read(read_principal.as_ref(), &initial_metadata.object_info().user_defined).await?;
         let mut cache_fill_allowed = true;
         let mut legacy_hook_missed = false;
         if conditional {
             Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, initial_metadata.object_info())
                 .await?;
         }
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        Self::ensure_rdma_token_fits_object(rdma_token.as_ref(), &rs, opts, initial_metadata.object_info())?;
         let mut prepared = Some(initial_metadata);
         'snapshot: {
             let info = prepared
@@ -2992,11 +3246,14 @@ impl DefaultObjectUsecase {
                     read_start,
                     reader,
                     true,
+                    read_principal.as_ref(),
                 )
                 .await?;
                 return Ok(GetObjectPreparedRead {
                     io_planning: Self::get_object_io_planning_without_disk(manager),
                     read_setup,
+                    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                    rdma_sink: None,
                 });
             }
             if matches!(legacy_probe, GetObjectBodyCacheHookLookup::Miss) {
@@ -3022,14 +3279,20 @@ impl DefaultObjectUsecase {
                     read_start,
                     reader,
                     true,
+                    read_principal.as_ref(),
                 )
                 .await?;
                 return Ok(GetObjectPreparedRead {
                     io_planning: Self::get_object_io_planning_without_disk(manager),
                     read_setup,
+                    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                    rdma_sink: None,
                 });
             }
 
+            if !cache_adapter.materialize_fill_enabled() {
+                break 'snapshot;
+            }
             let GetObjectBodyCachePlan::Cacheable(engine_plan) = &cache_plan else {
                 break 'snapshot;
             };
@@ -3054,6 +3317,7 @@ impl DefaultObjectUsecase {
                 let store = &store;
                 let range = &rs;
                 let object_traffic_health = &object_traffic_health;
+                let producer_principal = read_principal.clone();
                 move |producer| {
                     let adapter = Arc::clone(adapter);
                     let engine_plan = engine_plan.clone();
@@ -3070,6 +3334,7 @@ impl DefaultObjectUsecase {
                     // the materialized body like any cache hit.
                     opts.get_object_sink = None;
                     let object_traffic_health = object_traffic_health.as_ref().map(Arc::clone);
+                    let producer_principal = producer_principal.clone();
                     async move {
                         let producer_deadline = producer.deadline();
                         let cancellation = producer.cancellation_token();
@@ -3161,6 +3426,15 @@ impl DefaultObjectUsecase {
                         else {
                             return;
                         };
+                        let Some(producer) = authorize_cold_fill_producer_or_bypass(
+                            producer,
+                            producer_principal.as_ref(),
+                            &prepared.object_info().user_defined,
+                        )
+                        .await
+                        else {
+                            return;
+                        };
 
                         #[cfg(test)]
                         record_body_cache_fill_call_for_test(&engine_plan, true);
@@ -3211,11 +3485,14 @@ impl DefaultObjectUsecase {
                         read_start,
                         reader,
                         true,
+                        read_principal.as_ref(),
                     )
                     .await?;
                     return Ok(GetObjectPreparedRead {
                         io_planning: Self::get_object_io_planning_without_disk(manager),
                         read_setup,
+                        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                        rdma_sink: None,
                     });
                 }
                 ColdFillCoordinateOutcome::Bypass => {
@@ -3226,10 +3503,20 @@ impl DefaultObjectUsecase {
             }
         }
 
+        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+        let rdma_sink;
         let (mut io_planning, reader) = if let Some(prepared) = prepared.take() {
             let io_planning = metadata_admission
                 .take()
                 .ok_or_else(|| s3_error!(InternalError, "prepared metadata admission is unavailable"))?;
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let prepared = {
+                let (sink, handle) =
+                    Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info())
+                        .await?;
+                rdma_sink = handle;
+                prepared.with_sink(sink)
+            };
             let reader = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
@@ -3253,37 +3540,40 @@ impl DefaultObjectUsecase {
                 key,
             )
             .await?;
-            let reader = if legacy_hook_missed {
-                let prepared = track_object_read_setup(
-                    object_traffic_health.as_deref(),
+            let prepared = track_object_read_setup(
+                object_traffic_health.as_deref(),
+                Self::with_get_object_conditions(
+                    envelope,
+                    input,
+                    part_number,
                     store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
-                )
-                .await
-                .map_err(map_get_object_reader_error)?;
-                track_object_read_setup(
-                    object_traffic_health.as_deref(),
-                    Self::with_get_object_conditions(
-                        envelope,
-                        input,
-                        part_number,
-                        prepared.with_headers(store_headers).into_reader(),
-                    ),
-                )
-                .await
-                .map_err(map_get_object_reader_error)?
-            } else {
-                track_object_read_setup(
-                    object_traffic_health.as_deref(),
-                    Self::with_get_object_conditions(
-                        envelope,
-                        input,
-                        part_number,
-                        store.get_object_reader(bucket, key, rs.clone(), store_headers, opts),
-                    ),
-                )
-                .await
-                .map_err(map_get_object_reader_error)?
+                ),
+            )
+            .await
+            .map_err(map_get_object_reader_error)?;
+            authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            if conditional {
+                Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
+            }
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            let prepared = {
+                let (sink, handle) =
+                    Self::prepare_rdma_sink_for_object(bucket, key, rdma_token.as_ref(), &rs, opts, prepared.object_info())
+                        .await?;
+                rdma_sink = handle;
+                prepared.with_sink(sink)
             };
+            let reader = track_object_read_setup(
+                object_traffic_health.as_deref(),
+                Self::with_get_object_conditions(
+                    envelope,
+                    input,
+                    part_number,
+                    prepared.with_headers(store_headers).into_reader(),
+                ),
+            )
+            .await
+            .map_err(map_get_object_reader_error)?;
             (io_planning, reader)
         };
         let read_setup = Self::finish_get_object_read(
@@ -3297,6 +3587,7 @@ impl DefaultObjectUsecase {
             read_start,
             reader,
             cache_fill_allowed,
+            read_principal.as_ref(),
         )
         .await?;
         // The buffered body has completed storage reads. Release admission
@@ -3310,7 +3601,12 @@ impl DefaultObjectUsecase {
                 read_stage_start.elapsed().as_secs_f64(),
             );
         }
-        Ok(GetObjectPreparedRead { io_planning, read_setup })
+        Ok(GetObjectPreparedRead {
+            io_planning,
+            read_setup,
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            rdma_sink,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3325,6 +3621,7 @@ impl DefaultObjectUsecase {
         read_start: std::time::Instant,
         reader: GetObjectReader,
         cache_fill_allowed: bool,
+        read_principal: Option<&SseKmsPrincipal>,
     ) -> S3Result<GetObjectReadSetup> {
         // ODC-16: capture whether the ecstore cache hook already probed this
         // read, so the app layer does not repeat the lookup it ran after fresh
@@ -3410,14 +3707,13 @@ impl DefaultObjectUsecase {
             input.sse_customer_key.is_some()
         );
 
-        let read_principal = SseKmsPrincipal::from_request(envelope);
         let decryption_request = DecryptionRequest {
             bucket,
             key,
             metadata: &info.user_defined,
             sse_customer_key: input.sse_customer_key.as_ref(),
             sse_customer_key_md5: input.sse_customer_key_md5.as_ref(),
-            principal: read_principal.as_ref(),
+            principal: read_principal,
         };
 
         let response_content_length = content_length;
@@ -4286,9 +4582,10 @@ impl DefaultObjectUsecase {
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_METADATA_FILTER, metadata_filter_start);
         let output_struct_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let parts_count = Self::get_object_parts_count(part_number, &info);
+        let response_etag = crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref()).await;
         let output = GetObjectOutputFacts {
             body: Some(body),
-            etag: info.etag.as_deref().map(ResponseEtag::from_stored),
+            etag: response_etag.as_deref().map(ResponseEtag::from_stored),
             dto: gateway_dto::GetObjectOutput {
                 content_length: Some(http_content_length),
                 last_modified: last_modified.map(timestamp),
@@ -4513,22 +4810,18 @@ impl DefaultObjectUsecase {
         })
     }
 
-    pub(crate) async fn execute_get_object(
+    pub(crate) async fn execute_gateway_get_object(
         &self,
         mut envelope: RequestEnvelope,
         input: gateway_dto::GetObjectInput,
     ) -> S3Result<Answered<GetObjectOutputFacts>> {
         envelope.check_list_bucket_on_missing_key = input.version_id.is_none();
-        self.execute_get_object_fields(envelope, input.into()).await
+        self.execute_get_object(envelope, input.into()).await
     }
 
     #[instrument(name = "execute_get_object", level = "trace", skip(self, envelope, input))]
-    #[hotpath::measure(
-        impl_type = "DefaultObjectUsecase",
-        future = true,
-        label = "rustfs::app::object::get::DefaultObjectUsecase::execute_get_object"
-    )]
-    pub(crate) async fn execute_get_object_fields(
+    #[hotpath::measure(impl_type = "DefaultObjectUsecase", future = true)]
+    pub(crate) async fn execute_get_object(
         &self,
         envelope: RequestEnvelope,
         input: GetObjectFields,
@@ -4702,19 +4995,6 @@ impl DefaultObjectUsecase {
             opts,
         } = request_context;
         drop(object_metadata_progress);
-        // cuObject S3-over-RDMA: hand the storage layer a sink that writes decoded
-        // bytes straight into registered staging (no pipe, no consumer copy). The
-        // owned handle moves to the body builder after the read is prepared.
-        #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
-        let (opts, rdma_sink) = match super::cuobject::rdma_token_for_request(envelope.headers()) {
-            Some(token) => {
-                let handle = super::cuobject::StagingSinkHandle::new(&bucket, &key, &token).await?;
-                let mut opts = opts;
-                opts.get_object_sink = Some(handle.sink());
-                (opts, Some(handle))
-            }
-            None => (opts, None),
-        };
 
         let manager = get_concurrency_manager();
 
@@ -4812,7 +5092,12 @@ impl DefaultObjectUsecase {
                 return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), err).await;
             }
         };
-        let GetObjectPreparedRead { io_planning, read_setup } = prepared_read;
+        let GetObjectPreparedRead {
+            io_planning,
+            read_setup,
+            #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+            rdma_sink,
+        } = prepared_read;
         let GetObjectIoPlanning {
             disk_permit,
             permit_wait_duration,
@@ -4885,16 +5170,19 @@ impl DefaultObjectUsecase {
                 lifecycle,
                 |info| {
                     should_attach_get_object_resume(info).then(|| {
-                        get_object_resume_control(GetObjectResumeContext::new(
-                            store,
-                            &bucket,
-                            &key,
-                            opts,
-                            envelope.headers(),
-                            info,
-                            resume_range_start,
-                            resume_range_end,
-                        ))
+                        get_object_resume_control(
+                            GetObjectResumeContext::new(
+                                store,
+                                &bucket,
+                                &key,
+                                opts,
+                                envelope.headers(),
+                                info,
+                                resume_range_start,
+                                resume_range_end,
+                            )
+                            .with_principal(SseKmsPrincipal::from_request(&envelope)),
+                        )
                     })
                 },
             )
@@ -6342,6 +6630,7 @@ mod tests {
             let payload = vec![b'c'; length];
             let info = put_real_cold_fill_object(&store, &bucket, object, &payload).await;
             let etag = info.etag.as_deref().expect("committed ETag");
+            wait_for_object_on_every_disk(&disk_paths, &bucket, object).await;
             for disk in &disk_paths {
                 let object_path = disk.join(&bucket).join(object);
                 if length == 4096 {
@@ -6413,6 +6702,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The storage layer ends a conditional read on the stored ETag before any
+    /// body is opened. A stored ETag in sealed form is not the one the client
+    /// holds, so a build that reads such ETags leaves the ETag conditions on
+    /// it to the request layer; ending the read there would answer a matching
+    /// `If-Match` with no body.
+    #[test]
+    fn storage_layer_leaves_etag_conditions_on_a_sealed_etag_to_the_request_layer() {
+        const SEALED: &str = "20000f00ae1b28a996b85ecef920fb8da6843e2838328dbfef3a9a266201f27ee3f8c64555ea36a2196275c2261d745d";
+        let terminal = |name: http::HeaderName, condition: &str, stored_etag: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_str(condition).expect("condition header"));
+            ConditionalRead {
+                bucket: "bucket".to_owned(),
+                object: "object".to_owned(),
+                headers,
+                part_number: None,
+            }
+            .is_terminal(GetObjectReadMetadata {
+                bucket: "bucket",
+                object: "object",
+                etag: Some(stored_etag),
+                mod_time: None,
+                parts: &[],
+                delete_marker: false,
+            })
+        };
+
+        assert!(terminal(http::header::IF_NONE_MATCH, "\"abc\"", "abc"));
+        assert!(terminal(http::header::IF_MATCH, "\"other\"", "abc"));
+        assert!(!terminal(http::header::IF_MATCH, "\"abc\"", "abc"));
+
+        let decided_by_storage = !cfg!(feature = "m-compatible");
+        let answered = format!("\"{}\"", &SEALED[SEALED.len() - 32..]);
+        assert_eq!(terminal(http::header::IF_MATCH, &answered, SEALED), decided_by_storage);
+        assert_eq!(
+            terminal(http::header::IF_NONE_MATCH, &format!("\"{SEALED}\""), SEALED),
+            decided_by_storage
+        );
     }
 
     #[tokio::test]
@@ -9859,27 +10188,53 @@ mod tests {
         body
     }
 
-    // An erasure-coded write returns once write-quorum disks commit, so a
-    // lagging disk can legally still be missing its xl.meta when the write
-    // call returns. Fixtures that iterate every disk of the owning pool must
-    // wait for full materialization first, or they race the trailing disk
-    // writes under CI load (issue #6703). Bounded so a genuinely failed disk
-    // write still surfaces as a test failure instead of a hang.
+    // A successful erasure write proves quorum. These fixtures need every
+    // replica before they deliberately damage or relocate the object.
     async fn wait_for_object_on_every_disk(disk_paths: &[std::path::PathBuf], bucket: &str, object: &str) {
+        let metadata_paths: Vec<_> = disk_paths
+            .iter()
+            .map(|disk| disk.join(bucket).join(object).join("xl.meta"))
+            .collect();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            if disk_paths
-                .iter()
-                .all(|path| path.join(bucket).join(object).join("xl.meta").is_file())
-            {
+            let unready = unready_object_metadata(&metadata_paths);
+            if unready.is_empty() {
                 return;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "object {bucket}/{object} must materialize xl.meta on every pool disk within the readiness window"
+                "object {bucket}/{object} must materialize xl.meta on every pool disk within the readiness window: {}",
+                unready.join(", ")
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+    }
+
+    fn unready_object_metadata(paths: &[std::path::PathBuf]) -> Vec<String> {
+        paths
+            .iter()
+            .filter_map(|path| match std::fs::metadata(path) {
+                Ok(metadata) if metadata.is_file() => None,
+                Ok(_) => Some(format!("{} is not a regular file", path.display())),
+                Err(error) => Some(format!("{}: {error}", path.display())),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn object_metadata_readiness_identifies_each_unready_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let ready = root.path().join("ready");
+        let missing = root.path().join("missing");
+        let directory = root.path().join("directory");
+        std::fs::write(&ready, []).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        let missing_error = std::fs::metadata(&missing).unwrap_err();
+        let expected = [
+            format!("{}: {missing_error}", missing.display()),
+            format!("{} is not a regular file", directory.display()),
+        ];
+        assert_eq!(unready_object_metadata(&[ready, missing, directory]), expected);
     }
 
     // Deletes the given part files from every version data dir present on the
@@ -10156,10 +10511,13 @@ mod tests {
             -1,
         );
 
+        // Use the boxed callback that the streaming reader polls on its worker stack.
+        let mut reopen = get_object_resume_control(ctx).reopen;
+
         // Positive control: the same version reopens and streams the body.
         let manager = get_concurrency_manager();
         let permits_before = manager.io_queue_status().permits_in_use;
-        let mut reader = ctx.reopen(0).await.expect("reopening the same version must succeed");
+        let mut reader = reopen(0).await.expect("reopening the same version must succeed");
         assert_eq!(
             manager.io_queue_status().permits_in_use,
             permits_before + 1,
@@ -10181,7 +10539,7 @@ mod tests {
         );
 
         // A nonzero-offset reopen must splice the remaining bytes exactly.
-        let mut reader = ctx.reopen(1024).await.expect("reopening at a nonzero offset must succeed");
+        let mut reader = reopen(1024).await.expect("reopening at a nonzero offset must succeed");
         let mut tail = Vec::new();
         reader
             .read_to_end(&mut tail)
@@ -10198,7 +10556,7 @@ mod tests {
             .expect("delete the original object");
         let replacement_body = vec![0xBB; 2 * 1024 * 1024];
         put_real_cold_fill_object(&store, &bucket, object, &replacement_body).await;
-        let result = ctx.reopen(0).await;
+        let result = reopen(0).await;
         assert!(
             matches!(result, Err(GetObjectResumeFailure::Fatal)),
             "reopening a replaced version must fail closed"
@@ -12164,6 +12522,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disk_read_permit_reader_does_not_retain_ready_read_waker() {
+        struct ReadyReadWaker(AtomicUsize);
+
+        impl std::task::Wake for ReadyReadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+
+        let waker_owner = Arc::new(ReadyReadWaker(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&waker_owner));
+        let mut context = Context::from_waker(&waker);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&semaphore).try_acquire_owned().expect("disk permit");
+        let mut reader = DiskReadPermitReader::new(std::io::Cursor::new(b"data"), permit.into());
+        let mut byte = [0_u8; 1];
+        let mut read_buf = ReadBuf::new(&mut byte);
+
+        assert!(matches!(
+            Pin::new(&mut reader).poll_read(&mut context, &mut read_buf),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(read_buf.filled(), b"d");
+        assert_eq!(Arc::strong_count(&waker_owner), 2, "a synchronous read has nobody to wake");
+        assert_eq!(semaphore.available_permits(), 0, "more data remains");
+
+        reader.lease_control().abandon();
+        assert_eq!(waker_owner.0.load(AtomicOrdering::Relaxed), 0, "no read was pending");
+        assert_eq!(semaphore.available_permits(), 1, "abandonment returns the permit");
+    }
+
+    #[tokio::test]
     async fn disk_read_permit_reader_releases_permit_at_eof() {
         use tokio::io::AsyncReadExt;
 
@@ -12383,6 +12773,542 @@ mod tests {
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidArgument);
         assert_eq!(err.message(), Some("range and part_number invalid"));
         assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn get_object_denies_unauthorized_sse_kms_before_dek_unwrap() {
+        use crate::app::storage_api::test::ReqInfo;
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+        use crate::app::storage_api::test::sse::{
+            RecordingKmsKeyAuthorizer, SseDekProvider, SseError, TestAuthorizationHooks, reset_sse_dek_provider,
+            set_sse_dek_provider_for_test,
+        };
+        use rustfs_kms::DataKey;
+        use rustfs_kms::types::ObjectEncryptionContext;
+        use rustfs_policy::policy::action::KmsAction;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ProviderResetGuard;
+        impl Drop for ProviderResetGuard {
+            fn drop(&mut self) {
+                reset_sse_dek_provider();
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum DecryptOutcome {
+            Ok,
+            KeyNotFound,
+            ServiceUnavailable,
+        }
+
+        struct CountingKmsProvider {
+            decrypt_calls: Arc<AtomicUsize>,
+            outcome: Arc<std::sync::Mutex<DecryptOutcome>>,
+            plaintext_dek: [u8; 32],
+        }
+
+        #[async_trait::async_trait]
+        impl SseDekProvider for CountingKmsProvider {
+            async fn generate_sse_dek(
+                &self,
+                context: &ObjectEncryptionContext,
+                kms_key_id: &str,
+            ) -> Result<(DataKey, Vec<u8>), SseError> {
+                let nonce = [0x22u8; 12];
+                let wrapped = serde_json::to_vec(&serde_json::json!({
+                    "key_id": "dek-test-get",
+                    "master_key_id": kms_key_id,
+                    "key_spec": "AES_256",
+                    "encrypted_key": self.plaintext_dek.to_vec(),
+                    "nonce": nonce.to_vec(),
+                    "encryption_context": context.encryption_context,
+                    "created_at": "2026-01-01T00:00:00Z[UTC]",
+                    "master_key_version": 1,
+                }))
+                .expect("serialize envelope");
+                Ok((
+                    DataKey {
+                        plaintext_key: self.plaintext_dek,
+                        nonce,
+                    },
+                    wrapped,
+                ))
+            }
+
+            async fn decrypt_sse_dek(
+                &self,
+                _encrypted_dek: &[u8],
+                kms_key_id: &str,
+                _context: &ObjectEncryptionContext,
+            ) -> Result<[u8; 32], SseError> {
+                self.decrypt_calls.fetch_add(1, Ordering::SeqCst);
+                let outcome = *self.outcome.lock().expect("outcome lock");
+                match outcome {
+                    DecryptOutcome::Ok => Ok(self.plaintext_dek),
+                    DecryptOutcome::KeyNotFound => Err(SseError::internal(rustfs_kms::KmsError::key_not_found(kms_key_id))),
+                    DecryptOutcome::ServiceUnavailable => Err(SseError::internal(rustfs_kms::KmsUnavailableError)),
+                }
+            }
+        }
+
+        let _reset = ProviderResetGuard;
+        let decrypt_calls = Arc::new(AtomicUsize::new(0));
+        let outcome = Arc::new(std::sync::Mutex::new(DecryptOutcome::Ok));
+        let plaintext_dek = [0x6B; 32];
+        set_sse_dek_provider_for_test(Arc::new(CountingKmsProvider {
+            decrypt_calls: Arc::clone(&decrypt_calls),
+            outcome: Arc::clone(&outcome),
+            plaintext_dek,
+        }));
+
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        if current_app_context().is_none() {
+            crate::app::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
+        }
+        let ambient = current_app_context().expect("GetObject KMS test requires an AppContext");
+        let bucket = format!("get-kms-preauth-{}", Uuid::new_v4());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create KMS get test bucket");
+
+        let kms_key = "kms-secret.bin";
+        let payload = b"confidential-kms-plaintext";
+        let write_principal = SseKmsPrincipal::new("writer".to_string(), None, false, HashMap::new(), HashMap::new())
+            .with_test_hooks(Some(TestAuthorizationHooks {
+                enforced: true,
+                authorizer: RecordingKmsKeyAuthorizer::new(true),
+            }));
+        let kms_material = sse_encryption(EncryptionRequest {
+            bucket: &bucket,
+            key: kms_key,
+            server_side_encryption: Some("aws:kms".to_string()),
+            ssekms_key_id: Some("finance-key".to_string()),
+            ssekms_context: None,
+            sse_customer_algorithm: None,
+            sse_customer_key: None,
+            sse_customer_key_md5: None,
+            content_size: payload.len() as i64,
+            principal: Some(&write_principal),
+        })
+        .await
+        .expect("encrypt SSE-KMS test object")
+        .expect("SSE-KMS material");
+        let mut kms_meta = encryption_material_to_metadata(&kms_material).expect("kms metadata");
+        let kms_reader = WritePlan::new()
+            .with_encryption(kms_material.write_encryption(None))
+            .apply(
+                HashReader::from_stream(
+                    std::io::Cursor::new(payload.to_vec()),
+                    payload.len() as i64,
+                    payload.len() as i64,
+                    None,
+                    None,
+                    false,
+                )
+                .expect("hash reader"),
+                payload.len() as i64,
+            )
+            .expect("apply SSE-KMS write plan");
+        store
+            .put_object(
+                &bucket,
+                kms_key,
+                &mut PutObjReader::new(kms_reader),
+                &ObjectOptions {
+                    user_defined: kms_meta.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("store SSE-KMS object");
+
+        let corrupt_key = "kms-corrupt.bin";
+        kms_meta.insert(
+            rustfs_utils::http::object_encryption_keys::INTERNAL_ENCRYPTION_KEY_HEADER.to_string(),
+            "not-a-valid-envelope".to_string(),
+        );
+        store
+            .put_object(
+                &bucket,
+                corrupt_key,
+                &mut PutObjReader::from_vec(b"ciphertext-stub".to_vec()),
+                &ObjectOptions {
+                    user_defined: kms_meta,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("store corrupt SSE-KMS object");
+
+        // Also seed an SSE-S3 object to confirm SSE-S3 stays exempt from per-key kms:Decrypt.
+        let s3_key = "sse-s3.bin";
+        let s3_payload = b"sse-s3-plaintext";
+        let s3_material = sse_encryption(EncryptionRequest {
+            bucket: &bucket,
+            key: s3_key,
+            server_side_encryption: Some("AES256".to_string()),
+            ssekms_key_id: None,
+            ssekms_context: None,
+            sse_customer_algorithm: None,
+            sse_customer_key: None,
+            sse_customer_key_md5: None,
+            content_size: s3_payload.len() as i64,
+            principal: None,
+        })
+        .await
+        .expect("encrypt SSE-S3 test object")
+        .expect("SSE-S3 material");
+        let s3_meta = encryption_material_to_metadata(&s3_material).expect("sse-s3 metadata");
+        let s3_reader = WritePlan::new()
+            .with_encryption(s3_material.write_encryption(None))
+            .apply(
+                HashReader::from_stream(
+                    std::io::Cursor::new(s3_payload.to_vec()),
+                    s3_payload.len() as i64,
+                    s3_payload.len() as i64,
+                    None,
+                    None,
+                    false,
+                )
+                .expect("hash reader"),
+                s3_payload.len() as i64,
+            )
+            .expect("apply SSE-S3 write plan");
+        store
+            .put_object(
+                &bucket,
+                s3_key,
+                &mut PutObjReader::new(s3_reader),
+                &ObjectOptions {
+                    user_defined: s3_meta,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("store SSE-S3 object");
+
+        let envelope_for = |headers: HeaderMap, allowed: bool| -> (RequestEnvelope, Arc<RecordingKmsKeyAuthorizer>) {
+            let authorizer = RecordingKmsKeyAuthorizer::new(allowed);
+            let mut extensions = http::Extensions::new();
+            extensions.insert(ReqInfo::default());
+            extensions.insert(TestAuthorizationHooks {
+                enforced: true,
+                authorizer: Arc::clone(&authorizer) as _,
+            });
+            (get_envelope(headers, extensions), authorizer)
+        };
+
+        let cache_disabled_context = temp_env::with_vars([(rustfs_config::ENV_OBJECT_DATA_CACHE_ENABLE, Some("false"))], || {
+            Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()))
+        });
+        assert!(cache_disabled_context.object_data_cache().is_disabled());
+        let cache_enabled_context = temp_env::with_vars(
+            [
+                (rustfs_config::ENV_OBJECT_DATA_CACHE_ENABLE, Some("true")),
+                (rustfs_config::ENV_OBJECT_DATA_CACHE_MODE, Some("fill_materialize_enabled")),
+                (rustfs_config::ENV_OBJECT_DATA_CACHE_MAX_BYTES, Some("8388608")),
+                (rustfs_config::ENV_OBJECT_DATA_CACHE_MAX_ENTRY_BYTES, Some("2097152")),
+                (rustfs_config::ENV_OBJECT_DATA_CACHE_MIN_FREE_MEMORY_PERCENT, Some("0")),
+            ],
+            || Arc::new(AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms())),
+        );
+        assert!(cache_enabled_context.object_data_cache().materialize_fill_enabled());
+
+        for (cache_label, context) in [
+            ("cache-disabled", cache_disabled_context),
+            ("cache-enabled", cache_enabled_context),
+        ] {
+            let usecase = DefaultObjectUsecase::with_context(Some(context));
+
+            // 1. Unauthorized caller denied BEFORE DEK unwrap across healthy, range, conditional, deleted-key, unavailable-KMS, and corrupt-envelope states.
+            for (case_label, key, range, headers, mode) in [
+                ("full-healthy", kms_key, None, HeaderMap::new(), DecryptOutcome::Ok),
+                ("range-healthy", kms_key, Some("bytes=0-11"), HeaderMap::new(), DecryptOutcome::Ok),
+                (
+                    "conditional-if-none-match",
+                    kms_key,
+                    None,
+                    {
+                        let mut h = HeaderMap::new();
+                        h.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+                        h
+                    },
+                    DecryptOutcome::Ok,
+                ),
+                ("key-deleted", kms_key, None, HeaderMap::new(), DecryptOutcome::KeyNotFound),
+                ("kms-unavailable", kms_key, None, HeaderMap::new(), DecryptOutcome::ServiceUnavailable),
+                ("corrupt-envelope", corrupt_key, None, HeaderMap::new(), DecryptOutcome::Ok),
+            ] {
+                *outcome.lock().expect("outcome lock") = mode;
+                decrypt_calls.store(0, Ordering::SeqCst);
+                let mut input = get_object_input(&bucket, key, None);
+                if let Some(range) = range {
+                    input.range = Some(rustfs_gateway_types::RangeSpec::new(range));
+                }
+                let (envelope, authorizer) = envelope_for(headers, false);
+                let err = Box::pin(get_object_gateway(&usecase, envelope, input))
+                    .await
+                    .expect_err("unauthorized GetObject must be denied before DEK unwrap");
+                assert_eq!(
+                    err.code(),
+                    &S3ErrorCode::AccessDenied,
+                    "{cache_label}/{case_label}: unexpected error {err:?}"
+                );
+                assert_eq!(
+                    decrypt_calls.load(Ordering::SeqCst),
+                    0,
+                    "{cache_label}/{case_label}: unauthorized GetObject must never invoke KMS decrypt"
+                );
+                assert_eq!(
+                    authorizer.calls(),
+                    vec![(KmsAction::DecryptAction, "finance-key".to_string())],
+                    "{cache_label}/{case_label}: must authorize kms:Decrypt on finance-key"
+                );
+            }
+
+            // 2. Authorized caller decrypts full object and range reads cleanly.
+            *outcome.lock().expect("outcome lock") = DecryptOutcome::Ok;
+            decrypt_calls.store(0, Ordering::SeqCst);
+            let (envelope, _) = envelope_for(HeaderMap::new(), true);
+            let output = Box::pin(get_object_gateway(&usecase, envelope, get_object_input(&bucket, kms_key, None)))
+                .await
+                .expect("authorized GetObject should succeed");
+            let body = crate::app::test_seams::read_get_body(output.output.body.expect("GET body")).await;
+            assert_eq!(body.as_ref(), payload, "{cache_label}: full plaintext mismatch");
+            assert_eq!(decrypt_calls.load(Ordering::SeqCst), 1, "{cache_label}: expected 1 KMS decrypt");
+
+            decrypt_calls.store(0, Ordering::SeqCst);
+            let mut range_input = get_object_input(&bucket, kms_key, None);
+            range_input.range = Some(rustfs_gateway_types::RangeSpec::new("bytes=0-11"));
+            let (envelope, _) = envelope_for(HeaderMap::new(), true);
+            let range_output = Box::pin(get_object_gateway(&usecase, envelope, range_input))
+                .await
+                .expect("authorized range GetObject should succeed");
+            let range_body = crate::app::test_seams::read_get_body(range_output.output.body.expect("range GET body")).await;
+            assert_eq!(range_body.as_ref(), &payload[..12], "{cache_label}: range plaintext mismatch");
+
+            // 3. Authorized caller on deleted KMS key observes KMS.NotFoundException (proving KMS was reached).
+            *outcome.lock().expect("outcome lock") = DecryptOutcome::KeyNotFound;
+            decrypt_calls.store(0, Ordering::SeqCst);
+            let (envelope, _) = envelope_for(HeaderMap::new(), true);
+            let err = Box::pin(get_object_gateway(&usecase, envelope, get_object_input(&bucket, kms_key, None)))
+                .await
+                .expect_err("authorized GetObject against deleted key must fail in KMS");
+            assert_eq!(
+                err.code(),
+                &S3ErrorCode::Custom("KMS.NotFoundException".into()),
+                "{cache_label}: unexpected error {err:?}"
+            );
+            assert_eq!(
+                decrypt_calls.load(Ordering::SeqCst),
+                1,
+                "{cache_label}: authorized deleted-key call hits KMS"
+            );
+
+            // 4. SSE-S3 remains readable even when KMS per-key authorizer denies kms:Decrypt.
+            *outcome.lock().expect("outcome lock") = DecryptOutcome::Ok;
+            let (envelope, authorizer) = envelope_for(HeaderMap::new(), false);
+            let s3_output = Box::pin(get_object_gateway(&usecase, envelope, get_object_input(&bucket, s3_key, None)))
+                .await
+                .expect("SSE-S3 GetObject must not be gated by kms:Decrypt");
+            let s3_body = crate::app::test_seams::read_get_body(s3_output.output.body.expect("SSE-S3 GET body")).await;
+            assert_eq!(s3_body.as_ref(), s3_payload, "{cache_label}: SSE-S3 plaintext mismatch");
+            assert!(authorizer.calls().is_empty(), "{cache_label}: SSE-S3 must not invoke KMS authorizer");
+        }
+
+        // 5. Mid-stream resume denies an unauthorized principal before DEK unwrap.
+        *outcome.lock().expect("outcome lock") = DecryptOutcome::Ok;
+        decrypt_calls.store(0, Ordering::SeqCst);
+        let stored_info = store
+            .get_object_info(&bucket, kms_key, &ObjectOptions::default())
+            .await
+            .expect("get stored object info");
+        let denied_resume_principal = SseKmsPrincipal::new("revoked".to_string(), None, false, HashMap::new(), HashMap::new())
+            .with_test_hooks(Some(TestAuthorizationHooks {
+                enforced: true,
+                authorizer: RecordingKmsKeyAuthorizer::new(false),
+            }));
+        let resume_ctx = GetObjectResumeContext::new(
+            Arc::clone(&store),
+            &bucket,
+            kms_key,
+            ObjectOptions::default(),
+            &HeaderMap::new(),
+            &stored_info,
+            0,
+            -1,
+        )
+        .with_principal(Some(denied_resume_principal));
+        let resume_result = resume_ctx.reopen(0).await;
+        assert!(
+            matches!(resume_result, Err(GetObjectResumeFailure::Fatal)),
+            "unauthorized resume reopen must fail fatally before DEK unwrap"
+        );
+        assert_eq!(
+            decrypt_calls.load(Ordering::SeqCst),
+            0,
+            "unauthorized resume reopen must never invoke KMS decrypt"
+        );
+
+        store
+            .delete_bucket(
+                &bucket,
+                &DeleteBucketOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("clean up KMS get test bucket");
+    }
+
+    #[tokio::test]
+    async fn cold_fill_producer_kms_denial_bypasses_without_leaking_to_or_blocking_follower() {
+        use crate::app::storage_api::test::sse::{RecordingKmsKeyAuthorizer, TestAuthorizationHooks, sse_kms_object_metadata};
+        use rustfs_policy::policy::action::KmsAction;
+
+        let adapter = Arc::new(
+            ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
+                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillMaterializeEnabled,
+                max_bytes: 1024 * 1024,
+                max_memory_percent: 0,
+                max_entry_bytes: 1024,
+                min_free_memory_percent: 0,
+                fill_concurrency_max: 1,
+                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
+            })
+            .expect("cold-fill cache config must be valid"),
+        );
+        let plan = adapter.plan_get(rustfs_object_data_cache::ObjectDataCacheGetRequest {
+            bucket: "kms-bypass-bucket",
+            object: "kms-bypass-object",
+            version_id: None,
+            etag: "kms-bypass-etag",
+            size: 16,
+            data_dir_u128: Some(1),
+            mod_time_unix_nanos: 1,
+            body_variant: rustfs_object_data_cache::ObjectDataCacheBodyVariant::FullObjectPlainV1,
+        });
+        let cache_key = plan.key().cloned().expect("cache key");
+        let coordinator = adapter.cold_fill_coordinator();
+        let metadata = sse_kms_object_metadata();
+
+        let denied_authorizer = RecordingKmsKeyAuthorizer::new(false);
+        let denied_principal = SseKmsPrincipal::new("denied-user".to_string(), None, false, HashMap::new(), HashMap::new())
+            .with_test_hooks(Some(TestAuthorizationHooks {
+                enforced: true,
+                authorizer: Arc::clone(&denied_authorizer) as _,
+            }));
+        let allowed_authorizer = RecordingKmsKeyAuthorizer::new(true);
+        let allowed_principal = SseKmsPrincipal::new("allowed-user".to_string(), None, false, HashMap::new(), HashMap::new())
+            .with_test_hooks(Some(TestAuthorizationHooks {
+                enforced: true,
+                authorizer: Arc::clone(&allowed_authorizer) as _,
+            }));
+
+        let producer_started = Arc::new(tokio::sync::Notify::new());
+        let follower_joined = Arc::new(tokio::sync::Notify::new());
+        let producer_attempts = Arc::new(AtomicUsize::new(0));
+        let reader_opens = Arc::new(AtomicUsize::new(0));
+
+        let denied_task = {
+            let coordinator = Arc::clone(&coordinator);
+            let cache_key = cache_key.clone();
+            let metadata = metadata.clone();
+            let denied_principal = denied_principal.clone();
+            let producer_started = Arc::clone(&producer_started);
+            let follower_joined = Arc::clone(&follower_joined);
+            let producer_attempts = Arc::clone(&producer_attempts);
+            let reader_opens = Arc::clone(&reader_opens);
+            tokio::spawn(async move {
+                coordinate_cold_fill(&coordinator, cache_key, None, None, move |producer| {
+                    let metadata = metadata.clone();
+                    let denied_principal = denied_principal.clone();
+                    let producer_started = Arc::clone(&producer_started);
+                    let follower_joined = Arc::clone(&follower_joined);
+                    let producer_attempts = Arc::clone(&producer_attempts);
+                    let reader_opens = Arc::clone(&reader_opens);
+                    async move {
+                        producer_attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                        producer_started.notify_one();
+                        follower_joined.notified().await;
+                        let Some(_producer) =
+                            authorize_cold_fill_producer_or_bypass(producer, Some(&denied_principal), &metadata).await
+                        else {
+                            return;
+                        };
+                        reader_opens.fetch_add(1, AtomicOrdering::SeqCst);
+                    }
+                })
+                .await
+            })
+        };
+
+        producer_started.notified().await;
+
+        let allowed_task = {
+            let coordinator = Arc::clone(&coordinator);
+            let cache_key = cache_key.clone();
+            let reader_opens = Arc::clone(&reader_opens);
+            tokio::spawn(async move {
+                coordinate_cold_fill(&coordinator, cache_key, None, None, move |producer| {
+                    let reader_opens = Arc::clone(&reader_opens);
+                    async move {
+                        // A follower must never be promoted into a shared fill whose
+                        // result could be handed back to the denied producer.
+                        reader_opens.fetch_add(1, AtomicOrdering::SeqCst);
+                        producer.finish_shared(Ok(Bytes::from_static(b"leaked-plaintext")));
+                    }
+                })
+                .await
+            })
+        };
+
+        // Wait until the follower has joined the active session as a waiter.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while coordinator.global_waiter_count_for_test() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("follower must join the active cold-fill session");
+        follower_joined.notify_one();
+
+        let (denied_outcome, allowed_outcome) = tokio::join!(denied_task, allowed_task);
+        assert!(
+            matches!(denied_outcome.expect("denied task join"), ColdFillCoordinateOutcome::Bypass),
+            "denied producer must bypass rather than wait for a successor's plaintext"
+        );
+        assert!(
+            matches!(allowed_outcome.expect("allowed task join"), ColdFillCoordinateOutcome::Bypass),
+            "authorized follower must bypass rather than inherit producer denial"
+        );
+        assert_eq!(producer_attempts.load(AtomicOrdering::SeqCst), 1, "denied producer must not be retried");
+        assert_eq!(
+            reader_opens.load(AtomicOrdering::SeqCst),
+            0,
+            "bypass must neither unwrap DEK for denied producer nor promote follower inside shared session"
+        );
+        assert_eq!(
+            denied_authorizer.calls(),
+            vec![(KmsAction::DecryptAction, "finance-key".to_string())],
+            "denied producer must record exactly one KMS denial check in the session"
+        );
+        assert_eq!(coordinator.active_session_count_for_test(), 0);
+        assert_eq!(coordinator.global_waiter_count_for_test(), 0);
+
+        // After bypass, each caller authorizes independently before opening its own reader.
+        let denied_err = authorize_sse_kms_object_read(Some(&denied_principal), &metadata)
+            .await
+            .expect_err("denied caller still fails with AccessDenied on bypass path");
+        assert_eq!(denied_err.code, S3ErrorCode::AccessDenied);
+        authorize_sse_kms_object_read(Some(&allowed_principal), &metadata)
+            .await
+            .expect("authorized follower succeeds independently on bypass path");
+        assert_eq!(allowed_authorizer.calls(), vec![(KmsAction::DecryptAction, "finance-key".to_string())]);
     }
 }
 

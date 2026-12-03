@@ -588,10 +588,7 @@ impl ScannerSourceWorkValues {
 
 /// Thread-safe wrapper for LastMinuteLatency backed by a std blocking mutex.
 pub struct LockedLastMinuteLatency {
-    // Arc so Clone is cheap *and* each cloned value stays independent (its own
-    // allocation).  We never hand out the Arc to two Metrics at once; the Arc
-    // is purely a convenience for the Clone impl below.
-    latency: Arc<Mutex<LastMinuteLatency>>,
+    latency: Mutex<LastMinuteLatency>,
 }
 
 impl Default for LockedLastMinuteLatency {
@@ -609,7 +606,7 @@ impl Clone for LockedLastMinuteLatency {
             Err(poisoned) => poisoned.into_inner().clone(),
         };
         Self {
-            latency: Arc::new(Mutex::new(inner)),
+            latency: Mutex::new(inner),
         }
     }
 }
@@ -617,7 +614,7 @@ impl Clone for LockedLastMinuteLatency {
 impl LockedLastMinuteLatency {
     pub fn new() -> Self {
         Self {
-            latency: Arc::new(Mutex::new(LastMinuteLatency::default())),
+            latency: Mutex::new(LastMinuteLatency::default()),
         }
     }
 
@@ -1028,6 +1025,7 @@ pub struct Metrics {
     current_scan_cycle_replication_checks_start: AtomicU64,
     current_scan_cycle_usage_saves_start: AtomicU64,
     scanner_set_scan_concurrency_limit: AtomicU64,
+    last_scan_cycle_set_scan_concurrency_limit: AtomicU64,
     scanner_set_scans_queued: AtomicU64,
     scanner_set_scans_active: AtomicU64,
     scanner_disk_bucket_scan_states: Mutex<HashMap<ScannerDiskBucketScanKey, ScannerDiskBucketScanState>>,
@@ -1122,6 +1120,9 @@ pub struct Metrics {
     scanner_checkpoint: Mutex<Option<ScannerCheckpointReport>>,
     scanner_checkpoints_persisted: Mutex<BTreeMap<(usize, usize), ScannerPersistedCheckpointReport>>,
     scanner_checkpoint_save_failures: AtomicU64,
+    scanner_progress_prepare_timeouts: AtomicU64,
+    scanner_progress_writes: AtomicU64,
+    scanner_progress_write_failures: AtomicU64,
     scanner_checkpoint_used: AtomicU64,
     scanner_checkpoint_cleared: AtomicU64,
     scanner_checkpoint_ignored: AtomicU64,
@@ -1563,6 +1564,8 @@ pub struct ScannerMetricsReport {
     #[serde(default)]
     pub current_set_scan_concurrency_limit: u64,
     #[serde(default)]
+    pub last_cycle_set_scan_concurrency_limit: u64,
+    #[serde(default)]
     pub current_set_scans_queued: u64,
     #[serde(default)]
     pub current_set_scans_active: u64,
@@ -1717,6 +1720,13 @@ pub struct ScannerMetricsReport {
     pub scan_checkpoint_save_failures: u64,
     #[serde(default)]
     pub scan_checkpoint_used: u64,
+    /// Initial/display progress failures do not invalidate a saved checkpoint.
+    #[serde(default)]
+    pub scan_progress_prepare_timeouts: u64,
+    #[serde(default)]
+    pub scan_progress_writes: u64,
+    #[serde(default)]
+    pub scan_progress_write_failures: u64,
     #[serde(default)]
     pub scan_checkpoint_cleared: u64,
     #[serde(default)]
@@ -2249,6 +2259,7 @@ impl Metrics {
             current_scan_cycle_replication_checks_start: AtomicU64::new(0),
             current_scan_cycle_usage_saves_start: AtomicU64::new(0),
             scanner_set_scan_concurrency_limit: AtomicU64::new(0),
+            last_scan_cycle_set_scan_concurrency_limit: AtomicU64::new(0),
             scanner_set_scans_queued: AtomicU64::new(0),
             scanner_set_scans_active: AtomicU64::new(0),
             scanner_disk_bucket_scan_states: Mutex::new(HashMap::new()),
@@ -2336,6 +2347,9 @@ impl Metrics {
             scanner_checkpoint: Mutex::new(None),
             scanner_checkpoints_persisted: Mutex::new(BTreeMap::new()),
             scanner_checkpoint_save_failures: AtomicU64::new(0),
+            scanner_progress_prepare_timeouts: AtomicU64::new(0),
+            scanner_progress_writes: AtomicU64::new(0),
+            scanner_progress_write_failures: AtomicU64::new(0),
             scanner_checkpoint_used: AtomicU64::new(0),
             scanner_checkpoint_cleared: AtomicU64::new(0),
             scanner_checkpoint_ignored: AtomicU64::new(0),
@@ -2405,10 +2419,11 @@ impl Metrics {
         let start = SystemTime::now();
         move |_custom: &HashMap<String, String>| {
             let duration = SystemTime::now().duration_since(start).unwrap_or_default();
-            global_metrics().operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-            global_metrics().record_source_work_for_metric(metric, 1);
+            let m = global_metrics();
+            m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
+            m.record_source_work_for_metric(metric, 1);
             if metric_idx < Metric::LastRealtime as usize {
-                global_metrics().latency[metric_idx].add(duration);
+                m.latency[metric_idx].add(duration);
             }
         }
     }
@@ -2420,10 +2435,11 @@ impl Metrics {
         let start = SystemTime::now();
         move |size: u64| {
             let duration = SystemTime::now().duration_since(start).unwrap_or_default();
-            global_metrics().operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-            global_metrics().record_source_work_for_metric(metric, 1);
+            let m = global_metrics();
+            m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
+            m.record_source_work_for_metric(metric, 1);
             if metric_idx < Metric::LastRealtime as usize {
-                global_metrics().latency[metric_idx].add_size(duration, size);
+                m.latency[metric_idx].add_size(duration, size);
             }
         }
     }
@@ -2435,10 +2451,11 @@ impl Metrics {
         let start = SystemTime::now();
         move || {
             let duration = SystemTime::now().duration_since(start).unwrap_or_default();
-            global_metrics().operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-            global_metrics().record_source_work_for_metric(metric, 1);
+            let m = global_metrics();
+            m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
+            m.record_source_work_for_metric(metric, 1);
             if metric_idx < Metric::LastRealtime as usize {
-                global_metrics().latency[metric_idx].add(duration);
+                m.latency[metric_idx].add(duration);
             }
         }
     }
@@ -2452,10 +2469,11 @@ impl Metrics {
             Box::new(move || {
                 let duration = SystemTime::now().duration_since(start).unwrap_or_default();
                 let count = usize_to_u64_saturated(count);
-                global_metrics().operations[metric_idx].fetch_add(count, Ordering::Relaxed);
-                global_metrics().record_source_work_for_metric(metric, count);
+                let m = global_metrics();
+                m.operations[metric_idx].fetch_add(count, Ordering::Relaxed);
+                m.record_source_work_for_metric(metric, count);
                 if metric_idx < Metric::LastRealtime as usize {
-                    global_metrics().latency[metric_idx].add(duration);
+                    m.latency[metric_idx].add(duration);
                 }
             })
         })
@@ -2473,9 +2491,10 @@ impl Metrics {
             Box::new(move || {
                 let duration = SystemTime::now().duration_since(start).unwrap_or_default();
                 let metric_idx = Metric::Ilm as usize;
-                global_metrics().operations[metric_idx].fetch_add(versions, Ordering::Relaxed);
-                global_metrics().actions[a_idx].fetch_add(versions, Ordering::Relaxed);
-                global_metrics().actions_latency[a_idx].add(duration);
+                let m = global_metrics();
+                m.operations[metric_idx].fetch_add(versions, Ordering::Relaxed);
+                m.actions[a_idx].fetch_add(versions, Ordering::Relaxed);
+                m.actions_latency[a_idx].add(duration);
             })
         })
     }
@@ -2484,10 +2503,11 @@ impl Metrics {
     /// No longer async — nothing inside requires it.
     pub fn inc_time(metric: Metric, duration: Duration) {
         let metric_idx = metric as usize;
-        global_metrics().operations[metric_idx].fetch_add(1, Ordering::Relaxed);
-        global_metrics().record_source_work_for_metric(metric, 1);
+        let m = global_metrics();
+        m.operations[metric_idx].fetch_add(1, Ordering::Relaxed);
+        m.record_source_work_for_metric(metric, 1);
         if metric_idx < Metric::LastRealtime as usize {
-            global_metrics().latency[metric_idx].add(duration);
+            m.latency[metric_idx].add(duration);
         }
     }
 
@@ -2694,6 +2714,18 @@ impl Metrics {
     pub fn record_scanner_checkpoint_used(&self) {
         self.scanner_checkpoint_used.fetch_add(1, Ordering::Relaxed);
         self.update_scanner_checkpoint_event(SCANNER_CHECKPOINT_EVENT_USED);
+    }
+
+    pub fn record_scanner_progress_prepare_timeout(&self) {
+        self.scanner_progress_prepare_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_scanner_progress_write(&self, success: bool) {
+        if success {
+            self.scanner_progress_writes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.scanner_progress_write_failures.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn record_scanner_checkpoint_cleared(&self) {
@@ -3036,6 +3068,10 @@ impl Metrics {
         if let Some(concurrency_limit) = concurrency_limit {
             self.scanner_set_scan_concurrency_limit
                 .store(concurrency_limit as u64, Ordering::Relaxed);
+            if concurrency_limit > 0 {
+                self.last_scan_cycle_set_scan_concurrency_limit
+                    .store(concurrency_limit as u64, Ordering::Relaxed);
+            }
         }
         if let Some(queued) = queued {
             self.scanner_set_scans_queued.store(queued as u64, Ordering::Relaxed);
@@ -3094,8 +3130,10 @@ impl Metrics {
             value.last_seen = last_seen;
             previous_last_seen
         }) {
-            results.eviction_index.remove(&(previous_last_seen, key.clone()));
-            results.eviction_index.insert((last_seen, key));
+            let mut probe = (previous_last_seen, key);
+            results.eviction_index.remove(&probe);
+            probe.0 = last_seen;
+            results.eviction_index.insert(probe);
             return;
         }
 
@@ -3933,6 +3971,7 @@ impl Metrics {
         m.leader_lock_last_update_unix_secs = self.scanner_leader_lock_last_update_unix_secs.load(Ordering::Relaxed);
         m.last_cycle_end_unix_secs = self.last_scan_cycle_end_unix_secs.load(Ordering::Relaxed);
         m.current_set_scan_concurrency_limit = self.scanner_set_scan_concurrency_limit.load(Ordering::Relaxed);
+        m.last_cycle_set_scan_concurrency_limit = self.last_scan_cycle_set_scan_concurrency_limit.load(Ordering::Relaxed);
         m.current_set_scans_queued = self.scanner_set_scans_queued.load(Ordering::Relaxed);
         m.current_set_scans_active = self.scanner_set_scans_active.load(Ordering::Relaxed);
         let disk_bucket_scan_states = self.scanner_disk_bucket_scan_state_snapshots();
@@ -4095,6 +4134,9 @@ impl Metrics {
             .collect();
         m.scan_checkpoint_save_failures = self.scanner_checkpoint_save_failures.load(Ordering::Relaxed);
         m.scan_checkpoint_used = self.scanner_checkpoint_used.load(Ordering::Relaxed);
+        m.scan_progress_prepare_timeouts = self.scanner_progress_prepare_timeouts.load(Ordering::Relaxed);
+        m.scan_progress_writes = self.scanner_progress_writes.load(Ordering::Relaxed);
+        m.scan_progress_write_failures = self.scanner_progress_write_failures.load(Ordering::Relaxed);
         m.scan_checkpoint_cleared = self.scanner_checkpoint_cleared.load(Ordering::Relaxed);
         m.scan_checkpoint_ignored = self.scanner_checkpoint_ignored.load(Ordering::Relaxed);
         m.scan_checkpoint_stale = self.scanner_checkpoint_stale.load(Ordering::Relaxed);
@@ -4478,6 +4520,7 @@ mod tests {
         let report = metrics.report().await;
 
         assert_eq!(report.current_set_scan_concurrency_limit, 3);
+        assert_eq!(report.last_cycle_set_scan_concurrency_limit, 3);
         assert_eq!(report.current_set_scans_queued, 5);
         assert_eq!(report.current_set_scans_active, 2);
         assert_eq!(report.current_disk_scan_concurrency_limit, 6);
@@ -4488,6 +4531,7 @@ mod tests {
         let report = metrics.report().await;
 
         assert_eq!(report.current_set_scan_concurrency_limit, 0);
+        assert_eq!(report.last_cycle_set_scan_concurrency_limit, 3);
         assert_eq!(report.current_set_scans_queued, 0);
         assert_eq!(report.current_set_scans_active, 0);
         assert_eq!(report.current_disk_scan_concurrency_limit, 0);
@@ -6296,8 +6340,23 @@ mod tests {
         assert_eq!(report.usage_publication.pending_bucket_count, None);
         let mut legacy = serde_json::to_value(report).expect("serialize scanner report");
         legacy.as_object_mut().expect("report object").remove("usage_publication");
+        for field in [
+            "scan_progress_prepare_timeouts",
+            "scan_progress_writes",
+            "scan_progress_write_failures",
+        ] {
+            legacy.as_object_mut().expect("report object").remove(field);
+        }
         let legacy: ScannerMetricsReport = serde_json::from_value(legacy).expect("decode legacy report");
         assert_eq!(legacy.usage_publication, ScannerUsagePublicationStatus::default());
+        assert_eq!(
+            (
+                legacy.scan_progress_prepare_timeouts,
+                legacy.scan_progress_writes,
+                legacy.scan_progress_write_failures
+            ),
+            (0, 0, 0)
+        );
     }
 
     #[test]

@@ -1,12 +1,16 @@
 #[path = "tests/catalog_migration_scope.rs"]
 mod catalog_migration_scope;
+#[path = "tests/real_catalog_failures.rs"]
+mod real_catalog_failures;
+#[path = "tests/row_level_snapshot_commits.rs"]
+mod row_level_snapshot_commits;
 
 use super::*;
 use crate::admin::operation::test_support::TestRequest;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, ServerContextSlot};
 use crate::storage::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
-use crate::table_catalog::{TableCatalogObjectBackend, TableCatalogStore};
+use crate::table_catalog::{IcebergCatalogCommit, TableCatalogObjectBackend, TableCatalogStore};
 use datafusion::{
     arrow::{
         array::Int32Array,
@@ -27,6 +31,157 @@ use crate::table_catalog::test_support::{
 };
 use rustfs_iam::store::{Store as _, UserType};
 use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+
+#[tokio::test]
+async fn prepared_catalog_reader_rejects_unknown_objects_and_completed_publication() {
+    use crate::table_catalog::{CatalogObjectReader, IcebergGraphPublication, TableCommitPublication};
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    backend
+        .seed_object("warehouse", "metadata/current.json", b"{}".to_vec())
+        .await;
+    let publication = TableCommitObjectBackend::trusted(backend);
+    TableCatalogObjectBackend::read_object_limited(&publication, "warehouse", "metadata/current.json", 16)
+        .await
+        .unwrap();
+    let reads = publication.capture_graph_read_set().unwrap();
+    publication.begin_table_bucket("warehouse").await.unwrap();
+    publication.prepare("warehouse", "analytics", "events").await.unwrap();
+    publication.validate_prepared_graph_read_set(&reads).unwrap();
+    let reader = publication.prepared_object_reader().unwrap();
+    assert_eq!(
+        reader
+            .read_object_limited("warehouse", "metadata/current.json", 16)
+            .await
+            .unwrap()
+            .unwrap()
+            .data,
+        b"{}"
+    );
+    assert!(reader.object_exists("warehouse", "unobserved.json").await.is_err());
+    let other = TableCommitObjectBackend::trusted(TestTableCatalogObjectBackend::content_addressed());
+    assert!(other.validate_prepared_graph_read_set(&reads).is_err());
+    publication.complete();
+    assert!(publication.validate_prepared_graph_read_set(&reads).is_err());
+    assert!(
+        CatalogObjectReader::object_exists(&publication, "warehouse", "metadata/current.json")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn catalog_observation_cannot_change_during_publication_preparation() {
+    use crate::table_catalog::{TableCommitPublication, test_support::TestCatalogObjectPause};
+    for stop_during_preparation in [true, false] {
+        let backend = TestTableCatalogObjectBackend::content_addressed();
+        backend
+            .seed_object("warehouse", "metadata/current.json", b"{}".to_vec())
+            .await;
+        let publication = TableCommitObjectBackend::trusted(backend.clone());
+        publication.read_object("warehouse", "metadata/current.json").await.unwrap();
+        let frozen = publication.publication.lock().observed_objects.clone();
+        let read_pause = backend.pause_next_read("warehouse", "metadata/current.json").await;
+        let reading = {
+            let publication = publication.clone();
+            tokio::spawn(async move { publication.read_object("warehouse", "metadata/current.json").await })
+        };
+        tokio::time::timeout(StdDuration::from_secs(5), read_pause.wait_started())
+            .await
+            .unwrap();
+        publication.begin_table_bucket("warehouse").await.unwrap();
+        let prepare_pause = stop_during_preparation.then(TestCatalogObjectPause::default);
+        if let Some(pause) = &prepare_pause {
+            backend
+                .state
+                .lock()
+                .await
+                .pause_metadata
+                .insert(("warehouse".to_owned(), "metadata/current.json".to_owned()), pause.clone());
+        }
+        let mut preparing = {
+            let publication = publication.clone();
+            tokio::spawn(async move { publication.prepare("warehouse", "analytics", "events").await })
+        };
+        if let Some(pause) = &prepare_pause {
+            tokio::time::timeout(StdDuration::from_secs(5), pause.wait_started())
+                .await
+                .unwrap();
+            assert!(publication.publication.lock().phase == TableCommitPublicationPhase::Preparing);
+        } else {
+            tokio::time::timeout(StdDuration::from_secs(5), &mut preparing)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(publication.publication.lock().phase == TableCommitPublicationPhase::Prepared);
+        }
+        read_pause.release();
+        assert!(
+            tokio::time::timeout(StdDuration::from_secs(5), reading)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert!(publication.publication.lock().observed_objects == frozen);
+        if let Some(pause) = prepare_pause {
+            pause.release();
+            tokio::time::timeout(StdDuration::from_secs(5), preparing)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        publication.complete();
+    }
+}
+
+#[tokio::test]
+async fn prepared_reader_retains_object_guard_until_in_flight_read_finishes() {
+    use crate::table_catalog::{CatalogObjectReader, TableCommitPublication};
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    backend
+        .seed_object("warehouse", "metadata/current.json", b"{}".to_vec())
+        .await;
+    let publication = TableCommitObjectBackend::trusted(backend.clone());
+    TableCatalogObjectBackend::read_object(&publication, "warehouse", "metadata/current.json")
+        .await
+        .unwrap();
+    publication.begin_table_bucket("warehouse").await.unwrap();
+    publication.prepare("warehouse", "analytics", "events").await.unwrap();
+    let object_lock = backend
+        .locks
+        .lock()
+        .await
+        .get(&("warehouse".to_owned(), "metadata/current.json".to_owned()))
+        .unwrap()
+        .clone();
+    let pause = backend.pause_next_read("warehouse", "metadata/current.json").await;
+    let reading = {
+        let publication = publication.clone();
+        tokio::spawn(async move {
+            CatalogObjectReader::read_object_limited(&publication, "warehouse", "metadata/current.json", 16).await
+        })
+    };
+    tokio::time::timeout(StdDuration::from_secs(5), pause.wait_started())
+        .await
+        .unwrap();
+    assert!(object_lock.try_write().is_err());
+    publication.complete();
+    assert!(
+        object_lock.try_write().is_err(),
+        "in-flight reader retains the exact object guard after completion"
+    );
+    pause.release();
+    assert!(
+        tokio::time::timeout(StdDuration::from_secs(5), reading)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert!(object_lock.try_write().is_ok(), "the guard is released after the rejected read finishes");
+}
 
 struct RequestIam {
     handle: Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>,
@@ -2094,10 +2249,18 @@ fn warehouse_config_query_rejects_empty_and_repeated_values() {
     assert_eq!(warehouse_from_config_query(&uri).expect("warehouse query"), Some("analytics".to_string()));
 
     let uri = "/iceberg/v1/config?warehouse=".parse().expect("URI");
-    assert!(warehouse_from_config_query(&uri).is_err());
+    let error = warehouse_from_config_query(&uri).expect_err("empty warehouse must be rejected");
+    assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+    assert_eq!(error.message(), Some("warehouse query parameter must not be empty"));
 
-    let uri = "/iceberg/v1/config?warehouse=one&warehouse=two".parse().expect("URI");
-    assert!(warehouse_from_config_query(&uri).is_err());
+    for first in ["one", "a"] {
+        let uri = format!("/iceberg/v1/config?warehouse={first}&warehouse=two")
+            .parse()
+            .expect("URI");
+        let error = warehouse_from_config_query(&uri).expect_err("repeated warehouse must be rejected");
+        assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(error.message(), Some("warehouse query parameter must not be repeated"));
+    }
 }
 
 #[test]
@@ -2693,7 +2856,9 @@ async fn table_commit_publication_forwards_lease_loss_to_storage_mutation_fence(
     assert!(client.check_status(&lock_id).await.unwrap().is_some());
     {
         let mut publication = commit_backend.publication.lock();
-        publication.guards.push(TableCatalogLockGuard::test_namespace(guard));
+        publication
+            .guards
+            .push(Arc::new(parking_lot::Mutex::new(TableCatalogLockGuard::test_namespace(guard))));
         publication.catalog_migration_read_permit = true;
     }
     let fence = TableCommitPublication::object_mutation_fence(&commit_backend)
@@ -3055,6 +3220,7 @@ fn table_maintenance_worker_condition_rejects_null_malformed_duplicate_and_unkno
 
 struct BackupTransferHandlerFixture {
     context: Arc<AppContext>,
+    lock_manager: Arc<rustfs_lock::GlobalLockManager>,
     backend: crate::table_catalog::EcStoreTableCatalogObjectBackend<ECStore>,
     catalog: crate::table_catalog::EcStoreTableCatalogStore<ECStore>,
     bucket: String,
@@ -3154,7 +3320,8 @@ impl BackupTransferHandlerFixture {
     }
 
     async fn new(bucket: &str) -> Self {
-        let (data_root, _disk_paths, object_store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        let (data_root, _disk_paths, object_store, instance_ctx) =
+            crate::app::gating_test_env::isolated_multi_pool_ecstore_with_context().await;
         object_store
             .make_bucket(bucket, &MakeBucketOptions::default())
             .await
@@ -3228,6 +3395,7 @@ impl BackupTransferHandlerFixture {
         Self {
             _data_root: data_root,
             context,
+            lock_manager: instance_ctx.lock_manager(),
             backend,
             catalog,
             bucket: bucket.to_string(),
@@ -4520,6 +4688,9 @@ fn list_tables_response_uses_rest_identifier_shape() {
     let namespace = crate::table_catalog::Namespace::parse("analytics.daily_events").expect("namespace should parse");
     let response = list_tables_response_from_entries(
         vec![crate::table_catalog::TableEntry {
+            vector_head_binding: None,
+            vector_index_definition: None,
+            vector_maintenance_binding: None,
             version: crate::table_catalog::TABLE_CATALOG_ENTRY_VERSION,
             table_bucket: "warehouse".to_string(),
             namespace: namespace.public_name(),
@@ -4802,6 +4973,9 @@ async fn rest_list_pagination_covers_namespaces_tables_and_views() {
             updated_at: None,
         });
         store.tables.lock().await.push(crate::table_catalog::TableEntry {
+            vector_head_binding: None,
+            vector_index_definition: None,
+            vector_maintenance_binding: None,
             version: crate::table_catalog::TABLE_CATALOG_ENTRY_VERSION,
             table_bucket: "warehouse".to_string(),
             namespace: namespace.public_name(),
@@ -4987,6 +5161,9 @@ async fn table_exists_status_uses_head_rest_semantics() {
 
     store
         .create_table(crate::table_catalog::TableEntry {
+            vector_head_binding: None,
+            vector_index_definition: None,
+            vector_maintenance_binding: None,
             version: crate::table_catalog::TABLE_CATALOG_ENTRY_VERSION,
             table_bucket: "warehouse".to_string(),
             namespace: namespace.public_name(),
@@ -7113,6 +7290,79 @@ async fn standard_commit_reuses_matching_normal_metadata_orphan() {
 }
 
 #[tokio::test]
+async fn standard_commit_reuses_graph_orphan_with_distinct_commit_timestamps() {
+    for prewrite_orphan in [false, true] {
+        let backend = TestTableCatalogObjectBackend::content_addressed();
+        let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+        let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
+        let created = create_standard_events_table(&store, &backend, &namespace).await;
+        let current = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+        let warehouse = &current.warehouse_location;
+        let manifest_list = format!("{warehouse}/metadata/snap-10.avro");
+        let manifest = format!("{warehouse}/metadata/manifest-snap-10.avro");
+        let data_file = format!("{warehouse}/data/part-10.parquet");
+        seed_test_snapshot_manifest(&backend, "warehouse", &manifest_list, 10, 1, &[(&data_file, 0, 1, 10, 1)]).await;
+        let commit_id = "22222222-2222-4222-8222-222222222222";
+        let snapshot_timestamp = created.metadata["last-updated-ms"].as_i64().unwrap() + 1;
+        let request: RestCommitTableRequest = serde_json::from_value(serde_json::json!({
+            "commit-id": commit_id,
+            "requirements": [{"type": "assert-table-uuid", "uuid": current.table_uuid}],
+            "updates": [
+                {"action": "add-snapshot", "snapshot": {
+                    "snapshot-id": 10, "sequence-number": 1, "timestamp-ms": snapshot_timestamp,
+                    "manifest-list": manifest_list, "summary": {"operation": "append"}
+                }},
+                {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": 10}
+            ]
+        }))
+        .unwrap();
+        let candidate =
+            crate::table_catalog::table_metadata_file_path_for_entry(&current, &next_metadata_file_name(2, commit_id)).unwrap();
+        let persisted_timestamp = snapshot_timestamp + 86_400_000;
+        let persisted = apply_table_commit_updates_at(
+            created.metadata,
+            &request.updates,
+            &table_metadata_location_for_client("warehouse", &current.metadata_location),
+            persisted_timestamp,
+        )
+        .unwrap();
+        if prewrite_orphan {
+            backend.put_json("warehouse", &candidate, persisted.clone()).await;
+            assert_ne!(persisted_timestamp, current_time_millis());
+        }
+        let committed = standard_commit_table_response(
+            &store,
+            &trusted_table_commit_backend(&backend),
+            "warehouse",
+            &namespace,
+            "events",
+            request,
+        )
+        .await
+        .expect("validated snapshot graph survives matching orphan reconciliation");
+        if prewrite_orphan {
+            assert_eq!(
+                committed.metadata, persisted,
+                "the published metadata retains the exact persisted commit timestamps"
+            );
+        }
+        assert_eq!(committed.metadata["snapshots"][0]["timestamp-ms"], snapshot_timestamp);
+        let head = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+        assert_eq!(head.metadata_location, candidate);
+        assert_eq!(head.generation, current.generation + 1);
+        let state = backend.state.lock().await;
+        for location in [&manifest_list, &manifest] {
+            let key = ("warehouse".to_owned(), test_snapshot_object_key("warehouse", location));
+            assert_eq!(
+                state.read_attempts.get(&key),
+                Some(&2),
+                "one graph validation and one snapshot conflict check; orphan reconciliation adds no traversal: {location}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn standard_commit_rejects_mutated_retry_after_normal_metadata_orphan() {
     let (store, metadata_backend, namespace, current, request, _primary_location, fallback_location) =
         standard_commit_primary_fixture("original", "mutated").await;
@@ -7741,6 +7991,8 @@ async fn staged_standard_commit_retry_revalidates_referenced_objects() {
         .put_json("warehouse", &target_location, target_metadata.clone())
         .await;
     let staged = crate::table_catalog::CommitLogEntry {
+        vector_commit_binding: None,
+        vector_resource_mutation: None,
         version: crate::table_catalog::TABLE_CATALOG_ENTRY_VERSION,
         commit_id: commit_id.to_string(),
         idempotency_key: None,
@@ -8017,14 +8269,22 @@ async fn commit_publication_denies_referenced_data_read_before_pointer_advance()
 
 #[tokio::test]
 async fn commit_publication_holds_referenced_object_locks_until_pointer_publish() {
-    let pause = TestCatalogPublishPause::default();
-    let store = Arc::new(TestTableCatalogStore {
-        commit_table_pause: Some(pause.clone()),
-        ..Default::default()
-    });
     let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = Arc::new(crate::table_catalog::ObjectTableCatalogStore::new(metadata_backend.clone()));
     let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
     let created = create_standard_events_table(store.as_ref(), &metadata_backend, &namespace).await;
+    let table_name = crate::table_catalog::IdentifierSegment::parse("events").expect("table should parse");
+    let table_key =
+        crate::table_catalog::TableCatalogObjectPaths::default().table_entry_path("warehouse", &namespace, &table_name);
+    let before = metadata_backend
+        .read_object(crate::admin::storage_api::RUSTFS_META_BUCKET, &table_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let before_entry: crate::table_catalog::TableEntry = serde_json::from_slice(&before.data).unwrap();
+    let pause = metadata_backend
+        .pause_next_put(crate::admin::storage_api::RUSTFS_META_BUCKET, &table_key)
+        .await;
     let table_location = created.metadata["location"]
         .as_str()
         .expect("created metadata should have table location");
@@ -8067,17 +8327,17 @@ async fn commit_publication_holds_referenced_object_locks_until_pointer_publish(
     tokio::time::timeout(StdDuration::from_secs(2), pause.wait_started())
         .await
         .expect("commit should reach catalog publication");
-    let table_name = crate::table_catalog::IdentifierSegment::parse("events").expect("table should parse");
     let publication_lock = crate::table_catalog::default_table_publication_lock_path(&namespace, &table_name);
     assert!(
         metadata_backend.write_lock_is_held("warehouse", &publication_lock).await,
         "table publication fence must remain held during catalog publication"
     );
+    let bucket_publication_lock = crate::table_catalog::default_table_bucket_publication_lock_path();
     assert!(
-        !metadata_backend
-            .write_lock_is_held("warehouse", &crate::table_catalog::default_table_bucket_publication_lock_path(),)
+        metadata_backend
+            .write_lock_is_held("warehouse", &bucket_publication_lock)
             .await,
-        "same-warehouse commits must not serialize unrelated tables through the table-bucket fence"
+        "table-bucket publication protection must block exclusive lifecycle changes"
     );
     for location in [&manifest_list, &manifest] {
         let object = test_snapshot_object_key("warehouse", location);
@@ -8102,10 +8362,26 @@ async fn commit_publication_holds_referenced_object_locks_until_pointer_publish(
         )
         .await
     });
-    metadata_backend.wait_for_lock_attempts(1).await;
+    let bucket_reader_backend = metadata_backend.clone();
+    let bucket_reader_key = bucket_publication_lock.clone();
+    let bucket_reader =
+        tokio::spawn(async move { bucket_reader_backend.acquire_read_lock("warehouse", &bucket_reader_key).await });
+    metadata_backend.wait_for_lock_attempts(2).await;
     assert!(!data_plane.is_finished(), "a data-plane mutation must wait for catalog publication");
+    assert!(
+        !bucket_reader.is_finished(),
+        "the existing bucket-exclusive publication must block shared readers"
+    );
+    assert_eq!(
+        metadata_backend
+            .read_object(crate::admin::storage_api::RUSTFS_META_BUCKET, &table_key)
+            .await
+            .unwrap(),
+        Some(before),
+        "the exact Catalog head PUT is paused before publication"
+    );
     pause.release();
-    tokio::time::timeout(StdDuration::from_secs(2), commit)
+    let committed = tokio::time::timeout(StdDuration::from_secs(2), commit)
         .await
         .expect("commit task should complete")
         .expect("commit task should join")
@@ -8115,6 +8391,21 @@ async fn commit_publication_holds_referenced_object_locks_until_pointer_publish(
         .expect("data-plane publication guard should unblock")
         .expect("data-plane guard task should join")
         .expect("data-plane guard acquisition should succeed");
+    tokio::time::timeout(StdDuration::from_secs(2), bucket_reader)
+        .await
+        .expect("bucket reader must resume after publication")
+        .expect("bucket reader task should join")
+        .expect("bucket reader should acquire the released guard");
+    let after = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+    assert_eq!(after.generation, before_entry.generation + 1);
+    assert_ne!(after.version_token, before_entry.version_token);
+    assert_eq!(committed.metadata_location, format!("s3://warehouse/{}", after.metadata_location));
+    assert_eq!(committed.metadata["current-snapshot-id"], 10);
+    assert!(
+        !metadata_backend
+            .write_lock_is_held("warehouse", &bucket_publication_lock)
+            .await
+    );
     assert!(
         !metadata_backend.write_lock_is_held("warehouse", &publication_lock).await,
         "table publication fence must be released after catalog publication"
@@ -8129,16 +8420,78 @@ async fn commit_publication_holds_referenced_object_locks_until_pointer_publish(
 }
 
 #[tokio::test]
+async fn table_local_publication_prepare_preserves_parallel_unrelated_tables() {
+    use crate::table_catalog::TableCommitPublication;
+
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let manifest_list = "s3://warehouse/tables/table-id/metadata/snap-10.avro";
+    let manifest = "s3://warehouse/tables/table-id/metadata/manifest-snap-10.avro";
+    let data_file = "s3://warehouse/tables/table-id/data/part-10.parquet";
+    seed_test_snapshot_manifest(&backend, "warehouse", manifest_list, 10, 1, &[(data_file, 0, 1, 10, 1)]).await;
+    let publication = TableCommitObjectBackend::trusted(backend.clone());
+    for location in [manifest_list, manifest] {
+        let key = test_snapshot_object_key("warehouse", location);
+        publication.read_object("warehouse", &key).await.unwrap().unwrap();
+    }
+    let data_key = test_snapshot_object_key("warehouse", data_file);
+    assert!(publication.object_exists("warehouse", &data_key).await.unwrap());
+    publication.prepare("warehouse", "analytics", "events").await.unwrap();
+    let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
+    let table = crate::table_catalog::IdentifierSegment::parse("events").unwrap();
+    let sibling = crate::table_catalog::IdentifierSegment::parse("metrics").unwrap();
+    let table_lock = crate::table_catalog::default_table_publication_lock_path(&namespace, &table);
+    let sibling_lock = crate::table_catalog::default_table_publication_lock_path(&namespace, &sibling);
+    let bucket_lock = crate::table_catalog::default_table_bucket_publication_lock_path();
+    assert!(!backend.write_lock_is_held("warehouse", &bucket_lock).await);
+    assert!(backend.write_lock_is_held("warehouse", &table_lock).await);
+    assert!(!backend.write_lock_is_held("warehouse", &data_key).await);
+    for location in [manifest_list, manifest] {
+        let key = test_snapshot_object_key("warehouse", location);
+        assert!(backend.write_lock_is_held("warehouse", &key).await);
+    }
+    let sibling_guard = tokio::time::timeout(StdDuration::from_secs(2), backend.acquire_write_lock("warehouse", &sibling_lock))
+        .await
+        .expect("preparing one table must permit another table publication")
+        .expect("unrelated table guard");
+    drop(sibling_guard);
+    let bucket_guard = tokio::time::timeout(StdDuration::from_secs(2), backend.acquire_read_lock("warehouse", &bucket_lock))
+        .await
+        .expect("table-local preparation must not serialize the bucket")
+        .expect("shared bucket guard");
+    drop(bucket_guard);
+    backend.lock_attempts.lock().await.clear();
+    let waiting_backend = backend.clone();
+    let waiting_key = table_lock.clone();
+    let same_table = tokio::spawn(async move { waiting_backend.acquire_read_lock("warehouse", &waiting_key).await });
+    backend.wait_for_lock_attempts(1).await;
+    assert!(!same_table.is_finished(), "the prepared table must remain protected");
+    publication.complete();
+    tokio::time::timeout(StdDuration::from_secs(2), same_table)
+        .await
+        .expect("same-table reader must resume after completion")
+        .expect("same-table reader task")
+        .expect("same-table reader guard");
+    assert!(!backend.write_lock_is_held("warehouse", &table_lock).await);
+    for location in [manifest_list, manifest] {
+        let key = test_snapshot_object_key("warehouse", location);
+        assert!(!backend.write_lock_is_held("warehouse", &key).await);
+    }
+}
+
+#[tokio::test]
 async fn commit_publication_authority_unavailable_returns_503_without_catalog_advance() {
     let store = TestTableCatalogStore::default();
     let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
     let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
-    create_standard_events_table(&store, &metadata_backend, &namespace).await;
+    let created = create_standard_events_table(&store, &metadata_backend, &namespace).await;
     let before = store
         .load_table("warehouse", "analytics", "events")
         .await
         .expect("table lookup should succeed")
         .expect("table should exist");
+    let new_metadata = crate::table_catalog::table_metadata_file_path_for_entry(&before, "00002.metadata.json")
+        .expect("candidate stays in the table metadata directory");
+    metadata_backend.put_json("warehouse", &new_metadata, created.metadata).await;
     let table = crate::table_catalog::IdentifierSegment::parse("events").expect("table should parse");
     metadata_backend
         .fail_next_write_lock(
@@ -8163,10 +8516,11 @@ async fn commit_publication_authority_unavailable_returns_503_without_catalog_ad
             operation: "append".to_string(),
             expected_version_token: before.version_token.clone(),
             expected_metadata_location: before.metadata_location.clone(),
-            new_metadata_location: "tables/table-id/metadata/00002.metadata.json".to_string(),
+            new_metadata_location: new_metadata,
             requirements: Vec::new(),
             writer: Some("authority-contract-test".to_string()),
         },
+        None,
     )
     .await
     .expect_err("missing publication authority must fail before catalog publication");
@@ -8261,6 +8615,9 @@ async fn rolling_upgrade_initial_publication_fences_old_and_new_data_plane_write
             .expect("data-file discovery should succeed")
     );
     let entry = crate::table_catalog::TableEntry {
+        vector_head_binding: None,
+        vector_index_definition: None,
+        vector_maintenance_binding: None,
         version: crate::table_catalog::TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "warehouse".to_string(),
         namespace: namespace.public_name(),
@@ -8362,6 +8719,10 @@ async fn warehouse_relocation_holds_bucket_fence_before_catalog_publication() {
         table_warehouse_location_changes(&current, &target_metadata).expect("relocated warehouse location should be valid");
     assert!(table_bucket_fence_required);
 
+    let new_metadata = crate::table_catalog::table_metadata_file_path_for_entry(&current, "00002.metadata.json")
+        .expect("candidate stays in the table metadata directory");
+    metadata_backend.put_json("warehouse", &new_metadata, target_metadata).await;
+
     let commit_backend = TableCommitObjectBackend::trusted(metadata_backend.clone());
     let commit_store = Arc::clone(&store);
     let commit = tokio::spawn(async move {
@@ -8378,10 +8739,11 @@ async fn warehouse_relocation_holds_bucket_fence_before_catalog_publication() {
                 operation: "set-location".to_string(),
                 expected_version_token: current.version_token,
                 expected_metadata_location: current.metadata_location,
-                new_metadata_location: "tables/catalog/analytics/events/metadata/00002.metadata.json".to_string(),
+                new_metadata_location: new_metadata,
                 requirements: Vec::new(),
                 writer: Some("test".to_string()),
             },
+            None,
         )
         .await
     });
@@ -8438,10 +8800,16 @@ async fn commit_publication_lock_order_remains_compatible_with_old_maintenance_n
         current_metadata.clone(),
     )
     .await;
+    let metadata = test_table_metadata_json("table-uuid", "s3://warehouse/tables/table-id");
     metadata_backend
-        .put_json("warehouse", &new_metadata, serde_json::json!({}))
+        .put_json("warehouse", &current_metadata, metadata.clone())
         .await;
+    metadata_backend.put_json("warehouse", &new_metadata, metadata).await;
     let commit_backend = TableCommitObjectBackend::trusted(metadata_backend.clone());
+    crate::table_catalog::TableCatalogObjectBackend::read_object(&commit_backend, "warehouse", &current_metadata)
+        .await
+        .expect("base metadata discovery should succeed")
+        .expect("base metadata should exist");
     crate::table_catalog::TableCatalogObjectBackend::read_object(&commit_backend, "warehouse", &new_metadata)
         .await
         .expect("new metadata discovery should succeed")
@@ -9824,34 +10192,36 @@ async fn table_metadata_maintenance_helper_commits_compaction_through_publicatio
     backend.put_bytes(bucket, &manifest, manifest_bytes).await;
     backend.put_bytes(bucket, &left_data, test_parquet_i32_bytes(&[1, 2])).await;
     backend.put_bytes(bucket, &right_data, test_parquet_i32_bytes(&[3, 4])).await;
-    backend
-        .put_json(
-            bucket,
-            &current,
-            serde_json::json!({
-                "format-version": 2,
-                "table-uuid": "table-uuid",
-                "location": "s3://warehouse/tables/table-id",
-                "last-sequence-number": 7,
-                "last-updated-ms": 2000,
-                "metadata-log": [],
-                "snapshots": [{
+    let mut metadata = test_table_metadata_json("table-uuid", "s3://warehouse/tables/table-id");
+    metadata["schemas"][0]["fields"][0]["type"] = serde_json::json!("int");
+    metadata.as_object_mut().expect("metadata object").extend(
+        serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "table-uuid",
+            "location": "s3://warehouse/tables/table-id",
+            "last-sequence-number": 7,
+            "last-updated-ms": 2000,
+            "metadata-log": [],
+            "snapshots": [{
+                "snapshot-id": 20,
+                "sequence-number": 7,
+                "timestamp-ms": 2000,
+                "manifest-list": manifest_list,
+                "summary": {"operation": "append"}
+            }],
+            "current-snapshot-id": 20,
+            "refs": {
+                "main": {
                     "snapshot-id": 20,
-                    "sequence-number": 7,
-                    "timestamp-ms": 2000,
-                    "manifest-list": manifest_list,
-                    "summary": {"operation": "append"}
-                }],
-                "current-snapshot-id": 20,
-                "refs": {
-                    "main": {
-                        "snapshot-id": 20,
-                        "type": "branch"
-                    }
+                    "type": "branch"
                 }
-            }),
-        )
-        .await;
+            }
+        })
+        .as_object()
+        .expect("snapshot metadata fields")
+        .clone(),
+    );
+    backend.put_json(bucket, &current, metadata).await;
     backend.lock_attempts.lock().await.clear();
 
     let report = table_metadata_maintenance_response(
@@ -9976,7 +10346,7 @@ async fn table_metadata_maintenance_helper_rejects_stale_snapshot_expiration_pla
     let current = crate::table_catalog::default_table_metadata_file_path(&namespace, &table, "00002.metadata.json");
     let next = crate::table_catalog::default_table_metadata_file_path(&namespace, &table, "00003.metadata.json");
 
-    let metadata = serde_json::json!({
+    let snapshot_metadata = serde_json::json!({
         "format-version": 2,
         "table-uuid": "table-uuid",
         "location": "s3://warehouse/tables/table-id",
@@ -9986,13 +10356,19 @@ async fn table_metadata_maintenance_helper_rejects_stale_snapshot_expiration_pla
         "snapshots": [
             {
                 "snapshot-id": 10,
+                "sequence-number": 1,
                 "timestamp-ms": 1000,
-                "manifest-list": "s3://warehouse/tables/table-id/metadata/snap-10.avro"
+                "manifest-list": "s3://warehouse/tables/table-id/metadata/snap-10.avro",
+                "summary": {"operation": "append"},
+                "schema-id": 0
             },
             {
                 "snapshot-id": 20,
+                "sequence-number": 2,
                 "timestamp-ms": 2000,
-                "manifest-list": "s3://warehouse/tables/table-id/metadata/snap-20.avro"
+                "manifest-list": "s3://warehouse/tables/table-id/metadata/snap-20.avro",
+                "summary": {"operation": "append"},
+                "schema-id": 0
             }
         ],
         "refs": {
@@ -10002,6 +10378,13 @@ async fn table_metadata_maintenance_helper_rejects_stale_snapshot_expiration_pla
             }
         }
     });
+    let mut metadata = test_table_metadata_json("table-uuid", "s3://warehouse/tables/table-id");
+    metadata["last-sequence-number"] = serde_json::json!(2);
+    metadata["last-updated-ms"] = serde_json::json!(2000);
+    metadata
+        .as_object_mut()
+        .expect("metadata object")
+        .extend(snapshot_metadata.as_object().expect("snapshot metadata fields").clone());
     seed_object_table_for_metadata_maintenance(&store, &backend, bucket, &namespace, &table, current.clone()).await;
     backend
         .put_json_with_mod_time(bucket, &current, metadata.clone(), Some(OffsetDateTime::UNIX_EPOCH))
@@ -10009,6 +10392,20 @@ async fn table_metadata_maintenance_helper_rejects_stale_snapshot_expiration_pla
     backend
         .put_json_with_mod_time(bucket, &next, metadata, Some(OffsetDateTime::UNIX_EPOCH))
         .await;
+
+    for (snapshot_id, sequence_number) in [(10, 1), (20, 2)] {
+        let manifest_list = format!("s3://warehouse/tables/table-id/metadata/snap-{snapshot_id}.avro");
+        let data_file = format!("s3://warehouse/tables/table-id/data/part-{snapshot_id}.parquet");
+        seed_test_snapshot_manifest(
+            &backend,
+            bucket,
+            &manifest_list,
+            snapshot_id,
+            sequence_number,
+            &[(&data_file, 0, 1, snapshot_id, sequence_number)],
+        )
+        .await;
+    }
 
     let stale_plan = store
         .plan_table_snapshot_expiration(
@@ -10039,7 +10436,15 @@ async fn table_metadata_maintenance_helper_rejects_stale_snapshot_expiration_pla
         .await
         .expect("pointer advance should succeed");
 
-    let result = commit_table_snapshot_expiration_response(&store, &backend, bucket, &namespace, "events", stale_plan).await;
+    let result = commit_table_snapshot_expiration_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        bucket,
+        &namespace,
+        "events",
+        stale_plan,
+    )
+    .await;
 
     assert!(result.is_err());
     let entry = store
@@ -11505,7 +11910,11 @@ fn manifest_rewrite_metadata_bytes(bytes: Vec<u8>, case: &str) -> Vec<u8> {
                         {"name": "key", "type": "int"}, {"name": "value", "type": if is_bound { "bytes" } else { "long" }}
                     ]
                 }}]),
-                Value::Union(1, Box::new(Value::Array(entries))),
+                match case {
+                    "null_metrics" => Value::Union(0, Box::new(Value::Null)),
+                    "append_empty_metrics" => Value::Union(1, Box::new(Value::Array(Vec::new()))),
+                    _ => Value::Union(1, Box::new(Value::Array(entries))),
+                },
             ));
         }
     }
@@ -11713,6 +12122,7 @@ async fn manifest_rewrite_commit_preserves_live_files() {
             "equality_ids",
             "custom_metadata",
             "missing_metric",
+            "append_empty_metrics",
             "reordered_metadata",
             "optional_null",
             "duplicate_file",
@@ -11755,7 +12165,11 @@ async fn manifest_rewrite_commit_preserves_live_files() {
                     let manifest = format!("{location}/metadata/manifest-{snapshot_id}-{index}.avro");
                     let bytes = manifest_rewrite_metadata_bytes(
                         test_manifest_avro_bytes(&[(file, *file_content, *status, *entry_snapshot, *entry_sequence)]),
-                        "unchanged",
+                        if case == "append_empty_metrics" && *file == &added && *status == 1 {
+                            "null_metrics"
+                        } else {
+                            "unchanged"
+                        },
                     );
                     manifests.push((manifest.clone(), bytes.len(), i32::from(*file_content != 0), *entry_sequence));
                     backend
@@ -11847,6 +12261,10 @@ async fn manifest_rewrite_commit_preserves_live_files() {
                 }
                 "omitted_file" | "inherited_manifest" | "inherited_partition_spec" => {
                     rewritten.pop();
+                }
+                "append_empty_metrics" => {
+                    seed_test_manifest_data_files(&backend, "warehouse", &[(&extra, 0, 1, 12, 3)]).await;
+                    rewritten.push((extra.as_str(), 0, 1, 12, Some(3), Some(3)));
                 }
                 "extra_file" => {
                     backend
@@ -11943,6 +12361,9 @@ async fn manifest_rewrite_commit_preserves_live_files() {
                     {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 12, "type": "branch"}
                 ]
             });
+            if case == "append_empty_metrics" {
+                request_json["updates"][0]["snapshot"]["summary"]["operation"] = "append".into();
+            }
             if case == "intermediate_duplicate" {
                 let final_list = format!("{location}/metadata/snap-13.avro");
                 backend
@@ -12018,6 +12439,7 @@ async fn manifest_rewrite_commit_preserves_live_files() {
                     | "inherited_manifest"
                     | "staged_retry"
                     | "reordered_metadata"
+                    | "append_empty_metrics"
                     | "optional_null"
                     | "format_case"
             ) {
@@ -12027,7 +12449,9 @@ async fn manifest_rewrite_commit_preserves_live_files() {
                 let live = load_snapshot_live_files(&backend, "warehouse", &after, &response.metadata, Some(12))
                     .await
                     .unwrap();
-                assert_eq!(live.data_files.len() + live.delete_files.len(), 2);
+                let is_append = case == "append_empty_metrics";
+                assert_eq!(live.data_files.len() + live.delete_files.len(), 2 + usize::from(is_append));
+                assert_eq!(live.data_files.contains_key(&extra), is_append);
                 assert_eq!(live.data_files[&retained].sequence_number, Some(1));
                 let kind = if content == 0 {
                     crate::table_catalog::TableMetadataMaintenanceObjectKind::DataFile
@@ -12476,15 +12900,9 @@ async fn row_level_conflict_allows_add_only_overwrite_snapshot() {
         .expect("created metadata should have table location");
     let current_manifest_list = format!("{table_location}/metadata/snap-10.avro");
     let current_data_file = format!("{table_location}/data/part-10.parquet");
-    seed_test_snapshot_manifest(
-        &metadata_backend,
-        "warehouse",
-        &current_manifest_list,
-        10,
-        1,
-        &[(&current_data_file, 0, 1, 10, 1)],
-    )
-    .await;
+    let current_manifest = format!("{table_location}/metadata/manifest-10.avro");
+    seed_test_manifest(&metadata_backend, "warehouse", &current_manifest, &[(&current_data_file, 0, 1, 10, 1)]).await;
+    seed_test_manifest_list(&metadata_backend, "warehouse", &current_manifest_list, &[&current_manifest], 1, 10).await;
     let append_request: RestCommitTableRequest = serde_json::from_value(serde_json::json!({
         "requirements": [],
         "updates": [
@@ -12522,13 +12940,13 @@ async fn row_level_conflict_allows_add_only_overwrite_snapshot() {
 
     let overwrite_manifest_list = format!("{table_location}/metadata/snap-11.avro");
     let added_data_file = format!("{table_location}/data/part-11.parquet");
-    seed_test_snapshot_manifest(
+    let added_manifest = format!("{table_location}/metadata/manifest-11.avro");
+    seed_test_manifest(&metadata_backend, "warehouse", &added_manifest, &[(&added_data_file, 0, 1, 11, 2)]).await;
+    seed_test_manifest_list_entries(
         &metadata_backend,
         "warehouse",
         &overwrite_manifest_list,
-        11,
-        2,
-        &[(&added_data_file, 0, 1, 11, 2)],
+        &[(&current_manifest, 1, 10), (&added_manifest, 2, 11)],
     )
     .await;
     let overwrite_request: RestCommitTableRequest = serde_json::from_value(serde_json::json!({
@@ -12576,6 +12994,176 @@ async fn row_level_conflict_allows_add_only_overwrite_snapshot() {
 
     assert_eq!(commit.metadata["current-snapshot-id"], 11);
     assert_eq!(commit.metadata["last-sequence-number"], 2);
+}
+
+#[tokio::test]
+async fn noop_overwrite_snapshot_expiration_retains_shared_manifests_and_live_data_files() {
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let bucket = "warehouse";
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
+    let created = create_standard_events_table(&store, &backend, &namespace).await;
+    let location = created.metadata["location"].as_str().expect("table location");
+    let data_file = format!("{location}/data/part-10.parquet");
+    let manifest_10 = format!("{location}/metadata/manifest-10.avro");
+    let snap_10 = format!("{location}/metadata/snap-10.avro");
+    let snap_11 = format!("{location}/metadata/snap-11.avro");
+    seed_test_manifest(&backend, bucket, &manifest_10, &[(&data_file, 0, 1, 10, 1)]).await;
+    seed_test_manifest_list(&backend, bucket, &snap_10, &[&manifest_10], 1, 10).await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        bucket,
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 10,
+                        "sequence-number": 1,
+                        "timestamp-ms": 1000,
+                        "manifest-list": snap_10,
+                        "summary": {"operation": "append"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 10, "type": "branch"}
+            ]
+        }))
+        .expect("append request should parse"),
+    )
+    .await
+    .expect("append should commit");
+
+    seed_test_manifest_list_entries(&backend, bucket, &snap_11, &[(&manifest_10, 1, 10)]).await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        bucket,
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 10}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 11,
+                        "parent-snapshot-id": 10,
+                        "sequence-number": 2,
+                        "timestamp-ms": 2000,
+                        "manifest-list": snap_11,
+                        "summary": {"operation": "overwrite"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 11, "type": "branch"}
+            ]
+        }))
+        .expect("no-op overwrite request should parse"),
+    )
+    .await
+    .expect("no-op overwrite should commit");
+
+    let expiration = table_metadata_maintenance_response(
+        &store,
+        &backend,
+        bucket,
+        &namespace,
+        "events",
+        TableMetadataMaintenanceRequest {
+            retain_recent_metadata_files: 0,
+            delete: false,
+            snapshot_expiration: Some(crate::table_catalog::TableSnapshotExpirationConfig {
+                min_snapshots_to_keep: 1,
+                max_snapshot_age_ms: 1,
+            }),
+            commit_snapshot_expiration: true,
+            compaction: None,
+            commit_compaction: false,
+        },
+    )
+    .await
+    .expect("snapshot expiration after no-op overwrite should succeed");
+    assert_eq!(
+        expiration
+            .snapshot_expiration
+            .as_ref()
+            .expect("expiration report")
+            .expired_snapshot_ids,
+        vec![10]
+    );
+
+    // Prune `metadata-log` on the current metadata (as `write.metadata.previous-versions-max` would)
+    // and backdate objects past the safety window so cleanup evaluates Snapshot 11's live graph alone.
+    let current_entry = store
+        .load_table(bucket, "analytics", "events")
+        .await
+        .expect("table lookup")
+        .expect("table exists");
+    let current_meta_obj = backend
+        .read_object(bucket, &current_entry.metadata_location)
+        .await
+        .expect("read current metadata")
+        .expect("current metadata exists");
+    let mut pruned_metadata: serde_json::Value = serde_json::from_slice(&current_meta_obj.data).expect("decode current metadata");
+    pruned_metadata["metadata-log"] = serde_json::json!([]);
+    backend
+        .put_json(bucket, &current_entry.metadata_location, pruned_metadata)
+        .await;
+    store
+        .put_table_maintenance_config(
+            bucket,
+            "analytics",
+            "events",
+            crate::table_catalog::TableMaintenanceConfig {
+                version: crate::table_catalog::TABLE_MAINTENANCE_CONFIG_VERSION,
+                retain_recent_metadata_files: 0,
+                delete_enabled: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("maintenance delete config should persist");
+    for record in backend.state.lock().await.objects.values_mut() {
+        record.mod_time = Some(OffsetDateTime::UNIX_EPOCH);
+    }
+
+    let cleanup = table_metadata_maintenance_response(
+        &store,
+        &backend,
+        bucket,
+        &namespace,
+        "events",
+        TableMetadataMaintenanceRequest {
+            retain_recent_metadata_files: 0,
+            delete: true,
+            snapshot_expiration: None,
+            commit_snapshot_expiration: false,
+            compaction: None,
+            commit_compaction: false,
+        },
+    )
+    .await
+    .expect("metadata cleanup after parent snapshot expiration should succeed");
+    assert_eq!(cleanup.job.status, crate::table_catalog::TableMetadataMaintenanceJobStatus::Successful);
+    assert!(!cleanup.deletable_metadata_locations.is_empty());
+
+    let snap_10_key = test_snapshot_object_key(bucket, &snap_10);
+    let snap_11_key = test_snapshot_object_key(bucket, &snap_11);
+    let manifest_10_key = test_snapshot_object_key(bucket, &manifest_10);
+    let data_file_key = test_snapshot_object_key(bucket, &data_file);
+    assert_eq!(cleanup.deletable_object_locations, vec![snap_10_key.clone()]);
+    assert!(
+        !backend.object_exists(bucket, &snap_10_key).await.expect("snap-10 lookup"),
+        "expired parent snapshot's manifest-list should be reclaimed once unreferenced"
+    );
+    for retained_key in [&snap_11_key, &manifest_10_key, &data_file_key] {
+        assert!(
+            backend.object_exists(bucket, retained_key).await.expect("retained lookup"),
+            "shared object referenced by surviving no-op overwrite snapshot must remain retained: {retained_key}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -12972,6 +13560,2055 @@ async fn row_level_conflict_rejects_manifest_outside_table_warehouse() {
     assert_eq!(unchanged.metadata_location, committed.metadata_location);
     assert_eq!(unchanged.version_token, committed.version_token);
     assert_eq!(unchanged.generation, committed.generation);
+}
+
+#[tokio::test]
+async fn issue_9632_noop_delete_commits_succeed_and_preserve_live_files() {
+    use crate::table_catalog::test_support::manifest_list_avro_entries_with_min_sequences;
+
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
+
+    // 1. Empty table (parent = None) 0-change "delete".
+    let empty_created = create_standard_events_table(&store, &backend, &namespace).await;
+    let empty_location = empty_created.metadata["location"]
+        .as_str()
+        .expect("empty table location should exist");
+    let empty_list = format!("{empty_location}/metadata/snap-empty-10.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &empty_list),
+            test_manifest_list_avro_bytes(&[], 1, 10),
+        )
+        .await;
+    let empty_delete: RestCommitTableRequest = serde_json::from_value(serde_json::json!({
+        "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null}],
+        "updates": [
+            {
+                "action": "add-snapshot",
+                "snapshot": {
+                    "snapshot-id": 10,
+                    "sequence-number": 1,
+                    "timestamp-ms": 1000,
+                    "manifest-list": empty_list,
+                    "summary": {"operation": "delete"}
+                }
+            },
+            {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 10, "type": "branch"}
+        ]
+    }))
+    .expect("empty delete request should parse");
+    let empty_committed = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        empty_delete,
+    )
+    .await
+    .expect("0-change delete on an empty table should succeed");
+    assert_eq!(empty_committed.metadata["current-snapshot-id"], 10);
+    assert_eq!(empty_committed.metadata["last-sequence-number"], 1);
+    let entry = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+    let empty_live = load_snapshot_live_files(&backend, "warehouse", &entry, &empty_committed.metadata, Some(10))
+        .await
+        .unwrap();
+    assert_eq!(empty_live.live_file_count(), 0);
+
+    // 2. Populated table (data + MoR delete) 0-change "delete": inherited manifests, replay, status=0 rewrite, and post-truncate pure-DELETED manifest drop.
+    let data_file = format!("{empty_location}/data/part-11.parquet");
+    let data_manifest = format!("{empty_location}/metadata/manifest-11.avro");
+    let list_11 = format!("{empty_location}/metadata/snap-11.avro");
+    seed_test_manifest(&backend, "warehouse", &data_manifest, &[(&data_file, 0, 1, 11, 2)]).await;
+    seed_test_manifest_list(&backend, "warehouse", &list_11, &[&data_manifest], 2, 11).await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 10}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 11,
+                        "parent-snapshot-id": 10,
+                        "sequence-number": 2,
+                        "timestamp-ms": 2000,
+                        "manifest-list": list_11,
+                        "summary": {"operation": "append"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 11, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("append after empty delete should succeed");
+
+    let delete_file = format!("{empty_location}/delete/pos-12.parquet");
+    let delete_manifest = format!("{empty_location}/metadata/manifest-12.avro");
+    let delete_bytes = test_manifest_avro_bytes(&[(&delete_file, 1, 1, 12, 3)]);
+    let data_manifest_len = backend
+        .state
+        .lock()
+        .await
+        .objects
+        .get(&("warehouse".to_string(), test_snapshot_object_key("warehouse", &data_manifest)))
+        .unwrap()
+        .data
+        .len();
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &delete_manifest),
+            delete_bytes.clone(),
+        )
+        .await;
+    seed_test_manifest_data_files(&backend, "warehouse", &[(&delete_file, 1, 1, 12, 3)]).await;
+    let list_12 = format!("{empty_location}/metadata/snap-12.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &list_12),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&data_manifest, data_manifest_len, 0, 0, 2, 2, 11),
+                (&delete_manifest, delete_bytes.len(), 0, 1, 3, 3, 12),
+            ]),
+        )
+        .await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 11}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 12,
+                        "parent-snapshot-id": 11,
+                        "sequence-number": 3,
+                        "timestamp-ms": 3000,
+                        "manifest-list": list_12,
+                        "summary": {"operation": "delete"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 12, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("MoR delete commit should succeed");
+
+    // Inherited-manifests 0-change "delete" + idempotent replay.
+    let list_13 = format!("{empty_location}/metadata/snap-13.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &list_13),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&data_manifest, data_manifest_len, 0, 0, 2, 2, 11),
+                (&delete_manifest, delete_bytes.len(), 0, 1, 3, 3, 12),
+            ]),
+        )
+        .await;
+    let noop_inherited_json = serde_json::json!({
+        "commit-id": "96320000-0000-4000-8000-000000000013",
+        "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 12}],
+        "updates": [
+            {
+                "action": "add-snapshot",
+                "snapshot": {
+                    "snapshot-id": 13,
+                    "parent-snapshot-id": 12,
+                    "sequence-number": 4,
+                    "timestamp-ms": 4000,
+                    "manifest-list": list_13,
+                    "summary": {"operation": "delete"}
+                }
+            },
+            {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 13, "type": "branch"}
+        ]
+    });
+    let noop_inherited = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(noop_inherited_json.clone()).unwrap(),
+    )
+    .await
+    .expect("0-change delete inheriting parent manifests should succeed");
+    assert_eq!(noop_inherited.metadata["current-snapshot-id"], 13);
+    assert_eq!(noop_inherited.metadata["last-sequence-number"], 4);
+    let after_13 = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+    let replay_13 = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(noop_inherited_json).unwrap(),
+    )
+    .await
+    .expect("0-change delete commit should replay idempotently");
+    assert_eq!(replay_13.metadata, noop_inherited.metadata);
+    assert_eq!(
+        store
+            .load_table("warehouse", "analytics", "events")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation,
+        after_13.generation
+    );
+
+    // Rewritten status=0 (EXISTING) manifests 0-change "delete".
+    let rewritten_data = format!("{empty_location}/metadata/manifest-14-data.avro");
+    let rewritten_delete = format!("{empty_location}/metadata/manifest-14-del.avro");
+    let rewritten_data_bytes = test_manifest_avro_bytes(&[(&data_file, 0, 0, 11, 2)]);
+    let rewritten_delete_bytes = test_manifest_avro_bytes(&[(&delete_file, 1, 0, 12, 3)]);
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &rewritten_data),
+            rewritten_data_bytes.clone(),
+        )
+        .await;
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &rewritten_delete),
+            rewritten_delete_bytes.clone(),
+        )
+        .await;
+    let list_14 = format!("{empty_location}/metadata/snap-14.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &list_14),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&rewritten_data, rewritten_data_bytes.len(), 0, 0, 5, 2, 14),
+                (&rewritten_delete, rewritten_delete_bytes.len(), 0, 1, 5, 3, 14),
+            ]),
+        )
+        .await;
+    let noop_rewritten = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 13}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 14,
+                        "parent-snapshot-id": 13,
+                        "sequence-number": 5,
+                        "timestamp-ms": 5000,
+                        "manifest-list": list_14,
+                        "summary": {"operation": "delete"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 14, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("0-change delete rewriting live entries as status=0 should succeed");
+    assert_eq!(noop_rewritten.metadata["current-snapshot-id"], 14);
+    let entry_14 = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+    let live_14 = load_snapshot_live_files(&backend, "warehouse", &entry_14, &noop_rewritten.metadata, Some(14))
+        .await
+        .unwrap();
+    assert_eq!(live_14.data_files.len(), 1);
+    assert_eq!(live_14.delete_files.len(), 1);
+
+    // Truncate all live files via status=2 in S15, then drop pure-DELETED manifests in S16 0-change "delete".
+    let trunc_data = format!("{empty_location}/metadata/manifest-15-data.avro");
+    let trunc_delete = format!("{empty_location}/metadata/manifest-15-del.avro");
+    let trunc_data_bytes = test_manifest_avro_bytes(&[(&data_file, 0, 2, 15, 2)]);
+    let trunc_delete_bytes = test_manifest_avro_bytes(&[(&delete_file, 1, 2, 15, 3)]);
+    backend
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &trunc_data), trunc_data_bytes.clone())
+        .await;
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &trunc_delete),
+            trunc_delete_bytes.clone(),
+        )
+        .await;
+    let list_15 = format!("{empty_location}/metadata/snap-15.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &list_15),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&trunc_data, trunc_data_bytes.len(), 0, 0, 6, 2, 15),
+                (&trunc_delete, trunc_delete_bytes.len(), 0, 1, 6, 3, 15),
+            ]),
+        )
+        .await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 14}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 15,
+                        "parent-snapshot-id": 14,
+                        "sequence-number": 6,
+                        "timestamp-ms": 6000,
+                        "manifest-list": list_15,
+                        "summary": {"operation": "delete"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 15, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("truncate-all delete should succeed");
+
+    let list_16 = format!("{empty_location}/metadata/snap-16.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &list_16),
+            test_manifest_list_avro_bytes(&[], 7, 16),
+        )
+        .await;
+    let post_truncate = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 15}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 16,
+                        "parent-snapshot-id": 15,
+                        "sequence-number": 7,
+                        "timestamp-ms": 7000,
+                        "manifest-list": list_16,
+                        "summary": {"operation": "delete"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 16, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("0-change delete dropping pure-DELETED manifests after truncate should succeed");
+    assert_eq!(post_truncate.metadata["current-snapshot-id"], 16);
+    assert_eq!(post_truncate.metadata["last-sequence-number"], 7);
+}
+
+#[tokio::test]
+async fn publishing_new_snapshot_histories_preserves_existing_branch_heads() {
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
+    let created = create_standard_events_table(&store, &backend, &namespace).await;
+    let location = created.metadata["location"].as_str().unwrap();
+    let data_file = format!("{location}/data/older-partition.parquet");
+    let list = format!("{location}/metadata/snap-10.avro");
+    seed_test_snapshot_manifest(&backend, "warehouse", &list, 10, 1, &[(&data_file, 0, 1, 10, 1)]).await;
+    let empty_list = format!("{location}/metadata/snap-11.avro");
+    seed_test_manifest_list(&backend, "warehouse", &empty_list, &[], 2, 11).await;
+
+    let commit = async |updates: Vec<serde_json::Value>| {
+        let request = serde_json::from_value(serde_json::json!({ "updates": updates })).unwrap();
+        commit_table_response(
+            &store,
+            &trusted_table_commit_backend(&backend),
+            "warehouse",
+            &namespace,
+            "events",
+            request,
+        )
+        .await
+    };
+    let publish = |branch: &str, id: i64| serde_json::json!({"action": "set-snapshot-ref", "ref-name": branch, "type": "branch", "snapshot-id": id});
+    let tag = |name: &str, id: i64| serde_json::json!({"action": "set-snapshot-ref", "ref-name": name, "type": "tag", "snapshot-id": id});
+    let append = serde_json::json!({"action": "add-snapshot", "snapshot": {
+        "snapshot-id": 10, "sequence-number": 1, "timestamp-ms": 1000,
+        "manifest-list": list, "summary": {"operation": "append"}
+    }});
+    let populated = commit(vec![append, publish("main", 10), publish("audit", 10), tag("release", 10)])
+        .await
+        .unwrap();
+    let root = |operation: &str| {
+        serde_json::json!({"action": "add-snapshot", "snapshot": {
+            "snapshot-id": 11, "sequence-number": 2, "timestamp-ms": 2000,
+            "manifest-list": empty_list, "summary": {"operation": operation}
+        }})
+    };
+    let child_list = format!("{location}/metadata/snap-12.avro");
+    seed_test_manifest_list(&backend, "warehouse", &child_list, &[], 3, 12).await;
+    let child = serde_json::json!({"action": "add-snapshot", "snapshot": {
+        "snapshot-id": 12, "parent-snapshot-id": 11, "sequence-number": 3, "timestamp-ms": 3000,
+        "manifest-list": child_list, "summary": {"operation": "append"}
+    }});
+    let third_list = format!("{location}/metadata/snap-13.avro");
+    seed_test_manifest_list(&backend, "warehouse", &third_list, &[], 4, 13).await;
+    let third_root = serde_json::json!({"action": "add-snapshot", "snapshot": {
+        "snapshot-id": 13, "sequence-number": 4, "timestamp-ms": 4000,
+        "manifest-list": third_list, "summary": {"operation": "delete"}
+    }});
+    let mut grandchild = third_root.clone();
+    grandchild["snapshot"]["parent-snapshot-id"] = serde_json::json!(12);
+    let reject = async |updates| {
+        let error = commit(updates).await.unwrap_err();
+        assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(error.message(), Some("cannot publish a new snapshot history over an existing branch"));
+    };
+    for branch in ["main", "audit"] {
+        for operation in ["append", "overwrite", "replace", "delete"] {
+            reject(vec![root(operation), publish(branch, 11)]).await;
+            reject(vec![root(operation), child.clone(), publish(branch, 12)]).await;
+        }
+    }
+    reject(vec![root("delete"), publish("release", 11)]).await;
+    reject(vec![root("overwrite"), tag("audit", 11)]).await;
+    reject(vec![
+        root("overwrite"),
+        publish("new-branch", 11),
+        child.clone(),
+        grandchild,
+        publish("audit", 13),
+    ])
+    .await;
+    reject(vec![
+        root("append"),
+        publish("new-branch", 11),
+        third_root.clone(),
+        publish("new-branch", 13),
+    ])
+    .await;
+    reject(vec![
+        serde_json::json!({"action": "remove-snapshots", "snapshot-ids": [10]}),
+        root("append"),
+        publish("main", 11),
+    ])
+    .await;
+    let assert_preserved = async |expected: &RestCommitTableResponse| {
+        let entry = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+        assert_eq!(entry.version_token, expected.version_token);
+        assert_eq!(
+            table_metadata_location_for_client("warehouse", &entry.metadata_location),
+            expected.metadata_location
+        );
+        let persisted = read_persisted_table_metadata_for_entry(&backend, &entry, &entry.metadata_location, true)
+            .await
+            .unwrap();
+        assert_eq!(persisted["current-snapshot-id"], 10);
+        let audit = crate::table_catalog::table_snapshot_ref_id(&persisted, "audit");
+        assert_eq!(audit, Some(10));
+        let live = load_snapshot_live_files(&backend, "warehouse", &entry, &persisted, audit)
+            .await
+            .unwrap();
+        assert!(live.data_files.contains_key(&data_file));
+    };
+    assert_preserved(&populated).await;
+
+    let branched = commit(vec![
+        root("overwrite"),
+        tag("release-next", 11),
+        publish("new-branch", 11),
+        child,
+        publish("new-branch", 12),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(branched.metadata["refs"]["new-branch"]["snapshot-id"], 12);
+    assert_eq!(branched.metadata["current-snapshot-id"], 10);
+
+    let staged = commit(vec![third_root]).await.unwrap();
+    assert_eq!(staged.metadata["current-snapshot-id"], 10);
+    reject(vec![publish("audit", 13)]).await;
+    reject(vec![publish("main", 12)]).await;
+    let stage_child = |parent: i64, manifest_list: &str| {
+        serde_json::json!({"action": "add-snapshot", "snapshot": {
+            "snapshot-id": 14, "parent-snapshot-id": parent, "sequence-number": 5, "timestamp-ms": 5000,
+            "manifest-list": manifest_list, "summary": {"operation": "delete"}
+        }})
+    };
+    reject(vec![stage_child(13, &third_list), publish("audit", 14)]).await;
+    assert_preserved(&staged).await;
+
+    commit(vec![stage_child(10, &list)]).await.unwrap();
+    let published = commit(vec![publish("audit", 14)]).await.unwrap();
+    assert_eq!(published.metadata["refs"]["audit"]["snapshot-id"], 14);
+    let restored = commit(vec![publish("audit", 10), tag("release", 13)]).await.unwrap();
+    assert_eq!(restored.metadata["refs"]["release"]["snapshot-id"], 13);
+    assert_preserved(&restored).await;
+
+    let reset = serde_json::json!({"action": "remove-snapshot-ref", "ref-name": "audit"});
+    let replaced = commit(vec![reset, publish("audit", 13)]).await.unwrap();
+    assert_eq!(replaced.metadata["refs"]["audit"]["snapshot-id"], 13);
+    assert_eq!(replaced.metadata["current-snapshot-id"], 10);
+}
+
+#[tokio::test]
+async fn row_level_delete_mutations_and_stale_delete_conflict() {
+    use crate::table_catalog::test_support::manifest_list_avro_entries_with_min_sequences;
+
+    let store = TestTableCatalogStore::default();
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
+    let created = create_standard_events_table(&store, &backend, &namespace).await;
+    let location = created.metadata["location"].as_str().expect("table location should exist");
+
+    // Empty-table MoR equality delete (parent = None, content = 2, status = 1).
+    let eq_delete = format!("{location}/delete/eq-10.parquet");
+    let eq_manifest = format!("{location}/metadata/manifest-10.avro");
+    let eq_bytes = test_manifest_avro_bytes(&[(&eq_delete, 2, 1, 10, 1)]);
+    backend
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &eq_manifest), eq_bytes.clone())
+        .await;
+    seed_test_manifest_data_files(&backend, "warehouse", &[(&eq_delete, 2, 1, 10, 1)]).await;
+    let list_10 = format!("{location}/metadata/snap-10.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &list_10),
+            manifest_list_avro_entries_with_min_sequences(&[(&eq_manifest, eq_bytes.len(), 0, 1, 1, 1, 10)]),
+        )
+        .await;
+    let commit_10 = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 10,
+                        "sequence-number": 1,
+                        "timestamp-ms": 1000,
+                        "manifest-list": list_10,
+                        "summary": {"operation": "delete"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 10, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("empty-table equality delete should commit");
+    assert_eq!(commit_10.metadata["current-snapshot-id"], 10);
+
+    // Append D1 + D2 while inheriting eq_delete.
+    let d1 = format!("{location}/data/part-11-a.parquet");
+    let d2 = format!("{location}/data/part-11-b.parquet");
+    let data_manifest_11 = format!("{location}/metadata/manifest-11.avro");
+    let data_11_bytes = test_manifest_avro_bytes(&[(&d1, 0, 1, 11, 2), (&d2, 0, 1, 11, 2)]);
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &data_manifest_11),
+            data_11_bytes.clone(),
+        )
+        .await;
+    seed_test_manifest_data_files(&backend, "warehouse", &[(&d1, 0, 1, 11, 2), (&d2, 0, 1, 11, 2)]).await;
+    let list_11 = format!("{location}/metadata/snap-11.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &list_11),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&data_manifest_11, data_11_bytes.len(), 0, 0, 2, 2, 11),
+                (&eq_manifest, eq_bytes.len(), 0, 1, 1, 1, 10),
+            ]),
+        )
+        .await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 10}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 11,
+                        "parent-snapshot-id": 10,
+                        "sequence-number": 2,
+                        "timestamp-ms": 2000,
+                        "manifest-list": list_11,
+                        "summary": {"operation": "append"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 11, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("append preserving equality delete should commit");
+
+    // Metadata status=2 data delete of D1 while keeping D2 (status=0) and inheriting eq_delete.
+    let data_manifest_12 = format!("{location}/metadata/manifest-12.avro");
+    let data_12_bytes = test_manifest_avro_bytes(&[(&d1, 0, 2, 12, 2), (&d2, 0, 0, 11, 2)]);
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &data_manifest_12),
+            data_12_bytes.clone(),
+        )
+        .await;
+    let list_12 = format!("{location}/metadata/snap-12.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &list_12),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&data_manifest_12, data_12_bytes.len(), 0, 0, 3, 2, 12),
+                (&eq_manifest, eq_bytes.len(), 0, 1, 1, 1, 10),
+            ]),
+        )
+        .await;
+    let commit_12 = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 11}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 12,
+                        "parent-snapshot-id": 11,
+                        "sequence-number": 3,
+                        "timestamp-ms": 3000,
+                        "manifest-list": list_12,
+                        "summary": {"operation": "delete"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 12, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("metadata status=2 data delete should commit");
+    let entry_12 = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+    let live_12 = load_snapshot_live_files(&backend, "warehouse", &entry_12, &commit_12.metadata, Some(12))
+        .await
+        .unwrap();
+    assert!(!live_12.data_files.contains_key(&d1));
+    assert!(live_12.data_files.contains_key(&d2));
+    assert!(live_12.delete_files.contains_key(&eq_delete));
+
+    // MoR status=1 position delete on populated table while inheriting D2 and eq_delete.
+    let pos_delete = format!("{location}/delete/pos-13.parquet");
+    let pos_manifest = format!("{location}/metadata/manifest-13-pos.avro");
+    let pos_bytes = test_manifest_avro_bytes(&[(&pos_delete, 1, 1, 13, 4)]);
+    backend
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &pos_manifest), pos_bytes.clone())
+        .await;
+    seed_test_manifest_data_files(&backend, "warehouse", &[(&pos_delete, 1, 1, 13, 4)]).await;
+    let list_13_pos = format!("{location}/metadata/snap-13-pos.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &list_13_pos),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&data_manifest_12, data_12_bytes.len(), 0, 0, 3, 2, 12),
+                (&eq_manifest, eq_bytes.len(), 0, 1, 1, 1, 10),
+                (&pos_manifest, pos_bytes.len(), 0, 1, 4, 4, 13),
+            ]),
+        )
+        .await;
+    let commit_13 = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 12}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 13,
+                        "parent-snapshot-id": 12,
+                        "sequence-number": 4,
+                        "timestamp-ms": 4000,
+                        "manifest-list": list_13_pos,
+                        "summary": {"operation": "delete"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 13, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("MoR position delete should commit");
+    let entry_13 = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+    let live_13 = load_snapshot_live_files(&backend, "warehouse", &entry_13, &commit_13.metadata, Some(13))
+        .await
+        .unwrap();
+    assert_eq!(live_13.delete_files.len(), 2);
+
+    // Stale status=2 delete of already-deleted D1 must fail with 409 Conflict.
+    let stale_manifest = format!("{location}/metadata/manifest-14-stale.avro");
+    let stale_bytes = test_manifest_avro_bytes(&[(&d1, 0, 2, 14, 2), (&d2, 0, 0, 11, 2)]);
+    backend
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &stale_manifest), stale_bytes.clone())
+        .await;
+    let list_14 = format!("{location}/metadata/snap-14.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &list_14),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&stale_manifest, stale_bytes.len(), 0, 0, 5, 2, 14),
+                (&eq_manifest, eq_bytes.len(), 0, 1, 1, 1, 10),
+                (&pos_manifest, pos_bytes.len(), 0, 1, 4, 4, 13),
+            ]),
+        )
+        .await;
+    let error = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 13}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 14,
+                        "parent-snapshot-id": 13,
+                        "sequence-number": 5,
+                        "timestamp-ms": 5000,
+                        "manifest-list": list_14,
+                        "summary": {"operation": "delete"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 14, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect_err("deleting a non-live file on delete must fail with 409");
+    assert_eq!(error.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_COMMIT_FAILED.into()));
+    assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+    assert_eq!(
+        error.message(),
+        Some("commit requirement failed: deleted file is not in the parent snapshot")
+    );
+    let unchanged = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+    assert_eq!(unchanged.metadata_location, entry_13.metadata_location);
+    assert_eq!(unchanged.generation, entry_13.generation);
+}
+
+#[tokio::test]
+async fn noop_and_root_overwrite_replace_wap_and_v1_empty_manifests_commits() {
+    use crate::table_catalog::test_support::manifest_list_avro_entries_with_min_sequences;
+
+    // 1. Empty-table (parent = None) 0-change "overwrite" and 0-change "replace".
+    for operation in ["overwrite", "replace"] {
+        let store = TestTableCatalogStore::default();
+        let backend = TestTableCatalogObjectBackend::content_addressed();
+        let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
+        let created = create_standard_events_table(&store, &backend, &namespace).await;
+        let location = created.metadata["location"].as_str().unwrap();
+        let list = format!("{location}/metadata/snap-10.avro");
+        backend
+            .put_bytes(
+                "warehouse",
+                &test_snapshot_object_key("warehouse", &list),
+                test_manifest_list_avro_bytes(&[], 1, 10),
+            )
+            .await;
+        let committed = commit_table_response(
+            &store,
+            &trusted_table_commit_backend(&backend),
+            "warehouse",
+            &namespace,
+            "events",
+            serde_json::from_value(serde_json::json!({
+                "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null}],
+                "updates": [
+                    {
+                        "action": "add-snapshot",
+                        "snapshot": {
+                            "snapshot-id": 10,
+                            "sequence-number": 1,
+                            "timestamp-ms": 1000,
+                            "manifest-list": list,
+                            "summary": {"operation": operation}
+                        }
+                    },
+                    {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 10, "type": "branch"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("empty-table 0-change {operation} should succeed: {err}"));
+        assert_eq!(committed.metadata["current-snapshot-id"], 10);
+    }
+
+    // 2. Empty-table mutating "overwrite", populated 0-change "overwrite", WAP stageOnly(), and atomic REPLACE TABLE.
+    let store = TestTableCatalogStore::default();
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
+    let created = create_standard_events_table(&store, &backend, &namespace).await;
+    let location = created.metadata["location"].as_str().unwrap();
+
+    let d1 = format!("{location}/data/part-10.parquet");
+    let manifest_10 = format!("{location}/metadata/manifest-10.avro");
+    let list_10 = format!("{location}/metadata/snap-10.avro");
+    seed_test_manifest(&backend, "warehouse", &manifest_10, &[(&d1, 0, 1, 10, 1)]).await;
+    seed_test_manifest_list(&backend, "warehouse", &list_10, &[&manifest_10], 1, 10).await;
+    let root_overwrite = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 10,
+                        "sequence-number": 1,
+                        "timestamp-ms": 1000,
+                        "manifest-list": list_10,
+                        "summary": {"operation": "overwrite"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 10, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("empty-table mutating overwrite should succeed");
+    assert_eq!(root_overwrite.metadata["current-snapshot-id"], 10);
+
+    // Populated 0-change "overwrite" (inherited manifest S11 + status=0 rewritten manifest S12).
+    let list_11 = format!("{location}/metadata/snap-11.avro");
+    seed_test_manifest_list(&backend, "warehouse", &list_11, &[&manifest_10], 1, 10).await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 10}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 11,
+                        "parent-snapshot-id": 10,
+                        "sequence-number": 2,
+                        "timestamp-ms": 2000,
+                        "manifest-list": list_11,
+                        "summary": {"operation": "overwrite"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 11, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("populated 0-change overwrite inheriting manifest should succeed");
+
+    let manifest_12 = format!("{location}/metadata/manifest-12.avro");
+    let bytes_12 = test_manifest_avro_bytes(&[(&d1, 0, 0, 10, 1)]);
+    backend
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &manifest_12), bytes_12.clone())
+        .await;
+    let list_12 = format!("{location}/metadata/snap-12.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &list_12),
+            manifest_list_avro_entries_with_min_sequences(&[(&manifest_12, bytes_12.len(), 0, 0, 3, 1, 12)]),
+        )
+        .await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 11}],
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 12,
+                        "parent-snapshot-id": 11,
+                        "sequence-number": 3,
+                        "timestamp-ms": 3000,
+                        "manifest-list": list_12,
+                        "summary": {"operation": "overwrite"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 12, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("populated 0-change overwrite with status=0 manifest should succeed");
+
+    // Staging a parentless snapshot leaves the current branch head in place.
+    let staged_file = format!("{location}/data/staged-13.parquet");
+    let list_13 = format!("{location}/metadata/snap-13.avro");
+    seed_test_snapshot_manifest(&backend, "warehouse", &list_13, 13, 4, &[(&staged_file, 0, 1, 13, 4)]).await;
+    let wap_commit = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [{
+                "action": "add-snapshot",
+                "snapshot": {
+                    "snapshot-id": 13,
+                    "sequence-number": 4,
+                    "timestamp-ms": 4000,
+                    "manifest-list": list_13,
+                    "summary": {"operation": "overwrite"}
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("staging a root snapshot should preserve main");
+    assert_eq!(wap_commit.metadata["current-snapshot-id"], 12);
+    assert_eq!(wap_commit.metadata["refs"]["main"]["snapshot-id"], 12);
+
+    // Atomic REPLACE TABLE: stale assert-ref-snapshot-id fails with 409; matching requirement succeeds with 200.
+    let replacement_file = format!("{location}/data/replacement-14.parquet");
+    let list_14 = format!("{location}/metadata/snap-14.avro");
+    seed_test_snapshot_manifest(&backend, "warehouse", &list_14, 14, 5, &[(&replacement_file, 0, 1, 14, 5)]).await;
+    let before_replace = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+    for stale_ref in [serde_json::Value::Null, serde_json::Value::from(10)] {
+        let error = commit_table_response(
+            &store,
+            &trusted_table_commit_backend(&backend),
+            "warehouse",
+            &namespace,
+            "events",
+            serde_json::from_value(serde_json::json!({
+                "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": stale_ref}],
+                "updates": [
+                    {"action": "remove-snapshot-ref", "ref-name": "main"},
+                    {
+                        "action": "add-snapshot",
+                        "snapshot": {
+                            "snapshot-id": 14,
+                            "sequence-number": 5,
+                            "timestamp-ms": 5000,
+                            "manifest-list": list_14,
+                            "summary": {"operation": "overwrite"}
+                        }
+                    },
+                    {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 14, "type": "branch"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect_err("stale assert-ref-snapshot-id on REPLACE TABLE must conflict");
+        assert_eq!(error.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_COMMIT_FAILED.into()));
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+    }
+    let unchanged = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+    assert_eq!(unchanged.metadata_location, before_replace.metadata_location);
+
+    let replaced = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 12}],
+            "updates": [
+                {"action": "remove-snapshot-ref", "ref-name": "main"},
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 14,
+                        "sequence-number": 5,
+                        "timestamp-ms": 5000,
+                        "manifest-list": list_14,
+                        "summary": {"operation": "overwrite"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 14, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("atomic REPLACE TABLE with matching assert-ref-snapshot-id should succeed");
+    assert_eq!(replaced.metadata["current-snapshot-id"], 14);
+    assert_eq!(replaced.metadata["refs"]["main"]["snapshot-id"], 14);
+    let after_replace = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+    let replaced_live = load_snapshot_live_files(&backend, "warehouse", &after_replace, &replaced.metadata, Some(14))
+        .await
+        .unwrap();
+    assert_eq!(replaced_live.live_file_count(), 1);
+    assert!(replaced_live.data_files.contains_key(&replacement_file));
+
+    // 3. Iceberg v1 empty inline "manifests": [].
+    create_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        serde_json::from_value(serde_json::json!({
+            "name": "legacy_v1",
+            "properties": {"format-version": "1"},
+            "schema": {"type": "struct", "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]}
+        }))
+        .unwrap(),
+        true,
+    )
+    .await
+    .expect("v1 table should create");
+    let v1_commit = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "legacy_v1",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {
+                    "action": "add-snapshot",
+                    "snapshot": {
+                        "snapshot-id": 10,
+                        "timestamp-ms": 1000,
+                        "manifests": [],
+                        "summary": {"operation": "delete"}
+                    }
+                },
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 10, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("Iceberg v1 empty inline manifests array should commit");
+    assert_eq!(v1_commit.metadata["current-snapshot-id"], 10);
+}
+
+#[tokio::test]
+async fn merge_append_prunes_obsolete_delete_files_and_rejects_active_delete_pruning() {
+    use crate::table_catalog::test_support::manifest_list_avro_entries_with_min_sequences;
+
+    let store = TestTableCatalogStore::default();
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
+    let created = create_standard_events_table(&store, &backend, &namespace).await;
+    let location = created.metadata["location"].as_str().unwrap();
+
+    // S10 (seq=1): append D1 (seq=1).
+    let d1 = format!("{location}/data/d1.parquet");
+    let m10 = format!("{location}/metadata/m10.avro");
+    let l10 = format!("{location}/metadata/snap-10.avro");
+    seed_test_manifest(&backend, "warehouse", &m10, &[(&d1, 0, 1, 10, 1)]).await;
+    seed_test_manifest_list(&backend, "warehouse", &l10, &[&m10], 1, 10).await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {"action": "add-snapshot", "snapshot": {
+                    "snapshot-id": 10, "sequence-number": 1, "timestamp-ms": 1000,
+                    "manifest-list": l10, "summary": {"operation": "append"}
+                }},
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 10, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let m10_len = backend
+        .state
+        .lock()
+        .await
+        .objects
+        .get(&("warehouse".to_string(), test_snapshot_object_key("warehouse", &m10)))
+        .unwrap()
+        .data
+        .len();
+
+    // S11 (seq=2): MoR delete adding Del1 (seq=2), inheriting D1.
+    let del1 = format!("{location}/delete/del1.parquet");
+    let m11_del = format!("{location}/metadata/m11-del.avro");
+    let m11_del_bytes = test_manifest_avro_bytes(&[(&del1, 1, 1, 11, 2)]);
+    backend
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &m11_del), m11_del_bytes.clone())
+        .await;
+    seed_test_manifest_data_files(&backend, "warehouse", &[(&del1, 1, 1, 11, 2)]).await;
+    let l11 = format!("{location}/metadata/snap-11.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &l11),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&m10, m10_len, 0, 0, 1, 1, 10),
+                (&m11_del, m11_del_bytes.len(), 0, 1, 2, 2, 11),
+            ]),
+        )
+        .await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {"action": "add-snapshot", "snapshot": {
+                    "snapshot-id": 11, "parent-snapshot-id": 10, "sequence-number": 2, "timestamp-ms": 2000,
+                    "manifest-list": l11, "summary": {"operation": "delete"}
+                }},
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 11, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // S12 (seq=3): delete D1 via status=2 while inheriting Del1 (seq=2).
+    let m12_data = format!("{location}/metadata/m12-data.avro");
+    let m12_data_bytes = test_manifest_avro_bytes(&[(&d1, 0, 2, 12, 1)]);
+    backend
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &m12_data), m12_data_bytes.clone())
+        .await;
+    let l12 = format!("{location}/metadata/snap-12.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &l12),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&m12_data, m12_data_bytes.len(), 0, 0, 3, 1, 12),
+                (&m11_del, m11_del_bytes.len(), 0, 1, 2, 2, 11),
+            ]),
+        )
+        .await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {"action": "add-snapshot", "snapshot": {
+                    "snapshot-id": 12, "parent-snapshot-id": 11, "sequence-number": 3, "timestamp-ms": 3000,
+                    "manifest-list": l12, "summary": {"operation": "delete"}
+                }},
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 12, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // S13 (seq=4): append D2 (seq=4), dropping pure-DELETED m12_data and inheriting Del1 (seq=2).
+    let d2 = format!("{location}/data/d2.parquet");
+    let m13_data = format!("{location}/metadata/m13-data.avro");
+    let m13_data_bytes = test_manifest_avro_bytes(&[(&d2, 0, 1, 13, 4)]);
+    backend
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &m13_data), m13_data_bytes.clone())
+        .await;
+    seed_test_manifest_data_files(&backend, "warehouse", &[(&d2, 0, 1, 13, 4)]).await;
+    let l13 = format!("{location}/metadata/snap-13.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &l13),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&m13_data, m13_data_bytes.len(), 0, 0, 4, 4, 13),
+                (&m11_del, m11_del_bytes.len(), 0, 1, 2, 2, 11),
+            ]),
+        )
+        .await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {"action": "add-snapshot", "snapshot": {
+                    "snapshot-id": 13, "parent-snapshot-id": 12, "sequence-number": 4, "timestamp-ms": 4000,
+                    "manifest-list": l13, "summary": {"operation": "append"}
+                }},
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 13, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("append dropping pure-DELETED parent manifest should commit");
+
+    // S14 (seq=5): add active delete file Del2 (seq=5 >= min_data_seq=4).
+    let del2 = format!("{location}/delete/del2.parquet");
+    let m14_del = format!("{location}/metadata/m14-del.avro");
+    let m14_del_bytes = test_manifest_avro_bytes(&[(&del2, 1, 1, 14, 5)]);
+    backend
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &m14_del), m14_del_bytes.clone())
+        .await;
+    seed_test_manifest_data_files(&backend, "warehouse", &[(&del2, 1, 1, 14, 5)]).await;
+    let l14 = format!("{location}/metadata/snap-14.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &l14),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&m13_data, m13_data_bytes.len(), 0, 0, 4, 4, 13),
+                (&m11_del, m11_del_bytes.len(), 0, 1, 2, 2, 11),
+                (&m14_del, m14_del_bytes.len(), 0, 1, 5, 5, 14),
+            ]),
+        )
+        .await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {"action": "add-snapshot", "snapshot": {
+                    "snapshot-id": 14, "parent-snapshot-id": 13, "sequence-number": 5, "timestamp-ms": 5000,
+                    "manifest-list": l14, "summary": {"operation": "delete"}
+                }},
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 14, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let before_15 = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+
+    // Negative: pruning active Del2 (seq=5 >= min_data_seq=4) must fail with 400.
+    let d3 = format!("{location}/data/d3.parquet");
+    let m15_new_data = format!("{location}/metadata/m15-data.avro");
+    let m15_new_data_bytes = test_manifest_avro_bytes(&[(&d3, 0, 1, 15, 6)]);
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &m15_new_data),
+            m15_new_data_bytes.clone(),
+        )
+        .await;
+    seed_test_manifest_data_files(&backend, "warehouse", &[(&d3, 0, 1, 15, 6)]).await;
+
+    let m15_bad_del = format!("{location}/metadata/m15-bad-del.avro");
+    let m15_bad_del_bytes = test_manifest_avro_bytes(&[(&del1, 1, 0, 11, 2), (&del2, 1, 2, 15, 5)]);
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &m15_bad_del),
+            m15_bad_del_bytes.clone(),
+        )
+        .await;
+    let l15_bad = format!("{location}/metadata/snap-15-bad.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &l15_bad),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&m13_data, m13_data_bytes.len(), 0, 0, 4, 4, 13),
+                (&m15_new_data, m15_new_data_bytes.len(), 0, 0, 6, 6, 15),
+                (&m15_bad_del, m15_bad_del_bytes.len(), 0, 1, 6, 2, 15),
+            ]),
+        )
+        .await;
+    let bad_error = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {"action": "add-snapshot", "snapshot": {
+                    "snapshot-id": 15, "parent-snapshot-id": 14, "sequence-number": 6, "timestamp-ms": 6000,
+                    "manifest-list": l15_bad, "summary": {"operation": "append"}
+                }},
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 15, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect_err("append must reject deleting an active delete file");
+    assert_eq!(bad_error.code(), &S3ErrorCode::InvalidRequest);
+    assert_eq!(bad_error.message(), Some("append snapshot cannot delete active delete files"));
+    assert_eq!(
+        store
+            .load_table("warehouse", "analytics", "events")
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata_location,
+        before_15.metadata_location
+    );
+
+    // Boundary negative: del_seq == min_data_seq (Del_eq at seq=1 when min_data_seq == 1).
+    let store_eq = TestTableCatalogStore::default();
+    let backend_eq = TestTableCatalogObjectBackend::content_addressed();
+    let created_eq = create_standard_events_table(&store_eq, &backend_eq, &namespace).await;
+    let loc_eq = created_eq.metadata["location"].as_str().unwrap();
+    let d_eq = format!("{loc_eq}/data/d-eq.parquet");
+    let del_eq = format!("{loc_eq}/delete/del-eq.parquet");
+    let m_eq_data = format!("{loc_eq}/metadata/m-eq-data.avro");
+    let m_eq_del = format!("{loc_eq}/metadata/m-eq-del.avro");
+    let m_eq_data_bytes = test_manifest_avro_bytes(&[(&d_eq, 0, 1, 10, 1)]);
+    let m_eq_del_bytes = test_manifest_avro_bytes(&[(&del_eq, 1, 1, 10, 1)]);
+    backend_eq
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &m_eq_data), m_eq_data_bytes.clone())
+        .await;
+    backend_eq
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &m_eq_del), m_eq_del_bytes.clone())
+        .await;
+    seed_test_manifest_data_files(&backend_eq, "warehouse", &[(&d_eq, 0, 1, 10, 1), (&del_eq, 1, 1, 10, 1)]).await;
+    let l_eq_10 = format!("{loc_eq}/metadata/snap-10.avro");
+    backend_eq
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &l_eq_10),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&m_eq_data, m_eq_data_bytes.len(), 0, 0, 1, 1, 10),
+                (&m_eq_del, m_eq_del_bytes.len(), 0, 1, 1, 1, 10),
+            ]),
+        )
+        .await;
+    commit_table_response(
+        &store_eq,
+        &trusted_table_commit_backend(&backend_eq),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {"action": "add-snapshot", "snapshot": {
+                    "snapshot-id": 10, "sequence-number": 1, "timestamp-ms": 1000,
+                    "manifest-list": l_eq_10, "summary": {"operation": "overwrite"}
+                }},
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 10, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let m_eq_prune = format!("{loc_eq}/metadata/m-eq-prune.avro");
+    let m_eq_prune_bytes = test_manifest_avro_bytes(&[(&del_eq, 1, 2, 11, 1)]);
+    backend_eq
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &m_eq_prune), m_eq_prune_bytes.clone())
+        .await;
+    let l_eq_11 = format!("{loc_eq}/metadata/snap-11.avro");
+    backend_eq
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &l_eq_11),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&m_eq_data, m_eq_data_bytes.len(), 0, 0, 1, 1, 10),
+                (&m_eq_prune, m_eq_prune_bytes.len(), 0, 1, 2, 1, 11),
+            ]),
+        )
+        .await;
+    let eq_err = commit_table_response(
+        &store_eq,
+        &trusted_table_commit_backend(&backend_eq),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {"action": "add-snapshot", "snapshot": {
+                    "snapshot-id": 11, "parent-snapshot-id": 10, "sequence-number": 2, "timestamp-ms": 2000,
+                    "manifest-list": l_eq_11, "summary": {"operation": "append"}
+                }},
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 11, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect_err("append must reject deleting a delete file with del_seq == min_data_seq");
+    assert_eq!(eq_err.code(), &S3ErrorCode::InvalidRequest);
+    assert_eq!(eq_err.message(), Some("append snapshot cannot delete active delete files"));
+
+    // Positive MergeAppend: pruning obsolete Del1 (seq=2 < min_data_seq=4) while preserving D2 and active Del2 succeeds.
+    let m15_ok_del = format!("{location}/metadata/m15-ok-del.avro");
+    let m15_ok_del_bytes = test_manifest_avro_bytes(&[(&del1, 1, 2, 15, 2), (&del2, 1, 0, 14, 5)]);
+    backend
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &m15_ok_del), m15_ok_del_bytes.clone())
+        .await;
+    let l15_ok = format!("{location}/metadata/snap-15-ok.avro");
+    backend
+        .put_bytes(
+            "warehouse",
+            &test_snapshot_object_key("warehouse", &l15_ok),
+            manifest_list_avro_entries_with_min_sequences(&[
+                (&m13_data, m13_data_bytes.len(), 0, 0, 4, 4, 13),
+                (&m15_new_data, m15_new_data_bytes.len(), 0, 0, 6, 6, 15),
+                (&m15_ok_del, m15_ok_del_bytes.len(), 0, 1, 6, 2, 15),
+            ]),
+        )
+        .await;
+    let ok_commit = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {"action": "add-snapshot", "snapshot": {
+                    "snapshot-id": 15, "parent-snapshot-id": 14, "sequence-number": 6, "timestamp-ms": 6000,
+                    "manifest-list": l15_ok, "summary": {"operation": "append"}
+                }},
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 15, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("MergeAppend pruning obsolete delete file (seq < min_data_seq) should succeed");
+    assert_eq!(ok_commit.metadata["current-snapshot-id"], 15);
+    let after_15 = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+    let live_15 = load_snapshot_live_files(&backend, "warehouse", &after_15, &ok_commit.metadata, Some(15))
+        .await
+        .unwrap();
+    assert_eq!(live_15.data_files.len(), 2);
+    assert_eq!(live_15.delete_files.len(), 1);
+    assert!(live_15.delete_files.contains_key(&del2));
+    assert!(!live_15.delete_files.contains_key(&del1));
+}
+
+#[tokio::test]
+async fn snapshot_commit_rejects_silent_truncation_tampered_existing_and_disguised_operations() {
+    use crate::table_catalog::test_support::manifest_list_avro_entries_with_min_sequences;
+
+    let store = TestTableCatalogStore::default();
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
+    let created = create_standard_events_table(&store, &backend, &namespace).await;
+    let location = created.metadata["location"].as_str().unwrap();
+
+    // Seed parent snapshot 10 with two live data files D1 and D2.
+    let d1 = format!("{location}/data/part-1.parquet");
+    let d2 = format!("{location}/data/part-2.parquet");
+    let d3 = format!("{location}/data/part-3.parquet");
+    let forged = format!("{location}/data/forged.parquet");
+    let del_file = format!("{location}/delete/del-3.parquet");
+    for path in [&d3, &forged, &del_file] {
+        backend
+            .put_bytes("warehouse", &test_snapshot_object_key("warehouse", path), b"data".to_vec())
+            .await;
+    }
+    let m10_a = format!("{location}/metadata/m10-a.avro");
+    let m10_b = format!("{location}/metadata/m10-b.avro");
+    seed_test_manifest(&backend, "warehouse", &m10_a, &[(&d1, 0, 1, 10, 1)]).await;
+    seed_test_manifest(&backend, "warehouse", &m10_b, &[(&d2, 0, 1, 10, 1)]).await;
+    let l10 = format!("{location}/metadata/snap-10.avro");
+    seed_test_manifest_list(&backend, "warehouse", &l10, &[&m10_a, &m10_b], 1, 10).await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {"action": "add-snapshot", "snapshot": {
+                    "snapshot-id": 10, "sequence-number": 1, "timestamp-ms": 1000,
+                    "manifest-list": l10, "summary": {"operation": "append"}
+                }},
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 10, "type": "branch"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let baseline = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+    let m10_a_len = backend
+        .state
+        .lock()
+        .await
+        .objects
+        .get(&("warehouse".to_string(), test_snapshot_object_key("warehouse", &m10_a)))
+        .unwrap()
+        .data
+        .len();
+    let m10_b_len = backend
+        .state
+        .lock()
+        .await
+        .objects
+        .get(&("warehouse".to_string(), test_snapshot_object_key("warehouse", &m10_b)))
+        .unwrap()
+        .data
+        .len();
+
+    let put_manifest = |name: &str, bytes: Vec<u8>| {
+        let path = format!("{location}/metadata/{name}.avro");
+        let len = bytes.len();
+        let backend = backend.clone();
+        async move {
+            backend
+                .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &path), bytes)
+                .await;
+            (path, len)
+        }
+    };
+    let put_list = |name: &str, entries: &[(&str, usize, i32, i32, i64, i64, i64)]| {
+        let path = format!("{location}/metadata/{name}.avro");
+        let bytes = manifest_list_avro_entries_with_min_sequences(entries);
+        let backend = backend.clone();
+        async move {
+            backend
+                .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &path), bytes)
+                .await;
+            path
+        }
+    };
+
+    let empty_list = put_list("snap-empty", &[]).await;
+    let partial_existing_list = put_list("snap-partial-existing", &[(&m10_a, m10_a_len, 0, 0, 1, 1, 10)]).await;
+    let (m_add_d3, m_add_d3_len) = put_manifest("m-add-d3", test_manifest_avro_bytes(&[(&d3, 0, 1, 11, 2)])).await;
+    let (m_add_del, m_add_del_len) = put_manifest("m-add-del", test_manifest_avro_bytes(&[(&del_file, 1, 1, 11, 2)])).await;
+    let partial_append_list = put_list(
+        "snap-partial-append",
+        &[(&m10_a, m10_a_len, 0, 0, 1, 1, 10), (&m_add_d3, m_add_d3_len, 0, 0, 2, 2, 11)],
+    )
+    .await;
+    let add_only_full_list = put_list(
+        "snap-add-only-full",
+        &[
+            (&m10_a, m10_a_len, 0, 0, 1, 1, 10),
+            (&m10_b, m10_b_len, 0, 0, 1, 1, 10),
+            (&m_add_d3, m_add_d3_len, 0, 0, 2, 2, 11),
+        ],
+    )
+    .await;
+    let add_only_root_list = put_list("snap-add-only-root", &[(&m_add_d3, m_add_d3_len, 0, 0, 2, 2, 11)]).await;
+    let add_del_root_list = put_list("snap-add-del-root", &[(&m_add_del, m_add_del_len, 0, 1, 2, 2, 11)]).await;
+    let mixed_root_list = put_list(
+        "snap-mixed-root",
+        &[
+            (&m_add_d3, m_add_d3_len, 0, 0, 2, 2, 11),
+            (&m_add_del, m_add_del_len, 0, 1, 2, 2, 11),
+        ],
+    )
+    .await;
+
+    let (m_forged_existing, m_forged_existing_len) =
+        put_manifest("m-forged-existing", test_manifest_avro_bytes(&[(&forged, 0, 0, 10, 1)])).await;
+    let forged_noop_list = put_list(
+        "snap-forged-noop",
+        &[
+            (&m10_a, m10_a_len, 0, 0, 1, 1, 10),
+            (&m_forged_existing, m_forged_existing_len, 0, 0, 2, 1, 11),
+        ],
+    )
+    .await;
+    let forged_root_list = put_list("snap-forged-root", &[(&m_forged_existing, m_forged_existing_len, 0, 0, 2, 1, 11)]).await;
+    let forged_root_mutating_list = put_list(
+        "snap-forged-root-mut",
+        &[
+            (&m_forged_existing, m_forged_existing_len, 0, 0, 2, 1, 11),
+            (&m_add_d3, m_add_d3_len, 0, 0, 2, 2, 11),
+        ],
+    )
+    .await;
+
+    let tampered_bytes = manifest_rewrite_metadata_bytes(test_manifest_avro_bytes(&[(&d1, 0, 0, 10, 1)]), "record_count");
+    let (m_tampered_d1, m_tampered_d1_len) = put_manifest("m-tampered-d1", tampered_bytes).await;
+    let tampered_noop_list = put_list(
+        "snap-tampered-noop",
+        &[
+            (&m_tampered_d1, m_tampered_d1_len, 0, 0, 2, 1, 11),
+            (&m10_b, m10_b_len, 0, 0, 1, 1, 10),
+        ],
+    )
+    .await;
+    let tampered_append_list = put_list(
+        "snap-tampered-append",
+        &[
+            (&m_tampered_d1, m_tampered_d1_len, 0, 0, 2, 1, 11),
+            (&m10_b, m10_b_len, 0, 0, 1, 1, 10),
+            (&m_add_d3, m_add_d3_len, 0, 0, 2, 2, 11),
+        ],
+    )
+    .await;
+
+    let (m_del_d2, m_del_d2_len) = put_manifest("m-del-d2", test_manifest_avro_bytes(&[(&d2, 0, 2, 11, 1)])).await;
+    let tampered_mutating_delete_list = put_list(
+        "snap-tampered-mut-del",
+        &[
+            (&m_tampered_d1, m_tampered_d1_len, 0, 0, 2, 1, 11),
+            (&m_del_d2, m_del_d2_len, 0, 0, 2, 1, 11),
+        ],
+    )
+    .await;
+    let tampered_mutating_overwrite_list = put_list(
+        "snap-tampered-mut-ow",
+        &[
+            (&m_tampered_d1, m_tampered_d1_len, 0, 0, 2, 1, 11),
+            (&m_add_d3, m_add_d3_len, 0, 0, 2, 2, 11),
+        ],
+    )
+    .await;
+
+    let (m_forged_del_data, m_forged_del_data_len) =
+        put_manifest("m-forged-del-data", test_manifest_avro_bytes(&[(&d1, 0, 2, 11, 1)])).await;
+    let forged_del_data_list =
+        put_list("snap-forged-del-data", &[(&m_forged_del_data, m_forged_del_data_len, 0, 0, 2, 1, 11)]).await;
+    let (m_forged_del_delete, m_forged_del_delete_len) =
+        put_manifest("m-forged-del-delete", test_manifest_avro_bytes(&[(&del_file, 1, 2, 11, 1)])).await;
+    let forged_del_delete_list = put_list(
+        "snap-forged-del-delete",
+        &[(&m_forged_del_delete, m_forged_del_delete_len, 0, 1, 2, 1, 11)],
+    )
+    .await;
+
+    // Content-confusion: deleting live DataFile d1 using PositionDelete content=1 status=2.
+    let (m_wrong_content_del, m_wrong_content_del_len) =
+        put_manifest("m-wrong-content-del", test_manifest_avro_bytes(&[(&d1, 1, 2, 11, 1)])).await;
+    let wrong_content_list = put_list(
+        "snap-wrong-content",
+        &[
+            (&m_wrong_content_del, m_wrong_content_del_len, 0, 1, 2, 1, 11),
+            (&m10_b, m10_b_len, 0, 0, 1, 1, 10),
+        ],
+    )
+    .await;
+
+    let cases = &[
+        (
+            "root-delete-adds-data-and-delete-files",
+            None,
+            "delete",
+            &mixed_root_list,
+            StatusCode::BAD_REQUEST,
+            "delete snapshot cannot add data files",
+        ),
+        (
+            "delete-omits-untouched-data-file",
+            Some(10),
+            "delete",
+            &forged_del_data_list,
+            StatusCode::BAD_REQUEST,
+            "snapshot must retain or explicitly delete each live file in the parent snapshot",
+        ),
+        (
+            "overwrite-omits-untouched-data-file",
+            Some(10),
+            "overwrite",
+            &partial_append_list,
+            StatusCode::BAD_REQUEST,
+            "snapshot must retain or explicitly delete each live file in the parent snapshot",
+        ),
+        (
+            "replace-omits-untouched-data-file",
+            Some(10),
+            "replace",
+            &forged_del_data_list,
+            StatusCode::BAD_REQUEST,
+            "snapshot must retain or explicitly delete each live file in the parent snapshot",
+        ),
+        // Silent truncation via empty or partial manifest-list on populated delete, overwrite, append.
+        (
+            "delete-empty-truncation",
+            Some(10),
+            "delete",
+            &empty_list,
+            StatusCode::BAD_REQUEST,
+            "no-op snapshot must preserve the parent snapshot's live files",
+        ),
+        (
+            "delete-partial-truncation",
+            Some(10),
+            "delete",
+            &partial_existing_list,
+            StatusCode::BAD_REQUEST,
+            "no-op snapshot must preserve the parent snapshot's live files",
+        ),
+        (
+            "overwrite-empty-truncation",
+            Some(10),
+            "overwrite",
+            &empty_list,
+            StatusCode::BAD_REQUEST,
+            "no-op snapshot must preserve the parent snapshot's live files",
+        ),
+        (
+            "overwrite-partial-truncation",
+            Some(10),
+            "overwrite",
+            &partial_existing_list,
+            StatusCode::BAD_REQUEST,
+            "no-op snapshot must preserve the parent snapshot's live files",
+        ),
+        (
+            "append-empty-truncation",
+            Some(10),
+            "append",
+            &empty_list,
+            StatusCode::BAD_REQUEST,
+            "append snapshot must preserve the parent snapshot's live files",
+        ),
+        (
+            "append-partial-truncation",
+            Some(10),
+            "append",
+            &partial_append_list,
+            StatusCode::BAD_REQUEST,
+            "append snapshot must preserve the parent snapshot's live files",
+        ),
+        // Forged / tampered status=0 (EXISTING) across 0-change & mutating delete, overwrite, append, and parent=None.
+        (
+            "delete-noop-forged-existing",
+            Some(10),
+            "delete",
+            &forged_noop_list,
+            StatusCode::BAD_REQUEST,
+            "no-op snapshot must preserve the parent snapshot's live files",
+        ),
+        (
+            "delete-noop-tampered-existing",
+            Some(10),
+            "delete",
+            &tampered_noop_list,
+            StatusCode::BAD_REQUEST,
+            "no-op snapshot must preserve the parent snapshot's live files",
+        ),
+        (
+            "delete-mutating-tampered-existing",
+            Some(10),
+            "delete",
+            &tampered_mutating_delete_list,
+            StatusCode::BAD_REQUEST,
+            "existing manifest entry must match a live file in the parent snapshot",
+        ),
+        (
+            "overwrite-noop-forged-existing",
+            Some(10),
+            "overwrite",
+            &forged_noop_list,
+            StatusCode::BAD_REQUEST,
+            "no-op snapshot must preserve the parent snapshot's live files",
+        ),
+        (
+            "overwrite-mutating-tampered-existing",
+            Some(10),
+            "overwrite",
+            &tampered_mutating_overwrite_list,
+            StatusCode::BAD_REQUEST,
+            "existing manifest entry must match a live file in the parent snapshot",
+        ),
+        (
+            "append-tampered-existing",
+            Some(10),
+            "append",
+            &tampered_append_list,
+            StatusCode::BAD_REQUEST,
+            "append snapshot must preserve the parent snapshot's live files",
+        ),
+        (
+            "root-delete-forged-existing",
+            None,
+            "delete",
+            &forged_root_list,
+            StatusCode::BAD_REQUEST,
+            "no-op snapshot must preserve the parent snapshot's live files",
+        ),
+        (
+            "root-overwrite-noop-forged-existing",
+            None,
+            "overwrite",
+            &forged_root_list,
+            StatusCode::BAD_REQUEST,
+            "no-op snapshot must preserve the parent snapshot's live files",
+        ),
+        (
+            "root-overwrite-mutating-forged-existing",
+            None,
+            "overwrite",
+            &forged_root_mutating_list,
+            StatusCode::BAD_REQUEST,
+            "existing manifest entry must match a live file in the parent snapshot",
+        ),
+        (
+            "root-replace-forged-existing",
+            None,
+            "replace",
+            &forged_root_list,
+            StatusCode::BAD_REQUEST,
+            "manifest rewrite must preserve the parent snapshot's live files",
+        ),
+        (
+            "root-append-forged-existing",
+            None,
+            "append",
+            &forged_root_list,
+            StatusCode::BAD_REQUEST,
+            "append snapshot must preserve the parent snapshot's live files",
+        ),
+        // Forged status=2 (DELETED) on parent=None -> 409 Conflict.
+        (
+            "root-delete-forged-deleted",
+            None,
+            "delete",
+            &forged_del_data_list,
+            StatusCode::CONFLICT,
+            "commit requirement failed: deleted file is not in the parent snapshot",
+        ),
+        (
+            "root-overwrite-forged-deleted",
+            None,
+            "overwrite",
+            &forged_del_data_list,
+            StatusCode::CONFLICT,
+            "commit requirement failed: deleted file is not in the parent snapshot",
+        ),
+        (
+            "root-replace-forged-deleted",
+            None,
+            "replace",
+            &forged_del_data_list,
+            StatusCode::CONFLICT,
+            "commit requirement failed: deleted file is not in the parent snapshot",
+        ),
+        (
+            "root-append-forged-deleted-delete-file",
+            None,
+            "append",
+            &forged_del_delete_list,
+            StatusCode::CONFLICT,
+            "commit requirement failed: deleted file is not in the parent snapshot",
+        ),
+        // Add-only data/delete commits disguised as "delete" or "replace".
+        (
+            "populated-add-only-disguised-as-delete",
+            Some(10),
+            "delete",
+            &add_only_full_list,
+            StatusCode::BAD_REQUEST,
+            "delete snapshot cannot add data files",
+        ),
+        (
+            "root-add-only-disguised-as-delete",
+            None,
+            "delete",
+            &add_only_root_list,
+            StatusCode::BAD_REQUEST,
+            "delete snapshot cannot add data files",
+        ),
+        (
+            "populated-add-only-disguised-as-replace",
+            Some(10),
+            "replace",
+            &add_only_full_list,
+            StatusCode::BAD_REQUEST,
+            "replace snapshot operation requires deleted files",
+        ),
+        (
+            "root-add-only-data-disguised-as-replace",
+            None,
+            "replace",
+            &add_only_root_list,
+            StatusCode::BAD_REQUEST,
+            "replace snapshot operation requires deleted files",
+        ),
+        (
+            "root-add-only-delete-disguised-as-replace",
+            None,
+            "replace",
+            &add_del_root_list,
+            StatusCode::BAD_REQUEST,
+            "replace snapshot operation requires deleted files",
+        ),
+        // Content-kind confusion on status=2.
+        (
+            "append-delete-content-confusion",
+            Some(10),
+            "append",
+            &wrong_content_list,
+            StatusCode::BAD_REQUEST,
+            "deleted manifest entry content must match the parent snapshot",
+        ),
+        (
+            "delete-content-confusion",
+            Some(10),
+            "delete",
+            &wrong_content_list,
+            StatusCode::BAD_REQUEST,
+            "deleted manifest entry content must match the parent snapshot",
+        ),
+    ];
+
+    for (label, parent_id, operation, list_path, expected_status, expected_message) in cases {
+        // A root snapshot can be published to a new branch for manifest validation.
+        let ref_name = if parent_id.is_none() { "new-branch" } else { "main" };
+        let mut snapshot = serde_json::json!({
+            "snapshot-id": 11,
+            "sequence-number": 2,
+            "timestamp-ms": 2000,
+            "manifest-list": list_path,
+            "summary": {"operation": operation}
+        });
+        if let Some(parent_id) = parent_id {
+            snapshot["parent-snapshot-id"] = serde_json::Value::from(*parent_id);
+        }
+        let Err(error) = commit_table_response(
+            &store,
+            &trusted_table_commit_backend(&backend),
+            "warehouse",
+            &namespace,
+            "events",
+            serde_json::from_value(serde_json::json!({
+                "updates": [
+                    {"action": "add-snapshot", "snapshot": snapshot},
+                    {"action": "set-snapshot-ref", "ref-name": ref_name, "snapshot-id": 11, "type": "branch"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .await
+        else {
+            panic!("[{label}] invalid snapshot commit must fail");
+        };
+        if *expected_status == StatusCode::CONFLICT {
+            assert_eq!(error.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_COMMIT_FAILED.into()), "[{label}]");
+            assert_eq!(error.status_code(), Some(StatusCode::CONFLICT), "[{label}]");
+        } else {
+            assert_eq!(error.code(), &S3ErrorCode::InvalidRequest, "[{label}]");
+        }
+        assert_eq!(error.message(), Some(*expected_message), "[{label}]");
+        let after = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+        assert_eq!(after.metadata_location, baseline.metadata_location, "[{label}]");
+        assert_eq!(after.version_token, baseline.version_token, "[{label}]");
+        assert_eq!(after.generation, baseline.generation, "[{label}]");
+    }
+
+    // Intermediate snapshot marking the same file as both existing (status=0) and deleted (status=2) must fail with 400.
+    let both_existing_and_deleted = put_list(
+        "snap-existing-and-deleted",
+        &[
+            (&m10_a, m10_a_len, 0, 0, 1, 1, 10),
+            (&m10_b, m10_b_len, 0, 0, 1, 1, 10),
+            (&m_forged_del_data, m_forged_del_data_len, 0, 0, 2, 1, 11),
+        ],
+    )
+    .await;
+    let final_list = put_list("snap-12-valid", &[(&m10_b, m10_b_len, 0, 0, 1, 1, 10)]).await;
+    let overlap_error = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "events",
+        serde_json::from_value(serde_json::json!({
+            "updates": [
+                {"action": "add-snapshot", "snapshot": {
+                    "snapshot-id": 11, "parent-snapshot-id": 10, "sequence-number": 2,
+                    "timestamp-ms": 2000, "manifest-list": both_existing_and_deleted,
+                    "summary": {"operation": "delete"}
+                }},
+                {"action": "add-snapshot", "snapshot": {
+                    "snapshot-id": 12, "parent-snapshot-id": 11, "sequence-number": 3,
+                    "timestamp-ms": 3000, "manifest-list": final_list,
+                    "summary": {"operation": "delete"}
+                }},
+                {"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 12, "type": "branch"},
+                {"action": "remove-snapshots", "snapshot-ids": [11]}
+            ]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect_err("intermediate snapshot marking file both existing and deleted must fail");
+    assert_eq!(overlap_error.code(), &S3ErrorCode::InvalidRequest);
+    assert_eq!(
+        overlap_error.message(),
+        Some("snapshot cannot mark the same file as existing and deleted")
+    );
+    let after = store.load_table("warehouse", "analytics", "events").await.unwrap().unwrap();
+    assert_eq!(after.metadata_location, baseline.metadata_location);
 }
 
 #[tokio::test]
@@ -13438,6 +16075,53 @@ fn removing_an_intermediate_snapshot_truncates_earlier_history() {
     .expect("snapshot removal should preserve valid time-travel history only");
 
     assert_eq!(updated["snapshot-log"], serde_json::json!([{"timestamp-ms": 12, "snapshot-id": 12}]));
+}
+
+#[test]
+fn root_delete_publication_respects_an_implicit_main_branch() {
+    let mut metadata = serde_json::json!({
+        "current-snapshot-id": 10,
+        "snapshots": [
+            {"snapshot-id": 10},
+            {"snapshot-id": 11, "timestamp-ms": 100, "summary": {"operation": "delete"}}
+        ]
+    });
+    let publish = serde_json::json!({"action": "set-snapshot-ref", "ref-name": "main", "snapshot-id": 11, "type": "branch"});
+    let mut roots = SnapshotCommitRoots::new(&metadata);
+    let requirement = serde_json::json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 10});
+    validate_table_commit_requirements(&metadata, &[requirement]).unwrap();
+    let error = apply_set_snapshot_ref_update(&mut metadata, &publish, &mut roots, 100).unwrap_err();
+    assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+    assert_eq!(metadata["current-snapshot-id"], 10);
+
+    apply_remove_snapshot_ref_update(
+        &mut metadata,
+        &serde_json::json!({"action": "remove-snapshot-ref", "ref-name": "main"}),
+        &mut roots,
+    )
+    .unwrap();
+    assert_eq!(metadata["current-snapshot-id"], -1);
+    apply_set_snapshot_ref_update(&mut metadata, &publish, &mut roots, 100).unwrap();
+    assert_eq!(metadata["current-snapshot-id"], 11);
+}
+
+#[test]
+fn expired_parents_preserve_ancestor_moves_and_reject_newer_roots() {
+    // Snapshot 2 has expired. Snapshot 1 can still be an ancestor of 3, but 5 cannot.
+    let metadata = serde_json::json!({
+        "current-snapshot-id": 3,
+        "snapshots": [
+            {"snapshot-id": 4, "parent-snapshot-id": 3, "sequence-number": 4},
+            {"snapshot-id": 3, "parent-snapshot-id": 2, "sequence-number": 3},
+            {"snapshot-id": 5, "sequence-number": 5},
+            {"snapshot-id": 1, "sequence-number": 1}
+        ]
+    });
+    let mut roots = SnapshotCommitRoots::new(&metadata);
+    roots.set_ref(&metadata, "main", true, 4).unwrap();
+    assert!(roots.set_ref(&metadata, "main", true, 5).is_err());
+    roots.set_ref(&metadata, "main", true, 1).unwrap();
+    roots.set_ref(&metadata, "main", true, 4).unwrap();
 }
 
 #[test]
@@ -14549,7 +17233,7 @@ async fn table_ref_write_responses_use_commit_guard_and_protect_deletes() {
         serde_json::from_value(serde_json::json!({})).expect("ref delete request should parse");
     let error = delete_table_ref_response(
         &store,
-        &metadata_backend,
+        &trusted_table_commit_backend(&metadata_backend),
         "warehouse",
         &namespace,
         "events",
@@ -14581,9 +17265,17 @@ async fn table_ref_write_responses_use_commit_guard_and_protect_deletes() {
 
     let main_delete: DeleteTableRefRequest =
         serde_json::from_value(serde_json::json!({ "force": true })).expect("main delete request should parse");
-    let error = delete_table_ref_response(&store, &metadata_backend, "warehouse", &namespace, "events", "main", main_delete)
-        .await
-        .expect_err("main ref should remain protected");
+    let error = delete_table_ref_response(
+        &store,
+        &trusted_table_commit_backend(&metadata_backend),
+        "warehouse",
+        &namespace,
+        "events",
+        "main",
+        main_delete,
+    )
+    .await
+    .expect_err("main ref should remain protected");
     assert_eq!(error.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
 }
 
@@ -14747,6 +17439,9 @@ fn table_metadata_location_for_catalog_accepts_only_the_table_bucket() {
 
 fn table_entry_for_credentials() -> crate::table_catalog::TableEntry {
     crate::table_catalog::TableEntry {
+        vector_head_binding: None,
+        vector_index_definition: None,
+        vector_maintenance_binding: None,
         version: crate::table_catalog::TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "warehouse".to_string(),
         namespace: "analytics".to_string(),
@@ -15904,6 +18599,7 @@ async fn seed_object_table_for_metadata_maintenance(
 ) {
     store
         .put_table_bucket(crate::table_catalog::TableBucketEntry {
+            vector_bucket_binding: None,
             version: crate::table_catalog::TABLE_CATALOG_ENTRY_VERSION,
             table_bucket: bucket.to_string(),
             catalog_type: crate::table_catalog::TABLE_BUCKET_CATALOG_TYPE.to_string(),
@@ -15931,6 +18627,9 @@ async fn seed_object_table_for_metadata_maintenance(
         .expect("namespace entry should seed");
     store
         .create_table(crate::table_catalog::TableEntry {
+            vector_head_binding: None,
+            vector_index_definition: None,
+            vector_maintenance_binding: None,
             version: crate::table_catalog::TABLE_CATALOG_ENTRY_VERSION,
             table_bucket: bucket.to_string(),
             namespace: namespace.public_name(),
@@ -16375,6 +19074,9 @@ async fn load_table_rejects_invalid_persisted_metadata() {
 #[test]
 fn table_format_upgrade_accepts_historical_v1_metadata_and_rejects_downgrade() {
     let entry = crate::table_catalog::TableEntry {
+        vector_head_binding: None,
+        vector_index_definition: None,
+        vector_maintenance_binding: None,
         version: crate::table_catalog::TABLE_CATALOG_ENTRY_VERSION,
         table_bucket: "warehouse".to_string(),
         namespace: "analytics".to_string(),
@@ -17626,6 +20328,10 @@ impl<B> ColdRegistrationBackend<B> {
 impl<B: crate::table_catalog::TableCatalogObjectBackend> crate::table_catalog::TableCatalogObjectBackend
     for ColdRegistrationBackend<B>
 {
+    async fn read_table_bucket_incarnation(&self, bucket: &str) -> crate::table_catalog::TableCatalogStoreResult<Uuid> {
+        self.inner.read_table_bucket_incarnation(bucket).await
+    }
+
     fn registration_cache(&self) -> Option<crate::table_catalog::TableCatalogRegistrationCache> {
         self.inner.registration_cache()
     }
@@ -18745,7 +21451,7 @@ async fn cleanup_empty_table_bucket_stops_before_delete_when_publication_lease_i
         .publication
         .lock()
         .guards
-        .push(TableCatalogLockGuard::test_namespace(guard));
+        .push(Arc::new(parking_lot::Mutex::new(TableCatalogLockGuard::test_namespace(guard))));
     let mut cleanup = catalog
         .prepare_empty_table_bucket_cleanup(table_bucket_entry_from_metadata_marker(&bucket), &publication)
         .await

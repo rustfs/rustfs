@@ -106,14 +106,17 @@ where
             context.ctx.clone(),
         )
         .await;
-    if let Err(error) = checkpoint_save {
-        record_checkpoint_save_failure(cache_name, checkpoint, &error);
-        return if matches!(error, StorageError::PreconditionFailed) {
-            ScannerCheckpointPersistResult::RetryBucket(error)
-        } else {
-            ScannerCheckpointPersistResult::Skipped
-        };
-    }
+    let next_revisions = match checkpoint_save {
+        Ok(revisions) => revisions,
+        Err(error) => {
+            record_checkpoint_save_failure(cache_name, checkpoint, &error);
+            return if matches!(error, StorageError::PreconditionFailed) {
+                ScannerCheckpointPersistResult::RetryBucket(error)
+            } else {
+                ScannerCheckpointPersistResult::Skipped
+            };
+        }
+    };
 
     if crate::remote_scanner::validate_remote_scanner_request_fence_with_store(context.cycle, context.leader_epoch, fence_store)
         .await
@@ -125,39 +128,34 @@ where
         return ScannerCheckpointPersistResult::FenceChanged;
     }
 
-    match crate::storage_api::ecstore_with_background_disk_io(
+    let Some(mut next_revisions) = next_revisions else {
+        // The previous token was consumed. A fresh lookup could observe
+        // another writer's checkpoint and give its revision to this walk.
+        let error = StorageError::other("scanner checkpoint commit did not confirm a primary revision");
+        record_checkpoint_save_failure(cache_name, checkpoint, &error);
+        return ScannerCheckpointPersistResult::RetryBucket(error);
+    };
+    crate::storage_api::ecstore_with_background_disk_io(
         context.ctx.clone(),
-        DataUsageCache::read_revisions(store, cache_name),
+        next_revisions.refresh_unknown_backup(store, cache_name),
     )
-    .await
-    {
-        Ok(next_revisions) => {
-            *revisions = next_revisions;
-            if let Some(source) = checkpoint.info.source {
-                let saved = checkpoint.info.scan_checkpoint.as_ref().map(|cursor| {
-                    rustfs_scanner_metrics::metrics::ScannerCheckpointReport {
-                        version: cursor.version,
-                        resume_after: cursor.resume_after.clone(),
-                        reason: cursor.reason.as_str().to_string(),
-                        last_event: "saved".to_string(),
-                    }
+    .await;
+    *revisions = next_revisions;
+    if let Some(source) = checkpoint.info.source {
+        let saved =
+            checkpoint
+                .info
+                .scan_checkpoint
+                .as_ref()
+                .map(|cursor| rustfs_scanner_metrics::metrics::ScannerCheckpointReport {
+                    version: cursor.version,
+                    resume_after: cursor.resume_after.clone(),
+                    reason: cursor.reason.as_str().to_string(),
+                    last_event: "saved".to_string(),
                 });
-                global_metrics().record_scanner_checkpoint_saved(
-                    source.pool_index,
-                    source.set_index,
-                    &checkpoint.info.name,
-                    saved,
-                );
-            }
-            ScannerCheckpointPersistResult::Saved
-        }
-        Err(error) => {
-            // A successful PUT consumed the old CAS revision. Reload the bucket
-            // before another write instead of rebasing this scan over a newer writer.
-            record_checkpoint_save_failure(cache_name, checkpoint, &error);
-            ScannerCheckpointPersistResult::RetryBucket(error)
-        }
+        global_metrics().record_scanner_checkpoint_saved(source.pool_index, source.set_index, &checkpoint.info.name, saved);
     }
+    ScannerCheckpointPersistResult::Saved
 }
 
 fn record_checkpoint_save_failure(cache_name: &str, checkpoint: &DataUsageCache, error: &StorageError) {
@@ -221,12 +219,12 @@ impl ScannerCacheLockGuards {
             *self = acquire_scanner_cache_locks(store.as_ref(), cache_name, source)
                 .await
                 .map_err(Error::other)?;
-            let current = crate::storage_api::ecstore_with_background_disk_io(
+            let revisions_match = crate::storage_api::ecstore_with_background_disk_io(
                 cancel.clone(),
-                DataUsageCache::read_revisions(store, cache_name),
+                revisions.matches_current_for_resume(store, cache_name),
             )
             .await?;
-            if self.is_lock_lost() || &current != revisions {
+            if self.is_lock_lost() || !revisions_match {
                 return Err(Error::other("scanner cache changed while waiting for node admission"));
             }
             // If the walk was dropped, send returns ownership and drops the
@@ -786,6 +784,68 @@ pub(super) fn empty_namespace_usage_candidate(
 }
 
 impl ValidatedUsageCandidate {
+    pub(super) fn needs_completed_history(&self, pending: &ScannerCyclePendingBuckets) -> bool {
+        !pending.is_empty()
+            || self
+                .data
+                .buckets_usage
+                .values()
+                .any(|usage| usage.usage_value_state == Some(rustfs_data_usage::BucketUsageValueState::Carried))
+    }
+
+    pub(super) fn retain_completed_certifications(
+        &mut self,
+        baseline: &DataUsageInfo,
+        pending: &ScannerCyclePendingBuckets,
+    ) -> bool {
+        self.data.usage_snapshot_noninitial_buckets = baseline.usage_snapshot_noninitial_buckets.clone();
+        self.data.usage_snapshot_rebuild_generation = baseline.usage_snapshot_rebuild_generation.clone();
+        let retained = self
+            .data
+            .buckets_usage
+            .iter()
+            .filter(|(bucket, usage)| {
+                pending.contains(*bucket) || usage.usage_value_state == Some(rustfs_data_usage::BucketUsageValueState::Carried)
+            })
+            .map(|(bucket, _)| bucket.clone())
+            .collect::<Vec<_>>();
+        for bucket in retained {
+            let Some(current) = self.data.buckets_usage.get(&bucket) else { continue };
+            let previous = baseline.buckets_usage.get(&bucket).filter(|previous| {
+                previous.bucket_incarnation.is_some()
+                    && previous.bucket_incarnation == current.bucket_incarnation
+                    && previous.usage_certification.is_some()
+                    && matches!(
+                        previous.usage_value_state,
+                        Some(
+                            rustfs_data_usage::BucketUsageValueState::Certified
+                                | rustfs_data_usage::BucketUsageValueState::Carried
+                        )
+                    )
+            });
+            if let Some(previous) = previous {
+                let mut previous = previous.clone();
+                previous.mark_carried();
+                self.data.buckets_usage.insert(bucket, previous);
+            } else if pending.contains(&bucket) {
+                self.data.buckets_usage.remove(&bucket);
+            } else {
+                return false;
+            }
+        }
+        self.data.bucket_sizes = self
+            .data
+            .buckets_usage
+            .iter()
+            .map(|(name, usage)| (name.clone(), usage.size))
+            .collect();
+        self.data.buckets_count = u64::try_from(self.data.buckets_usage.len()).unwrap_or(u64::MAX);
+        self.data.replication_info.clear();
+        self.data.tier_stats = None;
+        self.data.unknown_tier_stats = None;
+        self.data.checked_calculate_totals()
+    }
+
     pub(super) fn retain_carried_certifications(&mut self, baseline: &DataUsageInfo) {
         for (bucket, usage) in &mut self.data.buckets_usage {
             if usage.usage_value_state != Some(rustfs_data_usage::BucketUsageValueState::Carried) {
@@ -810,6 +870,9 @@ impl ValidatedUsageCandidate {
         pending_buckets: &ScannerCyclePendingBuckets,
     ) -> (DataUsageInfo, Option<ScannerPublicationExpectation>) {
         let certified_at = SystemTime::now();
+        if status == ScannerCycleStatus::Complete {
+            self.data.usage_snapshot_initial_view_version = Some(1);
+        }
         for (bucket, usage) in &mut self.data.buckets_usage {
             if usage.usage_value_state == Some(rustfs_data_usage::BucketUsageValueState::Certified) {
                 if status == ScannerCycleStatus::Complete && !pending_buckets.contains(bucket) {
@@ -990,7 +1053,7 @@ pub(super) fn completed_usage_candidate(
             usage_snapshot_set_states,
             ..Default::default()
         };
-        attach_bucket_observations(&mut data_usage_info, results, scope.sources, all_buckets, tier_registry_names);
+        attach_bucket_observations(&mut data_usage_info, results, scope.sources, all_buckets, tier_registry_names, true);
         Ok(ValidatedUsageCandidate {
             data: data_usage_info,
             #[cfg(test)]
@@ -1006,6 +1069,118 @@ pub(super) fn completed_usage_candidate(
         },
     );
     candidate
+}
+
+/// Complete bucket rows may be published while another bucket is unfinished.
+/// This is a separate object: it cannot certify a whole namespace or clear an
+/// unfinished bucket's dirty responsibility.
+pub(super) struct CertifiedBucketPublicationScope {
+    pub(super) sources: Vec<rustfs_data_usage::CertifiedBucketsSource>,
+    pub(super) movement_generation: u64,
+}
+
+pub(super) fn certified_buckets_candidate(
+    results: &[DataUsageCache],
+    scope: &ScannerSnapshotScope<'_>,
+    completions: &ScannerBucketCompletions,
+    uncertified: &HashSet<String>,
+    baseline: &DataUsageInfo,
+    publication: CertifiedBucketPublicationScope,
+    tier_names: &[String],
+) -> Option<DataUsageInfo> {
+    let CertifiedBucketPublicationScope {
+        sources,
+        movement_generation,
+    } = publication;
+    if results.len() != scope.sources.len()
+        || sources.len() != scope.sources.len()
+        || sources.iter().any(|source| {
+            usize::try_from(source.pool_index)
+                .ok()
+                .zip(usize::try_from(source.set_index).ok())
+                .is_none_or(|(pool, set)| !scope.sources.contains(&DataUsageCacheSource::new(pool, set)))
+        })
+    {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    for result in results {
+        let source = result.info.source?;
+        if !scope.sources.contains(&source)
+            || !seen.insert(source)
+            || result.info.name != DATA_USAGE_ROOT
+            || result.info.cache_key_format != DATA_USAGE_CACHE_KEY_FORMAT
+            || result.info.next_cycle != scope.identity.cycle
+            || result.info.leader_epoch != scope.identity.leader_epoch
+            || result.info.scan_plan_digest != Some(scope.identity.plan_digest)
+            || result.info.scan_coverage_digest != Some(scope.identity.coverage_digest)
+            || result.info.tier_registry_generation != scope.identity.tier_registry_generation
+        {
+            return None;
+        }
+    }
+    let updated_at = SystemTime::now();
+    let mut bucket_incarnations = HashMap::new();
+    let mut buckets_usage = HashMap::new();
+    for bucket in scope.buckets {
+        let Some(incarnation) = certified_bucket_incarnation(results, bucket) else { continue };
+        bucket_incarnations.insert(bucket.clone(), incarnation.to_string());
+        if uncertified.contains(bucket)
+            || peer_certification::bucket_completed_in_all_sources(bucket, scope.sources, completions) != Some(incarnation)
+        {
+            continue;
+        }
+        let mut merged = DataUsageEntry::default();
+        for result in results {
+            let entry = result.checked_flatten(bucket)?;
+            if entry.failed_objects != 0 || !merged.checked_merge(&entry) {
+                return None;
+            }
+        }
+        if !tier_accounting_proof_is_publishable(&merged, scope.identity.tier_registry_generation, tier_names) {
+            return None;
+        }
+        let mut usage = checked_bucket_usage_info(merged)?;
+        usage.bucket_incarnation = Some(incarnation.to_string());
+        usage.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: scope.identity.leader_epoch,
+            cycle: scope.identity.cycle,
+            certified_at: updated_at,
+        });
+        buckets_usage.insert(bucket.clone(), usage);
+    }
+    if buckets_usage.is_empty() {
+        return None;
+    }
+    // Compatible previously complete values stay available with their original
+    // certificate. They do not acquire this cycle's fresh completion.
+    for (bucket, usage) in &baseline.buckets_usage {
+        if usage.usage_certification.is_some() && usage.bucket_incarnation.as_ref() == bucket_incarnations.get(bucket) {
+            buckets_usage.entry(bucket.clone()).or_insert_with(|| usage.clone());
+        }
+    }
+    let mut data = DataUsageInfo {
+        last_update: Some(updated_at),
+        scanner_epoch: Some(scope.identity.leader_epoch),
+        scanner_cycle: Some(scope.identity.cycle),
+        buckets_count: u64::try_from(buckets_usage.len()).ok()?,
+        buckets_usage,
+        usage_snapshot_partial: true,
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_authoritative_baseline: Some(baseline.snapshot_identity()),
+        usage_snapshot_certified_buckets: Some(rustfs_data_usage::CertifiedBucketsScope {
+            version: 1,
+            baseline: baseline.snapshot_identity(),
+            baseline_initial_bootstrap: baseline.usage_snapshot_initial_bootstrap,
+            baseline_bootstrap_pending: baseline.usage_snapshot_bootstrap_pending,
+            movement_generation,
+            sources,
+            bucket_incarnations,
+            baseline_rebuild_generation: baseline.usage_snapshot_rebuild_generation.clone(),
+        }),
+        ..Default::default()
+    };
+    (data.checked_calculate_totals() && data.is_certified_buckets_snapshot()).then_some(data)
 }
 
 fn tier_accounting_proof_is_publishable(
@@ -1119,6 +1294,7 @@ fn attach_bucket_observations(
     expected_sources: &HashSet<DataUsageCacheSource>,
     buckets: &[String],
     tier_names: &[String],
+    include_fresh: bool,
 ) {
     let mut sources = expected_sources.iter().copied().collect::<Vec<_>>();
     sources.sort_unstable_by_key(|source| (source.pool_index, source.set_index));
@@ -1202,7 +1378,7 @@ fn attach_bucket_observations(
                 completed_at,
             });
         }
-        if !valid || !saw_observation {
+        if !valid || (!saw_observation && !include_fresh) {
             continue;
         }
         let (Some(mut usage), Some(incarnation), Some(completed_at)) = (
@@ -1427,7 +1603,7 @@ pub(super) fn observational_data_usage_info(
             usage_snapshot_set_states: set_states,
             ..Default::default()
         };
-        attach_bucket_observations(&mut data, results, expected_sources, all_buckets, tier_registry_names);
+        attach_bucket_observations(&mut data, results, expected_sources, all_buckets, tier_registry_names, false);
         if !has_canonical_sources && data.usage_snapshot_bucket_observations.is_empty() {
             return Err(CandidateOutcome::NoUsableSnapshots);
         }
@@ -1559,7 +1735,7 @@ pub(super) async fn persist_scanner_service_ledger(
         )
         .await
     {
-        Ok(()) => true,
+        Ok(_) => true,
         Err(error) => {
             log_skipped("service_order_save_failed", &error);
             false
@@ -1865,5 +2041,150 @@ pub(super) async fn send_data_usage_update(updates: &mpsc::Sender<DataUsageInfo>
             );
             Err(StorageError::other("scanner data usage update already queued"))
         }
+    }
+}
+
+#[cfg(test)]
+mod certification_history_tests {
+    use super::*;
+
+    #[test]
+    fn completed_snapshot_pending_bucket_keeps_old_counters_and_certificate_before_sealing() {
+        let id = uuid::Uuid::from_u128(1).to_string();
+        let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let mut old = BucketUsageInfo {
+            objects_count: 10,
+            size: 100,
+            bucket_incarnation: Some(id.clone()),
+            ..Default::default()
+        };
+        old.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: 1,
+            cycle: 1,
+            certified_at: old_time,
+        });
+        let baseline = DataUsageInfo {
+            buckets_usage: HashMap::from([("bucket".into(), old.clone())]),
+            usage_snapshot_noninitial_buckets: HashMap::from([("bucket".into(), id.clone())]),
+            ..Default::default()
+        };
+        let mut current = BucketUsageInfo {
+            objects_count: 20,
+            size: 200,
+            bucket_incarnation: Some(id),
+            ..Default::default()
+        };
+        current.usage_value_state = Some(rustfs_data_usage::BucketUsageValueState::Certified);
+        let mut candidate = ValidatedUsageCandidate {
+            data: DataUsageInfo {
+                last_update: Some(old_time + Duration::from_secs(10)),
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(2),
+                buckets_usage: HashMap::from([("bucket".into(), current)]),
+                ..Default::default()
+            },
+            last_update: old_time,
+            coverage_digest: DataUsageScanPlanDigest([1; 32]),
+        };
+        let pending = ScannerCyclePendingBuckets::from(["bucket".into()]);
+        assert!(candidate.retain_completed_certifications(&baseline, &pending));
+        let (data, expectation) = candidate.prepare(ScannerCycleStatus::Complete, &pending);
+        assert_eq!((data.objects_total_count, data.objects_total_size), (10, 100));
+        assert_eq!(data.buckets_usage["bucket"].usage_certification, old.usage_certification);
+        assert_eq!(data.usage_snapshot_noninitial_buckets, baseline.usage_snapshot_noninitial_buckets);
+        let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&data).expect("sealed candidate encoding")).into();
+        assert!(
+            expectation
+                .expect("complete candidate expectation")
+                .matches_encoded_candidate(&digest)
+        );
+    }
+
+    #[test]
+    fn completed_snapshot_pending_new_bucket_without_history_stays_unmeasured() {
+        let time = SystemTime::UNIX_EPOCH;
+        let mut candidate = ValidatedUsageCandidate {
+            data: DataUsageInfo {
+                last_update: Some(time),
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(2),
+                buckets_usage: HashMap::from([(
+                    "new".into(),
+                    BucketUsageInfo {
+                        objects_count: 20,
+                        bucket_incarnation: Some(uuid::Uuid::from_u128(1).to_string()),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+            last_update: time,
+            coverage_digest: DataUsageScanPlanDigest([1; 32]),
+        };
+        let pending = ScannerCyclePendingBuckets::from(["new".into()]);
+        assert!(candidate.retain_completed_certifications(&DataUsageInfo::default(), &pending));
+        let (data, _) = candidate.prepare(ScannerCycleStatus::Complete, &pending);
+        assert!(data.buckets_usage.is_empty());
+        assert_eq!(data.usage_snapshot_pending_buckets, ["new"]);
+    }
+
+    #[test]
+    fn completed_snapshot_promotes_the_latest_complete_history_for_nonpending_carried_rows() {
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let id = uuid::Uuid::from_u128(1).to_string();
+        let mut prior = BucketUsageInfo {
+            objects_count: 15,
+            size: 150,
+            bucket_incarnation: Some(id.clone()),
+            ..Default::default()
+        };
+        prior.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: 1,
+            cycle: 2,
+            certified_at: time,
+        });
+        let baseline = DataUsageInfo {
+            buckets_usage: HashMap::from([("carried".into(), prior.clone())]),
+            ..Default::default()
+        };
+        let mut carried = BucketUsageInfo {
+            objects_count: 10,
+            size: 100,
+            bucket_incarnation: Some(id),
+            ..Default::default()
+        };
+        carried.mark_carried();
+        let mut fresh = BucketUsageInfo {
+            objects_count: 3,
+            size: 30,
+            bucket_incarnation: Some(uuid::Uuid::from_u128(2).to_string()),
+            ..Default::default()
+        };
+        fresh.usage_value_state = Some(rustfs_data_usage::BucketUsageValueState::Certified);
+        let mut candidate = ValidatedUsageCandidate {
+            data: DataUsageInfo {
+                last_update: Some(time),
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(3),
+                buckets_usage: HashMap::from([("carried".into(), carried), ("fresh".into(), fresh)]),
+                ..Default::default()
+            },
+            last_update: time,
+            coverage_digest: DataUsageScanPlanDigest([1; 32]),
+        };
+        let pending = ScannerCyclePendingBuckets::new();
+        assert!(candidate.needs_completed_history(&pending));
+        assert!(candidate.retain_completed_certifications(&baseline, &pending));
+        let (data, _) = candidate.prepare(ScannerCycleStatus::Complete, &pending);
+        assert_eq!(data.objects_total_count, 18);
+        assert_eq!(data.buckets_usage["carried"].usage_certification, prior.usage_certification);
+        assert_eq!(data.buckets_usage["carried"].objects_count, 15);
+        assert_eq!(
+            data.buckets_usage["fresh"]
+                .usage_certification
+                .expect("fresh certificate")
+                .cycle,
+            3
+        );
     }
 }

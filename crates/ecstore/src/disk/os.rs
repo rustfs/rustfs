@@ -1008,6 +1008,7 @@ impl OpenedDstDirFsyncGroup {
 
 struct DstDirFsyncWaiter {
     owner: DstDirFsyncOwner,
+    enqueued_at: Option<std::time::Instant>,
     result_tx: oneshot::Sender<SharedDstDirFsyncResult>,
 }
 
@@ -1079,6 +1080,8 @@ impl DstDirFsyncGroupCommit {
         let (result_tx, result_rx) = oneshot::channel();
         let mut registry = self.inner.lock();
         if registry.total_waiters >= MAX_DST_DIR_FSYNC_WAITERS {
+            drop(registry);
+            rustfs_io_metrics::record_put_rename_dst_dir_fsync_group_enqueue("waiter_limit");
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "dst dir fsync group commit waiter limit reached",
@@ -1088,6 +1091,8 @@ impl DstDirFsyncGroupCommit {
             group.clone()
         } else {
             if registry.groups.len() >= MAX_DST_DIR_FSYNC_GROUPS {
+                drop(registry);
+                rustfs_io_metrics::record_put_rename_dst_dir_fsync_group_enqueue("group_limit");
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "dst dir fsync group commit active group limit reached",
@@ -1107,6 +1112,7 @@ impl DstDirFsyncGroupCommit {
         let mut group_state = group.inner.lock();
         group_state.pending.push_back(DstDirFsyncWaiter {
             result_tx,
+            enqueued_at: rustfs_io_metrics::put_stage_timer(),
             owner: DstDirFsyncOwner {
                 _namespace: namespace_owner,
                 _resource: super::io_admission::current_resource_unit(),
@@ -1120,6 +1126,7 @@ impl DstDirFsyncGroupCommit {
         registry.total_waiters += 1;
         drop(group_state);
         drop(registry);
+        rustfs_io_metrics::record_put_rename_dst_dir_fsync_group_enqueue("accepted");
         #[cfg(test)]
         fsync_dir_recorder::run_after_group_enqueue(&group.dir);
 
@@ -1184,7 +1191,9 @@ async fn fsync_open_dst_dir_group(group: &DstDirFsyncGroup, namespace_owners: Ve
             }
             fsync_dir_recorder::record(&dir);
         }
-        dir_file.sync_all()
+        let result = dir_file.sync_all();
+        rustfs_io_metrics::record_put_rename_dst_dir_fsync_group_physical_sync(result.is_ok());
+        result
     })
     .await
     .map_err(|err| io::Error::other(format!("blocking dst dir group fsync failed: {err}")))?
@@ -1245,9 +1254,10 @@ fn run_dst_dir_fsync_group_worker(
             #[cfg(test)]
             fsync_dir_recorder::run_before_group_batch(&group.dir);
             tokio::task::yield_now().await;
-            let mut batch: Vec<DstDirFsyncWaiter> = {
+            let (mut batch, drained_at) = {
                 let mut group_state = group.inner.lock();
-                group_state.pending.drain(..).collect()
+                let drained_at = rustfs_io_metrics::put_stage_timer();
+                (group_state.pending.drain(..).collect::<Vec<_>>(), drained_at)
             };
             if batch.is_empty() {
                 let mut group_state = group.inner.lock();
@@ -1258,6 +1268,16 @@ fn run_dst_dir_fsync_group_worker(
                 return;
             }
             worker_guard.in_flight = batch.len();
+            rustfs_io_metrics::record_put_rename_dst_dir_fsync_group_batch(batch.len());
+            if let Some(drained_at) = drained_at {
+                for waiter in &batch {
+                    if let Some(enqueued_at) = waiter.enqueued_at {
+                        rustfs_io_metrics::record_put_rename_dst_dir_fsync_group_queue_wait(
+                            drained_at.saturating_duration_since(enqueued_at),
+                        );
+                    }
+                }
+            }
 
             #[cfg(test)]
             fsync_dir_recorder::record_grouped(&group.dir, batch.len());
@@ -2708,18 +2728,25 @@ const DEFAULT_FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 256;
 const MAX_FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 1024;
 const FALLBACK_NAMESPACE_QUEUE_SHARDS: usize = 8;
 
+const ENV_FSYNC_WORKERS_PER_DISK: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKERS_PER_DISK";
 const ENV_FSYNC_WORKER_IDLE_SPIN_ITERS: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKER_IDLE_SPIN_ITERS";
 const ENV_FSYNC_WORKER_KEEP_MULTIPLE_IDLE: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKER_KEEP_MULTIPLE_IDLE";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FsyncWorkerIdlePolicy {
+struct FsyncWorkerPolicy {
+    max_workers: usize,
     spin_iters: usize,
     keep_multiple_idle: bool,
 }
 
-impl FsyncWorkerIdlePolicy {
+impl FsyncWorkerPolicy {
     fn from_env() -> Self {
+        let max_workers = match rustfs_utils::get_env_usize(ENV_FSYNC_WORKERS_PER_DISK, MAX_FSYNC_WORKERS_PER_DISK) {
+            4 => 4,
+            _ => MAX_FSYNC_WORKERS_PER_DISK,
+        };
         Self {
+            max_workers,
             spin_iters: rustfs_utils::get_env_usize(ENV_FSYNC_WORKER_IDLE_SPIN_ITERS, DEFAULT_FSYNC_WORKER_IDLE_SPIN_ITERS)
                 .min(MAX_FSYNC_WORKER_IDLE_SPIN_ITERS),
             keep_multiple_idle: rustfs_utils::get_env_bool(ENV_FSYNC_WORKER_KEEP_MULTIPLE_IDLE, true),
@@ -2728,7 +2755,7 @@ impl FsyncWorkerIdlePolicy {
 }
 
 // Resolve once so each queue uses one policy throughout worker retirement and respawn.
-static FSYNC_WORKER_IDLE_POLICY: LazyLock<FsyncWorkerIdlePolicy> = LazyLock::new(FsyncWorkerIdlePolicy::from_env);
+static FSYNC_WORKER_POLICY: LazyLock<FsyncWorkerPolicy> = LazyLock::new(FsyncWorkerPolicy::from_env);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiskBlockingLane {
@@ -2768,7 +2795,7 @@ struct DiskBlockingQueueLane {
 
 pub(crate) struct DiskBlockingQueue {
     lanes: [DiskBlockingQueueLane; 3],
-    fsync_idle_policy: FsyncWorkerIdlePolicy,
+    fsync_worker_policy: FsyncWorkerPolicy,
     #[cfg(test)]
     before_idle_spin: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -2837,13 +2864,13 @@ impl Drop for DiskBlockingWorkerGuard {
 
 impl DiskBlockingQueue {
     fn new() -> Arc<Self> {
-        Self::with_fsync_idle_policy(*FSYNC_WORKER_IDLE_POLICY)
+        Self::with_fsync_worker_policy(*FSYNC_WORKER_POLICY)
     }
 
-    fn with_fsync_idle_policy(fsync_idle_policy: FsyncWorkerIdlePolicy) -> Arc<Self> {
+    fn with_fsync_worker_policy(fsync_worker_policy: FsyncWorkerPolicy) -> Arc<Self> {
         Arc::new(Self {
             lanes: std::array::from_fn(|_| DiskBlockingQueueLane::default()),
-            fsync_idle_policy,
+            fsync_worker_policy,
             #[cfg(test)]
             before_idle_spin: Mutex::new(None),
         })
@@ -2858,7 +2885,7 @@ impl DiskBlockingQueue {
     fn lane_max_workers(&self, lane: DiskBlockingLane) -> usize {
         match lane {
             DiskBlockingLane::Foreground | DiskBlockingLane::Isolated => MAX_NAMESPACE_WORKERS_PER_DISK,
-            DiskBlockingLane::Fsync => MAX_FSYNC_WORKERS_PER_DISK,
+            DiskBlockingLane::Fsync => self.fsync_worker_policy.max_workers,
         }
     }
 
@@ -2965,7 +2992,7 @@ impl DiskBlockingQueue {
                         .ready
                         .store(!state.jobs.is_empty(), std::sync::atomic::Ordering::Relaxed);
                     if job.is_none() {
-                        if (lane != DiskBlockingLane::Fsync || !queue.fsync_idle_policy.keep_multiple_idle)
+                        if (lane != DiskBlockingLane::Fsync || !queue.fsync_worker_policy.keep_multiple_idle)
                             && state.idle_workers > 0
                         {
                             state.active_workers = state.active_workers.saturating_sub(1);
@@ -2993,7 +3020,7 @@ impl DiskBlockingQueue {
                         }
                     }
                     let spin_iters = if lane == DiskBlockingLane::Fsync {
-                        queue.fsync_idle_policy.spin_iters
+                        queue.fsync_worker_policy.spin_iters
                     } else {
                         WORKER_IDLE_SPIN_ITERS
                     };
@@ -6232,7 +6259,7 @@ fn rename_into_existing_parent(
     // its header, the complete UTF-16 name, and trailing zeroed storage.
     // `dst_parent` and `source` remain live until the synchronous call returns.
     unsafe {
-        (*rename_info).Anonymous = FILE_RENAME_INFORMATION_0 { ReplaceIfExists: true };
+        (*rename_info).Anonymous = FILE_RENAME_INFORMATION_0 { ReplaceIfExists: 1 };
         (*rename_info).RootDirectory = dst_parent.as_raw_handle();
         (*rename_info).FileNameLength = file_name_length;
         std::ptr::copy_nonoverlapping(
@@ -6563,7 +6590,7 @@ fn linux_relative_path_has_invalid_component(relative: &Path) -> bool {
 /// Open the actual IO handle with the same containment policy as path validation.
 /// Older kernels retain fd-relative traversal; only ENOSYS enables the fallback.
 #[cfg(target_os = "linux")]
-fn open_linux_relative(
+pub(in crate::disk) fn open_linux_relative(
     directory: &std::fs::File,
     relative: &Path,
     flags: rustix::fs::OFlags,
@@ -7733,7 +7760,9 @@ fn set_windows_file_delete_on_close(file: &winapi_util::Handle, delete_file: boo
         Win32::{Foundation::RtlNtStatusToDosError, System::IO::IO_STATUS_BLOCK},
     };
 
-    let mut disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: delete_file };
+    let mut disposition = FILE_DISPOSITION_INFORMATION {
+        DeleteFile: u8::from(delete_file),
+    };
     let length = u32::try_from(size_of::<FILE_DISPOSITION_INFORMATION>())
         .map_err(|_| io::Error::other("Windows file disposition size exceeds u32"))?;
     let mut io_status = IO_STATUS_BLOCK::default();
@@ -14307,9 +14336,10 @@ mod tests {
         assert_eq!(completed, 257, "yielding must not discard hot-disk jobs");
     }
 
-    fn fsync_idle_test_policies() -> impl Iterator<Item = FsyncWorkerIdlePolicy> {
+    fn fsync_idle_test_policies() -> impl Iterator<Item = FsyncWorkerPolicy> {
         [0, 256, 1024].into_iter().flat_map(|spin_iters| {
-            [false, true].map(|keep_multiple_idle| FsyncWorkerIdlePolicy {
+            [false, true].map(|keep_multiple_idle| FsyncWorkerPolicy {
+                max_workers: MAX_FSYNC_WORKERS_PER_DISK,
                 spin_iters,
                 keep_multiple_idle,
             })
@@ -14330,13 +14360,15 @@ mod tests {
         ] {
             temp_env::with_vars(
                 [
+                    (ENV_FSYNC_WORKERS_PER_DISK, None),
                     (ENV_FSYNC_WORKER_IDLE_SPIN_ITERS, spin_value),
                     (ENV_FSYNC_WORKER_KEEP_MULTIPLE_IDLE, multiple_value),
                 ],
                 || {
                     assert_eq!(
-                        FsyncWorkerIdlePolicy::from_env(),
-                        FsyncWorkerIdlePolicy {
+                        FsyncWorkerPolicy::from_env(),
+                        FsyncWorkerPolicy {
+                            max_workers: MAX_FSYNC_WORKERS_PER_DISK,
                             spin_iters: expected_spins,
                             keep_multiple_idle: expected_multiple,
                         },
@@ -14347,12 +14379,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn disk_blocking_queue_fsync_worker_limit_accepts_only_experiment_values() {
+        for (input, expected) in [
+            (None, 8),
+            (Some("4"), 4),
+            (Some("8"), 8),
+            (Some("0"), 8),
+            (Some("16"), 8),
+            (Some("invalid"), 8),
+        ] {
+            temp_env::with_var(ENV_FSYNC_WORKERS_PER_DISK, input, || {
+                let queue = DiskBlockingQueue::with_fsync_worker_policy(FsyncWorkerPolicy::from_env());
+                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Fsync), expected, "input={input:?}");
+                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Foreground), MAX_NAMESPACE_WORKERS_PER_DISK);
+                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Isolated), MAX_NAMESPACE_WORKERS_PER_DISK);
+            });
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn disk_blocking_queue_drains_bursts_across_worker_retirement() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         for policy in fsync_idle_test_policies() {
             for lane in [DiskBlockingLane::Foreground, DiskBlockingLane::Fsync] {
-                let queue = DiskBlockingQueue::with_fsync_idle_policy(policy);
+                let queue = DiskBlockingQueue::with_fsync_worker_policy(policy);
                 let completed = Arc::new(AtomicUsize::new(0));
                 for _ in 0..8 {
                     let mut producers = tokio::task::JoinSet::new();
@@ -14477,7 +14528,8 @@ mod tests {
 
         for keep_multiple_idle in [false, true] {
             tokio::time::timeout(Duration::from_secs(5), async {
-                let queue = DiskBlockingQueue::with_fsync_idle_policy(FsyncWorkerIdlePolicy {
+                let queue = DiskBlockingQueue::with_fsync_worker_policy(FsyncWorkerPolicy {
+                    max_workers: MAX_FSYNC_WORKERS_PER_DISK,
                     spin_iters: 256,
                     keep_multiple_idle,
                 });
@@ -14599,8 +14651,14 @@ mod tests {
     async fn disk_blocking_queue_fsync_lane_scales_workers_and_retires_idle() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        for policy in fsync_idle_test_policies() {
-            let queue = DiskBlockingQueue::with_fsync_idle_policy(policy);
+        for policy in fsync_idle_test_policies().flat_map(|idle_policy| {
+            [4, MAX_FSYNC_WORKERS_PER_DISK].map(|max_workers| FsyncWorkerPolicy {
+                max_workers,
+                ..idle_policy
+            })
+        }) {
+            let max_workers = policy.max_workers;
+            let queue = DiskBlockingQueue::with_fsync_worker_policy(policy);
             let active = Arc::new(AtomicUsize::new(0));
             let max_seen = Arc::new(AtomicUsize::new(0));
             let entered = Arc::new(AtomicUsize::new(0));
@@ -14609,7 +14667,7 @@ mod tests {
             let (release_tx, _) = tokio::sync::broadcast::channel::<()>(1);
 
             let mut handles = Vec::new();
-            for i in 0..(MAX_FSYNC_WORKERS_PER_DISK + 4) {
+            for i in 0..(max_workers + 4) {
                 let q = Arc::clone(&queue);
                 let active = Arc::clone(&active);
                 let max_seen = Arc::clone(&max_seen);
@@ -14626,12 +14684,12 @@ mod tests {
                             let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
                             max_seen.fetch_max(cur, Ordering::SeqCst);
                             let ord = entered.fetch_add(1, Ordering::SeqCst) + 1;
-                            if ord == MAX_FSYNC_WORKERS_PER_DISK
+                            if ord == max_workers
                                 && let Some(tx) = all_entered_tx.lock().expect("lock completion sender").take()
                             {
                                 let _ = tx.send(());
                             }
-                            if ord <= MAX_FSYNC_WORKERS_PER_DISK {
+                            if ord <= max_workers {
                                 let _ = release_rx.blocking_recv();
                             }
                             active.fetch_sub(1, Ordering::SeqCst);
@@ -14646,13 +14704,27 @@ mod tests {
                 .await
                 .expect("all fsync workers should enter within timeout")
                 .expect("all_entered channel");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    {
+                        let state = queue.lane(DiskBlockingLane::Fsync).state.lock();
+                        assert_eq!(state.active_workers, max_workers);
+                        if state.jobs.len() == 4 {
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("all excess jobs must queue while the fsync workers are busy");
             let _ = release_tx.send(());
             for (i, handle) in handles.into_iter().enumerate() {
                 assert_eq!(handle.await.expect("task join").expect("fsync job"), i);
             }
             assert_eq!(
                 max_seen.load(Ordering::SeqCst),
-                MAX_FSYNC_WORKERS_PER_DISK,
+                max_workers,
                 "fsync lane must run MAX_FSYNC_WORKERS_PER_DISK concurrent workers up to its configured bound"
             );
             tokio::time::timeout(std::time::Duration::from_secs(5), async {

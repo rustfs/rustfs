@@ -32,7 +32,7 @@ const EVENT_STORE_FORMAT_RETRY: &str = "store_format_retry";
 const EVENT_ECSTORE_INIT_STATUS: &str = "ecstore_init_status";
 const EVENT_STORE_RPC_SECRET_PREFLIGHT_FAILED: &str = "store_rpc_secret_preflight_failed";
 
-fn pool_first_endpoint_is_local(pool: &crate::layout::endpoints::PoolEndpoints) -> bool {
+pub(super) fn pool_first_endpoint_is_local(pool: &crate::layout::endpoints::PoolEndpoints) -> bool {
     pool.endpoints.as_ref().first().is_some_and(|endpoint| endpoint.is_local)
 }
 
@@ -40,7 +40,7 @@ fn startup_pool_drive_counts(endpoint_pools: &EndpointServerPools) -> Vec<usize>
     endpoint_pools.as_ref().iter().map(|pool| pool.drives_per_set).collect()
 }
 
-fn resolve_startup_pool_defaults(endpoint_pools: &EndpointServerPools) -> Result<Vec<usize>> {
+pub(super) fn resolve_startup_pool_defaults(endpoint_pools: &EndpointServerPools) -> Result<Vec<usize>> {
     resolve_startup_pool_defaults_with(endpoint_pools, ECStore::validate_startup_storage_class)
 }
 
@@ -57,7 +57,7 @@ fn resolve_startup_pool_defaults_with(
 /// resolves. Every remote format read would otherwise fail client-side with
 /// "No valid auth token" and startup would retry for minutes before dying with
 /// a misleading "erasure read quorum" error (issues #4939, #5153).
-fn preflight_startup_rpc_secret(endpoint_pools: &EndpointServerPools) -> Result<()> {
+pub(super) fn preflight_startup_rpc_secret(endpoint_pools: &EndpointServerPools) -> Result<()> {
     preflight_startup_rpc_secret_with(endpoint_pools, try_get_rpc_token)
 }
 
@@ -101,14 +101,14 @@ const LOCAL_DECOMMISSION_WATCHDOG_MAX_RETRY_DELAY: Duration = Duration::from_sec
 const REBALANCE_INITIAL_RESUME_DELAY: Duration = Duration::from_secs(10);
 const REBALANCE_RESUME_RETRY_DELAY: Duration = Duration::from_secs(10);
 
-fn should_retry_format_load(err: &Error) -> bool {
+pub(super) fn should_retry_format_load(err: &Error) -> bool {
     !matches!(
         err,
         Error::CorruptedFormat | Error::UnsupportedSnsdExpansion { .. } | Error::PoolTopologyMismatch { .. }
     )
 }
 
-fn format_load_retry_exhausted(err: &Error, retries: u32) -> bool {
+pub(super) fn format_load_retry_exhausted(err: &Error, retries: u32) -> bool {
     retries >= 10 && !matches!(err, Error::ErasureReadQuorum | Error::FirstDiskWait | Error::NotFirstDisk)
 }
 
@@ -480,8 +480,64 @@ impl ECStore {
 
     /// Validate topology and process storage-class overrides before any disk is opened.
     pub fn validate_startup_storage_class(endpoint_pools: &EndpointServerPools) -> Result<()> {
+        Self::validate_storage_class_with_kvs(endpoint_pools, None).map(|_| ())
+    }
+
+    /// Validate storage-class parity settings against `endpoint_pools`, merging
+    /// persisted `server_config` storage-class KVS with optional candidate overrides.
+    pub fn validate_storage_class_with_kvs(
+        endpoint_pools: &EndpointServerPools,
+        extra_kvs: Option<&KVS>,
+    ) -> Result<storageclass::Config> {
         let drive_counts = startup_pool_drive_counts(endpoint_pools);
-        storageclass::lookup_config_for_pools(&KVS::new(), &drive_counts).map(|_| ())
+        let mut merged = runtime_sources::server_config()
+            .and_then(|cfg| cfg.get_value(crate::config::com::STORAGE_CLASS_SUB_SYS, rustfs_config::DEFAULT_DELIMITER))
+            .unwrap_or_default();
+        if let Some(extra) = extra_kvs {
+            for kv in &extra.0 {
+                merged.insert(kv.key.clone(), kv.value.clone());
+            }
+        }
+        storageclass::lookup_config_for_pools(&merged, &drive_counts)
+    }
+
+    /// Validate storage-class parity settings against `endpoint_pools`, applying
+    /// optional staged `STANDARD` and `RRS` overrides from a candidate env file.
+    pub fn validate_storage_class_with_overrides(
+        endpoint_pools: &EndpointServerPools,
+        standard_override: Option<&str>,
+        rrs_override: Option<&str>,
+    ) -> Result<()> {
+        let drive_counts = startup_pool_drive_counts(endpoint_pools);
+        let merged = runtime_sources::server_config()
+            .and_then(|cfg| cfg.get_value(crate::config::com::STORAGE_CLASS_SUB_SYS, rustfs_config::DEFAULT_DELIMITER))
+            .unwrap_or_default();
+        storageclass::lookup_config_for_pools_with_overrides(
+            &merged,
+            &drive_counts,
+            standard_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            rrs_override.map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+        )
+        .map(|_| ())
+    }
+
+    /// Whether this `ECStore` generation has been superseded by a newer live
+    /// topology hot-reload generation on the same [`InstanceContext`].
+    pub fn is_retired(&self) -> bool {
+        let active = self.ctx.active_store_ptr();
+        active != 0 && active != std::ptr::from_ref(self) as usize
+    }
+
+    pub(crate) fn ensure_not_retired(&self) -> Result<()> {
+        if self.is_retired() {
+            return Err(Error::other(
+                "storage topology generation has been hot-reloaded; retry against active store",
+            ));
+        }
+        Ok(())
     }
 
     #[allow(clippy::new_ret_no_self)]
@@ -690,6 +746,11 @@ impl ECStore {
         if !instance_ctx.is_dist_erasure().await {
             runtime_sources::record_local_disks(&instance_ctx, local_disks).await;
         }
+        // Populate the local disk-ID lookup map now that all pools have loaded or
+        // created their `format.json`, so standby joining nodes immediately accept
+        // disk-ID-addressed RPCs without missing-disk races during hot-reload.
+        crate::store::peer::prewarm_local_disk_id_map_with_instance_ctx(&instance_ctx).await;
+        instance_ctx.mark_startup_formats_ready();
 
         let deployment_id = deployment_id.ok_or_else(|| Error::other("store init failed: deployment id is not initialized"))?;
         let peer_sys = S3PeerSys::new_with_instance_ctx(&endpoint_pools, instance_ctx.clone());
@@ -726,14 +787,62 @@ impl ECStore {
         if instance_ctx.deployment_id().is_none() {
             instance_ctx.set_deployment_id(deployment_id);
         }
+        instance_ctx.set_live_store(&ec);
 
         let wait_sec = 5;
+        let join_wait_timeout = Duration::from_secs(rustfs_utils::get_env_u64("RUSTFS_POOL_JOIN_WAIT_TIMEOUT_SECS", 1800));
+        let join_wait_started = tokio::time::Instant::now();
         let mut exit_count = 0;
+        let mut standby_iters = 0_u64;
         loop {
             if let Err(err) = ec.init(ctx.clone()).await {
+                let bootstrap_pending = err.to_string().contains("pool metadata bootstrap pending");
+                if bootstrap_pending && join_wait_started.elapsed() < join_wait_timeout {
+                    let standby_poll = Duration::from_secs(2);
+                    if standby_iters == 0 {
+                        info!(
+                            event = EVENT_ECSTORE_INIT_STATUS,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                            stage = "pool_join_standby",
+                            retry_delay_ms = standby_poll.as_millis() as u64,
+                            "Waiting in standby for elected pool writer to commit hot-reloaded topology"
+                        );
+                    } else if standby_iters.is_multiple_of(15) {
+                        debug!(
+                            event = EVENT_ECSTORE_INIT_STATUS,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                            stage = "pool_join_standby",
+                            standby_iters,
+                            elapsed_secs = join_wait_started.elapsed().as_secs(),
+                            "Still waiting in standby for elected pool writer to commit hot-reloaded topology"
+                        );
+                    }
+                    standby_iters = standby_iters.saturating_add(1);
+                    select! {
+                        _ = ctx.cancelled() => {
+                            return Err(Error::other(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "storage initialization cancelled while awaiting pool topology commit",
+                            )));
+                        }
+                        _ = instance_ctx.wait_pool_join_wakeup() => {}
+                        _ = sleep(standby_poll) => {}
+                    }
+                    continue;
+                }
                 error!("init err: {}", err);
                 error!("retry after  {} second", wait_sec);
-                sleep(Duration::from_secs(wait_sec)).await;
+                select! {
+                    _ = ctx.cancelled() => {
+                        return Err(Error::other(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "storage initialization cancelled",
+                        )));
+                    }
+                    _ = sleep(Duration::from_secs(wait_sec)) => {}
+                }
 
                 if exit_count > 10 {
                     return Err(Error::other("store init failed: init retry budget exhausted"));
@@ -752,7 +861,7 @@ impl ECStore {
         Ok(ec)
     }
 
-    async fn init_pool_metadata_for_startup(self: &Arc<Self>) -> Result<(PoolMeta, PoolMetaReplicaState)> {
+    pub(super) async fn init_pool_metadata_for_startup(self: &Arc<Self>) -> Result<(PoolMeta, PoolMetaReplicaState)> {
         let should_persist_pool_meta = self
             .pools
             .first()
@@ -1024,7 +1133,6 @@ impl ECStore {
         }
 
         let local_pool_indices = local_decommission_queue_prefix(&endpoints, &pool_indices)?;
-        let has_local_decommission_leadership = endpoints.as_ref().iter().any(pool_first_endpoint_is_local);
         let pool_meta_write_safe = self
             .ensure_pool_meta_side_effects_safe("decommission resume blocked while pool metadata requires recovery")
             .await
@@ -1040,14 +1148,47 @@ impl ECStore {
                 "Decommission watchdog waiting for pool metadata recovery"
             );
         }
+        let gen_rx = self.spawn_generation_background_workers(&endpoints, &rx);
+
+        runtime_sources::init_bucket_monitor_for_current_endpoints();
+        crate::bucket::bucket_target_sys::BucketTargetSys::get().start_heartbeat();
+
+        init_background_expiry(self.clone()).await;
+        crate::bucket::lifecycle::bucket_lifecycle_ops::init_background_stale_multipart_upload_cleanup(self.clone());
+
+        TransitionState::init(self.clone()).await;
+        crate::services::tier::tier::try_migrate_tiering_config(self.clone()).await;
+
+        if let Err(err) = runtime_sources::init_tier_config_mgr(self.clone()).await {
+            info!("TierConfigMgr init error: {}", err);
+        }
+
+        if rebalance_auto_start_deferred {
+            let store = self.clone();
+            tokio::spawn(resume_rebalance_after_init(store, gen_rx));
+        }
+
+        Ok(())
+    }
+
+    /// Rotate the per-generation worker cancellation token (cancelling any retired
+    /// generation's loops) and spawn generation-bound supervisors (`decommission`
+    /// watchdog, `pool.bin` transaction recovery, and `delete_recovery`) onto `self`.
+    pub(super) fn spawn_generation_background_workers(
+        self: &Arc<Self>,
+        endpoints: &EndpointServerPools,
+        parent_rx: &CancellationToken,
+    ) -> CancellationToken {
+        let gen_rx = self.ctx.rotate_generation_cancel(parent_rx);
+        let has_local_decommission_leadership = endpoints.as_ref().iter().any(pool_first_endpoint_is_local);
         if has_local_decommission_leadership {
             // The watchdog checks recovery safety and retries transient failures.
             // Resume persisted work without an unconditional cold-start delay.
-            tokio::spawn(supervise_local_decommission_after_init(self.clone(), rx.clone()));
+            tokio::spawn(supervise_local_decommission_after_init(self.clone(), gen_rx.clone()));
         }
 
         let recovery_store = self.clone();
-        let recovery_rx = rx.clone();
+        let recovery_rx = gen_rx.clone();
         tokio::spawn(async move {
             let mut delay = std::time::Duration::from_secs(5);
             loop {
@@ -1073,27 +1214,8 @@ impl ECStore {
             }
         });
 
-        super::delete_recovery_runtime::start_delete_recovery(self.clone(), rx.clone());
-
-        runtime_sources::init_bucket_monitor_for_current_endpoints();
-        crate::bucket::bucket_target_sys::BucketTargetSys::get().start_heartbeat();
-
-        init_background_expiry(self.clone()).await;
-        crate::bucket::lifecycle::bucket_lifecycle_ops::init_background_stale_multipart_upload_cleanup(self.clone());
-
-        TransitionState::init(self.clone()).await;
-        crate::services::tier::tier::try_migrate_tiering_config(self.clone()).await;
-
-        if let Err(err) = runtime_sources::init_tier_config_mgr(self.clone()).await {
-            info!("TierConfigMgr init error: {}", err);
-        }
-
-        if rebalance_auto_start_deferred {
-            let store = self.clone();
-            tokio::spawn(resume_rebalance_after_init(store, rx));
-        }
-
-        Ok(())
+        super::delete_recovery_runtime::start_delete_recovery(self.clone(), gen_rx.clone());
+        gen_rx
     }
 
     pub fn init_local_disks() {}
@@ -2093,6 +2215,147 @@ mod tests {
         node1
             .ensure_write_safe("converged non-elected creator")
             .expect("no latch remains after convergence");
+    }
+
+    #[tokio::test]
+    async fn test_single_pool_non_elected_follower_converges_without_latching_write_gate() {
+        let deployment_id = Uuid::new_v4();
+        let pool0 = Arc::new(StartupPoolMetaStorage::new(Vec::new()));
+        let pools = vec![pool0.clone()];
+        let mut elected = PoolMetaWriteState::for_startup_with_pool_bootstrap_authorities(
+            deployment_id,
+            vec![PoolMetaBootstrapAuthority::Fresh],
+            true,
+        );
+        let mut follower = PoolMetaWriteState::for_startup_with_pool_bootstrap_authorities(
+            deployment_id,
+            vec![PoolMetaBootstrapAuthority::None],
+            false,
+        );
+        assert!(!follower.bootstrap_identity_proven());
+
+        // Stage 1: before the elected writer mints a pending identity, the
+        // non-elected follower waits without writing or latching write_blocked.
+        establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut follower, false)
+            .await
+            .expect("single-pool follower writes no identity before bootstrap");
+        let err = load_pool_meta_for_startup(pools.clone(), &mut follower)
+            .await
+            .expect_err("follower waits for elected writer to establish cluster identity");
+        assert!(
+            err.to_string()
+                .contains("waiting for the elected writer to establish the cluster identity"),
+            "{err}"
+        );
+        follower
+            .ensure_write_safe("single-pool follower before identity")
+            .expect("waiting for initial identity must not latch the write gate");
+        assert_eq!(pool0.identity_write_attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(pool0.pool_meta_write_attempts.load(Ordering::SeqCst), 0);
+
+        // Stage 2: elected writer mints the nonce-bound pending identity, but
+        // has not yet published pool.bin; follower still waits unlatched.
+        establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut elected, true)
+            .await
+            .expect("elected writer mints single-pool pending identity");
+        let minted_writes = pool0.identity_write_attempts.load(Ordering::SeqCst);
+        assert_eq!(minted_writes, 1);
+        establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut follower, false)
+            .await
+            .expect("single-pool follower does not overwrite pending identity");
+        assert_eq!(pool0.identity_write_attempts.load(Ordering::SeqCst), minted_writes);
+        let err = load_pool_meta_for_startup(pools.clone(), &mut follower)
+            .await
+            .expect_err("follower waits for elected writer to publish pool.bin");
+        assert!(
+            err.to_string()
+                .contains("waiting for the elected writer to publish the initial pool.bin"),
+            "{err}"
+        );
+        follower
+            .ensure_write_safe("single-pool follower during pending identity")
+            .expect("waiting for initial pool.bin must not latch the write gate");
+        assert_eq!(pool0.pool_meta_write_attempts.load(Ordering::SeqCst), 0);
+
+        // Stage 3: elected writer commits V3 pool.bin and initialized identity;
+        // the same follower converges to write-ready with zero writes.
+        let (_, replica_state) = load_pool_meta_for_startup(pools.clone(), &mut elected)
+            .await
+            .expect("elected writer loads proven single-pool bootstrap");
+        persist_pool_meta_for_startup_if_safe(&init_test_pool_meta(None), pools.clone(), replica_state, &mut elected, true, true)
+            .await
+            .expect("elected writer commits V3 pool.bin and initialized identity");
+        let committed_identity_writes = pool0.identity_write_attempts.load(Ordering::SeqCst);
+        let committed_meta_writes = pool0.pool_meta_write_attempts.load(Ordering::SeqCst);
+
+        establish_pool_meta_bootstrap_identity_if_proven(pools.clone(), &mut follower, false)
+            .await
+            .expect("converged follower leaves initialized identity untouched");
+        load_pool_meta_for_startup(pools.clone(), &mut follower)
+            .await
+            .expect("published pool.bin admits single-pool follower");
+        complete_pool_meta_for_startup(pools, &mut follower, false, None, async {
+            panic!("converged follower must never execute intent retirement")
+        })
+        .await
+        .expect("converged single-pool follower completes startup read-only");
+        follower
+            .ensure_write_safe("converged single-pool follower")
+            .expect("converged follower remains write-ready");
+        assert_eq!(pool0.identity_write_attempts.load(Ordering::SeqCst), committed_identity_writes);
+        assert_eq!(pool0.pool_meta_write_attempts.load(Ordering::SeqCst), committed_meta_writes);
+    }
+
+    #[tokio::test]
+    async fn test_single_pool_non_elected_follower_escalates_hard_faults_to_latched_recovery() {
+        let deployment_id = Uuid::new_v4();
+        let initialized = initialized_pool_meta_identity_for_test(deployment_id, 1).expect("encode initialized identity");
+        let mut corrupt = pending_pool_meta_identity_for_test(deployment_id, 1, Uuid::new_v4()).expect("encode pending identity");
+        corrupt.truncate(4);
+        corrupt.extend_from_slice(b"corrupt single-pool identity");
+
+        for (label, bad_identity, expected_msg) in [
+            (
+                "initialized_missing_pool_meta",
+                initialized.clone(),
+                "initialized cluster identity exists",
+            ),
+            ("corrupt_identity_missing_pool_meta", corrupt, "corrupt"),
+        ] {
+            let pool0 = Arc::new(StartupPoolMetaStorage::new(Vec::new()));
+            inject_startup_object(&pool0, POOL_META_IDENTITY_NAME, bad_identity);
+            let pools = vec![pool0.clone()];
+            let mut follower = PoolMetaWriteState::for_startup_with_pool_bootstrap_authorities(
+                deployment_id,
+                vec![PoolMetaBootstrapAuthority::None],
+                false,
+            );
+
+            let err = load_pool_meta_for_startup(pools.clone(), &mut follower)
+                .await
+                .expect_err("hard fault on single-pool follower must fail closed");
+            assert!(error_chain_text(&err).contains(expected_msg), "case={label} err={err}");
+            let latch = follower
+                .ensure_write_safe("single-pool follower hard fault")
+                .expect_err("hard fault must latch the write gate");
+            assert_eq!(
+                latch.pool_metadata_failure().expect("typed recovery latch").kind,
+                crate::error::PoolMetadataFailure::RecoveryRequired,
+                "case={label} latch={latch}"
+            );
+
+            // A later healthy snapshot must not silently clear the recovery latch.
+            inject_startup_object(&pool0, POOL_META_IDENTITY_NAME, initialized.clone());
+            inject_startup_object(&pool0, POOL_META_NAME, startup_pool_meta_payload(&init_test_pool_meta(None)));
+            load_pool_meta_for_startup(pools, &mut follower)
+                .await
+                .expect("repaired snapshot remains readable for diagnostics");
+            follower
+                .ensure_write_safe("single-pool follower after later healthy replica")
+                .expect_err("recovery latch must remain active after hard fault");
+            assert_eq!(pool0.identity_write_attempts.load(Ordering::SeqCst), 0);
+            assert_eq!(pool0.pool_meta_write_attempts.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]
@@ -5857,6 +6120,351 @@ mod tests {
     }
 
     #[cfg(feature = "test-util")]
+    async fn stage_multipart_on_first_pool(
+        store: &crate::store::ECStore,
+        bucket: &str,
+        key: &str,
+        bytes: &[u8],
+        opts: &ObjectOptions,
+    ) -> (String, Vec<crate::storage_api_contracts::multipart::CompletePart>) {
+        use crate::storage_api_contracts::multipart::CompletePart;
+
+        let pool = &store.pools[0];
+        let upload = pool
+            .new_multipart_upload(bucket, key, opts)
+            .await
+            .expect("stage upload in pool 0");
+        let part = pool
+            .put_object_part(bucket, key, &upload.upload_id, 1, &mut PutObjReader::from_vec(bytes.to_vec()), opts)
+            .await
+            .expect("stage the part");
+        (
+            upload.upload_id,
+            vec![CompletePart {
+                part_num: part.part_num,
+                etag: part.etag,
+                ..Default::default()
+            }],
+        )
+    }
+
+    #[cfg(feature = "test-util")]
+    async fn seed_multipart_predecessors(
+        store: &crate::store::ECStore,
+        bucket: &str,
+        key: &str,
+        named_predecessor: bool,
+    ) -> (ObjectInfo, ObjectInfo) {
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                crate::bucket::metadata::OBJECT_LOCK_CONFIG,
+                b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>".to_vec(),
+            )
+            .await
+            .expect("enable Object Lock");
+        let peer = &store.pools[1];
+        let old = peer
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(vec![1; 20]),
+                &ObjectOptions {
+                    versioned: named_predecessor,
+                    user_defined: HashMap::from([(
+                        rustfs_filemeta::metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(),
+                        "ON".to_owned(),
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write protected predecessor in pool 1");
+        let head = peer
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(vec![2; 10]),
+                &ObjectOptions {
+                    versioned: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write a newer unprotected version in pool 1");
+        (old, head)
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(storage_class_env)]
+    async fn unconditional_multipart_checks_the_historical_null_for_object_lock_and_quota() {
+        let dirs = tempfile::tempdir().expect("store directory");
+        let (_ctx, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(dirs.path(), "mpu-null-predecessor", &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("mpu-null-{}", Uuid::new_v4().simple());
+        let key = "object";
+        let (old, head) = seed_multipart_predecessors(&store, &bucket, key, false).await;
+        let mut opts = ObjectOptions {
+            version_suspended: true,
+            ..Default::default()
+        };
+        assert!(opts.set_quota_admission(30, 30));
+        let (upload, parts) = stage_multipart_on_first_pool(&store, &bucket, key, &[3; 20], &opts).await;
+        let denied = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &upload, parts.clone(), &opts)
+            .await
+            .expect_err("the historical null is under legal hold in pool 1");
+        assert!(matches!(denied, StorageError::PrefixAccessDenied(_, _)));
+        let null = ObjectOptions {
+            version_id: Some(Uuid::nil().to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            store.pools[1]
+                .get_object_info(&bucket, key, &null)
+                .await
+                .expect("preserved null")
+                .etag,
+            old.etag
+        );
+        assert_eq!(
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("unchanged head")
+                .version_id,
+            head.version_id
+        );
+        store.pools[1]
+            .get_disks_by_key(key)
+            .put_object_metadata(
+                &bucket,
+                key,
+                &ObjectOptions {
+                    eval_metadata: Some(HashMap::from([(
+                        rustfs_filemeta::metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(),
+                        "OFF".to_owned(),
+                    )])),
+                    ..null
+                },
+            )
+            .await
+            .expect("release the legal hold on the historical null");
+        let completed = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &upload, parts, &opts)
+            .await
+            .expect("retry the same upload and replace 20 bytes in a full bucket");
+        assert!(completed.version_id.is_none_or(|id| id.is_nil()));
+        assert_ne!(completed.etag, old.etag);
+        assert!(completed.mod_time > head.mod_time);
+        assert_eq!(completed.put_usage.expect("replacement usage").replaced_size(), 20);
+        assert_eq!(
+            store.pools[1]
+                .get_object_info(
+                    &bucket,
+                    key,
+                    &ObjectOptions {
+                        version_id: Some(head.version_id.expect("named head").to_string()),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .expect("preserved named version")
+                .etag,
+            head.etag
+        );
+        shutdown.cancel();
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(storage_class_env)]
+    async fn multipart_reads_remote_history_only_for_an_explicit_named_replacement() {
+        use crate::disk::lifecycle_test_io::Observer;
+        use crate::storage_api_contracts::object::HTTPPreconditions;
+
+        let dirs = tempfile::tempdir().expect("store directory");
+        let (_ctx, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(dirs.path(), "mpu-named-predecessor", &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("mpu-named-{}", Uuid::new_v4().simple());
+        let key = "object";
+        let (old, head) = seed_multipart_predecessors(&store, &bucket, key, true).await;
+        let old_id = old.version_id.expect("named predecessor");
+        let opts = ObjectOptions {
+            versioned: true,
+            ..Default::default()
+        };
+        let (explicit, explicit_parts) = stage_multipart_on_first_pool(
+            &store,
+            &bucket,
+            key,
+            b"replace the retained version",
+            &ObjectOptions {
+                version_id: Some(old_id.to_string()),
+                ..opts.clone()
+            },
+        )
+        .await;
+        let (fresh, fresh_parts) = stage_multipart_on_first_pool(&store, &bucket, key, b"new version", &opts).await;
+        let reads = Observer::new(&bucket);
+        let condition = ObjectOptions {
+            http_preconditions: Some(HTTPPreconditions {
+                if_match: Some(head.etag.expect("current ETag")),
+                ..Default::default()
+            }),
+            ..opts.clone()
+        };
+        let completed = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &fresh, fresh_parts, &condition)
+            .await
+            .expect("publish a fresh named version beside a retained historical version");
+        let id = completed.version_id.expect("fresh UUID");
+        assert_ne!(id, old_id);
+        assert_ne!(Some(id), head.version_id);
+        assert_eq!(completed.put_usage.expect("usage for fresh version").replaced_size(), 0);
+        assert!(
+            reads.snapshot().reads.iter().all(|name| name != key),
+            "a live head proves a fresh version appends without reading the complete history"
+        );
+        let denied = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &explicit, explicit_parts, &opts)
+            .await
+            .expect_err("the version requested at initiation remains protected");
+        assert!(matches!(denied, StorageError::PrefixAccessDenied(_, _)));
+        assert!(
+            reads.snapshot().reads.iter().any(|name| name == key),
+            "an explicit historical replacement must be located before publication"
+        );
+        assert_eq!(
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("preserved fresh head")
+                .version_id,
+            Some(id)
+        );
+        shutdown.cancel();
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(storage_class_env)]
+    async fn conditional_multipart_matches_the_current_pool_and_rechecks_concurrent_writes() {
+        use crate::set_disk::{MultipartCommitBarrier, MultipartCommitPause};
+        use crate::storage_api_contracts::object::HTTPPreconditions;
+
+        let if_match = |info: &ObjectInfo| ObjectOptions {
+            http_preconditions: Some(HTTPPreconditions {
+                if_match: Some(info.etag.clone().expect("object ETag")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let dirs = tempfile::tempdir().expect("store directory");
+        let (_ctx, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(dirs.path(), "conditional-mpu-writes", &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = format!("conditional-mpu-{}", uuid::Uuid::new_v4().simple());
+        let key = "object";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let write_peer = async |body: &[u8], mod_time| {
+            store.pools[1]
+                .put_object(
+                    &bucket,
+                    key,
+                    &mut PutObjReader::from_vec(body.to_vec()),
+                    &ObjectOptions {
+                        mod_time: Some(mod_time),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("write on the other pool")
+        };
+        let future_time = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let existing = write_peer(b"old", future_time).await;
+        let (upload, parts) =
+            stage_multipart_on_first_pool(&store, &bucket, key, b"first completion", &ObjectOptions::default()).await;
+        let first = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &upload, parts, &if_match(&existing))
+            .await
+            .expect("match the object in pool 1 and publish the upload in pool 0");
+        assert!(first.mod_time > existing.mod_time);
+        assert_eq!(
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("current completion")
+                .etag,
+            first.etag
+        );
+
+        let (upload, parts) =
+            stage_multipart_on_first_pool(&store, &bucket, key, b"retryable completion", &ObjectOptions::default()).await;
+        let paused = MultipartCommitBarrier::install(&bucket, key, MultipartCommitPause::BeforeConditionalNamespace);
+        let complete = tokio::spawn({
+            let (store, bucket, upload, parts, condition) =
+                (store.clone(), bucket.clone(), upload.clone(), parts.clone(), if_match(&first));
+            async move {
+                store
+                    .complete_multipart_upload(&bucket, key, &upload, parts, &condition)
+                    .await
+            }
+        });
+        paused.wait_until_paused().await;
+        let winner = write_peer(b"concurrent write", future_time + time::Duration::seconds(1)).await;
+        drop(paused);
+        assert_eq!(
+            complete
+                .await
+                .expect("completion task")
+                .expect_err("the concurrent write changed the current ETag"),
+            StorageError::PreconditionFailed
+        );
+        assert_eq!(
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("concurrent winner")
+                .etag,
+            winner.etag
+        );
+        let retry = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &upload, parts.clone(), &if_match(&winner))
+            .await
+            .expect("retry the same staged upload with the current ETag");
+        assert!(retry.mod_time > winner.mod_time);
+        let replay = store
+            .clone()
+            .complete_multipart_upload(&bucket, key, &upload, parts, &if_match(&retry))
+            .await
+            .expect("a matching condition may replay the published upload");
+        assert!(replay.multipart_completion_replayed);
+        assert_eq!(replay.data_dir, retry.data_dir);
+        assert!(replay.put_usage.is_none());
+        shutdown.cancel();
+    }
+
+    #[cfg(feature = "test-util")]
     #[tokio::test]
     #[serial_test::serial(storage_class_env)]
     async fn conditional_multipart_must_not_commit_against_an_older_readable_pool() {
@@ -7399,6 +8007,340 @@ mod tests {
             matches!(target_err, StorageError::ObjectNotFound(_, _)),
             "target pool should report object not found after DeleteObjects, got {target_err:?}"
         );
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(storage_class_env)]
+    async fn delete_object_worm_locked_version_on_rebalancing_pool_returns_access_denied() {
+        let temp_dir = tempfile::tempdir().expect("create single-delete WORM rebalance store dir");
+        let (_ctx, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "single-delete-worm-rebalance", &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+
+        let bucket = format!("worm-del-rebal-{}", uuid::Uuid::new_v4());
+        let locked_object = "worm-locked.bin";
+        let unlocked_object = "unlocked-source.bin";
+        store
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    lock_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create Object-Lock-enabled bucket");
+
+        let retain_until = (OffsetDateTime::now_utc() + time::Duration::days(7))
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("format RFC3339 retain-until timestamp");
+        let compliance_version_id = uuid::Uuid::new_v4();
+        let mut locked_reader = PutObjReader::from_vec(b"immutable-worm-payload".to_vec());
+        store.pools[0]
+            .put_object(
+                &bucket,
+                locked_object,
+                &mut locked_reader,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(compliance_version_id.to_string()),
+                    user_defined: HashMap::from([
+                        (rustfs_filemeta::metadata_keys::OBJECT_LOCK_MODE.to_string(), "COMPLIANCE".to_string()),
+                        (rustfs_filemeta::metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), retain_until),
+                        (rustfs_filemeta::metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(), "ON".to_string()),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write WORM-locked version on source pool 0");
+
+        let unlocked_version_id = uuid::Uuid::new_v4();
+        let mut unlocked_reader = PutObjReader::from_vec(b"unlocked-payload".to_vec());
+        store.pools[0]
+            .put_object(
+                &bucket,
+                unlocked_object,
+                &mut unlocked_reader,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(unlocked_version_id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write unlocked version on source pool 0");
+
+        let mut pool_stats = vec![RebalanceStats::default(); store.pools.len()];
+        pool_stats[0] = RebalanceStats {
+            participating: true,
+            info: RebalanceInfo {
+                start_time: Some(OffsetDateTime::now_utc()),
+                status: RebalStatus::Started,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        *store.rebalance_meta.write().await = Some(RebalanceMeta {
+            id: uuid::Uuid::new_v4().to_string(),
+            pool_stats,
+            ..Default::default()
+        });
+        assert!(store.is_pool_rebalancing(0).await, "pool 0 must be marked as actively rebalancing");
+
+        for replication_request in [false, true] {
+            let err = store
+                .delete_object(
+                    &bucket,
+                    locked_object,
+                    ObjectOptions {
+                        versioned: true,
+                        version_id: Some(compliance_version_id.to_string()),
+                        replication_request,
+                        object_lock_delete: Some(crate::storage_api_contracts::object::ObjectLockDeleteOptions {
+                            bypass_governance: true,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("deleting a WORM-locked version on a rebalancing pool must fail");
+            assert!(
+                matches!(err, StorageError::PrefixAccessDenied(_, _)),
+                "expected PrefixAccessDenied (403 AccessDenied) for replication_request={replication_request}, got {err:?}"
+            );
+        }
+
+        let unlocked_err = store
+            .delete_object(
+                &bucket,
+                unlocked_object,
+                ObjectOptions {
+                    versioned: true,
+                    version_id: Some(unlocked_version_id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("unlocked version delete on an active rebalance source pool must still fence with SlowDown");
+        assert!(
+            matches!(unlocked_err, StorageError::SlowDown),
+            "expected SlowDown for unlocked version on rebalancing pool, got {unlocked_err:?}"
+        );
+
+        let preserved = store.pools[0]
+            .get_object_info(
+                &bucket,
+                locked_object,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(compliance_version_id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("WORM-locked version must remain intact on source pool 0");
+        assert_eq!(preserved.version_id, Some(compliance_version_id));
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(storage_class_env)]
+    async fn delete_objects_worm_locked_version_on_rebalancing_pool_returns_access_denied() {
+        let temp_dir = tempfile::tempdir().expect("create batch-delete WORM rebalance store dir");
+        let (_ctx, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "batch-delete-worm-rebalance", &[4, 4])).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+
+        let bucket = format!("worm-bdel-rebal-{}", uuid::Uuid::new_v4());
+        let compliance_object = "compliance-source.bin";
+        let governance_object = "governance-source.bin";
+        let target_object = "unlocked-target.bin";
+        store
+            .make_bucket(
+                &bucket,
+                &MakeBucketOptions {
+                    lock_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create Object-Lock-enabled bucket");
+
+        let retain_until = (OffsetDateTime::now_utc() + time::Duration::days(7))
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("format RFC3339 retain-until timestamp");
+        let compliance_vid = uuid::Uuid::new_v4();
+        let mut compliance_reader = PutObjReader::from_vec(b"compliance-body".to_vec());
+        store.pools[0]
+            .put_object(
+                &bucket,
+                compliance_object,
+                &mut compliance_reader,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(compliance_vid.to_string()),
+                    user_defined: HashMap::from([
+                        (rustfs_filemeta::metadata_keys::OBJECT_LOCK_MODE.to_string(), "COMPLIANCE".to_string()),
+                        (
+                            rustfs_filemeta::metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(),
+                            retain_until.clone(),
+                        ),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write COMPLIANCE version on source pool 0");
+
+        let governance_vid = uuid::Uuid::new_v4();
+        let mut governance_reader = PutObjReader::from_vec(b"governance-body".to_vec());
+        store.pools[0]
+            .put_object(
+                &bucket,
+                governance_object,
+                &mut governance_reader,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(governance_vid.to_string()),
+                    user_defined: HashMap::from([
+                        (rustfs_filemeta::metadata_keys::OBJECT_LOCK_MODE.to_string(), "GOVERNANCE".to_string()),
+                        (rustfs_filemeta::metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), retain_until),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write GOVERNANCE version on source pool 0");
+
+        let target_vid = uuid::Uuid::new_v4();
+        let mut target_reader = PutObjReader::from_vec(b"target-body".to_vec());
+        store.pools[1]
+            .put_object(
+                &bucket,
+                target_object,
+                &mut target_reader,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(target_vid.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write unlocked version on target pool 1");
+
+        let mut pool_stats = vec![RebalanceStats::default(); store.pools.len()];
+        pool_stats[0] = RebalanceStats {
+            participating: true,
+            info: RebalanceInfo {
+                start_time: Some(OffsetDateTime::now_utc()),
+                status: RebalStatus::Started,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        *store.rebalance_meta.write().await = Some(RebalanceMeta {
+            id: uuid::Uuid::new_v4().to_string(),
+            pool_stats,
+            ..Default::default()
+        });
+        assert!(store.is_pool_rebalancing(0).await, "pool 0 must be marked as actively rebalancing");
+
+        let (deleted, errs) = store
+            .delete_objects(
+                &bucket,
+                vec![
+                    crate::storage_api_contracts::object::ObjectToDelete {
+                        object_name: compliance_object.to_string(),
+                        version_id: Some(compliance_vid),
+                        ..Default::default()
+                    },
+                    crate::storage_api_contracts::object::ObjectToDelete {
+                        object_name: governance_object.to_string(),
+                        version_id: Some(governance_vid),
+                        ..Default::default()
+                    },
+                    crate::storage_api_contracts::object::ObjectToDelete {
+                        object_name: target_object.to_string(),
+                        version_id: Some(target_vid),
+                        ..Default::default()
+                    },
+                ],
+                ObjectOptions {
+                    versioned: true,
+                    object_lock_delete: Some(crate::storage_api_contracts::object::ObjectLockDeleteOptions {
+                        bypass_governance: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(errs[0], Some(StorageError::PrefixAccessDenied(_, _))),
+            "COMPLIANCE version on rebalancing pool must fail with PrefixAccessDenied, got {:?}",
+            errs[0]
+        );
+        assert!(
+            matches!(errs[1], Some(StorageError::PrefixAccessDenied(_, _))),
+            "GOVERNANCE version without bypass on rebalancing pool must fail with PrefixAccessDenied, got {:?}",
+            errs[1]
+        );
+        assert!(
+            errs[2].is_none() && deleted[2].found && deleted[2].object_name == target_object,
+            "unlocked version on non-rebalancing pool 1 must still be deleted: deleted={:?}, err={:?}",
+            deleted[2],
+            errs[2]
+        );
+
+        let (_deleted_bypass, errs_bypass) = store
+            .delete_objects(
+                &bucket,
+                vec![
+                    crate::storage_api_contracts::object::ObjectToDelete {
+                        object_name: compliance_object.to_string(),
+                        version_id: Some(compliance_vid),
+                        ..Default::default()
+                    },
+                    crate::storage_api_contracts::object::ObjectToDelete {
+                        object_name: governance_object.to_string(),
+                        version_id: Some(governance_vid),
+                        ..Default::default()
+                    },
+                ],
+                ObjectOptions {
+                    versioned: true,
+                    object_lock_delete: Some(crate::storage_api_contracts::object::ObjectLockDeleteOptions {
+                        bypass_governance: true,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(errs_bypass[0], Some(StorageError::PrefixAccessDenied(_, _))),
+            "COMPLIANCE version must remain PrefixAccessDenied even with bypass_governance=true, got {:?}",
+            errs_bypass[0]
+        );
+        assert!(
+            !matches!(errs_bypass[1], Some(StorageError::PrefixAccessDenied(_, _))),
+            "GOVERNANCE version with bypass_governance=true must not fail Object Lock check, got {:?}",
+            errs_bypass[1]
+        );
+        store.pools[0]
+            .get_object_info(
+                &bucket,
+                governance_object,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(governance_vid.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("active rebalance source pool object must still not be physically mutated by DeleteObjects");
 
         shutdown.cancel();
     }

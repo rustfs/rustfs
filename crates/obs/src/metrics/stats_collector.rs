@@ -28,18 +28,20 @@ use crate::metrics::collectors::{
     DriveDetailedStats, DriveRuntimeDetailedStats, ErasureSetStats, HostNetworkStats, IamStats, IlmActionTaskStats,
     IlmBackpressureStats, IlmQueueTaskStats, IlmRuntimeStats, IlmStats, IlmTaskEventStats, MemoryStats, NetworkStats,
     OdmBackfillRuntimeStats, OnDemandMigrationBucketStats, ProcessStats, ProcessStatusType, ReplicationMetricsSnapshot,
-    ResourceStats, ScannerRuntimeStats, ScannerStats, TierRequestStats,
+    ResourceStats, ScannerRuntimeStats, ScannerStats, TierInventoryEntry, TierRequestStats, TierTransitionLast24hEntry,
+    TierUsageSnapshot,
 };
 use crate::metrics::runtime_sources::{ObsIlmRuntimeSnapshot, bucket_monitor_handle, iam_metrics_snapshot, ilm_runtime_snapshot};
 use crate::metrics::{
-    BucketOperations, BucketOptions, ObsBucketReplicationStatsSnapshot, ObsEcstoreResult, ObsStore, StorageAdminApi,
-    obs_bucket_replication_stats_snapshot, obs_get_quota_config, obs_get_total_usable_capacity,
-    obs_get_total_usable_capacity_free, obs_load_compression_total_from_memory, obs_load_data_usage_from_backend,
-    obs_on_demand_migration_backfill_snapshot, obs_on_demand_migration_snapshot, obs_replication_site_stats_snapshot,
-    obs_resolve_object_store_handle,
+    BucketOperations, BucketOptions, ObsBucketReplicationStatsSnapshot, ObsStore, ObsTierCounter, StorageAdminApi,
+    obs_bucket_quota_limits_for_metrics, obs_bucket_replication_stats_snapshot, obs_configured_remote_tier_types,
+    obs_get_total_usable_capacity, obs_get_total_usable_capacity_free, obs_load_compression_total_from_memory,
+    obs_load_data_usage_from_backend, obs_local_tier_daily_stats, obs_on_demand_migration_backfill_snapshot,
+    obs_on_demand_migration_snapshot, obs_replication_site_stats_snapshot, obs_resolve_object_store_handle,
 };
 use crate::node_identity::current_local_node_identity;
 use jiff::Timestamp;
+use rustfs_data_usage::{DataUsageInfo, TierStats};
 use rustfs_heal_contracts::heal_channel::HealScanMode;
 use rustfs_io_metrics::internode_metrics::global_internode_metrics;
 use rustfs_io_metrics::{
@@ -65,29 +67,6 @@ const EVENT_METRICS_COLLECTOR_STATE: &str = "metrics_collector_state";
 type ObsStorageInfo = <ObsStore as StorageAdminApi>::StorageInfo;
 type ObsBackendInfo = <ObsStore as StorageAdminApi>::BackendInfo;
 
-#[derive(Default)]
-struct ObsDataUsageInfo {
-    last_update: Option<SystemTime>,
-    usage_snapshot_complete: bool,
-    usage_snapshot_converged: bool,
-    buckets_count: u64,
-    objects_total_count: u64,
-    versions_total_count: u64,
-    delete_markers_total_count: u64,
-    objects_total_size: u64,
-    buckets_usage: HashMap<String, ObsBucketUsageInfo>,
-}
-
-#[derive(Default)]
-struct ObsBucketUsageInfo {
-    size: u64,
-    objects_count: u64,
-    object_size_histogram: HashMap<String, u64>,
-    object_versions_histogram: HashMap<String, u64>,
-    versions_count: u64,
-    delete_markers_count: u64,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 struct ObsBucketReplicationBandwidthStats {
     bucket: String,
@@ -100,52 +79,31 @@ fn usize_to_u64_saturating(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-async fn load_obs_data_usage_from_backend(store: Arc<ObsStore>) -> ObsEcstoreResult<ObsDataUsageInfo> {
-    let data_usage = obs_load_data_usage_from_backend(store).await?;
-    let usage_snapshot_complete = data_usage.is_complete_bucket_usage_snapshot();
-
-    Ok(ObsDataUsageInfo {
-        last_update: data_usage.last_update,
-        usage_snapshot_complete,
-        usage_snapshot_converged: data_usage.usage_snapshot_converged == Some(true),
-        buckets_count: data_usage.buckets_count,
-        objects_total_count: data_usage.objects_total_count,
-        versions_total_count: data_usage.versions_total_count,
-        delete_markers_total_count: data_usage.delete_markers_total_count,
-        objects_total_size: data_usage.objects_total_size,
-        buckets_usage: data_usage
-            .buckets_usage
-            .into_iter()
-            .map(|(bucket, usage)| {
-                (
-                    bucket,
-                    ObsBucketUsageInfo {
-                        size: usage.size,
-                        objects_count: usage.objects_count,
-                        object_size_histogram: usage.object_size_histogram,
-                        object_versions_histogram: usage.object_versions_histogram,
-                        versions_count: usage.versions_count,
-                        delete_markers_count: usage.delete_markers_count,
-                    },
-                )
-            })
-            .collect(),
-    })
+fn projected_usage_has_source_generations(usage: &DataUsageInfo) -> bool {
+    if !usage.usage_snapshot_admin_projection || usage.last_update.is_none() {
+        return false;
+    }
+    let mut sources = usage
+        .usage_snapshot_set_states
+        .iter()
+        .filter(|state| !state.tombstone)
+        .peekable();
+    sources.peek().is_some() && sources.all(|state| state.scanner_epoch.is_some() && state.scanner_cycle.is_some())
 }
 
-fn bucket_usage_metric_values(data_usage: Option<&ObsDataUsageInfo>, bucket: &str) -> (Option<u64>, Option<u64>) {
-    data_usage
-        .filter(|usage| usage.usage_snapshot_complete)
+fn bucket_usage_metric_values(usage: Option<&DataUsageInfo>, bucket: &str) -> (Option<u64>, Option<u64>) {
+    usage
         .and_then(|usage| usage.buckets_usage.get(bucket))
         .map(|usage| (Some(usage.size), Some(usage.objects_count)))
         .unwrap_or((None, None))
 }
 
-fn data_usage_snapshot_covers_bucket_namespace(data_usage: &ObsDataUsageInfo, buckets: &HashSet<String>) -> bool {
-    data_usage.usage_snapshot_complete
-        && u64::try_from(buckets.len()).ok() == Some(data_usage.buckets_count)
-        && buckets.len() == data_usage.buckets_usage.len()
-        && buckets.iter().all(|bucket| data_usage.buckets_usage.contains_key(bucket))
+fn usage_covers_bucket_namespace<'a>(usage: &DataUsageInfo, names: impl Iterator<Item = &'a str>) -> bool {
+    let mut names = names.filter(|name| !name.starts_with('.'));
+    let measured = usage.buckets_usage.len();
+    u64::try_from(measured).ok() == Some(usage.buckets_count)
+        && (measured > 0 || usage.is_complete_bucket_usage_snapshot())
+        && names.try_fold(0, |count, name| usage.buckets_usage.contains_key(name).then_some(count + 1)) == Some(measured)
 }
 
 fn resolve_obs_object_store_handle() -> Option<Arc<ObsStore>> {
@@ -171,14 +129,6 @@ fn obs_total_usable_capacity_free_bytes(storage_info: &ObsStorageInfo) -> u64 {
 
 fn usable_capacity_used_bytes(usable_capacity: u64, free_bytes: u64) -> u64 {
     usable_capacity.saturating_sub(free_bytes)
-}
-
-async fn obs_bucket_quota_limit_bytes(bucket: &str) -> u64 {
-    obs_get_quota_config(bucket)
-        .await
-        .ok()
-        .and_then(|(quota, _)| quota.get_quota_limit())
-        .unwrap_or(0)
 }
 
 fn obs_bucket_replication_bandwidth_stats() -> Option<Vec<ObsBucketReplicationBandwidthStats>> {
@@ -533,11 +483,8 @@ fn cluster_drive_stats_from_storage(storage: &ObsStorageInfo, local_server: &str
         .collect()
 }
 
-/// Collect cluster and cluster-health statistics from a single storage snapshot.
-pub(crate) async fn collect_cluster_storage_snapshot() -> Option<ClusterStorageSnapshot> {
-    let store = resolve_obs_object_store_handle()?;
-
-    let storage_info = StorageAdminApi::storage_info(store.as_ref()).await;
+async fn collect_cluster_storage_snapshot(store: &ObsStore) -> Option<ClusterStorageSnapshot> {
+    let storage_info = StorageAdminApi::storage_info(store).await;
     if storage_info.disks.is_empty() && storage_info.backend.drives_per_set.is_empty() {
         return None;
     }
@@ -564,17 +511,6 @@ pub(crate) async fn collect_cluster_storage_snapshot() -> Option<ClusterStorageS
         })
         .count() as u64;
 
-    let data_usage = match load_obs_data_usage_from_backend(store).await {
-        Ok(data_usage) if data_usage.usage_snapshot_complete => Some(data_usage),
-        Ok(_) => None,
-        Err(error) => {
-            warn!(event = EVENT_METRICS_COLLECTOR_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_COLLECTOR, collector = "cluster_stats", result = "data_usage_load_failed", error = %error, "metrics collector state changed");
-            None
-        }
-    };
-    let buckets_count = data_usage.as_ref().map(|usage| usage.buckets_count);
-    let objects_count = data_usage.as_ref().map(|usage| usage.objects_total_count);
-
     let mut online = 0u64;
     let mut offline = 0u64;
     for disk in &storage_info.disks {
@@ -593,8 +529,7 @@ pub(crate) async fn collect_cluster_storage_snapshot() -> Option<ClusterStorageS
             free_bytes: free,
             stale_capacity_drives,
             missing_capacity_drives,
-            objects_count,
-            buckets_count,
+            ..Default::default()
         },
         health: ClusterHealthStats {
             drives_offline_count: offline,
@@ -606,9 +541,45 @@ pub(crate) async fn collect_cluster_storage_snapshot() -> Option<ClusterStorageS
     })
 }
 
+/// Share one usage projection while storage capacity and usage settle independently.
+pub(crate) async fn collect_cluster_storage_and_usage(
+    publish_usage: impl FnOnce(Option<ClusterUsageObservation>),
+) -> Option<ClusterStorageSnapshot> {
+    let Some(store) = resolve_obs_object_store_handle() else {
+        publish_usage(None);
+        return None;
+    };
+    let collect_usage = async {
+        let mut usage = match obs_load_data_usage_from_backend(store.clone()).await {
+            Ok(usage) => Some(ClusterUsageObservation::new(store.clone(), usage)),
+            Err(error) => {
+                warn!(event = EVENT_METRICS_COLLECTOR_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_COLLECTOR, collector = "cluster_stats", result = "data_usage_load_failed", error = %error, "metrics collector state changed");
+                None
+            }
+        };
+        let counts = if let Some(usage) = &mut usage
+            && (usage.data.is_complete_bucket_usage_snapshot() || usage.covers_namespace().await)
+        {
+            Some((usage.data.objects_total_count, usage.data.buckets_count))
+        } else {
+            None
+        };
+        publish_usage(usage);
+        counts
+    };
+
+    let (storage, counts) = tokio::join!(collect_cluster_storage_snapshot(&store), collect_usage);
+    let mut storage = storage?;
+    if let Some((objects, buckets)) = counts {
+        storage.cluster.objects_count = Some(objects);
+        storage.cluster.buckets_count = Some(buckets);
+    }
+    Some(storage)
+}
+
 /// Collect cluster statistics using the same observer snapshot as topology and health.
 pub async fn collect_cluster_and_health_stats() -> (ClusterStats, ClusterHealthStats) {
-    collect_cluster_storage_snapshot()
+    collect_cluster_storage_and_usage(drop)
         .await
         .map(|snapshot| (snapshot.cluster, snapshot.health))
         .unwrap_or_default()
@@ -623,8 +594,13 @@ pub async fn collect_cluster_stats() -> ClusterStats {
 
 /// Collect cluster health statistics from the storage layer.
 pub async fn collect_cluster_health_stats() -> ClusterHealthStats {
-    let (_, cluster_health_stats) = collect_cluster_and_health_stats().await;
-    cluster_health_stats
+    let Some(store) = resolve_obs_object_store_handle() else {
+        return ClusterHealthStats::default();
+    };
+    collect_cluster_storage_snapshot(&store)
+        .await
+        .map(|snapshot| snapshot.health)
+        .unwrap_or_default()
 }
 
 /// Collect bucket statistics from the storage layer.
@@ -636,8 +612,10 @@ pub async fn collect_bucket_stats() -> Option<Vec<BucketStats>> {
     let store = resolve_obs_object_store_handle()?;
 
     // Load data usage info from backend to get bucket sizes and object counts
-    let data_usage = match load_obs_data_usage_from_backend(store.clone()).await {
-        Ok(info) => Some(info),
+    let data_usage = match obs_load_data_usage_from_backend(store.clone()).await {
+        Ok(info) => {
+            Some(info).filter(|usage| usage.is_complete_bucket_usage_snapshot() || projected_usage_has_source_generations(usage))
+        }
         Err(e) => {
             warn!(event = EVENT_METRICS_COLLECTOR_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_COLLECTOR, collector = "bucket_stats", result = "data_usage_load_failed", error = %e, "metrics collector state changed");
             None
@@ -648,6 +626,7 @@ pub async fn collect_bucket_stats() -> Option<Vec<BucketStats>> {
     let buckets = match store
         .list_bucket(&BucketOptions {
             cached: true,
+            no_metadata: true,
             ..Default::default()
         })
         .await
@@ -669,17 +648,18 @@ pub async fn collect_bucket_stats() -> Option<Vec<BucketStats>> {
         // Get size and objects_count from data usage info
         let (size_bytes, objects_count) = bucket_usage_metric_values(data_usage.as_ref(), &bucket.name);
 
-        // Get quota from bucket metadata
-        let quota_bytes = obs_bucket_quota_limit_bytes(&bucket.name).await;
-
         stats.push(BucketStats {
             name: bucket.name,
             size_bytes,
             objects_count,
-            quota_bytes,
+            quota_bytes: 0,
         });
     }
 
+    let limits = obs_bucket_quota_limits_for_metrics(stats.iter().map(|bucket| bucket.name.as_str()), None).await?;
+    for (bucket, quota_bytes) in stats.iter_mut().zip(limits) {
+        bucket.quota_bytes = quota_bytes;
+    }
     Some(stats)
 }
 
@@ -1228,103 +1208,210 @@ pub async fn collect_iam_stats() -> Option<IamStats> {
     })
 }
 
-/// Collect cluster and per-bucket usage metrics from backend usage snapshots.
-///
-/// This reads persisted usage data via `load_data_usage_from_backend()` and
-/// builds cluster totals plus per-bucket distributions from the returned
-/// histograms. It does not trigger an inline object-data rescan.
+/// Collect cluster and per-bucket usage metrics from a measured usage snapshot.
 pub async fn collect_cluster_usage_metric_stats() -> Option<(ClusterUsageStats, Vec<BucketUsageStats>)> {
     let store = resolve_obs_object_store_handle()?;
-    let data_usage = load_obs_data_usage_from_backend(store.clone()).await.ok()?;
-    let bucket_namespace = store
-        .list_bucket(&BucketOptions {
-            cached: true,
-            no_metadata: true,
-            ..Default::default()
-        })
-        .await
-        .ok()?
-        .into_iter()
-        .filter(|bucket| !bucket.name.starts_with('.'))
-        .map(|bucket| bucket.name)
-        .collect::<HashSet<_>>();
-    collect_cluster_usage_metric_stats_from_data_usage(data_usage, &bucket_namespace).await
+    let usage = obs_load_data_usage_from_backend(store.clone()).await.ok()?;
+    ClusterUsageObservation::new(store, usage).into_metrics(None).await
 }
 
-async fn collect_cluster_usage_metric_stats_from_data_usage(
-    data_usage: ObsDataUsageInfo,
-    bucket_namespace: &HashSet<String>,
-) -> Option<(ClusterUsageStats, Vec<BucketUsageStats>)> {
-    if !data_usage_snapshot_covers_bucket_namespace(&data_usage, bucket_namespace) {
+pub(crate) struct ClusterUsageObservation {
+    store: Arc<ObsStore>,
+    data: DataUsageInfo,
+    namespace_covered: Option<bool>,
+}
+
+impl ClusterUsageObservation {
+    fn new(store: Arc<ObsStore>, data: DataUsageInfo) -> Self {
+        Self {
+            store,
+            data,
+            namespace_covered: None,
+        }
+    }
+
+    async fn covers_namespace(&mut self) -> bool {
+        if let Some(covered) = self.namespace_covered {
+            return covered;
+        }
+        let covered = usage_covers_live_namespace(&self.store, &self.data).await;
+        self.namespace_covered = Some(covered);
+        covered
+    }
+
+    pub(crate) async fn into_metrics(
+        mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<(ClusterUsageStats, Vec<BucketUsageStats>)> {
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) || !self.covers_namespace().await {
+            return None;
+        }
+        collect_cluster_usage_metrics_from_snapshot(self.data, deadline).await
+    }
+}
+
+async fn usage_covers_live_namespace(store: &ObsStore, usage: &DataUsageInfo) -> bool {
+    let opts = BucketOptions {
+        cached: true,
+        no_metadata: true,
+        ..Default::default()
+    };
+    let buckets = if usage.is_complete_bucket_usage_snapshot() {
+        store.list_bucket(&opts).await.ok()
+    } else if !usage.buckets_usage.is_empty() && projected_usage_has_source_generations(usage) {
+        // ECStore supplies the live set layout from this same namespace read.
+        store.list_bucket_for_scanner(&opts).await.ok().and_then(|listing| {
+            let sources = listing.set_buckets.iter().map(|scope| (scope.pool_index, scope.set_index));
+            projected_usage_covers_live_sets(usage, listing.topology_complete, sources).then_some(listing.buckets)
+        })
+    } else {
+        None
+    };
+    // Both listings deduplicate names before returning them.
+    buckets.is_some_and(|buckets| usage_covers_bucket_namespace(usage, buckets.iter().map(|bucket| bucket.name.as_str())))
+}
+
+fn projected_usage_covers_live_sets(
+    usage: &DataUsageInfo,
+    topology_complete: bool,
+    mut live_sources: impl Iterator<Item = (usize, usize)>,
+) -> bool {
+    if !topology_complete {
+        return false;
+    }
+    let mut expected = HashSet::with_capacity(usage.usage_snapshot_set_states.len());
+    usage
+        .usage_snapshot_set_states
+        .iter()
+        .filter(|state| !state.tombstone)
+        .all(|state| expected.insert((state.pool_index, state.set_index)))
+        && live_sources.all(|(pool, set)| {
+            u64::try_from(pool)
+                .ok()
+                .zip(u64::try_from(set).ok())
+                .is_some_and(|source| expected.remove(&source))
+        })
+        && expected.is_empty()
+}
+
+/// Tier inventory and transitions remain available independently of bucket coverage.
+pub(crate) async fn collect_tier_usage_metric_stats(usage: Option<&ClusterUsageObservation>) -> Option<TierUsageSnapshot> {
+    let configured_tiers = obs_configured_remote_tier_types().await;
+    if configured_tiers.is_empty() {
+        return None;
+    }
+    let stats = usage.and_then(|usage| usage.data.tier_stats.as_ref());
+    tier_usage_snapshot_from_parts(&configured_tiers, stats.map(|stats| &stats.tiers), &obs_local_tier_daily_stats())
+}
+
+fn tier_usage_snapshot_from_parts(
+    configured_tiers: &HashMap<String, String>,
+    data_usage_tier_stats: Option<&HashMap<String, TierStats>>,
+    local_daily_stats: &HashMap<String, ObsTierCounter>,
+) -> Option<TierUsageSnapshot> {
+    if configured_tiers.is_empty() {
         return None;
     }
 
-    let mut buckets = Vec::with_capacity(data_usage.buckets_usage.len());
+    let mut tiers: Vec<(&str, &str)> = configured_tiers
+        .iter()
+        .map(|(name, tier_type)| (name.as_str(), tier_type.as_str()))
+        .collect();
+    tiers.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
-    for (bucket_name, usage) in &data_usage.buckets_usage {
-        if bucket_name.starts_with('.') {
-            continue;
+    let inventory_accounted = data_usage_tier_stats.is_some();
+    let mut inventory = Vec::new();
+    let mut transitions_last24h = Vec::with_capacity(tiers.len());
+
+    for (tier, tier_type) in tiers {
+        if let Some(inv_map) = data_usage_tier_stats
+            && let Some(stats) = inv_map.get(tier)
+        {
+            inventory.push(TierInventoryEntry {
+                tier: tier.to_string(),
+                tier_type: tier_type.to_string(),
+                total_bytes: stats.total_size,
+                objects_count: stats.num_objects,
+                versions_count: stats.num_versions,
+            });
         }
 
-        let quota_bytes = obs_bucket_quota_limit_bytes(bucket_name).await;
-
-        buckets.push(BucketUsageStats {
-            bucket: bucket_name.clone(),
-            total_bytes: usage.size,
-            objects_count: usage.objects_count,
-            versions_count: usage.versions_count,
-            delete_markers_count: usage.delete_markers_count,
-            quota_bytes,
-            object_size_distribution: usage
-                .object_size_histogram
-                .iter()
-                .map(|(range, count)| (range.clone(), *count))
-                .collect(),
-            version_count_distribution: usage
-                .object_versions_histogram
-                .iter()
-                .map(|(range, count)| (range.clone(), *count))
-                .collect(),
+        let daily = local_daily_stats.get(tier).copied().unwrap_or_default();
+        transitions_last24h.push(TierTransitionLast24hEntry {
+            tier: tier.to_string(),
+            tier_type: tier_type.to_string(),
+            total_bytes: daily.total_size,
+            objects_count: daily.num_objects,
         });
     }
 
-    buckets.sort_by(|a, b| a.bucket.cmp(&b.bucket));
+    Some(TierUsageSnapshot {
+        inventory_accounted,
+        inventory,
+        transitions_last24h,
+    })
+}
+
+async fn collect_cluster_usage_metrics_from_snapshot(
+    usage: DataUsageInfo,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<(ClusterUsageStats, Vec<BucketUsageStats>)> {
+    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        return None;
+    }
+    let mut buckets = Vec::with_capacity(usage.buckets_usage.len());
+    let mut object_sizes = HashMap::new();
+    let mut object_versions = HashMap::new();
+
+    for (bucket, measured) in usage.buckets_usage {
+        add_usage_histogram(&mut object_sizes, &measured.object_size_histogram)?;
+        add_usage_histogram(&mut object_versions, &measured.object_versions_histogram)?;
+        buckets.push(BucketUsageStats {
+            bucket,
+            total_bytes: measured.size,
+            objects_count: measured.objects_count,
+            versions_count: measured.versions_count,
+            delete_markers_count: measured.delete_markers_count,
+            quota_bytes: 0,
+            object_size_distribution: measured.object_size_histogram.into_iter().collect(),
+            version_count_distribution: measured.object_versions_histogram.into_iter().collect(),
+        });
+    }
+    buckets.sort_unstable_by(|a, b| a.bucket.cmp(&b.bucket));
+    let limits = obs_bucket_quota_limits_for_metrics(buckets.iter().map(|bucket| bucket.bucket.as_str()), deadline).await?;
+    for (bucket, quota_bytes) in buckets.iter_mut().zip(limits) {
+        bucket.quota_bytes = quota_bytes;
+    }
 
     Some((
         ClusterUsageStats {
             since_last_update_seconds: crate::metrics::collectors::cluster_usage::usage_since_last_update_seconds(
-                data_usage.last_update,
+                usage.last_update,
                 SystemTime::now(),
             ),
-            total_bytes: data_usage.objects_total_size,
-            objects_count: data_usage.objects_total_count,
-            versions_count: data_usage.versions_total_count,
-            delete_markers_count: data_usage.delete_markers_total_count,
-            buckets_count: data_usage.buckets_count,
-            snapshot_converged: data_usage.usage_snapshot_converged,
-            object_size_distribution: data_usage
-                .buckets_usage
-                .values()
-                .flat_map(|usage| usage.object_size_histogram.iter())
-                .fold(HashMap::<String, u64>::new(), |mut acc, (range, count)| {
-                    *acc.entry(range.clone()).or_default() += *count;
-                    acc
-                })
-                .into_iter()
-                .collect(),
-            versions_distribution: data_usage
-                .buckets_usage
-                .values()
-                .flat_map(|usage| usage.object_versions_histogram.iter())
-                .fold(HashMap::<String, u64>::new(), |mut acc, (range, count)| {
-                    *acc.entry(range.clone()).or_default() += *count;
-                    acc
-                })
-                .into_iter()
-                .collect(),
+            total_bytes: usage.objects_total_size,
+            objects_count: usage.objects_total_count,
+            versions_count: usage.versions_total_count,
+            delete_markers_count: usage.delete_markers_total_count,
+            buckets_count: usage.buckets_count,
+            snapshot_converged: usage.usage_snapshot_converged == Some(true),
+            object_size_distribution: object_sizes.into_iter().collect(),
+            versions_distribution: object_versions.into_iter().collect(),
         },
         buckets,
     ))
+}
+
+fn add_usage_histogram(totals: &mut HashMap<String, u64>, histogram: &HashMap<String, u64>) -> Option<()> {
+    for (range, &count) in histogram {
+        match totals.get_mut(range) {
+            Some(total) => *total = total.checked_add(count)?,
+            None => {
+                totals.insert(range.clone(), count);
+            }
+        }
+    }
+    Some(())
 }
 
 fn ilm_action_task_stats(ilm: &ObsIlmRuntimeSnapshot) -> Vec<IlmActionTaskStats> {
@@ -1869,80 +1956,259 @@ mod tests {
         assert_eq!(counts.total_count, 1);
     }
 
-    #[test]
-    fn bucket_usage_metrics_distinguish_unknown_from_confirmed_zero() {
-        assert_eq!(bucket_usage_metric_values(None, "bucket"), (None, None));
-
-        let mut data_usage = ObsDataUsageInfo {
-            usage_snapshot_complete: true,
+    fn usage_source(pool_index: u64, set_index: u64) -> rustfs_data_usage::DataUsageSnapshotSetState {
+        rustfs_data_usage::DataUsageSnapshotSetState {
+            pool_index,
+            set_index,
+            scanner_epoch: Some(4),
+            scanner_cycle: Some(8),
             ..Default::default()
-        };
-        data_usage
-            .buckets_usage
-            .insert("bucket".to_string(), ObsBucketUsageInfo::default());
-
-        assert_eq!(bucket_usage_metric_values(Some(&data_usage), "bucket"), (Some(0), Some(0)));
-        assert_eq!(bucket_usage_metric_values(Some(&data_usage), "missing"), (None, None));
+        }
     }
 
     #[tokio::test]
-    async fn cluster_usage_metrics_skip_incomplete_snapshot() {
-        assert!(
-            collect_cluster_usage_metric_stats_from_data_usage(ObsDataUsageInfo::default(), &HashSet::new())
+    async fn usage_metrics_publish_projected_values_with_current_namespace_coverage() {
+        let mut usage = DataUsageInfo {
+            last_update: Some(SystemTime::now()),
+            usage_snapshot_admin_projection: true,
+            usage_snapshot_converged: Some(false),
+            usage_snapshot_set_states: vec![usage_source(0, 0)],
+            buckets_count: 2,
+            objects_total_count: 3,
+            versions_total_count: 5,
+            delete_markers_total_count: 2,
+            objects_total_size: 42,
+            buckets_usage: HashMap::from([
+                (
+                    "busy-bucket".to_string(),
+                    rustfs_data_usage::BucketUsageInfo {
+                        size: 42,
+                        objects_count: 3,
+                        versions_count: 5,
+                        delete_markers_count: 2,
+                        object_size_histogram: HashMap::from([("range".to_string(), 3)]),
+                        object_versions_histogram: HashMap::from([("versions".to_string(), 2)]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "quiet-bucket".to_string(),
+                    rustfs_data_usage::BucketUsageInfo {
+                        object_size_histogram: HashMap::from([("range".to_string(), 1)]),
+                        object_versions_histogram: HashMap::from([("versions".to_string(), 1)]),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        assert!(projected_usage_has_source_generations(&usage));
+        usage.usage_snapshot_set_states[0].scanner_cycle = None;
+        assert!(!projected_usage_has_source_generations(&usage));
+        usage.usage_snapshot_set_states[0].scanner_cycle = Some(8);
+        assert_eq!(bucket_usage_metric_values(None, "busy-bucket"), (None, None));
+        assert_eq!(bucket_usage_metric_values(Some(&usage), "busy-bucket"), (Some(42), Some(3)));
+        assert_eq!(bucket_usage_metric_values(Some(&usage), "quiet-bucket"), (Some(0), Some(0)));
+        assert_eq!(bucket_usage_metric_values(Some(&usage), "missing"), (None, None));
+        assert!(usage_covers_bucket_namespace(
+            &usage,
+            ["busy-bucket", "quiet-bucket", ".internal"].into_iter()
+        ));
+        assert!(!usage_covers_bucket_namespace(&usage, ["replaced-bucket", "quiet-bucket"].into_iter()));
+        assert!(!usage_covers_bucket_namespace(
+            &usage,
+            ["busy-bucket", "quiet-bucket", "unmeasured"].into_iter()
+        ));
+        assert!(!usage_covers_bucket_namespace(&usage, ["busy-bucket"].into_iter()));
+        let (cluster, buckets) = collect_cluster_usage_metrics_from_snapshot(usage, None)
+            .await
+            .expect("representable scanner histograms");
+        assert_eq!((cluster.buckets_count, cluster.objects_count, cluster.total_bytes), (2, 3, 42));
+        assert!(!cluster.snapshot_converged);
+        assert_eq!((buckets[0].versions_count, buckets[0].delete_markers_count), (5, 2));
+        assert_eq!(buckets[0].object_size_distribution, vec![("range".to_string(), 3)]);
+        assert_eq!(buckets[0].version_count_distribution, vec![("versions".to_string(), 2)]);
+        assert_eq!(cluster.object_size_distribution, vec![("range".to_string(), 4)]);
+        assert_eq!(cluster.versions_distribution, vec![("versions".to_string(), 3)]);
+    }
+
+    #[test]
+    fn projected_usage_requires_the_same_complete_live_topology() {
+        let usage = DataUsageInfo {
+            usage_snapshot_set_states: vec![usage_source(0, 0), usage_source(0, 1)],
+            ..Default::default()
+        };
+        let sources = [(0, 0), (0, 1)];
+        assert!(projected_usage_covers_live_sets(&usage, true, sources.into_iter()));
+        assert!(projected_usage_covers_live_sets(&usage, true, sources.into_iter().rev()));
+        assert!(!projected_usage_covers_live_sets(&usage, true, [(0, 0), (0, 0)].into_iter()));
+        assert!(!projected_usage_covers_live_sets(&usage, true, std::iter::empty()));
+        assert!(!projected_usage_covers_live_sets(&usage, false, sources.into_iter()));
+        assert!(!projected_usage_covers_live_sets(&usage, true, [(0, 0), (1, 0)].into_iter()));
+        assert!(!projected_usage_covers_live_sets(&usage, true, [(0, 0), (0, 1), (1, 0)].into_iter()));
+    }
+
+    #[tokio::test]
+    async fn only_complete_usage_can_publish_empty_namespace() {
+        let projected = DataUsageInfo {
+            last_update: Some(SystemTime::now()),
+            usage_snapshot_admin_projection: true,
+            usage_snapshot_set_states: vec![usage_source(0, 0)],
+            ..Default::default()
+        };
+        assert!(!usage_covers_bucket_namespace(&projected, std::iter::empty()));
+        for (converged, expected) in [(None, false), (Some(true), true)] {
+            let usage = DataUsageInfo {
+                last_update: projected.last_update,
+                usage_snapshot_complete: true,
+                usage_snapshot_converged: converged,
+                ..Default::default()
+            };
+            assert!(usage_covers_bucket_namespace(&usage, std::iter::empty()));
+            assert!(!usage_covers_bucket_namespace(&usage, ["unmeasured"].into_iter()));
+            let (cluster, buckets) = collect_cluster_usage_metrics_from_snapshot(usage, None)
                 .await
-                .is_none()
+                .expect("complete empty usage snapshot");
+            assert_eq!((cluster.buckets_count, cluster.objects_count, cluster.total_bytes), (0, 0, 0));
+            assert_eq!(cluster.snapshot_converged, expected);
+            assert!(buckets.is_empty());
+        }
+    }
+
+    #[test]
+    fn usage_histogram_rejects_cluster_count_overflow() {
+        let mut totals = HashMap::from([("range".to_string(), u64::MAX)]);
+        let histogram = HashMap::from([("range".to_string(), 1)]);
+        assert!(add_usage_histogram(&mut totals, &histogram).is_none());
+    }
+
+    #[test]
+    fn tier_usage_snapshot_returns_none_when_no_remote_tiers_configured() {
+        let configured = HashMap::new();
+        let data_usage_tiers = HashMap::from([(
+            "STANDARD".to_string(),
+            TierStats {
+                total_size: 4096,
+                num_objects: 2,
+                num_versions: 2,
+            },
+        )]);
+        let daily = HashMap::new();
+
+        assert!(tier_usage_snapshot_from_parts(&configured, Some(&data_usage_tiers), &daily).is_none());
+    }
+
+    #[test]
+    fn tier_usage_snapshot_excludes_local_classes_unconfigured_tiers_and_unscanned_zeros() {
+        let configured = HashMap::from([
+            ("COLD".to_string(), "rustfs".to_string()),
+            ("ARCHIVE".to_string(), "s3".to_string()),
+        ]);
+        let data_usage_tiers = HashMap::from([
+            (
+                "STANDARD".to_string(),
+                TierStats {
+                    total_size: 99_999,
+                    num_objects: 99,
+                    num_versions: 120,
+                },
+            ),
+            (
+                "REMOVED_TIER".to_string(),
+                TierStats {
+                    total_size: 8_192,
+                    num_objects: 4,
+                    num_versions: 4,
+                },
+            ),
+            (
+                "ARCHIVE".to_string(),
+                TierStats {
+                    total_size: 2048,
+                    num_objects: 5,
+                    num_versions: 7,
+                },
+            ),
+        ]);
+        let daily = HashMap::from([
+            (
+                "ARCHIVE".to_string(),
+                ObsTierCounter {
+                    total_size: 512,
+                    num_objects: 1,
+                    num_versions: 1,
+                },
+            ),
+            (
+                "REMOVED_TIER".to_string(),
+                ObsTierCounter {
+                    total_size: 128,
+                    num_objects: 1,
+                    num_versions: 1,
+                },
+            ),
+        ]);
+
+        let snapshot = tier_usage_snapshot_from_parts(&configured, Some(&data_usage_tiers), &daily)
+            .expect("configured remote tiers should yield a tier usage snapshot");
+
+        assert!(snapshot.inventory_accounted);
+        assert_eq!(
+            snapshot.inventory,
+            vec![TierInventoryEntry {
+                tier: "ARCHIVE".to_string(),
+                tier_type: "s3".to_string(),
+                total_bytes: 2048,
+                objects_count: 5,
+                versions_count: 7,
+            }],
+            "only accounted configured remote tiers must appear in inventory; local classes, removed tiers, and unscanned tiers must not"
+        );
+        assert_eq!(
+            snapshot.transitions_last24h,
+            vec![
+                TierTransitionLast24hEntry {
+                    tier: "ARCHIVE".to_string(),
+                    tier_type: "s3".to_string(),
+                    total_bytes: 512,
+                    objects_count: 1,
+                },
+                TierTransitionLast24hEntry {
+                    tier: "COLD".to_string(),
+                    tier_type: "rustfs".to_string(),
+                    total_bytes: 0,
+                    objects_count: 0,
+                },
+            ],
+            "all configured remote tiers should report deterministic sorted node-local 24h transitions"
         );
     }
 
-    #[tokio::test]
-    async fn cluster_usage_metrics_publish_complete_empty_snapshot() {
-        let (cluster, buckets) = collect_cluster_usage_metric_stats_from_data_usage(
-            ObsDataUsageInfo {
-                usage_snapshot_complete: true,
-                usage_snapshot_converged: true,
-                ..Default::default()
+    #[test]
+    fn tier_usage_snapshot_preserves_local_transitions_when_inventory_is_not_accounted() {
+        let configured = HashMap::from([("COLD".to_string(), "s3".to_string())]);
+        let daily = HashMap::from([(
+            "COLD".to_string(),
+            ObsTierCounter {
+                total_size: 1024,
+                num_objects: 2,
+                num_versions: 3,
             },
-            &HashSet::new(),
-        )
-        .await
-        .expect("complete empty usage should remain publishable");
+        )]);
 
-        assert_eq!(cluster.buckets_count, 0);
-        assert_eq!(cluster.objects_count, 0);
-        assert_eq!(cluster.total_bytes, 0);
-        assert!(cluster.snapshot_converged);
-        assert!(buckets.is_empty());
-    }
+        let snapshot = tier_usage_snapshot_from_parts(&configured, None, &daily)
+            .expect("configured remote tier should still emit snapshot when usage is unaccounted");
 
-    #[tokio::test]
-    async fn cluster_usage_metrics_publish_unknown_convergence_as_unconverged() {
-        let (cluster, _) = collect_cluster_usage_metric_stats_from_data_usage(
-            ObsDataUsageInfo {
-                usage_snapshot_complete: true,
-                usage_snapshot_converged: false,
-                ..Default::default()
-            },
-            &HashSet::new(),
-        )
-        .await
-        .expect("complete usage with unknown convergence should remain publishable");
-
-        assert!(!cluster.snapshot_converged);
-    }
-
-    #[tokio::test]
-    async fn cluster_usage_metrics_skip_snapshot_for_a_different_bucket_namespace() {
-        let data_usage = ObsDataUsageInfo {
-            usage_snapshot_complete: true,
-            buckets_count: 1,
-            buckets_usage: HashMap::from([("stale-bucket".to_string(), ObsBucketUsageInfo::default())]),
-            ..Default::default()
-        };
-
-        assert!(
-            collect_cluster_usage_metric_stats_from_data_usage(data_usage, &HashSet::from(["live-bucket".to_string()]))
-                .await
-                .is_none()
+        assert!(!snapshot.inventory_accounted);
+        assert!(snapshot.inventory.is_empty());
+        assert_eq!(
+            snapshot.transitions_last24h,
+            vec![TierTransitionLast24hEntry {
+                tier: "COLD".to_string(),
+                tier_type: "s3".to_string(),
+                total_bytes: 1024,
+                objects_count: 2,
+            }]
         );
     }
 

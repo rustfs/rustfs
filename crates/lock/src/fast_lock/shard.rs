@@ -134,19 +134,18 @@ impl LockShard {
 
     /// Acquire lock with fast path optimization
     pub async fn acquire_lock(&self, request: &ObjectLockRequest) -> Result<(), LockResult> {
-        let start_time = Instant::now();
         if publication::applies(&request.key) {
-            return self.acquire_publication(request, start_time).await;
+            return self.acquire_publication(request, Instant::now()).await;
         }
 
-        // Try fast path first
+        // Try fast path first without sampling Instant::now()
         if let Some(_state) = self.try_fast_path(request) {
             self.metrics.record_fast_path_success();
             return Ok(());
         }
 
         // Slow path with waiting
-        self.acquire_lock_slow_path(request, start_time).await
+        self.acquire_lock_slow_path(request, Instant::now()).await
     }
 
     fn publication_ticket(&self, request: &ObjectLockRequest) -> Option<PublicationTicket> {
@@ -815,11 +814,12 @@ impl LockShard {
         objects.values().filter(|state| state.is_locked()).count()
     }
 
-    pub(crate) fn current_lock_counts(&self) -> (u64, u64) {
+    pub(crate) fn current_lock_counts(&self, bucket: Option<&str>) -> (u64, u64) {
         self.objects
             .read()
-            .values()
-            .map(|state| state.atomic_state.holder_and_waiter_counts())
+            .iter()
+            .filter(|(key, _)| bucket.is_none_or(|bucket| key.bucket.as_ref() == bucket))
+            .map(|(_, state)| state.atomic_state.holder_and_waiter_counts())
             .fold((0, 0), |(holders, waiters), (state_holders, state_waiters)| {
                 (holders.saturating_add(state_holders), waiters.saturating_add(state_waiters))
             })

@@ -49,6 +49,7 @@ use tokio::time::{Duration, advance};
 
 const TEST_DEFAULT_SCANNER_CYCLE_SECS: u64 = 24 * 60 * 60;
 
+mod certified_bucket_snapshot;
 mod cycle_budget_publication;
 pub(super) mod cycle_persist_failure;
 mod gate_self_heal;
@@ -4681,15 +4682,40 @@ fn scanner_startup_treats_incomplete_usage_snapshot_as_cold() {
     legacy.usage_snapshot_complete = false;
 
     assert!(data_usage_info_is_cold(&legacy));
-    assert!(!data_usage_info_is_cold(&complete_usage_with_bucket_count(
-        Some(std::time::SystemTime::now()),
-        1,
-    )));
+    let mut certified = complete_usage_with_bucket_count(Some(std::time::SystemTime::now()), 1);
+    certified
+        .buckets_usage
+        .get_mut("bucket-0")
+        .expect("test bucket should be present")
+        .bucket_incarnation = Some(Uuid::from_u128(1).to_string());
+    assert!(!data_usage_info_is_cold(&certified));
     assert!(!data_usage_info_is_cold(&DataUsageInfo {
         last_update: Some(std::time::SystemTime::now()),
         usage_snapshot_complete: true,
         ..Default::default()
     }));
+}
+
+#[test]
+fn scanner_startup_treats_legacy_bucket_identity_as_cold() {
+    let legacy = complete_usage_with_bucket_count(Some(std::time::SystemTime::now()), 1);
+    assert!(data_usage_info_is_cold(&legacy));
+    assert!(usage_cache_needs_prompt_scan(&legacy, None));
+
+    let mut invalid = legacy.clone();
+    invalid
+        .buckets_usage
+        .get_mut("bucket-0")
+        .expect("test bucket should be present")
+        .bucket_incarnation = Some("not-a-uuid".to_owned());
+    assert!(data_usage_info_is_cold(&invalid));
+
+    let mut nil = legacy;
+    nil.buckets_usage
+        .get_mut("bucket-0")
+        .expect("test bucket should be present")
+        .bucket_incarnation = Some(Uuid::nil().to_string());
+    assert!(data_usage_info_is_cold(&nil));
 }
 
 #[test]
@@ -6100,6 +6126,26 @@ async fn scanner_usage_state_reset_bootstrap_survives_stale_cleanup_slots_after_
         persisted_usage_floor(store).await.is_err(),
         "bootstrap marker must still not become an authoritative usage floor"
     );
+}
+
+#[test]
+fn scanner_bootstrap_snapshot_recognizes_durable_generation_and_incarnation_history() {
+    let mut marker = scanner_usage_bootstrap_marker(std::time::SystemTime::UNIX_EPOCH, Some(9));
+    assert!(data_usage_info_is_bootstrap_pending(&marker));
+    marker.usage_snapshot_initial_bootstrap = true;
+    marker.usage_snapshot_initial_view_version = Some(1);
+    marker
+        .usage_snapshot_noninitial_buckets
+        .insert("small".into(), Uuid::from_u128(1).to_string());
+    let reopened: DataUsageInfo =
+        serde_json::from_slice(&serde_json::to_vec(&marker).expect("marker should encode")).expect("marker should reopen");
+    assert!(data_usage_info_is_bootstrap_pending(&reopened));
+    assert_eq!(reopened.usage_snapshot_rebuild_generation, marker.usage_snapshot_rebuild_generation);
+    let mut legacy = scanner_usage_bootstrap_marker(std::time::SystemTime::UNIX_EPOCH, Some(9));
+    legacy.usage_snapshot_rebuild_generation = None;
+    assert!(data_usage_info_is_bootstrap_pending(&legacy));
+    marker.objects_total_count = 1;
+    assert!(!data_usage_info_is_bootstrap_pending(&marker));
 }
 
 #[tokio::test]
@@ -9349,6 +9395,25 @@ fn superseded_retry_caps_at_the_default_cycle_and_resets_after_convergence() {
     assert_eq!(scanner_superseded_retry_interval(backoff, &config), Some(config.cycle_interval));
     backoff.record_retryable_cycle(false);
     assert_eq!(scanner_superseded_retry_interval(backoff, &config), None);
+}
+
+#[test]
+fn pending_maintenance_retry_converges_promptly_and_caps_at_cycle_interval() {
+    let config = ScannerRuntimeConfig {
+        cycle_interval: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let mut backoff = ScannerRetryBackoff::default();
+    assert_eq!(scanner_pending_maintenance_retry_interval(backoff, &config), None);
+    for expected in [1, 2, 4, 8, 16, 32, 60, 60] {
+        backoff.record_retryable_cycle(true);
+        assert_eq!(
+            scanner_pending_maintenance_retry_interval(backoff, &config),
+            Some(Duration::from_secs(expected))
+        );
+    }
+    backoff.record_retryable_cycle(false);
+    assert_eq!(scanner_pending_maintenance_retry_interval(backoff, &config), None);
 }
 
 #[test]

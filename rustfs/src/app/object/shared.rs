@@ -231,14 +231,16 @@ pub(crate) fn map_quota_check_outcome(
     outcome: Result<QuotaCheckResult, QuotaError>,
 ) -> rustfs_s3_types::S3Result<QuotaCheckResult> {
     match outcome {
-        Ok(result) if !result.allowed => Err(S3Error::with_message(
-            S3ErrorCode::InvalidRequest,
-            format!(
-                "Bucket quota exceeded. Current usage: {} bytes, limit: {} bytes",
-                result.current_usage.unwrap_or(0),
-                result.quota_limit.unwrap_or(0)
-            ),
-        )),
+        Ok(result) if !result.allowed => {
+            let current = result.current_usage.unwrap_or(0);
+            let limit = result.quota_limit.unwrap_or(0);
+            let mut error = S3Error::with_message(
+                S3ErrorCode::InvalidRequest,
+                format!("Bucket quota exceeded. Current usage: {current} bytes, limit: {limit} bytes"),
+            );
+            error.set_source(Box::new(StorageError::QuotaExceeded { current, limit }));
+            Err(error)
+        }
         Err(e) => {
             counter!("rustfs_bucket_quota_check_failed_total").increment(1);
             if matches!(&e, QuotaError::UsageUnavailable { .. }) {
@@ -266,10 +268,15 @@ pub(crate) fn apply_quota_admission(opts: &mut ObjectOptions, result: &QuotaChec
         return Err(s3_error!(ServiceUnavailable, "Bucket quota check temporarily unavailable, please retry"));
     };
     if current_usage > quota_limit {
-        return Err(s3_error!(
-            InvalidRequest,
-            "Bucket quota exceeded. Current usage: {current_usage} bytes, limit: {quota_limit} bytes"
-        ));
+        let mut error = S3Error::with_message(
+            S3ErrorCode::InvalidRequest,
+            format!("Bucket quota exceeded. Current usage: {current_usage} bytes, limit: {quota_limit} bytes"),
+        );
+        error.set_source(Box::new(StorageError::QuotaExceeded {
+            current: current_usage,
+            limit: quota_limit,
+        }));
+        return Err(error);
     }
     let _ = opts.set_quota_admission(current_usage, quota_limit);
     Ok(())
@@ -280,10 +287,15 @@ pub(super) fn ensure_object_size_within_quota(result: &QuotaCheckResult, new_siz
         return Ok(());
     };
     if new_size > quota_limit {
-        return Err(s3_error!(
-            InvalidRequest,
-            "Bucket quota exceeded. Current usage: {current_usage} bytes, limit: {quota_limit} bytes"
-        ));
+        let mut error = S3Error::with_message(
+            S3ErrorCode::InvalidRequest,
+            format!("Bucket quota exceeded. Current usage: {current_usage} bytes, limit: {quota_limit} bytes"),
+        );
+        error.set_source(Box::new(StorageError::QuotaExceeded {
+            current: current_usage,
+            limit: quota_limit,
+        }));
+        return Err(error);
     }
     Ok(())
 }
@@ -367,12 +379,20 @@ pub(super) fn has_put_sse_request_headers(headers: &HeaderMap) -> bool {
 ///
 /// Callers layering further overrides (PUT's `ciphertext_passthrough`) apply
 /// them to the returned pair.
+///
+/// A requested key id is returned as the key it names: `arn:aws:kms:<name>` comes
+/// back as `<name>` (see [`requested_sse_kms_key_id`] for the rule and its limits).
+/// This is the one place PutObject, CopyObject and archive extraction still hold the
+/// request's value apart from the bucket default, and it runs before the KMS
+/// authorization check, so the write is authorized, sealed and recorded under one key
+/// id. The bucket default's key id is returned as configured, never reduced.
 pub(super) fn resolve_bucket_default_sse(
     bucket_sse_config: Option<&ServerSideEncryptionConfiguration>,
     requested_sse: Option<String>,
     requested_kms_key_id: Option<String>,
     has_explicit_ssec: bool,
 ) -> (Option<String>, Option<String>) {
+    let requested_kms_key_id = requested_kms_key_id.map(requested_sse_kms_key_id);
     let bucket_default = || {
         if has_explicit_ssec {
             return None;
@@ -720,7 +740,7 @@ fn build_put_object_expiration_header(event: &lifecycle::Event) -> Option<String
     // parser, which rejects `2026-10-02T00:00:00Z` and drops the metadata.
     let expiry_date = format_http_date(&expire_time).ok()?;
     let value = format!("expiry-date=\"{}\", rule-id=\"{}\"", expiry_date, event.rule_id);
-    http::HeaderValue::from_str(&value).is_ok().then_some(value)
+    http::HeaderValue::from_bytes(value.as_bytes()).is_ok().then_some(value)
 }
 
 pub(super) fn internal_object_info_lookup_opts(mut opts: ObjectOptions) -> ObjectOptions {
@@ -853,6 +873,32 @@ pub(super) fn response_storage_class_for_object_attributes(
 pub(crate) const ERR_OBJECT_LOCK_RETENTION_HEADERS_MUST_BE_PAIRED: &str =
     "x-amz-object-lock-retain-until-date and x-amz-object-lock-mode must both be supplied";
 
+/// Returns a request header as UTF-8 text when present, rejecting non-UTF-8
+/// values with `InvalidArgument` so hoisted SigV4 query properties match wire
+/// header validation (rustfs/backlog#3143).
+pub(crate) fn optional_header_string(headers: &HeaderMap, name: &str) -> S3Result<Option<String>> {
+    headers
+        .get(name)
+        .map(|value| {
+            value
+                .to_str()
+                .map(str::to_owned)
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Invalid header value for {name}")))
+        })
+        .transpose()
+}
+
+/// Parses `x-amz-object-lock-retain-until-date` from `headers` as RFC3339 when
+/// present and not already decoded from the DTO.
+pub(crate) fn optional_object_lock_retain_until_from_headers(headers: &HeaderMap) -> S3Result<Option<time::OffsetDateTime>> {
+    let Some(raw) = optional_header_string(headers, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)? else {
+        return Ok(None);
+    };
+    time::OffsetDateTime::parse(raw.trim(), &time::format_description::well_known::Rfc3339)
+        .map(Some)
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InvalidArgument, "Invalid retain-until date"))
+}
+
 pub(crate) fn build_put_like_object_lock_metadata_native(
     bucket: &str,
     object_lock_config_state: &metadata_sys::ObjectLockConfigState,
@@ -904,7 +950,11 @@ pub(crate) fn validate_existing_object_lock_for_write(
     existing_obj_info: &ObjectInfo,
     opts: &ObjectOptions,
 ) -> S3Result<()> {
-    if put_like_write_creates_new_version(opts) || existing_obj_info.delete_marker {
+    // A suspended PUT replaces only the null version. The locked commit checks
+    // that slot when the visible head is a named version.
+    let preserves_named_version =
+        opts.version_suspended && opts.version_id.is_none() && existing_obj_info.version_id.is_some_and(|id| !id.is_nil());
+    if put_like_write_creates_new_version(opts) || preserves_named_version || existing_obj_info.delete_marker {
         return Ok(());
     }
     // An authorized replication write may update metadata on a locked version
@@ -1708,6 +1758,40 @@ mod tests {
     }
 
     #[test]
+    fn resolve_bucket_default_sse_reduces_an_arn_prefixed_key_name_in_the_request() {
+        let config = bucket_sse_config_with(AMZ_ENCRYPTION_KMS, Some("bucket-key"));
+        let aws_key_arn = "arn:aws:kms:eu-north-1:111122223333:key/74e5921e-107a-4584-bfda-a5dadeb3e13e";
+
+        for (requested, resolved) in [
+            ("arn:aws:kms:request-key", "request-key"),
+            ("request-key", "request-key"),
+            (aws_key_arn, aws_key_arn),
+        ] {
+            for bucket_sse_config in [None, Some(&config)] {
+                let (sse, kms_key_id) = resolve_bucket_default_sse(
+                    bucket_sse_config,
+                    Some(String::from(AMZ_ENCRYPTION_KMS)),
+                    Some(requested.to_string()),
+                    false,
+                );
+
+                assert_eq!(sse.as_deref(), Some(AMZ_ENCRYPTION_KMS));
+                assert_eq!(kms_key_id.as_deref(), Some(resolved), "requested {requested}");
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_bucket_default_sse_returns_the_bucket_default_key_id_as_configured() {
+        let config = bucket_sse_config_with(AMZ_ENCRYPTION_KMS, Some("arn:aws:kms:bucket-key"));
+
+        let (sse, kms_key_id) = resolve_bucket_default_sse(Some(&config), None, None, false);
+
+        assert_eq!(sse.as_deref(), Some(AMZ_ENCRYPTION_KMS));
+        assert_eq!(kms_key_id.as_deref(), Some("arn:aws:kms:bucket-key"));
+    }
+
+    #[test]
     fn resolve_bucket_default_sse_does_not_inherit_a_kms_key_for_an_explicit_sse_s3_request() {
         let config = bucket_sse_config_with(AMZ_ENCRYPTION_KMS, Some("bucket-key"));
 
@@ -1894,6 +1978,18 @@ mod tests {
             .expect_err("suspended versioning overwrite should still be blocked");
 
         assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+    }
+
+    #[test]
+    fn validate_existing_object_lock_preserves_named_version_on_suspended_put() {
+        let mut current = compliance_retained_object_info();
+        current.version_id = Some(Uuid::new_v4());
+        let opts = ObjectOptions {
+            version_suspended: true,
+            ..Default::default()
+        };
+        validate_existing_object_lock_for_write(&NO_BUCKET_LOCK, &current, &opts)
+            .expect("a suspended PUT keeps the named version and its retention");
     }
 
     #[test]
@@ -2198,7 +2294,7 @@ mod tests {
         }
         event.rule_id = "保留策略".to_owned();
         let header = build_put_object_expiration_header(&event).expect("valid UTF-8 IDs remain supported");
-        assert!(http::HeaderValue::from_str(&header).is_ok());
+        assert!(http::HeaderValue::from_bytes(header.as_bytes()).is_ok());
         assert!(header.contains("保留策略"));
     }
 
@@ -2395,8 +2491,16 @@ mod tests {
     #[test]
     fn quota_admission_rejects_over_limit() {
         let err = map_quota_check_outcome("bucket", Ok(quota_result(false))).expect_err("an over-limit result rejects the write");
-        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(err.status_code(), Some(StatusCode::BAD_REQUEST));
         assert_eq!(err.message(), Some("Bucket quota exceeded. Current usage: 1024 bytes, limit: 2048 bytes"));
+        assert!(matches!(
+            err.source().and_then(|source| source.downcast_ref::<StorageError>()),
+            Some(StorageError::QuotaExceeded {
+                current: 1024,
+                limit: 2048
+            })
+        ));
     }
 
     #[test]
@@ -2412,9 +2516,13 @@ mod tests {
         let mut opts = ObjectOptions::default();
         let err =
             apply_quota_admission(&mut opts, &result).expect_err("legacy completion must not bypass an already exceeded quota");
-        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
-        assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(err.status_code(), Some(StatusCode::BAD_REQUEST));
         assert_eq!(err.message(), Some("Bucket quota exceeded. Current usage: 6 bytes, limit: 5 bytes"));
+        assert!(matches!(
+            err.source().and_then(|source| source.downcast_ref::<StorageError>()),
+            Some(StorageError::QuotaExceeded { current: 6, limit: 5 })
+        ));
     }
 
     #[test]
@@ -2428,6 +2536,7 @@ mod tests {
         )
         .expect_err("a checker fault must fail closed");
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::ServiceUnavailable);
+        assert!(err.source().is_none());
         assert_eq!(err.message(), Some("Bucket quota check temporarily unavailable, please retry"));
     }
 
@@ -2446,9 +2555,16 @@ mod tests {
             .expect("commit-time ledger must decide whether stale usage was reclaimed");
         let err = ensure_object_size_within_quota(&stale_full_usage, 4097)
             .expect_err("an object larger than the whole quota can never fit");
-        assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
-        assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(err.status_code(), Some(StatusCode::BAD_REQUEST));
         assert_eq!(err.message(), Some("Bucket quota exceeded. Current usage: 4096 bytes, limit: 4096 bytes"));
+        assert!(matches!(
+            err.source().and_then(|source| source.downcast_ref::<StorageError>()),
+            Some(StorageError::QuotaExceeded {
+                current: 4096,
+                limit: 4096
+            })
+        ));
     }
 
     #[test]
@@ -2463,6 +2579,7 @@ mod tests {
         )
         .expect_err("unknown authoritative usage must not admit a snapshot-protocol write");
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::ServiceUnavailable);
+        assert!(err.source().is_none());
         assert_eq!(err.message(), Some("Bucket quota check temporarily unavailable, please retry"));
 
         let result = QuotaCheckResult {
