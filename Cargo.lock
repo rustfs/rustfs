@@ -1855,7 +1855,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex 2.0.1",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -7335,11 +7335,12 @@ dependencies = [
 [[package]]
 name = "lance-bitpacking"
 version = "14.0.2"
-source = "git+https://github.com/GatewayJ/lance?rev=35a95d99a1f413d9cad0427837ee6939974a1570#35a95d99a1f413d9cad0427837ee6939974a1570"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a49bf11e09df37ca96fe371287d719afade058a827f6f5fcee5fbb0b36b6d61"
 dependencies = [
  "arrayref",
  "crunchy",
- "pastey",
+ "paste",
  "seq-macro",
 ]
 
@@ -9650,6 +9651,13 @@ checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
 dependencies = [
  "getrandom 0.4.3",
  "phc",
+]
+
+[[package]]
+name = "paste"
+version = "1.0.15"
+dependencies = [
+ "pastey",
 ]
 
 [[package]]
@@ -14350,12 +14358,13 @@ dependencies = [
 [[package]]
 name = "simba"
 version = "0.9.1"
-source = "git+https://github.com/GatewayJ/simba?rev=e2dbec306b6f30593d105c4410582a77196fda37#e2dbec306b6f30593d105c4410582a77196fda37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c99284beb21666094ba2b75bbceda012e610f5479dfcc2d6e2426f53197ffd95"
 dependencies = [
  "approx",
  "num-complex",
  "num-traits",
- "pastey",
+ "paste",
  "wide",
 ]
 

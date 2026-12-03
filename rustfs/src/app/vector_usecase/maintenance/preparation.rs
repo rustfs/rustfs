@@ -169,10 +169,6 @@ impl MaintenanceExecutor {
         if snapshot.head() != Some(&expected_head) {
             return Err(TableCatalogStoreError::Conflict("GC input changed before preparation".into()).into());
         }
-        // The default retention policy protects every committed Active Index version.
-        if kind == VectorMaintenanceKind::HistoryGc && snapshot.state() == VectorMaintenanceResourceState::Active {
-            return Ok(());
-        }
         let guard = catalog.begin_vector_maintenance_resource_operation(&snapshot).await?;
         let (bound, adapter) = self
             .preparation_adapter(
@@ -185,7 +181,43 @@ impl MaintenanceExecutor {
             .await?;
         // Account for both exact references and map keys while constructing the bounded proof.
         let _proof_memory = control.reserve_memory(64 * 1024 * 1024)?;
+        bound.reclaim_expired_failed_vector_commit_logs_with_guard(&guard).await?;
+
+        let retention = if snapshot.state() == VectorMaintenanceResourceState::Active && kind == VectorMaintenanceKind::HistoryGc
+        {
+            VectorHistoryRetentionV1::default_active_sliding_window()
+        } else {
+            VectorHistoryRetentionV1::All
+        };
+        let budget = VectorMaintenanceDiscoveryBudget::new(
+            control.stop_new_work.clone(),
+            control
+                .admission_deadline
+                .min(tokio::time::Instant::now() + std::time::Duration::from_secs(30)),
+            NonZeroUsize::new(64).ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery budget".into()))?,
+        );
+        let start_after = continuation
+            .as_ref()
+            .filter(|scan| scan.head == expected_head)
+            .map(|scan| scan.next_key.as_str());
+        let page = bound
+            .list_vector_maintenance_object_candidates(
+                &guard,
+                start_after,
+                NonZeroU16::new(32).ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery limit".into()))?,
+                &budget,
+            )
+            .await?;
+        let (mut objects, next_key) = page.into_parts();
+        let (history, expired_manifests) = bound
+            .read_vector_gc_history_with_guard(&guard, &mut objects, &retention)
+            .await?;
+        if objects.is_empty() {
+            self.save_gc_continuation(continuation.as_ref(), resource, kind, expected_head, next_key, &control)?;
+            return Ok(());
+        }
         let mut history_refs = BTreeMap::new();
+        let mut protected_map = BTreeMap::new();
         let mut unresolved_refs = BTreeMap::new();
         let retained_evidence = if snapshot.state() == VectorMaintenanceResourceState::Deleted {
             bound.read_vector_deleted_retirement_evidence_with_guard(&guard).await?
@@ -207,17 +239,34 @@ impl MaintenanceExecutor {
                 unresolved_refs.insert(reference.object_key().as_str().to_owned(), reference);
             }
         } else {
-            let history = bound.read_vector_maintenance_history_with_guard(&guard).await?;
             let candidates = bound.read_vector_maintenance_candidate_roots_with_guard(&guard).await?;
-            if let Some(version) = history.first() {
-                for reference in adapter
+            if snapshot.state() == VectorMaintenanceResourceState::Active && kind == VectorMaintenanceKind::HistoryGc {
+                // Retire manifest roots first. OrphanGc can reclaim their files only after
+                // the catalog no longer exposes those roots and no other live snapshot needs them.
+                for version in &history {
+                    let reference = version.metadata();
+                    let key = reference.object_key().as_str();
+                    if expired_manifests.contains(key) {
+                        history_refs.insert(key.to_owned(), reference.clone());
+                    } else {
+                        protected_map.insert(key.to_owned(), reference.clone());
+                    }
+                }
+            } else if let Some(version) = history.first() {
+                let references = adapter
                     .collect_references(version.metadata(), version.format_descriptor())
                     .await
-                    .map_err(maintenance_execution_error)?
-                {
-                    history_refs.insert(reference.object_key().as_str().to_owned(), reference);
+                    .map_err(maintenance_execution_error)?;
+                let destination = if snapshot.state() == VectorMaintenanceResourceState::Active {
+                    &mut protected_map
+                } else {
+                    &mut history_refs
+                };
+                for reference in references {
+                    destination.insert(reference.object_key().as_str().to_owned(), reference);
                 }
             }
+
             for version in &candidates {
                 for reference in adapter
                     .collect_candidate_references(version.metadata(), version.format_descriptor())
@@ -228,51 +277,20 @@ impl MaintenanceExecutor {
                 }
             }
         }
-        let protected_count = if snapshot.state() == VectorMaintenanceResourceState::Active {
-            history_refs.len()
-        } else {
-            0
-        };
-        if history_refs
-            .len()
-            .saturating_add(unresolved_refs.len())
-            .saturating_add(protected_count)
-            > VECTOR_RETIREMENT_MAX_REFERENCES
-        {
-            return Err(
-                TableCatalogStoreError::Unavailable("CapacityExceeded: retirement proof exceeds reference limit".into()).into(),
-            );
-        }
+        VectorRetirementEvidenceV1::validate_reference_counts(history_refs.len(), protected_map.len(), unresolved_refs.len())
+            .map_err(|_| {
+                TableCatalogStoreError::Unavailable("CapacityExceeded: retirement proof exceeds reference limit".into())
+            })?;
         let protected_refs = if snapshot.state() == VectorMaintenanceResourceState::Active {
-            history_refs.values().map(CatalogMetadataRefRecordV1::from).collect()
+            protected_map.values().map(CatalogMetadataRefRecordV1::from).collect()
         } else {
             Vec::new()
         };
-        let budget = VectorMaintenanceDiscoveryBudget::new(
-            control.stop_new_work.clone(),
-            control
-                .admission_deadline
-                .min(tokio::time::Instant::now() + std::time::Duration::from_secs(30)),
-            NonZeroUsize::new(64).ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery budget".into()))?,
-        );
-        let start_after = continuation
-            .as_ref()
-            .filter(|scan| scan.head == expected_head)
-            .map(|scan| scan.next_key.as_str());
-        let page = bound
-            .list_vector_maintenance_object_candidates(
-                &guard,
-                start_after,
-                NonZeroU16::new(32).ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery limit".into()))?,
-                &budget,
-            )
-            .await?;
-        let (objects, next_key) = page.into_parts();
         let mut targets = Vec::new();
         for (key, metadata) in objects {
             control.check_admission()?;
             if unresolved_refs.contains_key(key.as_str())
-                || (snapshot.state() == VectorMaintenanceResourceState::Active && history_refs.contains_key(key.as_str()))
+                || (snapshot.state() == VectorMaintenanceResourceState::Active && protected_map.contains_key(key.as_str()))
             {
                 continue;
             }
@@ -286,12 +304,12 @@ impl MaintenanceExecutor {
                 continue;
             }
             let target = VectorRetirementTargetV1::from_object_metadata(&identity, key, &metadata)?;
-            if vector_retirement_target_is_old_enough(&target, VectorHistoryRetentionV1::All, OffsetDateTime::now_utc())? {
+            if vector_retirement_target_is_old_enough(&target, retention.clone(), OffsetDateTime::now_utc())? {
                 targets.push(target);
             }
         }
         if targets.is_empty() {
-            self.save_gc_continuation(resource, kind, expected_head, next_key, &control)?;
+            self.save_gc_continuation(continuation.as_ref(), resource, kind, expected_head, next_key, &control)?;
             return Ok(());
         }
         let source = match snapshot.source_intent() {
@@ -309,7 +327,7 @@ impl MaintenanceExecutor {
             history_refs.values().map(Into::into).collect(),
             protected_refs,
             unresolved_refs.values().map(Into::into).collect(),
-            VectorHistoryRetentionV1::All,
+            retention,
         )?;
         let prepared = bound.prepare_vector_retirement(&guard, evidence, targets).await?;
         let plan = prepared.plan_ref().clone();
@@ -325,11 +343,12 @@ impl MaintenanceExecutor {
             VectorMaintenanceInputV1::try_new(Some(expected_head.clone()), None, Some((&plan).into()))?,
         )
         .await?;
-        self.save_gc_continuation(resource, kind, expected_head, next_key, &control)
+        self.save_gc_continuation(continuation.as_ref(), resource, kind, expected_head, next_key, &control)
     }
 
     fn save_gc_continuation(
         &self,
+        previous: Option<&Arc<source::GcContinuation>>,
         resource: VectorMaintenanceResourceV1,
         kind: VectorMaintenanceKind,
         head: VectorMaintenanceHeadV1,
@@ -356,7 +375,7 @@ impl MaintenanceExecutor {
             }
             None => None,
         };
-        *self.source.gc_scan.lock() = next;
+        self.source.replace_gc_continuation(previous, next);
         Ok(())
     }
 }

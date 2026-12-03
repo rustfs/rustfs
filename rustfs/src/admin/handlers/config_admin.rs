@@ -596,13 +596,13 @@ const VECTOR_MAINTENANCE_HELP_KEYS: &[HelpKeyMetadata] = &[
     HelpKeyMetadata {
         key: ENABLE_KEY,
         type_name: "on|off",
-        description: "enable Vector maintenance after restart; disabled by default",
+        description: "enable Vector maintenance after restart",
         optional: true,
     },
     HelpKeyMetadata {
         key: rustfs_config::S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT,
         type_name: "string",
-        description: "existing ordinary IAM account used for resource-scoped Vector maintenance",
+        description: "existing ordinary IAM account for Vector maintenance (empty selects the built-in maintenance identity)",
         optional: true,
     },
 ];
@@ -2599,6 +2599,18 @@ identity_openid config_url="https://issuer.example" client_id="console""#,
             response.keys_help[1]
                 .description
                 .contains("(default: 'openid,profile,email')")
+        );
+    }
+
+    #[test]
+    fn vector_maintenance_help_reports_opt_in_default() {
+        let response = build_help_response(Some(rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS), Some(ENABLE_KEY), true)
+            .expect("Vector maintenance configuration help");
+        assert_eq!(response.keys_help.len(), 1);
+        assert_eq!(response.keys_help[0].key, "RUSTFS_S3VECTORS_MAINTENANCE_ENABLE");
+        assert_eq!(
+            response.keys_help[0].description,
+            "enable Vector maintenance after restart (default: 'off')"
         );
     }
 

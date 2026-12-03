@@ -1370,7 +1370,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
         node_admission: Option<Arc<rustfs_concurrency::adaptive::NodeAdmission>>,
     ) -> TableCatalogStoreResult<Self> {
         config.validate()?;
-        if !config.enabled || identity.account() != &config.execution_account {
+        if !config.enabled || !identity.matches_configured_account(&config.execution_account) {
             return Err(TableCatalogStoreError::Invalid(
                 "Vector maintenance requires its configured execution identity".into(),
             ));
