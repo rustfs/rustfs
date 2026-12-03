@@ -1502,11 +1502,15 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                         complete_page = false;
                     }
                 }
-                Err(_) => {
+                Err(error) => {
+                    let category = prepare_target_failure_code(&error);
+                    tracing::warn!(
+                        error = %error,
+                        category = ?category,
+                        "Vector maintenance target preparation failed"
+                    );
                     report.failed = report.failed.saturating_add(1);
-                    report
-                        .first_error
-                        .get_or_insert(VectorMaintenanceFailureCode::StorageUnavailable);
+                    report.first_error.get_or_insert(category);
                 }
             }
         }
@@ -1930,6 +1934,18 @@ fn record_vector_completion(
         }
     }
     None
+}
+
+fn prepare_target_failure_code(error: &TableCatalogStoreError) -> VectorMaintenanceFailureCode {
+    match error {
+        TableCatalogStoreError::Io {
+            classification: CatalogIoErrorKind::Denied,
+            ..
+        } => VectorMaintenanceFailureCode::IdentityDenied,
+        TableCatalogStoreError::Conflict(_) => VectorMaintenanceFailureCode::Conflict,
+        TableCatalogStoreError::Invalid(_) => VectorMaintenanceFailureCode::CorruptRecord,
+        _ => VectorMaintenanceFailureCode::StorageUnavailable,
+    }
 }
 
 #[cfg(test)]
@@ -3541,6 +3557,30 @@ mod vector_queue_tests {
             queue
                 .pop_ready(VectorMaintenanceLane::Compute, now + time::Duration::seconds(5))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn prepare_target_failure_code_preserves_specific_catalog_error_categories() {
+        assert_eq!(
+            prepare_target_failure_code(&TableCatalogStoreError::Invalid("bad record".into())),
+            VectorMaintenanceFailureCode::CorruptRecord
+        );
+        assert_eq!(
+            prepare_target_failure_code(&TableCatalogStoreError::Conflict("head changed".into())),
+            VectorMaintenanceFailureCode::Conflict
+        );
+        assert_eq!(
+            prepare_target_failure_code(&TableCatalogStoreError::Io {
+                classification: CatalogIoErrorKind::Denied,
+                context: "read",
+                source: Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")),
+            }),
+            VectorMaintenanceFailureCode::IdentityDenied
+        );
+        assert_eq!(
+            prepare_target_failure_code(&TableCatalogStoreError::Unavailable("quorum".into())),
+            VectorMaintenanceFailureCode::StorageUnavailable
         );
     }
 }

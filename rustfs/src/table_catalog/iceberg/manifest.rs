@@ -104,7 +104,7 @@ fn manifest_data_file_metadata(value: &apache_avro::types::Value) -> TableCatalo
         {
             format.make_ascii_uppercase();
         }
-        // Iceberg encodes integer-keyed metric maps as arrays. An empty map and null both carry no column statistics.
+        // Iceberg maps with integer keys are encoded as Avro arrays; empty maps match null and entry order has no meaning.
         if matches!(
             name.as_str(),
             "column_sizes" | "value_counts" | "null_value_counts" | "nan_value_counts" | "lower_bounds" | "upper_bounds"

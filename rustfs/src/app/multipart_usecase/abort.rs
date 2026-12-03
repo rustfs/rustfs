@@ -67,7 +67,6 @@ impl DefaultMultipartUsecase {
         context: &crate::app::object::ManagedObjectContext,
         lifecycle_guard: &crate::app::storage_api::managed::BucketIncarnationFenceGuard,
     ) -> S3Result<()> {
-        rustfs_io_metrics::record_s3_op(S3Operation::AbortMultipartUpload);
         let mut opts = ObjectOptions::default();
         if context.access().bucket().storage_bucket_id().as_str() != bucket.as_str() || lifecycle_guard.is_lock_lost() {
             return Err(ApiError::from(StorageError::PreconditionFailed).into());

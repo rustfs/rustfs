@@ -2,8 +2,8 @@
 
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 TMP_ROOT=$(mktemp -d)
 trap 'rm -rf "$TMP_ROOT"' EXIT HUP INT TERM
 
@@ -104,6 +104,10 @@ grep -E '^reproducer_sha256=[0-9a-f]{64}$' "$CRASH_ARTIFACTS/path_containment/ru
 cat > "$TMP_ROOT/bin/cargo" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$@" > "$FAKE_CARGO_ARGS_FILE"
+if [ -n "${FAKE_CARGO_COMMANDS:-}" ]; then
+    printf '%s\n' "$*" >> "$FAKE_CARGO_COMMANDS"
+fi
+exit "${FAKE_CARGO_EXIT:-0}"
 EOF
 chmod +x "$TMP_ROOT/bin/cargo"
 
@@ -125,6 +129,61 @@ grep -Fx 'path_containment' "$TMP_ROOT/cargo-args"
 grep -Fx -- '-seed=987654321' "$TMP_ROOT/cargo-args"
 grep -Fx 'seed=987654321' "$CARGO_MANIFEST"
 grep -Fx 'runner_mode=cargo-fuzz' "$CARGO_MANIFEST"
+
+BUILD_ARTIFACTS="$TMP_ROOT/build-artifacts"
+PATH="$TMP_ROOT/bin:$PATH" \
+FAKE_CARGO_ARGS_FILE="$TMP_ROOT/build-args" \
+FAKE_CARGO_COMMANDS="$TMP_ROOT/build-commands" \
+CARGO_TARGET_DIR='' \
+FUZZ_TARGET=bucket_validation,fuzz_bitrot_framing,fuzz_s3_sigv4_and_xml,path_containment,fuzz_s3_select_sql \
+ARTIFACT_ROOT="$BUILD_ARTIFACTS" \
+BUILD_ONLY=1 \
+    "$REPO_ROOT/scripts/fuzz/run.sh"
+cat > "$TMP_ROOT/expected-build-commands" <<'EOF'
++nightly fuzz build --no-default-features --features core bucket_validation
++nightly fuzz build --no-default-features --features core fuzz_bitrot_framing
++nightly fuzz build --no-default-features --features core fuzz_s3_sigv4_and_xml
++nightly fuzz build --no-default-features --features core path_containment
++nightly fuzz build --no-default-features --features s3-select fuzz_s3_select_sql
+EOF
+cmp "$TMP_ROOT/build-commands" "$TMP_ROOT/expected-build-commands"
+grep -Fx -- '--no-default-features' "$TMP_ROOT/cargo-args"
+grep -Fx -- 'core' "$TMP_ROOT/cargo-args"
+
+failed_build_status=0
+PATH="$TMP_ROOT/bin:$PATH" \
+FAKE_CARGO_ARGS_FILE="$TMP_ROOT/build-args" \
+FAKE_CARGO_EXIT=77 \
+FUZZ_TARGET=path_containment \
+ARTIFACT_ROOT="$BUILD_ARTIFACTS" \
+BUILD_ONLY=1 \
+    "$REPO_ROOT/scripts/fuzz/run.sh" || failed_build_status=$?
+test "$failed_build_status" -eq 77
+
+PATH="$TMP_ROOT/bin:$PATH" \
+FAKE_CARGO_ARGS_FILE="$TMP_ROOT/all-build-args" \
+FAKE_CARGO_COMMANDS="$TMP_ROOT/all-build-commands" \
+CARGO_TARGET_DIR='' \
+FUZZ_TARGET='' \
+ARTIFACT_ROOT="$BUILD_ARTIFACTS" \
+BUILD_ONLY=1 \
+    "$REPO_ROOT/scripts/fuzz/run.sh"
+cat > "$TMP_ROOT/expected-all-build-commands" <<'EOF'
++nightly fuzz build --no-default-features --features core
++nightly fuzz build --no-default-features --features s3-select fuzz_s3_select_sql
+EOF
+cmp "$TMP_ROOT/all-build-commands" "$TMP_ROOT/expected-all-build-commands"
+
+PATH="$TMP_ROOT/bin:$PATH" \
+FAKE_CARGO_ARGS_FILE="$TMP_ROOT/core-build-args" \
+FAKE_CARGO_COMMANDS="$TMP_ROOT/core-build-commands" \
+CARGO_TARGET_DIR='' \
+FUZZ_TARGET=archive_extract,bucket_validation,fuzz_bitrot_framing,fuzz_filemeta_decode,fuzz_iam_policy_eval,fuzz_kms_envelope,fuzz_s3_sigv4_and_xml,local_metadata,notify_xml,path_containment,policy_ingress,sigv4_request \
+ARTIFACT_ROOT="$BUILD_ARTIFACTS" \
+BUILD_ONLY=1 \
+    "$REPO_ROOT/scripts/fuzz/run.sh"
+printf '%s\n' '+nightly fuzz build --no-default-features --features core' > "$TMP_ROOT/expected-core-build-commands"
+cmp "$TMP_ROOT/core-build-commands" "$TMP_ROOT/expected-core-build-commands"
 
 for invalid_seed in 0 0123 not-a-number; do
     if FUZZ_TARGET=path_containment FUZZ_SEED="$invalid_seed" SKIP_BUILD=1 "$REPO_ROOT/scripts/fuzz/run.sh" >/dev/null 2>&1; then

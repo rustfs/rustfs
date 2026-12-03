@@ -31,13 +31,26 @@ pub(super) const PREPARED: &str = "delete-prepared";
 pub(super) const TARGET: &str = "delete-target";
 pub(super) const FINISHED: &str = "delete-commit-finished";
 const MAX_METADATA: u64 = 64 * 1024 * 1024;
-struct DiscoverySession {
+#[cfg(target_os = "linux")]
+type DiscoveryEntries = rustix::fs::Dir;
+#[cfg(not(target_os = "linux"))]
+type DiscoveryEntries = std::fs::ReadDir;
+
+#[cfg(any(test, not(target_os = "linux")))]
+fn open_discovery_entries(path: &Path) -> std::io::Result<DiscoveryEntries> {
+    #[cfg(target_os = "linux")]
+    return rustix::fs::Dir::new(open_dir_fd(path)?).map_err(std::io::Error::from);
+    #[cfg(not(target_os = "linux"))]
+    std::fs::read_dir(path)
+}
+
+pub(crate) struct DiscoverySession {
     disk_root: PathBuf,
     volume: String,
     object: Option<String>,
     root: PathBuf,
     _mount: std::fs::File,
-    frames: Vec<(String, std::fs::ReadDir)>,
+    frames: Vec<(String, DiscoveryEntries)>,
     touched: Instant,
     #[cfg(test)]
     metadata_stats: Arc<std::sync::atomic::AtomicUsize>,
@@ -52,6 +65,7 @@ const PLAIN_CHILDREN_PER_BUDGET_ENTRY: u32 = 64;
 /// Entries one step of the resumable (background) discovery may visit. The
 /// foreground bounded protocol has its own, larger per-call allowance.
 const DISCOVERY_STEP_ENTRIES: u32 = 4096;
+const BACKGROUND_DISCOVERY_SLICE: Duration = Duration::from_millis(50);
 
 /// Wall-clock allowance of one bounded discovery call: a third of the drive
 /// timeout that wraps the call (including its wait for a lane worker), capped at
@@ -90,8 +104,23 @@ impl DiscoverySession {
         max_entries: u32,
         should_stop: &dyn Fn() -> bool,
     ) -> std::io::Result<(Vec<DeleteTransactionId>, Option<Self>, u32)> {
+        if should_stop() {
+            return Ok((Vec::new(), Some(self), 0));
+        }
         if self.frames.is_empty() {
-            match std::fs::read_dir(&self.root) {
+            #[cfg(target_os = "linux")]
+            let entries = {
+                use rustix::fs::{Mode, OFlags};
+                let mut relative = PathBuf::from(&self.volume);
+                if let Some(object) = &self.object {
+                    relative.push(object);
+                }
+                os::open_linux_relative(&self._mount, &relative, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
+                    .and_then(|fd| rustix::fs::Dir::new(fd).map_err(std::io::Error::from))
+            };
+            #[cfg(not(target_os = "linux"))]
+            let entries = open_discovery_entries(&self.root);
+            match entries {
                 Ok(entries) => self.frames.push((String::new(), entries)),
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     return Ok((Vec::new(), None, 0));
@@ -99,15 +128,14 @@ impl DiscoverySession {
                 Err(err) => return Err(err),
             }
         }
+        let limit = usize::try_from(limit).map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
         let mut transactions = BTreeSet::new();
         let mut seen_candidates = HashSet::new();
         let mut visited = 0u32;
         let mut skipped_by_name = 0u32;
-        while !self.frames.is_empty()
-            && transactions.len() < usize::try_from(limit).map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?
-            && visited < max_entries
-            && !should_stop()
-        {
+        while !self.frames.is_empty() && transactions.len() < limit && visited < max_entries && !should_stop() {
+            // A valid 1024-byte key can exceed 256 one-byte components.
+            let can_descend = self.frames.len() < 1024;
             let (parent, entries) = self
                 .frames
                 .last_mut()
@@ -119,11 +147,17 @@ impl DiscoverySession {
                     continue;
                 }
             };
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| std::io::Error::from(ErrorKind::InvalidData))?;
-            if !safe_path(&name, false) || name.contains('/') {
+            let name = entry.file_name();
+            #[cfg(target_os = "linux")]
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            let name = name.to_str().ok();
+            #[cfg(not(target_os = "linux"))]
+            let name = name.to_str();
+            let name = name.ok_or_else(|| std::io::Error::from(ErrorKind::InvalidData))?;
+            if !safe_path(name, false) || name.contains('/') {
                 return Err(std::io::Error::from(ErrorKind::InvalidData));
             }
             // An object-scoped scan only ever descends into transaction (UUID)
@@ -136,9 +170,9 @@ impl DiscoverySession {
             // folder prefix with many children, UUID-named or not, can complete.
             if self.object.is_some()
                 && if parent.is_empty() {
-                    !canonical_uuid(&name).is_some_and(|id| !id.is_nil())
+                    !canonical_uuid(name).is_some_and(|id| !id.is_nil())
                 } else {
-                    !may_be_delete_evidence(&name)
+                    !may_be_delete_evidence(name)
                 }
             {
                 skipped_by_name += 1;
@@ -148,115 +182,186 @@ impl DiscoverySession {
                 continue;
             }
             visited += 1;
-            if self.object.is_none() && !may_be_delete_evidence(&name) {
-                let ft = match entry.file_type() {
-                    Ok(ft) => ft,
-                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                    Err(err) => return Err(err),
+            #[cfg(target_os = "linux")]
+            let is_dir = {
+                use rustix::fs::{AtFlags, FileType, statat};
+
+                let kind = entry.file_type();
+                #[cfg(test)]
+                let kind = if FORCE_RAW_DIR_DT_UNKNOWN.with(std::cell::Cell::get) {
+                    FileType::Unknown
+                } else {
+                    kind
                 };
-                if ft.is_symlink() {
-                    return Err(std::io::Error::from(DiskError::InvalidPath));
-                }
-                if !ft.is_dir() && !ft.is_file() {
-                    return Err(std::io::Error::from(ErrorKind::InvalidData));
-                }
-                if ft.is_file() {
-                    continue;
-                }
-            }
-            let relative = if parent.is_empty() {
-                name.clone()
-            } else {
-                format!("{parent}/{name}")
-            };
-            let path = self.root.join(&relative);
-            #[cfg(test)]
-            self.metadata_stats.fetch_add(1, Ordering::Relaxed);
-            reject_local_disk_symlink_components(&self.root, &path).map_err(std::io::Error::from)?;
-            let kind = match std::fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
-            };
-            if !kind.is_dir() && !kind.is_file() {
-                return Err(std::io::Error::from(ErrorKind::InvalidData));
-            }
-            if kind.is_file() {
-                let bound = match self.object.as_deref() {
-                    Some(object) if !parent.is_empty() && !parent.contains('/') => Some((object, parent.as_str())),
-                    Some(_) => None,
-                    None => parent.rsplit_once('/'),
+                let kind = if kind == FileType::Unknown {
+                    #[cfg(test)]
+                    self.metadata_stats.fetch_add(1, Ordering::Relaxed);
+                    match statat(entries.fd()?, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                        Err(rustix::io::Errno::NOENT) => continue,
+                        Err(err) => return Err(err.into()),
+                    }
+                } else {
+                    kind
                 };
-                if let Some((object, id)) = bound {
-                    let transaction =
-                        if [PREPARED, STORAGE_FORMAT_FILE_BACKUP, DELETE_QUORUM_COMMITTED_FILE].contains(&name.as_str()) {
-                            canonical_uuid(id).filter(|id| !id.is_nil())
-                        } else {
-                            [
-                                DELETE_DATA_DIR_MARKER_PREFIX,
-                                RESERVED_DELETE_DATA_DIR_MARKER_PREFIX,
-                                RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX,
-                            ]
-                            .iter()
-                            .find_map(|prefix| delete_transaction_marker_id(&name, prefix))
-                        };
-                    if let Some(transaction) = transaction {
-                        if !seen_candidates.insert((object.to_owned(), transaction)) {
-                            continue;
-                        }
-                        let physical = match self.object.as_ref() {
-                            Some(_) => self.root.clone(),
-                            None => self.root.join(object),
-                        };
-                        if name == STORAGE_FORMAT_FILE_BACKUP
-                            && live_write_backup(&physical, transaction).map_err(std::io::Error::from)?
-                        {
-                            continue;
-                        }
-                        let proof_root = physical.join(transaction.to_string());
-                        if self.object.is_some() {
-                            regular_file_exists(&proof_root.join(PREPARED)).map_err(std::io::Error::from)?;
-                            regular_file_exists(&proof_root.join(DELETE_QUORUM_COMMITTED_FILE)).map_err(std::io::Error::from)?;
-                            transactions.insert((object.to_owned(), transaction));
-                            continue;
-                        }
-                        let prepared = regular_bytes(&proof_root.join(PREPARED)).map_err(std::io::Error::from)?;
-                        // Only a fully bound journal can name a logical
-                        // key. Other records remain discoverable by their
-                        // physical key for canonical inspection to reject.
-                        let record = match prepared {
-                            Some(bytes) => serde_json::from_slice::<DeleteRecoveryJournal>(&bytes).ok(),
-                            None => regular_bytes(&proof_root.join(DELETE_QUORUM_COMMITTED_FILE))
-                                .map_err(std::io::Error::from)?
-                                .filter(|bytes| !bytes.is_empty())
-                                .and_then(|bytes| parse_commit_receipt(&bytes).ok())
-                                .map(|receipt| receipt.journal),
-                        };
-                        let logical = record
-                            .filter(|journal| {
-                                journal.protocol_version == DELETE_RECOVERY_PROTOCOL_VERSION
-                                    && journal.volume == self.volume
-                                    && journal.transaction == transaction
-                                    && safe_path(&journal.object, false)
-                                    && match self.object.as_ref() {
-                                        Some(scope) => scope == &journal.object,
-                                        None => build_local_disk_object_path(&self.root, "", &journal.object).1 == physical,
-                                    }
-                            })
-                            .map_or_else(|| object.to_owned(), |journal| journal.object);
-                        transactions.insert((logical, transaction));
+                match kind {
+                    FileType::Directory => true,
+                    FileType::RegularFile => false,
+                    FileType::Symlink => return Err(std::io::Error::from(DiskError::InvalidPath)),
+                    _ => return Err(std::io::Error::from(ErrorKind::InvalidData)),
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let is_dir = {
+                if self.object.is_none() && !may_be_delete_evidence(name) {
+                    let kind = match entry.file_type() {
+                        Ok(kind) => kind,
+                        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err),
+                    };
+                    if kind.is_file() {
+                        continue;
+                    }
+                    if kind.is_symlink() {
+                        return Err(std::io::Error::from(DiskError::InvalidPath));
+                    }
+                    if !kind.is_dir() {
+                        return Err(std::io::Error::from(ErrorKind::InvalidData));
                     }
                 }
-            } else {
-                if self.object.is_some() && (!parent.is_empty() || !canonical_uuid(&name).is_some_and(|id| !id.is_nil())) {
+
+                let path = self.root.join(parent.as_str()).join(name);
+                #[cfg(test)]
+                self.metadata_stats.fetch_add(1, Ordering::Relaxed);
+                reject_local_disk_symlink_components(&self.root, &path).map_err(std::io::Error::from)?;
+                match std::fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_dir() => true,
+                    Ok(metadata) if metadata.is_file() => false,
+                    Ok(_) => return Err(std::io::Error::from(ErrorKind::InvalidData)),
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                }
+            };
+
+            if is_dir {
+                if self.object.is_some() && (!parent.is_empty() || !canonical_uuid(name).is_some_and(|id| !id.is_nil())) {
                     continue;
                 }
-                // A valid 1024-byte key can exceed 256 one-byte path
-                // components; allow its transaction/data directories too.
-                if self.frames.len() >= 1024 {
+                if !can_descend {
                     return Err(std::io::Error::from(ErrorKind::InvalidData));
                 }
-                self.frames.push((relative, std::fs::read_dir(path)?));
+                let relative = if parent.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{parent}/{name}")
+                };
+                #[cfg(target_os = "linux")]
+                let child = {
+                    use rustix::fs::{Mode, OFlags, openat};
+                    match openat(
+                        entries.fd()?,
+                        entry.file_name(),
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        Ok(fd) => rustix::fs::Dir::new(fd).map_err(std::io::Error::from),
+                        Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                            return Err(std::io::Error::from(DiskError::InvalidPath));
+                        }
+                        Err(err) => Err(err.into()),
+                    }
+                };
+                #[cfg(not(target_os = "linux"))]
+                let child = open_discovery_entries(&self.root.join(&relative));
+                match child {
+                    Ok(entries) => self.frames.push((relative, entries)),
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                }
+                continue;
+            }
+
+            if !may_be_delete_evidence(name) {
+                // Ordinary data and metadata files cannot contribute a recovery hint.
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // Keep canonical, live-path validation for the sparse proof candidates.
+                let path = self.root.join(parent.as_str()).join(name);
+                #[cfg(test)]
+                self.metadata_stats.fetch_add(1, Ordering::Relaxed);
+                reject_local_disk_symlink_components(&self.root, &path).map_err(std::io::Error::from)?;
+                match std::fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_file() => {}
+                    Ok(_) => return Err(std::io::Error::from(ErrorKind::InvalidData)),
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            let bound = match self.object.as_deref() {
+                Some(object) if !parent.is_empty() && !parent.contains('/') => Some((object, parent.as_str())),
+                Some(_) => None,
+                None => parent.rsplit_once('/'),
+            };
+            if let Some((object, id)) = bound {
+                let transaction = if [PREPARED, STORAGE_FORMAT_FILE_BACKUP, DELETE_QUORUM_COMMITTED_FILE].contains(&name) {
+                    canonical_uuid(id).filter(|id| !id.is_nil())
+                } else {
+                    [
+                        DELETE_DATA_DIR_MARKER_PREFIX,
+                        RESERVED_DELETE_DATA_DIR_MARKER_PREFIX,
+                        RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX,
+                    ]
+                    .iter()
+                    .find_map(|prefix| delete_transaction_marker_id(name, prefix))
+                };
+                if let Some(transaction) = transaction {
+                    if !seen_candidates.insert((object.to_owned(), transaction)) {
+                        continue;
+                    }
+                    let physical = match self.object.as_ref() {
+                        Some(_) => self.root.clone(),
+                        None => self.root.join(object),
+                    };
+                    if name == STORAGE_FORMAT_FILE_BACKUP
+                        && live_write_backup(&physical, transaction).map_err(std::io::Error::from)?
+                    {
+                        continue;
+                    }
+                    let proof_root = physical.join(transaction.to_string());
+                    if self.object.is_some() {
+                        regular_file_exists(&proof_root.join(PREPARED)).map_err(std::io::Error::from)?;
+                        regular_file_exists(&proof_root.join(DELETE_QUORUM_COMMITTED_FILE)).map_err(std::io::Error::from)?;
+                        transactions.insert((object.to_owned(), transaction));
+                        continue;
+                    }
+                    let prepared = regular_bytes(&proof_root.join(PREPARED)).map_err(std::io::Error::from)?;
+                    // Only a fully bound journal can name a logical
+                    // key. Other records remain discoverable by their
+                    // physical key for canonical inspection to reject.
+                    let record = match prepared {
+                        Some(bytes) => serde_json::from_slice::<DeleteRecoveryJournal>(&bytes).ok(),
+                        None => regular_bytes(&proof_root.join(DELETE_QUORUM_COMMITTED_FILE))
+                            .map_err(std::io::Error::from)?
+                            .filter(|bytes| !bytes.is_empty())
+                            .and_then(|bytes| parse_commit_receipt(&bytes).ok())
+                            .map(|receipt| receipt.journal),
+                    };
+                    let logical = record
+                        .filter(|journal| {
+                            journal.protocol_version == DELETE_RECOVERY_PROTOCOL_VERSION
+                                && journal.volume == self.volume
+                                && journal.transaction == transaction
+                                && safe_path(&journal.object, false)
+                                && match self.object.as_ref() {
+                                    Some(scope) => scope == &journal.object,
+                                    None => build_local_disk_object_path(&self.root, "", &journal.object).1 == physical,
+                                }
+                        })
+                        .map_or_else(|| object.to_owned(), |journal| journal.object);
+                    transactions.insert((logical, transaction));
+                }
             }
         }
 
@@ -274,10 +379,9 @@ impl DiscoverySession {
             if !transactions.is_empty() {
                 return Ok(true);
             }
-            let Some(mut next) = next else {
+            let Some(next) = next else {
                 return Ok(false);
             };
-            next.touched = Instant::now();
             self = next;
         }
     }
@@ -1926,23 +2030,40 @@ impl LocalDisk {
         .await
         .map_err(to_file_error)?
     }
-    /// Local maintenance may pause a page behind recovery backpressure. It
-    /// retains only its own bounded set of cursors; remote callers still have
-    /// the ordinary idle deadline and every resumed page rechecks mount identity.
-    pub(crate) fn renew_delete_recovery_cursor(&self, volume: &str, cursor: &DeleteRecoveryCursor) -> bool {
-        let mut sessions = DISCOVERY_SESSIONS.lock();
-        let Some(session) = sessions.get_mut(&cursor.token) else {
-            return false;
-        };
-        if session.disk_root != self.io_root()
-            || session.volume != volume
-            || session.object.is_some()
-            || session.touched.elapsed() > Duration::from_secs(300)
-        {
-            return false;
+    pub(crate) async fn lock_delete_discovery_bucket(&self, volume: &str) -> Result<Arc<os::NamespaceMutationLease>> {
+        if !safe_path(volume, false) || volume.contains('/') {
+            return Err(DiskError::InvalidPath);
         }
-        session.touched = Instant::now();
-        true
+        let path = build_local_disk_bucket_path(self.io_root(), volume);
+        Ok(os::acquire_namespace_mutation_lease_with_owner(&path, None).await)
+    }
+
+    pub(in crate::disk) fn advance_background_delete_discovery(
+        &self,
+        volume: &str,
+        session: Option<DiscoverySession>,
+        limit: u32,
+        cancel: &tokio_util::sync::CancellationToken,
+        retired: &tokio_util::sync::CancellationToken,
+    ) -> Result<(Vec<DeleteTransactionId>, Option<DiscoverySession>)> {
+        if retired.is_cancelled() {
+            return Err(DiskError::DiskNotFound);
+        }
+        if cancel.is_cancelled() {
+            return Ok((Vec::new(), session));
+        }
+        let path = self.delete_discovery_path(volume, None)?;
+        let session = match session {
+            Some(session) => session,
+            None => self.new_delete_discovery_session(volume, None, &path)?,
+        };
+        self.validate_delete_discovery_owner(&session)?;
+        let deadline = Instant::now() + BACKGROUND_DISCOVERY_SLICE;
+        let should_stop = || cancel.is_cancelled() || retired.is_cancelled() || Instant::now() >= deadline;
+        let (transactions, next, _) = session
+            .advance_bounded(limit, DISCOVERY_STEP_ENTRIES, &should_stop)
+            .map_err(to_file_error)?;
+        Ok((transactions, next))
     }
 
     fn delete_discovery_path(&self, volume: &str, object: Option<&str>) -> Result<PathBuf> {
@@ -1998,7 +2119,7 @@ impl LocalDisk {
     }
 
     fn validate_delete_discovery_owner(&self, session: &DiscoverySession) -> Result<()> {
-        if session.disk_root != self.io_root() || session.touched.elapsed() > Duration::from_secs(300) {
+        if session.disk_root != self.io_root() {
             return Err(DiskError::InvalidPath);
         }
         #[cfg(unix)]
@@ -2092,7 +2213,10 @@ impl LocalDisk {
                 .lock()
                 .remove(&cursor.token)
                 .ok_or(DiskError::FileNotFound)?;
-            if session.volume != volume || session.object.as_deref() != object {
+            if session.volume != volume
+                || session.object.as_deref() != object
+                || session.touched.elapsed() > Duration::from_secs(300)
+            {
                 return Err(DiskError::InvalidPath);
             }
             (cursor.token, session)
@@ -7740,10 +7864,6 @@ mod tests {
                 .expect("bounded discovery continues");
             found.extend(page.transactions.into_iter().map(|id| (id.object, id.transaction)));
             cursor = page.next;
-            if let Some(cursor) = cursor.as_ref() {
-                assert!(!disk.renew_delete_recovery_cursor("different-bucket", cursor));
-                assert!(disk.renew_delete_recovery_cursor("recovery", cursor));
-            }
             if cursor.is_none() {
                 break;
             }
@@ -8324,8 +8444,8 @@ mod tests {
         // Seed a valid DFS continuation so this assertion is independent of
         // filesystem directory ordering: the large empty frame runs first.
         session.frames = vec![
-            (transaction.to_string(), std::fs::read_dir(&proof).expect("later evidence frame")),
-            (filler_id, std::fs::read_dir(&filler).expect("empty intermediate frame")),
+            (transaction.to_string(), open_discovery_entries(&proof).expect("later evidence frame")),
+            (filler_id, open_discovery_entries(&filler).expect("empty intermediate frame")),
         ];
         assert!(
             session
@@ -8932,6 +9052,23 @@ mod tests {
                 .await
                 .is_err()
         );
+        #[cfg(target_os = "linux")]
+        {
+            let prefix = temp.path().join("recovery/prefix");
+            fs::create_dir_all(prefix.join("key")).await.expect("object directory");
+            fs::create_dir(outside.path().join("key"))
+                .await
+                .expect("outside object directory");
+            let path = disk
+                .delete_discovery_path("recovery", Some("prefix/key"))
+                .expect("validated key path");
+            let session = disk
+                .new_delete_discovery_session("recovery", Some("prefix/key"), &path)
+                .expect("unopened key session");
+            fs::remove_dir_all(&prefix).await.expect("remove original prefix");
+            symlink(outside.path(), &prefix).expect("replace a parent after validation");
+            assert!(session.advance(16).is_err(), "the real root open must reject a replaced ancestor");
+        }
         assert_eq!(
             fs::read(outside.path().join("sentinel"))
                 .await
@@ -8965,13 +9102,36 @@ mod tests {
         assert!(transactions.is_empty());
         assert!(next.is_none());
         let stats = stats_counter.load(Ordering::Relaxed);
-        // fixture() pre-creates recovery/object (1 directory + 1 xl.meta); with 32 obj-XX + 32 data_dir directories,
-        // only the 65 directories reach symlink_metadata, while all 65 regular files (xl.meta and part.1) are skipped
-        // via DirEntry::file_type() with 0 stats.
-        assert_eq!(
-            stats, 65,
-            "bucket-wide discovery must skip inert regular files without symlink_metadata stats"
-        );
+        // The fixture has 65 directories and 65 regular files. An ordinary
+        // Linux walk uses d_type and opens directories relative to the parent FD.
+        #[cfg(target_os = "linux")]
+        {
+            let expected = match open_discovery_entries(&bucket_root).expect("read dirents").find_map(|entry| {
+                let entry = entry.expect("dirent");
+                (!matches!(entry.file_name().to_bytes(), b"." | b"..")).then(|| entry.file_type())
+            }) {
+                Some(rustix::fs::FileType::Unknown) => 130,
+                Some(_) => 0,
+                None => panic!("the fixture contains directories"),
+            };
+            assert_eq!(stats, expected, "known directory types must skip path-based metadata checks");
+
+            let session = disk
+                .new_delete_discovery_session("recovery", None, &disc_path)
+                .expect("discovery session with unknown dirent types");
+            let fallback_stats = Arc::clone(&session.metadata_stats);
+            let result = FORCE_RAW_DIR_DT_UNKNOWN.with(|flag| {
+                let previous = flag.replace(true);
+                let result = session.advance(16);
+                flag.set(previous);
+                result
+            });
+            let (transactions, next) = result.expect("unknown directory types use no-follow statat");
+            assert!(transactions.is_empty() && next.is_none());
+            assert_eq!(fallback_stats.load(Ordering::Relaxed), 130, "one parent-relative stat per unknown entry");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(stats, 65, "the portable walk skips metadata checks for ordinary files");
 
         // A symlink with an inert file name ("part.1") inside a bucket-wide walk must still fail closed with InvalidPath.
         let outside = tempfile::tempdir().expect("outside dir");

@@ -176,7 +176,12 @@ pub(super) async fn preflight(
         }
     }
     if kms.get_encryption_service().await.is_none() {
-        return Err(unavailable());
+        let local_aes256_ready = matches!(encryption, VectorEffectiveEncryptionV1::Aes256)
+            && matches!(kms.get_status().await, rustfs_kms::KmsServiceStatus::NotConfigured)
+            && rustfs_sse::LocalSseDekProvider::new_from_env().is_ok();
+        if !local_aes256_ready {
+            return Err(unavailable());
+        }
     }
     Ok(())
 }
@@ -236,5 +241,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn quota_and_validation_field_paths_normalize_by_operation() {
+        for operation in Operation::ALL {
+            let quota_err = VectorServiceError::Bridge {
+                operation: "test",
+                source: Box::new(crate::app::storage_api::vector_usecase::StorageError::QuotaExceeded {
+                    current: 100,
+                    limit: 100,
+                }),
+            };
+            let mapped = service_error_for_operation(operation, quota_err);
+            let expected = if matches!(operation, Operation::CreateIndex | Operation::PutVectors) {
+                ErrorCode::ServiceQuotaExceeded
+            } else {
+                ErrorCode::ServiceUnavailable
+            };
+            assert_eq!(mapped.code(), expected, "operation {operation:?}");
+        }
+
+        let assert_field = |err: ProtocolError, expected_path: &str| {
+            assert_eq!(err.code(), ErrorCode::Validation);
+            let body: serde_json::Value = serde_json::from_slice(&err.body_bytes()).unwrap();
+            assert_eq!(body["fieldList"][0]["path"], expected_path);
+        };
+
+        assert_field(
+            service_error_for_operation(
+                Operation::QueryVectors,
+                VectorServiceError::Input(crate::vector::model::VectorInputError::ZeroCosineVector),
+            ),
+            "queryVector.float32",
+        );
+        assert_field(
+            service_error_for_operation(
+                Operation::CreateIndex,
+                VectorServiceError::Input(crate::vector::model::VectorInputError::DuplicateNonFilterableKey),
+            ),
+            "metadataConfiguration.nonFilterableMetadataKeys",
+        );
+        assert_field(
+            service_error_for_operation(Operation::PutVectors, VectorServiceError::InvalidMetadataShape { position: 2 }),
+            "vectors[2].metadata",
+        );
+        assert_field(
+            service_error_for_operation(
+                Operation::PutVectors,
+                VectorServiceError::Dataset(crate::vector::lance::DatasetError::DuplicateInputKey { position: 3 }),
+            ),
+            "vectors[3].key",
+        );
+        assert_field(
+            service_error_for_operation(
+                Operation::QueryVectors,
+                VectorServiceError::Dataset(crate::vector::lance::DatasetError::InvalidQueryLimit),
+            ),
+            "topK",
+        );
+        assert_field(
+            service_error_for_operation(
+                Operation::ListVectors,
+                VectorServiceError::Dataset(crate::vector::lance::DatasetError::InvalidOffset),
+            ),
+            "nextToken",
+        );
     }
 }

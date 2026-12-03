@@ -26,8 +26,8 @@
 //! channel and await a checkpoint receipt; ordinary complete writes do not use
 //! it.
 
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -225,19 +225,34 @@ impl MrfDurableRepairAnchor {
         })
     }
 
-    pub fn is_proven_by(&self, event: &MrfVerifiedRepairEvent) -> bool {
-        let Some(lease) = event.lease else {
-            return false;
-        };
-        self.kind == event.kind
-            && self.bucket == event.bucket
-            && self.object == event.object
-            && self.version_id == event.version_id
-            && self.scope == event.scope
-            && self.delete_marker_purge == event.delete_marker_purge
-            && self.lease == lease
-            && self.bucket_incarnation_id == event.bucket_incarnation_id
+    fn proof_identity(&self) -> MrfProofIdentity<'_> {
+        MrfProofIdentity {
+            kind: self.kind,
+            bucket: &self.bucket,
+            object: &self.object,
+            version_id: self.version_id,
+            scope: self.scope,
+            delete_marker_purge: self.delete_marker_purge,
+            lease: self.lease,
+            bucket_incarnation_id: self.bucket_incarnation_id,
+        }
     }
+
+    pub fn is_proven_by(&self, event: &MrfVerifiedRepairEvent) -> bool {
+        event.proof_identity() == Some(self.proof_identity())
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct MrfProofIdentity<'a> {
+    kind: MrfKind,
+    bucket: &'a str,
+    object: &'a str,
+    version_id: Option<[u8; 16]>,
+    scope: Option<MrfScope>,
+    delete_marker_purge: Option<MrfDeleteMarkerPurgeIdentity>,
+    lease: MrfIngressLease,
+    bucket_incarnation_id: Uuid,
 }
 
 /// Consume only anchors proven by a complete verified-repair identity. The
@@ -252,44 +267,81 @@ pub fn consume_verified_mrf_repair_events(anchors: &mut Vec<MrfDurableRepairAnch
     before.saturating_sub(anchors.len())
 }
 
-/// Consume recorded verified repairs for one bucket without draining
-/// unrelated or still-unmatched proofs. If the caller crashes before
-/// persisting the retained anchor set, the proof may be replayed by repair
-/// instead of silently deleting the old responsibility.
+/// Consume recorded verified repairs for one bucket, retaining unmatched events.
 pub fn consume_recorded_verified_mrf_repair_events_for(bucket: &str, anchors: &mut Vec<MrfDurableRepairAnchor>) -> usize {
+    consume_recorded_verified_mrf_repairs(anchors, Some(bucket))
+}
+
+/// Match recorded receipts across all supplied anchors in one pass.
+/// Only the first exact receipt for each identity is consumed. The caller
+/// persists the successor checkpoint before cleaning up older replay files.
+pub fn consume_recorded_verified_mrf_repair_events(anchors: &mut Vec<MrfDurableRepairAnchor>) -> usize {
+    consume_recorded_verified_mrf_repairs(anchors, None)
+}
+
+fn consume_recorded_verified_mrf_repairs(anchors: &mut Vec<MrfDurableRepairAnchor>, bucket: Option<&str>) -> usize {
     let Some(registry) = MRF_VERIFIED_REPAIR_EVENTS.get() else {
         return 0;
     };
-    let Ok(mut events) = registry.lock() else {
-        return 0;
+    let leases: HashSet<_> = {
+        let Ok(mut events) = registry.lock() else {
+            return 0;
+        };
+        if events.is_empty() {
+            events.shrink_to_fit();
+            return 0;
+        }
+        events
+            .iter()
+            .filter(|event| bucket.is_none_or(|bucket| event.bucket.as_ref() == bucket))
+            .filter_map(|event| event.lease)
+            .collect()
     };
-    consume_verified_mrf_repair_events_from_queue(bucket, anchors, &mut events)
+    let proved = {
+        // The queue bounds the relevant leases. Scan the journal outside the
+        // lock and hash full identities only for those leases.
+        let pending = anchors
+            .iter()
+            .filter(|anchor| leases.contains(&anchor.lease) && bucket.is_none_or(|bucket| anchor.bucket.as_ref() == bucket))
+            .map(|anchor| (anchor.proof_identity(), anchor))
+            .collect();
+        let matched = {
+            let Ok(mut events) = registry.lock() else {
+                return 0;
+            };
+            match_recorded_verified_mrf_repairs(&mut events, &pending)
+        };
+        matched.into_iter().cloned().collect()
+    };
+    remove_proved_anchors(anchors, &proved)
 }
 
-fn consume_verified_mrf_repair_events_from_queue(
-    bucket: &str,
-    anchors: &mut Vec<MrfDurableRepairAnchor>,
-    events: &mut std::collections::VecDeque<MrfVerifiedRepairEvent>,
-) -> usize {
-    let before = anchors.len();
+fn match_recorded_verified_mrf_repairs<'a>(
+    events: &mut VecDeque<MrfVerifiedRepairEvent>,
+    pending: &HashMap<MrfProofIdentity<'_>, &'a MrfDurableRepairAnchor>,
+) -> HashSet<&'a MrfDurableRepairAnchor> {
     let previous_event_count = events.len();
+    let mut proved = HashSet::new();
     events.retain(|event| {
-        if event.bucket.as_ref() != bucket {
+        let Some(anchor) = event.proof_identity().and_then(|identity| pending.get(&identity)) else {
             return true;
-        }
-        let mut matched = false;
-        anchors.retain(|anchor| {
-            let proven = anchor.is_proven_by(event);
-            matched |= proven;
-            !proven
-        });
-        !matched
+        };
+        !proved.insert(*anchor)
     });
-    // The old queue rebuild reserved the pre-consumption event count. Reuse
-    // that buffer when possible without extending its capacity lifetime:
-    // an emptied queue releases its backing storage on the next consumption.
+    // Release the backing buffer on an empty pass and keep all unmatched
+    // notices in FIFO order.
     events.shrink_to(previous_event_count);
-    before.saturating_sub(anchors.len())
+    proved
+}
+
+fn remove_proved_anchors(anchors: &mut Vec<MrfDurableRepairAnchor>, proved: &HashSet<MrfDurableRepairAnchor>) -> usize {
+    if proved.is_empty() {
+        return 0;
+    }
+    let before = anchors.len();
+    let leases: HashSet<_> = proved.iter().map(|anchor| anchor.lease).collect();
+    anchors.retain(|anchor| !leases.contains(&anchor.lease) || !proved.contains(anchor));
+    before - anchors.len()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -870,6 +922,21 @@ pub struct MrfVerifiedRepairEvent {
     pub disposition: MrfVerifiedRepairDisposition,
 }
 
+impl MrfVerifiedRepairEvent {
+    fn proof_identity(&self) -> Option<MrfProofIdentity<'_>> {
+        Some(MrfProofIdentity {
+            kind: self.kind,
+            bucket: &self.bucket,
+            object: &self.object,
+            version_id: self.version_id,
+            scope: self.scope,
+            delete_marker_purge: self.delete_marker_purge,
+            lease: self.lease?,
+            bucket_incarnation_id: self.bucket_incarnation_id,
+        })
+    }
+}
+
 /// Bound on the repaired-event backlog. Notices are best-effort hints; when
 /// the ring is full the oldest are dropped and the affected ledger entries
 /// simply expire through their own attempts/age limits.
@@ -992,6 +1059,15 @@ pub fn note_mrf_unverified_legacy(event: MrfUnverifiedLegacyEvent) {
 /// Take held-legacy notices for one bucket. The durable ledger still verifies
 /// the full anchor before changing the journal entry to its held state.
 pub fn take_mrf_unverified_legacy_events_for(bucket: &str) -> Vec<MrfUnverifiedLegacyEvent> {
+    take_mrf_unverified_legacy_events_matching(|candidate| candidate == bucket)
+}
+
+/// Take held-legacy notices for the supplied buckets in queue order.
+pub fn take_mrf_unverified_legacy_events_for_buckets(buckets: &HashSet<&str>) -> Vec<MrfUnverifiedLegacyEvent> {
+    take_mrf_unverified_legacy_events_matching(|bucket| buckets.contains(bucket))
+}
+
+fn take_mrf_unverified_legacy_events_matching(mut matches: impl FnMut(&str) -> bool) -> Vec<MrfUnverifiedLegacyEvent> {
     let Some(registry) = MRF_UNVERIFIED_LEGACY_EVENTS.get() else {
         return Vec::new();
     };
@@ -1000,7 +1076,7 @@ pub fn take_mrf_unverified_legacy_events_for(bucket: &str) -> Vec<MrfUnverifiedL
     };
     let mut taken = Vec::new();
     events.retain(|event| {
-        if event.anchor.bucket.as_ref() == bucket {
+        if matches(&event.anchor.bucket) {
             taken.push(event.clone());
             false
         } else {

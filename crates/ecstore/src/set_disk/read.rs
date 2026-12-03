@@ -1550,7 +1550,7 @@ impl SetDisks {
             .await?;
             if let Some(expected) = part.integrity.as_ref() {
                 use crate::io_support::shard_integrity::{PartProofReader, ShardVerifier};
-                let proof = PartProofReader::new(expected.clone(), files, disks, bucket, object)?;
+                let proof = PartProofReader::new(expected.clone(), files, disks, bucket, object, Some(1))?;
                 for (index, reader) in readers.iter_mut().enumerate() {
                     if let Some(reader) = reader {
                         reader.set_integrity(ShardVerifier::new(Arc::clone(&proof), index, 0, None)?)?;
@@ -1618,7 +1618,7 @@ impl SetDisks {
             erasure.data_shards,
         )
         .await;
-        reader_setup.bind_integrity(part.integrity.as_ref(), files_ref, disks_ref, bucket, object, 0)?;
+        reader_setup.bind_integrity(part.integrity.as_ref(), files_ref, disks_ref, bucket, object, 0..1)?;
         let reader_setup_elapsed = reader_setup_stage_start.elapsed();
         rustfs_io_metrics::record_get_object_shard_reader_setup_duration(reader_setup_elapsed.as_secs_f64());
         rustfs_io_metrics::record_get_object_stage_duration_by_size(
@@ -2987,8 +2987,9 @@ impl SetDisks {
         let frame_size = read_frame_size_for_file_info(fi, erasure)?;
         let checksum_algo = part_checksum_algorithm(fi, part_number);
         let use_mmap_read = object_mmap_read_enabled();
+        let shard_size = erasure.shard_size();
         let till_offset = erasure.shard_file_offset(part_offset, part_length, part_size);
-        let read_offset = (part_offset / erasure.block_size) * erasure.shard_size();
+        let read_offset = (part_offset / erasure.block_size) * shard_size;
         let read_length = till_offset.saturating_sub(read_offset);
 
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
@@ -3008,7 +3009,7 @@ impl SetDisks {
             part_number,
             read_offset,
             read_length,
-            erasure.shard_size(),
+            shard_size,
             frame_size,
             checksum_algo,
             skip_verify_bitrot,
@@ -3030,7 +3031,14 @@ impl SetDisks {
             .iter()
             .find(|part| part.number == part_number)
             .and_then(|part| part.integrity.as_ref());
-        reader_setup.bind_integrity(expected, files, disks, bucket, object, part_offset / erasure.block_size)?;
+        reader_setup.bind_integrity(
+            expected,
+            files,
+            disks,
+            bucket,
+            object,
+            read_offset / shard_size..till_offset.div_ceil(shard_size),
+        )?;
         record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READER_SETUP, reader_setup_stage_start);
 
         let available_shards = reader_setup.available_shards();
@@ -3482,7 +3490,14 @@ async fn setup_multipart_part_readers(
     )
     .await;
     if setup
-        .bind_integrity(spec.integrity.as_ref(), files, disks, bucket, object, spec.read_offset / shard_size)
+        .bind_integrity(
+            spec.integrity.as_ref(),
+            files,
+            disks,
+            bucket,
+            object,
+            spec.read_offset / shard_size..spec.read_offset.saturating_add(spec.read_length).div_ceil(shard_size),
+        )
         .is_err()
     {
         setup = BitrotReaderSetup::new(disks.len());

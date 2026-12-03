@@ -142,7 +142,7 @@ const DECOMMISSION_ENTRY_CONCURRENCY_DEFAULT_CAP: usize = 8;
 const DECOMMISSION_ENTRY_CONCURRENCY_HARD_CAP: usize = 64;
 const DECOMMISSION_ENTRY_WORKERS_PER_SET: usize = 2;
 const DECOMMISSION_CAPACITY_SNAPSHOT_CONCURRENCY: usize = 4;
-const DECOMMISSION_META_PREFIXES: [&str; 3] = [CONFIG_PREFIX, BUCKET_META_PREFIX, ILM_META_PREFIX];
+const DECOMMISSION_META_PREFIXES: [&str; 5] = [CONFIG_PREFIX, BUCKET_META_PREFIX, ILM_META_PREFIX, "s3tables", "s3vectors"];
 const DECOMMISSION_CAPACITY_LEGACY_MODEL_VERSION: u16 = 1;
 const DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION: u16 = 2;
 #[cfg(test)]
@@ -13684,17 +13684,6 @@ impl ECStore {
         target_pool_indices: &[usize],
         admission: DecommissionCapacityAdmission,
     ) -> Result<rustfs_lock::NamespaceLockGuard> {
-        Ok(self
-            .acquire_external_decommission_capacity_fence_with_active_source(target_pool_indices, admission)
-            .await?
-            .0)
-    }
-
-    pub(crate) async fn acquire_external_decommission_capacity_fence_with_active_source(
-        &self,
-        target_pool_indices: &[usize],
-        admission: DecommissionCapacityAdmission,
-    ) -> Result<(rustfs_lock::NamespaceLockGuard, bool)> {
         let save_guard = self.pool_meta_save_gate.read().await;
         let (pool_meta_guard, snapshot) = self
             .acquire_pool_meta_read_guard(&save_guard, "target capacity admission failed")
@@ -13715,9 +13704,7 @@ impl ECStore {
         for target_pool_index in target_pool_indices.iter().copied() {
             ensure_external_decommission_target_admission(&snapshot, target_pool_index, admission)?;
         }
-        let has_active_source = pool_meta_has_active_decommission(&snapshot);
-        drop(save_guard);
-        Ok((pool_meta_guard, has_active_source))
+        Ok(pool_meta_guard)
     }
 
     /// Fence healing of the pool metadata object itself without recursively
@@ -13745,16 +13732,12 @@ impl ECStore {
         Ok((pool_meta_guard, admissions, save_guard))
     }
 
-    pub(crate) async fn acquire_decommission_capacity_release_fence_with_active_source(
-        &self,
-    ) -> Result<(rustfs_lock::NamespaceLockGuard, bool)> {
+    pub(crate) async fn acquire_decommission_capacity_release_fence(&self) -> Result<rustfs_lock::NamespaceLockGuard> {
         let save_guard = self.pool_meta_save_gate.read().await;
-        let (pool_meta_guard, snapshot) = self
+        let (pool_meta_guard, _) = self
             .acquire_pool_meta_read_guard(&save_guard, "capacity release fence failed")
             .await?;
-        let has_active_source = pool_meta_has_active_decommission(&snapshot);
-        drop(save_guard);
-        Ok((pool_meta_guard, has_active_source))
+        Ok(pool_meta_guard)
     }
 
     pub(crate) async fn run_decommission_capacity_admitted_mutation<T, F, Fut>(
@@ -28019,7 +28002,7 @@ mod tests {
             .expect("hold the namespace writer while the read-only admission waits");
         let admission = tokio::spawn({
             let store = store.clone();
-            async move { store.acquire_decommission_capacity_release_fence_with_active_source().await }
+            async move { store.acquire_decommission_capacity_release_fence().await }
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -28068,7 +28051,7 @@ mod tests {
         );
 
         drop(writer);
-        let (read_fence, _) = tokio::time::timeout(std::time::Duration::from_secs(10), admission)
+        let read_fence = tokio::time::timeout(std::time::Duration::from_secs(10), admission)
             .await
             .expect("the read-only admission must finish after releasing the namespace writer")
             .expect("the admission task must not panic")
@@ -43368,6 +43351,12 @@ mod pools_tests {
             err.to_string()
                 .contains("failed to start decommission routines: scheduled 1 of 2 expected workers")
         );
+    }
+
+    #[test]
+    fn test_decommission_meta_prefixes_include_s3tables_and_s3vectors() {
+        assert!(super::DECOMMISSION_META_PREFIXES.contains(&"s3tables"));
+        assert!(super::DECOMMISSION_META_PREFIXES.contains(&"s3vectors"));
     }
 
     #[test]

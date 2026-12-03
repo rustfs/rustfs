@@ -3886,6 +3886,115 @@ fn apache_avro_021_iceberg_manifest_fixtures_remain_readable() {
     assert_eq!(data_file.partition, vec![("dt".to_string(), apache_avro::types::Value::Date(20_312))]);
 }
 
+#[test]
+fn manifest_data_file_metadata_normalizes_empty_metric_maps_to_null() {
+    use apache_avro::types::Value;
+
+    let base = manifest_avro_bytes(&[("s3://warehouse/tables/table-id/data/part.parquet", 0)]);
+    let decode_metadata = |mode: &str| {
+        if mode == "omitted" {
+            return data_file_references_from_manifest_avro(&base)
+                .expect("base manifest should decode")
+                .remove(0)
+                .data_file_metadata;
+        }
+        let reader = apache_avro::Reader::new(base.as_slice()).expect("base manifest reader should initialize");
+        let mut schema_json = serde_json::to_value(reader.writer_schema()).expect("schema should serialize");
+        let mut records = reader.map(|record| record.expect("record should decode")).collect::<Vec<_>>();
+        let fields = schema_json["fields"]
+            .as_array_mut()
+            .expect("manifest fields should be an array")
+            .iter_mut()
+            .find(|field| field["name"] == "data_file")
+            .expect("data_file field should exist")["type"]["fields"]
+            .as_array_mut()
+            .expect("data_file fields should be an array");
+
+        let mut extra_fields = Vec::new();
+        if mode == "empty_split_offsets" {
+            fields.push(serde_json::json!({
+                "name": "split_offsets",
+                "type": ["null", {"type": "array", "items": "long"}]
+            }));
+            extra_fields.push(("split_offsets".to_string(), Value::Union(1, Box::new(Value::Array(Vec::new())))));
+        } else {
+            for name in [
+                "column_sizes",
+                "value_counts",
+                "null_value_counts",
+                "nan_value_counts",
+                "lower_bounds",
+                "upper_bounds",
+            ] {
+                let is_bound = matches!(name, "lower_bounds" | "upper_bounds");
+                let array_schema = serde_json::json!({
+                    "type": "array",
+                    "items": {
+                        "type": "record",
+                        "name": format!("{name}_entry"),
+                        "fields": [
+                            {"name": "key", "type": "int"},
+                            {"name": "value", "type": if is_bound { "bytes" } else { "long" }}
+                        ]
+                    }
+                });
+                let (field_type, field_value) = match mode {
+                    "null" => (serde_json::json!(["null", array_schema]), Value::Union(0, Box::new(Value::Null))),
+                    "empty_union" => (
+                        serde_json::json!(["null", array_schema]),
+                        Value::Union(1, Box::new(Value::Array(Vec::new()))),
+                    ),
+                    "empty_array" => (array_schema, Value::Array(Vec::new())),
+                    "populated" => {
+                        let entry = Value::Record(vec![
+                            ("key".to_string(), Value::Int(1)),
+                            ("value".to_string(), if is_bound { Value::Bytes(vec![1]) } else { Value::Long(1) }),
+                        ]);
+                        (
+                            serde_json::json!(["null", array_schema]),
+                            Value::Union(1, Box::new(Value::Array(vec![entry]))),
+                        )
+                    }
+                    other => panic!("unexpected mode: {other}"),
+                };
+                fields.push(serde_json::json!({"name": name, "type": field_type}));
+                extra_fields.push((name.to_string(), field_value));
+            }
+        }
+
+        let Value::Record(entry_fields) = &mut records[0] else {
+            panic!("manifest entry must be a record");
+        };
+        let Value::Record(data_fields) = &mut entry_fields
+            .iter_mut()
+            .find(|(name, _)| name == "data_file")
+            .expect("data_file should exist")
+            .1
+        else {
+            panic!("data_file must be a record");
+        };
+        data_fields.extend(extra_fields);
+
+        let schema = apache_avro::Schema::parse(schema_json).expect("modified manifest schema should parse");
+        let mut writer = apache_avro::Writer::new(&schema, Vec::new()).expect("manifest writer should initialize");
+        for record in records {
+            writer.append_value(record).expect("manifest record should append");
+        }
+        let encoded = writer.into_inner().expect("manifest writer should flush");
+        data_file_references_from_manifest_avro(&encoded)
+            .expect("modified manifest should decode")
+            .remove(0)
+            .data_file_metadata
+    };
+
+    let omitted = decode_metadata("omitted");
+    assert_eq!(omitted, decode_metadata("null"));
+    assert_eq!(omitted, decode_metadata("empty_union"));
+    assert_eq!(omitted, decode_metadata("empty_array"));
+    assert_ne!(decode_metadata("empty_union"), decode_metadata("populated"));
+    assert_ne!(omitted, decode_metadata("empty_split_offsets"));
+}
+
 #[tokio::test]
 async fn iceberg_snapshot_graph_rejects_unknown_partition_specs() {
     let backend = TestCatalogObjectBackend::default();
