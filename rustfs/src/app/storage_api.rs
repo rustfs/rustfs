@@ -1488,8 +1488,9 @@ pub(crate) mod concurrency {
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::concurrency_consumer::SNOWBALL_MEMBER_COMMIT_LIMIT;
     pub(crate) use crate::storage::storage_api::concurrency_consumer::{
-        ConcurrencyManager, DiskReadAdmission, ForegroundWriteAdmission, GetObjectGuard, IoQueueStatus, IoStrategy,
-        PutObjectGuard, SNOWBALL_STAGING_BYTES_LIMIT, get_concurrency_aware_buffer_size, get_concurrency_manager,
+        ConcurrencyManager, CopyInLockReconcile, CopyPrelockAdmission, DiskReadAdmission, ForegroundWriteAdmission,
+        ForegroundWriteRejectionReason, GetObjectGuard, IoQueueStatus, IoStrategy, PutObjectGuard, SNOWBALL_STAGING_BYTES_LIMIT,
+        get_concurrency_aware_buffer_size, get_concurrency_manager,
     };
 }
 

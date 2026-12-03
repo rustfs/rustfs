@@ -53,7 +53,7 @@ pub(crate) struct SessionBinding {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StoredMatch {
     pub key: String,
-    #[serde(alias = "row_id")]
+    #[serde(rename = "row_id")]
     pub locator: EngineRowLocator,
     pub distance_bits: u64,
 }
@@ -153,6 +153,7 @@ pub(crate) fn digest_session_state(state: &SessionState) -> Result<[u8; 32], Pag
     struct CanonicalStoredMatchRef<'a> {
         distance_bits: u64,
         key: &'a str,
+        #[serde(rename = "row_id")]
         locator: EngineRowLocator,
     }
 

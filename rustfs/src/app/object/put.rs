@@ -1856,7 +1856,9 @@ impl DefaultObjectUsecase {
         rustfs_io_metrics::record_put_object_stage_duration_from("app_store_lookup", store_lookup_stage_start);
         rustfs_io_metrics::record_put_object_stage_duration_from("app_bucket_validate", bucket_validate_stage_start);
 
-        let put_admission = match get_concurrency_manager()
+        let concurrency_manager = get_concurrency_manager();
+        let is_large_put = concurrency_manager.is_put_object_large_for_accounting(size);
+        let put_admission = match concurrency_manager
             .admit_put_object(size)
             .await
             .map_err(|_| rustfs_s3_types::s3_error!(InternalError, "foreground write admission closed"))?
@@ -1868,17 +1870,31 @@ impl DefaultObjectUsecase {
                 }
                 Some(permit)
             }
-            ForegroundWriteAdmission::Rejected => {
+            ForegroundWriteAdmission::Rejected(reason) => {
                 if record_s3_metrics {
-                    counter!("rustfs.put_object.foreground_admission.total", "result" => "rejected").increment(1);
+                    counter!(
+                        "rustfs.put_object.foreground_admission.total",
+                        "result" => "rejected",
+                        "reason" => reason.as_str()
+                    )
+                    .increment(1);
+                    if is_large_put {
+                        rustfs_io_metrics::record_foreground_write_rejected(
+                            rustfs_io_metrics::ForegroundWriteOp::PutObjectLarge,
+                            reason.is_queue_full(),
+                        );
+                    }
                 }
-                return Err(rustfs_s3_types::s3_error!(
-                    SlowDown,
-                    "foreground write concurrency limit reached, please reduce your request rate"
+                return Err(crate::error::foreground_write_slowdown_error(
+                    crate::error::ForegroundWriteAdmissionOp::LargePut,
+                    reason,
                 ));
             }
         };
+        let mut large_put_stage_guard = (record_s3_metrics && is_large_put)
+            .then(|| rustfs_io_metrics::record_foreground_write_admitted(rustfs_io_metrics::ForegroundWriteOp::PutObjectLarge));
 
+        let post_admission_result: S3Result<PutObjectCommitted> = async {
         let mut put_request_guard = PutObjectGuard::for_request(record_s3_metrics);
         let concurrent_put_requests = PutObjectGuard::concurrent_requests();
 
@@ -2725,6 +2741,7 @@ impl DefaultObjectUsecase {
             rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
             put_commit_future,
         );
+        let commit_stage_guard = large_put_stage_guard.take();
         let commit_owner_submit_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
         let put_commit = spawn_traced_join(async move {
             rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -2735,12 +2752,27 @@ impl DefaultObjectUsecase {
             let result = std::panic::AssertUnwindSafe(put_commit_future).catch_unwind().await;
             rustfs_io_metrics::record_put_object_stage_duration_from("store_commit", commit_stage_start);
             let PutObjectCommitResult { obj_info, put_versioned } = match result {
-                Ok(Ok(result)) => result,
+                Ok(Ok(result)) => {
+                    if let Some(guard) = commit_stage_guard {
+                        let committed_bytes = u64::try_from(actual_size)
+                            .ok()
+                            .or_else(|| u64::try_from(result.obj_info.get_actual_size().ok()?).ok())
+                            .unwrap_or_default();
+                        guard.complete_ok(committed_bytes);
+                    }
+                    result
+                }
                 Ok(Err(err)) => {
+                    if let Some(guard) = commit_stage_guard {
+                        guard.fail(crate::error::classify_post_admission_write_failure(&err));
+                    }
                     put_request_guard.finish_err();
                     return Err(fail_put_object(completion, err));
                 }
                 Err(_) => {
+                    if let Some(guard) = commit_stage_guard {
+                        guard.fail(rustfs_io_metrics::ForegroundWriteStageOutcome::ClientOrOtherError);
+                    }
                     put_request_guard.finish_err();
                     return Err(fail_put_object(
                         completion,
@@ -2783,6 +2815,13 @@ impl DefaultObjectUsecase {
             put_commit.await
         };
         result.map_err(|_| rustfs_s3_types::s3_error!(InternalError, "put object commit owner task failed"))?
+        }.await;
+        if let Err(ref err) = post_admission_result
+            && let Some(guard) = large_put_stage_guard.take()
+        {
+            guard.fail(crate::error::classify_post_admission_write_failure(err));
+        }
+        post_admission_result
     }
 }
 
@@ -4445,7 +4484,7 @@ mod tests {
         assert!(pool.try_acquire_buffer(8192).is_none());
         assert!(matches!(
             manager.admit_put_object(8192).await.unwrap(),
-            ForegroundWriteAdmission::Rejected
+            ForegroundWriteAdmission::Rejected(_)
         ));
         barrier.release();
         completion.await.unwrap().unwrap();

@@ -1,6 +1,18 @@
 use super::*;
 use crate::table_catalog::tests::prepared_commit::{PreparedFixture, prepared_v3_fixture};
 
+impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
+    pub(crate) async fn retirement_plan_evidence_for_test(&self, plan_ref: &CatalogMetadataRef) -> VectorRetirementEvidenceV1 {
+        let object = self.maintenance_read_ref(plan_ref).await.unwrap();
+        let plan: VectorRetirementPlanV1 = decode_vector_maintenance_record(&object.data).unwrap();
+        let evidence = self
+            .maintenance_read_ref(&CatalogMetadataRef::try_from(&plan.evidence_ref).unwrap())
+            .await
+            .unwrap();
+        decode_vector_maintenance_record(&evidence.data).unwrap()
+    }
+}
+
 async fn maintenance_fixture() -> (PreparedFixture, VectorMaintenanceJobSpec) {
     let mut fixture = prepared_v3_fixture().await;
     fixture.entry.version = 4;
@@ -1694,15 +1706,54 @@ async fn object_maintenance_candidate_page_advances_past_a_long_retirement_chain
         &metadata,
     )
     .unwrap();
-    let evidence_ref: CatalogMetadataRefRecordV1 = (&fixture.initial).into();
-    for batch in 0..65 {
+    let root_ref: CatalogMetadataRefRecordV1 = (&fixture.initial).into();
+    let refs_per_batch = 1024;
+    let batches = VECTOR_RETIREMENT_MAX_REFERENCES / refs_per_batch + 1;
+    let write_record = async |directory: &str, bytes: Vec<u8>| {
+        let digest = hex_simd::encode_to_string(Sha256::digest(&bytes), hex_simd::AsciiCase::Lower);
+        fixture
+            .store
+            .maintenance_write_immutable(
+                &resource,
+                format!("{prefix}{directory}/{digest}.json"),
+                bytes,
+                &TableCatalogObjectMutationFence::default(),
+            )
+            .await
+            .unwrap()
+    };
+    for batch in 0..batches {
         let current = VectorCatalogEntry::from_entry(fixture.entry.clone()).unwrap();
         let head = VectorMaintenanceHeadV1::from_entry(&current).unwrap();
-        if batch < 64 {
+        if batch + 1 < batches {
             target.object_key = format!("{}data/removed-{batch}.lance", resource.dataset_prefix());
         } else {
             target.object_key.clone_from(&listed_key);
         }
+        let old_refs = (0..refs_per_batch)
+            .map(|index| CatalogMetadataRefRecordV1 {
+                object_key: format!("{}data/history-{batch}-{index}.lance", resource.dataset_prefix()),
+                ..root_ref.clone()
+            })
+            .collect();
+        let evidence = VectorRetirementEvidenceV1::try_new(
+            spec.resource.clone(),
+            head.clone(),
+            None,
+            old_refs,
+            vec![root_ref.clone()],
+            Vec::new(),
+            VectorHistoryRetentionV1::All,
+        )
+        .unwrap();
+        let evidence_ref = write_record("evidence", encode_vector_maintenance_record(&evidence).unwrap()).await;
+        let plan = VectorRetirementPlanV1 {
+            version: 1,
+            resource: spec.resource.clone(),
+            evidence_ref: (&evidence_ref).into(),
+            targets: vec![target.clone()],
+        };
+        let plan_ref = write_record("plans", encode_vector_maintenance_record(&plan).unwrap()).await;
         let binding = fixture.entry.vector_maintenance_binding.as_mut().unwrap();
         let retirement_id = Uuid::new_v4();
         let authorization = VectorRetirementAuthorizationV1 {
@@ -1717,9 +1768,9 @@ async fn object_maintenance_candidate_page_advances_past_a_long_retirement_chain
             previous_ref: binding.retirement_tip.clone(),
             base_head: head,
             delete_intent_ref: None,
-            plan_ref: evidence_ref.clone(),
-            reference_evidence_ref: evidence_ref.clone(),
-            targets: vec![target.clone()],
+            plan_ref: (&plan_ref).into(),
+            reference_evidence_ref: plan.evidence_ref,
+            targets: plan.targets,
         };
         let path = format!("{prefix}authorizations/{}.json", table_catalog_path_hash(&retirement_id.to_string()));
         let reference = fixture
@@ -1762,13 +1813,33 @@ async fn object_maintenance_candidate_page_advances_past_a_long_retirement_chain
         .expect("a full retiring history must not exhaust the LIST page budget")
         .into_parts();
     assert!(next.is_none());
-    fixture
+    let (history, _) = fixture
         .store
         .read_vector_gc_history_with_guard(&guard, &mut page, &VectorHistoryRetentionV1::All)
         .await
         .unwrap();
-    assert!(page.iter().any(|(k, _)| k.as_str() == live_key));
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].metadata(), &fixture.initial);
     assert!(page.iter().all(|(k, _)| k.as_str() != listed_key));
+    let (key, metadata) = page.into_iter().find(|(k, _)| k.as_str() == live_key).unwrap();
+    let target = VectorRetirementTargetV1::from_object_metadata(&resource, key, &metadata).unwrap();
+    let current = VectorCatalogEntry::from_entry(fixture.entry).unwrap();
+    let evidence = VectorRetirementEvidenceV1::try_new(
+        spec.resource,
+        VectorMaintenanceHeadV1::from_entry(&current).unwrap(),
+        None,
+        Vec::new(),
+        vec![root_ref],
+        Vec::new(),
+        VectorHistoryRetentionV1::All,
+    )
+    .unwrap();
+    let prepared = fixture
+        .store
+        .prepare_vector_retirement(&guard, evidence.clone(), vec![target])
+        .await
+        .unwrap();
+    assert_eq!(fixture.store.retirement_plan_evidence_for_test(prepared.plan_ref()).await, evidence);
 }
 
 #[tokio::test]

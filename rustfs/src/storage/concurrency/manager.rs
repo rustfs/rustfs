@@ -52,6 +52,7 @@ const MULTIPART_ADMISSION_UNIT_BYTES: u64 = 8 * 1024 * 1024;
 // permit pool. Sixteen uploads sending sixteen parts each through one node
 // fits inside the derived depth of 32 * 16.
 const DERIVED_MULTIPART_ADMISSION_MAX_PENDING_FACTOR: usize = 16;
+const DERIVED_LARGE_PUT_ADMISSION_MAX_PENDING_FACTOR: usize = 4;
 // Framed S2 alone can retain one encoded and one decoded block of roughly
 // 4 MiB each, while other codecs have their own larger windows. Four keeps
 // useful request parallelism without scaling codec memory and CPU with clients.
@@ -150,6 +151,30 @@ pub enum DiskReadAdmission {
     Rejected,
 }
 
+/// Specific cause when foreground write admission rejects a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForegroundWriteRejectionReason {
+    /// Bounded wait queue reached capacity (`max_pending`), failing fast without waiting (`队满`).
+    QueueFull,
+    /// Permit pool stayed saturated through the configured wait budget (`等待超时`).
+    WaitTimeout,
+}
+
+impl ForegroundWriteRejectionReason {
+    #[inline]
+    pub const fn is_queue_full(self) -> bool {
+        matches!(self, Self::QueueFull)
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::WaitTimeout => "wait_timeout",
+        }
+    }
+}
+
 /// Outcome of foreground write request admission.
 #[derive(Debug)]
 pub enum ForegroundWriteAdmission {
@@ -158,8 +183,40 @@ pub enum ForegroundWriteAdmission {
     /// Request is admitted and must hold the permit until the store write
     /// returns or the request fails before mutation.
     Admitted(tokio::sync::OwnedSemaphorePermit),
-    /// The selected foreground write admission gate stayed full until the configured wait timeout.
-    Rejected,
+    /// The selected foreground write admission gate rejected the request.
+    Rejected(ForegroundWriteRejectionReason),
+}
+
+/// Outcome of pre-lock bounded `UploadPartCopy` budget reservation.
+#[derive(Debug)]
+pub enum CopyPrelockAdmission {
+    /// Foreground write admission is disabled, or a bounded range is already below `multipart_part_min_size_bytes`.
+    Disabled,
+    /// Bounded permit budget reserved before acquiring bucket lifecycle or source namespace locks.
+    Admitted {
+        permit: OwnedSemaphorePermit,
+        reserved_permits: u32,
+        started_at: std::time::Instant,
+    },
+    /// Zero-wait fail-fast mode (`copy_wait_timeout == 0`) or custom `min_size_bytes > 0` without a bounded range:
+    /// caller validates deterministic 4xx / threshold first and then rejects with this reason before opening the source body reader.
+    DeferredRejection(ForegroundWriteRejectionReason),
+    /// Definitively rejected before taking any storage locks (`QueueFull` or `WaitTimeout`).
+    RejectedPrelock(ForegroundWriteRejectionReason),
+}
+
+/// Outcome of reconciling pre-lock Copy reservation with the resolved source length inside locks.
+#[derive(Debug)]
+pub enum CopyInLockReconcile {
+    /// Admission disabled or resolved copy length is below `multipart_part_min_size_bytes`.
+    Disabled,
+    /// Ready to copy under the held permit (excess units returned, or delta acquired non-blockingly).
+    Admitted(OwnedSemaphorePermit),
+    /// Resolved source requires more permits than pre-reserved and non-blocking delta acquisition failed,
+    /// while `remaining_wait` remains: caller drops locks, acquires full budget pre-lock, and re-verifies source under locks.
+    UpgradePreLock { remaining_wait: Duration },
+    /// Cannot acquire required permits within budget; reject with `SlowDown`.
+    Rejected(ForegroundWriteRejectionReason),
 }
 
 #[derive(Clone)]
@@ -167,6 +224,8 @@ struct ForegroundWriteAdmissionGate {
     semaphore: Arc<Semaphore>,
     limit: usize,
     wait_timeout: Duration,
+    /// Requests currently waiting in the bounded large-PUT queue.
+    large_pending: Arc<AtomicUsize>,
     /// Requests currently waiting in the bounded multipart queue.
     pending: Arc<AtomicUsize>,
     waiters: Arc<AdmissionWaiters>,
@@ -255,6 +314,7 @@ impl ForegroundWriteAdmissionGate {
             semaphore: Arc::new(Semaphore::new(limit)),
             limit,
             wait_timeout,
+            large_pending: Arc::new(AtomicUsize::new(0)),
             pending: Arc::new(AtomicUsize::new(0)),
             waiters: Arc::new(AdmissionWaiters::default()),
         }
@@ -262,6 +322,32 @@ impl ForegroundWriteAdmissionGate {
 
     fn active(&self) -> usize {
         self.limit.saturating_sub(self.semaphore.available_permits())
+    }
+
+    async fn admit_queued_in(
+        &self,
+        queue: &Arc<AtomicUsize>,
+        wait_timeout: Duration,
+        max_pending: usize,
+        permits: u32,
+    ) -> Result<ForegroundWriteAdmission, tokio::sync::AcquireError> {
+        match self.semaphore.clone().try_acquire_many_owned(permits) {
+            Ok(permit) => return Ok(ForegroundWriteAdmission::Admitted(permit)),
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                return Ok(ForegroundWriteAdmission::Rejected(ForegroundWriteRejectionReason::WaitTimeout));
+            }
+            Err(tokio::sync::TryAcquireError::NoPermits) => {}
+        }
+        if wait_timeout.is_zero() {
+            return Ok(ForegroundWriteAdmission::Rejected(ForegroundWriteRejectionReason::WaitTimeout));
+        }
+        let Some(_slot) = PendingSlot::reserve(queue, max_pending) else {
+            return Ok(ForegroundWriteAdmission::Rejected(ForegroundWriteRejectionReason::QueueFull));
+        };
+        match tokio::time::timeout(wait_timeout, self.waiters.observe(self.semaphore.clone().acquire_many_owned(permits))).await {
+            Ok(permit) => Ok(ForegroundWriteAdmission::Admitted(permit?)),
+            Err(_) => Ok(ForegroundWriteAdmission::Rejected(ForegroundWriteRejectionReason::WaitTimeout)),
+        }
     }
 
     /// Admit through the same permit pool as [`Self::admit`], but let the
@@ -273,21 +359,7 @@ impl ForegroundWriteAdmissionGate {
         max_pending: usize,
         permits: u32,
     ) -> Result<ForegroundWriteAdmission, tokio::sync::AcquireError> {
-        match self.semaphore.clone().try_acquire_many_owned(permits) {
-            Ok(permit) => return Ok(ForegroundWriteAdmission::Admitted(permit)),
-            Err(tokio::sync::TryAcquireError::Closed) => return Ok(ForegroundWriteAdmission::Rejected),
-            Err(tokio::sync::TryAcquireError::NoPermits) => {}
-        }
-        if wait_timeout.is_zero() {
-            return Ok(ForegroundWriteAdmission::Rejected);
-        }
-        let Some(_slot) = PendingSlot::reserve(&self.pending, max_pending) else {
-            return Ok(ForegroundWriteAdmission::Rejected);
-        };
-        match tokio::time::timeout(wait_timeout, self.waiters.observe(self.semaphore.clone().acquire_many_owned(permits))).await {
-            Ok(permit) => Ok(ForegroundWriteAdmission::Admitted(permit?)),
-            Err(_) => Ok(ForegroundWriteAdmission::Rejected),
-        }
+        self.admit_queued_in(&self.pending, wait_timeout, max_pending, permits).await
     }
 
     async fn admit(&self, permits: u32) -> Result<ForegroundWriteAdmission, tokio::sync::AcquireError> {
@@ -302,14 +374,14 @@ impl ForegroundWriteAdmissionGate {
         .await
         {
             Ok(permit) => Ok(ForegroundWriteAdmission::Admitted(permit?)),
-            Err(_) => Ok(ForegroundWriteAdmission::Rejected),
+            Err(_) => Ok(ForegroundWriteAdmission::Rejected(ForegroundWriteRejectionReason::WaitTimeout)),
         }
     }
 
     fn try_admit(&self, permits: u32) -> ForegroundWriteAdmission {
         match self.semaphore.clone().try_acquire_many_owned(permits) {
             Ok(permit) => ForegroundWriteAdmission::Admitted(permit),
-            Err(_) => ForegroundWriteAdmission::Rejected,
+            Err(_) => ForegroundWriteAdmission::Rejected(ForegroundWriteRejectionReason::WaitTimeout),
         }
     }
 }
@@ -328,8 +400,10 @@ enum ForegroundWriteAdmissionPolicy {
         gate: ForegroundWriteAdmissionGate,
         large_request_permits: u32,
         put_object_min_size_bytes: usize,
+        put_object_max_pending: usize,
         multipart_part_min_size_bytes: usize,
         multipart_wait_timeout: Duration,
+        multipart_copy_wait_timeout: Duration,
         multipart_max_pending: usize,
     },
 }
@@ -394,10 +468,23 @@ impl ForegroundWriteAdmissionPolicy {
             rustfs_config::ENV_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS,
             rustfs_config::DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS,
         ));
-        let multipart_wait_timeout = Duration::from_millis(rustfs_utils::get_env_u64(
-            rustfs_config::ENV_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS,
-            rustfs_config::DEFAULT_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS,
-        ));
+        let put_object_max_pending = derive_large_put_admission_max_pending(
+            rustfs_utils::get_env_usize(
+                rustfs_config::ENV_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING,
+                rustfs_config::DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING,
+            ),
+            large_limit,
+        );
+        let explicit_multipart_wait_ms =
+            rustfs_utils::get_env_opt_u64(rustfs_config::ENV_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS);
+        let multipart_wait_timeout = Duration::from_millis(
+            explicit_multipart_wait_ms.unwrap_or(rustfs_config::DEFAULT_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS),
+        );
+        let multipart_copy_wait_timeout = Duration::from_millis(
+            rustfs_utils::get_env_opt_u64(rustfs_config::ENV_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS)
+                .or(explicit_multipart_wait_ms)
+                .unwrap_or(rustfs_config::DEFAULT_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS),
+        );
         let multipart_max_pending = derive_multipart_admission_max_pending(
             rustfs_utils::get_env_usize(
                 rustfs_config::ENV_PUT_MULTIPART_FOREGROUND_ADMISSION_MAX_PENDING,
@@ -410,8 +497,10 @@ impl ForegroundWriteAdmissionPolicy {
             gate: ForegroundWriteAdmissionGate::new(permit_limit, wait_timeout),
             large_request_permits: u32::from(large_request_permits),
             put_object_min_size_bytes,
+            put_object_max_pending,
             multipart_part_min_size_bytes,
             multipart_wait_timeout,
+            multipart_copy_wait_timeout,
             multipart_max_pending,
         }
     }
@@ -422,6 +511,17 @@ impl ForegroundWriteAdmissionPolicy {
             Self::Large {
                 multipart_wait_timeout, ..
             } => Some(*multipart_wait_timeout),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn multipart_copy_wait_timeout_for_test(&self) -> Option<Duration> {
+        match self {
+            Self::Large {
+                multipart_copy_wait_timeout,
+                ..
+            } => Some(*multipart_copy_wait_timeout),
             _ => None,
         }
     }
@@ -458,8 +558,10 @@ impl ForegroundWriteAdmissionPolicy {
                 gate: ForegroundWriteAdmissionGate::new(limit, wait_timeout),
                 large_request_permits: 1,
                 put_object_min_size_bytes: min_size_bytes,
+                put_object_max_pending: derive_large_put_admission_max_pending(0, limit),
                 multipart_part_min_size_bytes: 0,
                 multipart_wait_timeout,
+                multipart_copy_wait_timeout: multipart_wait_timeout,
                 multipart_max_pending: derive_multipart_admission_max_pending(multipart_max_pending, limit),
             }
         } else {
@@ -479,12 +581,15 @@ impl ForegroundWriteAdmissionPolicy {
                 gate,
                 large_request_permits,
                 put_object_min_size_bytes,
+                put_object_max_pending,
                 multipart_part_min_size_bytes,
                 multipart_wait_timeout,
                 multipart_max_pending,
+                ..
             } => match kind {
                 ForegroundWriteAdmissionKind::PutObject if should_gate_foreground_write(size, *put_object_min_size_bytes) => {
-                    gate.admit(*large_request_permits).await
+                    gate.admit_queued_in(&gate.large_pending, gate.wait_timeout, *put_object_max_pending, *large_request_permits)
+                        .await
                 }
                 ForegroundWriteAdmissionKind::MultipartPart
                     if should_gate_foreground_write(size, *multipart_part_min_size_bytes) =>
@@ -552,6 +657,13 @@ fn derive_multipart_admission_max_pending(configured_max_pending: usize, limit: 
         return configured_max_pending;
     }
     limit.saturating_mul(DERIVED_MULTIPART_ADMISSION_MAX_PENDING_FACTOR)
+}
+
+fn derive_large_put_admission_max_pending(configured_max_pending: usize, limit: usize) -> usize {
+    if configured_max_pending > 0 {
+        return configured_max_pending;
+    }
+    limit.saturating_mul(DERIVED_LARGE_PUT_ADMISSION_MAX_PENDING_FACTOR)
 }
 
 fn multipart_admission_permits(size: i64, large_request_permits: u32) -> u32 {
@@ -799,6 +911,46 @@ impl ConcurrencyManager {
         }
     }
 
+    /// Returns whether a `PutObject` of `size` qualifies as a large/gated foreground write
+    /// for split `put_object_large` stage and byte accounting.
+    pub fn is_put_object_large_for_accounting(&self, size: i64) -> bool {
+        match &self.foreground_write_admission_policy {
+            ForegroundWriteAdmissionPolicy::Strict(_) => true,
+            ForegroundWriteAdmissionPolicy::Large {
+                put_object_min_size_bytes,
+                ..
+            } => should_gate_foreground_write(size, *put_object_min_size_bytes),
+            ForegroundWriteAdmissionPolicy::Disabled | ForegroundWriteAdmissionPolicy::LegacyCounterOnly => {
+                should_gate_foreground_write(size, rustfs_config::DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_MIN_SIZE_BYTES)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_large_put_queue_for_test(
+        limit: usize,
+        min_size_bytes: usize,
+        wait_timeout: Duration,
+        put_object_max_pending: usize,
+    ) -> Self {
+        let mut manager = Self::new();
+        manager.foreground_write_admission_policy = if limit > 0 {
+            ForegroundWriteAdmissionPolicy::Large {
+                gate: ForegroundWriteAdmissionGate::new(limit, wait_timeout),
+                large_request_permits: 1,
+                put_object_min_size_bytes: min_size_bytes,
+                put_object_max_pending: derive_large_put_admission_max_pending(put_object_max_pending, limit),
+                multipart_part_min_size_bytes: 0,
+                multipart_wait_timeout: wait_timeout,
+                multipart_copy_wait_timeout: wait_timeout,
+                multipart_max_pending: derive_multipart_admission_max_pending(0, limit),
+            }
+        } else {
+            ForegroundWriteAdmissionPolicy::LegacyCounterOnly
+        };
+        manager
+    }
+
     /// Admit a foreground PutObject request under the configured write gate.
     ///
     /// The strict experimental gate applies to every PUT only when explicitly
@@ -858,6 +1010,244 @@ impl ConcurrencyManager {
         self.foreground_write_admission_policy
             .admit(ForegroundWriteAdmissionKind::MultipartPart, size)
             .await
+    }
+
+    /// Reserve a bounded Copy permit budget *before* acquiring bucket lifecycle fences
+    /// or source namespace read locks.
+    ///
+    /// When `declared_range_len` is known (`CopySourceRange: bytes=start-end` or `bytes=-suffix`),
+    /// reserves the exact permit weight for that byte bound. Otherwise reserves 1 multipart unit
+    /// (`<= 8 MiB`) and reconciles/upgrades once source metadata is inspected under lock.
+    pub async fn admit_multipart_part_copy_prelock(
+        &self,
+        declared_range_len: Option<i64>,
+    ) -> Result<CopyPrelockAdmission, tokio::sync::AcquireError> {
+        match &self.foreground_write_admission_policy {
+            ForegroundWriteAdmissionPolicy::Disabled | ForegroundWriteAdmissionPolicy::LegacyCounterOnly => {
+                Ok(CopyPrelockAdmission::Disabled)
+            }
+            ForegroundWriteAdmissionPolicy::Strict(gate) => {
+                let started_at = std::time::Instant::now();
+                if gate.wait_timeout.is_zero() {
+                    Ok(match gate.try_admit(1) {
+                        ForegroundWriteAdmission::Admitted(permit) => CopyPrelockAdmission::Admitted {
+                            permit,
+                            reserved_permits: 1,
+                            started_at,
+                        },
+                        ForegroundWriteAdmission::Rejected(reason) => CopyPrelockAdmission::DeferredRejection(reason),
+                        ForegroundWriteAdmission::Disabled => CopyPrelockAdmission::Disabled,
+                    })
+                } else {
+                    Ok(match gate.admit(1).await? {
+                        ForegroundWriteAdmission::Admitted(permit) => CopyPrelockAdmission::Admitted {
+                            permit,
+                            reserved_permits: 1,
+                            started_at,
+                        },
+                        ForegroundWriteAdmission::Rejected(reason) => CopyPrelockAdmission::RejectedPrelock(reason),
+                        ForegroundWriteAdmission::Disabled => CopyPrelockAdmission::Disabled,
+                    })
+                }
+            }
+            ForegroundWriteAdmissionPolicy::Large {
+                gate,
+                large_request_permits,
+                multipart_part_min_size_bytes,
+                multipart_copy_wait_timeout,
+                multipart_max_pending,
+                ..
+            } => {
+                if let Some(len) = declared_range_len
+                    && !should_gate_foreground_write(len, *multipart_part_min_size_bytes)
+                {
+                    return Ok(CopyPrelockAdmission::Disabled);
+                }
+                let initial_permits = match declared_range_len {
+                    Some(len) => multipart_admission_permits(len, *large_request_permits),
+                    None => 1,
+                };
+                let started_at = std::time::Instant::now();
+                let can_reject_prelock = !multipart_copy_wait_timeout.is_zero()
+                    && (declared_range_len.is_some() || *multipart_part_min_size_bytes == 0);
+                Ok(
+                    match gate
+                        .admit_queued(*multipart_copy_wait_timeout, *multipart_max_pending, initial_permits)
+                        .await?
+                    {
+                        ForegroundWriteAdmission::Admitted(permit) => CopyPrelockAdmission::Admitted {
+                            permit,
+                            reserved_permits: initial_permits,
+                            started_at,
+                        },
+                        ForegroundWriteAdmission::Rejected(reason) if can_reject_prelock => {
+                            CopyPrelockAdmission::RejectedPrelock(reason)
+                        }
+                        ForegroundWriteAdmission::Rejected(reason) => CopyPrelockAdmission::DeferredRejection(reason),
+                        ForegroundWriteAdmission::Disabled => CopyPrelockAdmission::Disabled,
+                    },
+                )
+            }
+        }
+    }
+
+    /// Reconcile a pre-lock Copy permit reservation with the source object's resolved length
+    /// inside locks without ever blocking while holding namespace or lifecycle locks.
+    pub fn reconcile_multipart_part_copy_in_lock(
+        &self,
+        prelock: CopyPrelockAdmission,
+        resolved_size: i64,
+    ) -> CopyInLockReconcile {
+        match &self.foreground_write_admission_policy {
+            ForegroundWriteAdmissionPolicy::Disabled | ForegroundWriteAdmissionPolicy::LegacyCounterOnly => {
+                CopyInLockReconcile::Disabled
+            }
+            ForegroundWriteAdmissionPolicy::Strict(gate) => match prelock {
+                CopyPrelockAdmission::Admitted { permit, .. } => CopyInLockReconcile::Admitted(permit),
+                CopyPrelockAdmission::DeferredRejection(reason) => match gate.try_admit(1) {
+                    ForegroundWriteAdmission::Admitted(permit) => CopyInLockReconcile::Admitted(permit),
+                    _ => CopyInLockReconcile::Rejected(reason),
+                },
+                CopyPrelockAdmission::RejectedPrelock(reason) => CopyInLockReconcile::Rejected(reason),
+                CopyPrelockAdmission::Disabled => match gate.try_admit(1) {
+                    ForegroundWriteAdmission::Admitted(permit) => CopyInLockReconcile::Admitted(permit),
+                    ForegroundWriteAdmission::Rejected(reason) => CopyInLockReconcile::Rejected(reason),
+                    ForegroundWriteAdmission::Disabled => CopyInLockReconcile::Disabled,
+                },
+            },
+            ForegroundWriteAdmissionPolicy::Large {
+                gate,
+                large_request_permits,
+                multipart_part_min_size_bytes,
+                multipart_copy_wait_timeout,
+                ..
+            } => {
+                if !should_gate_foreground_write(resolved_size, *multipart_part_min_size_bytes) {
+                    return CopyInLockReconcile::Disabled;
+                }
+                let required = multipart_admission_permits(resolved_size, *large_request_permits);
+                match prelock {
+                    CopyPrelockAdmission::Admitted {
+                        mut permit,
+                        reserved_permits,
+                        started_at,
+                    } => {
+                        if required == reserved_permits {
+                            CopyInLockReconcile::Admitted(permit)
+                        } else if required < reserved_permits {
+                            let keep = permit.split(required as usize).unwrap_or(permit);
+                            CopyInLockReconcile::Admitted(keep)
+                        } else {
+                            let delta = required - reserved_permits;
+                            match gate.try_admit(delta) {
+                                ForegroundWriteAdmission::Admitted(extra) => {
+                                    permit.merge(extra);
+                                    CopyInLockReconcile::Admitted(permit)
+                                }
+                                _ => {
+                                    let remaining_wait = multipart_copy_wait_timeout.saturating_sub(started_at.elapsed());
+                                    drop(permit);
+                                    if remaining_wait.is_zero() {
+                                        CopyInLockReconcile::Rejected(ForegroundWriteRejectionReason::WaitTimeout)
+                                    } else {
+                                        CopyInLockReconcile::UpgradePreLock { remaining_wait }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    CopyPrelockAdmission::DeferredRejection(reason) => match gate.try_admit(required) {
+                        ForegroundWriteAdmission::Admitted(permit) => CopyInLockReconcile::Admitted(permit),
+                        _ => CopyInLockReconcile::Rejected(reason),
+                    },
+                    CopyPrelockAdmission::Disabled => match gate.try_admit(required) {
+                        ForegroundWriteAdmission::Admitted(permit) => CopyInLockReconcile::Admitted(permit),
+                        ForegroundWriteAdmission::Rejected(reason) => CopyInLockReconcile::Rejected(reason),
+                        ForegroundWriteAdmission::Disabled => CopyInLockReconcile::Disabled,
+                    },
+                    CopyPrelockAdmission::RejectedPrelock(reason) => CopyInLockReconcile::Rejected(reason),
+                }
+            }
+        }
+    }
+
+    /// Acquire the exact permit count for an upgraded Copy reservation *before* re-acquiring locks.
+    pub async fn admit_multipart_part_copy_with_wait(
+        &self,
+        resolved_size: i64,
+        wait_timeout: Duration,
+    ) -> Result<ForegroundWriteAdmission, tokio::sync::AcquireError> {
+        match &self.foreground_write_admission_policy {
+            ForegroundWriteAdmissionPolicy::Disabled | ForegroundWriteAdmissionPolicy::LegacyCounterOnly => {
+                Ok(ForegroundWriteAdmission::Disabled)
+            }
+            ForegroundWriteAdmissionPolicy::Strict(gate) => {
+                if wait_timeout.is_zero() {
+                    Ok(gate.try_admit(1))
+                } else {
+                    match tokio::time::timeout(wait_timeout, gate.waiters.observe(gate.semaphore.clone().acquire_many_owned(1)))
+                        .await
+                    {
+                        Ok(permit) => Ok(ForegroundWriteAdmission::Admitted(permit?)),
+                        Err(_) => Ok(ForegroundWriteAdmission::Rejected(ForegroundWriteRejectionReason::WaitTimeout)),
+                    }
+                }
+            }
+            ForegroundWriteAdmissionPolicy::Large {
+                gate,
+                large_request_permits,
+                multipart_part_min_size_bytes,
+                multipart_max_pending,
+                ..
+            } if should_gate_foreground_write(resolved_size, *multipart_part_min_size_bytes) => {
+                gate.admit_queued(
+                    wait_timeout,
+                    *multipart_max_pending,
+                    multipart_admission_permits(resolved_size, *large_request_permits),
+                )
+                .await
+            }
+            _ => Ok(ForegroundWriteAdmission::Disabled),
+        }
+    }
+
+    /// Finalize an upgraded pre-lock Copy permit against the re-verified source length inside locks.
+    pub fn finalize_upgraded_multipart_part_copy_in_lock(
+        &self,
+        mut permit: OwnedSemaphorePermit,
+        reserved_size: i64,
+        rechecked_size: i64,
+    ) -> Result<Option<OwnedSemaphorePermit>, ForegroundWriteRejectionReason> {
+        match &self.foreground_write_admission_policy {
+            ForegroundWriteAdmissionPolicy::Disabled | ForegroundWriteAdmissionPolicy::LegacyCounterOnly => Ok(None),
+            ForegroundWriteAdmissionPolicy::Strict(_) => Ok(Some(permit)),
+            ForegroundWriteAdmissionPolicy::Large {
+                gate,
+                large_request_permits,
+                multipart_part_min_size_bytes,
+                ..
+            } => {
+                if !should_gate_foreground_write(rechecked_size, *multipart_part_min_size_bytes) {
+                    return Ok(None);
+                }
+                let reserved_permits = multipart_admission_permits(reserved_size, *large_request_permits);
+                let required = multipart_admission_permits(rechecked_size, *large_request_permits);
+                if required == reserved_permits {
+                    Ok(Some(permit))
+                } else if required < reserved_permits {
+                    Ok(Some(permit.split(required as usize).unwrap_or(permit)))
+                } else {
+                    match gate.try_admit(required - reserved_permits) {
+                        ForegroundWriteAdmission::Admitted(extra) => {
+                            permit.merge(extra);
+                            Ok(Some(permit))
+                        }
+                        ForegroundWriteAdmission::Rejected(reason) => Err(reason),
+                        ForegroundWriteAdmission::Disabled => Ok(Some(permit)),
+                    }
+                }
+            }
+        }
     }
 
     /// Admit a copy part through the UploadPart pool using its resolved logical length.
@@ -1443,14 +1833,14 @@ mod integration_tests {
                     .admit_snowball_foreground_write(1)
                     .await
                     .expect("strict member admission must remain open"),
-                ForegroundWriteAdmission::Rejected
+                ForegroundWriteAdmission::Rejected(_)
             ),
             "a saturated Snowball member admission must preserve the zero-wait rejection policy"
         );
         assert!(
             matches!(
                 manager.admit_put_object(1).await.expect("strict gate must remain usable"),
-                ForegroundWriteAdmission::Rejected
+                ForegroundWriteAdmission::Rejected(_)
             ),
             "outer PUTs and Snowball members must exhaust the same strict gate"
         );
@@ -1492,14 +1882,14 @@ mod integration_tests {
                 .admit_snowball_foreground_write(min_size as i64)
                 .await
                 .expect("saturated Snowball member admission must remain open"),
-            ForegroundWriteAdmission::Rejected
+            ForegroundWriteAdmission::Rejected(_)
         ));
         assert!(matches!(
             manager
                 .admit_put_object(min_size as i64)
                 .await
                 .expect("ordinary large PUT admission must remain open"),
-            ForegroundWriteAdmission::Rejected
+            ForegroundWriteAdmission::Rejected(_)
         ));
         assert!(matches!(
             manager
@@ -1645,7 +2035,7 @@ mod integration_tests {
             .admit_put_object(1024)
             .await
             .expect("full put admission gate should reject, not close");
-        assert!(matches!(second, ForegroundWriteAdmission::Rejected));
+        assert!(matches!(second, ForegroundWriteAdmission::Rejected(_)));
     }
 
     #[tokio::test]
@@ -1684,7 +2074,7 @@ mod integration_tests {
             .await
             .expect("put admission waiter task must not panic")
             .expect("put admission gate must stay open");
-        assert!(matches!(admission, ForegroundWriteAdmission::Rejected));
+        assert!(matches!(admission, ForegroundWriteAdmission::Rejected(_)));
         drop(held);
     }
 
@@ -1710,7 +2100,7 @@ mod integration_tests {
             .admit_put_object(min_size as i64)
             .await
             .expect("second large put should reject when the gate is full");
-        assert!(matches!(large, ForegroundWriteAdmission::Rejected));
+        assert!(matches!(large, ForegroundWriteAdmission::Rejected(_)));
     }
 
     #[tokio::test]
@@ -1728,7 +2118,7 @@ mod integration_tests {
             .admit_put_object(-1)
             .await
             .expect("unknown-size put admission should reject when the gate is full");
-        assert!(matches!(second, ForegroundWriteAdmission::Rejected));
+        assert!(matches!(second, ForegroundWriteAdmission::Rejected(_)));
     }
 
     #[tokio::test]
@@ -1753,7 +2143,7 @@ mod integration_tests {
             .admit_multipart_part(1024)
             .await
             .expect("full multipart admission gate should reject, not close");
-        assert!(matches!(second_part, ForegroundWriteAdmission::Rejected));
+        assert!(matches!(second_part, ForegroundWriteAdmission::Rejected(_)));
     }
 
     #[tokio::test]
@@ -1825,13 +2215,13 @@ mod integration_tests {
                 .expect("hold write budget");
             assert!(matches!(
                 manager.try_admit_multipart_part_copy(32 * 1024 * 1024),
-                ForegroundWriteAdmission::Rejected
+                ForegroundWriteAdmission::Rejected(_)
             ));
             assert_eq!(manager.put_object_admission_snapshot().queued, expected_queued);
             drop(held);
             let copy = manager.try_admit_multipart_part_copy(32 * 1024 * 1024);
             assert!(matches!(copy, ForegroundWriteAdmission::Admitted(_)));
-            assert!(matches!(manager.try_admit_multipart_part_copy(1), ForegroundWriteAdmission::Rejected));
+            assert!(matches!(manager.try_admit_multipart_part_copy(1), ForegroundWriteAdmission::Rejected(_)));
             drop(copy);
             assert!(matches!(manager.try_admit_multipart_part_copy(1), ForegroundWriteAdmission::Admitted(_)));
         }
@@ -1845,8 +2235,10 @@ mod integration_tests {
             gate: ForegroundWriteAdmissionGate::new(4, Duration::from_secs(30)),
             large_request_permits: 4,
             put_object_min_size_bytes: 32 * 1024 * 1024,
+            put_object_max_pending: 16,
             multipart_part_min_size_bytes: 8 * 1024 * 1024,
             multipart_wait_timeout: Duration::from_secs(30),
+            multipart_copy_wait_timeout: Duration::from_secs(30),
             multipart_max_pending: 4,
         };
         assert!(matches!(
@@ -1857,7 +2249,7 @@ mod integration_tests {
         assert_eq!(manager.put_object_admission_snapshot().active, Some(1));
         assert!(matches!(
             manager.try_admit_multipart_part_copy(32 * 1024 * 1024),
-            ForegroundWriteAdmission::Rejected
+            ForegroundWriteAdmission::Rejected(_)
         ));
         drop(small);
         let full = manager.try_admit_multipart_part_copy(32 * 1024 * 1024);
@@ -1896,7 +2288,7 @@ mod integration_tests {
             .await
             .expect("multipart admission waiter task must not panic")
             .expect("multipart admission gate must stay open");
-        assert!(matches!(admission, ForegroundWriteAdmission::Rejected));
+        assert!(matches!(admission, ForegroundWriteAdmission::Rejected(_)));
         assert_eq!(manager.put_object_admission_snapshot().queued, Some(0));
         drop(held);
     }
@@ -1919,7 +2311,7 @@ mod integration_tests {
             .admit_multipart_part(1024)
             .await
             .expect("full multipart queue should reject, not close");
-        assert!(matches!(overflow, ForegroundWriteAdmission::Rejected));
+        assert!(matches!(overflow, ForegroundWriteAdmission::Rejected(_)));
 
         drop(held);
         let admission = queued
@@ -1962,7 +2354,7 @@ mod integration_tests {
             .admit_multipart_part(1024)
             .await
             .expect("zero multipart wait should reject, not close");
-        assert!(matches!(rejected, ForegroundWriteAdmission::Rejected));
+        assert!(matches!(rejected, ForegroundWriteAdmission::Rejected(_)));
         assert_eq!(manager.put_object_admission_snapshot().queued, Some(0));
         drop(held);
     }
@@ -2001,9 +2393,11 @@ mod integration_tests {
                 (rustfs_config::ENV_PUT_LARGE_FOREGROUND_ADMISSION_ENABLE, Some("true")),
                 (rustfs_config::ENV_PUT_LARGE_FOREGROUND_ADMISSION_LIMIT, configured_limit),
                 (rustfs_config::ENV_PUT_LARGE_FOREGROUND_ADMISSION_MIN_SIZE_BYTES, None),
+                (rustfs_config::ENV_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING, None),
                 (rustfs_config::ENV_PUT_MULTIPART_FOREGROUND_ADMISSION_MIN_SIZE_BYTES, None),
                 (rustfs_config::ENV_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS, Some("0")),
                 (rustfs_config::ENV_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS, None),
+                (rustfs_config::ENV_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS, None),
                 (rustfs_config::ENV_PUT_MULTIPART_FOREGROUND_ADMISSION_MAX_PENDING, None),
             ],
             || ForegroundWriteAdmissionPolicy::from_env(disk_read_limit),
@@ -2065,7 +2459,7 @@ mod integration_tests {
             }
             assert!(matches!(
                 policy.admit(kind, size).await.expect("gate stays open"),
-                ForegroundWriteAdmission::Rejected
+                ForegroundWriteAdmission::Rejected(_)
             ));
             assert_eq!(policy.snapshot(64).queued, Some(0));
             drop(held);
@@ -2096,11 +2490,11 @@ mod integration_tests {
         }
         assert!(matches!(
             policy.admit(MultipartPart, 1).await.expect("gate stays open"),
-            ForegroundWriteAdmission::Rejected
+            ForegroundWriteAdmission::Rejected(_)
         ));
         assert!(matches!(
             policy.admit(PutObject, 1024 * 1024 * 1024).await.expect("gate stays open"),
-            ForegroundWriteAdmission::Rejected
+            ForegroundWriteAdmission::Rejected(_)
         ));
         drop(small);
         let last_large = policy
@@ -2128,7 +2522,7 @@ mod integration_tests {
         assert_eq!(policy.snapshot(64).limit, Some(2));
         assert!(matches!(
             policy.admit(MultipartPart, 1).await.expect("gate stays open"),
-            ForegroundWriteAdmission::Rejected
+            ForegroundWriteAdmission::Rejected(_)
         ));
         drop((first, second));
         assert_eq!(policy.snapshot(64).active, Some(0));
@@ -2191,7 +2585,7 @@ mod integration_tests {
             }
             assert!(matches!(
                 policy.admit(MultipartPart, size).await.expect("gate stays open"),
-                ForegroundWriteAdmission::Rejected
+                ForegroundWriteAdmission::Rejected(_)
             ));
             assert_eq!(policy.snapshot(1).queued, Some(0));
             drop(held);
@@ -2252,7 +2646,7 @@ mod integration_tests {
             .expect("overflow waiter completes")
             .expect("waiter joins")
             .expect("gate stays open");
-        assert!(matches!(overflow, ForegroundWriteAdmission::Rejected));
+        assert!(matches!(overflow, ForegroundWriteAdmission::Rejected(_)));
         assert_eq!(
             tokio::time::Instant::now(),
             started,
@@ -2686,7 +3080,7 @@ mod integration_tests {
             if matches!(manager.foreground_write_admission_policy, ForegroundWriteAdmissionPolicy::Large { .. }) {
                 assert!(matches!(
                     manager.admit_multipart_part(size).await.unwrap(),
-                    ForegroundWriteAdmission::Rejected
+                    ForegroundWriteAdmission::Rejected(_)
                 ));
                 assert_eq!(
                     manager.put_object_admission_snapshot().queued,
@@ -2718,7 +3112,7 @@ mod integration_tests {
             assert!(futures::poll!(timed.as_mut()).is_pending());
             assert_eq!(gate.waiters.snapshot(), Some(1));
             tokio::time::advance(Duration::from_millis(101)).await;
-            assert!(matches!(timed.await.unwrap(), ForegroundWriteAdmission::Rejected));
+            assert!(matches!(timed.await.unwrap(), ForegroundWriteAdmission::Rejected(_)));
             assert_eq!(gate.waiters.snapshot(), Some(0));
             assert_eq!(gate.pending.load(AtomicOrdering::Acquire), 0);
             let mut cancelled = Box::pin(acquire());
@@ -2873,5 +3267,162 @@ mod integration_tests {
             DiskReadAdmission::Primary(_permit) => {}
             other => panic!("expected primary admission after release, got {other:?}"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn test_large_put_bounded_queue_distinguishes_queue_full_and_wait_timeout() {
+        use super::ForegroundWriteRejectionReason::{QueueFull, WaitTimeout};
+
+        let min_size = 32 * 1024 * 1024;
+        let manager = ConcurrencyManager::with_large_put_queue_for_test(1, min_size, Duration::from_secs(5), 1);
+
+        let held = manager
+            .admit_put_object(min_size as i64)
+            .await
+            .expect("first large put acquires permit");
+        assert!(matches!(held, ForegroundWriteAdmission::Admitted(_)));
+
+        let waiter_manager = manager.clone();
+        let queued = tokio::spawn(async move { waiter_manager.admit_put_object(min_size as i64).await });
+        tokio::task::yield_now().await;
+        assert_eq!(manager.put_object_admission_snapshot().queued, Some(1));
+
+        // Second waiter overflows `put_object_max_pending = 1` immediately (`QueueFull`, 0ms elapsed).
+        let started = tokio::time::Instant::now();
+        let overflow = manager
+            .admit_put_object(min_size as i64)
+            .await
+            .expect("queue overflow returns Rejected(QueueFull)");
+        assert!(matches!(overflow, ForegroundWriteAdmission::Rejected(QueueFull)));
+        assert_eq!(tokio::time::Instant::now(), started);
+
+        // First waiter times out after `5s` with `WaitTimeout`.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let timed_out = queued.await.expect("waiter task joins").expect("gate remains open");
+        assert!(matches!(timed_out, ForegroundWriteAdmission::Rejected(WaitTimeout)));
+        assert_eq!(manager.put_object_admission_snapshot().queued, Some(0));
+        drop(held);
+    }
+
+    #[test]
+    #[serial]
+    fn test_multipart_copy_wait_default_and_env_override_contract() {
+        temp_env::with_vars(
+            [
+                (rustfs_config::ENV_PUT_FOREGROUND_ADMISSION_ENABLE, None::<&str>),
+                (rustfs_config::ENV_PUT_LARGE_FOREGROUND_ADMISSION_ENABLE, None),
+                (rustfs_config::ENV_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS, None),
+                (rustfs_config::ENV_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS, None),
+            ],
+            || {
+                let policy = ForegroundWriteAdmissionPolicy::from_env(64);
+                assert_eq!(policy.multipart_copy_wait_timeout_for_test(), Some(Duration::from_secs(5)));
+            },
+        );
+
+        temp_env::with_vars(
+            [
+                (rustfs_config::ENV_PUT_FOREGROUND_ADMISSION_ENABLE, None::<&str>),
+                (rustfs_config::ENV_PUT_LARGE_FOREGROUND_ADMISSION_ENABLE, None),
+                (rustfs_config::ENV_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS, Some("8000")),
+                (rustfs_config::ENV_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS, None),
+            ],
+            || {
+                let policy = ForegroundWriteAdmissionPolicy::from_env(64);
+                assert_eq!(policy.multipart_copy_wait_timeout_for_test(), Some(Duration::from_millis(8000)));
+            },
+        );
+
+        temp_env::with_vars(
+            [
+                (rustfs_config::ENV_PUT_FOREGROUND_ADMISSION_ENABLE, None::<&str>),
+                (rustfs_config::ENV_PUT_LARGE_FOREGROUND_ADMISSION_ENABLE, None),
+                (rustfs_config::ENV_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS, Some("10000")),
+                (rustfs_config::ENV_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS, Some("0")),
+            ],
+            || {
+                let policy = ForegroundWriteAdmissionPolicy::from_env(64);
+                assert_eq!(policy.multipart_copy_wait_timeout_for_test(), Some(Duration::ZERO));
+            },
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn test_multipart_copy_prelock_reservation_splits_excess_and_upgrades_delta() {
+        use super::{CopyInLockReconcile, CopyPrelockAdmission};
+
+        let mut manager = ConcurrencyManager::new();
+        manager.foreground_write_admission_policy = ForegroundWriteAdmissionPolicy::Large {
+            gate: ForegroundWriteAdmissionGate::new(8, Duration::from_secs(5)),
+            large_request_permits: 8,
+            put_object_min_size_bytes: 32 * 1024 * 1024,
+            put_object_max_pending: 8,
+            multipart_part_min_size_bytes: 0,
+            multipart_wait_timeout: Duration::from_secs(10),
+            multipart_copy_wait_timeout: Duration::from_secs(5),
+            multipart_max_pending: 8,
+        };
+
+        // 1. Bounded suffix range (`bytes=-33554432` -> 4 permits) on a 5 MiB source returns 3 excess permits immediately.
+        let prelock = manager
+            .admit_multipart_part_copy_prelock(Some(32 * 1024 * 1024))
+            .await
+            .expect("prelock succeeds");
+        assert_eq!(manager.put_object_admission_snapshot().active, Some(4));
+        let CopyInLockReconcile::Admitted(shrunk_permit) =
+            manager.reconcile_multipart_part_copy_in_lock(prelock, 5 * 1024 * 1024)
+        else {
+            panic!("expected shrunk permit");
+        };
+        assert_eq!(manager.put_object_admission_snapshot().active, Some(1));
+        drop(shrunk_permit);
+        assert_eq!(manager.put_object_admission_snapshot().active, Some(0));
+
+        // 2. Unknown range reserves 1 permit pre-lock; if source is 24 MiB (3 permits) and pool has space, merges +2 non-blockingly.
+        let prelock = manager.admit_multipart_part_copy_prelock(None).await.expect("1-unit prelock");
+        assert!(matches!(prelock, CopyPrelockAdmission::Admitted { reserved_permits: 1, .. }));
+        let CopyInLockReconcile::Admitted(merged) = manager.reconcile_multipart_part_copy_in_lock(prelock, 24 * 1024 * 1024)
+        else {
+            panic!("expected non-blocking delta merge");
+        };
+        assert_eq!(manager.put_object_admission_snapshot().active, Some(3));
+
+        // 3. Hold 7 of 8 permits (release `merged` first, hold 7), reserve 1-unit pre-lock, then discover source is 24 MiB (needs 3):
+        //    `reconcile_multipart_part_copy_in_lock` releases the 1-unit permit and requests `UpgradePreLock`!
+        drop(merged);
+        let held_seven = manager.admit_multipart_part(56 * 1024 * 1024).await.expect("hold 7 permits");
+        let prelock = manager
+            .admit_multipart_part_copy_prelock(None)
+            .await
+            .expect("take last 1 permit");
+        assert_eq!(manager.put_object_admission_snapshot().active, Some(8));
+        let CopyInLockReconcile::UpgradePreLock { remaining_wait } =
+            manager.reconcile_multipart_part_copy_in_lock(prelock, 24 * 1024 * 1024)
+        else {
+            panic!("expected UpgradePreLock when delta is unavailable under lock");
+        };
+        assert!(!remaining_wait.is_zero());
+        assert_eq!(
+            manager.put_object_admission_snapshot().active,
+            Some(7),
+            "1-unit prelock reservation must be released before waiting for full upgrade"
+        );
+        drop(held_seven);
+        let upgraded = manager
+            .admit_multipart_part_copy_with_wait(24 * 1024 * 1024, remaining_wait)
+            .await
+            .expect("upgrade acquires full 3 permits");
+        let ForegroundWriteAdmission::Admitted(upgraded_permit) = upgraded else {
+            panic!("expected admitted upgraded permit");
+        };
+        assert_eq!(manager.put_object_admission_snapshot().active, Some(3));
+        let finalized = manager
+            .finalize_upgraded_multipart_part_copy_in_lock(upgraded_permit, 24 * 1024 * 1024, 24 * 1024 * 1024)
+            .expect("finalize succeeds");
+        assert!(finalized.is_some());
+        drop(finalized);
+        assert_eq!(manager.put_object_admission_snapshot().active, Some(0));
     }
 }

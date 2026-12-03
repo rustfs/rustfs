@@ -132,8 +132,9 @@ use rustfs_heal_contracts::heal_channel::{
     send_heal_request_with_admission,
 };
 use rustfs_io_metrics::{
-    record_object_lock_diag_acquire_duration, record_object_lock_diag_enabled, record_object_lock_diag_hold_duration,
-    record_object_lock_diag_slow_acquire, record_object_lock_diag_slow_hold,
+    record_commit_lock_hold, record_commit_lock_local_queue_canceled, record_commit_lock_local_queue_rejected,
+    record_commit_lock_wait, record_object_lock_diag_acquire_duration, record_object_lock_diag_enabled,
+    record_object_lock_diag_hold_duration, record_object_lock_diag_slow_acquire, record_object_lock_diag_slow_hold,
 };
 use rustfs_lock::LockClient;
 #[cfg(test)]
@@ -382,9 +383,225 @@ pub(in crate::set_disk) fn file_info_is_valid_for_metadata(file_info: &FileInfo)
     file_info.has_valid_metadata_shape()
 }
 
+#[inline(always)]
+pub(in crate::set_disk) fn is_commit_lock_metric_op(op: &'static str) -> bool {
+    matches!(op, "put_object_commit" | "delete_object" | "complete_multipart_upload_commit")
+}
+
+/// Environment variable controlling whether `SetDisks` serializes concurrent
+/// same-node exclusive object write-lock attempts through a bounded, cancellable
+/// per-object wait queue before fanning out distributed quorum votes.
+pub const ENV_COMMIT_LOCK_LOCAL_QUEUE_ENABLE: &str = "RUSTFS_COMMIT_LOCK_LOCAL_QUEUE_ENABLE";
+pub const DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_ENABLE: bool = true;
+
+/// Maximum pending local waiters allowed per normalized object key (excluding
+/// the 1 active local holder) before new arrivals fail cleanly with timeout.
+pub const ENV_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS: &str = "RUSTFS_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS";
+pub const DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS: usize = 512;
+
+const COMMIT_LOCK_WAIT_QUEUE_SHARDS: usize = 64;
+
+fn is_commit_lock_local_queue_enabled() -> bool {
+    #[cfg(test)]
+    {
+        rustfs_utils::get_env_bool(ENV_COMMIT_LOCK_LOCAL_QUEUE_ENABLE, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_ENABLE)
+    }
+    #[cfg(not(test))]
+    {
+        static CACHED: OnceLock<bool> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            rustfs_utils::get_env_bool(ENV_COMMIT_LOCK_LOCAL_QUEUE_ENABLE, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_ENABLE)
+        })
+    }
+}
+
+fn get_commit_lock_local_queue_max_waiters() -> usize {
+    #[cfg(test)]
+    {
+        rustfs_utils::get_env_usize(ENV_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS)
+    }
+    #[cfg(not(test))]
+    {
+        static CACHED: OnceLock<usize> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            rustfs_utils::get_env_usize(ENV_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS)
+        })
+    }
+}
+
+#[derive(Debug)]
+struct CommitWaitEntry {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    /// Mutated exclusively while holding the owning shard's `parking_lot::Mutex`.
+    in_flight: std::sync::atomic::AtomicUsize,
+}
+
+type CommitWaitShard = parking_lot::Mutex<HashMap<ObjectKey, Arc<CommitWaitEntry>>>;
+
+#[derive(Debug)]
+pub(crate) struct CommitLockWaitQueue {
+    shards: Box<[CommitWaitShard]>,
+    hash_builder: std::collections::hash_map::RandomState,
+}
+
+impl Default for CommitLockWaitQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommitLockWaitQueue {
+    pub(crate) fn new() -> Self {
+        let shards = (0..COMMIT_LOCK_WAIT_QUEUE_SHARDS)
+            .map(|_| parking_lot::Mutex::new(HashMap::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            shards,
+            hash_builder: std::collections::hash_map::RandomState::new(),
+        }
+    }
+
+    #[inline]
+    fn shard_index(&self, key: &ObjectKey) -> usize {
+        (self.hash_builder.hash_one(key) as usize) & (COMMIT_LOCK_WAIT_QUEUE_SHARDS - 1)
+    }
+
+    fn release_in_flight(&self, shard_idx: usize, key: &ObjectKey, entry: &Arc<CommitWaitEntry>) {
+        let mut shard = self.shards[shard_idx].lock();
+        let prev = entry.in_flight.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev >= 1, "CommitWaitEntry in_flight underflow");
+        if prev == 1 && shard.get(key).is_some_and(|current| Arc::ptr_eq(current, entry)) {
+            shard.remove(key);
+        }
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        key: ObjectKey,
+        op: &'static str,
+        acquire_timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<(LocalCommitQueueGuard, bool, Duration), rustfs_lock::error::LockError> {
+        let max_in_flight = get_commit_lock_local_queue_max_waiters().saturating_add(1);
+        let shard_idx = self.shard_index(&key);
+        let (entry, local_contended) = {
+            let mut shard = self.shards[shard_idx].lock();
+            if let Some(existing) = shard.get(&key) {
+                let current = existing.in_flight.load(Ordering::Acquire);
+                if current >= max_in_flight {
+                    record_commit_lock_local_queue_rejected(op);
+                    return Err(rustfs_lock::error::LockError::timeout(key.to_string(), acquire_timeout));
+                }
+                existing.in_flight.store(current + 1, Ordering::Release);
+                (Arc::clone(existing), current > 0)
+            } else {
+                let entry = Arc::new(CommitWaitEntry {
+                    semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+                    in_flight: std::sync::atomic::AtomicUsize::new(1),
+                });
+                shard.insert(key.clone(), Arc::clone(&entry));
+                (entry, false)
+            }
+        };
+
+        let wait_start = Instant::now();
+        let mut slot_guard = CommitWaitSlotGuard {
+            queue: Arc::clone(self),
+            shard_idx,
+            key: key.clone(),
+            entry: Arc::clone(&entry),
+            op,
+            armed: true,
+            timed_out: false,
+        };
+
+        let semaphore = Arc::clone(&entry.semaphore);
+        match tokio::time::timeout_at(deadline, semaphore.acquire_owned()).await {
+            Ok(Ok(permit)) => {
+                slot_guard.armed = false;
+                drop(slot_guard);
+                let local_wait = wait_start.elapsed();
+                Ok((
+                    LocalCommitQueueGuard {
+                        queue: Arc::clone(self),
+                        shard_idx,
+                        key,
+                        entry,
+                        permit: Some(permit),
+                    },
+                    local_contended,
+                    local_wait,
+                ))
+            }
+            Ok(Err(_closed)) => {
+                slot_guard.timed_out = true;
+                drop(slot_guard);
+                Err(rustfs_lock::error::LockError::internal(
+                    "local commit wait queue semaphore closed unexpectedly",
+                ))
+            }
+            Err(_elapsed) => {
+                slot_guard.timed_out = true;
+                drop(slot_guard);
+                Err(rustfs_lock::error::LockError::timeout(key.to_string(), acquire_timeout))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_key_count(&self) -> usize {
+        self.shards.iter().map(|shard| shard.lock().len()).sum()
+    }
+}
+
+struct CommitWaitSlotGuard {
+    queue: Arc<CommitLockWaitQueue>,
+    shard_idx: usize,
+    key: ObjectKey,
+    entry: Arc<CommitWaitEntry>,
+    op: &'static str,
+    armed: bool,
+    timed_out: bool,
+}
+
+impl Drop for CommitWaitSlotGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !self.timed_out {
+            record_commit_lock_local_queue_canceled(self.op);
+        }
+        self.queue.release_in_flight(self.shard_idx, &self.key, &self.entry);
+    }
+}
+
+pub(crate) struct LocalCommitQueueGuard {
+    queue: Arc<CommitLockWaitQueue>,
+    shard_idx: usize,
+    key: ObjectKey,
+    entry: Arc<CommitWaitEntry>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Drop for LocalCommitQueueGuard {
+    fn drop(&mut self) {
+        self.queue.release_in_flight(self.shard_idx, &self.key, &self.entry);
+        drop(self.permit.take());
+    }
+}
+
 struct ObjectLockDiagGuard {
+    /// Declared before `local_queue_guard` so Rust's field-drop order initiates
+    /// distributed lock release (`DistributedLockGuard::drop`) before waking the
+    /// next local queued writer on the same key.
     guard: NamespaceLockGuard,
+    local_queue_guard: Option<LocalCommitQueueGuard>,
     enabled: bool,
+    commit_metrics_tracked: bool,
+    contended: bool,
+    vote_rpcs_dispatched: u32,
     op: &'static str,
     bucket: Option<String>,
     object: Option<String>,
@@ -431,9 +648,14 @@ impl ObjectLockDiagGuard {
         owner: Option<String>,
         mode: &'static str,
     ) -> Self {
+        let stats = guard.acquire_stats();
         Self {
             guard,
+            local_queue_guard: None,
             enabled,
+            commit_metrics_tracked: mode == "write" && is_commit_lock_metric_op(op),
+            contended: stats.contended,
+            vote_rpcs_dispatched: stats.vote_rpcs_dispatched,
             op,
             bucket,
             object,
@@ -445,9 +667,27 @@ impl ObjectLockDiagGuard {
         }
     }
 
+    fn with_local_queue_guard(mut self, local_queue_guard: Option<LocalCommitQueueGuard>) -> Self {
+        self.local_queue_guard = local_queue_guard;
+        self
+    }
+
+    fn with_local_contention(mut self, local_contended: bool) -> Self {
+        self.contended |= local_contended;
+        self
+    }
+
     fn with_attempt(mut self, attempt: ObjectLockAttempt) -> Self {
         self._attempt = attempt;
         self
+    }
+
+    pub(in crate::set_disk) fn contended(&self) -> bool {
+        self.contended
+    }
+
+    pub(in crate::set_disk) fn vote_rpcs_dispatched(&self) -> u32 {
+        self.vote_rpcs_dispatched
     }
 
     fn with_local_writer_gate(mut self, gate: Option<tokio::sync::OwnedMutexGuard<()>>) -> Self {
@@ -465,11 +705,18 @@ impl ObjectLockDiagGuard {
 
 impl Drop for ObjectLockDiagGuard {
     fn drop(&mut self) {
-        if !self.enabled || self.guard.is_released() {
+        if self.guard.is_released() {
             return;
         }
 
         let hold = self.acquired_at.elapsed();
+        if self.commit_metrics_tracked {
+            record_commit_lock_hold(self.op, self.contended, hold);
+        }
+        if !self.enabled {
+            return;
+        }
+
         if self.op == "put_object_commit" && self.mode == "write" && rustfs_io_metrics::put_stage_metrics_enabled() {
             rustfs_io_metrics::record_put_object_stage_duration(
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD,
@@ -4839,6 +5086,9 @@ pub struct SetDisks {
     pub lockers: Vec<Arc<dyn LockClient>>,
     shared_lockers: Arc<[Arc<dyn LockClient>]>,
     local_lock_manager: Arc<rustfs_lock::GlobalLockManager>,
+    /// Per-object bounded, cancellable local commit wait queue preventing
+    /// first-round multi-voter distributed lock stampedes from same-node writers.
+    commit_lock_wait_queue: Arc<CommitLockWaitQueue>,
     /// Per-instance runtime context (Phase 5, backlog#939).
     ///
     /// The leaf of the object-graph ctx plumbing (ECStore → Sets → SetDisks).
@@ -5623,6 +5873,87 @@ impl SetDisks {
         .with_attempt(attempt))
     }
 
+    pub(crate) async fn acquire_write_lock_with_local_queue(
+        &self,
+        op: &'static str,
+        ns_lock: &NamespaceLockWrapper,
+        acquire_timeout: Duration,
+    ) -> std::result::Result<(NamespaceLockGuard, Option<LocalCommitQueueGuard>, bool, Duration), rustfs_lock::error::LockError>
+    {
+        if !is_commit_lock_local_queue_enabled() || !ns_lock.is_multi_voter_distributed() {
+            let guard = ns_lock.get_write_lock(acquire_timeout).await?;
+            return Ok((guard, None, false, Duration::ZERO));
+        }
+
+        // Preserve the caller's original request deadline across both the local
+        // per-object initiator wait queue and the subsequent distributed quorum attempt.
+        let deadline = tokio::time::Instant::now() + acquire_timeout;
+        let (local_guard, local_contended, local_wait) = self
+            .commit_lock_wait_queue
+            .acquire(ns_lock.resource().clone(), op, acquire_timeout, deadline)
+            .await?;
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            drop(local_guard);
+            return Err(rustfs_lock::error::LockError::timeout(ns_lock.resource().to_string(), acquire_timeout));
+        }
+
+        match ns_lock.get_write_lock_with_contended_hint(remaining, local_contended).await {
+            Ok(guard) => Ok((guard, Some(local_guard), local_contended, local_wait)),
+            Err(err) => {
+                drop(local_guard);
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_write_lock_diag(
+        &self,
+        op: &'static str,
+        bucket: &str,
+        object: &str,
+        ns_lock: &NamespaceLockWrapper,
+        diag_enabled: bool,
+        acquire_start: Instant,
+        mut attempt: ObjectLockAttempt,
+        result: std::result::Result<
+            (NamespaceLockGuard, Option<LocalCommitQueueGuard>, bool, Duration),
+            rustfs_lock::error::LockError,
+        >,
+    ) -> Result<ObjectLockDiagGuard> {
+        let (guard_result, local_guard, local_contended, local_wait) = match result {
+            Ok((guard, local_guard, local_contended, local_wait)) => (Ok(guard), local_guard, local_contended, local_wait),
+            Err(error) => (Err(error), None, false, Duration::ZERO),
+        };
+        if let Err(error) = &guard_result {
+            record_lock_acquire_failure(op, bucket, object, "write", error);
+        }
+        attempt.observe(&guard_result);
+        let guard = resolve_put_object_commit_lock_acquire_result(self, op, bucket, object, guard_result)?;
+        let acquire_elapsed = acquire_start.elapsed();
+        let contended = guard.acquire_stats().contended || local_contended;
+        if is_commit_lock_metric_op(op) {
+            record_commit_lock_wait(op, contended, acquire_elapsed, local_wait);
+        }
+        Self::record_put_object_commit_namespace_lock_wait(op, acquire_start);
+        let owner = diag_enabled.then(|| ns_lock.owner().to_string());
+        self.log_object_lock_acquire_if_slow(op, bucket, object, "write", owner.as_deref(), acquire_elapsed, diag_enabled);
+        Ok(ObjectLockDiagGuard::new(
+            guard,
+            diag_enabled,
+            op,
+            diag_enabled.then(|| bucket.to_string()),
+            diag_enabled.then(|| object.to_string()),
+            owner,
+            "write",
+        )
+        .with_local_queue_guard(local_guard)
+        .with_local_contention(local_contended)
+        .with_attempt(attempt))
+    }
+
     async fn acquire_dist_put_commit_write_lock(
         &self,
         ns_lock: &NamespaceLockWrapper,
@@ -5691,7 +6022,8 @@ impl SetDisks {
         {
             acquire_timeout = acquire_timeout.max(Duration::from_secs(8));
         }
-        let local_writer_gate = if op == "put_object_commit" && dist_erasure {
+        let use_bounded_queue = is_commit_lock_local_queue_enabled() && ns_lock.is_multi_voter_distributed();
+        let local_writer_gate = if op == "put_object_commit" && dist_erasure && !use_bounded_queue {
             let gate = local_put_commit_key_gate(&self.set_lock_namespace, bucket, object);
             match tokio::time::timeout(acquire_timeout, gate.lock_owned()).await {
                 Ok(guard) => Some(guard),
@@ -5706,40 +6038,21 @@ impl SetDisks {
             None
         };
         let remaining_timeout = acquire_timeout.saturating_sub(acquire_start.elapsed());
-        let mut attempt = ObjectLockAttempt::start(op, bucket, object, None, &ns_lock, "write", remaining_timeout);
-        let result = if op == "put_object_commit" && dist_erasure && !put_object_commit_lock_timeout_override_enabled(op) {
-            self.acquire_dist_put_commit_write_lock(&ns_lock, bucket, object, acquire_start, acquire_timeout)
+        let attempt = ObjectLockAttempt::start(op, bucket, object, None, &ns_lock, "write", remaining_timeout);
+        let result = if use_bounded_queue {
+            self.acquire_write_lock_with_local_queue(op, &ns_lock, remaining_timeout)
                 .await
         } else {
-            ns_lock.get_write_lock(remaining_timeout).await
+            let result = if op == "put_object_commit" && dist_erasure && !put_object_commit_lock_timeout_override_enabled(op) {
+                self.acquire_dist_put_commit_write_lock(&ns_lock, bucket, object, acquire_start, acquire_timeout)
+                    .await
+            } else {
+                ns_lock.get_write_lock(remaining_timeout).await
+            };
+            result.map(|guard| (guard, None, false, Duration::ZERO))
         };
-        if let Err(error) = &result {
-            record_lock_acquire_failure(op, bucket, object, "write", error);
-        }
-        attempt.observe(&result);
-        let guard = resolve_put_object_commit_lock_acquire_result(self, op, bucket, object, result)?;
-        Self::record_put_object_commit_namespace_lock_wait(op, acquire_start);
-        let owner = diag_enabled.then(|| ns_lock.owner().to_string());
-        self.log_object_lock_acquire_if_slow(
-            op,
-            bucket,
-            object,
-            "write",
-            owner.as_deref(),
-            acquire_start.elapsed(),
-            diag_enabled,
-        );
-        Ok(ObjectLockDiagGuard::new(
-            guard,
-            diag_enabled,
-            op,
-            diag_enabled.then(|| bucket.to_string()),
-            diag_enabled.then(|| object.to_string()),
-            owner,
-            "write",
-        )
-        .with_attempt(attempt)
-        .with_local_writer_gate(local_writer_gate))
+        self.finish_write_lock_diag(op, bucket, object, &ns_lock, diag_enabled, acquire_start, attempt, result)
+            .map(|guard| guard.with_local_writer_gate(local_writer_gate))
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -5755,8 +6068,8 @@ impl SetDisks {
         let ns_lock = self.object_write_namespace_lock(op, bucket, object).await?;
         let acquire_start = Instant::now();
         let acquire_timeout = get_put_object_commit_lock_acquire_timeout(op);
-        let mut attempt = ObjectLockAttempt::start(op, bucket, object, None, &ns_lock, "write", acquire_timeout);
-        let acquire = ns_lock.get_write_lock(acquire_timeout);
+        let attempt = ObjectLockAttempt::start(op, bucket, object, None, &ns_lock, "write", acquire_timeout);
+        let acquire = self.acquire_write_lock_with_local_queue(op, &ns_lock, acquire_timeout);
         tokio::pin!(acquire);
         let mut on_pending = Some(on_pending);
         let result = futures::future::poll_fn(|cx| match std::future::Future::poll(acquire.as_mut(), cx) {
@@ -5769,32 +6082,7 @@ impl SetDisks {
             std::task::Poll::Ready(result) => std::task::Poll::Ready(result),
         })
         .await;
-        if let Err(error) = &result {
-            record_lock_acquire_failure(op, bucket, object, "write", error);
-        }
-        attempt.observe(&result);
-        let guard = resolve_put_object_commit_lock_acquire_result(self, op, bucket, object, result)?;
-        Self::record_put_object_commit_namespace_lock_wait(op, acquire_start);
-        let owner = diag_enabled.then(|| ns_lock.owner().to_string());
-        self.log_object_lock_acquire_if_slow(
-            op,
-            bucket,
-            object,
-            "write",
-            owner.as_deref(),
-            acquire_start.elapsed(),
-            diag_enabled,
-        );
-        Ok(ObjectLockDiagGuard::new(
-            guard,
-            diag_enabled,
-            op,
-            diag_enabled.then(|| bucket.to_string()),
-            diag_enabled.then(|| object.to_string()),
-            owner,
-            "write",
-        )
-        .with_attempt(attempt))
+        self.finish_write_lock_diag(op, bucket, object, &ns_lock, diag_enabled, acquire_start, attempt, result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5907,6 +6195,7 @@ impl SetDisks {
             // namespace (Phase 5 Slice 3). Single-instance: ctx aliases the
             // process lock-manager singleton, so this is unchanged.
             local_lock_manager: ctx.lock_manager(),
+            commit_lock_wait_queue: Arc::new(CommitLockWaitQueue::new()),
             ctx,
             capacity_scope_cache: Arc::new(std::sync::RwLock::new(CapacityScopeCache::default())),
             capacity_dirty_generation: Arc::new(AtomicU64::new(u64::MAX)),
@@ -5924,6 +6213,10 @@ impl SetDisks {
     #[allow(dead_code)] // Read by tests; consumed by later slices.
     pub(crate) fn instance_ctx(&self) -> &Arc<InstanceContext> {
         &self.ctx
+    }
+
+    pub(crate) fn set_shared_commit_lock_wait_queue(&mut self, queue: Arc<CommitLockWaitQueue>) {
+        self.commit_lock_wait_queue = queue;
     }
 
     pub(crate) fn cohort_disk_ids(&self) -> crate::error::Result<&[Uuid]> {
@@ -18549,3 +18842,6 @@ mod tests {
         assert_eq!(adaptive_duplex_buffer_size(2 * 1024 * 1024), 1024 * 1024);
     }
 }
+
+#[cfg(test)]
+mod hot_key_commit_tests;

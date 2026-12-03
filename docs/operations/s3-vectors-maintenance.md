@@ -6,7 +6,7 @@
 
 ## Configuration and identity
 
-Background Vector maintenance is **disabled by default**. A fresh installation or an upgrade with no maintenance setting starts the S3 Vectors endpoint with background maintenance off. Vector reads and writes remain available. Adaptive index builds, compaction, physical cleanup of expired snapshots and sessions, and retirement of previously populated buckets require a running worker.
+Background Vector maintenance is **disabled by default**. A fresh installation or an upgrade with no maintenance setting starts the S3 Vectors endpoint with background maintenance off. The endpoint serves reads and writes for indexes using the supported schema. Adaptive index builds, compaction, physical cleanup of expired snapshots and sessions, and retirement of previously populated buckets require a running worker.
 
 Configure the `s3vectors_maintenance` server subsystem at the default target `_` and restart the server.
 
@@ -46,20 +46,18 @@ Catalog cleanup publishes an immutable retirement authority under `s3vectors/cat
 
 New admissions stop when the worker loses authorization, reaches its concurrency/memory/queue budget, or receives shutdown cancellation. In-flight operations retain their Catalog and storage guards until underlying I/O completes so recorded outcomes reflect actual storage state. Shutdown drains worker handles and propagates nested errors or timeouts; inspect `vector_maintenance_admission` events and `.rustfs.sys` job/retirement records before retrying failed work, and never manually delete uncertain candidate or journal files.
 
-## Rolling upgrades and compatibility contract
+## Upgrading Vector indexes
 
-RustFS S3 Vectors supports rolling upgrades across cluster nodes under a **Two-Phase Rolling-Upgrade Contract** (verified by `rustfs/src/vector/lance/golden_corpus_tests.rs`):
+This release writes a four-column Arrow schema. Earlier pre-GA releases used three columns. Both layouts use `schema_version = 1`, and the Lance file format version alone cannot identify the Vector schema.
 
-1. **Phase 1 — Reader-first tolerance with pinned writer output**:
-   - **Readers** enforce true security, isolation, and GC-closure invariants (`lance_table::feature_flags::{can_read_dataset, can_write_dataset}`, empty `base_paths`/`base_id`, dataset prefix confinement, and Catalog SHA-256 + `body_revision` + encryption bindings) while tolerating arbitrary non-empty `library_version` strings (for example across Lance `14.x`, `15.x`, or `16.x`) and ignoring unknown additive JSON fields on `CatalogFormatDescriptor`, `VectorManifestBindingV1`, initialization payloads, and `RFSVPG01` pagination sessions.
-   - **Writers** explicitly pin `LanceFileVersion::V2_2` (`"2.2"`), ordinary fragment addressing (`enable_stable_row_ids = false`), `skip_auto_cleanup = true`, and external `_deletions/*` files so commits produced by upgraded nodes remain readable and writable by peers on the previous release during a rolling restart.
-2. **Phase 2 — Writer format advancement**:
-   - Advancing the pinned writer `LanceFileVersion` (for example to `2.3`) or enabling new sticky Lance feature flags may occur only in a subsequent release after every supported rolling-upgrade and rollback node already ships Phase 1 reader support for those capabilities. Once a newer sticky capability has been written to a manifest, rolling back below the reader release that introduced support for that flag is unsupported.
+For a deployment with three-column indexes, pause Vector writes and export the index definitions, keys, vectors and metadata with the old release, or verify that you can restore them from your original data source. If you need to reuse bucket or index names, finish retiring those resources with the old release after verifying the export. Keep Vector traffic and maintenance stopped during the mixed-version interval. Once all nodes run the new release, recreate the indexes, reload the vectors, and verify counts and representative queries before resuming Vector traffic. Start fresh pagination sessions for recreated indexes. This procedure applies only to Vector resources.
 
-### Rolling upgrade procedure
+### Rolling upgrades within the four-column format
+
+A rolling upgrade serving Vector traffic requires both releases to read and write the same Vector schema and Catalog records. Writers pin `LanceFileVersion::V2_2`, use ordinary fragment addressing, disable automatic Lance cleanup, and use external deletion files. Readers validate the dataset features, prefix and manifest bindings while accepting additive JSON fields. The persisted-format tests in `rustfs/src/vector/lance/golden_corpus_tests.rs` cover these rules for the current layout. A later writer format or sticky Lance feature requires reader support on every node, including any intended rollback version.
 
 1. Check the effective maintenance settings before restarting nodes. An upgrade preserves explicit server settings and environment overrides. If the existing configuration has no maintenance section or override, upgraded nodes keep the worker disabled. To opt in after the rollout, set `enable=on` and restart the nodes that should run maintenance.
 2. Verify that every target node will deploy the exact intended binary SHA-256 or immutable container image digest, with matching region, KMS/SSE reachability, and compatible `s3vectors_maintenance` settings. (Workspace builds use the zero-fork `crates/paste-compat` bridge tracked under `paste-1-pastey-bridge` in [Compatibility Cleanup Register](../architecture/compat-cleanup-register.md).)
 3. Upgrade one node (or failure domain) at a time: drain incoming HTTP requests on that node and allow its graceful shutdown to cancel new maintenance admissions and finish or cleanly release active job leases. Preserve all `.rustfs.sys` Catalog, candidate, and retirement records.
 4. Start the upgraded node, verify health, KMS/SSE readiness, and absence of `vector_maintenance_admission` or Catalog validation errors before proceeding to the next node.
-5. Wait until all cluster nodes have converged on the new release and passed post-upgrade health checks before activating any Phase 2 format migration in future releases.
+5. Confirm that all nodes can read and write the deployed Vector format before enabling background maintenance.

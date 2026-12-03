@@ -479,10 +479,24 @@ pub const DEFAULT_PUT_MULTIPART_FOREGROUND_ADMISSION_MIN_SIZE_BYTES: usize = 0;
 
 /// Time in milliseconds an automatic foreground direct PutObject waits for a permit.
 ///
-/// A short wait smooths transient bursts while still returning S3
-/// `SlowDown`/503 before body ingest when the node is already saturated.
+/// A single 32-slot wave of 32 MiB writes (~1 GiB logical, ~1.33 GiB EC shards)
+/// takes ~2.5-3.7 s to drain on 3-10 Gbps links or shared multi-drive nodes.
+/// Waiting 5,000 ms bridges a full transfer wave without premature `SlowDown`/503
+/// rejections at `c <= 128`, while remaining 6x below the shortest mainstream S3
+/// SDK socket write timeout (30 s in AWS SDK for Java v2) and before body ingest.
 pub const ENV_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: &str = "RUSTFS_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS";
-pub const DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: u64 = 2_000;
+pub const DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: u64 = 5_000;
+
+const _: () = assert!(DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS * 3 <= 30_000);
+
+/// Maximum large/unknown-size direct PutObject requests waiting for a foreground write permit per process.
+///
+/// Requests beyond this bounded queue depth fail fast (`< 1 ms`) with S3 `SlowDown`/503
+/// (`foreground_write_large_put_queue_full`) instead of holding an unbounded number of
+/// sockets and HTTP/2 stream windows open across the wait timeout.
+/// `0` derives the depth from the large-write slot limit (`4 * large_limit`, 128 at stock settings).
+pub const ENV_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING: &str = "RUSTFS_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING";
+pub const DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING: usize = 0;
 
 /// Time in milliseconds a multipart UploadPart waits for a foreground write permit.
 ///
@@ -500,9 +514,7 @@ pub const DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: u64 = 2_000;
 /// wait with a 10 s request deadline. The wait must leave margin under the
 /// shortest of those, not merely fall below an SDK default, so the part
 /// receives S3 `SlowDown`/503 for the client to retry instead of losing its
-/// connection (issue #7385). Server-side UploadPartCopy waits in the same queue
-/// before taking bucket lifecycle locks or opening source readers. `0` rejects
-/// immediately when the pool is full.
+/// connection (issue #7385). `0` rejects immediately when the pool is full.
 pub const ENV_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: &str =
     "RUSTFS_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS";
 pub const DEFAULT_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: u64 = 10_000;
@@ -513,6 +525,21 @@ pub const DEFAULT_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: u64 = 10_0
 // of it. This locks only the default; the environment variable may still raise
 // the wait past any client timeout.
 const _: () = assert!(DEFAULT_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS * 3 <= 30_000);
+
+/// Time in milliseconds a server-side `UploadPartCopy` waits in the bounded multipart
+/// queue when reserving its permit budget *before* acquiring bucket lifecycle fences
+/// or source namespace read locks.
+///
+/// Queued `UploadPartCopy` requests carry no request body (`Content-Length: 0`) and
+/// hold no storage locks while waiting, so each queued waiter retains only its HTTP
+/// header map and async task frame (~2-4 KiB). `0` restores immediate fail-fast
+/// Copy admission. When unset, an explicit `RUSTFS_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS`
+/// override is inherited; otherwise this compiled 5,000 ms default applies.
+pub const ENV_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: &str =
+    "RUSTFS_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS";
+pub const DEFAULT_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS: u64 = 5_000;
+
+const _: () = assert!(DEFAULT_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS * 3 <= 30_000);
 
 /// Maximum multipart UploadPart or UploadPartCopy requests waiting for a foreground write permit per process.
 ///
@@ -1072,5 +1099,19 @@ mod remote_version_state_tests {
     fn snowball_limit_environment_names_are_stable() {
         assert_eq!(super::ENV_SNOWBALL_MAX_ENTRY_BYTES, "RUSTFS_SNOWBALL_MAX_ENTRY_BYTES");
         assert_eq!(super::ENV_SNOWBALL_MAX_UNPACKED_BYTES, "RUSTFS_SNOWBALL_MAX_UNPACKED_BYTES");
+    }
+
+    #[test]
+    fn foreground_write_admission_environment_names_and_defaults_are_stable() {
+        assert_eq!(
+            super::ENV_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING,
+            "RUSTFS_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING"
+        );
+        assert_eq!(
+            super::ENV_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS,
+            "RUSTFS_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS"
+        );
+        assert_eq!(super::DEFAULT_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS, 5_000);
+        assert_eq!(super::DEFAULT_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS, 5_000);
     }
 }

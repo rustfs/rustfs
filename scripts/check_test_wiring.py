@@ -604,7 +604,8 @@ def catalog_fault_workflow_run() -> str:
         f"rm -f {CATALOG_FAULT_JUNIT}",
         f"cargo nextest list {selection} --message-format json > {CATALOG_FAULT_LISTING}",
         verify,
-        ("python3 scripts/e2e_catalog_worker.py run -- cargo nextest run " + selection
+        ('CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 $(CURDIR)/scripts/e2e_catalog_worker.py ci-case --" '
+         + "python3 scripts/e2e_catalog_worker.py run -- cargo nextest run " + selection
          + " --test-threads 1 --retries 0 --no-tests fail"),
         f"{verify} {CATALOG_FAULT_JUNIT}",
     ]
@@ -629,8 +630,8 @@ def check_catalog_fault_wiring(root: Path) -> list[str]:
         lines = (root / ".github/workflows/e2e-catalog-fault.yml").read_text().splitlines()
         require(not any("GITHUB_ENV" in line and not line.lstrip().startswith("#") for line in lines),
                 "unsupported Catalog workflow environment-file mutation")
-        require(yaml_block(yaml_block(lines, "on", 0) or [], "workflow_dispatch", 2) is not None,
-                "missing Catalog workflow dispatch trigger")
+        triggers = [line for line in yaml_block(lines, "on", 0) or [] if line.strip() and not line.lstrip().startswith("#")]
+        require(triggers == ["  workflow_dispatch:"], "privileged Catalog workflow requires manual dispatch")
         require(not any(re.search(r"\b(?:defaults|shell|MAKEFLAGS|MFLAGS|GNUMAKEFLAGS|MAKEFILES|BASH_ENV|ENV)\s*['\"]?:", line)
                         for line in lines),
                 "unsupported Catalog workflow shell override")
@@ -6021,6 +6022,9 @@ class SelfTests(unittest.TestCase):
                 ("paused workflow", ".github/scheduled-validations.json", '"active"', '"paused"'),
                 ("wrong workflow", ".github/scheduled-validations.json", "e2e-catalog-fault.yml", "other.yml"),
                 ("missing trigger", ".github/workflows/e2e-catalog-fault.yml", "  workflow_dispatch:", "  push:"),
+                ("untrusted trigger", ".github/workflows/e2e-catalog-fault.yml", "  workflow_dispatch:",
+                 "  workflow_dispatch:\n  pull_request_target:"),
+                ("missing device runner", ".github/workflows/e2e-catalog-fault.yml", "scripts/e2e_catalog_worker.py ci-case --", "other"),
                 ("disabled job", ".github/workflows/e2e-catalog-fault.yml", "    runs-on:", "    if: false\n    runs-on:"),
                 ("disabled step", ".github/workflows/e2e-catalog-fault.yml", "        run: |", "        if: false\n        run: |"),
                 ("quoted disabled step", ".github/workflows/e2e-catalog-fault.yml", "        run: |", "        'if' : false\n        run: |"),
