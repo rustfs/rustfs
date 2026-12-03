@@ -13157,7 +13157,7 @@ mod shard_identity_tests {
             }
             let mut backup_paths = Vec::new();
             for idx in 2..4 {
-                let obj_dir = dirs[idx].path().join(&bucket).join(object);
+                let obj_dir = disks[idx].path().join(&bucket).join(object);
                 let rollback_dir = v2_metas[idx]
                     .1
                     .find_unshared_data_dir_for_version(Some(Uuid::nil()))
@@ -13312,7 +13312,7 @@ mod shard_identity_tests {
         use crate::disk::{
             DeleteOptions, OVERWRITE_ABORT_RECEIPT, OriginalOverwriteUndo, STORAGE_FORMAT_FILE, STORAGE_FORMAT_FILE_BACKUP,
         };
-        let (dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity_isolated(6, 0, 3).await;
+        let (_dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity_isolated(6, 0, 3).await;
         let bucket = "unconfirmed-original-overwrite";
         let object = "object";
         for disk in &disks {
@@ -13323,7 +13323,7 @@ mod shard_identity_tests {
             metadata_cache_safe: false,
             ..Default::default()
         };
-        let root = dirs[0].path().join(bucket).join(object);
+        let root = disks[0].path().join(bucket).join(object);
         let live = root.join(STORAGE_FORMAT_FILE);
         set.put_object(bucket, object, &mut PutObjReader::from_vec(vec![1; 138]), &opts)
             .await
