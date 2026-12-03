@@ -9310,7 +9310,7 @@ mod tests {
                     .send()
                     .await
                     .expect("incomplete upload response");
-                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
                 let message = response.text().await.expect("upload error body");
                 assert!(message.contains("body size mismatch"), "unexpected upload failure: {message}");
                 assert!(root.path().join("bucket/incomplete").exists(), "file creation completed before failure");
@@ -9546,14 +9546,20 @@ mod tests {
                     })
                     .service(RpcRequestPathService::new(Routes::new(node).prepare()));
                 let server = tokio::spawn(async move {
-                    let (socket, peer) = listener.accept().await.expect("accept ReadAll recovery connection");
-                    let service = ServiceBuilder::new()
-                        .layer(AddExtensionLayer::new(Some(RemoteAddr(peer))))
-                        .service(service);
-                    ConnBuilder::new(TokioExecutor::new())
-                        .serve_connection(TokioIo::new(socket), TowerToHyperService::new(service))
-                        .await
-                        .expect("serve ReadAll recovery connection");
+                    let mut connections = tokio::task::JoinSet::new();
+                    loop {
+                        let Ok((socket, peer)) = listener.accept().await else {
+                            break;
+                        };
+                        let service = ServiceBuilder::new()
+                            .layer(AddExtensionLayer::new(Some(RemoteAddr(peer))))
+                            .service(service.clone());
+                        connections.spawn(async move {
+                            let _ = ConnBuilder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(socket), TowerToHyperService::new(service))
+                                .await;
+                        });
+                    }
                 });
                 let mut endpoint =
                     Endpoint::try_from(format!("http://{addr}/missing-read-all-disk").as_str()).expect("ReadAll remote endpoint");

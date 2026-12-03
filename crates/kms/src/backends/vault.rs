@@ -423,15 +423,6 @@ enum CasMutation<T> {
     Skip(T),
 }
 
-/// Drop KV2 directory entries from a key listing.
-///
-/// Once a key has version records, listing the key prefix returns both the key
-/// record itself ("my-key") and a directory entry for its version sub-path
-/// ("my-key/"); only the former is a key.
-fn filter_key_directory_entries(keys: Vec<String>) -> Vec<String> {
-    keys.into_iter().filter(|key| !key.ends_with('/')).collect()
-}
-
 /// Resolve which master key version wrapped an envelope.
 ///
 /// `Some` versions are honored verbatim: if the record for that version is missing
@@ -1122,7 +1113,7 @@ impl VaultKmsClient {
 
         match keys {
             Some(keys) => {
-                let keys = filter_key_directory_entries(keys);
+                let keys = crate::backends::filter_key_directory_entries(keys);
                 debug!("Found {} keys in Vault", keys.len());
                 Ok(keys)
             }
@@ -3170,7 +3161,10 @@ mod tests {
         // Listing the key prefix returns "my-key/" as a directory entry once
         // my-key has version records; only real key records may be listed.
         let listed = vec!["alpha".to_string(), "alpha/".to_string(), "beta".to_string()];
-        assert_eq!(filter_key_directory_entries(listed), vec!["alpha".to_string(), "beta".to_string()]);
+        assert_eq!(
+            crate::backends::filter_key_directory_entries(listed),
+            vec!["alpha".to_string(), "beta".to_string()]
+        );
     }
 
     #[test]
