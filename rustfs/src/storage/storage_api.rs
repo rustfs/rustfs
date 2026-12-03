@@ -255,10 +255,6 @@ pub(crate) mod ecfs_consumer {
 
 pub(crate) mod s3_support_consumer {
     pub(crate) mod contract {
-        pub(crate) mod bucket {
-            pub(crate) use super::super::super::contract::bucket::{BucketOperations, BucketOptions};
-        }
-
         pub(crate) mod multipart {
             pub(crate) use super::super::super::contract::multipart::MAX_MULTIPART_PART_NUMBER;
         }

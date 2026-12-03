@@ -911,53 +911,37 @@ impl From<SseError> for ApiError {
     }
 }
 
-impl From<StorageError> for ApiError {
-    fn from(err: StorageError) -> Self {
-        record_s3_lock_failure(&err);
+impl ApiError {
+    fn storage_error_response(err: &StorageError) -> (S3ErrorCode, String) {
+        record_s3_lock_failure(err);
+        let standard = |code| {
+            let message = ApiError::error_code_to_message(&code);
+            (code, message)
+        };
         if err.pool_metadata_failure().is_some() {
-            return ApiError {
-                code: S3ErrorCode::ServiceUnavailable,
-                message: ApiError::error_code_to_message(&S3ErrorCode::ServiceUnavailable),
-                source: Some(Box::new(err)),
-            };
+            return standard(S3ErrorCode::ServiceUnavailable);
         }
         // A stored bucket config that cannot be parsed stays refused until an
         // operator repairs it, so it is a recoverable 503 that names what to
         // repair rather than a generic 500 (rustfs/backlog#1734).
-        if let Some(message) = unreadable_config_refusal(&err).map(ToString::to_string) {
-            return ApiError {
-                code: S3ErrorCode::ServiceUnavailable,
-                message,
-                source: Some(Box::new(err)),
-            };
+        if let Some(message) = unreadable_config_refusal(err).map(ToString::to_string) {
+            return (S3ErrorCode::ServiceUnavailable, message);
         }
-        if let StorageError::Io(ref io_err) = err
+        if let StorageError::Io(io_err) = err
             && let Some(inner) = io_err.get_ref()
         {
             if let Some(code) = body_read_error_code(inner) {
-                return ApiError {
-                    message: ApiError::error_code_to_message(&code),
-                    code,
-                    source: Some(Box::new(err)),
-                };
+                return standard(code);
             }
 
             if inner.downcast_ref::<KmsUnavailableError>().is_some() {
-                return ApiError {
-                    code: S3ErrorCode::ServiceUnavailable,
-                    message: ApiError::error_code_to_message(&S3ErrorCode::ServiceUnavailable),
-                    source: Some(Box::new(err)),
-                };
+                return standard(S3ErrorCode::ServiceUnavailable);
             }
 
             if let Some(kms_error) = inner.downcast_ref::<rustfs_kms::KmsError>()
                 && let Some((code, message)) = data_plane_kms_error(kms_error)
             {
-                return ApiError {
-                    code,
-                    message,
-                    source: Some(Box::new(err)),
-                };
+                return (code, message);
             }
 
             if error_chain_find(inner, |cause| {
@@ -968,15 +952,11 @@ impl From<StorageError> for ApiError {
             })
             .is_some()
             {
-                return ApiError {
-                    code: S3ErrorCode::ServiceUnavailable,
-                    message: ApiError::error_code_to_message(&S3ErrorCode::ServiceUnavailable),
-                    source: Some(Box::new(err)),
-                };
+                return standard(S3ErrorCode::ServiceUnavailable);
             }
         }
 
-        let code = match &err {
+        let code = match err {
             StorageError::NotImplemented => S3ErrorCode::NotImplemented,
             StorageError::InvalidArgument(_, _, _) => S3ErrorCode::InvalidArgument,
             StorageError::MethodNotAllowed => S3ErrorCode::MethodNotAllowed,
@@ -1033,17 +1013,17 @@ impl From<StorageError> for ApiError {
             _ => S3ErrorCode::InternalError,
         };
 
-        let message = if matches!(&err, StorageError::QuotaExceeded { .. }) {
+        let message = if matches!(err, StorageError::QuotaExceeded { .. }) {
             err.to_string()
-        } else if matches!(&err, StorageError::UnsupportedDisk) {
+        } else if matches!(err, StorageError::UnsupportedDisk) {
             UNSUPPORTED_PARTICIPANT_MESSAGE.to_string()
-        } else if matches!(&err, StorageError::MaxVersionsExceeded)
-            || (code == S3ErrorCode::InternalError && matches!(&err, StorageError::Io(_)))
+        } else if matches!(err, StorageError::MaxVersionsExceeded)
+            || (code == S3ErrorCode::InternalError && matches!(err, StorageError::Io(_)))
         {
             ApiError::error_code_to_message(&code)
         } else if code == S3ErrorCode::InternalError {
             err.to_string()
-        } else if let StorageError::InvalidArgument(_, _, reason) = &err
+        } else if let StorageError::InvalidArgument(_, _, reason) = err
             && !reason.is_empty()
         {
             // Argument-validation rejections carry a client-actionable reason
@@ -1053,10 +1033,43 @@ impl From<StorageError> for ApiError {
         } else {
             ApiError::error_code_to_message(&code)
         };
-        ApiError {
+        (code, message)
+    }
+}
+
+impl From<StorageError> for ApiError {
+    fn from(err: StorageError) -> Self {
+        let (code, message) = Self::storage_error_response(&err);
+        Self {
             code,
             message,
             source: Some(Box::new(err)),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SharedStorageError(std::sync::Arc<StorageError>);
+
+impl std::fmt::Display for SharedStorageError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, formatter)
+    }
+}
+
+impl std::error::Error for SharedStorageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+impl From<std::sync::Arc<StorageError>> for ApiError {
+    fn from(err: std::sync::Arc<StorageError>) -> Self {
+        let (code, message) = Self::storage_error_response(&err);
+        Self {
+            code,
+            message,
+            source: Some(Box::new(SharedStorageError(err))),
         }
     }
 }
@@ -2334,6 +2347,23 @@ mod tests {
             .and_then(|source| source.downcast_ref::<StorageError>())
             .expect("API error should retain the storage error source");
         assert!(matches!(source, StorageError::Io(io_error) if io_error.to_string().contains(sensitive_path)));
+    }
+
+    #[test]
+    fn shared_bucket_validation_error_preserves_s3_response_and_original_source() {
+        let shared = std::sync::Arc::new(StorageError::other(KmsUnavailableError));
+        let response = ApiError::from(std::sync::Arc::clone(&shared));
+        assert_eq!(response.code, S3ErrorCode::ServiceUnavailable);
+        assert_eq!(response.message, ApiError::error_code_to_message(&response.code));
+        assert!(
+            error_chain_find(response.source.as_deref().unwrap(), |cause| {
+                cause
+                    .downcast_ref::<StorageError>()
+                    .filter(|original| std::ptr::eq(*original, shared.as_ref()))
+                    .map(|_| ())
+            })
+            .is_some()
+        );
     }
 
     #[test]

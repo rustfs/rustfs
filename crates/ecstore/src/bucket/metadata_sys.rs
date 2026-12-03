@@ -352,6 +352,7 @@ pub async fn remove_bucket_metadata_if_absent(api: Arc<ECStore>, bucket: &str) -
         return Ok(false);
     }
     await_bucket_namespace_operation(Some(&namespace_guard), bucket, "peer bucket metadata removal", async {
+        api.ctx.bucket_validation_caches.invalidate(bucket);
         Ok(sys.remove(bucket).await)
     })
     .await
