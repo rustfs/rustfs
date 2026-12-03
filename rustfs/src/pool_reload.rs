@@ -5586,6 +5586,49 @@ pub(crate) async fn handle_peer_pool_reload_signal(
     }
 }
 
+fn is_bare_local_promotion_pool_match(
+    peer_pool: &PeerPoolTopologyFingerprint,
+    local_pool: &PeerPoolTopologyFingerprint,
+) -> bool {
+    if peer_pool.pool_index != 0
+        || local_pool.pool_index != 0
+        || peer_pool.set_count != local_pool.set_count
+        || peer_pool.drives_per_set != local_pool.drives_per_set
+        || peer_pool.standard_parity != local_pool.standard_parity
+        || peer_pool.rrs_parity != local_pool.rrs_parity
+        || peer_pool.sets.len() != local_pool.sets.len()
+    {
+        return false;
+    }
+    let mut single_host: Option<String> = None;
+    for (peer_set, local_set) in peer_pool.sets.iter().zip(local_pool.sets.iter()) {
+        if peer_set.len() != local_set.len() {
+            return false;
+        }
+        for (peer_ep, local_ep) in peer_set.iter().zip(local_set.iter()) {
+            if peer_ep.starts_with("http://") || peer_ep.starts_with("https://") {
+                return false;
+            }
+            let Ok(parsed) = url::Url::parse(local_ep) else {
+                return false;
+            };
+            let Some(host_str) = parsed.host_str() else {
+                return false;
+            };
+            let host_key = format!("{host_str}:{}", parsed.port_or_known_default().unwrap_or(80));
+            match &single_host {
+                Some(existing) if existing != &host_key => return false,
+                None => single_host = Some(host_key),
+                _ => {}
+            }
+            if parsed.path() != peer_ep.as_str() {
+                return false;
+            }
+        }
+    }
+    single_host.is_some()
+}
+
 /// Cold-startup cross-node topology, set-membership, stripe-width `W`, and
 /// effective EC parity `M` agreement check.
 ///
@@ -5659,10 +5702,16 @@ pub(crate) async fn verify_startup_peer_topology_agreement(
         if !resp.active_pool_topologies.is_empty() && resp.active_pool_topologies != local_topologies {
             // During a live hot-reload expansion cutover, an existing peer may momentarily
             // still be serving a strict prefix while maintenance is active (before receiving
-            // its own `PEER_OP_COMMIT`); allow only an exact prefix with matching W and M.
+            // its own `PEER_OP_COMMIT`); allow only an exact prefix (or single-node bare-path
+            // Pool 0 promotion to a single-host URL pool) with identical W and EC parity M.
             let is_valid_hot_expand_prefix = resp.maintenance_active
                 && resp.active_pool_topologies.len() < local_topologies.len()
-                && local_topologies.starts_with(&resp.active_pool_topologies);
+                && (local_topologies.starts_with(&resp.active_pool_topologies)
+                    || (resp.active_pool_topologies.len() == 1
+                        && is_bare_local_promotion_pool_match(
+                            &resp.active_pool_topologies[0],
+                            &local_topologies[0],
+                        )));
             if !is_valid_hot_expand_prefix {
                 drift_errors.push(format!(
                     "peer `{host}` pool order/set-members/width/EC differs from local topology"
