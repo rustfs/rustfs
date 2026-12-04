@@ -200,6 +200,97 @@ fn background_shutdown_steps(enable_scanner: bool, enable_heal: bool) -> Vec<Bac
     steps
 }
 
+struct BackgroundShutdownOutcome {
+    scanner_stopped: bool,
+    heal_handoff_complete: bool,
+}
+
+async fn run_background_shutdown_steps<StopScanner, WaitScanner, WaitScannerFut, StopAhm, StopAhmFut, E>(
+    steps: &[BackgroundShutdownStep],
+    mut scanner_cleanup: Option<tokio::task::JoinHandle<()>>,
+    mut stop_scanner: StopScanner,
+    mut wait_scanner_cleanup: WaitScanner,
+    mut stop_ahm: StopAhm,
+) -> BackgroundShutdownOutcome
+where
+    StopScanner: FnMut(),
+    WaitScanner: FnMut(tokio::task::JoinHandle<()>) -> WaitScannerFut,
+    WaitScannerFut: Future<Output = bool>,
+    StopAhm: FnMut() -> StopAhmFut,
+    StopAhmFut: Future<Output = std::result::Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let mut scanner_stopped = true;
+    let mut heal_handoff_complete = true;
+    for step in steps {
+        match step {
+            BackgroundShutdownStep::DataScanner => {
+                info!(
+                    target: "rustfs::main::handle_shutdown",
+                    event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_STARTUP,
+                    service = "data_scanner",
+                    state = "stopping",
+                    "Background service shutdown started"
+                );
+                stop_scanner();
+                if let Some(cleanup) = scanner_cleanup.take() {
+                    scanner_stopped = wait_scanner_cleanup(cleanup).await;
+                }
+            }
+            BackgroundShutdownStep::Ahm => {
+                if let Some(cleanup) = scanner_cleanup.take() {
+                    scanner_stopped = wait_scanner_cleanup(cleanup).await;
+                }
+                info!(
+                    target: "rustfs::main::handle_shutdown",
+                    event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+                    component = LOG_COMPONENT_MAIN,
+                    subsystem = LOG_SUBSYSTEM_STARTUP,
+                    service = "ahm",
+                    state = "stopping",
+                    "Background service shutdown started"
+                );
+                if let Err(error) = stop_ahm().await {
+                    heal_handoff_complete = false;
+                    warn!(
+                        target: "rustfs::main::handle_shutdown",
+                        event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+                        component = LOG_COMPONENT_MAIN,
+                        subsystem = LOG_SUBSYSTEM_STARTUP,
+                        service = "ahm",
+                        state = "handoff_failed",
+                        error = %error,
+                        "Heal shutdown handoff failed; retaining unclean-shutdown markers"
+                    );
+                }
+            }
+        }
+    }
+
+    if steps.is_empty() {
+        if let Some(cleanup) = scanner_cleanup.take() {
+            scanner_stopped = wait_scanner_cleanup(cleanup).await;
+        }
+        info!(
+            target: "rustfs::main::handle_shutdown",
+            event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            service = "ahm",
+            state = "skipped",
+            reason = "disabled",
+            "Background service shutdown skipped"
+        );
+    }
+
+    BackgroundShutdownOutcome {
+        scanner_stopped,
+        heal_handoff_complete,
+    }
+}
+
 /// Observe detached work after front-task joins and maintenance cleanup.
 ///
 /// A delete whose client disconnected keeps running on its own task; wait for
@@ -714,61 +805,18 @@ pub(crate) async fn run_startup_shutdown_sequence(
     let enable_scanner = get_env_bool_with_aliases(ENV_SCANNER_ENABLED, &[ENV_SCANNER_ENABLED_DEPRECATED], true);
     let enable_heal = get_env_bool_with_aliases(ENV_HEAL_ENABLED, &[ENV_HEAL_ENABLED_DEPRECATED], true);
 
-    let mut heal_handoff_complete = true;
     let background_steps = background_shutdown_steps(enable_scanner, enable_heal);
-    for step in &background_steps {
-        match step {
-            BackgroundShutdownStep::DataScanner => {
-                info!(
-                    target: "rustfs::main::handle_shutdown",
-                    event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
-                    component = LOG_COMPONENT_MAIN,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    service = "data_scanner",
-                    state = "stopping",
-                    "Background service shutdown started"
-                );
-                shutdown_background_services();
-            }
-            BackgroundShutdownStep::Ahm => {
-                info!(
-                    target: "rustfs::main::handle_shutdown",
-                    event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
-                    component = LOG_COMPONENT_MAIN,
-                    subsystem = LOG_SUBSYSTEM_STARTUP,
-                    service = "ahm",
-                    state = "stopping",
-                    "Background service shutdown started"
-                );
-                if let Err(error) = shutdown_ahm_services().await {
-                    heal_handoff_complete = false;
-                    warn!(
-                        target: "rustfs::main::handle_shutdown",
-                        event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
-                        component = LOG_COMPONENT_MAIN,
-                        subsystem = LOG_SUBSYSTEM_STARTUP,
-                        service = "ahm",
-                        state = "handoff_failed",
-                        error = %error,
-                        "Heal shutdown handoff failed; retaining unclean-shutdown markers"
-                    );
-                }
-            }
-        }
-    }
-
-    if background_steps.is_empty() {
-        info!(
-            target: "rustfs::main::handle_shutdown",
-            event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
-            component = LOG_COMPONENT_MAIN,
-            subsystem = LOG_SUBSYSTEM_STARTUP,
-            service = "ahm",
-            state = "skipped",
-            reason = "disabled",
-            "Background service shutdown skipped"
-        );
-    }
+    let BackgroundShutdownOutcome {
+        scanner_stopped,
+        heal_handoff_complete,
+    } = run_background_shutdown_steps(
+        &background_steps,
+        scanner_cleanup,
+        shutdown_background_services,
+        crate::startup_lifecycle::wait_for_scanner_cleanup,
+        shutdown_ahm_services,
+    )
+    .await;
 
     // Persist in-memory compression totals to backend before subsystems shut down.
     info!(
@@ -866,10 +914,6 @@ pub(crate) async fn run_startup_shutdown_sequence(
         stop_catalog_background_task(vector_maintenance),
     );
     let maintenance_result = maintenance_result.and(recovery_result).and(vector_result);
-    let scanner_stopped = match scanner_cleanup {
-        Some(cleanup) => crate::startup_lifecycle::wait_for_scanner_cleanup(cleanup).await,
-        None => true,
-    };
     // Unknown front leaves cannot authorize the downstream fence. A retired HTTP
     // scope may finish cleanup after a late/failed receipt, while its marker stays dirty.
     finish_detached_mutations_and_clear_unclean_shutdown_markers(
@@ -1463,6 +1507,72 @@ mod tests {
         );
         assert_eq!(background_shutdown_steps(false, true), vec![BackgroundShutdownStep::Ahm]);
         assert!(background_shutdown_steps(false, false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn background_shutdown_waits_for_scanner_cleanup_before_stopping_ahm() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let (cleanup_entered_tx, cleanup_entered_rx) = tokio::sync::oneshot::channel();
+        let (release_cleanup_tx, release_cleanup_rx) = tokio::sync::oneshot::channel();
+        let (ahm_entered_tx, mut ahm_entered_rx) = tokio::sync::oneshot::channel();
+        let cleanup = tokio::spawn(async move {
+            let _ = cleanup_entered_tx.send(());
+            let _ = release_cleanup_rx.await;
+        });
+
+        let stop_events = Arc::clone(&events);
+        let wait_events = Arc::clone(&events);
+        let ahm_events = Arc::clone(&events);
+        let mut ahm_tx = Some(ahm_entered_tx);
+        let shutdown = tokio::spawn(async move {
+            super::run_background_shutdown_steps(
+                &background_shutdown_steps(true, true),
+                Some(cleanup),
+                move || {
+                    stop_events.lock().unwrap().push("stop_scanner");
+                },
+                move |handle| {
+                    let wait_events = Arc::clone(&wait_events);
+                    async move {
+                        let stopped = handle.await.is_ok();
+                        wait_events.lock().unwrap().push("scanner_cleanup_done");
+                        stopped
+                    }
+                },
+                move || {
+                    let ahm_events = Arc::clone(&ahm_events);
+                    let tx = ahm_tx.take();
+                    async move {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        ahm_events.lock().unwrap().push("stop_ahm");
+                        Ok::<(), &'static str>(())
+                    }
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), cleanup_entered_rx)
+            .await
+            .expect("scanner cleanup task should start")
+            .expect("scanner cleanup signal");
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(ahm_entered_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),
+            "AHM shutdown must wait until scanner cleanup completes"
+        );
+
+        release_cleanup_tx.send(()).expect("release scanner cleanup");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), shutdown)
+            .await
+            .expect("background shutdown should finish")
+            .expect("background shutdown task should not panic");
+
+        assert!(outcome.scanner_stopped);
+        assert!(outcome.heal_handoff_complete);
+        assert_eq!(*events.lock().unwrap(), vec!["stop_scanner", "scanner_cleanup_done", "stop_ahm"]);
     }
 
     async fn finish_shutdown_with_marker(

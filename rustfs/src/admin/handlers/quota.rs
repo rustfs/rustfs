@@ -525,12 +525,16 @@ impl Operation for SetBucketQuotaHandler {
         }
 
         let fleet_proof = if request.quota.is_some() {
-            Some(crate::admin::storage_api::acquire_cross_pool_fence_fleet_proof().ok_or_else(|| {
-                S3Error::with_message(
-                    rustfs_s3_types::S3ErrorCode::ServiceUnavailable,
-                    "durable quota capability is not confirmed across the cluster".to_string(),
-                )
-            })?)
+            Some(
+                crate::admin::storage_api::acquire_or_probe_cross_pool_fence_fleet_proof()
+                    .await
+                    .ok_or_else(|| {
+                        S3Error::with_message(
+                            rustfs_s3_types::S3ErrorCode::ServiceUnavailable,
+                            "durable quota capability is not confirmed across the cluster".to_string(),
+                        )
+                    })?,
+            )
         } else {
             None
         };

@@ -598,14 +598,15 @@ pub mod notification {
         LegacyTransitionStateReconcileFleetProofToken, MrfLifecycleWriterFleetProofToken, NotificationPeerErr, NotificationSys,
         ScannerPublicationLeaseGrant, acquire_cross_pool_fence_fleet_proof, acquire_ilm_recovery_export_fleet_proof,
         acquire_legacy_transition_state_reconcile_fleet_proof, acquire_mrf_lifecycle_writer_fleet_proof,
-        configured_fleet_topology_fingerprint, cross_pool_fence_fleet_proof_matches, get_global_notification_sys,
-        has_decommission_target_fence_fleet_proof, ilm_recovery_export_fleet_proof_matches,
-        ilm_recovery_export_local_process_epoch, ilm_recovery_export_member_epochs_sha256,
-        ilm_recovery_export_topology_generation, legacy_transition_state_reconcile_fleet_proof_matches,
-        mrf_lifecycle_reader_local_process_epoch, mrf_lifecycle_writer_fleet_proof_current,
-        mrf_lifecycle_writer_fleet_proof_matches, new_global_notification_sys, replace_global_notification_sys,
-        replace_remote_version_state_probe_topology, scanner_peer_transport_error_message_is_retryable,
-        start_remote_version_state_fleet_probe, trigger_fleet_capability_probe_refresh, with_mrf_lifecycle_writer_fleet_proof,
+        acquire_or_probe_cross_pool_fence_fleet_proof, configured_fleet_topology_fingerprint,
+        cross_pool_fence_fleet_proof_matches, get_global_notification_sys, has_decommission_target_fence_fleet_proof,
+        ilm_recovery_export_fleet_proof_matches, ilm_recovery_export_local_process_epoch,
+        ilm_recovery_export_member_epochs_sha256, ilm_recovery_export_topology_generation,
+        legacy_transition_state_reconcile_fleet_proof_matches, mrf_lifecycle_reader_local_process_epoch,
+        mrf_lifecycle_writer_fleet_proof_current, mrf_lifecycle_writer_fleet_proof_matches, new_global_notification_sys,
+        replace_global_notification_sys, replace_remote_version_state_probe_topology,
+        scanner_peer_transport_error_message_is_retryable, start_remote_version_state_fleet_probe,
+        trigger_fleet_capability_probe_refresh, with_mrf_lifecycle_writer_fleet_proof,
     };
     #[cfg(any(test, feature = "test-util"))]
     pub use crate::services::notification_sys::{

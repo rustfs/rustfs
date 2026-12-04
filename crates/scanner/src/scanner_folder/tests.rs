@@ -1116,6 +1116,79 @@ async fn test_scanner_heal_admission_accounting_maps_deep_scan_to_bitrot() {
     assert_eq!(heal.queued + heal.skipped + heal.missed + heal.executed, 0);
 }
 
+#[tokio::test]
+async fn test_scanner_heal_admission_cancelled_or_stopping_records_skipped_instead_of_missed() {
+    let metrics = Metrics::new();
+
+    assert!(record_scanner_heal_admission_with_shutdown(
+        &metrics,
+        HealScanMode::Normal,
+        Ok(HealAdmissionResult::Accepted),
+        true
+    ));
+    assert!(!record_scanner_heal_admission_with_shutdown(
+        &metrics,
+        HealScanMode::Normal,
+        Ok(HealAdmissionResult::Full),
+        true
+    ));
+    assert!(!record_scanner_heal_admission_with_shutdown(
+        &metrics,
+        HealScanMode::Normal,
+        Ok(HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull)),
+        true
+    ));
+    assert!(!record_scanner_heal_admission_with_shutdown(
+        &metrics,
+        HealScanMode::Normal,
+        Err(()),
+        true
+    ));
+    assert!(!record_scanner_heal_admission_with_shutdown(&metrics, HealScanMode::Deep, Err(()), true));
+
+    let report = metrics.report().await;
+    let heal = report
+        .source_work
+        .iter()
+        .find(|work| work.source == ScannerWorkSource::Heal.as_str())
+        .expect("heal source work should be visible");
+    let bitrot = report
+        .source_work
+        .iter()
+        .find(|work| work.source == ScannerWorkSource::Bitrot.as_str())
+        .expect("bitrot source work should be visible");
+
+    assert_eq!(heal.checked, 4);
+    assert_eq!(heal.queued, 1);
+    assert_eq!(heal.skipped, 3);
+    assert_eq!(heal.missed, 0);
+    assert_eq!(bitrot.checked, 1);
+    assert_eq!(bitrot.skipped, 1);
+    assert_eq!(bitrot.missed, 0);
+
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Heal channel is stopping".to_string()
+    )));
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Heal manager is stopping".to_string()
+    )));
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "heal manager workers are stopping or terminally closed".to_string()
+    )));
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Failed to send heal receipt command: channel closed".to_string()
+    )));
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Failed to receive heal admission response: channel closed".to_string()
+    )));
+    assert!(!is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Heal channel not initialized".to_string()
+    )));
+    assert!(!is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Heal request queue is full".to_string()
+    )));
+}
+
 #[test]
 #[serial]
 fn test_excessive_version_alert_thresholds_use_env() {

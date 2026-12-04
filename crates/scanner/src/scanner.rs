@@ -3604,6 +3604,7 @@ where
         record_scanner_leader_epoch_healthy(leader_epoch);
     }
 
+    let mut cycle_state_reload_pending = false;
     let initial_pause_backlog_attempt = if usage_bootstrap_rebuild.pending() {
         pause_backlog
             .begin_usage_bootstrap_rebuild_attempt(scanner_pause_backlog_now())
@@ -3689,14 +3690,52 @@ where
             }
         };
         finish_scanner_pause_backlog_cycle(&mut pause_backlog, &storeapi, initial_pause_backlog_attempt, initial_outcome).await;
-        if initial_outcome == ScannerCycleOutcome::StatePersistenceFailed
-            && let Err(reason) =
-                reload_cycle_state_under_same_epoch(&storeapi, &mut cycle_info, &mut cycle_revision, leader_epoch).await
-        {
-            global_metrics().set_cycle(None).await;
-            let error = format!("scanner cycle state persistence failed; {reason}; retrying from durable state");
-            finish_scanner_leader_iteration(false, "state_persist_failed", error.clone()).await;
-            return Err(ScannerError::Other(error));
+        if initial_outcome == ScannerCycleOutcome::StatePersistenceFailed {
+            match reload_cycle_state_under_same_epoch(
+                &ctx,
+                &storeapi,
+                &mut cycle_info,
+                &mut cycle_revision,
+                leader_epoch,
+                guard.lock_lost_notified(),
+            )
+            .await
+            {
+                ReloadCycleStateOutcome::Reloaded => {
+                    cycle_state_reload_pending = false;
+                }
+                ReloadCycleStateOutcome::TransientUnavailable(reason) => {
+                    cycle_state_reload_pending = true;
+                    warn!(
+                        target: "rustfs::scanner",
+                        event = EVENT_SCANNER_PERSIST_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_RUNTIME,
+                        path = %&*DATA_USAGE_BLOOM_NAME_PATH,
+                        state = "state_persist_reload_deferred",
+                        leader_epoch,
+                        error = %reason,
+                        "Scanner cycle state reload deferred after transient storage error; keeping leadership epoch"
+                    );
+                }
+                ReloadCycleStateOutcome::FenceLost(reason) => {
+                    global_metrics().set_cycle(None).await;
+                    let error = format!("scanner cycle state persistence failed; {reason}; retrying from durable state");
+                    finish_scanner_leader_iteration(false, "state_persist_failed", error.clone()).await;
+                    return Err(ScannerError::Other(error));
+                }
+                ReloadCycleStateOutcome::LockLost => {
+                    record_scanner_leader_lock_lost("Scanner leader lock lost while reloading cycle state").await;
+                    global_metrics().set_cycle(None).await;
+                    finish_scanner_leader_iteration(true, "lost", String::new()).await;
+                    return Ok(());
+                }
+                ReloadCycleStateOutcome::Cancelled => {
+                    global_metrics().set_cycle(None).await;
+                    finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
+                    return Ok(());
+                }
+            }
         }
         if usage_bootstrap_rebuild.record_cycle(initial_outcome) {
             clean_idle_backoff.reset();
@@ -3955,6 +3994,54 @@ where
             record_scanner_leader_lock_lost("Scanner leader lock lost before starting the next cycle").await;
             break;
         }
+        if cycle_state_reload_pending {
+            match reload_cycle_state_under_same_epoch(
+                &ctx,
+                &storeapi,
+                &mut cycle_info,
+                &mut cycle_revision,
+                leader_epoch,
+                guard.lock_lost_notified(),
+            )
+            .await
+            {
+                ReloadCycleStateOutcome::Reloaded => {
+                    cycle_state_reload_pending = false;
+                }
+                ReloadCycleStateOutcome::TransientUnavailable(reason) => {
+                    deferred_backoff.record_retryable_cycle(true);
+                    warn!(
+                        target: "rustfs::scanner",
+                        event = EVENT_SCANNER_PERSIST_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_RUNTIME,
+                        path = %&*DATA_USAGE_BLOOM_NAME_PATH,
+                        state = "state_persist_reload_deferred",
+                        leader_epoch,
+                        error = %reason,
+                        "Scanner cycle state reload still deferred after transient storage error; keeping leadership epoch"
+                    );
+                    continue;
+                }
+                ReloadCycleStateOutcome::FenceLost(reason) => {
+                    global_metrics().set_cycle(None).await;
+                    let error = format!("scanner cycle state persistence failed; {reason}; retrying from durable state");
+                    finish_scanner_leader_iteration(false, "state_persist_failed", error.clone()).await;
+                    return Err(ScannerError::Other(error));
+                }
+                ReloadCycleStateOutcome::LockLost => {
+                    record_scanner_leader_lock_lost("Scanner leader lock lost while reloading cycle state").await;
+                    global_metrics().set_cycle(None).await;
+                    finish_scanner_leader_iteration(true, "lost", String::new()).await;
+                    return Ok(());
+                }
+                ReloadCycleStateOutcome::Cancelled => {
+                    global_metrics().set_cycle(None).await;
+                    finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
+                    return Ok(());
+                }
+            }
+        }
         let pause_backlog_observation = current_scanner_pause_backlog_observation(&storeapi).await;
         pause_backlog.observe(pause_backlog_observation).await;
         #[cfg(test)]
@@ -4042,14 +4129,52 @@ where
             }
         };
         finish_scanner_pause_backlog_cycle(&mut pause_backlog, &storeapi, pause_backlog_attempt, outcome).await;
-        if outcome == ScannerCycleOutcome::StatePersistenceFailed
-            && let Err(reason) =
-                reload_cycle_state_under_same_epoch(&storeapi, &mut cycle_info, &mut cycle_revision, leader_epoch).await
-        {
-            global_metrics().set_cycle(None).await;
-            let error = format!("scanner cycle state persistence failed; {reason}; retrying from durable state");
-            finish_scanner_leader_iteration(false, "state_persist_failed", error.clone()).await;
-            return Err(ScannerError::Other(error));
+        if outcome == ScannerCycleOutcome::StatePersistenceFailed {
+            match reload_cycle_state_under_same_epoch(
+                &ctx,
+                &storeapi,
+                &mut cycle_info,
+                &mut cycle_revision,
+                leader_epoch,
+                guard.lock_lost_notified(),
+            )
+            .await
+            {
+                ReloadCycleStateOutcome::Reloaded => {
+                    cycle_state_reload_pending = false;
+                }
+                ReloadCycleStateOutcome::TransientUnavailable(reason) => {
+                    cycle_state_reload_pending = true;
+                    warn!(
+                        target: "rustfs::scanner",
+                        event = EVENT_SCANNER_PERSIST_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_RUNTIME,
+                        path = %&*DATA_USAGE_BLOOM_NAME_PATH,
+                        state = "state_persist_reload_deferred",
+                        leader_epoch,
+                        error = %reason,
+                        "Scanner cycle state reload deferred after transient storage error; keeping leadership epoch"
+                    );
+                }
+                ReloadCycleStateOutcome::FenceLost(reason) => {
+                    global_metrics().set_cycle(None).await;
+                    let error = format!("scanner cycle state persistence failed; {reason}; retrying from durable state");
+                    finish_scanner_leader_iteration(false, "state_persist_failed", error.clone()).await;
+                    return Err(ScannerError::Other(error));
+                }
+                ReloadCycleStateOutcome::LockLost => {
+                    record_scanner_leader_lock_lost("Scanner leader lock lost while reloading cycle state").await;
+                    global_metrics().set_cycle(None).await;
+                    finish_scanner_leader_iteration(true, "lost", String::new()).await;
+                    return Ok(());
+                }
+                ReloadCycleStateOutcome::Cancelled => {
+                    global_metrics().set_cycle(None).await;
+                    finish_scanner_leader_iteration(guard.is_lock_lost(), "stopped", String::new()).await;
+                    return Ok(());
+                }
+            }
         }
         if usage_bootstrap_rebuild.record_cycle(outcome) {
             clean_idle_backoff.reset();
@@ -4166,46 +4291,117 @@ where
     Ok(())
 }
 
+const SCANNER_CYCLE_STATE_RELOAD_MAX_ATTEMPTS: usize = 4;
+#[cfg(not(test))]
+const SCANNER_CYCLE_STATE_RELOAD_BASE_DELAY: Duration = Duration::from_millis(150);
+#[cfg(test)]
+const SCANNER_CYCLE_STATE_RELOAD_BASE_DELAY: Duration = Duration::from_millis(10);
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReloadCycleStateOutcome {
+    Reloaded,
+    TransientUnavailable(String),
+    FenceLost(String),
+    Cancelled,
+    LockLost,
+}
+
 /// Re-read durable cycle state after a save that could not be confirmed.
-/// The leader keeps its epoch only while storage still names that epoch; a
-/// newer owner or an unreadable primary ends the iteration so the next claim
-/// re-fences (rustfs/rustfs#8141: a non-fence failure must not change the
-/// `(cycle, epoch)` fence peers validate).
-async fn reload_cycle_state_under_same_epoch<S>(
+/// The leader keeps its epoch while storage still names that epoch, retrying
+/// transient peer-rejoin I/O errors before deferring under the same epoch. A
+/// newer owner, missing state, or corrupt primary ends the iteration so the
+/// next claim re-fences (rustfs/rustfs#8141: a non-fence failure must not
+/// change the `(cycle, epoch)` fence peers validate).
+async fn reload_cycle_state_under_same_epoch<S, LockLost>(
+    ctx: &CancellationToken,
     storeapi: &Arc<S>,
     cycle_info: &mut CurrentCycle,
     cycle_revision: &mut DataUsageCacheRevision,
     leader_epoch: u64,
-) -> Result<(), String>
+    lock_lost: LockLost,
+) -> ReloadCycleStateOutcome
 where
     S: ScannerObjectIO,
+    LockLost: Future<Output = ()>,
 {
-    let (persisted, revision) = read_config_with_revision(storeapi.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str())
-        .await
-        .map_err(|err| format!("durable cycle state could not be read: {err}"))?;
-    let persisted = persisted.ok_or_else(|| "durable cycle state is missing".to_string())?;
-    let (persisted_cycle, persisted_epoch) =
-        decode_scanner_cycle_state(&persisted).map_err(|err| format!("durable cycle state is invalid: {err}"))?;
-    if persisted_epoch != leader_epoch {
-        return Err(format!(
-            "durable cycle state is owned by leadership epoch {persisted_epoch}, this leader holds {leader_epoch}"
-        ));
+    tokio::pin!(lock_lost);
+    let mut last_transient_error = None;
+    for attempt in 0..SCANNER_CYCLE_STATE_RELOAD_MAX_ATTEMPTS {
+        if ctx.is_cancelled() {
+            return ReloadCycleStateOutcome::Cancelled;
+        }
+        if attempt > 0 {
+            let delay = SCANNER_CYCLE_STATE_RELOAD_BASE_DELAY.saturating_mul(1_u32 << (attempt - 1));
+            tokio::select! {
+                biased;
+                _ = &mut lock_lost => return ReloadCycleStateOutcome::LockLost,
+                _ = ctx.cancelled() => return ReloadCycleStateOutcome::Cancelled,
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+        let read_result = tokio::select! {
+            biased;
+            _ = &mut lock_lost => return ReloadCycleStateOutcome::LockLost,
+            _ = ctx.cancelled() => return ReloadCycleStateOutcome::Cancelled,
+            result = read_config_with_revision(storeapi.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str()) => result,
+        };
+        let (persisted, revision) = match read_result {
+            Ok(result) => result,
+            Err(err) if crate::data_usage_define::usage_floor_primary_read_error_allows_backup(&err) => {
+                return ReloadCycleStateOutcome::FenceLost(format!("durable cycle state could not be read: {err}"));
+            }
+            Err(err) => {
+                warn!(
+                    target: "rustfs::scanner",
+                    event = EVENT_SCANNER_PERSIST_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_RUNTIME,
+                    path = %&*DATA_USAGE_BLOOM_NAME_PATH,
+                    state = "state_persist_reload_retry",
+                    leader_epoch,
+                    attempt = attempt + 1,
+                    max_attempts = SCANNER_CYCLE_STATE_RELOAD_MAX_ATTEMPTS,
+                    error = %err,
+                    "Scanner cycle state reload hit a transient storage error; retrying under the same leadership epoch"
+                );
+                last_transient_error = Some(format!("durable cycle state could not be read: {err}"));
+                continue;
+            }
+        };
+        let Some(persisted) = persisted else {
+            return ReloadCycleStateOutcome::FenceLost("durable cycle state is missing".to_string());
+        };
+        let (persisted_cycle, persisted_epoch) = match decode_scanner_cycle_state(&persisted) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                return ReloadCycleStateOutcome::FenceLost(format!("durable cycle state is invalid: {err}"));
+            }
+        };
+        if persisted_epoch != leader_epoch {
+            return ReloadCycleStateOutcome::FenceLost(format!(
+                "durable cycle state is owned by leadership epoch {persisted_epoch}, this leader holds {leader_epoch}"
+            ));
+        }
+        warn!(
+            target: "rustfs::scanner",
+            event = EVENT_SCANNER_PERSIST_STATE,
+            component = LOG_COMPONENT_SCANNER,
+            subsystem = LOG_SUBSYSTEM_RUNTIME,
+            path = %&*DATA_USAGE_BLOOM_NAME_PATH,
+            state = "state_persist_reloaded",
+            leader_epoch,
+            durable_next_cycle = persisted_cycle.next,
+            in_memory_next_cycle = cycle_info.next,
+            "Scanner cycle state reloaded under the same leadership epoch after an unconfirmed save"
+        );
+        *cycle_info = persisted_cycle;
+        *cycle_revision = revision;
+        return ReloadCycleStateOutcome::Reloaded;
     }
-    warn!(
-        target: "rustfs::scanner",
-        event = EVENT_SCANNER_PERSIST_STATE,
-        component = LOG_COMPONENT_SCANNER,
-        subsystem = LOG_SUBSYSTEM_RUNTIME,
-        path = %&*DATA_USAGE_BLOOM_NAME_PATH,
-        state = "state_persist_reloaded",
-        leader_epoch,
-        durable_next_cycle = persisted_cycle.next,
-        in_memory_next_cycle = cycle_info.next,
-        "Scanner cycle state reloaded under the same leadership epoch after an unconfirmed save"
-    );
-    *cycle_info = persisted_cycle;
-    *cycle_revision = revision;
-    Ok(())
+
+    ReloadCycleStateOutcome::TransientUnavailable(
+        last_transient_error.unwrap_or_else(|| "durable cycle state temporarily unavailable".to_string()),
+    )
 }
 
 struct ScannerScanModeGuard;

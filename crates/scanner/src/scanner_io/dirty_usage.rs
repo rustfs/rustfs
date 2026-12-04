@@ -1376,7 +1376,10 @@ pub fn record_scanner_maintenance_change(bucket: &str) {
 
     advance_generation(&SCANNER_MAINTENANCE_GENERATION);
     SCANNER_MAINTENANCE_NOTIFY.notify_one();
-    record_dirty_usage_bucket(bucket);
+    record_dirty_usage_bucket_from_producer(
+        bucket,
+        crate::segment_invalidation::SegmentInvalidationProducerIdentity::BucketMetadata,
+    );
 }
 
 pub fn scanner_maintenance_generation() -> u64 {

@@ -1100,7 +1100,7 @@ impl ScannerItem {
             return actual_size;
         }
         if self.heal_enabled {
-            self.enqueue_heal(oi).await;
+            self.enqueue_heal(oi, cancellation).await;
         }
 
         if !cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -1235,8 +1235,12 @@ impl ScannerItem {
         false
     }
 
-    pub(super) async fn enqueue_heal(&mut self, oi: &ObjectInfo) {
+    pub(super) async fn enqueue_heal(&mut self, oi: &ObjectInfo, cancellation: Option<&CancellationToken>) {
         static LAST_INLINE_STRUCTURAL_HEAL_UNIX_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return;
+        }
 
         let done_heal = Metrics::time(Metric::HealAbandonedObject);
         let object = if oi.name.is_empty() {
@@ -1326,7 +1330,17 @@ impl ScannerItem {
             ) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            if let Some(token) = cancellation {
+                if token.is_cancelled() {
+                    break;
+                }
+                tokio::select! {
+                    _ = token.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
             result = send_scanner_heal_request(
                 "object",
                 build_object_heal_request(
@@ -1342,8 +1356,10 @@ impl ScannerItem {
             .await;
         }
 
+        let cancelled_or_stopping = cancellation.is_some_and(CancellationToken::is_cancelled)
+            || result.as_ref().err().is_some_and(is_heal_channel_shutdown_error);
         let admission = result.as_ref().copied().map_err(|_| ());
-        let admitted = record_scanner_heal_admission(global_metrics(), scan_mode, admission);
+        let admitted = record_scanner_heal_admission_with_shutdown(global_metrics(), scan_mode, admission, cancelled_or_stopping);
         match result {
             Ok(HealAdmissionResult::Accepted | HealAdmissionResult::Merged) => {}
             Ok(
@@ -1365,6 +1381,19 @@ impl ScannerItem {
                     "Scanner heal admission skipped already-covered low-priority request"
                 );
             }
+            Ok(result @ (HealAdmissionResult::Full | HealAdmissionResult::Dropped(_))) if cancelled_or_stopping => {
+                debug!(
+                    target: "rustfs::scanner::folder",
+                    event = EVENT_SCANNER_HEAL_ADMISSION,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_HEAL,
+                    bucket = %self.bucket,
+                    object = %object,
+                    admission = %describe_heal_admission(result),
+                    state = "skipped_on_shutdown",
+                    "Scanner heal admission skipped during shutdown"
+                );
+            }
             Ok(result @ (HealAdmissionResult::Full | HealAdmissionResult::Dropped(_))) => {
                 warn!(
                     target: "rustfs::scanner::folder",
@@ -1378,6 +1407,17 @@ impl ScannerItem {
                     "Scanner heal admission rejected low-priority request"
                 );
             }
+            Err(e) if cancelled_or_stopping => debug!(
+                target: "rustfs::scanner::folder",
+                event = EVENT_SCANNER_HEAL_ADMISSION,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_HEAL,
+                bucket = %self.bucket,
+                object = %object,
+                state = "skipped_on_shutdown",
+                error = %e,
+                "Scanner heal admission skipped during shutdown"
+            ),
             Err(e) => warn!(
                 target: "rustfs::scanner::folder",
                 event = EVENT_SCANNER_HEAL_ADMISSION,

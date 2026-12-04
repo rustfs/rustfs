@@ -82,7 +82,7 @@ mod ecstore_metrics {
 mod ecstore_notification {
     pub(crate) use crate::storage::storage_api::ecstore_notification::{
         ClusterTierDailyStats, CrossPoolFenceFleetProofToken, NotificationPeerErr, NotificationSys,
-        acquire_cross_pool_fence_fleet_proof,
+        acquire_or_probe_cross_pool_fence_fleet_proof,
     };
 }
 
@@ -138,8 +138,9 @@ pub(crate) type TierCreds = ecstore_tier::tier_admin::TierCreds;
 pub(crate) type TierType = ecstore_tier::tier_config::TierType;
 pub(crate) type TierConfigUpdateError = crate::storage::storage_api::TierConfigUpdateError;
 
-pub(crate) fn acquire_cross_pool_fence_fleet_proof() -> Option<ecstore_notification::CrossPoolFenceFleetProofToken> {
-    ecstore_notification::acquire_cross_pool_fence_fleet_proof()
+pub(crate) async fn acquire_or_probe_cross_pool_fence_fleet_proof() -> Option<ecstore_notification::CrossPoolFenceFleetProofToken>
+{
+    ecstore_notification::acquire_or_probe_cross_pool_fence_fleet_proof().await
 }
 
 pub(crate) mod runtime_sources {

@@ -6370,12 +6370,14 @@ async fn apply_bucket_meta_item(item: SRBucketMeta) -> S3Result<()> {
                     ));
                 }
                 if quota.uses_durable_reservations() {
-                    let proof = crate::admin::storage_api::acquire_cross_pool_fence_fleet_proof().ok_or_else(|| {
-                        S3Error::with_message(
-                            S3ErrorCode::ServiceUnavailable,
-                            "durable quota capability is not confirmed across the cluster".to_string(),
-                        )
-                    })?;
+                    let proof = crate::admin::storage_api::acquire_or_probe_cross_pool_fence_fleet_proof()
+                        .await
+                        .ok_or_else(|| {
+                            S3Error::with_message(
+                                S3ErrorCode::ServiceUnavailable,
+                                "durable quota capability is not confirmed across the cluster".to_string(),
+                            )
+                        })?;
                     match source_updated_at {
                         Some(source_updated_at) => {
                             metadata_sys::update_quota_if_incarnation_at(
