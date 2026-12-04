@@ -81,7 +81,6 @@ mkdir -p "$ARTIFACT_ROOT"
 # files are `mod` submodules of their parent targets, not standalone bins.
 targets="archive_extract bucket_validation fuzz_bitrot_framing fuzz_filemeta_decode fuzz_iam_policy_eval fuzz_kms_envelope fuzz_s3_select_sql fuzz_s3_sigv4_and_xml local_metadata notify_xml path_containment policy_ingress sigv4_request"
 registered_targets="$targets"
-core_targets=$(printf '%s\n' "$registered_targets" | sed 's/ fuzz_s3_select_sql / /')
 if [ -n "$FUZZ_TARGET" ]; then
     requested=$(printf '%s' "$FUZZ_TARGET" | tr ',' ' ')
     validated=""
@@ -152,22 +151,28 @@ cargo_fuzz_target() {
     cargo +nightly fuzz "$fuzz_command" "$@"
 }
 
-# Keep DataFusion out of the non-Select builds, including when the trusted
-# selection expands to the full manifest. Each group reuses its dependency build.
+# cargo-fuzz accepts one target or all enabled bins. Compile multiple core
+# harnesses together so each invocation does not rebuild instrumented ECStore.
 if [ "$SKIP_BUILD" != "1" ]; then
-    if [ "$targets" = "$registered_targets" ] || [ "$targets" = "$core_targets" ]; then
-        # With one group enabled, Cargo's --bins skips the other group.
-        echo "==> cargo +nightly fuzz build (core targets)"
-        cargo_fuzz_target build ""
-        if [ "$targets" = "$registered_targets" ]; then
-            echo "==> cargo +nightly fuzz build fuzz_s3_select_sql"
-            cargo_fuzz_target build fuzz_s3_select_sql
+    core_count=0
+    core_target=""
+    build_select=0
+    for target in $targets; do
+        case "$target" in
+            fuzz_s3_select_sql) build_select=1 ;;
+            *) core_count=$((core_count + 1)); core_target=$target ;;
+        esac
+    done
+    if [ "$core_count" -gt 0 ]; then
+        if [ "$core_count" -gt 1 ]; then
+            core_target=""
         fi
-    else
-        for target in $targets; do
-            echo "==> cargo +nightly fuzz build $target"
-            cargo_fuzz_target build "$target"
-        done
+        echo "==> cargo +nightly fuzz build ${core_target:-(core targets)}"
+        cargo_fuzz_target build "$core_target"
+    fi
+    if [ "$build_select" = "1" ]; then
+        echo "==> cargo +nightly fuzz build fuzz_s3_select_sql"
+        cargo_fuzz_target build fuzz_s3_select_sql
     fi
 fi
 

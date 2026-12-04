@@ -140,10 +140,7 @@ ARTIFACT_ROOT="$BUILD_ARTIFACTS" \
 BUILD_ONLY=1 \
     "$REPO_ROOT/scripts/fuzz/run.sh"
 cat > "$TMP_ROOT/expected-build-commands" <<'EOF'
-+nightly fuzz build --no-default-features --features core bucket_validation
-+nightly fuzz build --no-default-features --features core fuzz_bitrot_framing
-+nightly fuzz build --no-default-features --features core fuzz_s3_sigv4_and_xml
-+nightly fuzz build --no-default-features --features core path_containment
++nightly fuzz build --no-default-features --features core
 +nightly fuzz build --no-default-features --features s3-select fuzz_s3_select_sql
 EOF
 cmp "$TMP_ROOT/build-commands" "$TMP_ROOT/expected-build-commands"
