@@ -121,13 +121,127 @@ mod tests {
     }
 
     #[test]
-    fn version_check_handler_requires_server_info_authorization_contract() {
-        let src = include_str!("version_check.rs");
-        assert!(
-            src.contains(
-                "authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await?;"
-            ),
-            "version check GET should require ServerInfoAdminAction"
-        );
+    #[serial_test::serial]
+    fn version_check_handler_enforces_server_info_authorization() {
+        crate::app::gating_test_env::run_large_stack_test("version-check-authz", || async {
+            use crate::admin::operation::test_support::TestRequest;
+            use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+            use rustfs_iam::store::{Store as _, UserType};
+            use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+            use rustfs_policy::policy::Policy;
+            use std::sync::Arc;
+
+            struct ReadyIam(Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>);
+            impl IamInterface for ReadyIam {
+                fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>> {
+                    Arc::clone(&self.0)
+                }
+                fn is_ready(&self) -> bool {
+                    true
+                }
+            }
+            struct TestKms;
+            impl KmsInterface for TestKms {
+                fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                    Arc::new(rustfs_kms::KmsServiceManager::new())
+                }
+            }
+            struct RestoreAppContext(Option<Arc<AppContext>>);
+            impl Drop for RestoreAppContext {
+                fn drop(&mut self) {
+                    if let Some(previous) = self.0.take() {
+                        publish_test_app_context(previous);
+                    }
+                }
+            }
+
+            let _restore = RestoreAppContext(crate::runtime_sources::current_app_context());
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(
+                    serde_json::json!({"version": 1}),
+                    format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+                )
+                .await
+                .expect("seed IAM format");
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+            let secret = "version-check-secret-1234";
+
+            for (user, policy_name, document) in [
+                (
+                    "version-check-non-admin",
+                    "s3-only",
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::example"]}]}"#.as_slice(),
+                ),
+                (
+                    "version-check-other-admin",
+                    "list-users-only",
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:ListUsers"]}]}"#.as_slice(),
+                ),
+                (
+                    "version-check-server-info",
+                    "server-info-only",
+                    br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:ServerInfo"]}]}"#.as_slice(),
+                ),
+            ] {
+                iam.create_user(
+                    user,
+                    &AddOrUpdateUserReq {
+                        secret_key: secret.to_owned(),
+                        policy: None,
+                        status: AccountStatus::Enabled,
+                    },
+                )
+                .await
+                .expect("create test user");
+                iam.set_policy(policy_name, Policy::parse_config(document).expect("parse policy"))
+                    .await
+                    .expect("save policy");
+                iam.policy_db_set(user, UserType::Reg, false, policy_name)
+                    .await
+                    .expect("attach policy");
+            }
+
+            let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: "version-check-root".to_owned(),
+                secret_key: "version-check-root-secret".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            publish_test_app_context(context);
+
+            for denied_user in ["version-check-non-admin", "version-check-other-admin"] {
+                let req = TestRequest::new(http::Method::GET, "/rustfs/admin/v3/version-check")
+                    .credentials(denied_user, secret, None)
+                    .body(Body::from(String::new()))
+                    .build();
+                let err = GetVersionCheckHandler {}
+                    .call(req, Params::default())
+                    .await
+                    .expect_err("caller without admin:ServerInfo must be denied");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            }
+
+            let allowed_req = TestRequest::new(http::Method::GET, "/rustfs/admin/v3/version-check")
+                .credentials("version-check-server-info", secret, None)
+                .header("x-request-id", "req-version-check-authz")
+                .body(Body::from(String::new()))
+                .build();
+            let response = GetVersionCheckHandler {}
+                .call(allowed_req, Params::default())
+                .await
+                .expect("caller with admin:ServerInfo must succeed");
+            let (status, headers, mut body) = response.into_parts();
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                headers.get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                Some("application/json")
+            );
+            assert_eq!(headers.get("x-request-id").and_then(|v| v.to_str().ok()), Some("req-version-check-authz"));
+            let bytes = body.store_all_limited(4096).await.expect("body reads");
+            let decoded: VersionCheckSnapshot = serde_json::from_slice(&bytes).expect("valid JSON");
+            assert!(!decoded.current_version.is_empty());
+        });
     }
 }
