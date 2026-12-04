@@ -3834,7 +3834,21 @@ async fn preflight_pool_reload_inner(
         }
 
         // 5. Probe candidate pool disks, format compatibility, foreign deployment_id, and quorum.
-        let probe_report = store.probe_candidate_pool_disks(target_eps, diff).await;
+        // Pass any remote expansion peers whose standby format initialization has not yet
+        // completed so mid-write `Unformatted` + `MatchingCluster` snapshots stay retryable
+        // instead of masquerading as a permanent mixed-format layout failure.
+        let initializing_hosts: HashSet<String> = if evaluated.report.transition_kind == TopologyTransitionKind::Expand {
+            nodes
+                .iter()
+                .filter(|n| !n.is_local && n.formats_ready != Some(true))
+                .map(|n| n.endpoint.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let probe_report = store
+            .probe_candidate_pool_disks_with_initializing_hosts(target_eps, diff, &initializing_hosts)
+            .await;
         let unformatted_count = probe_report
             .disks
             .iter()

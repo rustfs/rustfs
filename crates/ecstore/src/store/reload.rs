@@ -1127,6 +1127,34 @@ fn classify_probed_format(
     }
 }
 
+fn classify_added_pool_disk_probe_error(
+    pool_idx: usize,
+    cmd_line: &str,
+    online_count: usize,
+    total_in_pool: usize,
+    unformatted_count: usize,
+    matching_count: usize,
+    pool_initializing: bool,
+) -> Option<String> {
+    if online_count < total_in_pool {
+        Some(format!(
+            "new pool {pool_idx} (`{cmd_line}`) has only {online_count}/{total_in_pool} reachable drives; all drives must be online before expansion"
+        ))
+    } else if unformatted_count > 0 && matching_count > 0 {
+        if pool_initializing {
+            Some(format!(
+                "new pool {pool_idx} (`{cmd_line}`) is still initializing local disk formats ({matching_count}/{total_in_pool} formatted); wait for standby format completion and retry preflight"
+            ))
+        } else {
+            Some(format!(
+                "new pool {pool_idx} (`{cmd_line}`) mixes {unformatted_count} unformatted drives with {matching_count} formatted drives"
+            ))
+        }
+    } else {
+        None
+    }
+}
+
 fn collect_remote_hosts(endpoints: &EndpointServerPools) -> HashSet<String> {
     let mut hosts = HashSet::new();
     for pool in endpoints.as_ref() {
@@ -1282,6 +1310,21 @@ impl ECStore {
         self: &Arc<Self>,
         target: &EndpointServerPools,
         diff: &TopologyDiff,
+    ) -> CandidateDiskProbeReport {
+        self.probe_candidate_pool_disks_with_initializing_hosts(target, diff, &HashSet::new())
+            .await
+    }
+
+    /// Probe candidate disks and erasure formats while accounting for joining peers
+    /// whose standby format initialization (`startup_formats_ready`) has not yet
+    /// completed, so a mid-write snapshot of freshly created `format.json` files is
+    /// reported as a retryable standby-init error instead of a permanent mixed-format
+    /// layout failure.
+    pub async fn probe_candidate_pool_disks_with_initializing_hosts(
+        self: &Arc<Self>,
+        target: &EndpointServerPools,
+        diff: &TopologyDiff,
+        initializing_hosts: &HashSet<String>,
     ) -> CandidateDiskProbeReport {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
@@ -1571,17 +1614,24 @@ impl ECStore {
             let total_in_pool = pool_probes.len();
             if is_added {
                 // New pool requires ALL endpoints reachable and consistent (either all fresh unformatted
-                // or already formatted with THIS cluster's deployment ID in quorum).
-                if online_count < total_in_pool {
-                    errors.push(format!(
-                        "new pool {pool_idx} (`{}`) has only {online_count}/{total_in_pool} reachable drives; all drives must be online before expansion",
-                        pool_eps.cmd_line
-                    ));
-                } else if unformatted_count > 0 && matching_count > 0 {
-                    errors.push(format!(
-                        "new pool {pool_idx} (`{}`) mixes {unformatted_count} unformatted drives with {matching_count} formatted drives",
-                        pool_eps.cmd_line
-                    ));
+                // or already formatted with THIS cluster's deployment ID in quorum). If any peer in this
+                // added pool has not yet finished standby format initialization, a mid-write snapshot of
+                // `Unformatted` + `MatchingCluster` drives is transient and must stay retryable.
+                let pool_initializing = pool_eps
+                    .endpoints
+                    .as_ref()
+                    .iter()
+                    .any(|ep| initializing_hosts.contains(&ep.host_port()));
+                if let Some(err) = classify_added_pool_disk_probe_error(
+                    pool_idx,
+                    &pool_eps.cmd_line,
+                    online_count,
+                    total_in_pool,
+                    unformatted_count,
+                    matching_count,
+                    pool_initializing,
+                ) {
+                    errors.push(err);
                 }
             } else if pool_eps.drives_per_set > 0 {
                 // Retained/surviving pool must maintain strict write quorum per erasure set:
@@ -2415,5 +2465,44 @@ mod tests {
             entries.is_empty(),
             "read-only candidate probe MUST NOT leave any probe or reserve files behind: {entries:?}"
         );
+    }
+
+    #[test]
+    fn added_pool_disk_probe_treats_mid_init_partial_format_as_retryable() {
+        let cmd = "http://b6-n{13...24}:9000/data/rustfs{1...4}";
+
+        // While joining peers still have startup_formats_ready == false, probing concurrently
+        // with `write_format_file_all` can see a mix of `Unformatted` and `MatchingCluster`
+        // drives. That snapshot must be reported as retryable standby initialization rather
+        // than a permanent mixed-format layout failure.
+        let initializing_err = classify_added_pool_disk_probe_error(2, cmd, 48, 48, 13, 35, true)
+            .expect("mid-init partial format must still block ready=true");
+        assert!(
+            initializing_err.contains("still initializing local disk formats")
+                && initializing_err.contains("35/48 formatted")
+                && !initializing_err.contains("mixes"),
+            "unexpected error for initializing pool: {initializing_err}"
+        );
+
+        // Once all peers in the added pool report formats_ready == true, a residual mix of
+        // unformatted and formatted drives remains a hard blocking layout error.
+        let settled_err = classify_added_pool_disk_probe_error(2, cmd, 48, 48, 13, 35, false)
+            .expect("settled mixed-format pool must fail preflight");
+        assert!(
+            settled_err.contains("mixes 13 unformatted drives with 35 formatted drives"),
+            "unexpected error for settled mixed pool: {settled_err}"
+        );
+
+        // Unreachable drives always fail with reachability error even during initialization.
+        let offline_err = classify_added_pool_disk_probe_error(2, cmd, 47, 48, 12, 35, true)
+            .expect("offline drives must fail preflight");
+        assert!(
+            offline_err.contains("has only 47/48 reachable drives"),
+            "unexpected error for offline drives: {offline_err}"
+        );
+
+        // Uniform all-unformatted or all-matching pools pass pool-level consistency.
+        assert_eq!(classify_added_pool_disk_probe_error(2, cmd, 48, 48, 48, 0, true), None);
+        assert_eq!(classify_added_pool_disk_probe_error(2, cmd, 48, 48, 0, 48, false), None);
     }
 }
