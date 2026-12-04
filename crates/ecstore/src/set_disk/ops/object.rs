@@ -3761,10 +3761,21 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
     }
 
     async fn put_object(&self, bucket: &str, object: &str, data: &mut PutObjReader, opts: &ObjectOptions) -> Result<ObjectInfo> {
-        self.put_object_with_old_current_size(bucket, object, data, opts)
+        box_set_disk_put_future(move || self.put_object_with_old_current_size(bucket, object, data, opts))
             .await
             .map(|(object_info, _)| object_info)
     }
+}
+
+// Keep the large SetDisks PUT future off the trait wrapper's polling frame.
+#[inline(never)]
+fn box_set_disk_put_future<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
+where
+    F: std::future::Future + Send + 'a,
+{
+    Box::pin(make_future())
 }
 
 /// Where a legacy duplex GET producer writes: the pipe or caller sink as one
@@ -4736,6 +4747,7 @@ impl SetDisks {
         self.put_object_with_old_current_size_boxed(bucket, object, data, opts, None, Some((store, use_multipool_predecessors)))
     }
 
+    #[inline(never)]
     fn put_object_with_old_current_size_boxed<'a>(
         &'a self,
         bucket: &'a str,

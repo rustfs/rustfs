@@ -564,6 +564,13 @@ struct TierDriverRuntime {
     draining: HashMap<String, u64>,
     prepared_mutation_blocks: HashMap<String, uuid::Uuid>,
     committed_mutation_blocks: HashMap<String, HashSet<uuid::Uuid>>,
+    /// Committed mutation IDs that this node has already published and fully
+    /// settled (mapped to `expires_at_unix_nanos` for bounded pruning after
+    /// tombstone GC). Retained unexpired peer tombstones whose IDs are in this
+    /// map must not re-fence this node or re-trigger peer Commit replay storms
+    /// after subsequent mutations advance `tier-config.bin` (including A->B->A
+    /// credential restores that reuse content-derived ETags).
+    settled_committed_mutations: HashMap<uuid::Uuid, i64>,
     last_published_config_etag: Option<String>,
     mutation_blocks_revision: u64,
     next_generation: u64,
@@ -1087,6 +1094,7 @@ fn tier_backend_identity_admin_error(err: io::Error) -> AdminError {
 #[async_trait::async_trait]
 trait TierReferenceProofStore:
     EcstoreObjectIO
+    + EcstoreObjectOperations
     + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>
     + BucketOperations<Error = Error>
     + ListOperations<
@@ -5078,6 +5086,26 @@ impl TierConfigMgr {
                         Self::clear_committed_mutation_intent_block(&handle, intent.mutation_id)
                             .await
                             .map_err(TierConfigUpdateError::Publish)?;
+                        Self::record_settled_committed_mutation(&handle, intent.mutation_id, intent.expires_at_unix_nanos).await;
+                        let _mutation_guard = acquire_tier_mutation_mutex(intent.mutation_id).await;
+                        match Self::delete_exact_coordinator_terminal_mutation_intent(api.clone(), intent).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                Self::request_committed_mutation_refresh(&handle).await;
+                            }
+                            Err(err) => {
+                                warn!(
+                                    event = "tier_mutation_cleanup",
+                                    component = LOG_COMPONENT_ECSTORE,
+                                    subsystem = LOG_SUBSYSTEM_TIER,
+                                    result = "coordinator_cleanup_deferred",
+                                    mutation_id = %intent.mutation_id,
+                                    error = ?err,
+                                    "tier mutation coordinator cleanup deferred to refresh"
+                                );
+                                Self::request_committed_mutation_refresh(&handle).await;
+                            }
+                        }
                     }
                     Ok(())
                 })
@@ -5221,12 +5249,52 @@ impl TierConfigMgr {
         Self::delete_finished_coordinator_mutation_intents(api.clone(), &snapshot, &recovery_plan.coordinator_cleanup_order)
             .await?;
         Self::delete_finished_peer_mutation_intents(api.clone(), &snapshot, &recovery_plan.peer_cleanup_order).await?;
-        if !snapshot.is_quiescent() {
+        let settled_snapshot = if !snapshot.is_quiescent() {
             let settled_snapshot = Self::load_and_reconcile_mutation_recovery_snapshot(handle, api.clone(), false).await?;
             Self::delete_finished_peer_mutation_intents(api, &settled_snapshot, &[]).await?;
-        }
+            Some(settled_snapshot)
+        } else {
+            None
+        };
+        let final_intents = settled_snapshot
+            .as_ref()
+            .map_or(snapshot.intents.as_slice(), |settled| settled.intents.as_slice());
+        Self::record_settled_committed_mutations(handle, &snapshot.intents, final_intents).await;
         drop(config_lock);
         Ok(())
+    }
+
+    async fn record_settled_committed_mutation(handle: &Arc<RwLock<Self>>, mutation_id: uuid::Uuid, expires_at_unix_nanos: i64) {
+        let manager = handle.read().await;
+        let runtime = tier_driver_runtime(handle, &manager);
+        lock_unpoisoned(&runtime)
+            .settled_committed_mutations
+            .insert(mutation_id, expires_at_unix_nanos);
+    }
+
+    async fn record_settled_committed_mutations(
+        handle: &Arc<RwLock<Self>>,
+        published_intents: &[RecoveredTierMutationIntent],
+        final_intents: &[RecoveredTierMutationIntent],
+    ) {
+        let now = i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap_or(i64::MAX);
+        let clock_skew_nanos = i64::try_from(TIER_MUTATION_TOMBSTONE_CLOCK_SKEW.as_nanos()).unwrap_or(i64::MAX);
+        let active_disk_ids: HashSet<uuid::Uuid> = final_intents.iter().map(|recovered| recovered.intent.mutation_id).collect();
+        let manager = handle.read().await;
+        let runtime = tier_driver_runtime(handle, &manager);
+        let mut runtime = lock_unpoisoned(&runtime);
+        for recovered in published_intents {
+            if recovered.intent.state == TierMutationIntentState::Committed {
+                runtime
+                    .settled_committed_mutations
+                    .insert(recovered.intent.mutation_id, recovered.intent.expires_at_unix_nanos);
+            }
+        }
+        runtime
+            .settled_committed_mutations
+            .retain(|mutation_id, expires_at_unix_nanos| {
+                active_disk_ids.contains(mutation_id) || expires_at_unix_nanos.saturating_add(clock_skew_nanos) > now
+            });
     }
 
     async fn load_and_reconcile_mutation_recovery_snapshot<S>(
@@ -5969,6 +6037,11 @@ impl TierConfigMgr {
         } else {
             None
         };
+        let runtime = tier_driver_runtime(handle, &manager);
+        let mut runtime = lock_unpoisoned(&runtime);
+        if runtime.mutation_blocks_revision != expected_revision {
+            return Ok(None);
+        }
         let locally_published_committed_mutations = intents
             .iter()
             .filter(|recovered| {
@@ -5981,10 +6054,27 @@ impl TierConfigMgr {
         let mut committed_mutation_blocks: HashMap<String, HashSet<uuid::Uuid>> = HashMap::new();
         for recovered in intents {
             // A matching in-memory manager has already crossed the local
-            // publication boundary. Keep replaying and durably cleaning the
-            // record, but do not re-fence object operations while that
-            // terminal work finishes.
+            // publication boundary. Keep replaying and durably cleaning dual
+            // records, but do not re-fence object operations while that
+            // terminal work finishes. Likewise, once this node has already
+            // published and settled a peer-only Committed tombstone (including
+            // earlier mutations superseded by later edits or A->B->A restores),
+            // do not re-fence the tier or re-trigger peer Commit replay loops.
+            let is_settled_peer_committed_tombstone = recovered.is_peer_only_terminal()
+                && recovered.intent.state == TierMutationIntentState::Committed
+                && runtime
+                    .settled_committed_mutations
+                    .contains_key(&recovered.intent.mutation_id)
+                && !runtime
+                    .prepared_mutation_blocks
+                    .values()
+                    .any(|blocked_mutation_id| *blocked_mutation_id == recovered.intent.mutation_id)
+                && !runtime
+                    .committed_mutation_blocks
+                    .values()
+                    .any(|mutation_ids| mutation_ids.contains(&recovered.intent.mutation_id));
             let skip_runtime_fence = locally_published_committed_mutations.contains(&recovered.intent.mutation_id)
+                || is_settled_peer_committed_tombstone
                 || (recovered.is_peer_only_terminal()
                     && match recovered.intent.state {
                         TierMutationIntentState::Aborted => true,
@@ -5996,11 +6086,6 @@ impl TierConfigMgr {
             }
             Self::collect_prepared_mutation_intent_block(&mut prepared_mutation_blocks, &recovered.intent)?;
             Self::collect_committed_mutation_intent_blocks(&mut committed_mutation_blocks, &recovered.intent);
-        }
-        let runtime = tier_driver_runtime(handle, &manager);
-        let mut runtime = lock_unpoisoned(&runtime);
-        if runtime.mutation_blocks_revision != expected_revision {
-            return Ok(None);
         }
         if retain_missing_mutation_blocks {
             for (tier_name, mutation_id) in &runtime.prepared_mutation_blocks {
@@ -6259,14 +6344,19 @@ impl TierConfigMgr {
             .prepared_mutation_blocks
             .values()
             .any(|blocked_mutation_id| *blocked_mutation_id == intent.mutation_id);
-        let already_converged = !has_prepared_block
-            && intent
-                .committed_config_etag
-                .as_deref()
-                .filter(|etag| !etag.trim().is_empty())
-                .is_some_and(|etag| runtime.last_published_config_etag.as_deref() == Some(etag))
-            && tier_config_candidate_digest(&manager).is_ok_and(|digest| digest == intent.candidate_digest);
+        let already_settled = !has_prepared_block && runtime.settled_committed_mutations.contains_key(&intent.mutation_id);
+        let already_converged = already_settled
+            || (!has_prepared_block
+                && intent
+                    .committed_config_etag
+                    .as_deref()
+                    .filter(|etag| !etag.trim().is_empty())
+                    .is_some_and(|etag| runtime.last_published_config_etag.as_deref() == Some(etag))
+                && tier_config_candidate_digest(&manager).is_ok_and(|digest| digest == intent.candidate_digest));
         if already_converged {
+            runtime
+                .settled_committed_mutations
+                .insert(intent.mutation_id, intent.expires_at_unix_nanos);
             return Ok(());
         }
         let mutation_refresh = runtime.mutation_refresh.clone();
@@ -19078,13 +19168,14 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn backend_validation_runs_without_holding_the_config_namespace_lock() {
+        let cold_tier = "COLD-BACKEND-VALIDATION-LOCK";
         let manager = TierConfigMgr::new();
         let store = Arc::new(CasConfigStore::default());
         empty_mgr()
             .save_tiering_config_if_current(store.clone(), None)
             .await
             .expect("backend-validation fixture should persist");
-        let (barrier, _barrier_guard) = install_tier_driver_build_barrier("COLD-A");
+        let (barrier, _barrier_guard) = install_tier_driver_build_barrier(cold_tier);
         let update_manager = manager.clone();
         let update_store = store.clone();
         let update = tokio::spawn(async move {
@@ -19094,7 +19185,7 @@ mod tests {
                     TierConfigMgr::update_candidate_with_config_lock(
                         &update_manager,
                         update_store,
-                        TierCandidateMutation::Add(Box::new(build_rustfs_tier("COLD-A")), true),
+                        TierCandidateMutation::Add(Box::new(build_rustfs_tier(cold_tier)), true),
                     ),
                 )
                 .await
@@ -19121,6 +19212,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn backend_validation_rejects_a_changed_persisted_etag_before_prepare() {
+        let cold_tier = "COLD-BACKEND-VALIDATION-ETAG";
         let manager = TierConfigMgr::new();
         let store = Arc::new(CasConfigStore::default());
         empty_mgr()
@@ -19128,7 +19220,7 @@ mod tests {
             .await
             .expect("stale backend-validation fixture should persist");
         let peer_calls = Arc::new(Mutex::new(Vec::new()));
-        let (barrier, _barrier_guard) = install_tier_driver_build_barrier("COLD-A");
+        let (barrier, _barrier_guard) = install_tier_driver_build_barrier(cold_tier);
         let update_manager = manager.clone();
         let update_store = store.clone();
         let update_peer_calls = peer_calls.clone();
@@ -19145,7 +19237,7 @@ mod tests {
                         TierConfigMgr::update_candidate_with_config_lock(
                             &update_manager,
                             update_store,
-                            TierCandidateMutation::Add(Box::new(build_rustfs_tier("COLD-A")), true),
+                            TierCandidateMutation::Add(Box::new(build_rustfs_tier(cold_tier)), true),
                         ),
                     ),
                 )
@@ -19188,7 +19280,7 @@ mod tests {
             .expect("winning config should reload")
             .0;
         assert!(current.tiers.contains_key("COLD-B"));
-        assert!(!current.tiers.contains_key("COLD-A"));
+        assert!(!current.tiers.contains_key(cold_tier));
         assert!(lock_unpoisoned(&peer_calls).is_empty(), "stale validation must not send peer Prepare");
         assert!(
             TierConfigMgr::load_coordinator_mutation_intents(store.clone())
@@ -20235,7 +20327,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replayed_committed_mutation_does_not_refence_converged_manager() {
+    async fn replayed_committed_mutation_does_not_re_fence_converged_manager() {
         let store = Arc::new(CasConfigStore::default());
         let empty = empty_mgr();
         empty
@@ -20339,6 +20431,422 @@ mod tests {
         assert!(
             tokio::time::timeout(Duration::ZERO, notifier.notified()).await.is_err(),
             "replayed commit after coordinator publish must not re-notify refresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn multinode_add_edit_verify_restore_remove_converges_without_tombstone_wedge() {
+        use crate::services::tier::tier_mutation_intent::{
+            load_tier_mutation_intent_record, save_tier_mutation_intent_record_if_absent, tier_mutation_intent_record_object_name,
+        };
+
+        struct InProcessMultiNodeTierPeer {
+            label: &'static str,
+            store: Arc<CasConfigStore>,
+            manager: Arc<RwLock<TierConfigMgr>>,
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl TierMutationPeer for InProcessMultiNodeTierPeer {
+            fn peer_label(&self) -> String {
+                self.label.to_string()
+            }
+
+            async fn prepare_tier_mutation(
+                &self,
+                mutation_id: uuid::Uuid,
+                canonical_payload: Bytes,
+            ) -> Result<PeerTierMutationState> {
+                lock_unpoisoned(&self.calls).push(format!("{}:prepare:{mutation_id}", self.label));
+                let _guard = acquire_tier_mutation_mutex(mutation_id).await;
+                let intent = TierMutationIntent::decode(mutation_id, canonical_payload.as_ref())
+                    .map_err(|err| Error::other(err.to_string()))?;
+                let stored = match load_tier_mutation_intent_record(self.store.clone(), mutation_id).await {
+                    Ok(existing) => existing,
+                    Err(Error::ConfigNotFound) => {
+                        match save_tier_mutation_intent_record_if_absent(self.store.clone(), &intent).await {
+                            Ok(()) => intent,
+                            Err(Error::PreconditionFailed) => {
+                                load_tier_mutation_intent_record(self.store.clone(), mutation_id).await?
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
+                match stored.state {
+                    TierMutationIntentState::Prepared => {
+                        TierConfigMgr::apply_prepared_mutation_intent_block(&self.manager, &stored)
+                            .await
+                            .map_err(|err| Error::other(err.to_string()))?;
+                        TierConfigMgr::wait_for_blocked_tier_operation_leases(&self.manager, &stored)
+                            .await
+                            .map_err(|err| Error::other(err.to_string()))?;
+                        Ok(PeerTierMutationState::Prepared)
+                    }
+                    TierMutationIntentState::Committed => {
+                        TierConfigMgr::apply_committed_mutation_intent_block(&self.manager, &stored)
+                            .await
+                            .map_err(|err| Error::other(err.to_string()))?;
+                        Ok(PeerTierMutationState::Committed)
+                    }
+                    TierMutationIntentState::Aborted => {
+                        TierConfigMgr::clear_prepared_mutation_intent_block(&self.manager, mutation_id)
+                            .await
+                            .map_err(|err| Error::other(err.to_string()))?;
+                        Ok(PeerTierMutationState::Aborted)
+                    }
+                }
+            }
+
+            async fn commit_tier_mutation(
+                &self,
+                mutation_id: uuid::Uuid,
+                canonical_payload: Bytes,
+            ) -> Result<PeerTierMutationState> {
+                let etag = std::str::from_utf8(canonical_payload.as_ref())
+                    .expect("commit etag should be utf8")
+                    .to_string();
+                lock_unpoisoned(&self.calls).push(format!("{}:commit:{mutation_id}:{etag}", self.label));
+                let _guard = acquire_tier_mutation_mutex(mutation_id).await;
+                let (intent, _applied) = advance_tier_mutation_intent_record_idempotent(
+                    self.store.clone(),
+                    mutation_id,
+                    TierMutationIntentState::Committed,
+                    Some(etag),
+                )
+                .await?;
+                if intent.state == TierMutationIntentState::Committed {
+                    TierConfigMgr::apply_committed_mutation_intent_block(&self.manager, &intent)
+                        .await
+                        .map_err(|err| Error::other(err.to_string()))?;
+                }
+                Ok(match intent.state {
+                    TierMutationIntentState::Prepared => PeerTierMutationState::Prepared,
+                    TierMutationIntentState::Committed => PeerTierMutationState::Committed,
+                    TierMutationIntentState::Aborted => PeerTierMutationState::Aborted,
+                })
+            }
+
+            async fn abort_tier_mutation(
+                &self,
+                mutation_id: uuid::Uuid,
+                _canonical_prepare_payload: Bytes,
+            ) -> Result<PeerTierMutationState> {
+                lock_unpoisoned(&self.calls).push(format!("{}:abort:{mutation_id}", self.label));
+                let _guard = acquire_tier_mutation_mutex(mutation_id).await;
+                let (intent, _) = advance_tier_mutation_intent_record_idempotent(
+                    self.store.clone(),
+                    mutation_id,
+                    TierMutationIntentState::Aborted,
+                    None,
+                )
+                .await?;
+                if intent.state == TierMutationIntentState::Aborted {
+                    TierConfigMgr::clear_prepared_mutation_intent_block(&self.manager, mutation_id)
+                        .await
+                        .map_err(|err| Error::other(err.to_string()))?;
+                }
+                Ok(PeerTierMutationState::Aborted)
+            }
+        }
+
+        // Content-derived ETags match production ECStore so Step 4's credential restore
+        // also exercises real A->B->A ETag reuse (`E1 -> E2 -> E1`).
+        let store = Arc::new(CasConfigStore::with_content_derived_etags());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let node5 = TierConfigMgr::new();
+        let node6 = TierConfigMgr::new();
+        let node7 = TierConfigMgr::new();
+        let initial_warm = build_rustfs_tier("WARM");
+        let original_creds = {
+            let rustfs = initial_warm.rustfs.as_ref().expect("rustfs warm fixture");
+            TierCreds {
+                access_key: rustfs.access_key.clone(),
+                secret_key: rustfs.secret_key.clone(),
+                ..Default::default()
+            }
+        };
+
+        let peer_for = |label: &'static str, mgr: &Arc<RwLock<TierConfigMgr>>| -> Arc<dyn TierMutationPeer> {
+            Arc::new(InProcessMultiNodeTierPeer {
+                label,
+                store: store.clone(),
+                manager: mgr.clone(),
+                calls: calls.clone(),
+            })
+        };
+        let peers_for_n5 = vec![peer_for("n6", &node6), peer_for("n7", &node7)];
+        let peers_for_n6 = vec![peer_for("n5", &node5), peer_for("n7", &node7)];
+        let peers_for_n7 = vec![peer_for("n5", &node5), peer_for("n6", &node6)];
+
+        let assert_no_blocks = |label: &str, mgr: &Arc<RwLock<TierConfigMgr>>| {
+            let mgr = mgr.clone();
+            let label = label.to_string();
+            async move {
+                let guard = mgr.read().await;
+                if let Some(runtime) = registered_tier_driver_runtime(&guard) {
+                    let runtime_guard = lock_unpoisoned(&runtime);
+                    assert!(
+                        runtime_guard.prepared_mutation_blocks.is_empty(),
+                        "{label} must have 0 prepared blocks, got {:?}",
+                        runtime_guard.prepared_mutation_blocks
+                    );
+                    assert!(
+                        runtime_guard.committed_mutation_blocks.is_empty(),
+                        "{label} must have 0 committed blocks, got {:?}",
+                        runtime_guard.committed_mutation_blocks
+                    );
+                }
+            }
+        };
+
+        // Step 1 (TIER-101): add WARM on coordinator n5 with peers n6 & n7.
+        let add_warm = TierCandidateMutation::add(initial_warm, false).expect("add WARM mutation");
+        TIER_DRIVER_TEST_FACTORY
+            .scope(
+                healthy_driver_factory(),
+                TIER_MUTATION_TEST_PEERS.scope(
+                    peers_for_n5.clone(),
+                    TierConfigMgr::update_candidate_with_config_lock(&node5, store.clone(), add_warm),
+                ),
+            )
+            .await
+            .expect("TIER-101 add WARM must succeed across coordinator + peers");
+        assert!(
+            TierConfigMgr::load_coordinator_mutation_intents(store.clone())
+                .await
+                .expect("scan coordinator intents")
+                .is_empty(),
+            "add WARM must leave 0 coordinator intent records"
+        );
+        TIER_MUTATION_TEST_PEERS
+            .scope(peers_for_n6.clone(), TierConfigMgr::reload_handle_with(&node6, store.clone()))
+            .await
+            .expect("n6 reload after add WARM");
+        TIER_MUTATION_TEST_PEERS
+            .scope(peers_for_n7.clone(), TierConfigMgr::reload_handle_with(&node7, store.clone()))
+            .await
+            .expect("n7 reload after add WARM");
+        for (label, mgr) in [("n5", &node5), ("n6", &node6), ("n7", &node7)] {
+            assert!(mgr.read().await.tiers.contains_key("WARM"), "{label} must see WARM");
+            assert_no_blocks(label, mgr).await;
+            let lease = TIER_DRIVER_TEST_FACTORY
+                .scope(healthy_driver_factory(), TierConfigMgr::acquire_operation_lease(mgr, "WARM"))
+                .await
+                .unwrap_or_else(|err| panic!("{label} lease after add WARM failed: {err}"));
+            drop(lease);
+        }
+
+        let add_peer_intents = TierConfigMgr::load_tier_mutation_intents(store.clone())
+            .await
+            .expect("peer intents after add WARM");
+        assert_eq!(
+            add_peer_intents.len(),
+            1,
+            "unexpired peer tombstone for M1 retained for replay protection"
+        );
+        let add_intent = add_peer_intents[0].clone();
+
+        // Step 2 (TIER-103): edit WARM credentials on coordinator n5.
+        let edit_rotate = TierCandidateMutation::Edit(
+            "WARM".to_string(),
+            TierCreds {
+                access_key: "rotated-ak".to_string(),
+                secret_key: "rotated-sk".to_string(),
+                ..Default::default()
+            },
+        );
+        TIER_DRIVER_TEST_FACTORY
+            .scope(
+                healthy_driver_factory(),
+                TIER_MUTATION_TEST_PEERS.scope(
+                    peers_for_n5.clone(),
+                    TierConfigMgr::update_candidate_with_config_lock(&node5, store.clone(), edit_rotate),
+                ),
+            )
+            .await
+            .expect("TIER-103 edit WARM must succeed across coordinator + peers");
+        assert!(
+            TierConfigMgr::load_coordinator_mutation_intents(store.clone())
+                .await
+                .expect("scan coordinator intents")
+                .is_empty(),
+            "edit WARM must leave 0 coordinator intent records"
+        );
+        // Simulate peer mutation_refresh + spawn_transition_tier_config_propagation reloads across all 3 nodes.
+        TIER_MUTATION_TEST_PEERS
+            .scope(peers_for_n6.clone(), TierConfigMgr::reload_handle_with(&node6, store.clone()))
+            .await
+            .expect("n6 reload after edit WARM");
+        TIER_MUTATION_TEST_PEERS
+            .scope(peers_for_n7.clone(), TierConfigMgr::reload_handle_with(&node7, store.clone()))
+            .await
+            .expect("n7 reload after edit WARM");
+
+        // Second reload on every already-converged node while BOTH M1 (add) and M2 (edit)
+        // unexpired peer tombstones are on disk must issue ZERO peer Commit replays and ZERO fences.
+        lock_unpoisoned(&calls).clear();
+        for (peers, mgr, label) in [
+            (peers_for_n5.clone(), &node5, "n5"),
+            (peers_for_n6.clone(), &node6, "n6"),
+            (peers_for_n7.clone(), &node7, "n7"),
+        ] {
+            TIER_MUTATION_TEST_PEERS
+                .scope(peers, TierConfigMgr::reload_handle_with(mgr, store.clone()))
+                .await
+                .unwrap_or_else(|err| panic!("{label} post-edit reload failed: {err}"));
+            assert_no_blocks(label, mgr).await;
+        }
+        assert!(
+            lock_unpoisoned(&calls).is_empty(),
+            "converged nodes with historical M1 + current M2 peer tombstones must not replay Commit RPCs: {:?}",
+            lock_unpoisoned(&calls)
+        );
+
+        // Step 3 (GET /tier/WARM verification + lifecycle transition lease check on n5, n6, n7).
+        for (label, mgr) in [("n5", &node5), ("n6", &node6), ("n7", &node7)] {
+            let lease = TIER_DRIVER_TEST_FACTORY
+                .scope(healthy_driver_factory(), TierConfigMgr::acquire_operation_lease(mgr, "WARM"))
+                .await
+                .unwrap_or_else(|err| panic!("{label} verify/transition lease after edit WARM must not be wedged: {err}"));
+            drop(lease);
+        }
+
+        // Verify a replayed historical M1 Commit RPC (e.g., from a restarting peer)
+        // does not re-fence or wake refresh on a node already converged to M2.
+        let n5_notifier = TierConfigMgr::mutation_refresh_notifier(&node5).await;
+        let _ = tokio::time::timeout(Duration::ZERO, n5_notifier.notified()).await;
+        let n5_rev_before = TierConfigMgr::mutation_blocks_revision(&node5).await;
+        TierConfigMgr::apply_committed_mutation_intent_block(&node5, &add_intent)
+            .await
+            .expect("replayed superseded M1 commit on converged n5 must succeed as no-op");
+        assert_no_blocks("n5 after replayed M1", &node5).await;
+        assert_eq!(TierConfigMgr::mutation_blocks_revision(&node5).await, n5_rev_before);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, n5_notifier.notified()).await.is_err(),
+            "replayed superseded M1 commit must not spuriously notify refresh"
+        );
+
+        // Also simulate a freshly restarted peer (empty in-memory settled set) running
+        // startup reload while both M1 and M2 unexpired tombstones exist on disk:
+        // its replay of M1/M2 must NOT re-fence n5 or n6, and it must converge cleanly.
+        let restarted_node7 = TierConfigMgr::new();
+        TIER_MUTATION_TEST_PEERS
+            .scope(peers_for_n7.clone(), TierConfigMgr::reload_handle_with(&restarted_node7, store.clone()))
+            .await
+            .expect("restarted peer startup reload must converge");
+        for (label, mgr) in [
+            ("n5 after n7 restart", &node5),
+            ("n6 after n7 restart", &node6),
+            ("restarted n7", &restarted_node7),
+        ] {
+            assert_no_blocks(label, mgr).await;
+        }
+
+        // Step 4 (TIER-103 restore credentials): edit WARM back to the exact original
+        // credentials, exercising real content-derived ETag reuse (E1 -> E2 -> E1).
+        let edit_restore = TierCandidateMutation::Edit("WARM".to_string(), original_creds);
+        TIER_DRIVER_TEST_FACTORY
+            .scope(
+                healthy_driver_factory(),
+                TIER_MUTATION_TEST_PEERS.scope(
+                    peers_for_n5.clone(),
+                    TierConfigMgr::update_candidate_with_config_lock(&node5, store.clone(), edit_restore),
+                ),
+            )
+            .await
+            .expect("restore edit_tier must not fail with 409 recovery-must-finish");
+        assert!(
+            TierConfigMgr::load_coordinator_mutation_intents(store.clone())
+                .await
+                .expect("scan coordinator intents")
+                .is_empty(),
+            "restore edit WARM must leave 0 coordinator intent records"
+        );
+        TIER_MUTATION_TEST_PEERS
+            .scope(peers_for_n6.clone(), TierConfigMgr::reload_handle_with(&node6, store.clone()))
+            .await
+            .expect("n6 reload after restore edit");
+        TIER_MUTATION_TEST_PEERS
+            .scope(peers_for_n7.clone(), TierConfigMgr::reload_handle_with(&node7, store.clone()))
+            .await
+            .expect("n7 reload after restore edit");
+        for (label, mgr) in [("n5", &node5), ("n6", &node6), ("n7", &node7)] {
+            assert_no_blocks(label, mgr).await;
+            let lease = TIER_DRIVER_TEST_FACTORY
+                .scope(healthy_driver_factory(), TierConfigMgr::acquire_operation_lease(mgr, "WARM"))
+                .await
+                .unwrap_or_else(|err| panic!("{label} lease after restore edit failed: {err}"));
+            drop(lease);
+        }
+
+        // Step 5 (TIER-104): remove WARM on coordinator n5.
+        let remove_warm = TierCandidateMutation::Remove("WARM".to_string(), false);
+        TIER_DRIVER_TEST_FACTORY
+            .scope(
+                healthy_driver_factory(),
+                TIER_MUTATION_TEST_PEERS.scope(
+                    peers_for_n5.clone(),
+                    TierConfigMgr::update_candidate_with_config_lock(&node5, store.clone(), remove_warm),
+                ),
+            )
+            .await
+            .expect("remove_tier WARM must not fail with 409");
+        assert!(
+            TierConfigMgr::load_coordinator_mutation_intents(store.clone())
+                .await
+                .expect("scan coordinator intents")
+                .is_empty(),
+            "remove WARM must leave 0 coordinator intent records"
+        );
+        TIER_MUTATION_TEST_PEERS
+            .scope(peers_for_n6.clone(), TierConfigMgr::reload_handle_with(&node6, store.clone()))
+            .await
+            .expect("n6 reload after remove WARM");
+        TIER_MUTATION_TEST_PEERS
+            .scope(peers_for_n7.clone(), TierConfigMgr::reload_handle_with(&node7, store.clone()))
+            .await
+            .expect("n7 reload after remove WARM");
+        for (label, mgr) in [("n5", &node5), ("n6", &node6), ("n7", &node7)] {
+            assert!(!mgr.read().await.tiers.contains_key("WARM"), "{label} must remove WARM");
+            assert_no_blocks(label, mgr).await;
+        }
+
+        // Step 6: Once retention elapses on the retained peer tombstones, reload GCs all of them to 0.
+        let retained_peer_intents = TierConfigMgr::load_tier_mutation_intents(store.clone())
+            .await
+            .expect("scan peer tombstones");
+        assert_eq!(
+            retained_peer_intents.len(),
+            4,
+            "add + edit + restore + remove tombstones retained until TTL"
+        );
+        for mut intent in retained_peer_intents {
+            intent.expires_at_unix_nanos = 1;
+            let object = tier_mutation_intent_record_object_name(intent.mutation_id).expect("peer intent path");
+            store
+                .insert_config_object(object, intent.encode().expect("encode expired tombstone"))
+                .await;
+        }
+        TIER_MUTATION_TEST_PEERS
+            .scope(peers_for_n5, TierConfigMgr::reload_handle_with(&node5, store.clone()))
+            .await
+            .expect("reload must GC all expired peer tombstones");
+        assert!(
+            TierConfigMgr::load_coordinator_mutation_intents(store.clone())
+                .await
+                .expect("final coordinator intent scan")
+                .is_empty(),
+            "0 coordinator intent records must remain"
+        );
+        assert!(
+            TierConfigMgr::load_tier_mutation_intents(store)
+                .await
+                .expect("final peer intent scan")
+                .is_empty(),
+            "0 expired peer intent records must remain after GC"
         );
     }
 }

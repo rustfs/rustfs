@@ -19,12 +19,7 @@ use rustfs_scanner_metrics::scan_observation::{ScannerBucketReuseKind, ScannerSc
 mod walker_slots;
 use walker_slots::AvailableWalkers;
 
-pub(super) async fn pace_scanner_cache_save_for_foreground<F, T>(ctx: &CancellationToken, save_fut: F) -> T
-where
-    F: std::future::Future<Output = T>,
-{
-    crate::workload_admission::pace_scanner_cache_save_for_foreground(ctx, save_fut).await
-}
+pub(super) use crate::workload_admission::pace_scanner_cache_save_for_foreground;
 
 pub(super) async fn collect_completed_bucket_results(
     ctx: CancellationToken,
@@ -2197,7 +2192,7 @@ impl ScannerIOCache for SetDisks {
                         {
                             false
                         } else {
-                            let save_fut = pace_scanner_cache_save_for_foreground(
+                            let save_fut = Box::pin(pace_scanner_cache_save_for_foreground(
                                 &owner_ctx_clone,
                                 cache.save_with_revisions_for_epoch(
                                     store_clone_clone.clone(),
@@ -2206,7 +2201,7 @@ impl ScannerIOCache for SetDisks {
                                     expected_publication_epoch_clone,
                                     CancellationToken::new(),
                                 ),
-                            );
+                            ));
                             let save_result = if shutdown_checkpoint_save {
                                 match tokio::time::timeout_at(bucket_budget.shutdown_deadline(), save_fut).await {
                                     Ok(result) => result,

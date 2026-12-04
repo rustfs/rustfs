@@ -322,7 +322,13 @@ pub(in crate::set_disk) enum SourceCleanupAuthority {
     Native {
         certificate: Box<MultipartAbortCertificate>,
         snapshots: Vec<Option<crate::disk::multipart_source::MultipartSourceSnapshot>>,
+        confirmed_missing_slots: Vec<bool>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::set_disk) struct DeleteMultipartSourceOutcome {
+    pub all_disks_clean: bool,
 }
 
 fn abort_slot(
@@ -930,6 +936,7 @@ pub(in crate::set_disk) async fn prepare_source_cleanup(
     let digest = certificate.digest()?;
     let mut present = 0;
     let mut missing_roots = 0;
+    let mut confirmed_missing_slots = vec![false; disks.len()];
     for (slot, inspected) in inspections.iter().enumerate() {
         let inspection = match inspected {
             Ok(inspection) => inspection,
@@ -942,6 +949,7 @@ pub(in crate::set_disk) async fn prepare_source_cleanup(
         }
         if inspection.root_missing && inspection.snapshot.is_none() {
             missing_roots += 1;
+            confirmed_missing_slots[slot] = true;
             continue;
         }
         let snapshot = inspection.snapshot.as_ref().ok_or(DiskError::ErasureWriteQuorum)?;
@@ -1012,6 +1020,7 @@ pub(in crate::set_disk) async fn prepare_source_cleanup(
     Ok(SourceCleanupAuthority::Native {
         certificate: Box::new(certificate),
         snapshots,
+        confirmed_missing_slots,
     })
 }
 
@@ -1020,13 +1029,14 @@ pub(in crate::set_disk) async fn delete_closed_source(
     path: &str,
     certificate: &MultipartAbortCertificate,
     snapshots: Vec<Option<crate::disk::multipart_source::MultipartSourceSnapshot>>,
+    confirmed_missing_slots: &[bool],
     authority: &ProofVerificationContext,
     quorum: usize,
-) -> Result<()> {
+) -> Result<DeleteMultipartSourceOutcome> {
     let q = certificate.round.lineage.geometry.write_quorum().max(quorum);
     let ids = disk_ids(disks).await;
     abort_certificate_cohort(certificate, &ids, authority)?;
-    if snapshots.len() != disks.len() {
+    if snapshots.len() != disks.len() || confirmed_missing_slots.len() != disks.len() {
         return Err(DiskError::FileCorrupt);
     }
     let digest = certificate.digest()?;
@@ -1052,6 +1062,7 @@ pub(in crate::set_disk) async fn delete_closed_source(
     .await;
     let mut count = 0;
     let mut failed = false;
+    let mut deleted_slots = vec![false; disks.len()];
     for (slot, result) in deleted.into_iter().enumerate() {
         match result {
             Ok(Some(proof)) => {
@@ -1063,6 +1074,7 @@ pub(in crate::set_disk) async fn delete_closed_source(
                 {
                     return Err(DiskError::FileCorrupt);
                 }
+                deleted_slots[slot] = true;
                 count += 1;
             }
             Ok(None) => {}
@@ -1070,11 +1082,14 @@ pub(in crate::set_disk) async fn delete_closed_source(
         }
     }
     if count >= q {
-        return Ok(());
+        let all_disks_clean =
+            !disks.is_empty() && (0..disks.len()).all(|slot| deleted_slots[slot] || confirmed_missing_slots[slot]);
+        return Ok(DeleteMultipartSourceOutcome { all_disks_clean });
     }
     if !failed || count > 0 {
         let after = cleanup_inspections(disks, path, None).await;
         let mut absent = 0;
+        let mut absent_slots = vec![false; disks.len()];
         for (slot, inspected) in after.iter().enumerate() {
             match inspected {
                 Ok(inspection) => {
@@ -1083,6 +1098,7 @@ pub(in crate::set_disk) async fn delete_closed_source(
                     }
                     if inspection.root_missing && inspection.snapshot.is_none() {
                         absent += 1;
+                        absent_slots[slot] = true;
                     }
                 }
                 Err(DiskError::FileCorrupt) => return Err(DiskError::FileCorrupt),
@@ -1090,7 +1106,8 @@ pub(in crate::set_disk) async fn delete_closed_source(
             }
         }
         if absent >= q && (!failed || count > 0) {
-            return Ok(());
+            let all_disks_clean = !disks.is_empty() && (0..disks.len()).all(|slot| deleted_slots[slot] || absent_slots[slot]);
+            return Ok(DeleteMultipartSourceOutcome { all_disks_clean });
         }
     }
     Err(DiskError::ErasureWriteQuorum)

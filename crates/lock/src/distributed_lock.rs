@@ -79,6 +79,10 @@ const CANONICAL_BATCH_LARGE_KEY_THRESHOLD: usize = 128;
 const CANONICAL_BATCH_LARGE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(1);
 const HEARTBEAT_JITTER_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const HEARTBEAT_JITTER_MIN_LEAD: Duration = Duration::from_millis(50);
+const HEARTBEAT_REPLENISH_INITIAL_INTERVAL: Duration = Duration::from_millis(500);
+const HEARTBEAT_REPLENISH_MAX_BACKOFF: Duration = Duration::from_secs(2);
+const HEARTBEAT_REPLENISH_MAX_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const HEARTBEAT_REPLENISH_MAX_ACQUIRE_WAIT: Duration = Duration::from_millis(50);
 const REMOTE_LOCK_RPC_FAILED_PREFIX: &str = "remote lock rpc failed:";
 const REMOTE_LOCK_RPC_TIMED_OUT_PREFIX: &str = "remote lock rpc timed out:";
 const UNRECOVERABLE_QUORUM_FAILURE_PREFIX: &str = "unrecoverable quorum failure";
@@ -620,7 +624,10 @@ struct LockHeartbeatConfig {
     interval: Option<Duration>,
     refresh_quorum: usize,
     owner: String,
+    owner_incarnation: Option<uuid::Uuid>,
     resource: ObjectKey,
+    lock_type: LockType,
+    all_clients: Arc<[Arc<dyn LockClient>]>,
     batch_slot: Option<(usize, usize)>,
 }
 
@@ -631,14 +638,100 @@ struct LockRefreshStats {
     refresh_errors: usize,
 }
 
+#[derive(Debug)]
+struct SharedGuardEntries {
+    entries: Vec<HeldLockEntry>,
+    absent: Vec<bool>,
+    release_claimed: bool,
+}
+
+impl SharedGuardEntries {
+    fn new(entries: Vec<HeldLockEntry>) -> Self {
+        let absent = vec![false; entries.len()];
+        Self {
+            entries,
+            absent,
+            release_claimed: false,
+        }
+    }
+}
+
+struct ReplenishAcquireResult {
+    voter_idx: usize,
+    existing_entry_idx: Option<usize>,
+    requested_lock_id: LockId,
+    started: Instant,
+    result: Result<LockResponse>,
+}
+
+/// Own in-flight replenishment RPCs so cancellation, timeout, or quorum loss never
+/// leaks a late grant on a recovered voter.
+struct ReplenishRound {
+    pending: JoinSet<ReplenishAcquireResult>,
+    clients: Arc<[Arc<dyn LockClient>]>,
+}
+
+impl Drop for ReplenishRound {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            DistributedLock::spawn_pending_replenish_cleanup(
+                std::mem::take(&mut self.pending),
+                Arc::clone(&self.clients),
+                "distributed_lock_replenish_pending_cleanup",
+            );
+        }
+    }
+}
+
+enum HeartbeatEvent {
+    Cancelled,
+    QuorumExpired,
+    RefreshTick,
+    ReplenishTick,
+}
+
+enum ReplenishCycleOutcome {
+    Continue { any_progress: bool },
+    Exit,
+}
+
 struct HeartbeatContext {
     config: LockHeartbeatConfig,
     lock_lost: Arc<LockLostSignal>,
-    release_claimed: Arc<Mutex<bool>>,
+    shared_entries: Arc<Mutex<SharedGuardEntries>>,
+    cancelled: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     write_votes: Option<Arc<[WriteVote]>>,
 }
 
 impl HeartbeatContext {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn update_write_vote(&self, idx: usize, entry: &HeldLockEntry) {
+        if let Some(vote) = self.write_votes.as_deref().and_then(|votes| votes.get(idx))
+            && vote.lock_id == entry.lock_id
+        {
+            vote.lease.set_valid_until(entry.valid_until);
+        }
+    }
+
+    fn mark_write_vote_lost(&self, idx: usize, lock_id: &LockId) {
+        if let Some(vote) = self.write_votes.as_deref().and_then(|votes| votes.get(idx))
+            && &vote.lock_id == lock_id
+        {
+            vote.lease.mark_lost();
+        }
+    }
+
+    fn mark_entry_absent(&self, idx: usize) {
+        let mut state = self.shared_entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = state.absent.get_mut(idx) {
+            *slot = true;
+        }
+    }
+
     fn signal_refresh_quorum_lost(&self, entries: &[HeldLockEntry], absent: &[bool], stats: LockRefreshStats) {
         warn!(
             resource = %self.config.resource,
@@ -657,12 +750,17 @@ impl HeartbeatContext {
             .filter(|(idx, _)| !absent.get(*idx).copied().unwrap_or(false))
             .map(|(_, entry)| entry.release_entry())
             .collect();
-        {
-            let mut claimed = self.release_claimed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !*claimed {
-                *claimed = true;
-                DistributedLock::spawn_release_cleanup(surviving, "distributed_lock_heartbeat_quorum_lost");
+        let should_release = {
+            let mut state = self.shared_entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.release_claimed {
+                state.release_claimed = true;
+                true
+            } else {
+                false
             }
+        };
+        if should_release {
+            DistributedLock::spawn_release_cleanup(surviving, "distributed_lock_heartbeat_quorum_lost");
         }
         if let Some(votes) = self.write_votes.as_deref() {
             for vote in votes {
@@ -693,14 +791,18 @@ pub struct DistributedLockGuard {
     /// The public-facing lock id. For multi-client scenarios this is typically
     /// an aggregate id; for single-client it is the only id.
     lock_id: LockId,
-    /// All underlying leases that should be refreshed and released with the guard.
+    /// Initial underlying leases acquired when the guard was created.
     entries: Vec<HeldLockEntry>,
+    /// Shared live leases (initial + dynamically replenished voters) and release claim.
+    /// Synchronized via `std::sync::Mutex` so `Drop`/`release()` synchronously snapshots
+    /// and unlocks every held voter without racing the heartbeat task.
+    shared_entries: Arc<Mutex<SharedGuardEntries>>,
     lock_type: LockType,
     /// If true, Drop will not try to release (used if user manually released).
     disarmed: bool,
-    /// Shared claim ensuring either heartbeat quorum-loss cleanup or `release()` spawns
-    /// release cleanup once, keeping `Drop::release()` idempotent and avoiding redundant RPCs.
-    release_claimed: Arc<Mutex<bool>>,
+    /// Cooperative cancellation flag/signal observed by the background heartbeat task.
+    cancelled: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     /// Background lease task for renewable leases.
     refresh_task: Option<JoinHandle<()>>,
     /// Lock-loss signal, shared with the heartbeat task.
@@ -765,14 +867,18 @@ impl DistributedLockGuard {
                 })
                 .collect()
         });
-        let release_claimed = Arc::new(Mutex::new(false));
+        let shared_entries = Arc::new(Mutex::new(SharedGuardEntries::new(entries.clone())));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
         let refresh_task = heartbeat.interval.and_then(|_| {
             tokio::runtime::Handle::try_current().ok().map(|handle| {
                 let entries = entries.clone();
                 let ctx = HeartbeatContext {
                     config: heartbeat,
-                    lock_lost: lock_lost.clone(),
-                    release_claimed: release_claimed.clone(),
+                    lock_lost: Arc::clone(&lock_lost),
+                    shared_entries: Arc::clone(&shared_entries),
+                    cancelled: Arc::clone(&cancelled),
+                    cancel_notify: Arc::clone(&cancel_notify),
                     write_votes: write_votes.clone(),
                 };
                 handle.spawn(Self::run_heartbeat(entries, ctx))
@@ -787,9 +893,11 @@ impl DistributedLockGuard {
             }),
             lock_id,
             entries,
+            shared_entries,
             lock_type,
             disarmed: false,
-            release_claimed,
+            cancelled,
+            cancel_notify,
             refresh_task,
             lock_lost,
             cache_fence_proof,
@@ -807,7 +915,340 @@ impl DistributedLockGuard {
         deadlines.get(deadlines.len() - refresh_quorum).copied()
     }
 
-    /// Refresh every tracked lease while a quorum is still known to be valid.
+    /// Conservative quorum deadline considering only non-absent entries whose local deadline
+    /// is strictly in the future (`> now`). Returns `None` once live valid voters drop below
+    /// `refresh_quorum`.
+    fn live_quorum_valid_until(
+        entries: &[HeldLockEntry],
+        absent: &[bool],
+        refresh_quorum: usize,
+        now: Instant,
+    ) -> Option<Instant> {
+        if refresh_quorum == 0 {
+            return None;
+        }
+
+        let mut deadlines: Vec<Instant> = entries
+            .iter()
+            .enumerate()
+            .filter(|(idx, entry)| !absent.get(*idx).copied().unwrap_or(false) && entry.valid_until > now)
+            .map(|(_, entry)| entry.valid_until)
+            .collect();
+        if deadlines.len() < refresh_quorum {
+            return None;
+        }
+        deadlines.sort_unstable();
+        deadlines.get(deadlines.len() - refresh_quorum).copied()
+    }
+
+    /// Identify voters in `all_clients` that either have no tracked entry yet or whose
+    /// tracked entry was authoritatively reported `absent` (`Ok(false)` on refresh).
+    fn replenish_targets(
+        all_clients: &[Arc<dyn LockClient>],
+        entries: &[HeldLockEntry],
+        absent: &[bool],
+    ) -> Vec<(usize, Option<usize>)> {
+        let mut targets = Vec::new();
+        for (voter_idx, client) in all_clients.iter().enumerate() {
+            if all_clients[..voter_idx].iter().any(|prev| Arc::ptr_eq(prev, client)) {
+                continue;
+            }
+            let mut existing_absent = None;
+            let mut has_tracked_live = false;
+            for (entry_idx, entry) in entries.iter().enumerate() {
+                if Arc::ptr_eq(&entry.client, client) {
+                    if absent.get(entry_idx).copied().unwrap_or(false) {
+                        existing_absent = Some(entry_idx);
+                    } else {
+                        has_tracked_live = true;
+                        break;
+                    }
+                }
+            }
+            if !has_tracked_live {
+                targets.push((voter_idx, existing_absent));
+            }
+        }
+        targets
+    }
+
+    fn needs_degraded_maintenance(
+        all_clients: &[Arc<dyn LockClient>],
+        entries: &[HeldLockEntry],
+        absent: &[bool],
+        refresh_failed: &[bool],
+        now: Instant,
+    ) -> bool {
+        let has_probe_entry = entries.iter().enumerate().any(|(idx, entry)| {
+            !absent.get(idx).copied().unwrap_or(false)
+                && (refresh_failed.get(idx).copied().unwrap_or(false) || entry.valid_until <= now)
+        });
+        has_probe_entry || !Self::replenish_targets(all_clients, entries, absent).is_empty()
+    }
+
+    /// Probe voters whose last refresh errored and replenish missing/absent voters while
+    /// strictly maintaining a live refresh quorum.
+    ///
+    /// SAFETY INVARIANT (zero split-brain): never acquires a missing/absent voter unless
+    /// `live_quorum_valid_until` strictly exceeds `Instant::now()` both before dispatch and
+    /// at commit time. Any grant received after cancellation or quorum loss is immediately
+    /// released.
+    async fn run_replenish_cycle(
+        entries: &mut Vec<HeldLockEntry>,
+        absent: &mut Vec<bool>,
+        refresh_failed: &mut Vec<bool>,
+        ctx: &HeartbeatContext,
+    ) -> ReplenishCycleOutcome {
+        if ctx.is_cancelled() {
+            return ReplenishCycleOutcome::Exit;
+        }
+        let step_started = Instant::now();
+        let Some(mut valid_until) = Self::live_quorum_valid_until(entries, absent, ctx.config.refresh_quorum, step_started)
+        else {
+            ctx.signal_refresh_quorum_lost(entries, absent, LockRefreshStats::default());
+            return ReplenishCycleOutcome::Exit;
+        };
+        ctx.lock_lost.set_valid_until(valid_until);
+
+        let rpc_timeout = (ctx.config.ttl / 4).clamp(Duration::from_millis(1), HEARTBEAT_REPLENISH_MAX_RPC_TIMEOUT);
+        let mut any_progress = false;
+
+        // Phase A: Probe entries whose previous refresh returned an RPC error (or expired
+        // without an authoritative `Ok(false)` yet) using `refresh` only. If the voter
+        // restarted and returns `Ok(false)`, it becomes `absent` and is replenished below.
+        let mut probe_pending = FuturesUnordered::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if !absent[idx] && (refresh_failed[idx] || entry.valid_until <= step_started) {
+                let refresh_started = Instant::now();
+                let lock_id = entry.lock_id.clone();
+                let client = Arc::clone(&entry.client);
+                probe_pending.push(async move { (idx, refresh_started, client.refresh(&lock_id).await) });
+            }
+        }
+        if !probe_pending.is_empty() {
+            let probe_deadline = step_started.checked_add(rpc_timeout).unwrap_or(valid_until).min(valid_until);
+            let cancelled = ctx.cancel_notify.notified();
+            tokio::pin!(cancelled);
+            cancelled.as_mut().enable();
+            while !probe_pending.is_empty() {
+                if ctx.is_cancelled() {
+                    return ReplenishCycleOutcome::Exit;
+                }
+                let Some(current_valid_until) =
+                    Self::live_quorum_valid_until(entries, absent, ctx.config.refresh_quorum, Instant::now())
+                else {
+                    ctx.signal_refresh_quorum_lost(entries, absent, LockRefreshStats::default());
+                    return ReplenishCycleOutcome::Exit;
+                };
+                valid_until = current_valid_until;
+                ctx.lock_lost.set_valid_until(valid_until);
+
+                let next = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return ReplenishCycleOutcome::Exit,
+                    _ = tokio::time::sleep_until(valid_until) => {
+                        ctx.signal_refresh_quorum_lost(entries, absent, LockRefreshStats::default());
+                        return ReplenishCycleOutcome::Exit;
+                    }
+                    _ = tokio::time::sleep_until(probe_deadline) => break,
+                    next = probe_pending.next() => next,
+                };
+                let Some((idx, refresh_started, result)) = next else {
+                    break;
+                };
+                match result {
+                    Ok(true) => {
+                        refresh_failed[idx] = false;
+                        entries[idx].valid_until = refresh_started.checked_add(ctx.config.ttl).unwrap_or(refresh_started);
+                        ctx.update_write_vote(idx, &entries[idx]);
+                        any_progress = true;
+                    }
+                    Ok(false) => {
+                        absent[idx] = true;
+                        refresh_failed[idx] = false;
+                        entries[idx].valid_until = Instant::now();
+                        ctx.mark_entry_absent(idx);
+                        ctx.mark_write_vote_lost(idx, &entries[idx].lock_id);
+                        any_progress = true;
+                    }
+                    Err(_) => {
+                        refresh_failed[idx] = true;
+                    }
+                }
+            }
+        }
+
+        // Re-verify strict refresh quorum before issuing any replenishment `acquire_lock` RPCs.
+        if ctx.is_cancelled() {
+            return ReplenishCycleOutcome::Exit;
+        }
+        let after_probe = Instant::now();
+        let Some(valid_until) = Self::live_quorum_valid_until(entries, absent, ctx.config.refresh_quorum, after_probe) else {
+            ctx.signal_refresh_quorum_lost(entries, absent, LockRefreshStats::default());
+            return ReplenishCycleOutcome::Exit;
+        };
+        ctx.lock_lost.set_valid_until(valid_until);
+
+        // Phase B: Issue short-timeout non-blocking `acquire_lock` RPCs in parallel to missing
+        // or confirmed-`absent` voters while strictly holding a valid refresh quorum.
+        let targets = Self::replenish_targets(&ctx.config.all_clients, entries, absent);
+        if targets.is_empty() {
+            return ReplenishCycleOutcome::Continue { any_progress };
+        }
+
+        let acquire_wait = (ctx.config.ttl / 4).clamp(Duration::from_millis(1), HEARTBEAT_REPLENISH_MAX_ACQUIRE_WAIT);
+        let replenish_deadline = after_probe.checked_add(rpc_timeout).unwrap_or(valid_until).min(valid_until);
+        let mut round = ReplenishRound {
+            pending: JoinSet::new(),
+            clients: Arc::clone(&ctx.config.all_clients),
+        };
+        for (voter_idx, existing_entry_idx) in targets {
+            let client = Arc::clone(&ctx.config.all_clients[voter_idx]);
+            let mut req = LockRequest::new(ctx.config.resource.clone(), ctx.config.lock_type, ctx.config.owner.clone())
+                .with_acquire_timeout(acquire_wait)
+                .with_ttl(ctx.config.ttl)
+                .with_suppress_contention_logs(true);
+            if let Some(incarnation) = ctx.config.owner_incarnation {
+                req = req.with_owner_incarnation(incarnation);
+            }
+            let requested_lock_id = req.lock_id.clone();
+            let started = Instant::now();
+            round.pending.spawn(async move {
+                let result = client.acquire_lock(&req).await;
+                ReplenishAcquireResult {
+                    voter_idx,
+                    existing_entry_idx,
+                    requested_lock_id,
+                    started,
+                    result,
+                }
+            });
+        }
+
+        let cancelled = ctx.cancel_notify.notified();
+        tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
+        while !round.pending.is_empty() {
+            if ctx.is_cancelled() {
+                drop(round);
+                return ReplenishCycleOutcome::Exit;
+            }
+            let Some(current_valid_until) =
+                Self::live_quorum_valid_until(entries, absent, ctx.config.refresh_quorum, Instant::now())
+            else {
+                drop(round);
+                ctx.signal_refresh_quorum_lost(entries, absent, LockRefreshStats::default());
+                return ReplenishCycleOutcome::Exit;
+            };
+            ctx.lock_lost.set_valid_until(current_valid_until);
+
+            let joined = tokio::select! {
+                biased;
+                _ = &mut cancelled => {
+                    drop(round);
+                    return ReplenishCycleOutcome::Exit;
+                }
+                _ = tokio::time::sleep_until(current_valid_until) => {
+                    drop(round);
+                    ctx.signal_refresh_quorum_lost(entries, absent, LockRefreshStats::default());
+                    return ReplenishCycleOutcome::Exit;
+                }
+                _ = tokio::time::sleep_until(replenish_deadline) => break,
+                joined = round.pending.join_next() => joined,
+            };
+            let Some(joined) = joined else {
+                break;
+            };
+            let Ok(res) = joined else {
+                continue;
+            };
+            let Ok(resp) = res.result else {
+                continue;
+            };
+            if !resp.success {
+                continue;
+            }
+
+            let grant_valid_until = res.started.checked_add(ctx.config.ttl).unwrap_or(res.started);
+            let lock_id = resp.lock_info.map(|info| info.id).unwrap_or(res.requested_lock_id);
+            let new_entry = HeldLockEntry {
+                lock_id,
+                client: Arc::clone(&ctx.config.all_clients[res.voter_idx]),
+                valid_until: grant_valid_until,
+                cache_fence_stamp: resp.cache_fence_stamp,
+            };
+            let now_commit = Instant::now();
+            let quorum_still_valid =
+                Self::live_quorum_valid_until(entries, absent, ctx.config.refresh_quorum, now_commit).is_some();
+            let rejected_entry = if !quorum_still_valid || grant_valid_until <= now_commit {
+                Some(new_entry)
+            } else {
+                let mut state = ctx.shared_entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.release_claimed || ctx.is_cancelled() {
+                    Some(new_entry)
+                } else {
+                    match res.existing_entry_idx {
+                        Some(idx) => {
+                            entries[idx] = new_entry.clone();
+                            absent[idx] = false;
+                            refresh_failed[idx] = false;
+                            state.entries[idx] = new_entry;
+                            state.absent[idx] = false;
+                        }
+                        None => {
+                            entries.push(new_entry.clone());
+                            absent.push(false);
+                            refresh_failed.push(false);
+                            state.entries.push(new_entry);
+                            state.absent.push(false);
+                        }
+                    }
+                    None
+                }
+            };
+            if let Some(rejected) = rejected_entry {
+                DistributedLock::spawn_release_cleanup(
+                    vec![(rejected.lock_id, rejected.client)],
+                    "distributed_lock_replenish_discarded",
+                );
+                if !quorum_still_valid {
+                    drop(round);
+                    ctx.signal_refresh_quorum_lost(entries, absent, LockRefreshStats::default());
+                    return ReplenishCycleOutcome::Exit;
+                }
+                if ctx.is_cancelled() {
+                    drop(round);
+                    return ReplenishCycleOutcome::Exit;
+                }
+            } else {
+                any_progress = true;
+                if let Some(updated_valid_until) =
+                    Self::live_quorum_valid_until(entries, absent, ctx.config.refresh_quorum, now_commit)
+                {
+                    ctx.lock_lost.set_valid_until(updated_valid_until);
+                }
+                let live_voters = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, entry)| !absent[*idx] && entry.valid_until > now_commit)
+                    .count();
+                debug!(
+                    resource = %ctx.config.resource,
+                    owner = %ctx.config.owner,
+                    voter_idx = res.voter_idx,
+                    live_voters,
+                    total_voters = ctx.config.all_clients.len(),
+                    "Replenished degraded distributed lock voter"
+                );
+            }
+        }
+        drop(round);
+        ReplenishCycleOutcome::Continue { any_progress }
+    }
+
+    /// Refresh every tracked lease while a quorum is still known to be valid, and
+    /// replenish degraded voters (missing or restarted) while strictly holding a valid
+    /// refresh quorum.
     ///
     /// A successful refresh extends only that entry's conservative local deadline. RPC errors
     /// retain the previous deadline, so transient jitter is tolerated but an unconfirmed lease
@@ -830,82 +1271,184 @@ impl DistributedLockGuard {
         );
         let mut ticker = tokio::time::interval_at(first_refresh, interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let base_replenish_interval = interval.min(HEARTBEAT_REPLENISH_INITIAL_INTERVAL);
+        let max_replenish_backoff = interval.min(HEARTBEAT_REPLENISH_MAX_BACKOFF);
         let mut absent = vec![false; entries.len()];
+        let mut refresh_failed = vec![false; entries.len()];
+        let mut replenish_backoff = base_replenish_interval;
+        let mut next_replenish: Option<Instant> =
+            if Self::needs_degraded_maintenance(&ctx.config.all_clients, &entries, &absent, &refresh_failed, now) {
+                now.checked_add(replenish_backoff)
+            } else {
+                None
+            };
 
         loop {
-            let Some(valid_until) = Self::quorum_valid_until(&entries, ctx.config.refresh_quorum) else {
+            let cancelled = ctx.cancel_notify.notified();
+            tokio::pin!(cancelled);
+            cancelled.as_mut().enable();
+            if ctx.is_cancelled() {
+                return;
+            }
+
+            let loop_now = Instant::now();
+            let Some(valid_until) = Self::live_quorum_valid_until(&entries, &absent, ctx.config.refresh_quorum, loop_now) else {
                 ctx.signal_refresh_quorum_lost(&entries, &absent, LockRefreshStats::default());
                 return;
             };
             ctx.lock_lost.set_valid_until(valid_until);
 
-            tokio::select! {
+            if !Self::needs_degraded_maintenance(&ctx.config.all_clients, &entries, &absent, &refresh_failed, loop_now) {
+                next_replenish = None;
+                replenish_backoff = base_replenish_interval;
+            } else if next_replenish.is_none() {
+                replenish_backoff = base_replenish_interval;
+                next_replenish = loop_now.checked_add(replenish_backoff);
+            }
+
+            let event = tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(valid_until) => {
+                _ = &mut cancelled => HeartbeatEvent::Cancelled,
+                _ = tokio::time::sleep_until(valid_until) => HeartbeatEvent::QuorumExpired,
+                _ = ticker.tick() => HeartbeatEvent::RefreshTick,
+                _ = async {
+                    if let Some(deadline) = next_replenish {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if next_replenish.is_some() => HeartbeatEvent::ReplenishTick,
+            };
+
+            match event {
+                HeartbeatEvent::Cancelled => return,
+                HeartbeatEvent::QuorumExpired => {
                     ctx.signal_refresh_quorum_lost(&entries, &absent, LockRefreshStats::default());
                     return;
                 }
-                _ = ticker.tick() => {}
-            }
-
-            let mut stats = LockRefreshStats::default();
-            let mut pending = FuturesUnordered::new();
-            for (idx, entry) in entries.iter().enumerate() {
-                if absent[idx] {
-                    continue;
-                }
-                let refresh_started = Instant::now();
-                let lock_id = entry.lock_id.clone();
-                let client = entry.client.clone();
-                pending.push(async move { (idx, refresh_started, client.refresh(&lock_id).await) });
-            }
-
-            while !pending.is_empty() {
-                let Some(valid_until) = Self::quorum_valid_until(&entries, ctx.config.refresh_quorum) else {
-                    ctx.signal_refresh_quorum_lost(&entries, &absent, stats);
-                    return;
-                };
-                ctx.lock_lost.set_valid_until(valid_until);
-
-                let next = tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(valid_until) => {
-                        ctx.signal_refresh_quorum_lost(&entries, &absent, stats);
-                        return;
-                    }
-                    next = pending.next() => next
-                };
-                let Some((idx, refresh_started, result)) = next else {
-                    break;
-                };
-
-                match result {
-                    Ok(true) => {
-                        stats.refreshed += 1;
-                        entries[idx].valid_until = refresh_started.checked_add(ctx.config.ttl).unwrap_or(refresh_started);
-                        if let Some(vote) = ctx.write_votes.as_deref().and_then(|votes| votes.get(idx)) {
-                            vote.lease.set_valid_until(entries[idx].valid_until);
+                HeartbeatEvent::ReplenishTick => {
+                    match Self::run_replenish_cycle(&mut entries, &mut absent, &mut refresh_failed, &ctx).await {
+                        ReplenishCycleOutcome::Exit => return,
+                        ReplenishCycleOutcome::Continue { any_progress } => {
+                            let after_replenish = Instant::now();
+                            let Some(valid_until) =
+                                Self::live_quorum_valid_until(&entries, &absent, ctx.config.refresh_quorum, after_replenish)
+                            else {
+                                ctx.signal_refresh_quorum_lost(&entries, &absent, LockRefreshStats::default());
+                                return;
+                            };
+                            ctx.lock_lost.set_valid_until(valid_until);
+                            if Self::needs_degraded_maintenance(
+                                &ctx.config.all_clients,
+                                &entries,
+                                &absent,
+                                &refresh_failed,
+                                after_replenish,
+                            ) {
+                                if any_progress {
+                                    replenish_backoff = base_replenish_interval;
+                                } else {
+                                    replenish_backoff = replenish_backoff.saturating_mul(2).min(max_replenish_backoff);
+                                }
+                                next_replenish = after_replenish.checked_add(replenish_backoff);
+                            } else {
+                                replenish_backoff = base_replenish_interval;
+                                next_replenish = None;
+                            }
                         }
                     }
-                    Ok(false) => {
-                        stats.not_found += 1;
-                        absent[idx] = true;
-                        entries[idx].valid_until = Instant::now();
-                        if let Some(vote) = ctx.write_votes.as_deref().and_then(|votes| votes.get(idx)) {
-                            vote.lease.mark_lost();
+                }
+                HeartbeatEvent::RefreshTick => {
+                    let mut stats = LockRefreshStats::default();
+                    let mut state_changed = false;
+                    let mut pending = FuturesUnordered::new();
+                    for (idx, entry) in entries.iter().enumerate() {
+                        if absent[idx] {
+                            continue;
+                        }
+                        let refresh_started = Instant::now();
+                        let lock_id = entry.lock_id.clone();
+                        let client = Arc::clone(&entry.client);
+                        pending.push(async move { (idx, refresh_started, client.refresh(&lock_id).await) });
+                    }
+
+                    while !pending.is_empty() {
+                        if ctx.is_cancelled() {
+                            return;
+                        }
+                        let Some(valid_until) =
+                            Self::live_quorum_valid_until(&entries, &absent, ctx.config.refresh_quorum, Instant::now())
+                        else {
+                            ctx.signal_refresh_quorum_lost(&entries, &absent, stats);
+                            return;
+                        };
+                        ctx.lock_lost.set_valid_until(valid_until);
+
+                        let next = tokio::select! {
+                            biased;
+                            _ = &mut cancelled => return,
+                            _ = tokio::time::sleep_until(valid_until) => {
+                                ctx.signal_refresh_quorum_lost(&entries, &absent, stats);
+                                return;
+                            }
+                            next = pending.next() => next
+                        };
+                        let Some((idx, refresh_started, result)) = next else {
+                            break;
+                        };
+
+                        match result {
+                            Ok(true) => {
+                                stats.refreshed += 1;
+                                if refresh_failed[idx] {
+                                    refresh_failed[idx] = false;
+                                    state_changed = true;
+                                }
+                                entries[idx].valid_until = refresh_started.checked_add(ctx.config.ttl).unwrap_or(refresh_started);
+                                ctx.update_write_vote(idx, &entries[idx]);
+                            }
+                            Ok(false) => {
+                                stats.not_found += 1;
+                                absent[idx] = true;
+                                refresh_failed[idx] = false;
+                                entries[idx].valid_until = Instant::now();
+                                ctx.mark_entry_absent(idx);
+                                ctx.mark_write_vote_lost(idx, &entries[idx].lock_id);
+                                state_changed = true;
+                            }
+                            Err(_) => {
+                                stats.refresh_errors += 1;
+                                if !refresh_failed[idx] {
+                                    refresh_failed[idx] = true;
+                                    state_changed = true;
+                                }
+                            }
                         }
                     }
-                    Err(_) => stats.refresh_errors += 1,
-                }
-            }
 
-            match Self::quorum_valid_until(&entries, ctx.config.refresh_quorum) {
-                Some(valid_until) if valid_until > Instant::now() => {
-                    ctx.lock_lost.set_valid_until(valid_until);
-                }
-                _ => {
-                    ctx.signal_refresh_quorum_lost(&entries, &absent, stats);
-                    return;
+                    let after_refresh = Instant::now();
+                    match Self::live_quorum_valid_until(&entries, &absent, ctx.config.refresh_quorum, after_refresh) {
+                        Some(valid_until) => {
+                            ctx.lock_lost.set_valid_until(valid_until);
+                            if state_changed {
+                                replenish_backoff = base_replenish_interval;
+                                if Self::needs_degraded_maintenance(
+                                    &ctx.config.all_clients,
+                                    &entries,
+                                    &absent,
+                                    &refresh_failed,
+                                    after_refresh,
+                                ) {
+                                    next_replenish = after_refresh.checked_add(replenish_backoff);
+                                } else {
+                                    next_replenish = None;
+                                }
+                            }
+                        }
+                        None => {
+                            ctx.signal_refresh_quorum_lost(&entries, &absent, stats);
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -953,10 +1496,12 @@ impl DistributedLockGuard {
 
     /// Abort the heartbeat task, if running. Idempotent.
     ///
-    /// Aborting may truncate an in-flight refresh, but refresh is idempotent and only extends
-    /// an existing lease (never creates one): a late refresh reaching a backend that already
-    /// dropped the entry returns `Ok(false)` with no side effect.
+    /// Aborting may truncate an in-flight refresh or replenishment round; refresh is
+    /// idempotent and only extends an existing lease, while `ReplenishRound::drop` hands
+    /// off any in-flight replenishment RPCs for background cleanup so no grant leaks.
     fn stop_heartbeat(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
         if let Some(task) = self.refresh_task.take() {
             task.abort();
         }
@@ -978,7 +1523,10 @@ impl DistributedLockGuard {
     pub fn disarm(&mut self) {
         // Stop renewing a lock the caller says it released elsewhere.
         self.stop_heartbeat();
-        *self.release_claimed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        self.shared_entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .release_claimed = true;
         if !self.disarmed {
             self.invalidate_write_votes();
             record_lock_held_release(self.lock_type);
@@ -996,8 +1544,8 @@ impl DistributedLockGuard {
     /// to prevent double-release on drop.
     /// Returns true if release was scheduled or the guard was already disarmed.
     pub fn release(&mut self) -> bool {
-        // Stop the heartbeat before releasing so no refresh races the unlock. Abort is safe even
-        // if disarmed (take() makes it idempotent / a no-op when never spawned).
+        // Stop the heartbeat before releasing so no refresh or replenishment races the unlock.
+        // Abort is safe even if disarmed (take() makes it idempotent / a no-op when never spawned).
         self.stop_heartbeat();
 
         if self.disarmed {
@@ -1005,14 +1553,22 @@ impl DistributedLockGuard {
             return true;
         }
 
-        let entries = self.entries.iter().map(HeldLockEntry::release_entry).collect();
-        {
-            let mut claimed = self.release_claimed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !*claimed {
-                *claimed = true;
-                DistributedLock::spawn_release_cleanup(entries, "distributed_lock_guard_release");
+        let entries = {
+            let mut state = self.shared_entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.release_claimed {
+                Vec::new()
+            } else {
+                state.release_claimed = true;
+                state
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !state.absent.get(*idx).copied().unwrap_or(false))
+                    .map(|(_, entry)| entry.release_entry())
+                    .collect()
             }
-        }
+        };
+        DistributedLock::spawn_release_cleanup(entries, "distributed_lock_guard_release");
         self.invalidate_write_votes();
 
         // Disarm to prevent double-release on drop
@@ -1211,7 +1767,10 @@ impl DistributedLock {
                     interval: derive_refresh_interval(grants.len(), request.ttl, request.refresh_interval),
                     refresh_quorum: required_quorum,
                     owner: request.owner.clone(),
+                    owner_incarnation: request.owner_incarnation,
                     resource: request.resource.clone(),
+                    lock_type: request.lock_type,
+                    all_clients: Arc::clone(&self.clients),
                     batch_slot: None,
                 };
                 Ok(Some(DistributedLockGuard::new_with_stats(
@@ -1306,6 +1865,9 @@ impl DistributedLock {
                 && !guard.disarmed
                 && guard.write_domain.is_none()
                 && guard
+                    .shared_entries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .entries
                     .iter()
                     .any(|entry| self.clients.iter().any(|client| Arc::ptr_eq(client, &entry.client)))
@@ -1383,9 +1945,11 @@ impl DistributedLock {
         Ok(DistributedLockGuard {
             lock_id: LockId::new_unique(&resource),
             entries: Vec::new(),
+            shared_entries: Arc::new(Mutex::new(SharedGuardEntries::new(Vec::new()))),
             lock_type: LockType::Exclusive,
             disarmed: false,
-            release_claimed: Arc::new(Mutex::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
             refresh_task: None,
             lock_lost,
             cache_fence_proof: None,
@@ -1727,7 +2291,10 @@ impl DistributedLock {
                             interval: derive_refresh_interval(entries.len(), ttl, None),
                             refresh_quorum: required_quorum,
                             owner: owner.to_owned(),
+                            owner_incarnation: None,
                             resource: resource.clone(),
+                            lock_type: LockType::Exclusive,
+                            all_clients: Arc::clone(&self.clients),
                             batch_slot: (resources.len() > 1).then_some((key, resources.len())),
                         };
                         results[key] = Some(Ok(DistributedLockGuard::new(
@@ -2464,6 +3031,46 @@ impl DistributedLock {
                             context,
                             failure = if error.is_cancelled() { "cancelled" } else { "panicked" },
                             "Pending grant release cleanup task failed"
+                        );
+                    }
+                }
+            },
+            context,
+        );
+    }
+
+    fn spawn_pending_replenish_cleanup(
+        mut pending: JoinSet<ReplenishAcquireResult>,
+        clients: Arc<[Arc<dyn LockClient>]>,
+        context: &'static str,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        Self::spawn_cleanup(
+            async move {
+                let mut releases = JoinSet::new();
+                while let Some(join_result) = pending.join_next().await {
+                    if let Ok(res) = join_result
+                        && let Ok(resp) = res.result
+                        && resp.success
+                    {
+                        let lock_id = resp.lock_info.map(|info| info.id).unwrap_or(res.requested_lock_id);
+                        if let Some(client) = clients.get(res.voter_idx) {
+                            releases.spawn(Self::release_entries(vec![(lock_id, Arc::clone(client))], context));
+                        }
+                    }
+                }
+                while let Some(result) = releases.join_next().await {
+                    if let Err(error) = result {
+                        warn!(
+                            event = EVENT_DISTRIBUTED_LOCK_CLEANUP,
+                            component = LOG_COMPONENT_LOCK,
+                            subsystem = LOG_SUBSYSTEM_NAMESPACE,
+                            state = "task_failed",
+                            context,
+                            failure = if error.is_cancelled() { "cancelled" } else { "panicked" },
+                            "Pending replenish grant release cleanup task failed"
                         );
                     }
                 }
@@ -6301,7 +6908,8 @@ mod tests {
 
         let lock = DistributedLock::new("test".to_string(), clients, 3);
         let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
-            .with_acquire_timeout(Duration::from_secs(2));
+            .with_acquire_timeout(Duration::from_secs(2))
+            .with_refresh_interval(Duration::ZERO);
 
         let guard = lock
             .acquire_guard(&request)
@@ -7245,5 +7853,284 @@ mod tests {
             total_window >= crate::fast_lock::DEFAULT_LOCK_TIMEOUT,
             "deferred unlock retry window must cover the 30s default lock TTL, got {total_window:?}"
         );
+    }
+
+    #[derive(Debug)]
+    struct RestartableLocalVoter {
+        online: AtomicBool,
+        backend: Mutex<Arc<LocalClient>>,
+        acquire_calls: AtomicUsize,
+        refresh_calls: AtomicUsize,
+        last_owner_incarnation: Mutex<Option<uuid::Uuid>>,
+    }
+
+    impl RestartableLocalVoter {
+        fn new(online: bool) -> Arc<Self> {
+            Arc::new(Self {
+                online: AtomicBool::new(online),
+                backend: Mutex::new(Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new())))),
+                acquire_calls: AtomicUsize::new(0),
+                refresh_calls: AtomicUsize::new(0),
+                last_owner_incarnation: Mutex::new(None),
+            })
+        }
+
+        fn backend(&self) -> Arc<LocalClient> {
+            Arc::clone(&self.backend.lock().expect("restartable voter backend lock"))
+        }
+
+        fn set_online(&self, online: bool) {
+            self.online.store(online, Ordering::SeqCst);
+        }
+
+        fn wipe_and_restart(&self) {
+            *self.backend.lock().expect("restartable voter backend lock") =
+                Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new())));
+        }
+
+        async fn active_lease_count(&self) -> usize {
+            self.backend().list_lock_leases().await.len()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LockClient for RestartableLocalVoter {
+        async fn acquire_lock(&self, request: &LockRequest) -> crate::Result<LockResponse> {
+            self.acquire_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.online.load(Ordering::SeqCst) {
+                return Ok(LockResponse::failure("Remote lock RPC failed: voter offline", Duration::ZERO));
+            }
+            *self.last_owner_incarnation.lock().expect("incarnation lock") = request.owner_incarnation;
+            self.backend().acquire_lock(request).await
+        }
+
+        async fn release(&self, lock_id: &LockId) -> crate::Result<bool> {
+            if !self.online.load(Ordering::SeqCst) {
+                return Err(LockError::internal("remote lock rpc failed: voter offline"));
+            }
+            self.backend().release(lock_id).await
+        }
+
+        async fn cleanup_grant(&self, lock_id: &LockId) -> crate::Result<LockCleanupOutcome> {
+            if !self.online.load(Ordering::SeqCst) {
+                return Err(LockError::internal("remote lock rpc failed: voter offline"));
+            }
+            self.backend().cleanup_grant(lock_id).await
+        }
+
+        async fn refresh(&self, lock_id: &LockId) -> crate::Result<bool> {
+            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.online.load(Ordering::SeqCst) {
+                return Err(LockError::internal("remote lock rpc failed: voter offline"));
+            }
+            self.backend().refresh(lock_id).await
+        }
+
+        async fn force_release(&self, lock_id: &LockId) -> crate::Result<bool> {
+            self.backend().force_release(lock_id).await
+        }
+
+        async fn check_status(&self, lock_id: &LockId) -> crate::Result<Option<LockInfo>> {
+            self.backend().check_status(lock_id).await
+        }
+
+        async fn get_stats(&self) -> crate::Result<LockStats> {
+            self.backend().get_stats().await
+        }
+
+        async fn close(&self) -> crate::Result<()> {
+            self.backend().close().await
+        }
+
+        async fn is_online(&self) -> bool {
+            self.online.load(Ordering::SeqCst)
+        }
+
+        async fn is_local(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn rolling_restart_replenishes_recovered_fourth_voter_and_survives_second_follower_restart() {
+        let voters = vec![
+            RestartableLocalVoter::new(false),
+            RestartableLocalVoter::new(true),
+            RestartableLocalVoter::new(true),
+            RestartableLocalVoter::new(true),
+        ];
+        let clients: Vec<Arc<dyn LockClient>> = voters.iter().map(|voter| Arc::clone(voter) as Arc<dyn LockClient>).collect();
+        let lock = DistributedLock::new("rolling-restart".to_string(), clients, 3);
+        let incarnation = uuid::Uuid::new_v4();
+        let request = LockRequest::new(ObjectKey::new("bucket", "leader.lock"), LockType::Exclusive, "node-leader")
+            .with_acquire_timeout(Duration::from_secs(2))
+            .with_ttl(Duration::from_secs(3))
+            .with_refresh_interval(Duration::from_millis(600))
+            .with_owner_incarnation(incarnation);
+
+        let mut guard = lock
+            .acquire_guard(&request)
+            .await
+            .expect("3/4 acquisition should not error")
+            .expect("3/4 quorum should be reached with voter 0 offline");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while voters[0].acquire_calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("initial acquire attempt on offline voter 0 must finish before recovery");
+        assert_eq!(voters[0].active_lease_count().await, 0);
+        for (idx, voter) in voters[1..].iter().enumerate() {
+            assert_eq!(voter.active_lease_count().await, 1, "initial voter {} should hold the lock", idx + 1);
+        }
+
+        // Bring voter 0 back online and verify degraded-voter replenishment restores 4/4 within 2s.
+        voters[0].set_online(true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while voters[0].active_lease_count().await != 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("heartbeat replenishment must restore recovered voter 0 within 2s");
+        assert_eq!(
+            *voters[0].last_owner_incarnation.lock().expect("incarnation lock"),
+            Some(incarnation),
+            "replenishment must propagate owner_incarnation"
+        );
+        for (idx, voter) in voters.iter().enumerate() {
+            assert_eq!(voter.active_lease_count().await, 1, "voter {idx} should hold lock at 4/4");
+        }
+        assert!(!guard.is_lock_lost());
+
+        // Simulate Restart #2 wiping follower voter 1's in-memory LocalLockClient.
+        let voter0_refreshes_before = voters[0].refresh_calls.load(Ordering::SeqCst);
+        voters[1].wipe_and_restart();
+        assert_eq!(voters[1].active_lease_count().await, 0);
+
+        // Wait for at least one heartbeat refresh on replenished voter 0 and re-replenishment of voter 1.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while voters[0].refresh_calls.load(Ordering::SeqCst) <= voter0_refreshes_before
+                || voters[1].active_lease_count().await != 1
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("guard must keep refreshing replenished voter 0 and restore wiped voter 1");
+
+        assert!(
+            !guard.is_lock_lost(),
+            "quorum must remain preserved (3/4 on {{0, 2, 3}}) across second follower restart"
+        );
+        assert!(
+            !guard.lock_lost().is_lost(),
+            "signal_refresh_quorum_lost must not fire when replenished voter preserves quorum"
+        );
+        for (idx, voter) in voters.iter().enumerate() {
+            assert_eq!(voter.active_lease_count().await, 1, "voter {idx} should hold lock after recovery");
+        }
+
+        assert!(guard.release());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let mut total = 0;
+                for voter in &voters {
+                    total += voter.active_lease_count().await;
+                }
+                if total == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("guard release must unlock all 4 voters including replenished voter 0");
+        for (idx, voter) in voters.iter().enumerate() {
+            assert_eq!(
+                voter.active_lease_count().await,
+                0,
+                "voter {idx} must have 0 remaining locks after guard release"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn replenishment_never_runs_after_quorum_loss() {
+        let voters = vec![
+            RestartableLocalVoter::new(false),
+            RestartableLocalVoter::new(true),
+            RestartableLocalVoter::new(true),
+            RestartableLocalVoter::new(true),
+        ];
+        let clients: Vec<Arc<dyn LockClient>> = voters.iter().map(|voter| Arc::clone(voter) as Arc<dyn LockClient>).collect();
+        let lock = DistributedLock::new("quorum-loss-no-replenish".to_string(), clients, 3);
+        let request = LockRequest::new(ObjectKey::new("bucket", "leader.lock"), LockType::Exclusive, "node-leader")
+            .with_acquire_timeout(Duration::from_secs(2))
+            .with_ttl(Duration::from_secs(2))
+            .with_refresh_interval(Duration::from_millis(120));
+
+        let guard = lock
+            .acquire_guard(&request)
+            .await
+            .expect("3/4 acquisition should not error")
+            .expect("3/4 quorum should be reached");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while voters[0].acquire_calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("initial acquire attempt on offline voter 0 must finish before quorum-loss check");
+        assert_eq!(voters[0].active_lease_count().await, 0);
+        for voter in &voters[1..] {
+            assert_eq!(voter.active_lease_count().await, 1);
+        }
+
+        // Wipe BOTH voter 1 and voter 2 (dropping live voters to 1/4 < 3) while bringing voter 0 online.
+        voters[1].wipe_and_restart();
+        voters[2].wipe_and_restart();
+        let voter0_acquires_before = voters[0].acquire_calls.load(Ordering::SeqCst);
+        voters[0].set_online(true);
+
+        tokio::time::timeout(Duration::from_secs(2), guard.lock_lost().notified())
+            .await
+            .expect("quorum loss must fire on the first refresh tick");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(guard.is_lock_lost(), "guard must remain permanently marked lost");
+        assert_eq!(
+            voters[0].active_lease_count().await,
+            0,
+            "quorum-lost guard must never acquire a replenishment lock on voter 0"
+        );
+        assert_eq!(
+            voters[0].acquire_calls.load(Ordering::SeqCst),
+            voter0_acquires_before,
+            "replenishment must never dispatch acquire_lock after quorum loss"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let mut total = 0;
+                for voter in &voters {
+                    total += voter.active_lease_count().await;
+                }
+                if total == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("quorum-loss cleanup must release all surviving voter locks");
+        for (idx, voter) in voters.iter().enumerate() {
+            assert_eq!(
+                voter.active_lease_count().await,
+                0,
+                "voter {idx} must have 0 locks after quorum-loss cleanup"
+            );
+        }
+        drop(guard);
     }
 }

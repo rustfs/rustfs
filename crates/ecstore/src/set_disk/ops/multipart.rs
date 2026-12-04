@@ -81,8 +81,8 @@ use crate::multipart_listing::paginate_multipart_listing;
 #[cfg(test)]
 use crate::object_api::ObjectLockConfigSnapshot;
 use crate::set_disk::core::multipart_source::{
-    SourceCleanupAuthority, SourceRecovery, cleanup_source_metadata, confirm_target, delete_closed_source,
-    prepare_source_cleanup, recover_source, upgrade_legacy_source,
+    DeleteMultipartSourceOutcome, SourceCleanupAuthority, SourceRecovery, cleanup_source_metadata, confirm_target,
+    delete_closed_source, prepare_source_cleanup, recover_source, upgrade_legacy_source,
 };
 use crate::set_disk::mem;
 use crate::set_disk::metadata_sys;
@@ -93,6 +93,17 @@ use crate::storage_api_contracts::multipart::{ListPartsOwner, MultipartOwner};
 #[cfg(test)]
 use crate::storage_api_contracts::object::HTTPPreconditions;
 use crate::storage_api_contracts::object::ObjectOperations;
+
+// Keep the large SetDisks multipart part-upload future off the trait wrapper's polling frame.
+#[inline(never)]
+fn box_set_disk_multipart_future<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
+where
+    F: std::future::Future + Send + 'a,
+{
+    Box::pin(make_future())
+}
 use futures::{
     StreamExt,
     future::join_all,
@@ -1141,11 +1152,11 @@ impl DataMovementMultipartAbortGuard {
             ensure_multipart_bucket_incarnation(&set.ctx, original, bucket, object, "", opts.expected_bucket_incarnation_id)
                 .await?;
             ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
-            let partial_cohort = disks.iter().any(Option::is_none);
-            set.delete_multipart_source_with_authority(&disks, (bucket, object, &self.upload_path), cleanup, write_quorum)
+            let outcome = set
+                .delete_multipart_source_with_authority(&disks, (bucket, object, &self.upload_path), cleanup, write_quorum)
                 .await?;
-            if partial_cohort {
-                let _ = SetDisks::persist_committed_aborted_record(&disks, &self.upload_path, write_quorum).await;
+            if !outcome.all_disks_clean {
+                SetDisks::persist_committed_aborted_record(&disks, &self.upload_path, write_quorum).await?;
             }
             release_multipart_staging_upload(&set.ctx, bucket, &self.upload_path);
             #[cfg(any(test, feature = "test-util"))]
@@ -1192,14 +1203,14 @@ impl StaleMultipartCleanupGuard {
         let result = set
             .delete_multipart_source_with_authority(&disks, (bucket, object, &self.upload_path), cleanup, self.write_quorum)
             .await;
-        if result.is_ok() {
-            if disks.iter().all(Option::is_some) && SetDisks::all_disks_missing_upload_path(&disks, &self.upload_path).await {
+        if let Ok(outcome) = &result {
+            if outcome.all_disks_clean && SetDisks::all_disks_missing_upload_path(&disks, &self.upload_path).await {
                 SetDisks::delete_multipart_aborted_record(&disks, &self.upload_path).await;
             }
             remove_capped_multipart_staging_semaphore(&self.upload_path);
             release_multipart_staging_upload(&set.ctx, bucket, &self.upload_path);
         }
-        result
+        result.map(|_| ())
     }
 }
 
@@ -2247,25 +2258,90 @@ impl SetDisks {
         write_quorum: usize,
     ) -> Result<()> {
         let total_disks = disks.len();
-        let online_slots: Vec<(usize, DiskStore)> = disks
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, disk)| disk.as_ref().map(|d| (slot, Arc::clone(d))))
-            .collect();
-        if total_disks == 0 || write_quorum == 0 || write_quorum > total_disks || online_slots.len() < write_quorum {
+        let online_count = disks.iter().filter(|d| d.is_some()).count();
+        if total_disks == 0 || write_quorum == 0 || write_quorum > total_disks || online_count < write_quorum {
             return Err(Error::ErasureWriteQuorum);
         }
-        let prepared_slots: Vec<usize> = online_slots.iter().map(|(slot, _)| *slot).collect();
         let record_path = multipart_aborted_record_path(upload_id_path);
-        let committed_payload = encode_committed_aborted_record(Uuid::new_v4(), write_quorum, &prepared_slots, upload_id_path);
-        let results = join_all(online_slots.into_iter().map(|(_, disk)| {
+        let round_id = Uuid::new_v4();
+
+        // Phase 1: Stage uncommitted abort markers across reachable disks without
+        // downgrading any existing committed abort record, so Phase 2 records
+        // only the slots that actually acknowledged prepare.
+        let stage_results = join_all(disks.iter().enumerate().map(|(slot, disk)| {
             let record_path = record_path.clone();
-            let payload = committed_payload.clone();
-            async move { disk.write_all(RUSTFS_META_BUCKET, &record_path, payload).await.is_ok() }
+            let upload_id_path = upload_id_path.to_owned();
+            async move {
+                let Some(disk) = disk else {
+                    return None;
+                };
+                if let Ok(existing) = disk.read_all(RUSTFS_META_BUCKET, &record_path).await
+                    && parse_multipart_aborted_record(existing.as_ref(), &upload_id_path, total_disks, write_quorum)
+                        == AbortedMarkerProbe::Committed
+                {
+                    return Some((slot, Arc::clone(disk), true));
+                }
+                let staged = encode_staged_aborted_record(round_id, write_quorum, slot, &upload_id_path);
+                disk.write_all(RUSTFS_META_BUCKET, &record_path, staged)
+                    .await
+                    .is_ok()
+                    .then(|| (slot, Arc::clone(disk), false))
+            }
         }))
         .await;
-        let written = results.into_iter().filter(|&ok| ok).count();
-        if written < write_quorum {
+
+        let prepared: Vec<(usize, DiskStore, bool)> = stage_results.into_iter().flatten().collect();
+        if prepared.len() < write_quorum {
+            // Roll back any newly staged minority markers so a failed below-quorum
+            // abort does not leave stray tombstones behind or touch upload metadata.
+            let _ = join_all(
+                prepared
+                    .into_iter()
+                    .filter_map(|(_, disk, already_committed)| (!already_committed).then_some(disk))
+                    .map(|disk| {
+                        let record_path = record_path.clone();
+                        async move {
+                            let _ = disk
+                                .delete(RUSTFS_META_BUCKET, &record_path, crate::disk::DeleteOptions::default())
+                                .await;
+                        }
+                    }),
+            )
+            .await;
+            return Err(Error::ErasureWriteQuorum);
+        }
+
+        // Phase 2: Persist committed abort evidence recording ONLY the slots that
+        // acknowledged Phase 1. Any surviving committed copy remains recognizable
+        // as terminal after subsequent tolerated drive losses.
+        let prepared_slots: Vec<usize> = prepared.iter().map(|(slot, _, _)| *slot).collect();
+        let committed_payload = encode_committed_aborted_record(round_id, write_quorum, &prepared_slots, upload_id_path);
+        let commit_results = join_all(prepared.iter().map(|(_, disk, already_committed)| {
+            let record_path = record_path.clone();
+            let payload = committed_payload.clone();
+            let already_committed = *already_committed;
+            async move { disk.write_all(RUSTFS_META_BUCKET, &record_path, payload).await.is_ok() || already_committed }
+        }))
+        .await;
+        let committed_count = commit_results.into_iter().filter(|&ok| ok).count();
+        if committed_count == 0 {
+            let _ = join_all(
+                prepared
+                    .into_iter()
+                    .filter_map(|(_, disk, already_committed)| (!already_committed).then_some(disk))
+                    .map(|disk| {
+                        let record_path = record_path.clone();
+                        async move {
+                            let _ = disk
+                                .delete(RUSTFS_META_BUCKET, &record_path, crate::disk::DeleteOptions::default())
+                                .await;
+                        }
+                    }),
+            )
+            .await;
+            return Err(Error::ErasureWriteQuorum);
+        }
+        if committed_count < write_quorum {
             return Err(Error::ErasureWriteQuorum);
         }
         Ok(())
@@ -2371,101 +2447,9 @@ impl SetDisks {
         upload_id_path: &str,
         write_quorum: usize,
     ) -> Result<()> {
-        let total_disks = disks.len();
-        let online_count = disks.iter().filter(|d| d.is_some()).count();
-        if total_disks == 0 || write_quorum == 0 || write_quorum > total_disks || online_count < write_quorum {
-            return Err(Error::ErasureWriteQuorum);
-        }
-        let record_path = multipart_aborted_record_path(upload_id_path);
-        let round_id = Uuid::new_v4();
-
-        // Phase 1: Stage uncommitted abort markers across reachable disks without
-        // downgrading any existing committed abort record.
-        let stage_results = join_all(disks.iter().enumerate().map(|(slot, disk)| {
-            let record_path = record_path.clone();
-            let upload_id_path = upload_id_path.to_owned();
-            async move {
-                let Some(disk) = disk else {
-                    return None;
-                };
-                if let Ok(existing) = disk.read_all(RUSTFS_META_BUCKET, &record_path).await
-                    && parse_multipart_aborted_record(existing.as_ref(), &upload_id_path, total_disks, write_quorum)
-                        == AbortedMarkerProbe::Committed
-                {
-                    return Some((slot, Arc::clone(disk), true));
-                }
-                let staged = encode_staged_aborted_record(round_id, write_quorum, slot, &upload_id_path);
-                disk.write_all(RUSTFS_META_BUCKET, &record_path, staged)
-                    .await
-                    .is_ok()
-                    .then(|| (slot, Arc::clone(disk), false))
-            }
-        }))
-        .await;
-
-        let prepared: Vec<(usize, DiskStore, bool)> = stage_results.into_iter().flatten().collect();
-        if prepared.len() < write_quorum {
-            // Roll back any newly staged minority markers so a failed below-quorum
-            // abort does not leave stray tombstones behind or touch upload metadata.
-            let _ = join_all(
-                prepared
-                    .into_iter()
-                    .filter_map(|(_, disk, already_committed)| (!already_committed).then_some(disk))
-                    .map(|disk| {
-                        let record_path = record_path.clone();
-                        async move {
-                            let _ = disk
-                                .delete(RUSTFS_META_BUCKET, &record_path, crate::disk::DeleteOptions::default())
-                                .await;
-                        }
-                    }),
-            )
-            .await;
-            return Err(Error::ErasureWriteQuorum);
-        }
-
-        // Phase 2: Persist committed abort evidence recording the write-quorum
-        // prepare cohort. Any surviving committed copy remains recognizable as
-        // terminal after subsequent tolerated drive losses.
-        let prepared_slots: Vec<usize> = prepared.iter().map(|(slot, _, _)| *slot).collect();
-        let committed_payload = encode_committed_aborted_record(round_id, write_quorum, &prepared_slots, upload_id_path);
-        let already_committed_slots: HashSet<usize> = prepared
-            .iter()
-            .filter_map(|(slot, _, already_committed)| (*already_committed).then_some(*slot))
-            .collect();
-        let commit_results = join_all(disks.iter().enumerate().map(|(slot, disk)| {
-            let record_path = record_path.clone();
-            let payload = committed_payload.clone();
-            let already_committed = already_committed_slots.contains(&slot);
-            async move {
-                let Some(disk) = disk else {
-                    return false;
-                };
-                disk.write_all(RUSTFS_META_BUCKET, &record_path, payload).await.is_ok() || already_committed
-            }
-        }))
-        .await;
-        let committed_count = commit_results.into_iter().filter(|&ok| ok).count();
-        if committed_count == 0 {
-            let _ = join_all(
-                prepared
-                    .into_iter()
-                    .filter_map(|(_, disk, already_committed)| (!already_committed).then_some(disk))
-                    .map(|disk| {
-                        let record_path = record_path.clone();
-                        async move {
-                            let _ = disk
-                                .delete(RUSTFS_META_BUCKET, &record_path, crate::disk::DeleteOptions::default())
-                                .await;
-                        }
-                    }),
-            )
-            .await;
-            return Err(Error::ErasureWriteQuorum);
-        }
-        if committed_count < write_quorum {
-            return Err(Error::ErasureWriteQuorum);
-        }
+        // Phase 1 & Phase 2: Stage and commit durable abort evidence recording
+        // only the slots that acknowledged prepare.
+        Self::persist_committed_aborted_record(disks, upload_id_path, write_quorum).await?;
 
         // Phase 3: Remove upload metadata (`xl.meta`) and staging entries on at
         // least `write_quorum` disks so a previous binary that ignores
@@ -3182,19 +3166,26 @@ impl SetDisks {
         scope: (&str, &str, &str),
         authority: SourceCleanupAuthority,
         write_quorum: usize,
-    ) -> Result<()> {
+    ) -> Result<DeleteMultipartSourceOutcome> {
         let (bucket, object, path) = scope;
         match authority {
             SourceCleanupAuthority::Legacy => {
-                self.delete_all_with_quorum(RUSTFS_META_MULTIPART_BUCKET, path, write_quorum)
-                    .await
+                let all_disks_clean = self
+                    .delete_all_with_quorum_on_disks(disks, RUSTFS_META_MULTIPART_BUCKET, path, write_quorum)
+                    .await?;
+                Ok(DeleteMultipartSourceOutcome { all_disks_clean })
             }
-            SourceCleanupAuthority::Native { certificate, snapshots } => {
+            SourceCleanupAuthority::Native {
+                certificate,
+                snapshots,
+                confirmed_missing_slots,
+            } => {
                 let result = delete_closed_source(
                     disks,
                     path,
                     &certificate,
                     snapshots,
+                    &confirmed_missing_slots,
                     &self.multipart_proof_verification_context(),
                     write_quorum,
                 )
@@ -4580,6 +4571,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         data: &mut PutObjReader,
         opts: &ObjectOptions,
     ) -> Result<PartInfo> {
+        box_set_disk_multipart_future(move || async move {
         crate::hp_guard!("SetDisks::put_object_part");
         let upload_id_path = Self::validated_multipart_upload_path(bucket, object, upload_id, opts.data_movement)?;
 
@@ -5217,6 +5209,8 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         }
 
         result
+        })
+        .await
     }
 
     #[tracing::instrument(level = "trace", skip(self))]
@@ -5560,7 +5554,6 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         }
         let disks = self.get_disks_internal().await;
         let write_quorum = fi.write_quorum(self.default_write_quorum());
-        let partial_cohort = disks.iter().any(Option::is_none);
         let cleanup = match prepare_source_cleanup(
             &disks,
             self.cohort_disk_ids()?,
@@ -5587,14 +5580,15 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                     .delete_multipart_source_with_authority(&disks, (bucket, object, &upload_id_path), cleanup, write_quorum)
                     .await
                 {
-                    Ok(()) => {
-                        if partial_cohort {
+                    Ok(outcome) => {
+                        if !outcome.all_disks_clean {
                             // Persist committed abort evidence across the surviving write-quorum
                             // disks so the abort remains recognizable as terminal if one of the
-                            // aborted disks later fails while the offline disk rejoins.
-                            let _ = Self::persist_committed_aborted_record(&disks, &upload_id_path, write_quorum).await;
+                            // aborted disks later fails while the offline/unreachable disk rejoins.
+                            Self::persist_committed_aborted_record(&disks, &upload_id_path, write_quorum).await
+                        } else {
+                            Ok(())
                         }
-                        Ok(())
                     }
                     Err(err) if quorum_abort && matches!(err, Error::ErasureWriteQuorum | Error::InsufficientWriteQuorum(..)) => {
                         Self::write_aborted_marker_and_sweep_parts(&disks, &upload_id_path, write_quorum).await
@@ -22308,6 +22302,281 @@ mod multipart_staging_quota_tests {
                     "stale cleanup must remove abort tombstone on disk {slot}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_multipart_upload_three_of_four_with_unreachable_remote_disk_persists_acked_slots_and_stays_terminal() {
+        use crate::cluster::rpc::internode_data_transport::TcpHttpInternodeDataTransport;
+        use crate::cluster::rpc::remote_disk::RemoteDisk;
+        use crate::disk::format::FormatV3;
+        use crate::disk::multipart_source::{ProofVerificationContext, bind_multipart_proof_snapshot};
+        use crate::disk::{Disk, new_disk};
+        use crate::set_disk::Endpoint;
+        use crate::set_disk::save_format_file;
+        use crate::storage_api_contracts::multipart::MultipartOperations as _;
+        use rustfs_lock::client::{LockClient, local::LocalClient};
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+
+        async fn unreachable_remote_disk(slot: i32, disk_id: Option<Uuid>) -> DiskStore {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+            let port = listener.local_addr().expect("ephemeral addr").port();
+            drop(listener);
+            let endpoint = Endpoint {
+                url: url::Url::parse(&format!("http://127.0.0.1:{port}/disk{slot}")).expect("endpoint"),
+                is_local: false,
+                pool_idx: 0,
+                set_idx: 0,
+                disk_idx: slot,
+            };
+            let remote = RemoteDisk::new(
+                &endpoint,
+                &DiskOption {
+                    cleanup: false,
+                    health_check: false,
+                },
+                Arc::new(TcpHttpInternodeDataTransport),
+            )
+            .await
+            .expect("construct unreachable remote disk");
+            remote.set_disk_id(disk_id).await.expect("preserve cohort disk id");
+            Arc::new(Disk::Remote(Box::new(remote)))
+        }
+
+        // Build a fresh 4-disk erasure set bound to `ProofVerificationContext::RpcOnly`
+        // (matching a real multi-node 4x1 cluster whose topology includes remote peers).
+        let format = FormatV3::new(1, 4);
+        let mut _dirs = Vec::with_capacity(4);
+        let mut endpoints = Vec::with_capacity(4);
+        let mut all_disks = Vec::with_capacity(4);
+        for slot in 0..4usize {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut endpoint = Endpoint::try_from(dir.path().to_str().expect("tempdir utf8")).expect("parse local endpoint");
+            endpoint.set_pool_index(0);
+            endpoint.set_set_index(0);
+            endpoint.set_disk_index(slot);
+            let disk = new_disk(
+                &endpoint,
+                &DiskOption {
+                    cleanup: false,
+                    health_check: false,
+                },
+            )
+            .await
+            .expect("create formatted local disk");
+            let mut disk_format = format.clone();
+            disk_format.erasure.this = format.erasure.sets[0][slot];
+            save_format_file(&Some(disk.clone()), &Some(disk_format))
+                .await
+                .expect("save disk format");
+            _dirs.push(dir);
+            endpoints.push(endpoint);
+            all_disks.push(Some(disk));
+        }
+        bind_multipart_proof_snapshot(&all_disks, &ProofVerificationContext::RpcOnly)
+            .expect("fresh local disks should bind cleanly to RpcOnly authority");
+
+        let bucket = format!("mpu-remote-abort-{}", Uuid::new_v4().simple());
+        for disk in all_disks.iter().flatten() {
+            disk.make_volume(&bucket).await.expect("create bucket volume");
+        }
+
+        let lockers: Vec<Arc<dyn LockClient>> = vec![Arc::new(LocalClient::with_manager(Arc::new(
+            rustfs_lock::GlobalLockManager::new(),
+        )))];
+        let set = SetDisks::new_with_instance_ctx(
+            "remote-3of4-abort-test".to_owned(),
+            Arc::new(tokio::sync::RwLock::new(all_disks.clone())),
+            4,
+            2,
+            0,
+            0,
+            endpoints,
+            format,
+            lockers,
+            Arc::new(crate::runtime::instance::InstanceContext::new()),
+        )
+        .await;
+        set.set_multipart_proof_authority_for_test(ProofVerificationContext::RpcOnly);
+        assert_eq!(set.default_write_quorum(), 3);
+        let disk0_id = all_disks[0].as_ref().expect("disk 0").get_disk_id().await.expect("disk 0 id");
+        let disk3_id = all_disks[3].as_ref().expect("disk 3").get_disk_id().await.expect("disk 3 id");
+
+        for (object, use_quorum_abort_opt) in [("remote-3of4-native", false), ("remote-3of4-quorum-opt", true)] {
+            {
+                let mut guard = set.disks.write().await;
+                guard.clone_from_slice(&all_disks);
+            }
+            let upload = set
+                .new_multipart_upload(&bucket, object, &ObjectOptions::default())
+                .await
+                .expect("create upload on 4/4 disks");
+            let mut part_reader = PutObjReader::from_vec(vec![0x71; 1024]);
+            let part = set
+                .put_object_part(&bucket, object, &upload.upload_id, 1, &mut part_reader, &ObjectOptions::default())
+                .await
+                .expect("stage part 1 on 4/4 disks");
+            let upload_path = SetDisks::get_upload_id_dir(&bucket, object, &upload.upload_id);
+            let record_path = multipart_aborted_record_path(&upload_path);
+            let xl_path = format!("{upload_path}/{STORAGE_FORMAT_FILE}");
+
+            // Simulate a stopped remote node: disk 3 stays `Some(Disk::Remote(...))`
+            // (NOT `None`!) so `disks.iter().any(Option::is_none)` is false.
+            let unreachable_disk3 = unreachable_remote_disk(3, disk3_id).await;
+            {
+                let mut guard = set.disks.write().await;
+                guard[3] = Some(Arc::clone(&unreachable_disk3));
+                assert!(
+                    guard.iter().all(Option::is_some),
+                    "live stopped-node reproduction must keep Some(Disk::Remote) in slot 3"
+                );
+            }
+
+            let mut abort_opts = ObjectOptions::default();
+            if use_quorum_abort_opt {
+                abort_opts
+                    .eval_metadata
+                    .get_or_insert_default()
+                    .insert(INTERNAL_ALLOW_QUORUM_ABORT_KEY.to_owned(), "1".to_owned());
+            }
+            set.abort_multipart_upload(&bucket, object, &upload.upload_id, &abort_opts)
+                .await
+                .expect("3-of-4 AbortMultipartUpload with unreachable remote disk 3 must succeed");
+
+            // Disks 0, 1, 2 must carry committed abort records recording ONLY slots 0,1,2
+            // (never unacked slot 3), while underlying disk 3 still has its stale xl.meta.
+            for (slot, disk) in all_disks.iter().enumerate().take(3) {
+                let raw = disk
+                    .as_ref()
+                    .expect("aborted disk")
+                    .read_all(RUSTFS_META_BUCKET, &record_path)
+                    .await
+                    .expect("committed abort record must be written to surviving disk");
+                assert_eq!(
+                    parse_multipart_aborted_record(raw.as_ref(), &upload_path, 4, 3),
+                    AbortedMarkerProbe::Committed,
+                    "disk {slot} must hold a valid committed abort record"
+                );
+                let text = std::str::from_utf8(raw.as_ref()).expect("utf8 abort record");
+                assert!(
+                    text.contains(":slots=0,1,2:"),
+                    "disk {slot} must record only acked slots [0,1,2], got: {text}"
+                );
+                assert!(
+                    !text.contains(":slots=0,1,2,3:"),
+                    "disk {slot} must not claim unreachable slot 3 acked, got: {text}"
+                );
+            }
+            assert!(
+                all_disks[3]
+                    .as_ref()
+                    .expect("disk 3")
+                    .read_all(RUSTFS_META_BUCKET, &record_path)
+                    .await
+                    .is_err(),
+                "underlying disk 3 was unreachable and must not have an abort record"
+            );
+            assert!(
+                all_disks[3]
+                    .as_ref()
+                    .expect("disk 3")
+                    .read_all(RUSTFS_META_MULTIPART_BUCKET, &xl_path)
+                    .await
+                    .is_ok(),
+                "underlying disk 3 must still hold its stale xl.meta before rejoin"
+            );
+
+            // Now stop node 0 (unreachable Some(Disk::Remote)) and rejoin node 3 with its stale xl.meta.
+            let unreachable_disk0 = unreachable_remote_disk(0, disk0_id).await;
+            {
+                let mut guard = set.disks.write().await;
+                guard[0] = Some(unreachable_disk0);
+                guard[1] = all_disks[1].clone();
+                guard[2] = all_disks[2].clone();
+                guard[3] = all_disks[3].clone();
+            }
+
+            let listed = set
+                .list_multipart_uploads_for_incarnation(&bucket, "", None, None, None, 10, None)
+                .await
+                .expect("ListMultipartUploads after node 0 stop + node 3 rejoin");
+            assert!(
+                !listed.uploads.iter().any(|u| u.upload_id == upload.upload_id),
+                "ListMultipartUploads must omit the aborted upload"
+            );
+            let listed_exact = set
+                .list_multipart_uploads_for_incarnation(&bucket, object, None, None, None, 10, None)
+                .await
+                .expect("exact-key ListMultipartUploads after node 0 stop + node 3 rejoin");
+            assert!(
+                !listed_exact.uploads.iter().any(|u| u.upload_id == upload.upload_id),
+                "exact-key ListMultipartUploads must omit the aborted upload"
+            );
+
+            let mut part2_reader = PutObjReader::from_vec(vec![0x72; 1024]);
+            let put_part_err = set
+                .put_object_part(&bucket, object, &upload.upload_id, 2, &mut part2_reader, &ObjectOptions::default())
+                .await
+                .expect_err("UploadPart must return InvalidUploadID");
+            assert!(matches!(put_part_err, StorageError::InvalidUploadID(..)), "{put_part_err:?}");
+
+            let complete_err = set
+                .clone()
+                .complete_multipart_upload(
+                    &bucket,
+                    object,
+                    &upload.upload_id,
+                    vec![CompletePart {
+                        part_num: part.part_num,
+                        etag: part.etag.clone(),
+                        ..Default::default()
+                    }],
+                    &ObjectOptions::default(),
+                )
+                .await
+                .expect_err("CompleteMultipartUpload must return InvalidUploadID, not ErasureWriteQuorum");
+            assert!(
+                matches!(complete_err, StorageError::InvalidUploadID(..)),
+                "CompleteMultipartUpload must not return 503 ErasureWriteQuorum after 3-of-4 remote abort: {complete_err:?}"
+            );
+
+            let list_parts_err = set
+                .list_object_parts(&bucket, object, &upload.upload_id, Some(0), 100, &ObjectOptions::default())
+                .await
+                .expect_err("ListParts must return InvalidUploadID");
+            assert!(matches!(list_parts_err, StorageError::InvalidUploadID(..)), "{list_parts_err:?}");
+
+            let info_err = set
+                .get_multipart_info(&bucket, object, &upload.upload_id, &ObjectOptions::default())
+                .await
+                .expect_err("GetMultipartInfo must return InvalidUploadID");
+            assert!(matches!(info_err, StorageError::InvalidUploadID(..)), "{info_err:?}");
+        }
+
+        // Below-quorum persist_committed_aborted_record (2 unreachable Some(Disk::Remote) disks)
+        // must fail closed with ErasureWriteQuorum and roll back newly staged markers.
+        let sub_quorum_path = "deadbeef01234567deadbeef01234567deadbeef01234567deadbeef01234567/sub-quorum-upload";
+        let sub_quorum_record_path = multipart_aborted_record_path(sub_quorum_path);
+        let sub_quorum_disks = vec![
+            all_disks[0].clone(),
+            all_disks[1].clone(),
+            Some(unreachable_remote_disk(2, None).await),
+            Some(unreachable_remote_disk(3, None).await),
+        ];
+        let err = SetDisks::persist_committed_aborted_record(&sub_quorum_disks, sub_quorum_path, 3)
+            .await
+            .expect_err("below-quorum persist_committed_aborted_record must fail closed");
+        assert!(matches!(err, Error::ErasureWriteQuorum), "{err:?}");
+        for (slot, disk) in all_disks.iter().enumerate().take(2) {
+            assert!(
+                disk.as_ref()
+                    .expect("disk")
+                    .read_all(RUSTFS_META_BUCKET, &sub_quorum_record_path)
+                    .await
+                    .is_err(),
+                "failed below-quorum persist must roll back staged record on disk {slot}"
+            );
         }
     }
 

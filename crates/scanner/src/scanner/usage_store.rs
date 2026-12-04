@@ -758,6 +758,17 @@ where
     crate::storage_api::ecstore_with_rpc_background_request(false, route_probe()).await
 }
 
+// Keep large usage-store futures off wrapper polling frames in debug builds.
+#[inline(never)]
+fn box_usage_store_future<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn Future<Output = F::Output> + Send + 'a>>
+where
+    F: Future + Send + 'a,
+{
+    Box::pin(make_future())
+}
+
 pub(super) async fn store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence<
     F,
     Fut,
@@ -779,15 +790,17 @@ where
         disk_io_cancel,
         crate::storage_api::ecstore_with_rpc_background_request(
             scanner_usage_rpc_background_request(),
-            store_data_usage_in_backend_with_outcome_inner(
-                ctx,
-                storeapi,
-                receiver,
-                leader_epoch,
-                initial_baseline,
-                publication_fence,
-                route_probe,
-            ),
+            box_usage_store_future(move || {
+                store_data_usage_in_backend_with_outcome_inner(
+                    ctx,
+                    storeapi,
+                    receiver,
+                    leader_epoch,
+                    initial_baseline,
+                    publication_fence,
+                    route_probe,
+                )
+            }),
         ),
     )
     .await
@@ -1047,15 +1060,17 @@ where
                     Bytes::from(serde_json::to_vec(&primary).map_err(|_| EcstoreError::other("bucket-history encode failed"))?);
                 let saved = crate::workload_admission::pace_scanner_cache_save_for_foreground(
                     &ctx,
-                    crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
-                        storeapi.clone(),
-                        DATA_USAGE_OBJ_NAME_PATH.as_str(),
-                        encoded,
-                        None,
-                        revision.preconditions(),
-                        scanner_publication_lease_fence.as_deref(),
-                        scope.clone(),
-                    ),
+                    box_usage_store_future(|| {
+                        crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
+                            storeapi.clone(),
+                            DATA_USAGE_OBJ_NAME_PATH.as_str(),
+                            encoded,
+                            None,
+                            revision.preconditions(),
+                            scanner_publication_lease_fence.as_deref(),
+                            scope.clone(),
+                        )
+                    }),
                 )
                 .await;
                 drop(legacy_admission);
@@ -1304,15 +1319,17 @@ where
                 }
                 let save_result = crate::workload_admission::pace_scanner_cache_save_for_foreground(
                     &ctx,
-                    crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
-                        storeapi.clone(),
-                        target_path,
-                        data.clone(),
-                        sha256hex.clone(),
-                        revision.preconditions(),
-                        scanner_publication_lease_fence.as_deref(),
-                        publication_scope.clone(),
-                    ),
+                    box_usage_store_future(|| {
+                        crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
+                            storeapi.clone(),
+                            target_path,
+                            data.clone(),
+                            sha256hex.clone(),
+                            revision.preconditions(),
+                            scanner_publication_lease_fence.as_deref(),
+                            publication_scope.clone(),
+                        )
+                    }),
                 )
                 .await;
                 drop(legacy_publication_admission);
@@ -1438,15 +1455,17 @@ where
                 if observational {
                     invalidate_admin_data_usage_snapshot_cache().await;
                 } else {
-                    let cleanup_ok = cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
-                        storeapi.clone(),
-                        &data_usage_info,
-                        expected_publication_epoch,
-                        remote_lease_deadline,
-                        scanner_publication_lease_fence.as_deref(),
-                        &remote_lease_tokens,
-                        Arc::clone(&lease_release_safe),
-                    )
+                    let cleanup_ok = box_usage_store_future(|| {
+                        cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
+                            storeapi.clone(),
+                            &data_usage_info,
+                            expected_publication_epoch,
+                            remote_lease_deadline,
+                            scanner_publication_lease_fence.as_deref(),
+                            &remote_lease_tokens,
+                            Arc::clone(&lease_release_safe),
+                        )
+                    })
                     .await;
                     if expected_publication_epoch.is_some() && !cleanup_ok {
                         outcome = DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::DataMovement);
@@ -1463,15 +1482,17 @@ where
                 if observational {
                     invalidate_admin_data_usage_snapshot_cache().await;
                 } else {
-                    let cleanup_ok = cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
-                        storeapi.clone(),
-                        &data_usage_info,
-                        expected_publication_epoch,
-                        remote_lease_deadline,
-                        scanner_publication_lease_fence.as_deref(),
-                        &remote_lease_tokens,
-                        Arc::clone(&lease_release_safe),
-                    )
+                    let cleanup_ok = box_usage_store_future(|| {
+                        cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
+                            storeapi.clone(),
+                            &data_usage_info,
+                            expected_publication_epoch,
+                            remote_lease_deadline,
+                            scanner_publication_lease_fence.as_deref(),
+                            &remote_lease_tokens,
+                            Arc::clone(&lease_release_safe),
+                        )
+                    })
                     .await;
                     if expected_publication_epoch.is_some() && !cleanup_ok {
                         outcome = DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::DataMovement);
@@ -1507,15 +1528,17 @@ where
                 if observational {
                     invalidate_admin_data_usage_snapshot_cache().await;
                 } else {
-                    let cleanup_ok = cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
-                        storeapi.clone(),
-                        &data_usage_info,
-                        expected_publication_epoch,
-                        remote_lease_deadline,
-                        scanner_publication_lease_fence.as_deref(),
-                        &remote_lease_tokens,
-                        Arc::clone(&lease_release_safe),
-                    )
+                    let cleanup_ok = box_usage_store_future(|| {
+                        cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
+                            storeapi.clone(),
+                            &data_usage_info,
+                            expected_publication_epoch,
+                            remote_lease_deadline,
+                            scanner_publication_lease_fence.as_deref(),
+                            &remote_lease_tokens,
+                            Arc::clone(&lease_release_safe),
+                        )
+                    })
                     .await;
                     if expected_publication_epoch.is_some() && !cleanup_ok {
                         outcome = DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::DataMovement);
@@ -1544,15 +1567,17 @@ where
             let done_save = Metrics::time(Metric::SaveUsage);
             let backup_result = crate::workload_admission::pace_scanner_cache_save_for_foreground(
                 &ctx,
-                sync_data_usage_backup_from_primary_for_epoch_and_lease_and_fence_and_scope(
-                    &ctx,
-                    storeapi.clone(),
-                    expected_publication_epoch,
-                    remote_lease_deadline,
-                    scanner_publication_lease_fence.as_deref(),
-                    remote_lease_tokens.clone(),
-                    Arc::clone(&lease_release_safe),
-                ),
+                box_usage_store_future(|| {
+                    sync_data_usage_backup_from_primary_for_epoch_and_lease_and_fence_and_scope(
+                        &ctx,
+                        storeapi.clone(),
+                        expected_publication_epoch,
+                        remote_lease_deadline,
+                        scanner_publication_lease_fence.as_deref(),
+                        remote_lease_tokens.clone(),
+                        Arc::clone(&lease_release_safe),
+                    )
+                }),
             )
             .await;
             done_save();

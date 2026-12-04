@@ -21,6 +21,17 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
 
+// Keep the cache persistence state machine off caller polling frames in debug builds.
+#[inline(never)]
+fn box_save_future<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
+where
+    F: std::future::Future + Send + 'a,
+{
+    Box::pin(make_future())
+}
+
 /// Compare the stored body exactly without allocating a second copy of the cache.
 pub(super) async fn cache_body_matches(reader: &mut (impl AsyncRead + Unpin), mut expected: &[u8]) -> std::io::Result<bool> {
     let mut buffer = vec![0; expected.len().clamp(1, 16 * 1024)];
@@ -768,7 +779,7 @@ impl DataUsageCache {
             cancellation,
             crate::storage_api::ecstore_with_rpc_background_request(
                 Self::cache_save_rpc_background_request(),
-                self.save_inner(store, name, Some(revisions), Some(expected_epoch)),
+                box_save_future(move || self.save_inner(store, name, Some(revisions), Some(expected_epoch))),
             ),
         )
         .await

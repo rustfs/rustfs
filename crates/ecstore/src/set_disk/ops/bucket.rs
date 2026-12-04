@@ -135,6 +135,17 @@ where
     Ok(())
 }
 
+// Keep the make-bucket quorum select loop off SetDisks::make_bucket's polling frame.
+#[inline(never)]
+fn box_make_bucket_quorum<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
+where
+    F: std::future::Future + Send + 'a,
+{
+    Box::pin(make_future())
+}
+
 impl SetDisks {
     /// Require proof from every configured disk before retiring a bucket
     /// generation whose visible volume was removed outside the storage API.
@@ -390,7 +401,7 @@ impl BucketOperations for SetDisks {
             })
             .collect::<FuturesUnordered<_>>();
 
-        collect_make_bucket_quorum(pending, disk_count, MAKE_BUCKET_POST_QUORUM_GRACE).await
+        box_make_bucket_quorum(move || collect_make_bucket_quorum(pending, disk_count, MAKE_BUCKET_POST_QUORUM_GRACE)).await
     }
 
     #[tracing::instrument(level = "trace", skip(self))]

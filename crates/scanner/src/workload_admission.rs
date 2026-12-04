@@ -305,17 +305,22 @@ pub(crate) fn has_recent_foreground_activity(window: Duration) -> bool {
     has_recent_foreground_activity_at(monotonic_foreground_activity_ms(), last_ms, window)
 }
 
-pub(crate) async fn pace_scanner_cache_save_for_foreground<F, T>(ctx: &CancellationToken, save_fut: F) -> T
-where
-    F: std::future::Future<Output = T>,
-{
+#[inline(never)]
+fn box_save_fut<F: std::future::Future>(fut: F) -> std::pin::Pin<Box<F>> {
+    Box::pin(fut)
+}
+
+#[inline(never)]
+async fn acquire_foreground_cache_save_pacer(
+    ctx: &CancellationToken,
+) -> Option<tokio::sync::MutexGuard<'static, Option<tokio::time::Instant>>> {
     if crate::resolve_scanner_object_store_handle().is_none() || !has_recent_foreground_activity(FOREGROUND_ACTIVITY_WINDOW) {
-        return save_fut.await;
+        return None;
     }
 
-    let mut guard = tokio::select! {
+    let guard = tokio::select! {
         biased;
-        _ = ctx.cancelled() => return save_fut.await,
+        _ = ctx.cancelled() => return None,
         guard = FOREGROUND_CACHE_SAVE_PACER.lock() => guard,
     };
     if let Some(last_saved_at) = *guard {
@@ -329,9 +334,26 @@ where
             }
         }
     }
-    let out = save_fut.await;
-    *guard = Some(tokio::time::Instant::now());
-    out
+    Some(guard)
+}
+
+#[inline(never)]
+pub(crate) fn pace_scanner_cache_save_for_foreground<F, T>(
+    ctx: &CancellationToken,
+    save_fut: F,
+) -> impl std::future::Future<Output = T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let save_fut = box_save_fut(save_fut);
+    async move {
+        let guard = acquire_foreground_cache_save_pacer(ctx).await;
+        let out = save_fut.await;
+        if let Some(mut guard) = guard {
+            *guard = Some(tokio::time::Instant::now());
+        }
+        out
+    }
 }
 
 pub(crate) fn foreground_workload_activity() -> u64 {

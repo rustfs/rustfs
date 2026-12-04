@@ -2065,6 +2065,17 @@ async fn await_observed_scanner_cycle(
     wait
 }
 
+// Keep the large scanner-cycle state machine out of leader-loop polling frames in debug builds.
+#[inline(never)]
+fn box_scanner_cycle_future<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn Future<Output = F::Output> + Send + 'a>>
+where
+    F: Future + Send + 'a,
+{
+    Box::pin(make_future())
+}
+
 #[instrument(level = "trace", skip_all)]
 #[hotpath::measure]
 async fn run_data_scanner_cycle_with_budget<S>(
@@ -3640,19 +3651,21 @@ where
             cycle_info.next,
             &cycle_ctx,
             &cycle_budget,
-            run_data_scanner_cycle_with_budget(
-                &cycle_ctx,
-                &storeapi,
-                &mut cycle_info,
-                &mut cycle_revision,
-                leader_epoch,
-                cycle_budget.clone(),
-                ScannerCycleScheduling {
-                    requires_full_scan: true,
-                    service_cohort: Some(service_cohort.clone()),
-                    scope_retry: None,
-                },
-            ),
+            box_scanner_cycle_future(|| {
+                run_data_scanner_cycle_with_budget(
+                    &cycle_ctx,
+                    &storeapi,
+                    &mut cycle_info,
+                    &mut cycle_revision,
+                    leader_epoch,
+                    cycle_budget.clone(),
+                    ScannerCycleScheduling {
+                        requires_full_scan: true,
+                        service_cohort: Some(service_cohort.clone()),
+                        scope_retry: None,
+                    },
+                )
+            }),
             guard.lock_lost_notified(),
         )
         .await
@@ -4070,28 +4083,30 @@ where
             cycle_info.next,
             &cycle_ctx,
             &cycle_budget,
-            run_data_scanner_cycle_with_budget(
-                &cycle_ctx,
-                &storeapi,
-                &mut cycle_info,
-                &mut cycle_revision,
-                leader_epoch,
-                cycle_budget.clone(),
-                ScannerCycleScheduling {
-                    // Cache reuse is admitted by the persisted coverage proof in ScannerIO.
-                    // Bootstrap remains pending until authoritative publication succeeds.
-                    requires_full_scan: maintenance_features.requires_full_scan(
-                        maintenance_generation_seen,
-                        scanner_maintenance_generation(),
-                        wake_reason,
-                        superseded_retry_interval.is_some()
-                            || scope_fallback_retry_interval.is_some()
-                            || retry_retained_peer_usage,
-                    ),
-                    service_cohort: Some(service_cohort.clone()),
-                    scope_retry: Some(scope_retry_slot.clone()),
-                },
-            ),
+            box_scanner_cycle_future(|| {
+                run_data_scanner_cycle_with_budget(
+                    &cycle_ctx,
+                    &storeapi,
+                    &mut cycle_info,
+                    &mut cycle_revision,
+                    leader_epoch,
+                    cycle_budget.clone(),
+                    ScannerCycleScheduling {
+                        // Cache reuse is admitted by the persisted coverage proof in ScannerIO.
+                        // Bootstrap remains pending until authoritative publication succeeds.
+                        requires_full_scan: maintenance_features.requires_full_scan(
+                            maintenance_generation_seen,
+                            scanner_maintenance_generation(),
+                            wake_reason,
+                            superseded_retry_interval.is_some()
+                                || scope_fallback_retry_interval.is_some()
+                                || retry_retained_peer_usage,
+                        ),
+                        service_cohort: Some(service_cohort.clone()),
+                        scope_retry: Some(scope_retry_slot.clone()),
+                    },
+                )
+            }),
             guard.lock_lost_notified(),
         )
         .await

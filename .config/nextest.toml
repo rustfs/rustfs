@@ -85,11 +85,11 @@ filter = """
     | test(=server::gateway_stack::tests::control_plane::typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned_object_lambda)
     | test(=table_catalog::store::directory_index::tests::directory_index_real_backend_requires_authoritative_eof_before_ready)
     | test(=table_catalog::tests::prepared_commit::catalog_vector_empty_delete_rejects_namespace_without_parent)
+    | test(=server::gateway_handlers::object_write::tests::native_upload_part_rejects_missing_and_stale_generation)
 )) | (package(rustfs-iam) & (
     test(=store::object::tests::service_account_conditional_delete_preserves_replacement_account_and_policy)
     | test(=store::object::tests::service_account_owner_delete_mismatch_emits_no_notification_and_admin_cleans_corrupt_record)
-)) | (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test)
-    & test(=serial_tests::test_heal_delete_marker_latest_enumerated_and_healed))
+)) | (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test))
 """
 setup = 'ecstore-base-stack'
 
@@ -176,7 +176,7 @@ setup = 'ecstore-large-stack'
 # path on a real store; measured with RUST_MIN_STACK on 2026-10-15 they need
 # 2016-2040 KiB of the 2 MiB libtest default and overflowed on Linux CI.
 [[profile.default.scripts]]
-filter = '(package(rustfs) & test(/^(admin::handlers::replication::target_repair_tests::[a-z_]+|admin::handlers::plugin_attempt::v2_tests::delegation_v2_persists_and_vends_with_real_parent_intersection|admin::handlers::site_replication::tests::durable_iam_state_apply_iam_item_rejects_a_stale_recreate_after_a_replicated_delete|admin::service::federated_identity::tests::(binding_keeps_explicit_iam_mapping_strict|markerless_legacy_oidc_session_crosses_auth_and_iam_deletion_boundaries)|storage::scanner_dirty_journal::tests::(clear_callback_keeps_unknown_coverage_until_all_pending_work_is_confirmed|owned_journals_keep_peer_records_after_interleaved_writes_and_clear))$/)) | (package(rustfs-heal) & ((binary(heal_b5_versioned_regression_test) & test(/^serial_tests::(test_heal_unversioned_bucket_e2e|test_historical_null_recursive_heal_restores_physical_versions|test_recursive_deep_heal_reports_stale_delete_marker_repair)$/)) | (binary(usage_observation_read_repair_test) & test(=usage_observation_read_repair_survives_snapshot_cleanup)))) | (package(rustfs-test-utils) & test(=data_usage_snapshot_tests::data_usage_snapshot_recovery_wires_primary_backup_and_negative_cache))'
+filter = '(package(rustfs) & test(/^(admin::handlers::replication::target_repair_tests::[a-z_]+|admin::handlers::plugin_attempt::v2_tests::delegation_v2_persists_and_vends_with_real_parent_intersection|admin::handlers::site_replication::tests::durable_iam_state_apply_iam_item_rejects_a_stale_recreate_after_a_replicated_delete|admin::service::federated_identity::tests::(binding_keeps_explicit_iam_mapping_strict|markerless_legacy_oidc_session_crosses_auth_and_iam_deletion_boundaries)|storage::scanner_dirty_journal::tests::(clear_callback_keeps_unknown_coverage_until_all_pending_work_is_confirmed|owned_journals_keep_peer_records_after_interleaved_writes_and_clear))$/)) | (package(rustfs-heal) & binary(usage_observation_read_repair_test) & test(=usage_observation_read_repair_survives_snapshot_cleanup)) | (package(rustfs-test-utils) & test(=data_usage_snapshot_tests::data_usage_snapshot_recovery_wires_primary_backup_and_negative_cache))'
 setup = 'ecstore-base-stack'
 
 # The multipart refusal fixture composes real-store setup, abort, quota and legal-hold futures.
@@ -201,7 +201,6 @@ filter = """
     | test(=app::delete_objects_stat_gating_test::delete_all_exact_object_preserves_a_retained_child_key)
     | test(=app::object::delete::tests::durable_quota_reclaims_overwrites_and_deleted_bytes)
 ))
-| (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test) & test(=serial_tests::test_exact_null_heal_with_current_and_historical_markers))
 | (package(rustfs-iam) & (
     test(=store::object::tests::service_account_conditional_delete_preserves_replacement_account_and_policy)
     | test(=store::object::tests::service_account_owner_delete_mismatch_emits_no_notification_and_admin_cleans_corrupt_record)
@@ -465,11 +464,11 @@ filter = """
     | test(=server::gateway_stack::tests::control_plane::typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned_object_lambda)
     | test(=table_catalog::store::directory_index::tests::directory_index_real_backend_requires_authoritative_eof_before_ready)
     | test(=table_catalog::tests::prepared_commit::catalog_vector_empty_delete_rejects_namespace_without_parent)
+    | test(=server::gateway_handlers::object_write::tests::native_upload_part_rejects_missing_and_stale_generation)
 )) | (package(rustfs-iam) & (
     test(=store::object::tests::service_account_conditional_delete_preserves_replacement_account_and_policy)
     | test(=store::object::tests::service_account_owner_delete_mismatch_emits_no_notification_and_admin_cleans_corrupt_record)
-)) | (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test)
-    & test(=serial_tests::test_heal_delete_marker_latest_enumerated_and_healed))
+)) | (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test))
 """
 setup = 'ecstore-base-stack'
 
@@ -588,7 +587,7 @@ setup = 'ecstore-large-stack'
 
 # These cross-crate real-storage fixtures need the same bounded stack as ECStore tests.
 [[profile.ci.scripts]]
-filter = '(package(rustfs) & test(/^(admin::handlers::replication::target_repair_tests::[a-z_]+|admin::handlers::plugin_attempt::v2_tests::delegation_v2_persists_and_vends_with_real_parent_intersection|admin::handlers::site_replication::tests::durable_iam_state_apply_iam_item_rejects_a_stale_recreate_after_a_replicated_delete|admin::service::federated_identity::tests::(binding_keeps_explicit_iam_mapping_strict|markerless_legacy_oidc_session_crosses_auth_and_iam_deletion_boundaries)|storage::scanner_dirty_journal::tests::(clear_callback_keeps_unknown_coverage_until_all_pending_work_is_confirmed|owned_journals_keep_peer_records_after_interleaved_writes_and_clear))$/)) | (package(rustfs-heal) & ((binary(heal_b5_versioned_regression_test) & test(/^serial_tests::(test_heal_unversioned_bucket_e2e|test_historical_null_recursive_heal_restores_physical_versions|test_recursive_deep_heal_reports_stale_delete_marker_repair)$/)) | (binary(usage_observation_read_repair_test) & test(=usage_observation_read_repair_survives_snapshot_cleanup)))) | (package(rustfs-test-utils) & test(=data_usage_snapshot_tests::data_usage_snapshot_recovery_wires_primary_backup_and_negative_cache))'
+filter = '(package(rustfs) & test(/^(admin::handlers::replication::target_repair_tests::[a-z_]+|admin::handlers::plugin_attempt::v2_tests::delegation_v2_persists_and_vends_with_real_parent_intersection|admin::handlers::site_replication::tests::durable_iam_state_apply_iam_item_rejects_a_stale_recreate_after_a_replicated_delete|admin::service::federated_identity::tests::(binding_keeps_explicit_iam_mapping_strict|markerless_legacy_oidc_session_crosses_auth_and_iam_deletion_boundaries)|storage::scanner_dirty_journal::tests::(clear_callback_keeps_unknown_coverage_until_all_pending_work_is_confirmed|owned_journals_keep_peer_records_after_interleaved_writes_and_clear))$/)) | (package(rustfs-heal) & binary(usage_observation_read_repair_test) & test(=usage_observation_read_repair_survives_snapshot_cleanup)) | (package(rustfs-test-utils) & test(=data_usage_snapshot_tests::data_usage_snapshot_recovery_wires_primary_backup_and_negative_cache))'
 setup = 'ecstore-base-stack'
 
 [[profile.ci.scripts]]
@@ -609,7 +608,6 @@ filter = """
     | test(=app::delete_objects_stat_gating_test::delete_all_exact_object_preserves_a_retained_child_key)
     | test(=app::object::delete::tests::durable_quota_reclaims_overwrites_and_deleted_bytes)
 ))
-| (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test) & test(=serial_tests::test_exact_null_heal_with_current_and_historical_markers))
 | (package(rustfs-iam) & (
     test(=store::object::tests::service_account_conditional_delete_preserves_replacement_account_and_policy)
     | test(=store::object::tests::service_account_owner_delete_mismatch_emits_no_notification_and_admin_cleans_corrupt_record)
