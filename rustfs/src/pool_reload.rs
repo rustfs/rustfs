@@ -35,6 +35,7 @@ use crate::runtime_sources::{
     AppContext, ServerContextSlot, current_app_context, current_endpoints_handle, current_notification_system,
     replace_global_app_context,
 };
+use crate::storage_api::startup::storage::InstanceContext;
 use crate::storage_api::pool_reload::{
     CandidateDiskFormatState, CandidateDiskProbeReport, ECStore, EndpointServerPools, NotificationSys, PeerRestClient,
     PoolGeometrySummary, SetupType, StorageError, TopologyDiff, TopologyReloadMode, TopologyTransitionKind,
@@ -659,6 +660,16 @@ pub struct PoolHotReloadResponse {
 struct PeerProbeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     config_file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_effective_standard_parity: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_effective_rrs_parity: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_erasure_set_drive_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sender_active_pool_topologies: Vec<PeerPoolTopologyFingerprint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -695,6 +706,8 @@ struct PeerProbeResponse {
     active_pool_topologies: Vec<PeerPoolTopologyFingerprint>,
     #[serde(default)]
     config_parse_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    startup_drift_detected: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -867,6 +880,8 @@ pub(crate) struct PoolReloadRuntime {
     orchestration_in_progress: AtomicBool,
     cutover_write_fence: AtomicBool,
     cutover_fence_notify: tokio::sync::Notify,
+    startup_peer_drift_error: SyncRwLock<Option<String>>,
+    bootstrap_endpoints: SyncRwLock<Option<EndpointServerPools>>,
 }
 
 const CUTOVER_WRITE_FENCE_WAIT: Duration = Duration::from_secs(3);
@@ -1791,6 +1806,8 @@ pub(crate) fn register_runtime(
         orchestration_in_progress: AtomicBool::new(false),
         cutover_write_fence: AtomicBool::new(false),
         cutover_fence_notify: tokio::sync::Notify::new(),
+        startup_peer_drift_error: SyncRwLock::new(None),
+        bootstrap_endpoints: SyncRwLock::new(None),
     });
 
     let mut reg = RUNTIME_REGISTRY.write();
@@ -2031,6 +2048,8 @@ async fn local_probe_response(runtime: &PoolReloadRuntime) -> PeerProbeResponse 
     let active_pool_topologies = if let Some(ref store) = store_opt {
         let active_eps = resolve_active_endpoints(store);
         build_pool_topology_fingerprints(&active_eps, None, None).unwrap_or_default()
+    } else if let Some(boot_eps) = runtime.bootstrap_endpoints.read().clone() {
+        build_pool_topology_fingerprints(&boot_eps, proc_sc_std.as_deref(), proc_sc_rrs.as_deref()).unwrap_or_default()
     } else if !configured_volumes.is_empty() {
         match EndpointServerPools::from_volumes_with_set_drive_count(
             &runtime.server_address,
@@ -2048,20 +2067,29 @@ async fn local_probe_response(runtime: &PoolReloadRuntime) -> PeerProbeResponse 
     };
 
     let candidate_pool_topologies = if !candidate_volumes.is_empty() {
-        match EndpointServerPools::from_volumes_with_set_drive_count(
-            &runtime.server_address,
-            candidate_volumes.clone(),
-            effective_sdc,
-        )
-        .await
+        if !active_pool_topologies.is_empty()
+            && candidate_volumes == configured_volumes
+            && effective_sdc == proc_sdc
+            && effective_sc_std_override == proc_sc_std
+            && effective_sc_rrs_override == proc_sc_rrs
         {
-            Ok((eps, _)) => build_pool_topology_fingerprints(
-                &eps,
-                effective_sc_std_override.as_deref(),
-                effective_sc_rrs_override.as_deref(),
+            active_pool_topologies.clone()
+        } else {
+            match EndpointServerPools::from_volumes_with_set_drive_count(
+                &runtime.server_address,
+                candidate_volumes.clone(),
+                effective_sdc,
             )
-            .unwrap_or_default(),
-            Err(_) => Vec::new(),
+            .await
+            {
+                Ok((eps, _)) => build_pool_topology_fingerprints(
+                    &eps,
+                    effective_sc_std_override.as_deref(),
+                    effective_sc_rrs_override.as_deref(),
+                )
+                .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
         }
     } else {
         Vec::new()
@@ -2082,6 +2110,7 @@ async fn local_probe_response(runtime: &PoolReloadRuntime) -> PeerProbeResponse 
             .server_ctx
             .bootstrap_target()
             .is_some_and(|target| target.is_startup_formats_ready());
+    let startup_drift_detected = runtime.startup_peer_drift_error.read().clone();
 
     PeerProbeResponse {
         version: crate::version::get_version(),
@@ -2104,6 +2133,7 @@ async fn local_probe_response(runtime: &PoolReloadRuntime) -> PeerProbeResponse 
         candidate_pool_topologies,
         active_pool_topologies,
         config_parse_error,
+        startup_drift_detected,
     }
 }
 
@@ -5323,14 +5353,51 @@ pub(crate) async fn handle_peer_pool_reload_signal(
 
     match op {
         PEER_OP_PROBE => {
-            if !payload.trim().is_empty()
-                && let Err(err) = serde_json::from_str::<PeerProbeRequest>(payload)
-            {
-                return err_resp(format!("invalid probe payload: {err}"));
-            }
+            let probe_req = if payload.trim().is_empty() {
+                PeerProbeRequest::default()
+            } else {
+                match serde_json::from_str::<PeerProbeRequest>(payload) {
+                    Ok(req) => req,
+                    Err(err) => return err_resp(format!("invalid probe payload: {err}")),
+                }
+            };
             // Security invariant (`R-P0-2`): ALWAYS read this peer's own configured
             // `RUSTFS_CONFIG_FILE`, ignoring any peer-supplied `config_file_path`.
-            let resp = local_probe_response(&runtime).await;
+            let mut resp = local_probe_response(&runtime).await;
+            // Bidirectional startup drift detection: if this node is still in cold
+            // startup (store not yet initialized and maintenance inactive), check
+            // any sender topology/EC/width attached to an incoming startup probe so
+            // a drifted peer that exits quickly cannot go unobserved.
+            if resolve_store(&runtime).is_err()
+                && !resp.maintenance_active
+                && (probe_req.sender_effective_standard_parity.is_some()
+                    || probe_req.sender_effective_rrs_parity.is_some()
+                    || probe_req.sender_erasure_set_drive_count.is_some()
+                    || !probe_req.sender_active_pool_topologies.is_empty())
+            {
+                let sender_label = probe_req.sender_host.as_deref().unwrap_or("peer");
+                let drift = compare_startup_peer_topology(
+                    sender_label,
+                    &resp.active_pool_topologies,
+                    resp.effective_standard_parity,
+                    resp.effective_rrs_parity,
+                    resp.active_pool_topologies.first().map(|p| p.drives_per_set),
+                    resp.erasure_set_drive_count,
+                    &probe_req.sender_active_pool_topologies,
+                    probe_req.sender_effective_standard_parity,
+                    probe_req.sender_effective_rrs_parity,
+                    probe_req.sender_erasure_set_drive_count,
+                    false,
+                );
+                if !drift.is_empty() {
+                    let msg = drift.join("; ");
+                    let mut guard = runtime.startup_peer_drift_error.write();
+                    if guard.is_none() {
+                        *guard = Some(msg);
+                    }
+                    resp.startup_drift_detected = guard.clone();
+                }
+            }
             match serde_json::to_string(&resp) {
                 Ok(json) => ok_resp(Some(json)),
                 Err(err) => err_resp(format!("failed to serialize probe response: {err}")),
@@ -5629,104 +5696,299 @@ fn is_bare_local_promotion_pool_match(
     single_host.is_some()
 }
 
-/// Cold-startup cross-node topology, set-membership, stripe-width `W`, and
-/// effective EC parity `M` agreement check.
+#[allow(clippy::too_many_arguments)]
+fn compare_startup_peer_topology(
+    peer_host: &str,
+    local_topologies: &[PeerPoolTopologyFingerprint],
+    local_std: Option<usize>,
+    local_rrs: Option<usize>,
+    local_width: Option<usize>,
+    local_sdc: Option<usize>,
+    peer_topologies: &[PeerPoolTopologyFingerprint],
+    peer_std: Option<usize>,
+    peer_rrs: Option<usize>,
+    peer_sdc: Option<usize>,
+    peer_maintenance_active: bool,
+) -> Vec<String> {
+    let mut drift_errors = Vec::new();
+    if let (Some(exp_std), Some(p_std)) = (local_std, peer_std)
+        && p_std != exp_std
+    {
+        drift_errors.push(format!(
+            "peer `{peer_host}` effective STANDARD parity EC:{p_std} differs from local EC:{exp_std}"
+        ));
+    }
+    if let (Some(exp_rrs), Some(p_rrs)) = (local_rrs, peer_rrs)
+        && p_rrs != exp_rrs
+    {
+        drift_errors.push(format!(
+            "peer `{peer_host}` effective RRS parity EC:{p_rrs} differs from local EC:{exp_rrs}"
+        ));
+    }
+    if let (Some(exp_w), Some(p_sdc)) = (local_width, peer_sdc)
+        && p_sdc > 0
+        && p_sdc != exp_w
+    {
+        drift_errors.push(format!(
+            "peer `{peer_host}` RUSTFS_ERASURE_SET_DRIVE_COUNT={p_sdc} differs from local stripe width {exp_w}"
+        ));
+    }
+    if let (Some(l_sdc), Some(p_w)) = (local_sdc, peer_topologies.first().map(|p| p.drives_per_set))
+        && l_sdc > 0
+        && p_w > 0
+        && l_sdc != p_w
+    {
+        drift_errors.push(format!(
+            "local RUSTFS_ERASURE_SET_DRIVE_COUNT={l_sdc} differs from peer `{peer_host}` stripe width {p_w}"
+        ));
+    }
+    if !peer_topologies.is_empty() && !local_topologies.is_empty() && peer_topologies != local_topologies {
+        // During a live hot-reload expansion cutover, an existing peer may momentarily
+        // still be serving a strict prefix while maintenance is active (before receiving
+        // its own `PEER_OP_COMMIT`); allow only an exact prefix (or single-node bare-path
+        // Pool 0 promotion to a single-host URL pool) with identical W and EC parity M.
+        let is_valid_hot_expand_prefix = peer_maintenance_active
+            && peer_topologies.len() < local_topologies.len()
+            && (local_topologies.starts_with(peer_topologies)
+                || (peer_topologies.len() == 1
+                    && is_bare_local_promotion_pool_match(&peer_topologies[0], &local_topologies[0])));
+        if !is_valid_hot_expand_prefix {
+            drift_errors.push(format!(
+                "peer `{peer_host}` pool order/set-members/width/EC differs from local topology"
+            ));
+        }
+    }
+    drift_errors
+}
+
+/// Reconcile persisted pool maintenance metadata after `ECStore` initialization.
+pub(crate) async fn reconcile_startup_maintenance_state(slot: &Arc<ServerContextSlot>, store: &Arc<ECStore>) {
+    if let Ok(runtime) = resolve_runtime(Some(slot)) {
+        reconcile_maintenance_state_from_store(&runtime, store).await;
+    }
+}
+
+/// Pre-store cross-node topology, set-membership, stripe-width `W`, and
+/// effective EC parity `M` agreement gate.
 ///
-/// Unreachable peers do not block degraded startup or rolling restarts, but ANY
-/// reachable peer that disagrees on pool order, set members, `W`, or effective
-/// `M` (even when `RUSTFS_VOLUMES` is identical) fails startup closed.
-pub(crate) async fn verify_startup_peer_topology_agreement(
+/// Runs AFTER the HTTP/gRPC server binds and `PoolReloadRuntime` is registered
+/// (so peers can exchange `PEER_OP_PROBE`), and STRICTLY BEFORE
+/// `ECStore::new_with_instance_ctx` persists `format.json` / `pool.bin` or marks
+/// `SystemStage::StorageReady`.
+///
+/// - Cold startup drift (EC parity, stripe width, set members, or pool order):
+///   aborts immediately before any storage metadata mutation or S3 readiness.
+/// - Hot-expand joining node whose local config drifts from a maintenance-active
+///   existing cluster: parks in pre-store standby so the coordinator's
+///   `/pools/preflight` can observe and reject the exact drift without touching
+///   existing pool metadata.
+/// - Degraded restart (an offline peer never answers within the bounded window
+///   and no reachable peer reports drift): proceeds cleanly to store init.
+pub(crate) async fn verify_startup_peer_topology_agreement_pre_store(
     slot: &Arc<ServerContextSlot>,
-    store: &Arc<ECStore>,
     endpoint_pools: &EndpointServerPools,
+    _instance_ctx: &Arc<InstanceContext>,
+    shutdown_token: &CancellationToken,
 ) -> std::io::Result<()> {
     let Ok(runtime) = resolve_runtime(Some(slot)) else {
         return Ok(());
     };
-    reconcile_maintenance_state_from_store(&runtime, store).await;
-    let notification_sys = current_notification_system().or_else(get_global_notification_sys);
-    let remote_peers = build_peer_clients_for_endpoints(endpoint_pools, notification_sys.as_ref());
+    *runtime.bootstrap_endpoints.write() = Some(endpoint_pools.clone());
+    let remote_peers = build_peer_clients_for_endpoints(endpoint_pools, None);
     if remote_peers.is_empty() {
         return Ok(());
     }
 
-    let local_topologies = build_pool_topology_fingerprints(endpoint_pools, None, None)
-        .map_err(std::io::Error::other)?;
+    let local_topologies = build_pool_topology_fingerprints(endpoint_pools, None, None).map_err(std::io::Error::other)?;
     let local_width = local_topologies.first().map(|p| p.drives_per_set);
     let local_std = local_topologies.first().map(|p| p.standard_parity);
     let local_rrs = local_topologies.first().map(|p| p.rrs_parity);
-    let probe_req = serde_json::to_string(&PeerProbeRequest::default()).unwrap_or_else(|_| "{}".to_string());
+    let local_sdc = process_erasure_set_drive_count();
+    let local_host = endpoint_pools
+        .as_ref()
+        .iter()
+        .flat_map(|p| p.endpoints.as_ref().iter())
+        .find(|ep| ep.is_local)
+        .map(|ep| ep.host_port());
 
-    let futs = remote_peers.into_iter().map(|(host, _grid_host, client)| {
-        let probe_req = probe_req.clone();
-        async move {
-            let res = send_pool_reload_signal(&client, PEER_OP_PROBE, &probe_req, true, Duration::from_secs(5)).await;
-            (host, res)
-        }
-    });
-    let results: Vec<_> = stream::iter(futs)
-        .buffer_unordered(PEER_FANOUT_CONCURRENCY)
-        .collect()
-        .await;
+    let probe_req = serde_json::to_string(&PeerProbeRequest {
+        config_file_path: None,
+        sender_host: local_host,
+        sender_effective_standard_parity: local_std,
+        sender_effective_rrs_parity: local_rrs,
+        sender_erasure_set_drive_count: local_sdc,
+        sender_active_pool_topologies: local_topologies.clone(),
+    })
+    .unwrap_or_else(|_| "{}".to_string());
 
-    let mut drift_errors = Vec::new();
-    for (host, res) in results {
-        let Ok(Ok(Some(raw))) = res else {
-            continue;
-        };
-        let Ok(resp) = serde_json::from_str::<PeerProbeResponse>(&raw) else {
-            continue;
-        };
-        if let (Some(exp_std), Some(peer_std)) = (local_std, resp.effective_standard_parity)
-            && peer_std != exp_std
-        {
-            drift_errors.push(format!(
-                "peer `{host}` effective STANDARD parity EC:{peer_std} differs from local EC:{exp_std}"
+    const STARTUP_PEER_AGREEMENT_WAIT: Duration = Duration::from_secs(6);
+    const STARTUP_PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    const STARTUP_PEER_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+    const STARTUP_DRIFT_GOSSIP_HOLD: Duration = Duration::from_millis(1200);
+
+    let deadline = tokio::time::Instant::now() + STARTUP_PEER_AGREEMENT_WAIT;
+    let mut reached_responses: HashMap<String, PeerProbeResponse> = HashMap::new();
+
+    loop {
+        if shutdown_token.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "startup peer topology agreement cancelled",
             ));
         }
-        if let (Some(exp_rrs), Some(peer_rrs)) = (local_rrs, resp.effective_rrs_parity)
-            && peer_rrs != exp_rrs
-        {
-            drift_errors.push(format!(
-                "peer `{host}` effective RRS parity EC:{peer_rrs} differs from local EC:{exp_rrs}"
-            ));
-        }
-        if let (Some(exp_w), Some(peer_sdc)) = (local_width, resp.erasure_set_drive_count)
-            && peer_sdc > 0
-            && peer_sdc != exp_w
-        {
-            drift_errors.push(format!(
-                "peer `{host}` RUSTFS_ERASURE_SET_DRIVE_COUNT={peer_sdc} differs from local stripe width {exp_w}"
-            ));
-        }
-        if !resp.active_pool_topologies.is_empty() && resp.active_pool_topologies != local_topologies {
-            // During a live hot-reload expansion cutover, an existing peer may momentarily
-            // still be serving a strict prefix while maintenance is active (before receiving
-            // its own `PEER_OP_COMMIT`); allow only an exact prefix (or single-node bare-path
-            // Pool 0 promotion to a single-host URL pool) with identical W and EC parity M.
-            let is_valid_hot_expand_prefix = resp.maintenance_active
-                && resp.active_pool_topologies.len() < local_topologies.len()
-                && (local_topologies.starts_with(&resp.active_pool_topologies)
-                    || (resp.active_pool_topologies.len() == 1
-                        && is_bare_local_promotion_pool_match(
-                            &resp.active_pool_topologies[0],
-                            &local_topologies[0],
-                        )));
-            if !is_valid_hot_expand_prefix {
-                drift_errors.push(format!(
-                    "peer `{host}` pool order/set-members/width/EC differs from local topology"
-                ));
+
+        let pending_peers: Vec<_> = remote_peers
+            .iter()
+            .filter(|(host, _, _)| !reached_responses.contains_key(host))
+            .cloned()
+            .collect();
+
+        if !pending_peers.is_empty() {
+            let futs = pending_peers.into_iter().map(|(host, _grid_host, client)| {
+                let probe_req = probe_req.clone();
+                async move {
+                    let res =
+                        send_pool_reload_signal(&client, PEER_OP_PROBE, &probe_req, true, STARTUP_PEER_PROBE_TIMEOUT).await;
+                    (host, res)
+                }
+            });
+            let results: Vec<_> = stream::iter(futs)
+                .buffer_unordered(PEER_FANOUT_CONCURRENCY)
+                .collect()
+                .await;
+            for (host, res) in results {
+                if let Ok(Ok(Some(raw))) = res
+                    && let Ok(resp) = serde_json::from_str::<PeerProbeResponse>(&raw)
+                {
+                    reached_responses.insert(host, resp);
+                }
             }
         }
-    }
 
-    if !drift_errors.is_empty() {
-        return Err(std::io::Error::other(format!(
-            "startup peer configuration drift detected: {}",
-            drift_errors.join("; ")
-        )));
+        let existing_maint_pool_count = reached_responses
+            .values()
+            .filter(|resp| {
+                resp.maintenance_active
+                    && !resp.active_pool_topologies.is_empty()
+                    && resp.active_pool_topologies.len() < local_topologies.len()
+            })
+            .map(|resp| resp.active_pool_topologies.len())
+            .min();
+
+        let local_is_strictly_new_pool = existing_maint_pool_count.is_some_and(|existing_count| {
+            endpoint_pools
+                .as_ref()
+                .iter()
+                .enumerate()
+                .all(|(idx, pool)| idx >= existing_count || !pool.endpoints.as_ref().iter().any(|ep| ep.is_local))
+        });
+
+        let mut drift_errors = Vec::new();
+        for (host, resp) in &reached_responses {
+            drift_errors.extend(compare_startup_peer_topology(
+                host,
+                &local_topologies,
+                local_std,
+                local_rrs,
+                local_width,
+                local_sdc,
+                &resp.active_pool_topologies,
+                resp.effective_standard_parity,
+                resp.effective_rrs_parity,
+                resp.erasure_set_drive_count,
+                resp.maintenance_active,
+            ));
+            if !local_is_strictly_new_pool
+                && let Some(ref peer_drift) = resp.startup_drift_detected
+            {
+                drift_errors.push(format!("peer `{host}` reported startup drift: {peer_drift}"));
+            }
+        }
+        if !local_is_strictly_new_pool
+            && let Some(ref inbound_drift) = *runtime.startup_peer_drift_error.read()
+        {
+            drift_errors.push(inbound_drift.clone());
+        }
+
+        if local_is_strictly_new_pool {
+            if !drift_errors.is_empty() {
+                warn!(
+                    component = LOG_COMPONENT_POOL_RELOAD,
+                    subsystem = LOG_SUBSYSTEM_MAINTENANCE,
+                    drift = %drift_errors.join("; "),
+                    "Hot-expand joining node detected topology/EC/width drift against maintenance-active cluster; parking in pre-store standby so coordinator preflight can reject cleanly"
+                );
+                tokio::select! {
+                    _ = shutdown_token.cancelled() => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "drifted joining node cancelled while parked in pre-store standby",
+                        ));
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                        reached_responses.clear();
+                        continue;
+                    }
+                }
+            }
+            if reached_responses.len() == remote_peers.len() || tokio::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+        } else {
+            if !drift_errors.is_empty() {
+                let summary = drift_errors.join("; ");
+                {
+                    let mut guard = runtime.startup_peer_drift_error.write();
+                    if guard.is_none() {
+                        *guard = Some(summary.clone());
+                    }
+                }
+                // Best-effort notify any remaining peers before exiting so still-booting
+                // peers observe this node's drift via `startup_drift_detected` or sender fields.
+                let remaining: Vec<_> = remote_peers
+                    .iter()
+                    .filter(|(host, _, _)| !reached_responses.contains_key(host))
+                    .cloned()
+                    .collect();
+                if !remaining.is_empty() {
+                    let futs = remaining.into_iter().map(|(_host, _grid_host, client)| {
+                        let probe_req = probe_req.clone();
+                        async move {
+                            let _ = send_pool_reload_signal(
+                                &client,
+                                PEER_OP_PROBE,
+                                &probe_req,
+                                true,
+                                Duration::from_secs(1),
+                            )
+                            .await;
+                        }
+                    });
+                    let _: Vec<_> = stream::iter(futs).buffer_unordered(PEER_FANOUT_CONCURRENCY).collect().await;
+                }
+                tokio::select! {
+                    _ = shutdown_token.cancelled() => {}
+                    _ = tokio::time::sleep(STARTUP_DRIFT_GOSSIP_HOLD) => {}
+                }
+                return Err(std::io::Error::other(format!(
+                    "startup peer configuration drift detected: {summary}"
+                )));
+            }
+            if reached_responses.len() == remote_peers.len() || tokio::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+        }
+
+        tokio::select! {
+            _ = shutdown_token.cancelled() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "startup peer topology agreement cancelled",
+                ));
+            }
+            _ = tokio::time::sleep(STARTUP_PEER_RETRY_INTERVAL) => {}
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]

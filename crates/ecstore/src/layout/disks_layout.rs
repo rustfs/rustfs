@@ -57,6 +57,10 @@ impl PoolDisksLayout {
         self.layout.len()
     }
 
+    pub fn cmd_line(&self) -> &str {
+        &self.cmd_line
+    }
+
     fn get_cmd_line(&self) -> &str {
         &self.cmd_line
     }

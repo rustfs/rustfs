@@ -480,15 +480,13 @@ async fn resume_rebalance_after_init(store: Arc<ECStore>, rx: CancellationToken)
     }
 }
 
-fn validate_uniform_pool_stripe_and_parity(
-    endpoint_pools: &EndpointServerPools,
+fn validate_uniform_pool_stripe_and_parity_raw(
+    pools: &[(&str, usize)],
     config: &storageclass::Config,
 ) -> Result<()> {
-    let pools = endpoint_pools.as_ref();
-    let Some(first_pool) = pools.first() else {
+    let Some(&(first_cmd_line, expected_width)) = pools.first() else {
         return Err(Error::other("storage topology requires at least one pool"));
     };
-    let expected_width = first_pool.drives_per_set;
     let expected_standard = config
         .parity_for_pool(storageclass::STANDARD, 0, expected_width)
         .unwrap_or_else(|| storageclass::default_parity_count(expected_width));
@@ -500,43 +498,77 @@ fn validate_uniform_pool_stripe_and_parity(
             storageclass::DEFAULT_RRS_PARITY
         });
 
-    for (pool_idx, pool) in pools.iter().enumerate().skip(1) {
-        if pool.drives_per_set != expected_width {
+    for (pool_idx, &(cmd_line, drives_per_set)) in pools.iter().enumerate().skip(1) {
+        if drives_per_set != expected_width {
             return Err(Error::other(format!(
-                "erasure stripe width mismatch across storage pools: pool {pool_idx} (`{}`) has {} drive(s) per erasure set, expected {} matching pool 0 (`{}`)",
-                pool.cmd_line, pool.drives_per_set, expected_width, first_pool.cmd_line
+                "erasure stripe width mismatch across storage pools: pool {pool_idx} (`{cmd_line}`) has {drives_per_set} drive(s) per erasure set, expected {expected_width} matching pool 0 (`{first_cmd_line}`)"
             )));
         }
         let standard = config
-            .parity_for_pool(storageclass::STANDARD, pool_idx, pool.drives_per_set)
-            .unwrap_or_else(|| storageclass::default_parity_count(pool.drives_per_set));
+            .parity_for_pool(storageclass::STANDARD, pool_idx, drives_per_set)
+            .unwrap_or_else(|| storageclass::default_parity_count(drives_per_set));
         if standard != expected_standard {
             return Err(Error::other(format!(
-                "storage class parity mismatch across storage pools: pool {pool_idx} (`{}`) resolves STANDARD EC:{standard}, expected EC:{expected_standard} matching pool 0",
-                pool.cmd_line
+                "storage class parity mismatch across storage pools: pool {pool_idx} (`{cmd_line}`) resolves STANDARD EC:{standard}, expected EC:{expected_standard} matching pool 0"
             )));
         }
         let rrs = config
-            .parity_for_pool(storageclass::RRS, pool_idx, pool.drives_per_set)
-            .unwrap_or(if pool.drives_per_set == 1 {
+            .parity_for_pool(storageclass::RRS, pool_idx, drives_per_set)
+            .unwrap_or(if drives_per_set == 1 {
                 0
             } else {
                 storageclass::DEFAULT_RRS_PARITY
             });
         if rrs != expected_rrs {
             return Err(Error::other(format!(
-                "storage class parity mismatch across storage pools: pool {pool_idx} (`{}`) resolves RRS EC:{rrs}, expected EC:{expected_rrs} matching pool 0",
-                pool.cmd_line
+                "storage class parity mismatch across storage pools: pool {pool_idx} (`{cmd_line}`) resolves RRS EC:{rrs}, expected EC:{expected_rrs} matching pool 0"
             )));
         }
     }
     Ok(())
 }
 
+fn validate_uniform_pool_stripe_and_parity(
+    endpoint_pools: &EndpointServerPools,
+    config: &storageclass::Config,
+) -> Result<()> {
+    let raw: Vec<(&str, usize)> = endpoint_pools
+        .as_ref()
+        .iter()
+        .map(|pool| (pool.cmd_line.as_str(), pool.drives_per_set))
+        .collect();
+    validate_uniform_pool_stripe_and_parity_raw(&raw, config)
+}
+
 impl ECStore {
     /// Shutdown token owned by this store instance.
     pub fn background_cancel_token(&self) -> Option<CancellationToken> {
         self.ctx.background_cancel_token()
+    }
+
+    /// Validate pool stripe-width uniformity and process storage-class overrides
+    /// directly from raw volume specifications BEFORE remote peer DNS resolution.
+    ///
+    /// Rejecting invalid mixed-width or out-of-range parity configurations before
+    /// DNS lookup prevents surviving nodes from blocking on startup DNS retries
+    /// when peers have already exited on the same invalid topology.
+    pub fn validate_startup_storage_class_for_volumes(volumes: &[String]) -> Result<()> {
+        let layouts = crate::layout::disks_layout::DisksLayout::from_volumes(volumes).map_err(Error::other)?;
+        if layouts.legacy {
+            return Ok(());
+        }
+        let raw_pools: Vec<(&str, usize)> = layouts
+            .pools
+            .iter()
+            .map(|pool| (pool.cmd_line(), pool.iter().next().map_or(0, Vec::len)))
+            .collect();
+        let drive_counts: Vec<usize> = raw_pools.iter().map(|&(_, width)| width).collect();
+        let merged = runtime_sources::server_config()
+            .and_then(|cfg| cfg.get_value(crate::config::com::STORAGE_CLASS_SUB_SYS, rustfs_config::DEFAULT_DELIMITER))
+            .unwrap_or_default();
+        let config = storageclass::lookup_config_for_pools(&merged, &drive_counts)?;
+        validate_uniform_pool_stripe_and_parity_raw(&raw_pools, &config)?;
+        Ok(())
     }
 
     /// Validate topology and process storage-class overrides before any disk is opened.
