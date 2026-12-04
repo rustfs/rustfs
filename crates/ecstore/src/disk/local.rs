@@ -8887,17 +8887,27 @@ impl LocalDisk {
         };
         #[cfg(not(windows))]
         let publication_root_path = root.as_path();
+        let map_startup_root_io_error = |err: IoError| match err.kind() {
+            ErrorKind::PermissionDenied => DiskError::FileAccessDenied,
+            ErrorKind::NotFound => DiskError::VolumeNotFound,
+            _ => DiskError::from(err),
+        };
         let publication_root = os::PublicationRoot::new(publication_root_path)
-            .map_err(DiskError::from)
             .inspect_err(|err| {
-                log_startup_disk_error("open_publication_root", publication_root_path, err);
-            })?;
+                log_startup_disk_io_error("open_publication_root", publication_root_path, err);
+            })
+            .map_err(map_startup_root_io_error)?;
         // On Windows the configured endpoint may be a junction, subst drive, or
         // mapped path. Use the final path from the pinned root handle for every
         // subsequent path-based operation so retargeting the configured alias
         // cannot split ordinary IO from handle-relative publication.
         let root = publication_root.path().to_path_buf();
-        let (format_device, format_file_id) = publication_root.physical_identity().map_err(DiskError::from)?;
+        let (format_device, format_file_id) = publication_root
+            .physical_identity()
+            .inspect_err(|err| {
+                log_startup_disk_io_error("physical_identity", &root, err);
+            })
+            .map_err(map_startup_root_io_error)?;
         let format_control_key =
             PathBuf::from(format!(".rustfs-format-control/{format_device:x}/{}", Uuid::from_bytes(format_file_id)));
 
@@ -8919,7 +8929,10 @@ impl LocalDisk {
             Ok(reserve)
         })
         .await
-        .map_err(DiskError::from)?;
+        .inspect_err(|err| {
+            log_startup_disk_io_error("delete_reserve_acquire", &root, err);
+        })
+        .map_err(map_startup_root_io_error)?;
         Self::check_startup_writable(&publication_root, &root).await?;
         multipart_source_state::invalidate_active_multipart_sources_under(&io_root);
         multipart_source_state::invalidate_active_multipart_sources_under(&root);
@@ -19449,6 +19462,86 @@ mod test {
                 .block_on(LocalDisk::new(&endpoint, false))
                 .expect("restoring permissions must allow startup again");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_unreadable_root_maps_to_file_access_denied_for_degraded_quorum() {
+        use crate::layout::endpoints::{EndpointServerPools, Endpoints, PoolEndpoints};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        const CHILD_ROOT: &str = "RUSTFS_TEST_STARTUP_UNREADABLE_CHILD_ROOT";
+        const CHILD_HEALTHY: &str = "RUSTFS_TEST_STARTUP_UNREADABLE_CHILD_HEALTHY";
+
+        if let (Ok(root_env), Ok(healthy_env)) = (std::env::var(CHILD_ROOT), std::env::var(CHILD_HEALTHY)) {
+            let runtime = tokio::runtime::Runtime::new().expect("create child runtime");
+            runtime.block_on(async {
+                let mut bad = Endpoint::try_from(root_env.as_str()).expect("parse bad endpoint");
+                bad.set_pool_index(0);
+                bad.set_set_index(0);
+                bad.set_disk_index(0);
+                let mut healthy = Endpoint::try_from(healthy_env.as_str()).expect("parse healthy endpoint");
+                healthy.set_pool_index(0);
+                healthy.set_set_index(0);
+                healthy.set_disk_index(1);
+                let endpoints = Endpoints::from(vec![bad.clone(), healthy]);
+                let pools = EndpointServerPools(vec![PoolEndpoints {
+                    legacy: false,
+                    set_count: 1,
+                    drives_per_set: 2,
+                    endpoints: endpoints.clone(),
+                    cmd_line: "startup-unreadable".into(),
+                    platform: "test".into(),
+                }]);
+                let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+                let options = crate::disk::DiskOption {
+                    cleanup: false,
+                    health_check: false,
+                };
+                runtime_sources::initialize_local_disk_maps(&ctx, pools, &options)
+                    .await
+                    .expect("an unreadable 0000 disk must remain offline instead of aborting startup");
+                let (disks, errors) = crate::store::init_format::init_disks(&ctx, &endpoints, &options).await;
+                assert!(disks[0].is_none());
+                assert!(disks[1].is_some());
+                assert_eq!(errors[0], Some(DiskError::FileAccessDenied));
+                assert!(errors[1].is_none());
+                crate::store::init_format::check_disk_fatal_errs(&errors)
+                    .expect("mixed 0000/healthy disks must proceed to quorum evaluation");
+            });
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("create bad disk dir");
+        let healthy_dir = tempfile::tempdir().expect("create healthy disk dir");
+        let root = dir.path().canonicalize().expect("canonicalize bad disk dir");
+        let root_test = rustix::process::geteuid().is_root();
+        if root_test {
+            std::fs::set_permissions(healthy_dir.path(), std::fs::Permissions::from_mode(0o777))
+                .expect("allow unprivileged child to initialize healthy disk");
+        }
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).expect("chmod 0000 bad disk root");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("find test executable"));
+        child
+            .args([
+                "--exact",
+                "disk::local::test::startup_unreadable_root_maps_to_file_access_denied_for_degraded_quorum",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, &root)
+            .env(CHILD_HEALTHY, healthy_dir.path());
+        if root_test {
+            child.gid(65534).uid(65534);
+        }
+        let output = child.output().expect("run unreadable-root child test");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("restore bad disk dir permissions");
+        assert!(
+            output.status.success(),
+            "0000 root regression failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[cfg(target_os = "linux")]

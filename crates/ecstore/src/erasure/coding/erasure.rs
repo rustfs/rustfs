@@ -1532,9 +1532,10 @@ impl Erasure {
                     .collect();
                 self.decode_data_and_parity(&mut rebuilt)?;
                 let mut full_shards = Vec::with_capacity(expected_shards);
-                for (index, slot) in rebuilt.into_iter().enumerate() {
-                    let shard =
-                        slot.ok_or_else(|| io::Error::other(format!("missing shard {index} after outlier reconstruction")))?;
+                for slot in rebuilt {
+                    let shard = slot.ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "missing shard after outlier reconstruction")
+                    })?;
                     full_shards.push(shard);
                 }
                 return Ok(Some((bad.into_vec(), full_shards)));
@@ -1620,7 +1621,7 @@ impl Erasure {
                 let mut scratch = vec![0u8; scratch_len];
                 let mut outputs: SmallVec<[&mut [u8]; 16]> = scratch.chunks_exact_mut(check_len).collect();
                 rs.encode_sep(&data_refs, &mut outputs)
-                    .map_err(|error| io::Error::other(format!("Reed-Solomon encode failed: {error:?}")))?;
+                    .map_err(|_| io::Error::other("Reed-Solomon encode failed"))?;
                 drop(outputs);
                 for (p_offset, expected_parity) in scratch.chunks_exact(check_len).enumerate() {
                     let idx = k + p_offset;
