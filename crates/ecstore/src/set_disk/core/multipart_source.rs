@@ -211,6 +211,44 @@ async fn inspect_slots(
     .await
 }
 
+/// A stale active root can survive on a disk that missed the abort. A root
+/// already participating in a native transition still belongs to recovery.
+pub(in crate::set_disk) async fn has_active_aborted_residue(
+    disks: &[Option<DiskStore>],
+    scope: (&str, &str, &str),
+    authority: &ProofVerificationContext,
+) -> Result<bool> {
+    let (bucket, object, path) = scope;
+    bind_multipart_proof_snapshot(disks, authority)?;
+    let mut active = false;
+    for (disk, inspected) in disks.iter().zip(inspect_slots(disks, path, None).await) {
+        if disk.is_none() {
+            continue;
+        }
+        let slot = match inspected {
+            Ok(slot) => slot,
+            Err(DiskError::FileCorrupt) => return Err(DiskError::FileCorrupt),
+            Err(_) => return Err(DiskError::ErasureWriteQuorum),
+        };
+        if slot.abort_round.is_some() || slot.has_any_abort_certificate() {
+            return Err(DiskError::ErasureWriteQuorum);
+        }
+        match slot.snapshot {
+            None if slot.root_missing => {}
+            Some(snapshot)
+                if snapshot.phase == MultipartSourcePhase::Active
+                    && snapshot.lineage.bucket == bucket
+                    && snapshot.lineage.object == object
+                    && snapshot.lineage.path == path =>
+            {
+                active = true
+            }
+            _ => return Err(DiskError::ErasureWriteQuorum),
+        }
+    }
+    Ok(active)
+}
+
 async fn disk_ids(disks: &[Option<DiskStore>]) -> Vec<Option<Uuid>> {
     join_all(disks.iter().map(|disk| async {
         match disk {

@@ -82,8 +82,8 @@ use crate::multipart_listing::paginate_multipart_listing;
 use crate::object_api::ObjectLockConfigSnapshot;
 use crate::set_disk::core::multipart_source::{
     MultipartListingCandidateDisposition, SourceCleanupAuthority, SourceRecovery, classify_multipart_listing_candidate,
-    cleanup_source_metadata, confirm_target, delete_closed_source, is_bucket_absence_candidate_retired, prepare_source_cleanup,
-    recover_source, upgrade_legacy_source,
+    cleanup_source_metadata, confirm_target, delete_closed_source, has_active_aborted_residue,
+    is_bucket_absence_candidate_retired, prepare_source_cleanup, recover_source, upgrade_legacy_source,
 };
 use crate::set_disk::mem;
 use crate::set_disk::metadata_sys;
@@ -4269,7 +4269,7 @@ impl SetDisks {
             let (candidates, unreadable) = self
                 .read_completed_multipart_candidates(&disks, bucket, object, upload_id, version)
                 .await?;
-            uncertain |= unreadable
+            uncertain |= unreadable > 0
                 || candidates.iter().flatten().any(|fi| {
                     rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID)
                         == Some(upload_id)
@@ -4302,30 +4302,32 @@ impl SetDisks {
         object: &str,
         upload_id: &str,
         version: Option<&str>,
-    ) -> Result<(Vec<Option<FileInfo>>, bool)> {
+    ) -> Result<(Vec<Option<FileInfo>>, usize)> {
+        fn unreadable_count(errors: &[Option<DiskError>]) -> usize {
+            errors
+                .iter()
+                .flatten()
+                .filter(|error| {
+                    !matches!(
+                        error,
+                        DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound
+                    )
+                })
+                .count()
+        }
         if let Some(version) = version {
             let (metadata, errors) = Self::read_all_fileinfo(disks, bucket, bucket, object, version, false, false, false).await?;
-            let unreadable_copy = errors.iter().flatten().any(|error| {
-                !matches!(
-                    error,
-                    DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound
-                )
-            });
+            let unreadable_copies = unreadable_count(&errors);
             let candidates = metadata
                 .into_iter()
                 .zip(errors)
                 .map(|(fi, error)| error.is_none().then_some(fi))
                 .collect();
-            return Ok((candidates, unreadable_copy));
+            return Ok((candidates, unreadable_copies));
         }
         let object_path = rustfs_utils::path::encode_dir_object(object);
         let (raw, errors) = Self::read_all_raw_file_info(disks, bucket, &object_path, false).await;
-        let mut unreadable_copy = errors.iter().flatten().any(|error| {
-            !matches!(
-                error,
-                DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound
-            )
-        });
+        let mut unreadable_copies = unreadable_count(&errors);
         let mut candidates = Vec::with_capacity(disks.len());
         for raw in raw {
             let Some(raw) = raw else {
@@ -4335,7 +4337,7 @@ impl SetDisks {
             let versions = match FileMeta::load(&raw.buf).and_then(|meta| meta.get_all_file_info_versions(bucket, object, true)) {
                 Ok(versions) => versions,
                 Err(_) => {
-                    unreadable_copy = true;
+                    unreadable_copies += 1;
                     candidates.push(None);
                     continue;
                 }
@@ -4350,13 +4352,13 @@ impl SetDisks {
             if matched.next().is_some() {
                 // Multiple matching versions on one disk are ambiguous,
                 // never extra votes or evidence of definite absence.
-                unreadable_copy = true;
+                unreadable_copies += 1;
                 candidates.push(None);
                 continue;
             }
             candidates.push(candidate);
         }
-        Ok((candidates, unreadable_copy))
+        Ok((candidates, unreadable_copies))
     }
 
     /// Prove an earlier completion before acknowledging or reclaiming an
@@ -4382,7 +4384,7 @@ impl SetDisks {
         // Otherwise try latest first, keeping the usual lost-response retry
         // on a single metadata fanout rather than decoding all versions.
         let version = stable_version.map(|version| version.to_string()).unwrap_or_default();
-        let (candidates, mut unreadable_copy) = self
+        let (candidates, mut unreadable_copies) = self
             .read_completed_multipart_candidates(&disks, bucket, object, upload_id, Some(&version))
             .await?;
         let (completed, mut matching_minority) = self
@@ -4401,7 +4403,7 @@ impl SetDisks {
             let (candidates, historical_unreadable) = self
                 .read_completed_multipart_candidates(&disks, bucket, object, upload_id, None)
                 .await?;
-            unreadable_copy = historical_unreadable;
+            unreadable_copies = historical_unreadable;
             let (completed, historical_minority) = self
                 .completed_multipart_write_quorum_candidate((bucket, object), upload_id, uploaded_parts, source, candidates, opts)
                 .await?;
@@ -4413,19 +4415,26 @@ impl SetDisks {
                     .map(Some);
             }
         }
-        if source.is_none() && unreadable_copy {
-            // A previously committed participant can be temporarily hidden.
-            // Absence requires readable evidence; do not turn uncertainty into
-            // NoSuchUpload or accept an unconfirmed read-quorum publication.
+        if source.is_none() {
+            let path = Self::validated_multipart_upload_path(bucket, object, upload_id, false)?;
+            if Self::has_multipart_aborted_marker(&disks, &path, min_multipart_write_quorum(disks.len())).await {
+                let active_residue =
+                    has_active_aborted_residue(&disks, (bucket, object, &path), &self.multipart_proof_verification_context())
+                        .await?;
+                // A rejoined stale upload and committed abort evidence identify
+                // the lost-marker-disk case. A partial target publication or an
+                // unobservable original participant still needs a retry.
+                let offline = disks.iter().filter(|disk| disk.is_none()).count();
+                let only_offline_gaps = unreadable_copies == offline && offline < min_multipart_write_quorum(disks.len());
+                if unreadable_copies == 0 || (only_offline_gaps && active_residue && !matching_minority) {
+                    return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+                }
+            }
+        }
+        if source.is_none() && unreadable_copies > 0 {
             return Err(DiskError::ErasureWriteQuorum.into());
         }
         if source.is_none() && matching_minority {
-            // All target slots were readable. A quorum abort marker can rule
-            // out replay of the remaining minority publication.
-            let upload_id_path = Self::get_upload_id_dir(bucket, object, upload_id);
-            if Self::has_multipart_aborted_marker(&disks, &upload_id_path, min_multipart_write_quorum(disks.len())).await {
-                return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
-            }
             return Err(to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]));
         }
         Ok(None)
@@ -5805,7 +5814,9 @@ impl SetDisks {
                     return Err(err);
                 }
                 let disks = self.get_disks_internal().await;
-                if Self::has_multipart_aborted_marker(&disks, &upload_id_path, min_multipart_write_quorum(disks.len())).await {
+                if opts.data_movement
+                    && Self::has_multipart_aborted_marker(&disks, &upload_id_path, min_multipart_write_quorum(disks.len())).await
+                {
                     return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
                 }
                 // An interrupted legacy marker upgrade can split the normal
@@ -22080,6 +22091,35 @@ mod multipart_staging_quota_tests {
             matches!(complete_two_loss_err, StorageError::InvalidUploadID(..)),
             "{complete_two_loss_err:?}"
         );
+
+        // The returned disk still has an active upload. Damage to its target
+        // metadata must stay retryable even with a committed abort marker.
+        let returned_disk = all_disks[3].as_ref().expect("rejoined fourth disk");
+        let target_meta = format!("quorum-aborted-obj/{STORAGE_FORMAT_FILE}");
+        returned_disk
+            .write_all(&bucket, &target_meta, Bytes::from_static(b"corrupt metadata"))
+            .await
+            .expect("write damaged target metadata to the rejoined disk");
+        let damaged = set
+            .clone()
+            .complete_multipart_upload(
+                &bucket,
+                "quorum-aborted-obj",
+                &upload2.upload_id,
+                vec![CompletePart {
+                    part_num: part2.part_num,
+                    etag: part2.etag.clone(),
+                    ..Default::default()
+                }],
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect_err("an unreadable online target cannot confirm a terminal abort");
+        assert!(matches!(damaged, StorageError::ErasureWriteQuorum), "{damaged:?}");
+        returned_disk
+            .delete(&bucket, &target_meta, Default::default())
+            .await
+            .expect("remove damaged target before the legacy rollout checks");
 
         // Mixed-version compatibility check (previous binary during rollout):
         // Simulate a previous binary that does not read `multipart-aborted/` records at all
