@@ -3286,6 +3286,9 @@ pub fn conv_part_err_to_int(err: &Option<Error>) -> usize {
         Some(DiskError::FileCorrupt) => CHECK_PART_FILE_CORRUPT,
         Some(DiskError::VolumeNotFound) => CHECK_PART_VOLUME_NOT_FOUND,
         Some(DiskError::DiskNotFound) => CHECK_PART_DISK_NOT_FOUND,
+        // A timed-out read yielded no integrity evidence. The I/O path already
+        // reports the timeout; repeating it for every part amplifies an outage.
+        Some(DiskError::Timeout) => CHECK_PART_UNKNOWN,
         None => CHECK_PART_SUCCESS,
         _ => {
             tracing::warn!(
@@ -3688,6 +3691,7 @@ mod tests {
             CHECK_PART_FILE_NOT_FOUND
         );
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::FileCorrupt))), CHECK_PART_FILE_CORRUPT);
+        assert_eq!(conv_part_err_to_int(&Some(DiskError::Timeout)), CHECK_PART_UNKNOWN);
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::Unexpected))), CHECK_PART_UNKNOWN);
     }
 

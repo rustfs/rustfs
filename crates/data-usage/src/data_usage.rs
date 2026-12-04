@@ -724,6 +724,16 @@ pub struct DataUsageSnapshotSetState {
 }
 
 impl DataUsageInfo {
+    pub fn bootstrap_marker(last_update: SystemTime, scanner_epoch: Option<u64>) -> Self {
+        Self {
+            last_update: Some(last_update),
+            scanner_epoch,
+            usage_snapshot_converged: Some(false),
+            usage_snapshot_bootstrap_pending: true,
+            ..Default::default()
+        }
+    }
+
     /// Whether the canonical root can supply completed values to a persisted usage view.
     pub fn is_completed_usage_baseline(&self) -> bool {
         self.is_complete_bucket_usage_snapshot()

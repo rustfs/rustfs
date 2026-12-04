@@ -55,6 +55,9 @@ fn completed_checkpoint_reuse_requires_unpublished_unchanged_coverage() {
     );
     for case in [
         "unpublished",
+        "same_cycle_handoff",
+        "bootstrap_cycle_zero",
+        "published_cycle_zero",
         "published",
         "missing_floor",
         "restart",
@@ -76,14 +79,23 @@ fn completed_checkpoint_reuse_requires_unpublished_unchanged_coverage() {
             tier_registry_generation: Some(2),
             checkpoint_identity: Some(identity),
             checkpoint_plan_digest: Some(coverage),
-            completed_checkpoint_cycle_floor: Some(7),
+            completed_checkpoint_cycle_floor: Some(ScannerPublicationFloor::Published(7)),
         };
         match case {
-            "published" => options.completed_checkpoint_cycle_floor = Some(8),
+            "published" => options.completed_checkpoint_cycle_floor = Some(ScannerPublicationFloor::Published(8)),
             "missing_floor" => options.completed_checkpoint_cycle_floor = None,
             "restart" => cache.info.scan_plan_digest = Some(DataUsageScanPlanDigest([4; 32])),
             "mutation" => cache.info.scan_coverage_digest = Some(DataUsageScanPlanDigest([4; 32])),
             "legacy" => cache.info.scan_coverage_digest = None,
+            "bootstrap_cycle_zero" | "published_cycle_zero" => {
+                cache.info.next_cycle = 0;
+                options.completed_checkpoint_cycle_floor = Some(if case == "bootstrap_cycle_zero" {
+                    ScannerPublicationFloor::Bootstrap
+                } else {
+                    ScannerPublicationFloor::Published(0)
+                });
+            }
+            "same_cycle_handoff" => cache.info.next_cycle = 9,
             "newer_cycle" => cache.info.next_cycle = 10,
             "newer_leader" => cache.info.leader_epoch = 13,
             "same_leader" => cache.info.leader_epoch = 12,
@@ -96,10 +108,16 @@ fn completed_checkpoint_reuse_requires_unpublished_unchanged_coverage() {
             "unpublished" => {}
             _ => unreachable!("all fixture cases are handled"),
         }
-        let state = current_cache_root_or_prepare_with_generation(&mut cache, "completed", source, 9, 12, plan, options);
-        assert_eq!(matches!(state, DataUsageCacheScanState::Current(_)), case == "unpublished", "{case}");
-        if case == "unpublished" {
-            assert_eq!(cache.info.next_cycle, 8, "adoption must not extend the saved receipt's lifetime");
+        let saved_cycle = cache.info.next_cycle;
+        let next_cycle = if saved_cycle == 0 { 0 } else { 9 };
+        let state = current_cache_root_or_prepare_with_generation(&mut cache, "completed", source, next_cycle, 12, plan, options);
+        let adopt = matches!(case, "unpublished" | "same_cycle_handoff" | "bootstrap_cycle_zero");
+        assert_eq!(matches!(state, DataUsageCacheScanState::Current(_)), adopt, "{case}");
+        if adopt {
+            assert_eq!(
+                cache.info.next_cycle, saved_cycle,
+                "adoption must not extend the saved receipt's lifetime"
+            );
             let DataUsageCacheScanState::Current(root) = state else { unreachable!() };
             assert_eq!(root.entry.objects, 3);
         }
@@ -140,8 +158,8 @@ fn completed_checkpoint_floor_requires_an_authoritative_baseline() {
         assert_eq!(
             completed_checkpoint_cycle_floor(Some(&bytes), &sources, 9, 12),
             match case {
-                "complete" => Some(7),
-                "bootstrap" => Some(0),
+                "complete" => Some(ScannerPublicationFloor::Published(7)),
+                "bootstrap" => Some(ScannerPublicationFloor::Bootstrap),
                 _ => None,
             },
             "{case}"
@@ -167,7 +185,7 @@ async fn run_full_cycle(
 ) -> (ScannerCycleResult, Option<DataUsageInfo>, Arc<ScannerCycleBudget>) {
     let baseline = baseline
         .map(|snapshot| Bytes::from(serde_json::to_vec(snapshot).expect("the actual candidate must encode as a baseline")));
-    run_full_cycle_at_epoch(store, cycle, LEADER_EPOCH, max_objects, baseline).await
+    run_full_cycle_at_epoch(store, cycle, LEADER_EPOCH, max_objects, baseline, true).await
 }
 
 async fn run_full_cycle_at_epoch(
@@ -176,6 +194,7 @@ async fn run_full_cycle_at_epoch(
     leader_epoch: u64,
     max_objects: Option<u64>,
     persisted_usage_baseline: Option<Bytes>,
+    requires_full_scan: bool,
 ) -> (ScannerCycleResult, Option<DataUsageInfo>, Arc<ScannerCycleBudget>) {
     let ctx = CancellationToken::new();
     let budget = ScannerCycleBudget::new_with_progress_tracking(
@@ -204,7 +223,7 @@ async fn run_full_cycle_at_epoch(
                 persisted_usage_baseline,
                 completed_bucket_baseline: Ok(None),
                 observed_usage_candidate: None,
-                requires_full_scan: true,
+                requires_full_scan,
                 service_cohort: None,
                 resolved_scope_observer: None,
                 post_walk_hook: None,
@@ -245,7 +264,7 @@ async fn checkpoint_small_budget_accumulates_completed_buckets_across_leaders() 
     let mut observations = Vec::new();
     for cycle in 1..=20 {
         let (result, usage, budget) =
-            run_full_cycle_at_epoch(&store, cycle, LEADER_EPOCH + cycle, Some(2), Some(baseline.clone())).await;
+            run_full_cycle_at_epoch(&store, cycle, LEADER_EPOCH + cycle, Some(2), Some(baseline.clone()), true).await;
         observations.push((cycle, result.status, budget.progress()));
         if result.status == ScannerCycleStatus::Complete {
             let usage = usage.expect("completed bounded sweep publishes usage");
@@ -332,7 +351,8 @@ async fn checkpoint_small_budget_accumulates_across_process_restarts() {
                     .expect("bootstrap baseline"),
             )
         };
-        let (result, usage, budget) = run_full_cycle_at_epoch(&store, cycle, LEADER_EPOCH + cycle, Some(2), Some(baseline)).await;
+        let (result, usage, budget) =
+            run_full_cycle_at_epoch(&store, cycle, LEADER_EPOCH + cycle, Some(2), Some(baseline), true).await;
         let complete = result.status == ScannerCycleStatus::Complete;
         if complete {
             let usage = usage.expect("complete sweep must publish");
@@ -482,7 +502,7 @@ async fn checkpoint_small_budget_accumulates_across_process_restarts() {
 
 #[tokio::test]
 #[serial]
-async fn checkpoint_resumes_across_a_maintenance_publication() {
+async fn checkpoint_resumes_across_maintenance_and_full_scan_requests() {
     let (_temp_dir, store) = setup_local_scanner_store(1, 1).await;
     clear_dirty_usage_buckets_for_tests();
     for bucket in ["hot-bucket", "idle-bucket"] {
@@ -596,9 +616,9 @@ async fn checkpoint_resumes_across_a_maintenance_publication() {
         "a maintenance publication keeps the coverage plan"
     );
 
-    // Cycle 3: the hot bucket resumes from its checkpoint and certifies;
-    // a fresh walk would have read all nine objects.
-    let (result, third, budget) = run_full_cycle(&store, 3, None, None).await;
+    // Cycle 3 does not force full work and lacks a baseline for prefix reuse.
+    // Its full traversal resumes and certifies without reading all nine objects.
+    let (result, third, budget) = run_full_cycle_at_epoch(&store, 3, LEADER_EPOCH, None, None, false).await;
     assert_eq!(result.status, ScannerCycleStatus::Complete, "the resumed cycle must publish");
     let third = third.expect("a complete cycle publishes");
     assert_eq!(result.pending_dirty_usage_buckets(), 0);

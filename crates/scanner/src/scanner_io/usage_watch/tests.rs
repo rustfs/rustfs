@@ -376,6 +376,32 @@ async fn background_keepalive_preserves_the_start_until_owner_cancel_and_expiry_
 }
 
 #[tokio::test]
+#[serial_test::serial]
+async fn unavailable_renewal_keeps_the_exact_live_revision_until_rejection_or_expiry() {
+    let (_disk, store) = crate::scanner_io::tests::setup_local_scanner_store(1, 1).await;
+    let bucket = "watch-retry";
+    store
+        .make_bucket(bucket, &crate::storage_api::scan::MakeBucketOptions::default())
+        .await
+        .unwrap();
+    let proof = ScannerUsageWatchProof::install_for_test(&store, bucket).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut current = Some(LiveUsageWatch {
+        start: proof.clone(),
+        deadline,
+    });
+    apply_watch_renewal(&store, &mut current, Err(WatchProbeError::Unavailable));
+    let retained = current.as_ref().unwrap();
+    assert_eq!(retained.deadline, deadline, "an unavailable producer does not extend the lease");
+    assert_eq!(retained.start, proof, "only the original revision can complete this walk");
+    assert!(proof.verify_with_store(&store).await);
+
+    apply_watch_renewal(&store, &mut current, Err(WatchProbeError::Invalid));
+    assert!(current.is_none());
+    assert!(!proof.verify_with_store(&store).await);
+}
+
+#[tokio::test]
 async fn watch_admission_is_bounded_and_releases_completed_members() {
     let (proof, _) = fixture();
     let mut cohort = ScannerUsageWatchCohort::default();
@@ -458,9 +484,51 @@ fn watched_coverage_survives_local_epoch_and_dirty_generation_changes() {
     assert_eq!(before.coverage, after.coverage);
     assert_ne!(before.reuse, after.reuse);
     assert_ne!(plans(identity, 10, false).coverage, plans(identity, 20, false).coverage);
+    let replica = crate::storage_api::scanner_io::BucketInfo {
+        created: Some(time::OffsetDateTime::UNIX_EPOCH),
+        ..bucket.clone()
+    };
+    assert_eq!(
+        before.coverage,
+        scanner_single_bucket_coverage_digest(&replica, source, Some(identity), proof.digest())
+    );
+    assert_ne!(
+        scanner_single_bucket_coverage_digest(&bucket, source, None, proof.digest()),
+        scanner_single_bucket_coverage_digest(&replica, source, None, proof.digest()),
+        "legacy buckets without an incarnation still use their listing identity"
+    );
     let replaced = DataUsageScanIdentity {
         tier_registry_generation: 3,
         ..identity
     };
     assert_ne!(before.coverage, plans(replaced, 10, true).coverage);
+}
+
+#[test]
+fn distributed_coverage_survives_leader_local_dirty_generation_changes_without_a_watch() {
+    use crate::scanner::scanner_activity_coverage_digest;
+    use crate::scanner_io::ScannerBucketPlanDigests;
+
+    let writer_a = crate::scanner::scanner_node_activity_for_tests("writer-a", 3, 12, true);
+    let writer_b = crate::scanner::scanner_node_activity_for_tests("writer-b", 7, 23, true);
+    let before = BTreeMap::from([
+        (LOCAL_SCANNER_ACTIVITY_NODE.into(), writer_a),
+        ("node-b".into(), writer_b.clone()),
+    ]);
+    let acknowledged = crate::scanner::scanner_node_activity_for_tests("writer-a", 3, 12, false);
+    let mut after = BTreeMap::from([
+        (LOCAL_SCANNER_ACTIVITY_NODE.into(), writer_b),
+        ("node-a".into(), acknowledged),
+    ]);
+    let plan = |snapshot: &ScannerActivitySnapshot, local, local_dirty| {
+        let activity = DataUsageScanPlanDigest(scanner_activity_coverage_digest(snapshot, local));
+        ScannerBucketPlanDigests::from_work_plans(activity, activity, Some(local_dirty), true)
+    };
+    let first = plan(&before, "node-a", 12);
+    let resumed = plan(&after, "node-b", 23);
+    assert_eq!(first.coverage, resumed.coverage);
+    assert_ne!(first.reuse, resumed.reuse);
+    let written = crate::scanner::scanner_node_activity_for_tests("writer-a", 4, 13, true);
+    after.insert("node-a".into(), written);
+    assert_ne!(first.coverage, plan(&after, "node-b", 23).coverage);
 }

@@ -337,13 +337,20 @@ pub(super) fn build_object_heal_request(
     scan_mode: HealScanMode,
     priority: HealChannelPriority,
 ) -> HealChannelRequest {
+    // Old pending records and unreadable metadata may have no reliable version.
+    // The immediate request and its persisted retry must allow the same actions.
+    let remove_corrupted = HEAL_DELETE_DANGLING
+        && version_id
+            .as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .is_some_and(|id| !id.is_nil());
     HealChannelRequest {
         bucket,
         object_prefix: Some(object),
         object_version_id: version_id,
         priority,
         scan_mode: Some(scan_mode),
-        remove_corrupted: Some(HEAL_DELETE_DANGLING),
+        remove_corrupted: Some(remove_corrupted),
         recreate_missing: Some(false),
         source: HealRequestSource::Scanner,
         ..HealChannelRequest::new()
@@ -360,9 +367,7 @@ pub(super) fn build_non_destructive_object_heal_request(
     scan_mode: HealScanMode,
     priority: HealChannelPriority,
 ) -> HealChannelRequest {
-    let mut request = build_object_heal_request(bucket, object, None, scan_mode, priority);
-    request.remove_corrupted = Some(false);
-    request
+    build_object_heal_request(bucket, object, None, scan_mode, priority)
 }
 
 #[cfg(test)]

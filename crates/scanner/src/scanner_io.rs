@@ -1029,7 +1029,9 @@ pub struct ScannerBucketScanPlan {
     /// coordinator restart or a maintenance publication does not turn a
     /// resumed sweep into mixed coverage.
     checkpoint_coverage_digest: DataUsageScanPlanDigest,
-    completed_checkpoint_cycle_floor: Option<u64>,
+    /// Distributed coverage already includes the coordinator's producer generations.
+    checkpoint_coverage_tracks_all_producers: bool,
+    completed_checkpoint_cycle_floor: Option<ScannerPublicationFloor>,
     requires_full_scan: bool,
     service_cohort: Option<Arc<StdMutex<ScannerServiceCohort>>>,
     // Cache work must invalidate on namespace completion even when its scoped baseline remains reusable.
@@ -1097,8 +1099,18 @@ pub(crate) fn scanner_single_bucket_coverage_digest(
     activity: DataUsageScanPlanDigest,
 ) -> DataUsageScanPlanDigest {
     let mut hasher = Sha256::new();
-    hasher.update(b"scanner-single-bucket-coverage-v3");
-    hasher.update(scanner_bucket_plan_digest(std::slice::from_ref(bucket), activity.0).0);
+    hasher.update(b"scanner-single-bucket-coverage-v4");
+    let identity = identity.filter(crate::DataUsageScanIdentity::is_valid);
+    if identity.is_some() {
+        // Bucket inventory time comes from a quorum listing. Once storage has
+        // identified the incarnation, a different listing reply adds no fence.
+        hasher.update(activity.0);
+        let name = bucket.name.as_bytes();
+        hasher.update(u64::try_from(name.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hasher.update(name);
+    } else {
+        hasher.update(scanner_bucket_plan_digest(std::slice::from_ref(bucket), activity.0).0);
+    }
     hasher.update(u64::try_from(source.pool_index).unwrap_or(u64::MAX).to_be_bytes());
     hasher.update(u64::try_from(source.set_index).unwrap_or(u64::MAX).to_be_bytes());
     if let Some(identity) = identity {
@@ -1169,6 +1181,17 @@ fn scanner_bucket_work_digest(
     DataUsageScanPlanDigest(hasher.finalize().into())
 }
 
+// Scheduling can force a full cycle even when this bucket is already walking
+// every entry. Only the actual walk mode and prefix selection affect coverage.
+fn scanner_bucket_checkpoint_work_digest(
+    activity: DataUsageScanPlanDigest,
+    scan_mode: HealScanMode,
+    prefix_scope: Option<&ScannerBucketPrefixScanScope>,
+) -> DataUsageScanPlanDigest {
+    let coverage = scanner_bucket_work_digest(activity, scan_mode, false);
+    prefix_scope.map_or(coverage, |scope| scope.checkpoint_digest(coverage))
+}
+
 fn scanner_bucket_cache_digest(
     scan_plan_digest: DataUsageScanPlanDigest,
     dirty_generation: Option<u64>,
@@ -1194,13 +1217,14 @@ impl ScannerBucketPlanDigests {
         reuse: DataUsageScanPlanDigest,
         coverage: DataUsageScanPlanDigest,
         dirty_generation: Option<u64>,
-        producer_watch_active: bool,
+        coverage_tracks_all_producers: bool,
     ) -> Self {
         Self {
             reuse: scanner_bucket_cache_digest(reuse, dirty_generation),
-            // Coverage under a renewed producer watch already binds every
-            // producer revision. Only reuse depends on coordinator-local dirtiness.
-            coverage: if producer_watch_active {
+            // A producer watch or a complete distributed activity snapshot
+            // already binds all writers. A leader-local report would add a
+            // second, unstable identity to the same distributed coverage.
+            coverage: if coverage_tracks_all_producers {
                 coverage
             } else {
                 scanner_bucket_cache_digest(coverage, dirty_generation)

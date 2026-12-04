@@ -1063,7 +1063,7 @@ async fn scan_and_persist_local_bucket_with_store(
         && cache.info.scan_plan_digest == Some(scan_plan_digest)
         && checkpoint_plan_digest.is_some()
         && cache.info.scan_coverage_digest == checkpoint_plan_digest
-        && cache.info.next_cycle < next_cycle
+        && cache.info.next_cycle <= next_cycle
     {
         let baseline = read_config(store.clone(), crate::DATA_USAGE_OBJ_NAME_PATH.as_str())
             .await
@@ -1280,7 +1280,7 @@ async fn scan_and_persist_local_bucket_with_store(
                         leader_epoch,
                     },
                     &cache_name,
-                    &checkpoint,
+                    &Arc::new(checkpoint),
                     &mut revisions,
                 )
                 .await
@@ -1373,8 +1373,9 @@ async fn scan_and_persist_local_bucket_with_store(
     // Each physical main/backup PUT must still prove the epoch captured before
     // the scan. A movement transition that starts and ends during the scan
     // therefore cannot admit the stale cache under the new epoch.
+    let cache = Arc::new(cache);
     let save_result = cache
-        .save_with_revisions_for_epoch(set.clone(), &cache_name, &revisions, expected_publication_epoch, CancellationToken::new())
+        .save_checkpoint_for_epoch(set.clone(), &cache_name, &revisions, expected_publication_epoch, CancellationToken::new())
         .await;
     done_save();
     if let Err(err) = save_result {
@@ -1568,9 +1569,9 @@ pub(crate) async fn scan_remote_bucket(
                         )));
                     }
                     Ok(Err(err)) if err.is_internode_http_status(429) => {
-                        return Err(RemoteScannerFailure::retry_bucket(StorageError::other(format!(
-                            "remote namespace scanner worker rejected zero-progress work: {err}"
-                        ))));
+                        // A previous coordinator can still be closing this disk's walk.
+                        // Leave its checkpoint available for the next turn at this endpoint.
+                        return Ok(RemoteScannerOutcome::Partial);
                     }
                     Ok(Err(err)) => {
                         budget.cancel_after_unreported_remote_progress();

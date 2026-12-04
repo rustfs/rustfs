@@ -45,6 +45,7 @@ fn companion_snapshot(bucket: &str, incarnation: uuid::Uuid) -> DataUsageInfo {
     snapshot.usage_snapshot_bucket_observations.insert(
         bucket.to_string(),
         DataUsageBucketObservation {
+            local_walk_started_at: None,
             version: DATA_USAGE_BUCKET_OBSERVATION_VERSION,
             usage: observed,
             snapshot_identity: snapshot.snapshot_identity(),
@@ -143,6 +144,100 @@ async fn strict_snapshot_observations_require_visible_current_all_source_travers
     let recreated = load_admin_usage_snapshot(store, &allowed).await.unwrap();
     assert!(recreated.observed_buckets.is_empty());
     assert_eq!(recreated.unmeasured_buckets, allowed);
+}
+
+#[test]
+fn bootstrap_leader_change_retains_only_incarnation_checked_admin_observations() {
+    let bucket = "cold-bucket";
+    let id = uuid::Uuid::from_u128(7);
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    let old = DataUsageInfo::bootstrap_marker(start, Some(2));
+    let new = DataUsageInfo::bootstrap_marker(start, Some(3));
+    let mut observed = companion_snapshot(bucket, id);
+    observed.usage_snapshot_complete = false;
+    observed.usage_snapshot_partial = true;
+    observed.usage_snapshot_authoritative_baseline = Some(old.snapshot_identity());
+    assert!(observed_data_usage_is_newer(&observed, &old));
+    assert!(!observed_data_usage_is_newer(&observed, &new), "the publication fence still advances");
+
+    let (mut selected, _) = select_admin_data_usage_snapshot(new.clone(), true, Some(observed.clone()));
+    assert!(selected.buckets_usage.is_empty());
+    assert!(selected.bucket_sizes.is_empty());
+    assert!(selected.is_valid_partial_snapshot());
+    let mut recreated = selected.clone();
+    let different_id = uuid::Uuid::from_u128(8);
+    assert_eq!(
+        recreated.project_bucket_observations_for_admin(&HashMap::from([(bucket.to_owned(), different_id.to_string())])),
+        0
+    );
+    assert_eq!(
+        selected.project_bucket_observations_for_admin(&HashMap::from([(bucket.to_owned(), id.to_string())])),
+        1
+    );
+    assert_eq!(selected.buckets_usage[bucket].size, 250);
+    assert_eq!(selected.buckets_usage[bucket].usage_value_state, Some(BucketUsageValueState::Observed));
+    assert!(!selected.is_complete_bucket_usage_snapshot());
+
+    let mut nonempty = new.clone();
+    nonempty.buckets_usage = observed.buckets_usage.clone();
+    for other in [
+        nonempty,
+        DataUsageInfo::bootstrap_marker(start + Duration::from_secs(1), Some(3)),
+    ] {
+        let (selected, _) = select_admin_data_usage_snapshot(other.clone(), true, Some(observed.clone()));
+        assert_eq!(selected, other);
+    }
+    let rebuilt = DataUsageInfo {
+        usage_snapshot_rebuild_generation: Some(uuid::Uuid::from_u128(17).to_string()),
+        ..new.clone()
+    };
+    assert_eq!(select_admin_data_usage_snapshot(rebuilt.clone(), true, Some(observed.clone())).0, rebuilt);
+    let mut same_generation = observed.clone();
+    same_generation.usage_snapshot_rebuild_generation = rebuilt.usage_snapshot_rebuild_generation.clone();
+    assert!(
+        select_admin_data_usage_snapshot(rebuilt, true, Some(same_generation))
+            .0
+            .is_valid_partial_snapshot()
+    );
+    assert_eq!(select_admin_data_usage_snapshot(new.clone(), false, Some(observed)).0, new);
+}
+
+#[tokio::test]
+#[serial]
+async fn unshaded_bucket_walk_supersedes_only_prior_admin_mutations() {
+    clear_usage_memory_cache_for_test().await;
+    let bucket = "unshaded-bucket";
+    let id = uuid::Uuid::from_u128(7);
+    let mut root = companion_snapshot(bucket, id);
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(37);
+    let observation = root.usage_snapshot_bucket_observations.get_mut(bucket).unwrap();
+    observation.local_walk_started_at = Some(start);
+    observation.sources[0].scanner_cycle = 9;
+    observation.sources[0].started_plan = observation.sources[0].requested_plan;
+    let incarnations = HashMap::from([(bucket.to_owned(), id.to_string())]);
+    assert!(root.usage_snapshot_bucket_observations[bucket].matches_snapshot(&root, &id.to_string()));
+    let starts = HashMap::from([(bucket.to_owned(), start)]);
+    for (mutation, expected) in [
+        (start - Duration::from_secs(1), 250),
+        (start, 99),
+        (start + Duration::from_secs(1), 99),
+    ] {
+        let mut local = cached_bucket_usage_now(BucketUsageInfo {
+            size: 99,
+            bucket_incarnation: Some(id.to_string()),
+            ..Default::default()
+        });
+        local.authoritative = true;
+        local.dirty = true;
+        local.usage_updated_at = mutation;
+        memory_cache().write().await.insert(bucket.to_owned(), local);
+        let mut response = root.clone();
+        assert_eq!(response.project_bucket_observations_for_admin(&incarnations), 1);
+        apply_bucket_usage_memory_overlay_with_walks(&mut response, true, &starts).await;
+        assert_eq!(response.buckets_usage[bucket].size, expected);
+        assert_eq!(memory_cache().read().await[bucket].usage.size, 99, "admin projection cannot rebase quota");
+    }
+    clear_usage_memory_cache_for_test().await;
 }
 
 #[test]
@@ -438,13 +533,7 @@ async fn blocked_companion_identity_stays_unknown_without_delaying_healthy_bucke
     assert_eq!(response.buckets_usage[healthy].size, 250);
     assert_eq!(response.buckets_usage[healthy].usage_value_state, Some(BucketUsageValueState::Observed));
     assert!(response.usage_snapshot_admin_projection);
-    assert!(
-        ADMIN_DATA_USAGE_SNAPSHOT_REFRESH
-            .get()
-            .expect("admin refresh mutex")
-            .try_lock()
-            .is_ok()
-    );
+    assert!(ADMIN_DATA_USAGE_SNAPSHOT_REFRESH.try_lock().is_ok());
     drop(blocked_guard);
     let recovered = load_admin_data_usage_from_backend_cached(store.clone())
         .await
@@ -811,4 +900,40 @@ async fn admin_overlay_flags_only_change_keeps_identity_bound_cold_usage() {
     assert!(!response.is_valid_partial_snapshot());
     clear_usage_memory_cache_for_test().await;
     invalidate_data_usage_snapshot_cache().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn stalled_admin_refresh_uses_only_a_still_valid_cached_generation() {
+    use crate::bucket::metadata_sys::test_support::isolated_store_over_temp_disks;
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    invalidate_data_usage_snapshot_cache().await;
+    let original = data_usage_info_for_test("existing", 3, 42, SystemTime::UNIX_EPOCH);
+    *admin_data_usage_snapshot_cache().write().await = Some(CachedDataUsageSnapshot {
+        snapshot: Some(UsageSnapshot::new(original.clone(), false)),
+        last_load_failed: false,
+        loaded_at: tokio::time::Instant::now() - Duration::from_secs(DATA_USAGE_CACHE_TTL_SECS),
+        degraded_baseline: HashMap::new(),
+    });
+    let _held = ADMIN_DATA_USAGE_SNAPSHOT_REFRESH.lock().await;
+    assert_eq!(
+        load_admin_data_usage_snapshot_cached(store.clone())
+            .await
+            .expect("retain the original as-of"),
+        original
+    );
+    admin_data_usage_snapshot_cache()
+        .write()
+        .await
+        .as_mut()
+        .expect("cached snapshot")
+        .loaded_at -= Duration::from_secs(DATA_USAGE_CACHE_TTL_SECS);
+    assert!(
+        matches!(load_admin_data_usage_snapshot_cached(store.clone()).await, Err(Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut)
+    );
+    invalidate_data_usage_snapshot_cache().await;
+    let err = load_admin_data_usage_snapshot_cached(store)
+        .await
+        .expect_err("a retired snapshot cannot be returned");
+    assert!(matches!(err, Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut));
 }

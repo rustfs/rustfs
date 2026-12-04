@@ -22,7 +22,7 @@ use super::storage_api::admin_usecase::capacity::{
 use super::storage_api::admin_usecase::contract::StorageAdminApi;
 use super::storage_api::admin_usecase::contract::bucket::{BucketOperations as _, BucketOptions};
 use super::storage_api::admin_usecase::data_usage::load_admin_data_usage_with_memory_overlay;
-use super::storage_api::admin_usecase::{ECStore, EndpointServerPools};
+use super::storage_api::admin_usecase::{ECStore, EndpointServerPools, StorageError};
 use crate::app::runtime_sources::{
     AppContext, current_app_context, current_endpoints_handle, current_object_store_handle_for_context,
 };
@@ -37,10 +37,36 @@ use rustfs_data_usage::DataUsageInfo;
 use rustfs_madmin::{InfoMessage, StorageInfo};
 use rustfs_s3_types::S3ErrorCode;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 pub type AdminUsecaseResult<T> = Result<T, ApiError>;
+
+const DATA_USAGE_AUXILIARY_TIMEOUT: Duration = Duration::from_secs(2);
+type CapacityProbeCache = moka::future::Cache<uuid::Uuid, Arc<StorageInfo>>;
+static DATA_USAGE_CAPACITY: LazyLock<CapacityProbeCache> = LazyLock::new(|| {
+    moka::future::Cache::builder()
+        .max_capacity(16)
+        .time_to_live(Duration::from_secs(30))
+        .build()
+});
+
+async fn data_usage_capacity(
+    cache: &CapacityProbeCache,
+    store_id: uuid::Uuid,
+    probe: impl std::future::Future<Output = StorageInfo>,
+) -> Option<Arc<StorageInfo>> {
+    let refresh = cache.try_get_with(store_id, async {
+        let observed = probe.await;
+        if observed.disks.is_empty() {
+            Err(())
+        } else {
+            Ok(Arc::new(observed))
+        }
+    });
+    tokio::time::timeout(DATA_USAGE_AUXILIARY_TIMEOUT, refresh).await.ok()?.ok()
+}
 
 /// `waitingReason` value reported while a pool is paused on target capacity.
 const DECOMMISSION_WAITING_REASON_CAPACITY: &str = "capacity";
@@ -237,8 +263,14 @@ impl DefaultAdminUsecase {
         Self::app_error(code, message)
     }
 
-    fn map_data_usage_load_result<E>(result: Result<DataUsageInfo, E>) -> AdminUsecaseResult<DataUsageInfo> {
-        result.map_err(|_| Self::app_error(S3ErrorCode::InternalError, "load_data_usage_from_backend failed"))
+    fn map_data_usage_load_result(result: Result<DataUsageInfo, StorageError>) -> AdminUsecaseResult<DataUsageInfo> {
+        result.map_err(|error| {
+            if error.is_transient_read_failure() {
+                Self::app_error_default(S3ErrorCode::ServiceUnavailable)
+            } else {
+                Self::app_error(S3ErrorCode::InternalError, "load_data_usage_from_backend failed")
+            }
+        })
     }
 
     /// Narrow a snapshot to the buckets it actually measured, or discard it.
@@ -340,18 +372,28 @@ impl DefaultAdminUsecase {
     /// This path never triggers a live full-version listing
     /// (rustfs/backlog#1306); freshness is owned by the scanner.
     pub(crate) async fn query_data_usage_info_with_store(store: Arc<ECStore>) -> AdminUsecaseResult<DataUsageInfo> {
-        let info = Self::map_data_usage_load_result(load_admin_data_usage_with_memory_overlay(store.clone()).await)?;
-        let buckets = store
-            .list_bucket(&BucketOptions {
-                cached: true,
-                no_metadata: true,
-                ..Default::default()
-            })
-            .await
-            .map_err(|_| Self::app_error(S3ErrorCode::InternalError, "list_bucket failed"))?;
-        let mut info = Self::present_identity_bound_data_usage_snapshot(info, buckets.into_iter().map(|bucket| bucket.name));
-
-        let storage_info = StorageAdminApi::storage_info(store.as_ref()).await;
+        let options = BucketOptions {
+            cached: true,
+            no_metadata: true,
+            ..Default::default()
+        };
+        let (usage, namespace, capacity) = tokio::join!(
+            load_admin_data_usage_with_memory_overlay(store.clone()),
+            tokio::time::timeout(DATA_USAGE_AUXILIARY_TIMEOUT, store.list_bucket(&options)),
+            data_usage_capacity(&DATA_USAGE_CAPACITY, store.id, StorageAdminApi::storage_info(store.as_ref())),
+        );
+        let info = Self::map_data_usage_load_result(usage)?;
+        let mut info = match namespace {
+            Ok(Ok(buckets)) => {
+                Self::present_identity_bound_data_usage_snapshot(info, buckets.into_iter().map(|bucket| bucket.name))
+            }
+            Ok(Err(error)) if error.is_transient_read_failure() => Self::present_usage_without_namespace(info),
+            Ok(Err(_)) => return Err(Self::app_error(S3ErrorCode::InternalError, "list_bucket failed")),
+            Err(_) => Self::present_usage_without_namespace(info),
+        };
+        // Bucket usage already carries its own proof. Slow physical-capacity
+        // diagnostics must not suppress it or overwrite its measurement time.
+        let Some(storage_info) = capacity else { return Ok(info) };
 
         // Keep the same capacity correction behavior as the previous admin handler implementation.
         const MAX_REASONABLE_CAPACITY: u64 = 100_000 * 1024 * 1024 * 1024 * 1024; // 100 PiB
@@ -416,6 +458,21 @@ impl DefaultAdminUsecase {
         );
 
         Ok(info)
+    }
+
+    fn present_usage_without_namespace(info: DataUsageInfo) -> DataUsageInfo {
+        // The storage projection has verified these bucket incarnations on
+        // this request. Without a current inventory, completeness is unknown.
+        let verified = info.buckets_usage.keys().cloned().collect::<Vec<_>>();
+        let mut info = Self::present_identity_bound_data_usage_snapshot(info, verified);
+        if info.buckets_usage.is_empty() {
+            return DataUsageInfo::default();
+        }
+        info.usage_snapshot_admin_projection = true;
+        info.usage_snapshot_complete = false;
+        info.usage_snapshot_partial = true;
+        info.usage_snapshot_converged = Some(false);
+        info
     }
 
     pub async fn execute_list_pool_statuses(&self) -> AdminUsecaseResult<Vec<PoolStatus>> {
@@ -820,6 +877,63 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn usage_capacity_is_bounded_and_reuses_one_store_observation() {
+        let cache = CapacityProbeCache::new(4);
+        let store = uuid::Uuid::new_v4();
+        let start = tokio::time::Instant::now();
+        assert!(data_usage_capacity(&cache, store, std::future::pending()).await.is_none());
+        assert_eq!(start.elapsed(), DATA_USAGE_AUXILIARY_TIMEOUT);
+        let observed = StorageInfo {
+            disks: vec![Default::default()],
+            ..Default::default()
+        };
+        let initial = data_usage_capacity(&cache, store, std::future::ready(observed))
+            .await
+            .expect("completed probe");
+        let reused = data_usage_capacity(&cache, store, async { panic!("fresh cached observation was probed again") })
+            .await
+            .expect("cached result");
+        assert!(Arc::ptr_eq(&initial, &reused));
+        assert!(
+            data_usage_capacity(&cache, uuid::Uuid::new_v4(), std::future::ready(StorageInfo::default()))
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn incomplete_live_namespace_never_certifies_projected_totals() {
+        let info = DataUsageInfo {
+            usage_snapshot_admin_projection: true,
+            buckets_usage: std::collections::HashMap::from([(
+                "healthy".into(),
+                rustfs_data_usage::BucketUsageInfo {
+                    size: 42,
+                    ..Default::default()
+                },
+            )]),
+            usage_snapshot_converged: Some(true),
+            ..Default::default()
+        };
+        let projected = DefaultAdminUsecase::present_usage_without_namespace(info);
+        assert_eq!(projected.buckets_usage["healthy"].size, 42);
+        assert_eq!(projected.usage_snapshot_converged, Some(false));
+        assert!(!projected.usage_snapshot_complete);
+        assert!(projected.usage_snapshot_partial);
+        let previously_empty = DataUsageInfo {
+            last_update: Some(std::time::SystemTime::now()),
+            usage_snapshot_complete: true,
+            usage_snapshot_converged: Some(true),
+            ..Default::default()
+        };
+        assert!(previously_empty.is_complete_bucket_usage_snapshot());
+        assert_eq!(
+            DefaultAdminUsecase::present_usage_without_namespace(previously_empty),
+            DataUsageInfo::default()
+        );
+    }
+
     #[test]
     fn admin_pool_diagnostic_serializes_availability_and_freshness() {
         let item = DefaultAdminUsecase::pool_list_item_from_diagnostic(
@@ -881,11 +995,19 @@ mod tests {
         let subscriber = Registry::default().with(RejectEvents);
 
         tracing::subscriber::with_default(subscriber, || {
-            let err = DefaultAdminUsecase::map_data_usage_load_result::<&str>(Err("sensitive disk path"))
+            let err = DefaultAdminUsecase::map_data_usage_load_result(Err(StorageError::other("sensitive disk path")))
                 .expect_err("load failure must reach the response");
             assert_eq!(err.code, S3ErrorCode::InternalError);
             assert_eq!(err.message, "load_data_usage_from_backend failed");
         });
+    }
+
+    #[test]
+    fn unavailable_usage_read_returns_a_retryable_admin_error() {
+        for error in [StorageError::Timeout, StorageError::ErasureReadQuorum] {
+            let result = DefaultAdminUsecase::map_data_usage_load_result(Err(error)).expect_err("unknown measurement");
+            assert_eq!(result.code, S3ErrorCode::ServiceUnavailable);
+        }
     }
 
     /// Narrow a snapshot no overlay has touched, judging it as persisted.

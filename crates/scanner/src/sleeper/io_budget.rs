@@ -397,7 +397,7 @@ pub(crate) fn current_disk_io_budget_config() -> ScannerDiskIoBudgetConfig {
 
 /// Look up or create the budget for one local disk path. Walkers that share
 /// a disk share its buckets; the media is detected once per path.
-pub(crate) fn disk_io_budget_for(disk_path: &Path) -> Arc<ScannerDiskIoBudget> {
+pub fn disk_io_budget_for(disk_path: &Path) -> Arc<ScannerDiskIoBudget> {
     let key = disk_path.to_string_lossy().into_owned();
     let mut registry = DISK_IO_BUDGETS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(budget) = registry.get(&key) {

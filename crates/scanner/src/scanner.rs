@@ -706,12 +706,8 @@ pub(super) fn data_usage_info_is_bootstrap_pending(info: &DataUsageInfo) -> bool
 
 pub(super) fn scanner_usage_bootstrap_marker(last_update: std::time::SystemTime, scanner_epoch: Option<u64>) -> DataUsageInfo {
     DataUsageInfo {
-        last_update: Some(last_update),
-        scanner_epoch,
-        usage_snapshot_converged: Some(false),
-        usage_snapshot_bootstrap_pending: true,
         usage_snapshot_rebuild_generation: Some(uuid::Uuid::new_v4().to_string()),
-        ..Default::default()
+        ..DataUsageInfo::bootstrap_marker(last_update, scanner_epoch)
     }
 }
 
@@ -1397,7 +1393,9 @@ impl ScannerUsageBootstrapRebuild {
 
     fn wait_plan(self, mut plan: ScannerCycleWaitPlan, convergence_retry_interval: Option<Duration>) -> ScannerCycleWaitPlan {
         if self.pending && convergence_retry_interval.is_none() {
-            plan.delay = Duration::ZERO;
+            // Startup already runs the first cycle immediately. A persistent
+            // unreadable bucket must not leave bootstrap spinning indefinitely.
+            plan.delay = plan.delay.min(Duration::from_secs(3));
         }
         plan
     }
@@ -4727,11 +4725,11 @@ pub(crate) use activity::scanner_node_activity_for_tests;
 pub use activity::scanner_topology_digest;
 pub(crate) use activity::{
     LOCAL_SCANNER_ACTIVITY_NODE, ScannerActivityGuardrailVeto, ScannerActivitySnapshot, ScannerDirtyUsageAcknowledgement,
-    ScannerDirtyUsageAcknowledgementKind, probe_scanner_activity, scanner_activity_allows_usage_publication,
-    scanner_activity_bucket_reuse_digest, scanner_activity_coverage_digest, scanner_activity_dirty_usage_state_for_host,
-    scanner_activity_guardrail_veto, scanner_activity_publication_lease_targets, scanner_activity_snapshot_digest,
-    scanner_activity_structural_digest, scanner_activity_usage_watch_structure_digest, scanner_dirty_usage_acknowledgements,
-    scanner_peer_dirty_usage_moved,
+    ScannerDirtyUsageAcknowledgementKind, probe_scanner_activity, scanner_activity_allows_read_only_handoff,
+    scanner_activity_allows_usage_publication, scanner_activity_bucket_reuse_digest, scanner_activity_coverage_digest,
+    scanner_activity_dirty_usage_state_for_host, scanner_activity_guardrail_veto, scanner_activity_publication_lease_targets,
+    scanner_activity_snapshot_digest, scanner_activity_structural_digest, scanner_activity_usage_watch_structure_digest,
+    scanner_dirty_usage_acknowledgements, scanner_peer_dirty_usage_moved,
 };
 pub(crate) use activity::{ScannerCycleOutcome, scanner_cycle_outcome_with_pending_maintenance};
 pub use backlog::{

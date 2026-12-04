@@ -706,10 +706,50 @@ where
     resolve_scanner_bucket_scan_scope(store, distributed, resolution).await
 }
 
+// A peer can be absent during the first inventory and available a moment
+// later. Establish a complete inventory before paying for a full walk. A
+// persistently degraded set still gets its original, non-certifying work.
+async fn settle_bucket_listing<F, Fut>(
+    initial: crate::storage_api::ScannerBucketListing,
+    ctx: &CancellationToken,
+    remaining: Option<Duration>,
+    mut read: F,
+) -> crate::storage_api::ScannerBucketListing
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<crate::storage_api::ScannerBucketListing>>,
+{
+    if initial.topology_complete {
+        return initial;
+    }
+    // The storage monitor attaches missing startup drives after five seconds,
+    // then reconnects every fifteen seconds. Leave most of a short cycle
+    // available for the healthy buckets even if a drive stays offline.
+    let max_wait = Duration::from_secs(24);
+    let wait = remaining.map_or(max_wait, |left| max_wait.min(left / 4));
+    let probe = async {
+        for delay in [1, 5, 15] {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            if let Some(listing) = read().await
+                && listing.topology_complete
+            {
+                return Some(listing);
+            }
+        }
+        None
+    };
+    tokio::select! {
+        biased;
+        _ = ctx.cancelled() => initial,
+        result = tokio::time::timeout(wait, probe) => result.ok().flatten().unwrap_or(initial),
+    }
+}
+
 pub(crate) async fn nsscanner_with_storage_status_scoped<S>(store: &S, request: ScannerCycleRequest) -> Result<ScannerCycleResult>
 where
     S: ScannerStorage,
 {
+    let walk_started_at = SystemTime::now();
     let ScannerCycleRequest {
         owner_ctx,
         ctx,
@@ -823,7 +863,16 @@ where
         }
     };
     let dirty_usage_cutoff = dirty_usage_listing_cutoff();
-    let bucket_listing = store.list_bucket_for_scanner(&BucketOptions::default()).await?;
+    let listing_options = BucketOptions::default();
+    let bucket_listing = store.list_bucket_for_scanner(&listing_options).await?;
+    let bucket_listing = if distributed {
+        settle_bucket_listing(bucket_listing, &child_token, budget.remaining_config().max_duration, || async {
+            store.list_bucket_for_scanner(&listing_options).await.ok()
+        })
+        .await
+    } else {
+        bucket_listing
+    };
     #[cfg(test)]
     run_bucket_listing_window_hook_for_tests();
     let mut bucket_plan_complete = bucket_listing.topology_complete;
@@ -1082,7 +1131,13 @@ where
     let serial_progress_accounting = budget.requires_serial_progress_accounting();
     let set_scan_limit = scanner_budgeted_concurrency_limit(dispatch_limit, serial_progress_accounting);
     let bucket_failures = ScannerBucketFailureState::default();
-    let usage_watch_store = store.scanner_usage_watch_store_handle().await;
+    let usage_watch_store = if rustfs_utils::get_env_bool(rustfs_config::ENV_SCANNER_READ_ONLY_HANDOFF, false)
+        && crate::scanner::scanner_activity_allows_read_only_handoff(&activity_before)
+    {
+        None
+    } else {
+        store.scanner_usage_watch_store_handle().await
+    };
     // A later turn may complete one source's partial bucket; another source's
     // unresolved bucket must still veto complete coverage.
     let source_failures: Vec<ScannerBucketFailureState> = (0..total_results)
@@ -1203,6 +1258,7 @@ where
                 digest: structural_scan_plan_digest,
                 bucket_coverage_digest,
                 checkpoint_coverage_digest,
+                checkpoint_coverage_tracks_all_producers: local_node != crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE,
                 completed_checkpoint_cycle_floor,
                 requires_full_scan,
                 service_cohort: service_cohort.clone(),
@@ -1864,8 +1920,32 @@ where
         send_data_usage_update(&updates, data_usage_info).await?;
         true
     } else if !owner_ctx.is_cancelled()
-        && let Some((data_usage_info, _)) = observational_usage
+        && let Some((mut data_usage_info, _)) = observational_usage
     {
+        // One process owns the request-side usage overlay and its clock in this mode.
+        // Its pre-walk writes may yield to a new, unshaded bucket observation. Any
+        // later write still wins. This carries no quota or dirty-ACK authority.
+        if !distributed
+            && result.is_ok()
+            && bucket_plan_complete
+            && scan_scope_matches
+            && !publication_blocked
+            && dirty_usage_status == DirtyUsageSnapshotStatus::Current
+            && activity_status == ScannerCycleActivityStatus::Unchanged
+        {
+            for (bucket, observation) in &mut data_usage_info.usage_snapshot_bucket_observations {
+                if !uncertified_buckets.contains(bucket)
+                    && observation.completed_at >= walk_started_at
+                    && observation.sources.iter().all(|source| {
+                        (source.scanner_epoch, source.scanner_cycle) == (leader_epoch, want_cycle)
+                            && source.started_plan == source.requested_plan
+                    })
+                    && peer_certification::bucket_completed_in_all_sources(bucket, &expected_sources, &completions).is_some()
+                {
+                    observation.local_walk_started_at = Some(walk_started_at);
+                }
+            }
+        }
         publish_observational_snapshot(&updates, data_usage_info).await?
     } else {
         false
@@ -2113,5 +2193,53 @@ mod collector_summary_tests {
             ),
             ScannerCycleStatus::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable),
         );
+    }
+}
+
+#[cfg(test)]
+mod inventory_settle_tests {
+    use super::*;
+    use crate::storage_api::ScannerBucketListing;
+
+    fn listing(name: &str, topology_complete: bool) -> ScannerBucketListing {
+        ScannerBucketListing {
+            buckets: vec![BucketInfo {
+                name: name.into(),
+                ..Default::default()
+            }],
+            set_buckets: Vec::new(),
+            topology_complete,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_inventory_replaces_a_transient_partial_only_with_a_complete_read() {
+        let token = CancellationToken::new();
+        let mut probes = 0;
+        let start = tokio::time::Instant::now();
+        let full = settle_bucket_listing(listing("old", false), &token, None, || {
+            probes += 1;
+            std::future::ready(Some(listing("new", probes == 2)))
+        })
+        .await;
+        assert!(full.topology_complete);
+        assert_eq!(full.buckets[0].name, "new");
+        assert_eq!(probes, 2);
+        assert!(start.elapsed() >= Duration::from_secs(5));
+        let baseline = tokio::time::Instant::now();
+        let partial =
+            settle_bucket_listing(listing("available", false), &token, Some(Duration::from_secs(8)), std::future::pending).await;
+        assert!(!partial.topology_complete);
+        assert_eq!(partial.buckets[0].name, "available");
+        assert_eq!(baseline.elapsed(), Duration::from_secs(2));
+        token.cancel();
+        let initial =
+            settle_bucket_listing(listing("known", false), &token, None, || async { panic!("cancelled probe executed") }).await;
+        assert_eq!(initial.buckets[0].name, "known");
+        let full = settle_bucket_listing(listing("healthy", true), &CancellationToken::new(), None, || async {
+            panic!("complete inventory was probed twice")
+        })
+        .await;
+        assert!(full.topology_complete);
     }
 }

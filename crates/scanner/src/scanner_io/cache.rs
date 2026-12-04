@@ -73,7 +73,7 @@ pub(crate) async fn persist_scanner_checkpoint<S, F>(
     fence_store: Arc<F>,
     context: ScannerCheckpointPersistContext<'_>,
     cache_name: &str,
-    checkpoint: &DataUsageCache,
+    checkpoint: &Arc<DataUsageCache>,
     revisions: &mut DataUsageCacheRevisions,
 ) -> ScannerCheckpointPersistResult
 where
@@ -98,7 +98,7 @@ where
     }
 
     let checkpoint_save = checkpoint
-        .save_with_revisions_for_epoch(
+        .save_checkpoint_for_epoch(
             store.clone(),
             cache_name,
             revisions,
@@ -352,6 +352,12 @@ pub(crate) enum DataUsageCacheScanState {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScannerPublicationFloor {
+    Bootstrap,
+    Published(u64),
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DataUsageCacheReuseOptions {
     pub(crate) require_source: bool,
@@ -363,7 +369,7 @@ pub(crate) struct DataUsageCacheReuseOptions {
     pub(crate) checkpoint_plan_digest: Option<DataUsageScanPlanDigest>,
     /// The last authoritative aggregate's cycle. Later completed bucket
     /// sweeps are still checkpoints of an unpublished aggregate.
-    pub(crate) completed_checkpoint_cycle_floor: Option<u64>,
+    pub(crate) completed_checkpoint_cycle_floor: Option<ScannerPublicationFloor>,
 }
 
 pub(crate) fn completed_checkpoint_cycle_floor(
@@ -371,13 +377,13 @@ pub(crate) fn completed_checkpoint_cycle_floor(
     expected_sources: &HashSet<DataUsageCacheSource>,
     next_cycle: u64,
     leader_epoch: u64,
-) -> Option<u64> {
+) -> Option<ScannerPublicationFloor> {
     let usage: DataUsageInfo = serde_json::from_slice(data?).ok()?;
     if usage.scanner_epoch.is_some_and(|epoch| epoch > leader_epoch) {
         return None;
     }
     if crate::scanner::data_usage_info_is_bootstrap_pending(&usage) {
-        return Some(0);
+        return Some(ScannerPublicationFloor::Bootstrap);
     }
     let cycle = usage.scanner_cycle.filter(|cycle| *cycle < next_cycle)?;
     let plan = DataUsageScanPlanDigest(usage.usage_snapshot_set_states.first()?.scan_plan_digest?);
@@ -393,7 +399,7 @@ pub(crate) fn completed_checkpoint_cycle_floor(
         },
         None,
     )?;
-    Some(cycle)
+    Some(ScannerPublicationFloor::Published(cycle))
 }
 
 #[cfg(test)]
@@ -440,7 +446,11 @@ pub(crate) fn current_cache_root_or_prepare_with_generation(
     // The reuse plan still binds every process incarnation: a restart may
     // lose unflushed dirty hints and must invalidate completed coverage.
     let unpublished_completion = options.completed_checkpoint_cycle_floor.is_some_and(|floor| {
-        cache.info.next_cycle > floor && cache.info.next_cycle < next_cycle && cache.info.leader_epoch < leader_epoch
+        let unpublished = match floor {
+            ScannerPublicationFloor::Bootstrap => true,
+            ScannerPublicationFloor::Published(cycle) => cache.info.next_cycle > cycle,
+        };
+        unpublished && cache.info.next_cycle <= next_cycle && cache.info.leader_epoch < leader_epoch
     }) && options.checkpoint_identity.is_some_and(|identity| {
         identity.is_valid()
             && cache.info.scan_identity == Some(identity)
@@ -1286,6 +1296,24 @@ fn tier_accounting_proof_is_publishable(
     proof.physical_known == known_tier_physical_total
 }
 
+/// A finished bucket can contribute to the admin view while another bucket
+/// keeps its set incomplete. Set seeds and carried values have no fresh receipt.
+fn fresh_incomplete_bucket_at(cache: &DataUsageCache, bucket: &str) -> Option<SystemTime> {
+    let origin = cache.info.scan_bucket_value_origins.get(bucket)?;
+    if cache.info.snapshot_complete
+        || cache.info.tier_registry_generation.is_none()
+        || origin.carried
+        || (origin.epoch, origin.cycle) != (cache.info.leader_epoch, cache.info.next_cycle)
+        || cache.info.scan_bucket_incarnations.get(bucket).is_none_or(uuid::Uuid::is_nil)
+    {
+        return None;
+    }
+    let entry = cache.find(bucket)?;
+    // The set collector installs a flattened entry only after the worker
+    // validated the entire bucket scope. An unfinished tree is not a receipt.
+    (entry.children.is_empty() && entry.failed_objects == 0).then_some(origin.completed_at)
+}
+
 /// Project full-source observations into an additive field. No companion
 /// enters the canonical counters, cold-cache proof, or dirty ACK eligibility.
 fn attach_bucket_observations(
@@ -1347,10 +1375,17 @@ fn attach_bucket_observations(
                     valid = false;
                     break;
                 };
-                if origin.carried && !result.info.snapshot_complete && !result.info.lkg_snapshot_complete {
+                let fresh = state.scanner_epoch == data.scanner_epoch
+                    && state.scanner_cycle == data.scanner_cycle
+                    && Some(result.info.leader_epoch) == state.scanner_epoch
+                    && Some(result.info.next_cycle) == state.scanner_cycle
+                    && result.info.scan_plan_digest == Some(DataUsageScanPlanDigest(plan))
+                    && fresh_incomplete_bucket_at(result, bucket).is_some();
+                if !result.info.snapshot_complete && !result.info.lkg_snapshot_complete && !fresh {
                     valid = false;
                     break;
                 }
+                saw_observation |= fresh;
                 (entry, *id, origin.epoch, origin.cycle, origin.completed_at, plan, plan)
             };
             if id.is_nil()
@@ -1391,6 +1426,7 @@ fn attach_bucket_observations(
         usage.bucket_incarnation = Some(incarnation.to_string());
         usage.mark_observed();
         let observation = rustfs_data_usage::DataUsageBucketObservation {
+            local_walk_started_at: None,
             version: rustfs_data_usage::DATA_USAGE_BUCKET_OBSERVATION_VERSION,
             usage,
             snapshot_identity: data.snapshot_identity(),
@@ -1449,30 +1485,38 @@ pub(super) fn observational_data_usage_info(
                             || (epoch == leader_epoch && result.info.lkg_next_cycle.is_some_and(|cycle| cycle <= scanner_cycle))
                     })
             });
-            let observation_source = result.filter(|result| {
-                result.info.next_cycle == scanner_cycle
-                    && result.info.leader_epoch == leader_epoch
-                    && result.info.scan_plan_digest == Some(expected_plan_digest)
-                    && result.info.scan_bucket_observations.iter().any(|(bucket, observation)| {
-                        all_buckets.contains(bucket)
-                            && observation.matches(source, observation.identity)
-                            && result.info.scan_bucket_incarnations.get(bucket) == Some(&observation.identity.bucket_incarnation)
-                            && Some(observation.identity.tier_registry_generation) == result.info.tier_registry_generation
-                            && (observation.completed_epoch, observation.completed_cycle) <= (leader_epoch, scanner_cycle)
-                    })
-            });
-            if let Some(observed) = observation_source {
+            let observation_source = result
+                .filter(|result| {
+                    result.info.next_cycle == scanner_cycle
+                        && result.info.leader_epoch == leader_epoch
+                        && result.info.scan_plan_digest == Some(expected_plan_digest)
+                })
+                .and_then(|result| {
+                    let latest = all_buckets
+                        .iter()
+                        .filter_map(|bucket| {
+                            let mixed = result.info.scan_bucket_observations.get(bucket).filter(|observation| {
+                                observation.matches(source, observation.identity)
+                                    && result.info.scan_bucket_incarnations.get(bucket)
+                                        == Some(&observation.identity.bucket_incarnation)
+                                    && Some(observation.identity.tier_registry_generation) == result.info.tier_registry_generation
+                                    && (observation.completed_epoch, observation.completed_cycle) <= (leader_epoch, scanner_cycle)
+                            });
+                            mixed
+                                .map(|observation| observation.completed_at)
+                                .or_else(|| fresh_incomplete_bucket_at(result, bucket))
+                        })
+                        .max()?;
+                    Some((result, latest))
+                });
+            if let Some((observed, latest)) = observation_source {
                 if observed_generation.is_some_and(|generation| Some(generation) != observed.info.tier_registry_generation) {
                     return Err(CandidateOutcome::TierGeneration);
                 }
                 observed_generation = observed.info.tier_registry_generation;
-                for observation in observed.info.scan_bucket_observations.values() {
-                    observed_last_update = Some(
-                        observed_last_update
-                            .map_or(observation.completed_at, |previous: SystemTime| previous.max(observation.completed_at)),
-                    );
-                }
+                observed_last_update = Some(observed_last_update.map_or(latest, |previous: SystemTime| previous.max(latest)));
             }
+            let observation_source = observation_source.map(|(result, _)| result);
             let current_snapshot = current.is_some();
             let selected = current.or(lkg);
             if let Some(selected) = selected {
@@ -1725,8 +1769,8 @@ pub(super) async fn persist_scanner_service_ledger(
     }
     ledger.leader_epoch = leader_epoch;
     persisted.info.scan_bucket_service = Some(ledger);
-    match persisted
-        .save_with_revisions_for_epoch(
+    match Arc::new(persisted)
+        .save_checkpoint_for_epoch(
             store,
             DATA_USAGE_CACHE_NAME,
             &revisions,
@@ -1918,8 +1962,9 @@ pub(super) async fn persist_and_publish_cache_snapshot(
         }
 
         let done_save = Metrics::time(Metric::SaveUsage);
-        if let Err(e) = cache_snapshot
-            .save_with_revisions_for_epoch(
+        let snapshot = Arc::new(cache_snapshot);
+        if let Err(e) = snapshot
+            .save_checkpoint_for_epoch(
                 store.clone(),
                 DATA_USAGE_CACHE_NAME,
                 revisions,
@@ -1948,6 +1993,7 @@ pub(super) async fn persist_and_publish_cache_snapshot(
             return None;
         }
         done_save();
+        cache_snapshot = Arc::unwrap_or_clone(snapshot);
     }
     if guard.is_lock_lost() {
         error!(

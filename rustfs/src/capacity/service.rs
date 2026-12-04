@@ -43,6 +43,11 @@ pub async fn init_capacity_management_for_local_disks() {
 }
 
 pub async fn init_capacity_management_for_local_disks_managed() -> Option<CapacityBackgroundTasks> {
+    rustfs_object_capacity::scan::install_capacity_scan_budget(|path| {
+        let budget = rustfs_scanner::sleeper::disk_io_budget_for(path);
+        Box::new(move || budget.charge(1, 0))
+    });
+
     info!(
         component = LOG_COMPONENT_CAPACITY,
         subsystem = LOG_SUBSYSTEM_CAPACITY,

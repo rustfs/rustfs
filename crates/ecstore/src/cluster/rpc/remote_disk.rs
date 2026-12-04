@@ -2749,17 +2749,14 @@ impl RemoteDisk {
         }
     }
 
-    /// Record a post-quorum straggler timeout observed during metadata fanout.
-    /// Requires `HOST_TIMEOUT_MIN_DISTINCT_DISKS` (>= 2) distinct drives on the
-    /// same host to time out within the correlation window, so a single slow HDD
-    /// never engages host-level fast-fail while a `SIGSTOP`'d peer holding 4
-    /// drives fast-fails immediately on subsequent requests.
-    pub(crate) fn record_straggler_timeout_if_stalled(&self, host_completed_before: u64) {
+    #[cfg(test)]
+    fn record_stalled_rpc_timeout_for_test(&self, host_completed_before: u64) {
         self.peer_health
             .record_timeout_if_stalled(&self.endpoint.to_string(), host_completed_before);
     }
 
-    pub(crate) fn host_completed_ops(&self) -> u64 {
+    #[cfg(test)]
+    fn host_completed_ops(&self) -> u64 {
         self.peer_health.dispatch_progress()
     }
 
@@ -15552,7 +15549,7 @@ mod tests {
             .await
             .expect_err("the authenticated response preserves the missing-object result");
         assert_eq!(error, DiskError::FileNotFound);
-        disk.record_straggler_timeout_if_stalled(host_before);
+        disk.record_stalled_rpc_timeout_for_test(host_before);
 
         assert!(!disk.peer_health.is_degraded(), "an earlier timeout must not degrade a peer that replied");
         assert_eq!(
@@ -16209,8 +16206,8 @@ mod tests {
         assert_eq!(stale_d0.await.expect("stale_d0 join"), Err(DiskError::Timeout));
         assert_eq!(stale_d2.await.expect("stale_d2 join"), Err(DiskError::Timeout));
         assert_eq!(stale_d3.await.expect("stale_d3 join"), Err(DiskError::Timeout));
-        d0.record_straggler_timeout_if_stalled(pre_recovery_host_progress);
-        d1.record_straggler_timeout_if_stalled(pre_recovery_host_progress);
+        d0.record_stalled_rpc_timeout_for_test(pre_recovery_host_progress);
+        d1.record_stalled_rpc_timeout_for_test(pre_recovery_host_progress);
 
         let d0_state_after_stale = d0.runtime_state();
         let host_degraded_after_stale = is_host_timeout_degraded(&addr);
@@ -16268,14 +16265,14 @@ mod tests {
             let t0_d0 = Arc::clone(&d0);
             let h0 = std::thread::spawn(move || {
                 s0.wait();
-                t0_d0.record_straggler_timeout_if_stalled(before);
+                t0_d0.record_stalled_rpc_timeout_for_test(before);
             });
 
             let s1 = Arc::clone(&start);
             let t1_d1 = Arc::clone(&d1);
             let h1 = std::thread::spawn(move || {
                 s1.wait();
-                t1_d1.record_straggler_timeout_if_stalled(before);
+                t1_d1.record_stalled_rpc_timeout_for_test(before);
             });
 
             let s2 = Arc::clone(&start);

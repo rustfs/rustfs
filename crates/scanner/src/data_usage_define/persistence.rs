@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod codec;
 mod pages;
 mod scan_load;
 
@@ -393,30 +394,33 @@ impl DataUsageCache {
                         return Ok((None, revision, true));
                     }
                     match reader.read_all().await {
-                        Ok(data) => match Box::pin(pages::decode(store.clone(), load_name, &data)).await {
-                            Ok(cache) => Ok((Some(cache), revision, false)),
-                            Err(err)
-                                if matches!(err, StorageError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData)
-                                    || matches!(err, StorageError::FileNotFound | StorageError::ObjectNotFound(..))
-                                    || (pages::is_manifest(&data) && pages::unreadable_page(&err)) =>
-                            {
-                                // A concurrent manifest commit can retire the generation
-                                // we were reading. Retry the current root before treating
-                                // missing pages as corruption or falling back to a backup.
-                                if pages::is_manifest(&data) {
-                                    if Some(read_config_revision(store.clone(), &path).await?) != revision {
-                                        return Err(StorageError::PreconditionFailed);
+                        Ok(data) => {
+                            let manifest = pages::is_manifest(&data);
+                            match Box::pin(pages::decode(store.clone(), load_name, data)).await {
+                                Ok(cache) => Ok((Some(cache), revision, false)),
+                                Err(err)
+                                    if matches!(err, StorageError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData)
+                                        || matches!(err, StorageError::FileNotFound | StorageError::ObjectNotFound(..))
+                                        || (manifest && pages::unreadable_page(&err)) =>
+                                {
+                                    // A concurrent manifest commit can retire the generation
+                                    // we were reading. Retry the current root before treating
+                                    // missing pages as corruption or falling back to a backup.
+                                    if manifest {
+                                        if Some(read_config_revision(store.clone(), &path).await?) != revision {
+                                            return Err(StorageError::PreconditionFailed);
+                                        }
+                                        if !load_name.ends_with(".bkp")
+                                            && let Some(DataUsageCacheRevision::Etag(etag)) = &revision
+                                        {
+                                            scan_load::PendingBackup::begin(&store, load_name, etag);
+                                        }
                                     }
-                                    if !load_name.ends_with(".bkp")
-                                        && let Some(DataUsageCacheRevision::Etag(etag)) = &revision
-                                    {
-                                        scan_load::PendingBackup::begin(&store, load_name, etag);
-                                    }
+                                    Ok((None, revision, true))
                                 }
-                                Ok((None, revision, true))
+                                Err(err) => Err(err),
                             }
-                            Err(err) => Err(err),
-                        },
+                        }
                         Err(e) => {
                             // Read error
                             Err(e)
@@ -441,9 +445,12 @@ impl DataUsageCache {
                                 .await
                             {
                                 Ok(mut reader) => match reader.read_all().await {
-                                    Ok(data) => match DataUsageCache::unmarshal(&data) {
+                                    Ok(data) => match pages::decode_inline(data).await {
                                         Ok(cache) => Ok((Some(cache), Some(DataUsageCacheRevision::Missing), false)),
-                                        Err(_) => Ok((None, Some(DataUsageCacheRevision::Missing), true)),
+                                        Err(StorageError::Io(ref io)) if io.kind() == std::io::ErrorKind::InvalidData => {
+                                            Ok((None, Some(DataUsageCacheRevision::Missing), true))
+                                        }
+                                        Err(err) => Err(err),
                                     },
                                     Err(e) => Err(e),
                                 },
@@ -734,7 +741,9 @@ impl DataUsageCache {
     }
 
     pub async fn save<S: ScannerObjectIO + ScannerConfigObjectDelete>(&self, store: Arc<S>, name: &str) -> StorageResult<()> {
-        self.save_inner(store, name, None, None).await.map(drop)
+        self.save_encoded(store, name, None, None, self.encode_checkpoint(false)?)
+            .await
+            .map(drop)
     }
 
     #[cfg(test)]
@@ -744,14 +753,12 @@ impl DataUsageCache {
         name: &str,
         revisions: &DataUsageCacheRevisions,
     ) -> StorageResult<()> {
-        self.save_inner(store, name, Some(revisions), None).await.map(drop)
+        self.save_encoded(store, name, Some(revisions), None, self.encode_checkpoint(false)?)
+            .await
+            .map(drop)
     }
 
-    /// All epoch-fenced cache writes use background disk admission. Incremental
-    /// checkpoints pass their scan token; finalization uses a fresh token so a
-    /// spent scan budget can still persist progress within the save timeout.
-    /// A successful save without a confirmed primary ETag cannot supply a new
-    /// baseline for another write from the same walk.
+    #[cfg(test)]
     pub(crate) async fn save_with_revisions_for_epoch<S: ScannerObjectIO + ScannerConfigObjectDelete>(
         &self,
         store: Arc<S>,
@@ -760,22 +767,40 @@ impl DataUsageCache {
         expected_epoch: u64,
         cancellation: CancellationToken,
     ) -> StorageResult<Option<DataUsageCacheRevisions>> {
+        Arc::new(self.clone())
+            .save_checkpoint_for_epoch(store, name, revisions, expected_epoch, cancellation)
+            .await
+    }
+
+    /// All epoch-fenced cache writes use background disk admission. Incremental
+    /// checkpoints pass their scan token; finalization uses a fresh token so a
+    /// spent scan budget can still persist progress within the save timeout.
+    /// A successful save without a confirmed primary ETag cannot supply a new
+    /// baseline for another write from the same walk.
+    pub(crate) async fn save_checkpoint_for_epoch<S: ScannerObjectIO + ScannerConfigObjectDelete>(
+        self: &Arc<Self>,
+        store: Arc<S>,
+        name: &str,
+        revisions: &DataUsageCacheRevisions,
+        expected_epoch: u64,
+        cancellation: CancellationToken,
+    ) -> StorageResult<Option<DataUsageCacheRevisions>> {
+        let paged = pages::eligible(self, name);
+        let input = self.clone();
+        let encoded = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(StorageError::Io(std::io::Error::from(std::io::ErrorKind::Interrupted))),
+            result = codec::run(move || input.encode_checkpoint(paged)) => result?,
+        };
         crate::storage_api::ecstore_with_background_disk_io(
             cancellation,
-            self.save_inner(store, name, Some(revisions), Some(expected_epoch)),
+            self.save_encoded(store, name, Some(revisions), Some(expected_epoch), encoded),
         )
         .await
     }
 
-    async fn save_inner<S: ScannerObjectIO + ScannerConfigObjectDelete>(
-        &self,
-        store: Arc<S>,
-        name: &str,
-        revisions: Option<&DataUsageCacheRevisions>,
-        expected_epoch: Option<u64>,
-    ) -> StorageResult<Option<DataUsageCacheRevisions>> {
+    fn encode_checkpoint(&self, paged: bool) -> StorageResult<(Option<pages::EncodedPages>, Bytes)> {
         let serialize_started = Instant::now();
-        let paged = matches!((revisions, expected_epoch), (Some(_), Some(_))) && pages::eligible(self, name);
         let encoded = if paged { Some(pages::encode(self)?) } else { None };
         let inline = if paged {
             Bytes::new()
@@ -790,6 +815,17 @@ impl DataUsageCache {
                 .map_or_else(|| u64::try_from(inline.len()).unwrap_or(u64::MAX), pages::EncodedPages::length),
         );
         histogram!("rustfs_scanner_cache_serialize_seconds").record(serialize_started.elapsed().as_secs_f64());
+        Ok((encoded, inline))
+    }
+
+    async fn save_encoded<S: ScannerObjectIO + ScannerConfigObjectDelete>(
+        &self,
+        store: Arc<S>,
+        name: &str,
+        revisions: Option<&DataUsageCacheRevisions>,
+        expected_epoch: Option<u64>,
+        (encoded, inline): (Option<pages::EncodedPages>, Bytes),
+    ) -> StorageResult<Option<DataUsageCacheRevisions>> {
         let timeout_duration = Self::cache_save_timeout();
 
         let (primary_buf, primary_retired) = match (&encoded, revisions, expected_epoch) {

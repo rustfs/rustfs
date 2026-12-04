@@ -53,6 +53,7 @@ async fn run_turn(
                     digest: DataUsageScanPlanDigest([31; 32]),
                     bucket_coverage_digest: DataUsageScanPlanDigest([32; 32]),
                     checkpoint_coverage_digest: DataUsageScanPlanDigest([33; 32]),
+                    checkpoint_coverage_tracks_all_producers: false,
                     completed_checkpoint_cycle_floor: None,
                     requires_full_scan: true,
                     execution_digest: DataUsageScanPlanDigest([34; 32]),

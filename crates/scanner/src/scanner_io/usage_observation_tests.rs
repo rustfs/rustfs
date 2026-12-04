@@ -74,6 +74,80 @@ fn companion_only_snapshot_never_exposes_mixed_values_in_primary_maps() {
 }
 
 #[test]
+fn incomplete_sets_publish_finished_siblings_without_certifying_the_failed_bucket() {
+    let first = DataUsageCacheSource::new(0, 0);
+    let second = DataUsageCacheSource::new(0, 1);
+    let sources = HashSet::from([first, second]);
+    let buckets = vec!["bucket".to_string(), "broken".to_string()];
+    let finished = SystemTime::UNIX_EPOCH + Duration::from_secs(25);
+    let build = |source| {
+        let mut cache = observed_source(source, 2);
+        cache.info.scan_bucket_observations.clear();
+        cache.info.scan_bucket_value_origins.insert(
+            "bucket".into(),
+            DataUsageBucketValueOrigin {
+                epoch: 3,
+                cycle: 8,
+                completed_at: finished,
+                carried: false,
+            },
+        );
+        cache.replace(
+            "broken",
+            DATA_USAGE_ROOT,
+            DataUsageEntry {
+                failed_objects: 1,
+                ..Default::default()
+            },
+        );
+        cache
+    };
+    let aggregate =
+        |right| observational_data_usage_info(&[build(first), right], &sources, &buckets, &[], TEST_PLAN_DIGEST, 8, 3);
+    let (mut snapshot, at) = aggregate(build(second)).expect("healthy bucket completed on both sets");
+    assert_eq!(at, finished);
+    assert!(snapshot.is_valid_partial_snapshot());
+    assert!(snapshot.buckets_usage.is_empty());
+    assert_eq!(snapshot.objects_total_count, 0);
+    assert_eq!(snapshot.usage_snapshot_bucket_observations.len(), 1);
+    let incarnations = HashMap::from([("bucket".to_string(), identity().bucket_incarnation.to_string())]);
+    assert_eq!(snapshot.project_bucket_observations_for_admin(&incarnations), 1);
+    assert_eq!(snapshot.buckets_usage["bucket"].objects_count, 4);
+    assert_eq!(
+        snapshot.buckets_usage["bucket"].usage_value_state,
+        Some(rustfs_data_usage::BucketUsageValueState::Observed)
+    );
+    assert!(snapshot.buckets_usage["bucket"].usage_certification.is_none());
+    assert!(!snapshot.buckets_usage.contains_key("broken"));
+
+    let mut stale = build(second);
+    stale.info.scan_bucket_value_origins.get_mut("bucket").unwrap().cycle -= 1;
+    assert!(aggregate(stale).is_none());
+    let mut carried = build(second);
+    carried.info.scan_bucket_value_origins.get_mut("bucket").unwrap().carried = true;
+    assert!(aggregate(carried).is_none());
+    let mut damaged = build(second);
+    damaged.replace(
+        "bucket",
+        DATA_USAGE_ROOT,
+        DataUsageEntry {
+            failed_objects: 1,
+            ..Default::default()
+        },
+    );
+    assert!(aggregate(damaged).is_none());
+    let mut replaced = build(second);
+    replaced
+        .info
+        .scan_bucket_incarnations
+        .insert("bucket".into(), uuid::Uuid::from_u128(9));
+    assert!(aggregate(replaced).is_none());
+    let mut wrong_plan = build(second);
+    wrong_plan.info.scan_plan_digest = Some(DataUsageScanPlanDigest([99; 32]));
+    assert!(aggregate(wrong_plan).is_none());
+}
+
+#[test]
 fn complete_and_mixed_sources_keep_the_primary_counter_unchanged() {
     let first = DataUsageCacheSource::new(0, 0);
     let second = DataUsageCacheSource::new(0, 1);

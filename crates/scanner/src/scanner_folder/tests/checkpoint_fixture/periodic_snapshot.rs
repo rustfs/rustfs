@@ -870,7 +870,7 @@ async fn periodic_nested_snapshot_adoption_records_checkpoint_used_on_real_scan_
         .expect("create the real cached subtree directory");
     let (mut cache, _) = bound_checkpoint();
     cache.info.scan_directory_source = Some(
-        directory_cursor::physical_source(&scanner.local_disk)
+        directory_cursor::physical_source(&scanner.local_disk, &cache.info)
             .await
             .expect("fixture disk source"),
     );

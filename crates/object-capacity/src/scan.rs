@@ -30,11 +30,20 @@ use rustfs_utils::os::MountUsageSnapshot;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use walkdir::WalkDir;
+
+/// Binds a capacity walker to its drive's background metadata budget.
+pub type CapacityScanBudgetFactory = fn(&Path) -> Box<dyn Fn() -> Duration>;
+static CAPACITY_SCAN_BUDGET: OnceLock<CapacityScanBudgetFactory> = OnceLock::new();
+
+/// Install the storage server's per-drive pacing policy before starting refreshes.
+pub fn install_capacity_scan_budget(factory: CapacityScanBudgetFactory) {
+    let _ = CAPACITY_SCAN_BUDGET.set(factory);
+}
 
 const MAX_CAPACITY_SCAN_CONCURRENCY: usize = 4;
 const CAPACITY_PROGRESS_CHECK_STRIDE: usize = 512;
@@ -170,8 +179,9 @@ fn estimate_overflow_bytes(overflow_sampled_bytes: u64, overflow_count: u64, sam
     scaled.min(u64::MAX as u128) as u64
 }
 
-fn overflow_entry_is_sampled(overflow_index: usize, sample_rate: usize) -> bool {
-    overflow_index.is_multiple_of(sample_rate)
+fn overflow_entry_is_sampled(overflow_index: usize, sample_rate: usize, early_sampling: bool) -> bool {
+    // A paced drive can have less than one sample window left at the early switch.
+    (early_sampling && overflow_index == 1) || overflow_index.is_multiple_of(sample_rate)
 }
 
 fn disk_scope_key(disk: &CapacityDiskRef) -> CapacityScopeDisk {
@@ -755,7 +765,29 @@ async fn get_dir_size_async(path: &Path, limits: ScanLimits) -> Result<CapacityS
     }
 }
 
+fn wait_for_capacity_budget(wait: Duration, cancelled: &AtomicBool) {
+    if wait.is_zero() {
+        return;
+    }
+    let start = Instant::now();
+    while let Some(left) = wait.checked_sub(start.elapsed()) {
+        if cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(25)));
+    }
+}
+
 fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -> Result<CapacityScanResult, std::io::Error> {
+    scan_directory_with_budget(path, limits, cancelled, CAPACITY_SCAN_BUDGET.get().copied())
+}
+
+fn scan_directory_with_budget(
+    path: &Path,
+    limits: &ScanLimits,
+    cancelled: &AtomicBool,
+    budget_factory: Option<impl FnOnce(&Path) -> Box<dyn Fn() -> Duration>>,
+) -> Result<CapacityScanResult, std::io::Error> {
     if cancelled.load(Ordering::Relaxed) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -795,6 +827,8 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
             }
         }
 
+        let charge_directory_entry = budget_factory.map(|bind| bind(path));
+
         // Resolve the scan root before walking. A drive_path that is itself a
         // symlink (container/k8s indirection) combined with
         // follow_root_links(false) used to yield a single skipped symlink
@@ -822,6 +856,8 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
         let mut had_partial_errors = false;
         let mut entries_visited = 0usize;
         let mut last_progress_check_entries = 0usize;
+        let mut last_progress_check_at = Instant::now();
+        let progress_check_interval = (base_timeout / 4).min(Duration::from_millis(250));
         let mut error_warn_count = 0usize;
         // Lowered from the configured threshold when half the time budget
         // elapses before the exact prefix fills (early sampling entry).
@@ -840,6 +876,11 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
         let walker = WalkDir::new(path).follow_links(follow_symlinks).into_iter();
 
         for entry_result in walker {
+            // Opening object directories can evict the foreground working set even
+            // when overflow sampling skips the file stats inside those directories.
+            if let Some(charge) = &charge_directory_entry {
+                wait_for_capacity_budget(charge(), cancelled);
+            }
             if cancelled.load(Ordering::Relaxed) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
@@ -853,7 +894,8 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
             // holding the blocking thread for unbounded time (backlog#1016 S13).
             entries_visited += 1;
             let should_check_progress = entries_visited == 1
-                || entries_visited.saturating_sub(last_progress_check_entries) >= CAPACITY_PROGRESS_CHECK_STRIDE;
+                || entries_visited.saturating_sub(last_progress_check_entries) >= CAPACITY_PROGRESS_CHECK_STRIDE
+                || last_progress_check_at.elapsed() >= progress_check_interval;
             if should_check_progress {
                 let exact_count = file_count.min(effective_threshold);
                 let avg_size = if exact_count > 0 {
@@ -906,6 +948,7 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
                 }
 
                 last_progress_check_entries = entries_visited;
+                last_progress_check_at = Instant::now();
             }
 
             let entry = match entry_result {
@@ -952,7 +995,7 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
             if !exact_entry {
                 file_count += 1;
                 let overflow_index = file_count - effective_threshold;
-                if !overflow_entry_is_sampled(overflow_index, effective_sample_rate) {
+                if !overflow_entry_is_sampled(overflow_index, effective_sample_rate, effective_threshold < max_files_threshold) {
                     metadata_incomplete = true;
                     continue;
                 }
@@ -1238,12 +1281,14 @@ mod tests {
 
     #[test]
     fn test_overflow_sampling_avoids_unsampled_metadata_reads() {
+        assert!(overflow_entry_is_sampled(1, 200, true));
+        assert!(!overflow_entry_is_sampled(2, 200, true));
         let threshold = 200_000usize;
         let file_count = 1_000_000usize;
         let sample_rate = 200usize;
         let metadata_reads = threshold
             + (1..=file_count - threshold)
-                .filter(|index| overflow_entry_is_sampled(*index, sample_rate))
+                .filter(|index| overflow_entry_is_sampled(*index, sample_rate, false))
                 .count();
 
         assert_eq!(metadata_reads, 204_000);
@@ -1526,6 +1571,81 @@ mod tests {
         // Backdate the start beyond half the budget: sampling must engage.
         monitor.start_time = Instant::now() - Duration::from_secs(31);
         assert!(monitor.half_budget_elapsed(10, 1024));
+    }
+
+    #[test]
+    fn capacity_budget_charges_directories_even_when_file_stats_are_sampled() {
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..12 {
+            let object = root.path().join(i.to_string());
+            std::fs::create_dir(&object).unwrap();
+            std::fs::write(object.join("xl.meta"), b"meta").unwrap();
+        }
+        let mut limits = tight_limits(Duration::from_secs(20));
+        limits.max_files_threshold = 1;
+        limits.sample_rate = 2;
+        let charges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = charges.clone();
+        let factory = |path: &Path| -> Box<dyn Fn() -> Duration> {
+            assert_eq!(path, root.path());
+            Box::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Duration::ZERO
+            })
+        };
+        let result = scan_directory_with_budget(root.path(), &limits, &AtomicBool::new(false), Some(factory)).unwrap();
+        assert_eq!(charges.load(Ordering::Relaxed), 25);
+        assert_eq!((result.file_count, result.used_bytes), (12, 48));
+        assert!(result.metadata_reads < result.file_count);
+    }
+
+    #[test]
+    fn a_paced_walk_checks_the_time_budget_before_a_full_entry_stride() {
+        let root = tempfile::tempdir().unwrap();
+        for n in 0..16 {
+            std::fs::write(root.path().join(n.to_string()), b"meta").unwrap();
+        }
+        let mut limits = tight_limits(Duration::from_millis(200));
+        limits.max_files_threshold = 1;
+        limits.sample_rate = 2;
+        let factory = |_: &Path| -> Box<dyn Fn() -> Duration> {
+            let entries = std::cell::Cell::new(0);
+            Box::new(move || {
+                entries.set(entries.get() + 1);
+                match entries.get() {
+                    10 => Duration::from_millis(260),
+                    _ => Duration::ZERO,
+                }
+            })
+        };
+        let result = scan_directory_with_budget(root.path(), &limits, &AtomicBool::new(false), Some(factory)).unwrap();
+        assert!(result.timed_out && result.is_estimated);
+        assert!(result.file_count < 16);
+        assert!(result.sampled_count > 0);
+        assert_eq!(result.used_bytes, result.file_count as u64 * 4);
+    }
+
+    #[test]
+    fn cancellation_releases_a_capacity_walker_waiting_for_disk_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let (started, waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let factory = |_: &Path| -> Box<dyn Fn() -> Duration> {
+                    Box::new(move || {
+                        started.send(()).unwrap();
+                        Duration::from_secs(30)
+                    })
+                };
+                scan_directory_with_budget(root.path(), &tight_limits(Duration::from_secs(60)), &cancelled, Some(factory))
+            });
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            let start = Instant::now();
+            cancelled.store(true, Ordering::Relaxed);
+            assert_eq!(worker.join().unwrap().unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+            assert!(start.elapsed() < Duration::from_secs(5));
+        });
     }
 
     fn tight_limits(base_timeout: Duration) -> ScanLimits {

@@ -14,7 +14,7 @@
 
 use crate::data_usage_define::clone_cache_value;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::FileType;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, Once};
@@ -806,6 +806,19 @@ impl ScannerBucketPrefixScanScope {
     fn contains(&self, entry: &str) -> bool {
         self.selected_top_level_entries.contains(entry)
     }
+
+    pub(crate) fn checkpoint_digest(&self, coverage: crate::DataUsageScanPlanDigest) -> crate::DataUsageScanPlanDigest {
+        let mut entries = self.selected_top_level_entries.iter().collect::<Vec<_>>();
+        entries.sort_unstable();
+        let mut hash = Sha256::new();
+        hash.update(b"scanner-checkpoint-prefix-scope-v1");
+        hash.update(coverage.0);
+        for entry in entries {
+            hash.update((entry.len() as u64).to_be_bytes());
+            hash.update(entry.as_bytes());
+        }
+        crate::DataUsageScanPlanDigest(hash.finalize().into())
+    }
 }
 
 /// Folder scanner for scanning directory structures
@@ -854,6 +867,7 @@ pub struct FolderScanner {
 
     failed_object_ttl_secs: u64,
     failed_objects_max: usize,
+    failed_by_age: Option<BTreeSet<(u64, String)>>,
     failed_object_paths_seen: HashSet<String>,
     resolved_failed_object_paths: HashSet<String>,
 
@@ -890,6 +904,7 @@ pub struct FolderScanner {
     tier_registry: TierRegistrySnapshot,
     pending_heals_changed: bool,
     coverage_frontier: Option<String>,
+    circular_root: bool,
     resume_frontier: Option<String>,
     resume_failed_paths: Vec<String>,
     coverage_gap: bool,
@@ -908,6 +923,13 @@ pub struct FolderScanner {
     partial_heal_discovery_observer: Option<mpsc::UnboundedSender<(usize, usize)>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawEntryAccounting {
+    Untracked,
+    Replay,
+    Admitted,
+}
+
 struct RawEnumerationProgress {
     parent: String,
     last_entry: Option<String>,
@@ -922,8 +944,11 @@ impl RawEnumerationProgress {
         let mut digest = Sha256::new();
         update_raw_enumeration_digest(&mut digest, b"parent", parent.as_bytes());
         let page_index = page_index
-            .or_else(|| RawEnumerationPageIndex::new(parent, SCANNER_RAW_ENUMERATION_PAGE_ENTRY_LIMIT).ok())
-            .and_then(|index| RawEnumerationPageWriter::new(index).ok());
+            .and_then(|index| RawEnumerationPageWriter::new(index).ok())
+            .or_else(|| {
+                let empty = RawEnumerationPageIndex::new(parent, SCANNER_RAW_ENUMERATION_PAGE_ENTRY_LIMIT).ok()?;
+                RawEnumerationPageWriter::new(empty).ok()
+            });
         Self {
             parent: parent.to_string(),
             last_entry: None,
@@ -954,17 +979,30 @@ impl RawEnumerationProgress {
         })
     }
 
+    #[cfg(test)]
     fn record_entry(&mut self, entry: &str) {
+        self.record_entry_with_stream(entry, false);
+    }
+
+    fn record_entry_with_stream(&mut self, entry: &str, continues_stream: bool) -> RawEntryAccounting {
         if let Some((index, _)) = self.sealed_pages.take() {
             *self = Self::new(&self.parent, Some(index));
         }
         update_raw_enumeration_digest(&mut self.digest, b"entry", entry.as_bytes());
         self.last_entry = Some(entry.to_string());
         self.entries_seen = self.entries_seen.saturating_add(1);
-        if let Some(index) = &mut self.page_index
-            && index.record_entry(entry).is_err()
-        {
+        let Some(writer) = &mut self.page_index else {
+            return RawEntryAccounting::Untracked;
+        };
+        let replay = writer.is_replay(entry, continues_stream);
+        if writer.record_entry(entry).is_err() {
             self.page_index = None;
+            return RawEntryAccounting::Untracked;
+        }
+        if replay {
+            RawEntryAccounting::Replay
+        } else {
+            RawEntryAccounting::Admitted
         }
     }
 
@@ -1234,7 +1272,13 @@ impl FolderScanner {
 
         self.resolved_failed_object_paths.remove(path);
         let now = Self::now_secs();
-        self.new_cache.info.failed_objects.insert(path.to_string(), now);
+        let previous = self.new_cache.info.failed_objects.insert(path.to_owned(), now);
+        if let Some(by_age) = &mut self.failed_by_age {
+            if let Some(previous) = previous {
+                by_age.remove(&(previous, path.to_owned()));
+            }
+            by_age.insert((now, path.to_owned()));
+        }
 
         let max_entries = self.failed_objects_max;
         if max_entries > 0 && self.new_cache.info.failed_objects.len() > max_entries {
@@ -1260,6 +1304,7 @@ impl FolderScanner {
     }
 
     fn reconcile_failed_objects_after_full_scan(&mut self) {
+        self.failed_by_age = None;
         self.new_cache
             .info
             .failed_objects
@@ -1311,7 +1356,7 @@ impl FolderScanner {
 
     fn prune_failed_objects_cache(&mut self) {
         let ttl = self.failed_object_ttl_secs;
-        if ttl == 0 {
+        if ttl == 0 || self.new_cache.info.failed_objects.is_empty() {
             return;
         }
 
@@ -1322,26 +1367,20 @@ impl FolderScanner {
     fn prune_failed_objects(&mut self, now: u64, ttl: u64) {
         let max_entries = self.failed_objects_max;
         let failed = &mut self.new_cache.info.failed_objects;
-        if failed.is_empty() {
-            return;
-        }
-
-        failed.retain(|_, ts| now.saturating_sub(*ts) < ttl);
-
-        if max_entries == 0 {
-            return;
-        }
-
-        if failed.len() <= max_entries {
-            return;
-        }
-
-        let mut entries: Vec<(String, u64)> = failed.iter().map(|(k, v)| (clone_cache_value(k), *v)).collect();
-        entries.sort_by(|(k1, ts1), (k2, ts2)| ts1.cmp(ts2).then_with(|| k1.cmp(k2)));
-
-        let remove_count = failed.len().saturating_sub(max_entries);
-        for (key, _) in entries.into_iter().take(remove_count) {
-            failed.remove(&key);
+        // Build once on the first prune after loading a bucket. Directory visits
+        // then inspect only the oldest failure, even during a long repair backlog.
+        let by_age = self
+            .failed_by_age
+            .get_or_insert_with(|| failed.iter().map(|(path, &ts)| (ts, path.clone())).collect());
+        while by_age
+            .first()
+            .is_some_and(|(ts, _)| now.saturating_sub(*ts) >= ttl || (max_entries != 0 && failed.len() > max_entries))
+        {
+            if let Some((_, path)) = by_age.pop_first() {
+                failed.remove(&path);
+                self.failed_object_paths_seen.remove(&path);
+                self.resolved_failed_object_paths.remove(&path);
+            }
         }
     }
 
@@ -1405,6 +1444,11 @@ impl FolderScanner {
     }
 
     fn record_scan_resume_hint_with(&mut self, folder: &str, copy: impl Fn(&str) -> String) {
+        if self.circular_root {
+            // A key in the suffix does not cover all names before it. Version
+            // two directory receipts are the only resume authority for this walk.
+            return;
+        }
         self.new_cache.info.scan_resume_after = Some(copy(folder));
         let checkpoint = DataUsageScanCheckpoint::new(copy(folder), DataUsageScanCheckpointReason::Unknown);
         global_metrics().record_scanner_checkpoint_set(
@@ -1416,6 +1460,9 @@ impl FolderScanner {
     }
 
     fn record_completed_child(&mut self, folder: &str) {
+        if self.circular_root {
+            return;
+        }
         if self.old_cache.info.scan_progress.is_some()
             && !self.coverage_gap
             && !self
@@ -1517,16 +1564,19 @@ impl FolderScanner {
         }
     }
 
-    /// Records one raw entry. Returns whether a durable index holds it, which
-    /// is what makes stopping at this entry recoverable.
     #[cfg(test)]
-    fn record_raw_enumeration_entry(&mut self, parent: &str, entry: &str) -> bool {
+    fn record_raw_enumeration_entry(&mut self, parent: &str, entry: &str) -> RawEntryAccounting {
         self.record_raw_enumeration_entry_with_stream(parent, entry, false)
     }
 
-    fn record_raw_enumeration_entry_with_stream(&mut self, parent: &str, entry: &str, continues_stream: bool) -> bool {
+    fn record_raw_enumeration_entry_with_stream(
+        &mut self,
+        parent: &str,
+        entry: &str,
+        continues_stream: bool,
+    ) -> RawEntryAccounting {
         if self.old_cache.info.scan_progress.is_none() {
-            return false;
+            return RawEntryAccounting::Untracked;
         }
         if let Some(position) = self
             .raw_enumeration_progress
@@ -1535,44 +1585,21 @@ impl FolderScanner {
         {
             self.raw_enumeration_progress.truncate(position + 1);
         } else {
-            let page_index = self.raw_enumeration_page_index_for_parent(parent).map(clone_cache_value);
+            let page_index = self
+                .old_cache
+                .raw_enumeration_page_index_for_parent(parent)
+                .map(clone_cache_value);
             let mut progress = RawEnumerationProgress::new(parent, page_index);
             if continues_stream && let Some(writer) = &mut progress.page_index {
                 writer.continue_native_stream();
             }
             self.raw_enumeration_progress.push(progress);
         }
-        self.raw_enumeration_progress.last_mut().is_some_and(|progress| {
-            progress.record_entry(entry);
-            progress.page_index.is_some()
-        })
-    }
-
-    fn raw_enumeration_page_index_for_parent(&self, parent: &str) -> Option<&RawEnumerationPageIndex> {
-        self.old_cache.validated_raw_enumeration_page_index_for_parent(parent)
-    }
-
-    fn raw_enumeration_committed_entry_oracle(&self, parent: &str) -> HashSet<String> {
-        let Some(index) = self.raw_enumeration_page_index_for_parent(parent) else {
-            return HashSet::new();
-        };
-        let generation_matches_parent = match index.status() {
-            crate::raw_page_index::RawEnumerationPageOwnerStatus::Building {
-                generation,
-                parent: index_parent,
-                ..
-            }
-            | crate::raw_page_index::RawEnumerationPageOwnerStatus::Ready {
-                generation,
-                parent: index_parent,
-                ..
-            } => generation > 0 && index_parent == parent,
-            crate::raw_page_index::RawEnumerationPageOwnerStatus::Unsupported => false,
-        };
-        if !generation_matches_parent {
-            return HashSet::new();
-        }
-        index.committed_entries().unwrap_or_default().into_iter().collect()
+        self.raw_enumeration_progress
+            .last_mut()
+            .map_or(RawEntryAccounting::Untracked, |progress| {
+                progress.record_entry_with_stream(entry, continues_stream)
+            })
     }
 
     fn finish_raw_enumeration_parent(&mut self, parent: &str) {
@@ -2060,7 +2087,7 @@ impl FolderScanner {
             }
         }
 
-        if !retry_suppressed {
+        if !retry_suppressed && self.is_erasure_mode {
             let (bucket, object) = path2_bucket_object_with_base_path(&self.root, &folder.name);
             if !bucket.is_empty() && !object.is_empty() {
                 self.send_required_scanner_heal_request(
@@ -2088,7 +2115,8 @@ impl FolderScanner {
             && self.old_cache.info.scan_identity.is_some()
             && self.old_cache.info.scan_progress.is_some()
         {
-            let source = wait_for_scanner_io(&ctx, directory_cursor::physical_source(&self.local_disk)).await??;
+            let source =
+                wait_for_scanner_io(&ctx, directory_cursor::physical_source(&self.local_disk, &self.old_cache.info)).await??;
             self.old_cache.info.scan_directory_source = Some(source.clone());
             self.new_cache.info.scan_directory_source = Some(source);
         }
@@ -2170,12 +2198,7 @@ impl FolderScanner {
         };
         let active_object_lock = self.old_cache.info.object_lock.clone();
 
-        if mode != FolderScanMode::Namespace {
-            // A candidate may be object payload rather than a namespace.
-            wait_for_scanner_io(&ctx, self.sleeper.admit_disk_io(1, 0)).await?;
-        } else {
-            wait_for_scanner_io(&ctx, self.sleeper.sleep_folder_paced(&mut self.pacing_debt)).await?;
-        }
+        wait_for_scanner_io(&ctx, self.sleeper.admit_disk_io(1, 0)).await?;
 
         let mut queued_folders: Vec<QueuedFolder> = Vec::new();
         let mut found_object_metadata = false;
@@ -2229,16 +2252,23 @@ impl FolderScanner {
                 .or_default()
                 .clone()
         });
-        let mut dir_reader = match wait_for_scanner_io(
+        // Measure after resource admission. A parked directory may open entirely
+        // from memory; its pacing cost follows the work actually performed.
+        let mut open_elapsed = Duration::ZERO;
+        let opened = wait_for_scanner_io(
             &ctx,
-            run_scanner_node_operation(
-                self.node_admission.as_ref(),
-                &ctx,
-                ScannerDirectory::open(&dir_path, &folder.name, directory_scope, self.budget.clone(), saved),
-            ),
+            run_scanner_node_operation(self.node_admission.as_ref(), &ctx, async {
+                let started = tokio::time::Instant::now();
+                let opened = ScannerDirectory::open(&dir_path, &folder.name, directory_scope, self.budget.clone(), saved).await;
+                open_elapsed = started.elapsed();
+                opened
+            }),
         )
-        .await??
-        {
+        .await??;
+        if mode == FolderScanMode::Namespace {
+            wait_for_scanner_io(&ctx, self.sleeper.pace_directory(&mut self.pacing_debt, open_elapsed)).await?;
+        }
+        let mut dir_reader = match opened {
             Ok(dir_reader) => Some(dir_reader),
             Err(e)
                 if folder.parent.is_some()
@@ -2280,7 +2310,7 @@ impl FolderScanner {
         let continues_stream = dir_reader.as_ref().is_some_and(ScannerDirectory::continues_stream);
         // A sealed work queue only emits the two classification markers;
         // it never needs the raw-name membership table again.
-        let raw_enumeration_committed_entries = if dir_reader.as_ref().is_some_and(ScannerDirectory::finished_listing) {
+        if dir_reader.as_ref().is_some_and(ScannerDirectory::finished_listing) {
             // A later quantum can stop in a child. Its durable proof
             // still needs every ancestor's prior immutable pages, even
             // though this cursor need not enumerate those names again.
@@ -2295,12 +2325,7 @@ impl FolderScanner {
             {
                 self.raw_enumeration_progress.push(progress);
             }
-            HashSet::new()
-        } else {
-            self.raw_enumeration_committed_entry_oracle(&folder.name)
-        };
-        let raw_replay_floor = u64::try_from(raw_enumeration_committed_entries.len()).unwrap_or(u64::MAX);
-        let mut raw_entries_observed = 0_u64;
+        }
         let mut raw_entries_charged = 0_u64;
 
         let mut candidate_unclassified = mode != FolderScanMode::Namespace;
@@ -2400,7 +2425,7 @@ impl FolderScanner {
                         if !self.budget.try_start_directory() {
                             return Err(ScannerError::Other("Operation cancelled".to_string()));
                         }
-                        wait_for_scanner_io(&ctx, self.sleeper.sleep_folder_preset()).await?;
+                        wait_for_scanner_io(&ctx, self.sleeper.pace_directory(&mut self.pacing_debt, open_elapsed)).await?;
                     }
                 }
                 let Some(entry) = deferred_metadata.take() else { break };
@@ -2414,11 +2439,9 @@ impl FolderScanner {
                 // A restored index appends one pending name per entry past
                 // its old size, so charging only that tail keeps each
                 // budget unit durable even if the listing order changed.
-                raw_entries_observed = raw_entries_observed.saturating_add(1);
-                let raw_entry_is_new = (continues_stream || raw_entries_observed > raw_replay_floor)
-                    && !raw_enumeration_committed_entries.contains(&file_name);
+                let accounting = self.record_raw_enumeration_entry_with_stream(&folder.name, &file_name, continues_stream);
                 #[cfg(test)]
-                if raw_entry_is_new {
+                if accounting != RawEntryAccounting::Replay {
                     tests::enumeration_restart::observe_raw_entry(&dir_path, &entry.file_name(), &self.budget);
                 }
                 // Physical discovery is progress even when a changed directory
@@ -2432,12 +2455,10 @@ impl FolderScanner {
                     pending_entry_progress = 0;
                     last_entry_progress = Instant::now();
                 }
-                let raw_entry_is_durable =
-                    self.record_raw_enumeration_entry_with_stream(&folder.name, &file_name, continues_stream);
                 // Object metadata and the entries behind it are charged to
                 // the object budget; this one covers listing work.
                 let object_entry = file_name == STORAGE_FORMAT_FILE || deferred_metadata.is_some();
-                if raw_entry_is_new && raw_entry_is_durable && !object_entry {
+                if accounting == RawEntryAccounting::Admitted && !object_entry {
                     raw_entries_charged = raw_entries_charged.saturating_add(1);
                     let name_bytes = u64::try_from(file_name.len()).unwrap_or(u64::MAX);
                     if !self.budget.try_charge_raw_entry(name_bytes, raw_entries_charged) {
@@ -2732,14 +2753,14 @@ impl FolderScanner {
             })
             .await?;
             let work_started = tokio::time::Instant::now();
-            if self.node_admission.is_some()
-                && ctx.is_cancelled()
-                && !matches!(&size_result, Err(error) if is_scanner_source_unavailable(error))
-            {
+            if ctx.is_cancelled() && !matches!(&size_result, Err(error) if is_scanner_source_unavailable(error)) {
                 return Err(ScannerError::Other("Operation cancelled".to_string()));
             }
             let sz = match size_result {
                 Ok(sz) => sz,
+                Err(StorageError::Io(e)) if e.kind() == ErrorKind::Interrupted => {
+                    return Err(ScannerError::ResourceDeferred);
+                }
                 Err(e) => {
                     let failure_action = classify_get_size_failure(&item, &e);
                     if failure_action == GetSizeFailureAction::AbandonSource {
@@ -3208,7 +3229,7 @@ pub(crate) async fn scan_data_folder_scoped(
     if cache.info.scan_progress.is_some() && cache.info.scan_identity.is_some() {
         use crate::storage_api::owner::EcstoreDiskAPI;
         let endpoint = local_disk.endpoint().to_string();
-        let source = match wait_for_scanner_io(&ctx, directory_cursor::physical_source(&local_disk)).await {
+        let source = match wait_for_scanner_io(&ctx, directory_cursor::physical_source(&local_disk, &cache.info)).await {
             Ok(source) => source?,
             Err(_) if local_stop.as_ref().is_some_and(|stop| stop.reason().is_some()) => {
                 // The drive can retire before the first directory is read. Keep the
@@ -3250,7 +3271,12 @@ pub(crate) async fn scan_data_folder_scoped(
     cache.fold_retired_tiers(&tier_registry.names);
     cache.info.tier_registry_generation = Some(tier_registry.generation);
 
-    let resume_frontier = cache.validated_scan_frontier().map(clone_cache_value);
+    let circular_root = cache.info.scan_directory_work.iter().any(DirectoryCheckpoint::is_circular);
+    let resume_frontier = if circular_root {
+        None
+    } else {
+        cache.validated_scan_frontier().map(clone_cache_value)
+    };
     // `scan_checkpoint_used` means a durable position was adopted, not that a
     // receipt proved the whole prefix. Directory work and cursor-only resumes
     // still continue this bucket, so they must be visible to operators.
@@ -3309,6 +3335,7 @@ pub(crate) async fn scan_data_folder_scoped(
         prefix_scan_scope,
         failed_object_ttl_secs: failed_object_ttl,
         failed_objects_max,
+        failed_by_age: None,
         failed_object_paths_seen: HashSet::new(),
         resolved_failed_object_paths: HashSet::new(),
         sleeper,
@@ -3336,6 +3363,7 @@ pub(crate) async fn scan_data_folder_scoped(
         tier_registry,
         pending_heals_changed: false,
         coverage_frontier: clone_cache_value(&resume_frontier),
+        circular_root,
         resume_frontier,
         resume_failed_paths,
         coverage_gap: false,
@@ -3751,6 +3779,7 @@ mod size_reconciliation_reconcile_tests {
             prefix_scan_scope: None,
             failed_object_ttl_secs: u64::MAX,
             failed_objects_max: usize::MAX,
+            failed_by_age: None,
             failed_object_paths_seen: HashSet::new(),
             resolved_failed_object_paths: HashSet::new(),
             sleeper: SCANNER_SLEEPER.clone(),
@@ -3782,6 +3811,7 @@ mod size_reconciliation_reconcile_tests {
             },
             pending_heals_changed: false,
             coverage_frontier: None,
+            circular_root: false,
             resume_frontier: None,
             resume_failed_paths: Vec::new(),
             coverage_gap: false,

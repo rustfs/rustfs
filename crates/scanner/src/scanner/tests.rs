@@ -1046,7 +1046,7 @@ async fn checkpoint_fixture_runtime_deadline_save_reload_resume() {
                 leader_epoch: 7,
             },
             cache_name,
-            &stale,
+            &Arc::new(stale.clone()),
             &mut revisions,
         )
         .await;
@@ -10091,7 +10091,7 @@ fn usage_bootstrap_rebuild_bypasses_clean_idle_until_authoritative_cycle() {
     assert!(!rebuild.clean_idle_backoff_enabled(true));
 
     let plan = rebuild.wait_plan(scanner_cycle_wait_plan(&config, clean_idle_backoff, true, std::convert::identity), None);
-    assert_eq!(plan.delay, Duration::ZERO);
+    assert_eq!(plan.delay, Duration::from_secs(3));
 
     assert!(!rebuild.record_cycle(ScannerCycleOutcome::Partial));
     assert!(rebuild.pending());
@@ -11030,6 +11030,37 @@ fn scanner_activity_structural_digest_fences_restart_and_maintenance_but_not_pub
         scanner_activity_guardrail_veto(&baseline, &paused).map(|veto| veto.field),
         Some("publication_blocked")
     );
+}
+
+#[test]
+fn read_only_handoff_uses_activity_coverage_only_for_known_idle_members() {
+    let mut node = scanner_node_activity_for_tests("before", 0, 0, false);
+    node.checkpoint_instance_id = Some("continuity".into());
+    let idle = BTreeMap::from([("one".into(), node.clone()), ("two".into(), node)]);
+    assert!(scanner_activity_allows_read_only_handoff(&idle));
+    assert!(!scanner_activity_allows_read_only_handoff(&BTreeMap::new()));
+    let mut replay = idle.clone();
+    let replayed = replay.get_mut("two").expect("second member");
+    replayed.dirty_usage_pending = true;
+    replayed.dirty_usage_generation = 7;
+    assert!(scanner_activity_allows_read_only_handoff(&replay));
+    assert_ne!(
+        scanner_activity_coverage_digest(&idle, "one"),
+        scanner_activity_coverage_digest(&replay, "one")
+    );
+    for change in ["legacy", "mutation", "maintenance", "movement", "blocked"] {
+        let mut changed = idle.clone();
+        let node = changed.get_mut("two").expect("second member");
+        match change {
+            "legacy" => node.checkpoint_instance_id = None,
+            "mutation" => node.namespace_generation = 1,
+            "maintenance" => node.maintenance_generation = 1,
+            "movement" => node.data_movement_active = true,
+            "blocked" => node.publication_blocked = true,
+            _ => unreachable!(),
+        }
+        assert!(!scanner_activity_allows_read_only_handoff(&changed), "{change}");
+    }
 }
 
 #[test]

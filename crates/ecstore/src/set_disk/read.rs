@@ -1092,6 +1092,7 @@ impl SetDisks {
             }
         };
         let metadata_fanout_complete = metadata_read.is_complete();
+        let metadata_read_needs_repair = !opts.suppress_read_repair && metadata_read.has_disk_error();
         let condition_stopped = metadata_read.condition_stopped;
         let verified_inline_body = metadata_read.verified_inline_body.take();
         let (mut parts_metadata, errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
@@ -1206,7 +1207,7 @@ impl SetDisks {
             && allow_early_stop
             && non_inline_data_read_early_stop_allowed(read_data, bucket, object)
             && late_materialization_candidate_is_safe(&fi);
-        let mut snapshot = if !opts.suppress_read_repair && errs.iter().any(|err| err.is_some()) {
+        let mut snapshot = if metadata_read_needs_repair {
             let version_id = resolved_read_repair_version_id(&fi, opts.version_id.as_deref());
             let has_metadata_corruption = errs.iter().any(|err| {
                 matches!(

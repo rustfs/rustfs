@@ -224,6 +224,23 @@ fn project_completed_bucket_usage(
     Ok(usage)
 }
 
+/// Build the admin-only bootstrap view from a sidecar whose persisted
+/// lineage and physical sources were verified by `load_certified_buckets`.
+/// The report still checks live bucket incarnations on each request.
+pub(super) fn project_bootstrap_completed_buckets(
+    baseline: DataUsageInfo,
+    source: UsageSnapshotSource,
+    certified: DataUsageInfo,
+) -> Result<DataUsageInfo, Error> {
+    let scope = certified
+        .usage_snapshot_certified_buckets
+        .as_ref()
+        .ok_or_else(|| Error::other("missing completed-bucket scope"))?;
+    let names = certified.buckets_usage.keys().cloned().collect::<Vec<_>>();
+    let incarnations = scope.bucket_incarnations.clone();
+    project_completed_bucket_usage(baseline, source, Some(certified), &incarnations, &names)
+}
+
 fn refresh_completed_snapshot_totals(usage: &mut DataUsageInfo, changed: bool) -> Result<(), Error> {
     if !usage.checked_calculate_totals() {
         return Err(Error::other("completed snapshot totals overflow"));
@@ -247,7 +264,10 @@ fn refresh_completed_snapshot_totals(usage: &mut DataUsageInfo, changed: bool) -
     Ok(())
 }
 
-async fn load_certified_buckets(store: Arc<ECStore>, baseline: &DataUsageInfo) -> Result<Option<DataUsageInfo>, Error> {
+pub(super) async fn load_certified_buckets(
+    store: Arc<ECStore>,
+    baseline: &DataUsageInfo,
+) -> Result<Option<DataUsageInfo>, Error> {
     let path = format!("buckets/{}", rustfs_data_usage::DATA_USAGE_CERTIFIED_BUCKETS_OBJECT_NAME);
     let bytes = match read_config_preserve_empty(store.clone(), &path).await {
         Ok(bytes) => bytes,
@@ -296,6 +316,57 @@ async fn load_certified_buckets(store: Arc<ECStore>, baseline: &DataUsageInfo) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_admin_projection_displays_only_certified_current_buckets() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let incarnation = uuid::Uuid::from_u128(1).to_string();
+        let baseline = DataUsageInfo {
+            last_update: Some(now),
+            scanner_epoch: Some(1),
+            usage_snapshot_initial_bootstrap: true,
+            usage_snapshot_bootstrap_pending: true,
+            usage_snapshot_converged: Some(false),
+            ..Default::default()
+        };
+        let mut measured = BucketUsageInfo {
+            bucket_incarnation: Some(incarnation.clone()),
+            size: 2525,
+            objects_count: 257,
+            ..Default::default()
+        };
+        measured.certify(rustfs_data_usage::BucketUsageCertification {
+            epoch: 1,
+            cycle: 1,
+            certified_at: now,
+        });
+        let current = HashMap::from([("healthy".into(), incarnation)]);
+        let certified = DataUsageInfo {
+            buckets_usage: HashMap::from([("healthy".into(), measured)]),
+            usage_snapshot_certified_buckets: Some(rustfs_data_usage::CertifiedBucketsScope {
+                version: 1,
+                baseline: baseline.snapshot_identity(),
+                baseline_initial_bootstrap: true,
+                baseline_bootstrap_pending: true,
+                baseline_rebuild_generation: None,
+                movement_generation: 0,
+                sources: vec![],
+                bucket_incarnations: current.clone(),
+            }),
+            ..Default::default()
+        };
+        assert!(baseline.has_usage_bootstrap_marker_shape());
+        let mut view = project_bootstrap_completed_buckets(baseline, UsageSnapshotSource::Primary, certified).unwrap();
+        assert_eq!(view.retain_current_bucket_usage_for_admin(&current), 0);
+        assert_eq!(view.buckets_usage["healthy"].objects_count, 257);
+        assert_eq!(view.objects_total_size, 2525);
+        assert!(!view.bucket_sizes.contains_key("unknown"));
+        assert!(view.usage_snapshot_admin_projection);
+        assert!(!view.is_complete_bucket_usage_snapshot());
+        let replaced = HashMap::from([("healthy".into(), uuid::Uuid::from_u128(2).to_string())]);
+        assert_eq!(view.retain_current_bucket_usage_for_admin(&replaced), 1);
+        assert!(view.bucket_sizes.is_empty());
+    }
 
     #[test]
     fn completed_bucket_snapshot_projection_recalculates_all_totals_without_refreshing_time() {

@@ -31,7 +31,8 @@ pub(crate) use pacing::PacingDebt;
 
 pub use io_budget::{
     SCANNER_DISK_IO_BUDGET_MAX_WAIT, ScannerDiskIoBudget, ScannerDiskIoBudgetConfig, ScannerDiskIoBudgetLimits,
-    ScannerDiskIoBudgetStatus, ScannerDiskMedia, ScannerIoBudgetLimit, resolve_disk_io_budget, scanner_disk_io_budget_status,
+    ScannerDiskIoBudgetStatus, ScannerDiskMedia, ScannerIoBudgetLimit, disk_io_budget_for, resolve_disk_io_budget,
+    scanner_disk_io_budget_status,
 };
 
 const MIN_SLEEP: Duration = Duration::from_millis(1);
@@ -180,7 +181,7 @@ impl DynamicSleeper {
     pub fn for_disk(&self, disk_path: &Path) -> Self {
         Self {
             inner: self.inner.clone(),
-            disk_io_budget: Some(io_budget::disk_io_budget_for(disk_path)),
+            disk_io_budget: Some(disk_io_budget_for(disk_path)),
         }
     }
 

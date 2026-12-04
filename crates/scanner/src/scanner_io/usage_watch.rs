@@ -85,9 +85,7 @@ impl ScannerUsageWatchProof {
         }
         tokio::time::timeout(WATCH_QUERY_TIMEOUT, query_watch(store, &self.bucket, self.bucket_incarnation, Some(self)))
             .await
-            .ok()
-            .flatten()
-            .is_some()
+            .is_ok_and(|sample| sample.is_ok())
     }
 
     async fn release_with_store(&self, store: &ECStore) -> bool {
@@ -146,7 +144,10 @@ impl ScannerUsageWatchProof {
     #[cfg(test)]
     pub(crate) async fn install_for_test(store: &ECStore, bucket: &str) -> Option<Self> {
         let incarnation = store.bucket_incarnation_id_from_disk(bucket).await.ok()?;
-        query_watch(store, bucket, incarnation, None).await.map(|live| live.start)
+        query_watch(store, bucket, incarnation, None)
+            .await
+            .ok()
+            .map(|live| live.start)
     }
 }
 
@@ -226,20 +227,33 @@ pub(super) async fn admit_scanner_usage_watch(
     let previous = current
         .as_ref()
         .filter(|live| live.deadline > Instant::now() && live.start.bucket_incarnation == incarnation);
-    let result = tokio::time::timeout(
-        WATCH_QUERY_TIMEOUT,
-        query_watch(store, bucket, incarnation, previous.map(|live| &live.start)),
-    )
+    let original = previous.map(|live| &live.start);
+    let result = tokio::time::timeout(WATCH_QUERY_TIMEOUT, async {
+        let first = tokio::time::timeout(WATCH_KEEPALIVE_QUERY_TIMEOUT, query_watch(store, bucket, incarnation, original))
+            .await
+            .unwrap_or(Err(WatchProbeError::Unavailable));
+        // Retry an unavailable producer before mixing coverage on handoff.
+        // Exact negative replies still invalidate the original watch.
+        if matches!(first, Err(WatchProbeError::Unavailable)) && !owner_ctx.is_cancelled() {
+            query_watch(store, bucket, incarnation, original).await
+        } else {
+            first
+        }
+    })
     .await
-    .ok()
-    .flatten();
+    .unwrap_or(Err(WatchProbeError::Unavailable));
     match result {
-        Some(live) => {
+        Ok(live) => {
             let proof = live.start.clone();
             *current = Some(live);
             Some(proof)
         }
-        None => {
+        // The old proof can route the attempt while its lease is live.
+        // Remote admission and cycle publication still verify every producer.
+        Err(WatchProbeError::Unavailable) if current.as_ref().is_some_and(|live| live.deadline > Instant::now()) => {
+            current.as_ref().map(|live| live.start.clone())
+        }
+        Err(_) => {
             // A changed starting proof can no longer certify any continuation.
             // Release its exact old token so repeated failed admissions cannot
             // renew an invalid hot watch forever and starve other buckets.
@@ -340,25 +354,42 @@ async fn renew_watch_slots(store: &Arc<ECStore>, slots: Vec<UsageWatchSlot>) {
                 return;
             };
             let refreshed = if previous.deadline > Instant::now() {
-                tokio::time::timeout(
+                match tokio::time::timeout(
                     WATCH_KEEPALIVE_QUERY_TIMEOUT,
                     query_watch(store, &previous.start.bucket, previous.start.bucket_incarnation, Some(&previous.start)),
                 )
                 .await
-                .ok()
-                .flatten()
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(WatchProbeError::Unavailable),
+                }
             } else {
-                None
+                Err(WatchProbeError::Invalid)
             };
-            if refreshed.is_none() {
-                // Every proof contains this owner's exact token. Revoking it
-                // synchronously makes Unknown/expiry sticky even if peers
-                // become reachable before their remaining leases expire.
-                previous.start.revoke_local(store);
-            }
-            *current = refreshed;
+            apply_watch_renewal(store, &mut current, refreshed);
         })
         .await;
+}
+
+fn apply_watch_renewal(
+    store: &ECStore,
+    current: &mut Option<LiveUsageWatch>,
+    result: std::result::Result<LiveUsageWatch, WatchProbeError>,
+) {
+    match result {
+        Ok(proof) => *current = Some(proof),
+        Err(WatchProbeError::Unavailable) if current.as_ref().is_some_and(|live| live.deadline > Instant::now()) => {
+            // An RPC timeout gives no producer reply. Keep the original
+            // revision and deadline for the next exact-token probe.
+        }
+        Err(_) => {
+            // A negative reply or expiry stays sticky even if peers become
+            // reachable before all of their producer leases expire.
+            if let Some(previous) = current.take() {
+                previous.start.revoke_local(store);
+            }
+        }
+    }
 }
 
 /// Owns only finished sweeps. Finish after root persistence/ACK; cancellation
@@ -566,35 +597,50 @@ fn accept_watch_observations(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchProbeError {
+    Unavailable,
+    Invalid,
+}
+
 async fn query_watch(
     store: &ECStore,
     bucket: &str,
     incarnation: Uuid,
     previous: Option<&ScannerUsageWatchProof>,
-) -> Option<LiveUsageWatch> {
+) -> std::result::Result<LiveUsageWatch, WatchProbeError> {
     if bucket.is_empty() || bucket.len() > 63 || incarnation.is_nil() {
-        return None;
+        return Err(WatchProbeError::Invalid);
     }
     let distributed = store.setup_is_dist_erasure().await;
-    let before = probe_scanner_activity(store, distributed).await.ok()?;
+    let before = probe_scanner_activity(store, distributed)
+        .await
+        .map_err(|_| WatchProbeError::Unavailable)?;
     if !crate::scanner::scanner_activity_allows_usage_publication(&before) {
-        return None;
+        return Err(WatchProbeError::Invalid);
     }
-    let instance_layout = watch_instance_layout_digest(&store.instance_endpoints()?, &before, distributed)?;
+    let instance_layout =
+        watch_instance_layout_digest(&store.instance_endpoints().ok_or(WatchProbeError::Invalid)?, &before, distributed)
+            .ok_or(WatchProbeError::Invalid)?;
     let notifications = store.notification_system();
     let snapshots = if distributed {
-        notifications.as_ref()?.scanner_dirty_usage_snapshots().await.ok()?
+        notifications
+            .as_ref()
+            .ok_or(WatchProbeError::Invalid)?
+            .scanner_dirty_usage_snapshots()
+            .await
+            .map_err(|_| WatchProbeError::Unavailable)?
     } else {
         vec![]
     };
-    let routes = owner_routes(store.id, &before, snapshots)?;
+    let routes = owner_routes(store.id, &before, snapshots).ok_or(WatchProbeError::Invalid)?;
     let mut structure = Sha256::new();
     structure.update(b"scanner-usage-watch-instance-structure-v1");
-    structure.update(watch_structure_digest(&before, &routes)?.0);
+    structure.update(watch_structure_digest(&before, &routes).ok_or(WatchProbeError::Invalid)?.0);
     structure.update(instance_layout.0);
     let structure = DataUsageScanPlanDigest(structure.finalize().into());
     if previous.is_some_and(|proof| proof.peers.keys().ne(routes.keys())) {
-        return None;
+        return Err(WatchProbeError::Invalid);
     }
     // One bucket per owner keeps both entry and encoded-byte request bounds
     // below the protocol's 32 entries / 8 KiB budget, without truncation.
@@ -613,7 +659,12 @@ async fn query_watch(
     let started = Instant::now();
     let local = store.scanner_usage_watch(std::slice::from_ref(&local_request)).await;
     let remote = if distributed {
-        notifications.as_ref()?.scanner_usage_watches(remote_requests).await.ok()?
+        notifications
+            .as_ref()
+            .ok_or(WatchProbeError::Invalid)?
+            .scanner_usage_watches(remote_requests)
+            .await
+            .map_err(|_| WatchProbeError::Unavailable)?
     } else {
         vec![]
     };
@@ -621,18 +672,24 @@ async fn query_watch(
     for (host, values) in remote {
         let owner = routes
             .iter()
-            .find_map(|(owner, route)| (route.as_ref() == Some(&host)).then_some(*owner))?;
+            .find_map(|(owner, route)| (route.as_ref() == Some(&host)).then_some(*owner))
+            .ok_or(WatchProbeError::Invalid)?;
         if observations.insert(owner, values).is_some() {
-            return None;
+            return Err(WatchProbeError::Invalid);
         }
     }
-    let after = probe_scanner_activity(store, distributed).await.ok()?;
+    let after = probe_scanner_activity(store, distributed)
+        .await
+        .map_err(|_| WatchProbeError::Unavailable)?;
     if crate::scanner::scanner_activity_guardrail_veto(&before, &after).is_some()
-        || watch_instance_layout_digest(&store.instance_endpoints()?, &after, distributed)? != instance_layout
+        || watch_instance_layout_digest(&store.instance_endpoints().ok_or(WatchProbeError::Invalid)?, &after, distributed)
+            .ok_or(WatchProbeError::Invalid)?
+            != instance_layout
     {
-        return None;
+        return Err(WatchProbeError::Invalid);
     }
     accept_watch_observations(&local_request, &routes, observations, previous, structure, started, Instant::now())
+        .ok_or(WatchProbeError::Invalid)
 }
 
 /// Legacy activity/notification accessors may still resolve process globals.
@@ -706,6 +763,61 @@ pub(crate) fn bind_usage_watch_to_checkpoint(
     proof: Option<&ScannerUsageWatchProof>,
     requested_plan: DataUsageScanPlanDigest,
 ) {
+    if cache
+        .info
+        .scan_progress
+        .is_some_and(|p| p.started_plan != requested_plan && p.requested_plan == requested_plan)
+    {
+        // Ordinary writes still get a mixed observation at EOF. When a writer
+        // generation has ended, an old prefix cannot certify under the new one.
+        // Start a fresh total at the durable position and visit the prefix last.
+        let replaced = match (cache.info.scan_usage_watch.as_ref(), proof) {
+            (Some(old), Some(new)) => new.peers.iter().any(|(owner, current)| {
+                old.peers
+                    .get(owner)
+                    .is_some_and(|previous| previous.session_id != current.session_id || previous.watch_id != current.watch_id)
+            }),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        tracing::debug!(
+            target: "rustfs::scanner::io",
+            event = EVENT_SCANNER_DISK_BUCKET_STATE,
+            component = LOG_COMPONENT_SCANNER,
+            subsystem = LOG_SUBSYSTEM_IO,
+            state = "bucket_checkpoint_write_coverage_changed",
+            bucket = %cache.info.name,
+            cycle = cache.info.next_cycle,
+            leader_epoch = cache.info.leader_epoch,
+            previous_watch = cache.info.scan_usage_watch.is_some(),
+            current_watch = proof.is_some(),
+            writer_replaced = replaced,
+            "Scanner checkpoint coverage changed"
+        );
+        if replaced {
+            let progress = crate::DataUsageScanProgress {
+                started_plan: requested_plan,
+                requested_plan,
+            };
+            let watch = proof.map(|proof| proof.digest().0);
+            // A producer can finish a pending commit after its first cycle
+            // following a restart. Reanchor once more at the durable position.
+            // Further unverified changes retain progress towards an observation.
+            let witnessed_replacement = cache.info.scan_usage_watch.is_some() && proof.is_some();
+            if let Some(root) = cache
+                .info
+                .scan_directory_work
+                .iter()
+                .filter(|directory| witnessed_replacement || !directory.revalidation_retry_used())
+                .find_map(|d| d.restart_at_counted_child(&cache.info, progress, watch))
+            {
+                cache.clear_active_directory_traversal();
+                cache.info.scan_source_trees.clear();
+                cache.info.scan_directory_work = vec![root];
+                cache.info.scan_progress = Some(progress);
+            }
+        }
+    }
     if cache
         .info
         .scan_progress

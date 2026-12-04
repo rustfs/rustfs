@@ -362,6 +362,12 @@ impl From<crate::erasure::coding::ErasureConstructionError> for StorageError {
 }
 
 impl StorageError {
+    /// Temporary inability to obtain a read quorum or complete a storage read.
+    pub fn is_transient_read_failure(&self) -> bool {
+        matches!(self, Self::ErasureReadQuorum | Self::InsufficientReadQuorum(_, _) | Self::Timeout)
+            || matches!(self, Self::Io(error) if error.kind() == std::io::ErrorKind::TimedOut)
+    }
+
     pub fn pool_metadata_failure(&self) -> Option<&PoolMetadataError> {
         let mut current: Option<&(dyn std::error::Error + 'static)> = Some(self);
         while let Some(error) = current {

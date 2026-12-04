@@ -4,6 +4,8 @@
 
 This crate is not meant to measure total filesystem capacity. Its job is to answer: "How many bytes are currently occupied by RustFS object data?" It makes practical tradeoffs between accuracy, freshness, and scan cost.
 
+Inside the storage server, each visited directory entry uses the same per-drive background I/O budget as Scanner. Sampling a subset of file stats still charges directory traversal. The existing timeout and estimate rules apply to paced scans.
+
 ## Core Responsibilities
 
 - Scan one or more local data-disk roots and aggregate used bytes and file counts.

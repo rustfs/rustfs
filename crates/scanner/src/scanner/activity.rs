@@ -1113,6 +1113,20 @@ pub(crate) fn scanner_activity_snapshot_digest(snapshot: &ScannerActivitySnapsho
     hash_scanner_activity_members(snapshot.iter().map(|(host, activity)| (host.as_str(), activity)), false)
 }
 
+/// A read-only deployment can fence the entire sweep with the activity plan.
+/// A process-local watch would replace that durable identity with a fresh token
+/// when a producer restarts, even after a verified read-only handoff.
+pub(crate) fn scanner_activity_allows_read_only_handoff(snapshot: &ScannerActivitySnapshot) -> bool {
+    !snapshot.is_empty()
+        && snapshot.values().all(|node| {
+            node.checkpoint_instance_id.is_some()
+                && node.namespace_generation == 0
+                && node.maintenance_generation == 0
+                && !node.data_movement_active
+                && !node.publication_blocked
+        })
+}
+
 /// Completed bucket reuse retains all mutation and maintenance fences while
 /// allowing a verified read-only handoff to replace only the RPC process epoch.
 pub(crate) fn scanner_activity_bucket_reuse_digest(snapshot: &ScannerActivitySnapshot, local_node: &str) -> [u8; 32] {
@@ -1228,6 +1242,7 @@ fn scanner_activity_members<'a>(
 /// `scanner_bucket_cache_digest`, which is what certification compares.
 /// Distributed plans retain every member's generations, including the
 /// coordinator's, so a leader rotation cannot remove a mutation witness.
+/// Acknowledging pending work does not increment either write generation.
 pub(crate) fn scanner_activity_coverage_digest(snapshot: &ScannerActivitySnapshot, local_node: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"scanner-checkpoint-coverage-v2");
@@ -1251,10 +1266,39 @@ pub(crate) fn scanner_activity_coverage_digest(snapshot: &ScannerActivitySnapsho
         } else {
             hasher.update(activity.namespace_generation.to_be_bytes());
             hasher.update(activity.dirty_usage_generation.to_be_bytes());
-            hasher.update([u8::from(activity.dirty_usage_pending)]);
+            hasher.update([0]);
         }
     }
-    hasher.finalize().into()
+    let coverage = hasher.finalize().into();
+    debug!(
+        target: "rustfs::scanner::io",
+        event = EVENT_SCANNER_CYCLE_STATE,
+        component = LOG_COMPONENT_SCANNER,
+        subsystem = LOG_SUBSYSTEM_RUNTIME,
+        state = "checkpoint_producer_coverage",
+        coverage = ?coverage,
+        producers = ?scanner_activity_members(snapshot, local_node)
+            .into_iter()
+            .map(|(name, member)| {
+                let checkpoint_epoch = member.checkpoint_instance_id.as_ref().map(|id| {
+                    let digest = Sha256::digest(id.as_bytes());
+                    u64::from_be_bytes(digest[..8].try_into().expect("fixed-size SHA-256 prefix"))
+                });
+                (
+                    name,
+                    checkpoint_epoch,
+                    member.namespace_generation,
+                    member.dirty_usage_generation,
+                    member.dirty_usage_pending,
+                    member.movement_generation,
+                    member.protocol_version,
+                    &member.topology_digest[..8],
+                )
+            })
+            .collect::<Vec<_>>(),
+        "Scanner checkpoint producer generations"
+    );
+    coverage
 }
 
 /// Structural part of a complete per-owner watch proof. Owner order makes

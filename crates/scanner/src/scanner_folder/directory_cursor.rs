@@ -29,7 +29,7 @@ pub(super) const PARKED_DIRECTORIES_PER_DISK: usize = 32;
 /// Only a positively identified disk can re-adopt a linked tree. A missing
 /// format on an otherwise visible local drive uses its directory generation;
 /// genuine format I/O errors propagate before any cached subtotals are used.
-pub(super) async fn physical_source(disk: &Arc<Disk>) -> Result<String, super::ScannerError> {
+pub(super) async fn physical_source(disk: &Arc<Disk>, info: &DataUsageCacheInfo) -> Result<String, super::ScannerError> {
     use crate::storage_api::owner::EcstoreDiskAPI;
     use sha2::{Digest, Sha256};
     let endpoint = disk.endpoint().to_string();
@@ -52,7 +52,7 @@ pub(super) async fn physical_source(disk: &Arc<Disk>) -> Result<String, super::S
         Ok(Some(_)) => return Err(io::Error::new(io::ErrorKind::InvalidData, "scanner disk format contains a nil ID").into()),
         Err(error) => return Err(io::Error::other(error).into()),
     };
-    Ok(format!("{generation}|{endpoint}"))
+    Ok(info.directory_source_key(&generation, &endpoint))
 }
 
 #[derive(Clone)]
@@ -220,8 +220,8 @@ impl DirectoryWork {
             recorder.save(self);
         }
     }
-    pub(super) async fn next_name(&mut self) -> io::Result<Option<String>> {
-        self.names.next().await
+    pub(super) fn next_name(&mut self) -> Option<String> {
+        self.names.next()
     }
     pub(super) fn acknowledge(&mut self, name: &str, linked: bool, compacted: bool) {
         if self.names.acknowledge() {
@@ -452,6 +452,7 @@ impl ScannerDirectory {
             let mut markers = [None, None];
             if let Some(saved) = &previous {
                 if resumed && let Some(owner) = &scope {
+                    super::global_metrics().record_scanner_checkpoint_used();
                     tracing::debug!(
                         event = super::EVENT_SCANNER_FOLDER_STATE,
                         component = super::LOG_COMPONENT_SCANNER,
@@ -464,11 +465,19 @@ impl ScannerDirectory {
                         cycle = owner.owner.1,
                         restore_mode = if saved.sealed { "sealed_membership" } else { "native_position" },
                         entries_read = saved.entries_read,
+                        revalidation_start_after = saved.pivot.as_deref(),
+                        revalidation_retry_used = saved.revalidation_retry_used(),
+                        completed_objects = saved.aggregate.as_ref().map(|aggregate| aggregate.value.objects),
                         completed_through = saved.aggregate.as_ref().map(|aggregate| aggregate.through.as_str()),
                         "Restored directory checkpoint"
                     );
                 }
                 work.names = NamePages::restore(&saved.pages, saved.sealed, saved.aggregate.as_ref().map(|a| a.through.as_str()));
+                if let Some(pivot) = &saved.pivot {
+                    work.names
+                        .resume_circular(pivot, saved.aggregate.as_ref().map(|a| a.through.as_str()));
+                    work.compacted = true;
+                }
                 if let Some(aggregate) = &saved.aggregate {
                     work.compacted = true;
                     work.compacted_total = aggregate.value.clone();

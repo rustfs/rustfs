@@ -35,7 +35,6 @@ use crate::disk::disk_store::get_drive_metadata_timeout;
 use crate::disk::{
     self, BATCH_READ_VERSION_MAX_ITEMS, BatchReadVersionItem, BatchReadVersionReq, BatchReadVersionResp, Disk, DiskAPI,
 };
-use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
 use crate::set_disk::{
     DiskError, DiskStore, FileInfo, ReadOptions, SetDisks, codec_streaming_rollout_applies,
     collect_inline_data_shard_fileinfos_from_observations, file_info_is_valid_for_metadata, get_metadata_slowtail_fault_request,
@@ -66,6 +65,9 @@ use tokio::task::JoinSet;
 pub(in crate::set_disk) struct MetadataReadResult {
     pub(in crate::set_disk) slots: Vec<MetadataDiskObservation>,
     pub(in crate::set_disk) diagnostics: MetadataFanoutDiagnostics,
+    // Preserve unavailable placeholders for legacy quorum consumers without
+    // attributing a locally cancelled request to a disk.
+    quorum_grace_elapsed: bool,
     pub(in crate::set_disk) condition_stopped: bool,
     pub(in crate::set_disk) verified_inline_body: Option<bytes::Bytes>,
 }
@@ -84,6 +86,10 @@ impl MetadataReadResult {
         self.slots.iter().all(|slot| slot.result.is_some())
     }
 
+    pub(in crate::set_disk) fn has_disk_error(&self) -> bool {
+        self.slots.iter().any(|slot| matches!(slot.result, Some(Err(_))))
+    }
+
     /// Legacy quorum/layout helpers still require aligned slices. Only this
     /// boundary produces their empty placeholders; the scheduler and reducer
     /// never infer a response from a default `FileInfo` or a missing error.
@@ -95,7 +101,7 @@ impl MetadataReadResult {
             match slot.result {
                 None => {
                     metadata.push(FileInfo::default());
-                    errors.push(None);
+                    errors.push(self.quorum_grace_elapsed.then_some(DiskError::Timeout));
                 }
                 Some(Ok(file_info)) => {
                     metadata.push(file_info);
@@ -1076,14 +1082,6 @@ impl SetDisks {
         if bound_remote_stragglers {
             use futures::stream::{FuturesUnordered, StreamExt};
 
-            let fanout_host_progress: smallvec::SmallVec<[u64; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
-                .iter()
-                .map(|disk| match disk.as_deref() {
-                    Some(Disk::Remote(remote)) => remote.host_completed_ops(),
-                    _ => 0,
-                })
-                .collect();
-
             let mut pending: FuturesUnordered<_> = futures
                 .into_iter()
                 .enumerate()
@@ -1151,32 +1149,15 @@ impl SetDisks {
                         slots[index].result = Some(Err(DiskError::Unexpected));
                     }
                 }
-                if grace_deadline.is_none()
-                    && !conflicting
-                    && !pending.is_empty()
-                    && required_quorum.is_some_and(|quorum| matching_votes >= quorum)
-                {
-                    grace_deadline = Some(tokio::time::Instant::now() + FULL_WAIT_REMOTE_POST_QUORUM_STRAGGLER_GRACE);
+                if conflicting {
+                    grace_deadline = None;
+                } else if !pending.is_empty() && required_quorum.is_some_and(|quorum| matching_votes >= quorum) {
+                    grace_deadline
+                        .get_or_insert_with(|| tokio::time::Instant::now() + FULL_WAIT_REMOTE_POST_QUORUM_STRAGGLER_GRACE);
                 }
             }
-            // Dropping remaining `AbortOnDropJoinHandle`s aborts hung remote tasks.
+            // The unanswered slots are local cancellations, not failed RPCs.
             drop(pending);
-            for slot in &mut slots {
-                if slot.result.is_none() {
-                    if let Some(Some(disk)) = disks.get(slot.disk_index)
-                        && let Disk::Remote(remote) = disk.as_ref()
-                    {
-                        remote.record_straggler_timeout_if_stalled(fanout_host_progress[slot.disk_index]);
-                    }
-                    if let Some(observations) = &mut observations {
-                        observations.push(MetadataFanoutObservation::from_error(
-                            &DiskError::Timeout,
-                            fanout_start.map_or(Duration::ZERO, |s| s.elapsed()),
-                        ));
-                    }
-                    slot.result = Some(Err(DiskError::Timeout));
-                }
-            }
         } else {
             // Wait for all futures to complete
             let results = join_all(futures).await;
@@ -1211,17 +1192,19 @@ impl SetDisks {
             (Some(fanout_start), Some(observations)) => MetadataFanoutDiagnostics::new(fanout_start.elapsed(), observations),
             _ => MetadataFanoutDiagnostics::default(),
         };
+        let cancelled = slots.iter().filter(|slot| slot.result.is_none()).count();
         if observe {
             rustfs_io_metrics::record_get_object_metadata_fanout_lifecycle(
                 metadata_metrics_path(bucket.as_ref()),
                 scheduled_count,
-                scheduled_count,
-                0,
+                scheduled_count.saturating_sub(cancelled),
+                cancelled,
             );
         }
         Ok(MetadataReadResult {
             slots,
             diagnostics,
+            quorum_grace_elapsed: cancelled != 0,
             condition_stopped: false,
             verified_inline_body: None,
         })
@@ -1280,13 +1263,9 @@ impl SetDisks {
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::MetadataRead,
         );
         let spawn_read_version = |join_set: &mut JoinSet<(usize, disk::error::Result<FileInfo>, Duration)>,
-                                  tasks: &mut [Option<(tokio::task::Id, u64)>],
+                                  tasks: &mut [Option<tokio::task::Id>],
                                   index: usize,
                                   disk: Option<DiskStore>| {
-            let host_completed_before = match disk.as_deref() {
-                Some(Disk::Remote(remote)) => remote.host_completed_ops(),
-                _ => 0,
-            };
             let task_opts = opts;
             let org_bucket = org_bucket.clone();
             let bucket = bucket.clone();
@@ -1333,7 +1312,7 @@ impl SetDisks {
                 #[cfg(not(feature = "diagnostic-read-version-caller"))]
                 read.await
             }));
-            tasks[index] = Some((task.id(), host_completed_before));
+            tasks[index] = Some(task.id());
         };
 
         if bounded_fanout {
@@ -1444,18 +1423,6 @@ impl SetDisks {
                                     }
                                 }
                                 let elapsed = fanout_start.map_or(Duration::ZERO, |s| s.elapsed());
-                                for slot in &mut slots {
-                                    if slot.result.is_none() {
-                                        if let Some((_, host_completed_before)) = tasks[slot.disk_index]
-                                            && let Some(Some(disk)) = disks.get(slot.disk_index)
-                                            && let Disk::Remote(remote) = disk.as_ref()
-                                        {
-                                            remote.record_straggler_timeout_if_stalled(host_completed_before);
-                                        }
-                                        observations.push(MetadataFanoutObservation::from_error(&DiskError::Timeout, elapsed));
-                                        slot.result = Some(Err(DiskError::Timeout));
-                                    }
-                                }
                                 rustfs_io_metrics::record_get_object_metadata_early_stop_hit(
                                     metrics_path,
                                     crate::diagnostics::get::GET_METADATA_EARLY_STOP_REASON_VALID_QUORUM,
@@ -1474,6 +1441,7 @@ impl SetDisks {
                                 return Ok(MetadataReadResult {
                                     slots,
                                     diagnostics,
+                                    quorum_grace_elapsed: true,
                                     condition_stopped: false,
                                     verified_inline_body: None,
                                 });
@@ -1524,10 +1492,7 @@ impl SetDisks {
                         &err,
                         fanout_start.map_or(Duration::ZERO, |s| s.elapsed()),
                     ));
-                    if let Some(index) = tasks
-                        .iter()
-                        .position(|task| task.is_some_and(|(id, _)| id == join_error.id()))
-                    {
+                    if let Some(index) = tasks.iter().position(|task| *task == Some(join_error.id())) {
                         slots[index].result = Some(Err(err));
                         accumulator.observe(&slots[index]);
                     }
@@ -1629,6 +1594,7 @@ impl SetDisks {
                     return Ok(MetadataReadResult {
                         slots,
                         diagnostics,
+                        quorum_grace_elapsed: false,
                         condition_stopped,
                         verified_inline_body,
                     });
@@ -1754,6 +1720,7 @@ impl SetDisks {
         Ok(MetadataReadResult {
             slots,
             diagnostics,
+            quorum_grace_elapsed: false,
             condition_stopped: false,
             verified_inline_body: None,
         })
@@ -1788,5 +1755,31 @@ impl SetDisks {
     #[inline]
     async fn read_version_fanout_barrier(object: &str, disk_index: usize) {
         rename_fanout_barrier::checkpoint(object, disk_index, rename_fanout_barrier::PHASE_READ_VERSION).await;
+    }
+}
+
+#[cfg(test)]
+mod quorum_grace_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_quorum_tail_is_unavailable_without_triggering_read_repair() {
+        let mut slots = MetadataReadResult::pending(4);
+        for slot in &mut slots[..3] {
+            slot.result = Some(Ok(FileInfo::default()));
+        }
+        let mut read = MetadataReadResult {
+            slots,
+            diagnostics: MetadataFanoutDiagnostics::default(),
+            quorum_grace_elapsed: true,
+            condition_stopped: false,
+            verified_inline_body: None,
+        };
+        assert!(!read.is_complete());
+        assert!(!read.has_disk_error());
+        read.slots[0].result = Some(Err(DiskError::FileCorrupt));
+        assert!(read.has_disk_error());
+        let (_, errors, _) = read.into_legacy();
+        assert_eq!(errors, vec![Some(DiskError::FileCorrupt), None, None, Some(DiskError::Timeout)]);
     }
 }

@@ -42,7 +42,7 @@ pub(super) fn tier_stats_template(tier_names: &[String]) -> HashMap<String, Tier
 
 fn ensure_scanner_node_operation_active(cancellation: Option<&CancellationToken>) -> Result<()> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
-        return Err(StorageError::other("Scanner operation cancelled"));
+        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Scanner operation cancelled").into());
     }
     Ok(())
 }
@@ -71,6 +71,9 @@ impl ScannerIODisk for Disk {
                 Err(e) if DiskError::is_err_object_not_found(e) || DiskError::is_err_version_not_found(e) => {
                     (ScannerMetadataReadOutcome::NotFound, 0)
                 }
+                Err(DiskError::Io(err)) if err.kind() == std::io::ErrorKind::Interrupted => {
+                    (ScannerMetadataReadOutcome::Cancelled, 0)
+                }
                 Err(_) => (ScannerMetadataReadOutcome::Error, 0),
             };
             read.finish(outcome, bytes);
@@ -92,7 +95,10 @@ impl ScannerIODisk for Disk {
             }
             Err(e) => {
                 let e = StorageError::from(e);
-                if is_scanner_source_unavailable(&e) || matches!(e, StorageError::FileCorrupt) {
+                if is_scanner_source_unavailable(&e)
+                    || matches!(e, StorageError::FileCorrupt)
+                    || matches!(&e, StorageError::Io(err) if err.kind() == std::io::ErrorKind::Interrupted)
+                {
                     return Err(e);
                 }
                 return Err(scanner_metadata_transient_error(
@@ -106,10 +112,10 @@ impl ScannerIODisk for Disk {
         item.transform_meta_dir();
         let object_path = item.object_path();
 
-        let meta = FileMeta::load(&data).map_err(|_| StorageError::FileCorrupt)?;
-        let fivs = meta
-            .get_file_info_versions(item.bucket.as_str(), object_path.as_str(), false)
-            .map_err(|_| StorageError::FileCorrupt)?;
+        // An unsupported format is a failed observation. Only corruption
+        // identified by the metadata reader should enter the repair queue.
+        let (meta, _) = FileMeta::load_with_borrowed_inline_data(&data)?;
+        let fivs = meta.get_file_info_versions(item.bucket.as_str(), object_path.as_str(), false)?;
 
         // Single versioning lookup per object, shared with `apply_actions`
         // (which used to query it a second time). On failure keep the

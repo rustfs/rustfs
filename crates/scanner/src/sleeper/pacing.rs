@@ -16,7 +16,7 @@ use super::*;
 use tokio::time::Instant;
 
 const PACING_QUANTUM: Duration = Duration::from_millis(1);
-const PACING_MAX_OBJECTS: u32 = 64;
+const PACING_MAX_OPERATIONS: u32 = 64;
 const PACING_MAX_AGE: Duration = Duration::from_millis(10);
 
 static PACING_OBJECTS: LazyLock<metrics::Counter> = LazyLock::new(|| {
@@ -36,7 +36,7 @@ static PACING_BATCHES: LazyLock<metrics::Counter> = LazyLock::new(|| {
 #[derive(Default)]
 pub(crate) struct PacingDebt {
     pending: Duration,
-    objects: u32,
+    operations: u32,
     started: Option<Instant>,
     reset_generation: u64,
     #[cfg(test)]
@@ -50,7 +50,7 @@ pub(crate) struct PacingDebt {
 impl PacingDebt {
     fn reset(&mut self) {
         self.pending = Duration::ZERO;
-        self.objects = 0;
+        self.operations = 0;
         self.started = None;
     }
 
@@ -67,14 +67,12 @@ impl PacingDebt {
 
     fn charge(&mut self, delay: Duration, now: Instant) {
         self.pending = self.pending.saturating_add(delay);
-        self.objects = self.objects.saturating_add(1);
+        self.operations = self.operations.saturating_add(1);
         if !self.pending.is_zero() {
             self.started.get_or_insert(now);
         }
-        PACING_OBJECTS.increment(1);
         #[cfg(test)]
         {
-            self.charged_objects += 1;
             self.charged_delay = self.charged_delay.saturating_add(delay);
         }
     }
@@ -84,7 +82,7 @@ impl PacingDebt {
     fn due(&self, config: PacingConfig, now: Instant) -> bool {
         !self.pending.is_zero()
             && (self.pending >= PACING_QUANTUM.min(config.max_sleep)
-                || self.objects >= PACING_MAX_OBJECTS
+                || self.operations >= PACING_MAX_OPERATIONS
                 || self.started.is_some_and(|start| now.duration_since(start) >= PACING_MAX_AGE))
     }
 
@@ -112,38 +110,44 @@ impl Drop for PacingWait {
     }
 }
 
+enum WalkerPacing {
+    Object(Duration),
+    Directory(Duration),
+    Flush,
+}
+
 impl DynamicSleeper {
     pub(crate) async fn pace_object(&self, debt: &mut PacingDebt, elapsed: Duration) {
-        self.pace(debt, Some(elapsed), false, false).await;
+        self.pace(debt, WalkerPacing::Object(elapsed)).await;
     }
 
-    pub(crate) async fn sleep_folder_paced(&self, debt: &mut PacingDebt) {
-        self.pace(debt, None, true, false).await;
-        self.admit_disk_io(1, 0).await;
+    pub(crate) async fn pace_directory(&self, debt: &mut PacingDebt, elapsed: Duration) {
+        self.pace(debt, WalkerPacing::Directory(elapsed)).await;
     }
 
     pub(crate) async fn flush_pacing(&self, debt: &mut PacingDebt) {
-        self.pace(debt, None, false, true).await;
+        self.pace(debt, WalkerPacing::Flush).await;
     }
 
-    async fn pace(&self, debt: &mut PacingDebt, elapsed: Option<Duration>, folder: bool, flush: bool) {
+    async fn pace(&self, debt: &mut PacingDebt, operation: WalkerPacing) {
+        let flush = matches!(operation, WalkerPacing::Flush);
         let config = self.read_config();
         debt.prepare(config);
         if !Self::should_sleep() || (flush && debt.pending.is_zero()) {
             return;
         }
-        if let Some(elapsed) = elapsed {
+        if let WalkerPacing::Object(_) = operation {
+            PACING_OBJECTS.increment(1);
+            #[cfg(test)]
+            {
+                debt.charged_objects += 1;
+            }
+        }
+        if let WalkerPacing::Object(elapsed) | WalkerPacing::Directory(elapsed) = operation {
             debt.charge(proportional_delay(elapsed, config), Instant::now());
         }
-        let foreground = self.foreground_backoff();
-        let now = Instant::now();
-        let folder_reaches_deadline = folder
-            && debt.started.is_some_and(|start| {
-                now.duration_since(start)
-                    .saturating_add(proportional_delay(MIN_SLEEP, config))
-                    >= PACING_MAX_AGE
-            });
-        let repay = flush || !foreground.is_zero() || folder_reaches_deadline || debt.due(config, now);
+        let mut foreground = self.foreground_backoff();
+        let repay = flush || !foreground.is_zero() || debt.due(config, Instant::now());
         if repay && !debt.pending.is_zero() {
             PACING_BATCHES.increment(1);
             #[cfg(test)]
@@ -151,23 +155,15 @@ impl DynamicSleeper {
                 debt.batches += 1;
             }
         }
-        if folder || repay || !foreground.is_zero() {
-            let mut folder = folder;
-            let mut foreground = foreground;
+        if repay {
             loop {
-                let requested = if repay { debt.pending } else { Duration::ZERO };
-                let paid = self.wait_pacing(requested, folder, foreground, debt.reset_generation).await;
-                if repay {
-                    debt.pending = debt.pending.saturating_sub(paid);
-                }
+                let paid = self.wait_pacing(debt.pending, foreground, debt.reset_generation).await;
+                debt.pending = debt.pending.saturating_sub(paid);
                 debt.prepare(self.read_config());
-                if !repay || debt.pending.is_zero() {
+                if debt.pending.is_zero() {
                     break;
                 }
-                // A positive max_wait reduction caps each wait, not the debt.
-                // Actual timer overshoot also repays debt, so sub-ms caps do
-                // not require one timer per nanosecond of outstanding work.
-                folder = false;
+                // A runtime cap limits each wait, not the debt already charged.
                 foreground = Duration::ZERO;
             }
         }
@@ -176,7 +172,7 @@ impl DynamicSleeper {
         }
     }
 
-    async fn wait_pacing(&self, debt: Duration, folder: bool, foreground: Duration, reset_generation: u64) -> Duration {
+    async fn wait_pacing(&self, debt: Duration, foreground: Duration, reset_generation: u64) -> Duration {
         let start = Instant::now();
         let mut measurement = None;
         loop {
@@ -194,20 +190,15 @@ impl DynamicSleeper {
             } else {
                 Duration::ZERO
             };
-            let folder_gap = if folder {
-                proportional_delay(MIN_SLEEP, config)
-            } else {
-                Duration::ZERO
-            };
-            let duration = proportional.saturating_add(folder_gap).max(foreground);
+            let duration = proportional.max(foreground);
             let remaining = duration.saturating_sub(start.elapsed());
             if remaining.is_zero() {
-                return start.elapsed().saturating_sub(folder_gap);
+                return start.elapsed();
             }
             measurement.get_or_insert_with(|| PacingWait(Instant::now()));
             tokio::select! {
                 _ = tokio::time::sleep(remaining) => {
-                    return start.elapsed().saturating_sub(folder_gap);
+                    return start.elapsed();
                 }
                 _ = &mut changed => {}
             }

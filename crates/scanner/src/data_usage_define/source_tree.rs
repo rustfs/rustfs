@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::*;
+use std::borrow::Cow;
 
 /// A linked tree paused on a different physical replica. It contains only
 /// traversal fields, so dormant sources cannot recursively contain each other.
@@ -80,6 +81,31 @@ fn ordered_entries<S: serde::Serializer>(
     serializer.collect_map(sorted.into_iter().map(|(name, entry)| (name, entry.ordered_encoding())))
 }
 
+const COMPACT_SOURCE_LEN: usize = 3 + 43 + 1 + 43; // v2: plus two base64url SHA-256 digests and their separator.
+
+impl DataUsageCacheInfo {
+    /// Preserve a legacy key while its checksummed traversal is in flight. New
+    /// receipts for long endpoints use two full SHA-256 digests, so path length
+    /// cannot consume the name budget on each copy of a directory receipt.
+    pub(crate) fn directory_source_key(&self, generation: &str, endpoint: &str) -> String {
+        let legacy = format!("{generation}|{endpoint}");
+        // A UUID and a short endpoint already fit within the compact representation.
+        if legacy.len() <= COMPACT_SOURCE_LEN
+            || self.scan_directory_source.as_ref() == Some(&legacy)
+            || self.scan_source_trees.contains_key(&legacy)
+            || self.scan_directory_work.iter().any(|work| work.endpoint() == legacy)
+        {
+            return legacy;
+        }
+        format!("v2:{}|{}", directory_fingerprint(generation), directory_fingerprint(endpoint))
+    }
+}
+
+fn directory_fingerprint(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    rustfs_utils::crypto::base64_encode_url_safe_no_pad(&Sha256::digest(value.as_bytes()))
+}
+
 impl DataUsageCache {
     pub(crate) fn activate_directory_source(&mut self, source: String, endpoints: &HashSet<String>) {
         let (Some(identity), Some(progress)) = (self.info.scan_identity, self.info.scan_progress) else {
@@ -89,15 +115,16 @@ impl DataUsageCache {
         // Every production endpoint has an erasure-set slot. A disk replacement
         // cannot retain a backup under the same slot or under a retired endpoint.
         let current_location = directory_source_location(&source);
-        self.info.scan_directory_work.retain(|work| {
-            work.endpoint() == source
-                || endpoints.contains(directory_source_location(work.endpoint()))
-                    && directory_source_location(work.endpoint()) != current_location
-        });
+        let live_locations: HashSet<_> = endpoints.iter().map(|endpoint| directory_fingerprint(endpoint)).collect();
+        let other_live_location = |key: &str| {
+            let location = directory_source_location(key);
+            location != current_location && live_locations.contains(location.as_ref())
+        };
+        self.info
+            .scan_directory_work
+            .retain(|work| work.endpoint() == source || other_live_location(work.endpoint()));
         self.info.scan_source_trees.retain(|key, tree| {
-            tree.matches(&self.info.name, identity, progress.started_plan)
-                && (key == &source
-                    || endpoints.contains(directory_source_location(key)) && directory_source_location(key) != current_location)
+            tree.matches(&self.info.name, identity, progress.started_plan) && (key == &source || other_live_location(key))
         });
         let Some(previous) = previous else {
             // Pre-source checkpoints identify an erasure set but never recorded
@@ -127,10 +154,7 @@ impl DataUsageCache {
             index: self.info.scan_raw_enumeration_page_index.take(),
             ancestors: std::mem::take(&mut self.info.scan_raw_enumeration_path_page_indexes),
         };
-        if linked
-            && endpoints.contains(directory_source_location(&previous))
-            && directory_source_location(&previous) != current_location
-        {
+        if linked && other_live_location(&previous) {
             self.info.scan_source_trees.insert(previous, Arc::new(previous_tree));
         }
         if let Some(tree) = self.info.scan_source_trees.remove(&source) {
@@ -164,7 +188,7 @@ impl DataUsageCache {
             }
         }
     }
-    fn clear_active_directory_traversal(&mut self) {
+    pub(crate) fn clear_active_directory_traversal(&mut self) {
         self.cache.clear();
         self.info.scan_resume_after = None;
         self.info.scan_checkpoint = None;
@@ -176,8 +200,12 @@ impl DataUsageCache {
     }
 }
 
-fn directory_source_location(source: &str) -> &str {
-    source.split_once('|').map_or(source, |(_, endpoint)| endpoint)
+fn directory_source_location(source: &str) -> Cow<'_, str> {
+    match source.split_once('|') {
+        Some((generation, location)) if generation.starts_with("v2:") => Cow::Borrowed(location),
+        Some((_, endpoint)) => Cow::Owned(directory_fingerprint(endpoint)),
+        None => Cow::Owned(directory_fingerprint(source)),
+    }
 }
 
 #[cfg(test)]
@@ -186,6 +214,25 @@ mod handoff_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_source_keys_preserve_inflight_legacy_receipts_and_detect_disk_replacement() {
+        let endpoint = format!("/mnt/{}/disk", "tenant".repeat(30));
+        let mut info = DataUsageCacheInfo::default();
+        let compact = info.directory_source_key("old-generation", &endpoint);
+        assert_eq!(compact.len(), COMPACT_SOURCE_LEN);
+        let legacy = format!("old-generation|{endpoint}");
+        assert_eq!(directory_source_location(&compact), directory_source_location(&legacy));
+        info.scan_directory_source = Some(legacy.clone());
+        assert_eq!(info.directory_source_key("old-generation", &endpoint), legacy);
+        let replaced = info.directory_source_key("new-generation", &endpoint);
+        assert_ne!(replaced, compact);
+        assert_eq!(directory_source_location(&replaced), directory_source_location(&compact));
+        assert_ne!(
+            directory_source_location(&compact),
+            directory_source_location(&info.directory_source_key("old-generation", &format!("{endpoint}2")))
+        );
+    }
 
     #[derive(Serialize, Deserialize)]
     struct LegacySourceTree {

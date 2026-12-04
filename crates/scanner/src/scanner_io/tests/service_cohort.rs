@@ -743,7 +743,13 @@ async fn usage_shared_budget_serves_three_cold_buckets_and_stops_empty_turns_cas
     );
     let (partial, usage) = run_cohort_cycle(&store, cohort.clone(), 1, budget.clone()).await;
     assert_eq!(partial.status, ScannerCycleStatus::Incomplete);
-    assert!(usage.is_none());
+    let observation = usage.expect("a finished cold bucket can publish an observation before the hot bucket finishes");
+    assert!(!observation.usage_snapshot_complete);
+    assert!(!observation.usage_snapshot_bucket_observations.contains_key("a-hot"));
+    assert!(
+        observation.usage_snapshot_bucket_observations.contains_key(cold[0]),
+        "the continuation must report the completed cold bucket without publishing a complete snapshot"
+    );
     assert_eq!(budget.reason(), Some(crate::scanner_budget::ScannerCycleBudgetReason::Objects));
     assert_eq!(budget.progress().0, 5, "the parent must continue past the first two-object share");
     assert!(!owner.is_cancelled());

@@ -58,6 +58,10 @@ pub struct DataUsageBucketObservation {
     pub snapshot_identity: DataUsageSnapshotIdentity,
     /// Oldest contribution time, so a newer set cannot hide an older value.
     pub completed_at: SystemTime,
+    /// Single-process scan window with stable bucket mutations on every source.
+    /// Only an admin display can use this to distinguish a later local write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_walk_started_at: Option<SystemTime>,
     /// Strictly ordered, complete coverage of the enclosing live set inventory.
     pub sources: Vec<DataUsageBucketObservationSource>,
 }
@@ -133,6 +137,13 @@ impl DataUsageBucketObservation {
             || incarnation.is_empty()
             || self.usage.bucket_incarnation.as_deref() != Some(incarnation)
             || self.sources.is_empty()
+            || self.local_walk_started_at.is_some_and(|start| {
+                start > self.completed_at
+                    || self.sources.iter().any(|source| {
+                        (source.scanner_epoch, source.scanner_cycle) != root_generation
+                            || source.started_plan != source.requested_plan
+                    })
+            })
             || self.usage.usage_certification.is_some()
             || self.usage.usage_value_state != Some(BucketUsageValueState::Observed)
             || self.sources.iter().map(|source| source.completed_at).min() != Some(self.completed_at)

@@ -64,6 +64,8 @@ const DATA_COMPRESSION_TOTAL_NAME: &str = ".compression.json";
 pub const DATA_USAGE_CACHE_NAME: &str = ".usage-cache.bin";
 const DATA_USAGE_CACHE_TTL_SECS: u64 = 30;
 const ADMIN_USAGE_INCARNATION_CONCURRENCY: usize = 4;
+const ADMIN_USAGE_REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
+const ADMIN_USAGE_COMPANION_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const ADMIN_USAGE_INCARNATION_TIMEOUT: Duration = Duration::from_secs(2);
 // A scanner save invalidates only the saving process's snapshot cache; every
 // other node sees it only after reloading. A fail-closed usage lookup for a
@@ -463,7 +465,7 @@ static DATA_USAGE_SNAPSHOT_CACHE: OnceLock<DataUsageSnapshotCache> = OnceLock::n
 static DATA_USAGE_SNAPSHOT_REFRESH: OnceLock<Arc<TokioMutex<()>>> = OnceLock::new();
 static DATA_USAGE_SNAPSHOT_GENERATION: AtomicU64 = AtomicU64::new(0);
 static ADMIN_DATA_USAGE_SNAPSHOT_CACHE: OnceLock<DataUsageSnapshotCache> = OnceLock::new();
-static ADMIN_DATA_USAGE_SNAPSHOT_REFRESH: OnceLock<Arc<TokioMutex<()>>> = OnceLock::new();
+static ADMIN_DATA_USAGE_SNAPSHOT_REFRESH: TokioMutex<Option<(u64, tokio::time::Instant)>> = TokioMutex::const_new(None);
 static ADMIN_DATA_USAGE_SNAPSHOT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 // Always-on revert detector for rustfs/backlog#1306: one relaxed increment per
@@ -1355,7 +1357,14 @@ async fn resolve_loaded_snapshot_pair_with_source(
         Err(Error::ConfigNotFound) => Err(primary_failure),
         Err(e) => {
             record_usage_snapshot_failure("read_backup", backup_path, &e);
-            Err(e)
+            if e.is_transient_read_failure()
+                && primary_failure != Error::ConfigNotFound
+                && !primary_failure.is_transient_read_failure()
+            {
+                Err(primary_failure)
+            } else {
+                Err(e)
+            }
         }
     }
 }
@@ -1574,8 +1583,45 @@ fn select_admin_data_usage_snapshot(
             (merge_partial_observation_for_admin(authoritative, observed), true)
         }
         Some(observed) if observed_data_usage_is_newer(&observed, &authoritative) => (observed, true),
+        Some(observed) if authoritative_format && has_observations_from_same_bootstrap(&observed, &authoritative) => {
+            // An election fenced the empty root. Return only the historical
+            // per-bucket proofs for the subsequent live-incarnation check.
+            // Leave the authoritative baseline unset: this response cannot
+            // supersede a request-side write using an old scan window.
+            (
+                DataUsageInfo {
+                    last_update: observed.last_update,
+                    scanner_epoch: observed.scanner_epoch,
+                    scanner_cycle: observed.scanner_cycle,
+                    usage_snapshot_set_states: observed.usage_snapshot_set_states,
+                    usage_snapshot_bucket_observations: observed.usage_snapshot_bucket_observations,
+                    usage_snapshot_partial: true,
+                    usage_snapshot_observational: true,
+                    usage_snapshot_converged: Some(false),
+                    ..Default::default()
+                },
+                true,
+            )
+        }
         _ => (authoritative, authoritative_format),
     }
+}
+
+fn has_observations_from_same_bootstrap(observed: &DataUsageInfo, current: &DataUsageInfo) -> bool {
+    let Some(previous) = observed.usage_snapshot_authoritative_baseline else {
+        return false;
+    };
+    current.has_usage_bootstrap_marker_shape()
+        && observed.usage_snapshot_rebuild_generation == current.usage_snapshot_rebuild_generation
+        && previous.last_update == current.last_update
+        && previous.scanner_cycle.is_none()
+        && previous
+            .scanner_epoch
+            .zip(current.scanner_epoch)
+            .is_some_and(|(old, new)| old < new)
+        && !observed.usage_snapshot_bucket_observations.is_empty()
+        && observed.is_valid_partial_snapshot()
+        && observed_data_usage_is_newer_than_identity(observed, previous)
 }
 
 fn merge_partial_observation_for_admin(mut authoritative: DataUsageInfo, observed: DataUsageInfo) -> DataUsageInfo {
@@ -1612,10 +1658,24 @@ fn merge_partial_observation_for_admin(mut authoritative: DataUsageInfo, observe
 }
 
 async fn load_admin_data_usage_from_backend(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
-    let (authoritative, source) = load_data_usage_snapshot(store.clone()).await?;
-    // For the one-shot admin view a failed observed read degrades to "no
-    // observation", same as before the read was fallible.
-    let observed = load_observed_data_usage_snapshot(store.clone()).await.ok().flatten();
+    // Give both optional companions one deadline so a timeout cannot delay a
+    // usable primary snapshot beyond the bounded admin refresh.
+    let companion_deadline = tokio::time::Instant::now() + ADMIN_USAGE_COMPANION_TIMEOUT;
+    let (authoritative, observed) = tokio::join!(
+        load_data_usage_snapshot(store.clone()),
+        tokio::time::timeout_at(companion_deadline, load_observed_data_usage_snapshot(store.clone())),
+    );
+    let (authoritative, source) = authoritative?;
+    let observed = observed.ok().and_then(Result::ok).flatten();
+    if observed.is_none()
+        && source.is_authoritative()
+        && authoritative.has_usage_bootstrap_marker_shape()
+        && tokio::time::Instant::now() < companion_deadline
+        && let Ok(Ok(Some(certified))) =
+            tokio::time::timeout_at(companion_deadline, snapshot_view::load_certified_buckets(store, &authoritative)).await
+    {
+        return snapshot_view::project_bootstrap_completed_buckets(authoritative, source, certified);
+    }
     let (selected, selected_is_current_format) =
         select_admin_data_usage_snapshot(authoritative, source.is_authoritative(), observed);
     Ok(normalize_loaded_data_usage(selected, selected_is_current_format).await.0)
@@ -1626,11 +1686,15 @@ async fn project_admin_data_usage_for_current_buckets(
     mut response: DataUsageInfo,
     with_memory_overlay: bool,
 ) -> DataUsageInfo {
-    if !(response.is_complete_bucket_usage_snapshot() || response.is_valid_partial_snapshot()) {
+    if !(response.is_complete_bucket_usage_snapshot()
+        || response.is_valid_partial_snapshot()
+        || response.usage_snapshot_admin_projection)
+    {
         return DataUsageInfo::default();
     }
 
-    let overlay_authoritative = with_memory_overlay && !runtime_sources::setup_is_dist_erasure().await;
+    let overlay_authoritative =
+        with_memory_overlay && !response.usage_snapshot_admin_projection && !runtime_sources::setup_is_dist_erasure().await;
     let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
     let mut buckets = response
         .buckets_usage
@@ -1643,8 +1707,23 @@ async fn project_admin_data_usage_for_current_buckets(
         buckets.extend(memory_cache().read().await.keys().cloned());
     }
     let incarnations = current_admin_bucket_incarnations(store, buckets.into_iter().collect(), deadline).await;
+    let walk_starts = if overlay_authoritative && response.usage_snapshot_authoritative_baseline.is_some() {
+        response
+            .usage_snapshot_bucket_observations
+            .iter()
+            .filter_map(|(bucket, observation)| {
+                let start = observation.local_walk_started_at?;
+                let incarnation = incarnations.get(bucket)?;
+                observation
+                    .matches_snapshot(&response, incarnation)
+                    .then(|| (bucket.clone(), start))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
     response.project_bucket_observations_for_admin(&incarnations);
-    if apply_bucket_usage_memory_overlay_if_authoritative(&mut response, overlay_authoritative).await {
+    if apply_bucket_usage_memory_overlay_with_walks(&mut response, overlay_authoritative, &walk_starts).await {
         response.usage_snapshot_complete = false;
         response.usage_snapshot_partial = true;
         response.usage_snapshot_converged = Some(false);
@@ -1828,7 +1907,29 @@ async fn project_data_usage_from_backend_cached<T>(
     }
 }
 
+fn recent_admin_snapshot(cache: &Option<CachedDataUsageSnapshot>, now: tokio::time::Instant) -> Option<DataUsageInfo> {
+    cache
+        .as_ref()
+        .filter(|cached| {
+            !cached.last_load_failed && now.duration_since(cached.loaded_at) < Duration::from_secs(2 * DATA_USAGE_CACHE_TTL_SECS)
+        })?
+        .snapshot
+        .as_ref()
+        .map(UsageSnapshot::clone_info)
+}
+
 async fn load_admin_data_usage_snapshot_cached(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
+    match tokio::time::timeout(ADMIN_USAGE_REFRESH_TIMEOUT, refresh_admin_data_usage_snapshot(store)).await {
+        Ok(result) => result,
+        Err(_) => admin_data_usage_snapshot_cache()
+            .try_read()
+            .ok()
+            .and_then(|cache| recent_admin_snapshot(&cache, tokio::time::Instant::now()))
+            .ok_or_else(|| Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "admin data usage refresh timed out"))),
+    }
+}
+
+async fn refresh_admin_data_usage_snapshot(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
     let ttl = Duration::from_secs(DATA_USAGE_CACHE_TTL_SECS);
 
     loop {
@@ -1841,10 +1942,7 @@ async fn load_admin_data_usage_snapshot_cached(store: Arc<ECStore>) -> Result<Da
             }
         }
 
-        let refresh_guard = ADMIN_DATA_USAGE_SNAPSHOT_REFRESH
-            .get_or_init(|| Arc::new(TokioMutex::new(())))
-            .lock()
-            .await;
+        let mut refresh_guard = ADMIN_DATA_USAGE_SNAPSHOT_REFRESH.lock().await;
         {
             let cache = admin_data_usage_snapshot_cache().read().await;
             if let Some(result) =
@@ -1855,6 +1953,15 @@ async fn load_admin_data_usage_snapshot_cached(store: Arc<ECStore>) -> Result<Da
         }
 
         let refresh_generation = admin_data_usage_snapshot_generation();
+        if refresh_guard
+            .is_some_and(|(generation, until)| generation == refresh_generation && tokio::time::Instant::now() < until)
+        {
+            let cache = admin_data_usage_snapshot_cache().read().await;
+            if refresh_generation != admin_data_usage_snapshot_generation() {
+                continue;
+            }
+            return recent_admin_snapshot(&cache, tokio::time::Instant::now()).ok_or(Error::ErasureReadQuorum);
+        }
         let result = load_admin_data_usage_from_backend(store.clone())
             .await
             .map(|info| LoadedUsageBaseline {
@@ -1865,6 +1972,17 @@ async fn load_admin_data_usage_snapshot_cached(store: Arc<ECStore>) -> Result<Da
             });
         let loaded_at = tokio::time::Instant::now();
         let mut cache = admin_data_usage_snapshot_cache().write().await;
+        if refresh_generation == admin_data_usage_snapshot_generation()
+            && let Err(error) = &result
+            && error.is_transient_read_failure()
+        {
+            // Coalesce retries without extending the age of the previous measurement.
+            *refresh_guard = Some((refresh_generation, loaded_at + Duration::from_secs(1)));
+            if let Some(previous) = recent_admin_snapshot(&cache, loaded_at) {
+                return Ok(previous);
+            }
+            return result.map(|loaded| loaded.info);
+        }
         if let Some(result) = cache_data_usage_snapshot_result(
             &mut cache,
             result,
@@ -1889,6 +2007,8 @@ async fn load_admin_data_usage_snapshot_cached(store: Arc<ECStore>) -> Result<Da
 /// linearize independently; this is not an atomic namespace snapshot.
 /// Identity reads have a shared deadline and do not outlive cancellation. The
 /// unchanged cached baseline remains independent of quota and persistence.
+/// A stalled refresh can serve the preceding successful load for one extra
+/// cache TTL with its original timestamp and the same live identity checks.
 ///
 /// # Errors
 /// Returns the cached snapshot loading error when no baseline can be loaded.
@@ -3016,6 +3136,14 @@ async fn replace_bucket_usage_memory_from_info_if_generation(data_usage_info: &D
 }
 
 async fn apply_bucket_usage_memory_overlay_if_authoritative(data_usage_info: &mut DataUsageInfo, authoritative: bool) -> bool {
+    apply_bucket_usage_memory_overlay_with_walks(data_usage_info, authoritative, &HashMap::new()).await
+}
+
+async fn apply_bucket_usage_memory_overlay_with_walks(
+    data_usage_info: &mut DataUsageInfo,
+    authoritative: bool,
+    walk_starts: &HashMap<String, SystemTime>,
+) -> bool {
     if !authoritative {
         return false;
     }
@@ -3035,6 +3163,15 @@ async fn apply_bucket_usage_memory_overlay_if_authoritative(data_usage_info: &mu
             if cached.dirty {
                 data_usage_info.usage_snapshot_complete = false;
             }
+            continue;
+        }
+        if walk_starts.get(bucket).is_some_and(|start| cached.usage_updated_at < *start)
+            && cached.in_flight_expirations.load(Ordering::Acquire) == 0
+            && data_usage_info
+                .usage_snapshot_bucket_observations
+                .get(bucket)
+                .is_some_and(|observation| data_usage_info.buckets_usage.get(bucket) == Some(&observation.usage))
+        {
             continue;
         }
         // An observed scan can finish after mutations it never enumerated. Its
@@ -5586,6 +5723,14 @@ mod tests {
             .await
             .expect_err("two corrupt snapshots must not produce stats");
         assert!(err.to_string().contains("deserialize"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn corrupt_primary_is_not_hidden_by_a_transient_backup_failure() {
+        let error = resolve_loaded_snapshot(Ok(b"broken".to_vec()), async { Err(Error::ErasureReadQuorum) })
+            .await
+            .expect_err("corrupt authoritative metadata");
+        assert!(!error.is_transient_read_failure());
     }
 
     #[tokio::test]

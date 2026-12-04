@@ -179,3 +179,78 @@ async fn durable_progress_checks_unordered_paths_and_each_replica() {
         "the root on one replica cannot replace the same path on another"
     );
 }
+
+#[tokio::test]
+async fn a_new_writer_generation_reuses_only_the_position_and_membership() {
+    let mut info = checkpoint_info();
+    let [checkpoint, _] = DirectoryCheckpoint::storage_fixture(&info, 5, [2, 3]).await;
+    let plan = crate::DataUsageScanPlanDigest([9; 32]);
+    let fresh_plan = DataUsageScanProgress {
+        started_plan: plan,
+        requested_plan: plan,
+    };
+    let mut damaged = checkpoint.clone();
+    damaged.digest[0] ^= 1;
+    assert!(damaged.restart_at_counted_child(&info, fresh_plan, None).is_none());
+    let mut fresh = checkpoint.restart_at_counted_child(&info, fresh_plan, None).unwrap();
+    assert!(fresh.aggregate.is_none());
+    assert!(fresh.measured_at.is_none());
+    assert!(!fresh.revalidation_retry_used());
+    assert!(!fresh.is_bound_to(&info));
+    info.scan_progress = Some(fresh_plan);
+    let encoded = rmp_serde::to_vec(&fresh).unwrap();
+    assert_eq!(rmp_serde::from_slice::<LegacyCheckpoint>(&encoded).unwrap().version, 2);
+    fresh = rmp_serde::from_slice(&encoded).unwrap();
+    assert!(fresh.is_bound_to(&info));
+    assert!(!fresh.covers_bound_path(&info, "bucket/obj-000000"));
+    let mut last = None;
+    for (through, expected) in [
+        (2, [false, false, true, false, false]),
+        (4, [false, false, true, true, true]),
+        (0, [true, false, true, true, true]),
+        (1, [true; 5]),
+    ] {
+        fresh.aggregate = Some(Aggregate {
+            through: format!("obj-{through:06}"),
+            value: DataUsageEntry::default(),
+        });
+        fresh.digest = fresh.checksum(fresh.manifest()).unwrap();
+        let progress = fresh.progress(&info).unwrap();
+        if let Some(prior) = last {
+            assert!(progress.extends(&prior));
+            assert!(!prior.extends(&progress));
+        }
+        for (i, covered) in expected.into_iter().enumerate() {
+            let path = format!("bucket/obj-{i:06}/nested");
+            assert_eq!(progress.covers(&path), covered);
+            assert_eq!(fresh.covers_bound_path(&info, &path), covered);
+        }
+        last = Some(progress);
+    }
+    let next_plan = crate::DataUsageScanPlanDigest([10; 32]);
+    let next = fresh
+        .restart_at_counted_child(
+            &info,
+            DataUsageScanProgress {
+                started_plan: next_plan,
+                requested_plan: next_plan,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(
+        next.aggregate.is_none(),
+        "a second writer replacement must discard the first replacement's measurements"
+    );
+    assert_eq!(next.pivot, fresh.aggregate.as_ref().map(|done| done.through.clone()));
+    let next: DirectoryCheckpoint = rmp_serde::from_slice(&rmp_serde::to_vec_named(&next).unwrap()).unwrap();
+    assert!(next.revalidation_retry_used());
+    info.scan_progress = Some(DataUsageScanProgress {
+        started_plan: next_plan,
+        requested_plan: next_plan,
+    });
+    assert!(next.is_bound_to(&info));
+    info.scan_progress = Some(fresh_plan);
+    fresh.pivot = Some("obj-000002".into());
+    assert!(!fresh.is_bound_to(&info), "the checksum must bind the pivot");
+}
