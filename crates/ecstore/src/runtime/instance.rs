@@ -302,7 +302,7 @@ pub struct InstanceContext {
     /// the elected pool writer commits `pool.bin`.
     pool_join_wakeup: Notify,
     /// Only a complete validated topology may enable native local proof origin.
-    multipart_proof_topology: OnceLock<([u8; 32], ProofVerificationContext)>,
+    multipart_proof_topology: parking_lot::RwLock<Option<([u8; 32], ProofVerificationContext)>>,
     /// This instance's tier configuration manager (Phase 5 Slice 7, backlog#939).
     ///
     /// Lazily materialized on first access so `InstanceContext::new()` stays
@@ -534,7 +534,7 @@ impl InstanceContext {
             startup_formats_ready: AtomicBool::new(false),
             bucket_metadata_refresh_started: AtomicBool::new(false),
             pool_join_wakeup: Notify::new(),
-            multipart_proof_topology: OnceLock::new(),
+            multipart_proof_topology: parking_lot::RwLock::new(None),
             tier_config_mgr: OnceLock::new(),
             event_notifier: OnceLock::new(),
             expiry_state: OnceLock::new(),
@@ -1193,15 +1193,20 @@ impl InstanceContext {
             return Err(crate::disk::error::DiskError::InconsistentDisk);
         }
         let (identity, authority) = ProofVerificationContext::for_topology(endpoints)?;
-        let stored = self.multipart_proof_topology.get_or_init(|| (identity, authority.clone()));
-        if stored.0 != identity {
-            stored.1.register_topology(&authority)?;
+        let mut guard = self.multipart_proof_topology.write();
+        if let Some((stored_id, stored_auth)) = guard.as_ref() {
+            if *stored_id != identity {
+                stored_auth.register_topology(&authority)?;
+            }
+            return Ok(stored_auth.clone());
         }
-        Ok(stored.1.clone())
+        *guard = Some((identity, authority.clone()));
+        Ok(authority)
     }
 
     /// Atomically replace the multipart proof topology's active endpoint set
-    /// during a committed live hot-reload (pruning removed local endpoints).
+    /// during a committed live hot-reload (supporting both local endpoint pruning
+    /// and `Erasure`/`ErasureSD` <-> `DistErasure` single-node/distributed transitions).
     pub(crate) fn replace_multipart_proof_topology(
         &self,
         endpoints: &EndpointServerPools,
@@ -1216,14 +1221,21 @@ impl InstanceContext {
             return Err(crate::disk::error::DiskError::InconsistentDisk);
         }
         let (identity, authority) = ProofVerificationContext::for_topology(endpoints)?;
-        let stored = self.multipart_proof_topology.get_or_init(|| (identity, authority.clone()));
-        stored.1.replace_topology(&authority)?;
-        Ok(stored.1.clone())
+        let mut guard = self.multipart_proof_topology.write();
+        if let Some((stored_id, stored_auth)) = guard.as_mut()
+            && stored_auth.replace_topology(&authority).is_ok()
+        {
+            *stored_id = identity;
+            return Ok(stored_auth.clone());
+        }
+        *guard = Some((identity, authority.clone()));
+        Ok(authority)
     }
 
     pub(crate) fn multipart_proof_verification_context(&self) -> ProofVerificationContext {
         self.multipart_proof_topology
-            .get()
+            .read()
+            .as_ref()
             .map(|(_, authority)| authority.clone())
             .unwrap_or_default()
     }
@@ -2459,7 +2471,7 @@ mod multipart_instance_authority_tests {
         let fresh = InstanceContext::new();
         assert!(fresh.bind_multipart_proof_topology(&outside).is_err());
         assert!(
-            fresh.multipart_proof_topology.get().is_none(),
+            fresh.multipart_proof_topology.read().is_none(),
             "invalid initial registration must have no authority effect"
         );
 
