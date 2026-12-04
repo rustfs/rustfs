@@ -331,6 +331,7 @@ fn bucket_delete_metadata_cleanup_prefixes(bucket: &str) -> Vec<String> {
         [
             BUCKET_METADATA_FILE,
             BUCKET_INCARNATION_FILE,
+            metadata_sys::HOURLY_LIFECYCLE_CONFIG_PREFIX,
             BUCKET_POLICY_CONFIG,
             BUCKET_QUOTA_CONFIG_FILE,
             BUCKET_TARGETS_FILE,

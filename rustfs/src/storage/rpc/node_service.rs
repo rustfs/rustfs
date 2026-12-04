@@ -1317,6 +1317,7 @@ impl heal_control_service_server::HealControlService for HealControlRpcService {
         let cross_pool_fence_probe = rustfs_protos::is_cross_pool_fence_capability_probe(&request.get_ref().command);
         let mrf_lifecycle_reader_probe = rustfs_protos::is_mrf_lifecycle_reader_capability_probe(&request.get_ref().command);
         let recovery_export_probe = rustfs_protos::is_ilm_recovery_export_capability_probe(&request.get_ref().command);
+        let hourly_lifecycle_probe = rustfs_protos::is_hourly_lifecycle_capability_probe(&request.get_ref().command);
         let transition_transaction_compaction_probe =
             rustfs_protos::is_transition_transaction_compaction_capability_probe(&request.get_ref().command);
         if remote_version_state_probe
@@ -1324,6 +1325,7 @@ impl heal_control_service_server::HealControlService for HealControlRpcService {
             || cross_pool_fence_probe
             || mrf_lifecycle_reader_probe
             || recovery_export_probe
+            || hourly_lifecycle_probe
             || transition_transaction_compaction_probe
         {
             let topology_member = self
@@ -1345,7 +1347,7 @@ impl heal_control_service_server::HealControlService for HealControlRpcService {
             } else {
                 encode_heal_capability_response(
                     &topology_member,
-                    remote_version_state_probe || restore_copyback_probe,
+                    remote_version_state_probe || restore_copyback_probe || hourly_lifecycle_probe,
                     recovery_export_probe,
                     transition_transaction_compaction_probe,
                 )?
@@ -7402,6 +7404,63 @@ mod tests {
         .expect("different response should encode");
         crate::storage::storage_api::verify_tonic_rpc_response_proof(&different_response, &response.response_proof)
             .expect_err("proof from one challenge must not be reusable");
+    }
+
+    #[tokio::test]
+    async fn hourly_lifecycle_capability_requires_bound_topology_and_command() {
+        let _ = rustfs_credentials::set_global_rpc_secret("hourly-lifecycle-node-service-test-secret".to_string());
+        let endpoints = heal_control_test_endpoints_with_coordinator("node-d", true);
+        let fingerprint = heal_topology_fingerprint(&endpoints).expect("test topology should hash");
+        let (service, source) = super::make_heal_control_server_for_source();
+        *source.write().await = Some(endpoints);
+        let version = rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION;
+        let command = rustfs_protos::hourly_lifecycle_capability_probe(&[9; 16]);
+        let request = |topology: &str, command: &[u8], authenticated: bool| {
+            let mut request = Request::new(HealControlRequest {
+                version,
+                topology_fingerprint: topology.to_owned(),
+                command: Bytes::copy_from_slice(command),
+            });
+            if authenticated {
+                let body =
+                    rustfs_protos::canonical_heal_control_request_body(version, topology, command).expect("encode request");
+                set_tonic_canonical_body_digest(&mut request, &body).expect("attach digest");
+                mark_v2_authenticated(&mut request);
+            }
+            request
+        };
+        let wrong_topology = service
+            .heal_control(request("other-fleet", &command, true))
+            .await
+            .expect_err("a different topology cannot activate the feature");
+        assert_eq!(wrong_topology.code(), tonic::Code::FailedPrecondition);
+        let unsigned = service
+            .heal_control(request(&fingerprint, &command, false))
+            .await
+            .expect_err("unauthenticated probes must fail");
+        assert_eq!(unsigned.code(), tonic::Code::PermissionDenied);
+        let malformed = &command[..command.len() - 1];
+        service
+            .heal_control(request(&fingerprint, malformed, true))
+            .await
+            .expect_err("a truncated probe cannot activate the feature");
+        let supported = service
+            .heal_control(request(&fingerprint, &command, true))
+            .await
+            .expect("supported protocol")
+            .into_inner();
+        let (member, epoch) =
+            rustfs_protos::decode_remote_version_state_capability(&supported.result).expect("decode capability");
+        assert_eq!(member, "node-a:9000");
+        assert!(!Uuid::from_slice(epoch).expect("node epoch").is_nil());
+        let proof = |command: &[u8]| {
+            rustfs_protos::canonical_heal_control_response_body(version, &fingerprint, command, &supported.result)
+                .expect("encode response")
+        };
+        let verify = crate::storage::storage_api::verify_tonic_rpc_response_proof;
+        verify(&proof(&command), &supported.response_proof).expect("matching nonce and topology");
+        let older_probe = rustfs_protos::remote_version_state_capability_probe(&[9; 16]);
+        verify(&proof(&older_probe), &supported.response_proof).expect_err("a proof for another operation cannot be reused");
     }
 
     #[tokio::test]

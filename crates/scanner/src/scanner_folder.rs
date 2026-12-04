@@ -2145,17 +2145,20 @@ impl FolderScanner {
         );
         let (_, prefix) = path2_bucket_object_with_base_path(&self.root, &folder.name);
 
-        let active_life_cycle = if self
+        let active_hourly = self
+            .old_cache
+            .info
+            .hourly_lifecycle
+            .as_ref()
+            .filter(|config| config.has_active_rules(&prefix))
+            .cloned();
+        let active_life_cycle = self
             .old_cache
             .info
             .lifecycle
             .as_ref()
-            .is_some_and(|v| v.has_active_rules(&prefix))
-        {
-            self.old_cache.info.lifecycle.clone()
-        } else {
-            None
-        };
+            .filter(|config| config.has_active_rules(&prefix))
+            .cloned();
 
         let active_replication = if self
             .old_cache
@@ -2659,6 +2662,7 @@ impl FolderScanner {
                 prefix: rustfs_utils::path::dir(&prefix),
                 object_name: file_name,
                 lifecycle: active_life_cycle.clone(),
+                hourly_lifecycle: active_hourly.clone(),
                 object_lock: active_object_lock.clone(),
                 replication: active_replication.clone(),
                 heal_scope: None,

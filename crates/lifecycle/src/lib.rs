@@ -14,11 +14,16 @@
 
 pub mod core;
 pub mod evaluator;
+mod hourly;
 pub mod object_lock;
 pub mod rule;
 mod tagging;
 
 pub use core::*;
 pub use evaluator::Evaluator;
+pub use hourly::{
+    HourlyLifecycleConfiguration, HourlyLifecycleFilter, HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleTag,
+    HourlyLifecycleUpdate,
+};
 pub use rustfs_replication::{ReplicationStatusType, VersionPurgeStatusType};
 pub use rustfs_scanner_metrics::metrics::IlmAction;

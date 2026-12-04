@@ -4135,7 +4135,7 @@ pub async fn enqueue_transition_immediate(oi: &ObjectInfo, src: LcEventSrc, noti
 pub(crate) async fn enqueue_immediate_expiry(api: Arc<ECStore>, oi: &ObjectInfo, src: LcEventSrc, opts: &ObjectOptions) {
     // Without a lifecycle document there is nothing to expire; skip the
     // metadata-transaction lock and incarnation read that only validate it.
-    if !metadata_boundary::cached_metadata_may_have_lifecycle(&api, &oi.bucket).await {
+    if !metadata_boundary::cached_metadata_may_have_lifecycle(&api, &oi.bucket, oi.mod_time).await {
         return;
     }
     let configs = match metadata_boundary::get_expiry_configs_for_options(&api, &oi.bucket, opts).await {
@@ -4158,9 +4158,10 @@ pub(crate) async fn enqueue_immediate_expiry(api: Arc<ECStore>, oi: &ObjectInfo,
     if configs.table_bucket_enabled {
         return;
     }
-    let Some(lifecycle) = configs.lifecycle else {
+    if configs.lifecycle.is_none() && configs.hourly.is_none() {
         return;
-    };
+    }
+    let lifecycle = configs.lifecycle.unwrap_or_default();
 
     let object_infos = match api
         .get_object_versions_for_lifecycle(&oi.bucket, &oi.name, opts, configs.bucket_incarnation_id)
@@ -4188,11 +4189,18 @@ pub(crate) async fn enqueue_immediate_expiry(api: Arc<ECStore>, oi: &ObjectInfo,
 
     let object_opts = object_infos
         .iter()
-        .map(lifecycle::object_opts_from_object_info)
+        .map(|object| {
+            let mut opts = lifecycle::object_opts_from_object_info(object);
+            if configs.hourly.is_some() {
+                opts.hourly_logical_size = object.get_actual_size().ok();
+            }
+            opts
+        })
         .collect::<Vec<ObjectOpts>>();
     let lock_config = configs.object_lock;
     let evaluator_lock_config = lock_config.clone();
     let events = match Evaluator::new(lifecycle)
+        .with_hourly(configs.hourly)
         .with_lock_retention(evaluator_lock_config)
         .eval(&object_opts)
         .await
@@ -4729,6 +4737,7 @@ async fn apply_existing_object_expiry(
 }
 
 struct ExistingObjectExpiryContext<'a> {
+    hourly: Option<Arc<rustfs_lifecycle::HourlyLifecycleConfiguration>>,
     api: Arc<ECStore>,
     bucket: &'a str,
     lc: Arc<PersistedLifecycleConfiguration>,
@@ -4749,10 +4758,17 @@ async fn enqueue_expiry_for_existing_object_group(
 
     let object_opts = object_infos
         .iter()
-        .map(lifecycle::object_opts_from_object_info)
+        .map(|object| {
+            let mut opts = lifecycle::object_opts_from_object_info(object);
+            if context.hourly.is_some() {
+                opts.hourly_logical_size = object.get_actual_size().ok();
+            }
+            opts
+        })
         .collect::<Vec<ObjectOpts>>();
     let evaluator_lock_config = context.lock_config.clone();
     let events = match Evaluator::new(context.lc.clone())
+        .with_hourly(context.hourly.clone())
         .with_lock_retention(evaluator_lock_config)
         .eval(&object_opts)
         .await
@@ -4874,15 +4890,17 @@ pub async fn enqueue_expiry_for_existing_objects(api: Arc<ECStore>, bucket: &str
     if configs.table_bucket_enabled {
         return Ok(());
     }
-    let Some(lc) = configs.lifecycle else {
+    if configs.lifecycle.is_none() && configs.hourly.is_none() {
         return Ok(());
-    };
+    }
+    let lc = configs.lifecycle.unwrap_or_default();
     let lock_config = configs.object_lock;
     let mut marker = None;
     let mut version_marker = None;
     let src = LcEventSrc::Scanner;
     let defer_date_expiry_once = should_defer_date_expiry_for_recent_config_update(&lc, OffsetDateTime::now_utc());
     let expiry_context = ExistingObjectExpiryContext {
+        hourly: configs.hourly,
         api: api.clone(),
         bucket,
         lc: lc.clone(),
@@ -5150,6 +5168,13 @@ async fn expire_transitioned_object_with_lock_lost_signal(
                 .clone()
                 .ok_or_else(|| std::io::Error::other("lifecycle expiration is missing its policy snapshot"))?,
         );
+    }
+    if lc_event
+        .expiry_policy
+        .as_ref()
+        .is_some_and(|policy| policy.hourly_revision().is_some())
+    {
+        opts.hourly_expiry_target = Some(Arc::new(oi.into()));
     }
     opts.add_namespace_lock_guard(&publication_guard);
     if let Some(signal) = lock_lost_signal {
@@ -5889,7 +5914,7 @@ fn lifecycle_action_blocked_by_replication(action: IlmAction, oi: &ObjectInfo) -
     replication_sink::lifecycle_action_waits_for_replication(action) && lifecycle_replication_blocks_action(oi)
 }
 
-fn lifecycle_replication_blocks_action(oi: &ObjectInfo) -> bool {
+pub(crate) fn lifecycle_replication_blocks_action(oi: &ObjectInfo) -> bool {
     replication_sink::replication_status_blocks_lifecycle(&oi.replication_status) || oi.version_purge_status.is_pending()
 }
 
@@ -6081,6 +6106,13 @@ async fn apply_expiry_on_non_transitioned_objects_with_lock_lost_signal(
         expected_bucket_incarnation_id: Some(bucket_incarnation_id),
         ..Default::default()
     };
+    if lc_event
+        .expiry_policy
+        .as_ref()
+        .is_some_and(|policy| policy.hourly_revision().is_some())
+    {
+        opts.hourly_expiry_target = Some(Arc::new(oi.into()));
+    }
     opts.add_namespace_lock_guard(&publication_guard);
     if let Some(signal) = lock_lost_signal {
         opts.add_namespace_lock_lost_signal(signal);
@@ -13952,7 +13984,7 @@ mod tests {
         let sys = metadata_sys::bucket_metadata_sys_of(&ecstore.ctx).expect("metadata system");
         let sys = sys.read().await.clone();
         assert!(
-            !super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket).await,
+            !super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket, None).await,
             "a cached bucket without lifecycle skips the lookup"
         );
 
@@ -13963,13 +13995,13 @@ mod tests {
         assert!(pending.needs_bucket_creation_commit(), "fixture is creation-pending");
         sys.set(bucket.clone(), Arc::new(pending)).await;
         assert!(
-            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket).await,
+            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket, None).await,
             "a creation-pending bucket keeps the migration path"
         );
 
         assert!(sys.remove(&bucket).await, "cached entry removed");
         assert!(
-            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket).await,
+            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket, None).await,
             "an uncached bucket keeps the authoritative path"
         );
     }
@@ -14814,6 +14846,183 @@ mod tests {
         let _ = STALE_MULTIPART_TEST_ENV.set((disk_paths.clone(), ecstore.clone()));
 
         (disk_paths, ecstore)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn hourly_expiry_respects_overwrite_and_policy_changes() {
+        use rustfs_lifecycle::{HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleUpdate};
+
+        let (_, store) = setup_test_env().await;
+        let bucket = format!("hourly-{}", Uuid::new_v4().simple());
+        create_test_bucket(&store, &bucket).await;
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("bucket incarnation");
+        let old_opts = ObjectOptions {
+            mod_time: Some(OffsetDateTime::now_utc() - time::Duration::hours(3)),
+            ..Default::default()
+        };
+        for key in ["overwritten", "withdrawn", "expired", "fresh"] {
+            let opts = if key == "fresh" {
+                ObjectOptions::default()
+            } else {
+                old_opts.clone()
+            };
+            store
+                .put_object(&bucket, key, &mut PutObjReader::from_vec(vec![1; 32]), &opts)
+                .await
+                .expect("seed object");
+        }
+        let update = |hours| HourlyLifecycleUpdate {
+            version: 1,
+            rules: vec![HourlyLifecycleRule {
+                id: "cache".into(),
+                status: HourlyLifecycleStatus::Enabled,
+                hours,
+                filter: Default::default(),
+            }],
+        };
+        let config = metadata_sys::replace_hourly_lifecycle_config(
+            &store,
+            &bucket,
+            incarnation,
+            incarnation,
+            store.topology_generation(),
+            update(1),
+        )
+        .await
+        .expect("install hourly rules");
+        assert!(
+            !super::metadata_boundary::cached_metadata_may_have_lifecycle(&store, &bucket, Some(OffsetDateTime::now_utc())).await,
+            "fresh writes cannot yet meet an hourly rule"
+        );
+        assert!(super::metadata_boundary::cached_metadata_may_have_lifecycle(&store, &bucket, old_opts.mod_time).await);
+        let evaluator = Evaluator::new(Arc::default()).with_hourly(Some(Arc::new(config.clone())));
+        for key in ["overwritten", "withdrawn"] {
+            let info = store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("current object");
+            let mut obj = lifecycle::object_opts_from_object_info(&info);
+            obj.num_versions = 1;
+            let events = evaluator.eval(&[obj]).await.expect("evaluate current object");
+            let event = &events[0];
+            assert_eq!(event.action, IlmAction::DeleteAction);
+            if key == "overwritten" {
+                store
+                    .put_object(&bucket, key, &mut PutObjReader::from_vec(vec![1; 32]), &ObjectOptions::default())
+                    .await
+                    .expect("overwrite with identical content");
+            } else {
+                metadata_sys::replace_hourly_lifecycle_config(
+                    &store,
+                    &bucket,
+                    incarnation,
+                    config.revision,
+                    store.topology_generation(),
+                    update(2),
+                )
+                .await
+                .expect("change policy after assessment");
+            }
+            assert!(
+                !super::apply_expiry_on_non_transitioned_objects(store.clone(), &info, event, &LcEventSrc::Scanner, incarnation)
+                    .await
+            );
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("stale deletion cannot remove object");
+        }
+        super::enqueue_expiry_for_existing_objects(store.clone(), &bucket)
+            .await
+            .expect("evaluate existing bucket without standard rules");
+        for key in ["fresh", "overwritten"] {
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("fresh object survives");
+        }
+        for key in ["expired", "withdrawn"] {
+            let error = store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect_err("old object is removed under current two-hour rule");
+            assert!(super::is_lifecycle_expiry_already_gone(&error), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn hourly_expiry_preserves_history_in_versioned_buckets() {
+        use rustfs_lifecycle::{HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleUpdate};
+
+        let (_, store) = setup_test_env().await;
+        let bucket = format!("hourly-versioned-{}", Uuid::new_v4().simple());
+        create_test_bucket(&store, &bucket).await;
+        metadata_sys::update_in(
+            &store.ctx,
+            &bucket,
+            BUCKET_VERSIONING_CONFIG,
+            b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+        )
+        .await
+        .expect("enable versioning");
+        let version = store
+            .put_object(
+                &bucket,
+                "cache",
+                &mut PutObjReader::from_vec(vec![1; 32]),
+                &ObjectOptions {
+                    versioned: true,
+                    mod_time: Some(OffsetDateTime::now_utc() - time::Duration::hours(2)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed old version")
+            .version_id
+            .expect("stored version ID");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("bucket incarnation");
+        metadata_sys::replace_hourly_lifecycle_config(
+            &store,
+            &bucket,
+            incarnation,
+            incarnation,
+            store.topology_generation(),
+            HourlyLifecycleUpdate {
+                version: 1,
+                rules: vec![HourlyLifecycleRule {
+                    id: "cache".into(),
+                    hours: 1,
+                    status: HourlyLifecycleStatus::Enabled,
+                    filter: Default::default(),
+                }],
+            },
+        )
+        .await
+        .expect("install hourly expiration");
+        super::enqueue_expiry_for_existing_objects(store.clone(), &bucket)
+            .await
+            .expect("sweep versions");
+        let versions = store
+            .clone()
+            .list_object_versions(&bucket, "cache", None, None, None, 10)
+            .await
+            .expect("read object history")
+            .objects;
+        assert_eq!(versions.len(), 2);
+        assert!(versions.iter().any(|v| v.delete_marker && v.is_latest));
+        assert!(
+            versions
+                .iter()
+                .any(|v| !v.delete_marker && !v.is_latest && v.version_id == Some(version))
+        );
     }
 
     #[tokio::test]
