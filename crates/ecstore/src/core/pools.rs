@@ -19631,7 +19631,7 @@ impl ECStore {
                     continue;
                 }
 
-                warn!(
+                debug!(
                     event = EVENT_DECOMMISSION_ENTRY,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_POOLS,
@@ -20107,7 +20107,10 @@ impl ECStore {
         )
     }
 
-    #[tracing::instrument(skip(self, rx))]
+    #[tracing::instrument(
+        skip(self, rx, pool, entry_budget, source_changed_exhaustions),
+        fields(bucket = %bi.name, prefix = %bi.prefix)
+    )]
     async fn decommission_pool(
         self: &Arc<Self>,
         rx: CancellationToken,
@@ -20259,7 +20262,7 @@ impl ECStore {
         .await
     }
 
-    #[tracing::instrument(skip(self, canceler))]
+    #[tracing::instrument(skip(self, canceler, entry_budget))]
     pub async fn do_decommission_in_routine(
         self: &Arc<Self>,
         canceler: DecommissionCanceler,
@@ -20825,7 +20828,7 @@ impl ECStore {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self, rx))]
+    #[tracing::instrument(skip(self, rx, entry_budget))]
     async fn decommission_in_background(
         self: &Arc<Self>,
         rx: CancellationToken,
@@ -22877,7 +22880,7 @@ impl ECStore {
         expected_bucket_incarnation_id: Option<uuid::Uuid>,
         capacity_owner: Option<DecommissionCapacityOwner>,
     ) -> Result<data_movement::DataMovementCopy> {
-        warn!("decommission_object: start {} {}", &bucket, &rd.object_info.name);
+        debug!("decommission_object: start {} {}", &bucket, &rd.object_info.name);
         let object_name = rd.object_info.name.clone();
         let mut migration = tokio::task::JoinSet::new();
         migration.spawn(data_movement::migrate_decommission_object(
@@ -22895,7 +22898,7 @@ impl ECStore {
             .ok_or_else(|| Error::other("decommission migration task was not started"))?
             .map_err(|err| Error::other(format!("decommission migration task join error: {err}")))?;
         if result.is_ok() {
-            warn!("decommission_object: migrated {} {}", &bucket, &object_name);
+            debug!("decommission_object: migrated {} {}", &bucket, &object_name);
         }
         result
     }
