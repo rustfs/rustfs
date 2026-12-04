@@ -645,7 +645,16 @@ fn bucket_delete_rejects_unsupported_configuration_operations() {
         create_bucket_in_the_store(BUCKET).await;
         put_object_in_the_store(BUCKET, KEY).await;
 
-        for query in ["notification", "notification=", "logging", "logging="] {
+        for query in [
+            "notification",
+            "notification=",
+            "logging",
+            "logging=",
+            "requestPayment",
+            "requestPayment=",
+            "accelerate",
+            "accelerate=",
+        ] {
             let refused = root
                 .delete_bucket()
                 .bucket(BUCKET)
@@ -658,7 +667,7 @@ fn bucket_delete_rejects_unsupported_configuration_operations() {
                 .send()
                 .await
                 .expect_err("unsupported bucket configuration operation");
-            assert_eq!(refusal(&refused), (Some("NotImplemented".into()), Some(501)));
+            assert_eq!(refusal(&refused), (Some("NotImplemented".into()), Some(501)), "{query}");
         }
 
         root.head_bucket().bucket(BUCKET).send().await.expect("bucket remains");

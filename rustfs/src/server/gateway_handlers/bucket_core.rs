@@ -122,9 +122,9 @@ impl Served for dto::DeleteBucket {
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
         // The legacy gateway selector can fall back to DeleteBucket for unsupported subresources.
         if url::form_urlencoded::parse(request.context().raw_query().as_bytes())
-            .any(|(key, _)| matches!(key.as_ref(), "notification" | "logging"))
+            .any(|(key, _)| matches!(key.as_ref(), "notification" | "logging" | "requestPayment" | "accelerate"))
         {
-            return Err(s3_error!(NotImplemented, "Use PUT with an empty bucket configuration to disable it"));
+            return Err(s3_error!(NotImplemented, "Use PUT to update this bucket configuration"));
         }
         let output = DefaultBucketUsecase::with_context(context)
             .execute_delete_bucket(envelope, request.into_input())
