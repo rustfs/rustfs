@@ -51,7 +51,7 @@ pub(crate) fn get_metadata_read_version_coalescing_service_ready() -> bool {
     GET_METADATA_READ_VERSION_COALESCING_SERVICE_READY.load(Ordering::Acquire)
 }
 
-// Global singletons for backward compatibility with MinIO port.
+// Shared storage state for callers that use the global accessors.
 // These should be migrated to AppContext over time.
 // See issue #730 for migration plan.
 //

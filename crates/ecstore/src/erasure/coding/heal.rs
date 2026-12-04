@@ -194,16 +194,10 @@ impl super::Erasure {
             end_block += 1;
         }
 
-        // Heal is best-effort per target disk. A single replacement disk failing to
-        // write one block must not abort healing on the other healthy replacement
-        // disks: requiring every target to succeed (write_quorum == available_writers)
-        // let one flapping disk block redundancy recovery for the whole object and
-        // kept the erasure set under-protected indefinitely. Upstream MinIO uses
-        // writeQuorum == 1 for heal so partial progress commits; MultiWriter already
-        // marks a failed writer as None (see encode.rs `write_shard`) and the ops
-        // layer (set_disk/ops/heal.rs) then drops the failed writer while committing
-        // the survivors. Reconstruction correctness is still guaranteed by the
-        // read-side quorum check and parity cross-checks below, which are unaffected.
+        // A write quorum of one lets healthy replacement disks finish even if another
+        // target fails, matching MinIO's heal behavior. MultiWriter marks failed writers
+        // as None so the caller can commit the surviving shards. Reconstruction still
+        // requires read quorum and the parity cross-checks below.
         let write_quorum = 1;
         let mut writers = MultiWriter::new(writers, super::encode::ShardWritePolicy::object(write_quorum));
         let read_timeout = get_object_disk_read_timeout();

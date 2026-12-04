@@ -9857,7 +9857,7 @@ impl LocalDisk {
 
     #[allow(
         dead_code,
-        reason = "method wrapper over the live free function reject_local_disk_symlink_components; no caller in this port (backlog#1823)"
+        reason = "method wrapper for reject_local_disk_symlink_components (backlog#1823)"
     )]
     fn reject_symlink_components(&self, path: &Path) -> Result<()> {
         #[cfg(target_os = "linux")]
@@ -13223,7 +13223,7 @@ impl LocalDisk {
             .map_err(DiskError::from)
     }
 
-    #[allow(dead_code, reason = "MinIO-parity surface with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "local disk metrics accessor (backlog#1823)")]
     fn get_metrics(&self) -> DiskMetrics {
         DiskMetrics::default()
     }

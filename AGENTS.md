@@ -4,7 +4,7 @@ This file contains repository-wide rules. Use the nearest subdirectory `AGENTS.m
 
 Code style and quality requirements apply equally to human-authored and generated contributions. The shared implementation rules are also linked from `CONTRIBUTING.md`.
 
-S3-compatible object store in Rust, derived from MinIO. Erasure-coded, multi-pool, supports ILM tiering/lifecycle.
+RustFS is an S3-compatible object store written in Rust. It supports erasure coding, multiple storage pools, tiering, and lifecycle management.
 
 ## Precedence
 

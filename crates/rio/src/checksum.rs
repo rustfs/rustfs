@@ -36,7 +36,7 @@ pub const RUSTFS_MULTIPART_CHECKSUM_TYPE: &str = "x-rustfs-multipart-checksum-ty
 /// and must never be renumbered. Canonical per-algorithm metadata (wire
 /// names, headers, digest lengths, checksum-type capabilities) lives in
 /// `rustfs_checksums::ChecksumAlgorithm` (crates/checksums/src/lib.rs), which
-/// the MinIO-port client's `ChecksumMode`
+/// the S3 client's `ChecksumMode`
 /// (crates/s3-client/src/checksum.rs) consumes through its `algorithm()`
 /// bridge (backlog#1844).
 ///
