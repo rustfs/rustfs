@@ -88,7 +88,7 @@ jobs:
 
       - name: Archive E2E test binaries
         env:
-          CARGO_BUILD_JOBS: "2"
+          CARGO_BUILD_JOBS: "8"
         run: python3 scripts/ci_test_artifact.py build --configuration e2e --archive "$RUNNER_TEMP/e2e-tests.tar.zst"
 
       - name: Upload E2E test binaries

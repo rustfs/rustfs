@@ -349,7 +349,7 @@ jobs:
       - name: Archive workspace test binaries
         env:
           # Workspace test compilation has high per-process memory use.
-          CARGO_BUILD_JOBS: "2"
+          CARGO_BUILD_JOBS: "8"
         run: |
           ./scripts/ci/resource_sampler.sh start workspace-archive
           trap './scripts/ci/resource_sampler.sh stop' EXIT
@@ -549,7 +549,7 @@ jobs:
 
       - name: Run short credential behavior tests
         env:
-          CARGO_BUILD_JOBS: "2"
+          CARGO_BUILD_JOBS: "8"
         run: |
           cargo test --locked -p rustfs --test connect_registration \
             --features connect-e2e-short-credentials -- --exact --test-threads=1 \
@@ -609,7 +609,7 @@ jobs:
       - name: Verify provider installation
         shell: bash
         env:
-          CARGO_BUILD_JOBS: "2"
+          CARGO_BUILD_JOBS: "8"
         run: |
           args=()
           if [[ '${{ matrix.mode }}' == 'fips' ]]; then
@@ -689,7 +689,7 @@ jobs:
         env:
           # Keep feature-test linking under the same bounded concurrency as the
           # main nextest lane; Clippy is metadata-only and needs no such limit.
-          CARGO_BUILD_JOBS: "2"
+          CARGO_BUILD_JOBS: "8"
           SAMPLER_INTERVAL_SECS: "15"
         run: |
           # --profile ci so the quarantine list (and its junit flaky markers)
@@ -796,7 +796,7 @@ jobs:
 
       - name: Archive E2E test binaries
         env:
-          CARGO_BUILD_JOBS: "2"
+          CARGO_BUILD_JOBS: "8"
         run: python3 scripts/ci_test_artifact.py build --configuration e2e --archive "$RUNNER_TEMP/e2e-tests.tar.zst"
 
       - name: Run E2E documentation tests
