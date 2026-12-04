@@ -144,8 +144,6 @@ cat > "$TMP_ROOT/expected-build-commands" <<'EOF'
 +nightly fuzz build --no-default-features --features s3-select fuzz_s3_select_sql
 EOF
 cmp "$TMP_ROOT/build-commands" "$TMP_ROOT/expected-build-commands"
-grep -Fx -- '--no-default-features' "$TMP_ROOT/cargo-args"
-grep -Fx -- 'core' "$TMP_ROOT/cargo-args"
 
 failed_build_status=0
 PATH="$TMP_ROOT/bin:$PATH" \
@@ -196,13 +194,23 @@ for invalid_target in nonexistent "path_containment;id"; do
     fi
 done
 
+if FUZZ_TARGET='Cargo.*' BUILD_ONLY=1 "$REPO_ROOT/scripts/fuzz/run.sh" 2>"$TMP_ROOT/glob-error"; then
+    echo "glob FUZZ_TARGET was accepted" >&2
+    exit 1
+fi
+grep -Fx 'Unregistered FUZZ_TARGET: Cargo.*' "$TMP_ROOT/glob-error"
+
 PATH="$TMP_ROOT/bin:$PATH" \
 FAKE_CARGO_ARGS_FILE="$TMP_ROOT/build-cgu-args" \
-FUZZ_TARGET=path_containment \
+FAKE_CARGO_COMMANDS="$TMP_ROOT/single-build-commands" \
+CARGO_TARGET_DIR='' \
+FUZZ_TARGET=path_containment,path_containment \
 FUZZ_CODEGEN_UNITS=16 \
 BUILD_ONLY=1 \
     "$REPO_ROOT/scripts/fuzz/run.sh"
 
+printf '%s\n' '+nightly fuzz build --codegen-units 16 --no-default-features --features core path_containment' > "$TMP_ROOT/expected-single-build-command"
+cmp "$TMP_ROOT/single-build-commands" "$TMP_ROOT/expected-single-build-command"
 grep -Fx '+nightly' "$TMP_ROOT/build-cgu-args"
 grep -Fx 'fuzz' "$TMP_ROOT/build-cgu-args"
 grep -Fx 'build' "$TMP_ROOT/build-cgu-args"

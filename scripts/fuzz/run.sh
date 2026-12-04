@@ -84,21 +84,20 @@ registered_targets="$targets"
 if [ -n "$FUZZ_TARGET" ]; then
     requested=$(printf '%s' "$FUZZ_TARGET" | tr ',' ' ')
     validated=""
+    # Split the list on whitespace without expanding user input as filenames.
+    set -f
     for candidate in $requested; do
-        matched=0
-        for known in $registered_targets; do
-            if [ "$candidate" = "$known" ]; then
-                matched=1
-                break
-            fi
-        done
-        if [ "$matched" != "1" ]; then
-            echo "Unregistered FUZZ_TARGET: $candidate" >&2
-            exit 1
-        fi
-        validated="$validated $candidate"
+        case " $registered_targets " in
+            *" $candidate "*) ;;
+            *) echo "Unregistered FUZZ_TARGET: $candidate" >&2; exit 1 ;;
+        esac
+        case " $validated " in
+            *" $candidate "*) continue ;;
+        esac
+        validated="${validated:+$validated }$candidate"
     done
-    targets=$(printf '%s' "$validated" | sed 's/^ //')
+    set +f
+    targets=$validated
     if [ -z "$targets" ]; then
         echo "FUZZ_TARGET resolved to an empty target list" >&2
         exit 1
@@ -151,8 +150,9 @@ cargo_fuzz_target() {
     cargo +nightly fuzz "$fuzz_command" "$@"
 }
 
-# cargo-fuzz accepts one target or all enabled bins. Compile multiple core
-# harnesses together so each invocation does not rebuild instrumented ECStore.
+# cargo-fuzz accepts one target or all enabled bins. For two or more core
+# targets, build every core bin once to reuse the instrumented dependencies.
+# Only the requested harnesses are staged or run.
 if [ "$SKIP_BUILD" != "1" ]; then
     core_count=0
     core_target=""
