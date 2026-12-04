@@ -1815,6 +1815,31 @@ pub(crate) fn register_runtime(
     reg.latest_slot_key = Some(slot_key);
 }
 
+/// Resolve the local RPC peer authority (`host:port`) from the registered
+/// startup bootstrap endpoints before `ECStore::new_with_instance_ctx` has
+/// populated the global `local_node_name`.
+pub(crate) fn bootstrap_local_node_name() -> Option<String> {
+    let runtime = resolve_runtime(None).ok()?;
+    let boot_eps = runtime.bootstrap_endpoints.read().clone()?;
+    for pool in boot_eps.as_ref() {
+        for ep in pool.endpoints.as_ref() {
+            if ep.is_local {
+                let hp = ep.host_port();
+                if !hp.is_empty() {
+                    return Some(hp);
+                }
+            }
+        }
+    }
+    let ip = runtime.server_addr.ip();
+    let port = runtime.server_addr.port();
+    if ip.is_ipv6() {
+        Some(format!("[{ip}]:{port}"))
+    } else {
+        Some(format!("{ip}:{port}"))
+    }
+}
+
 /// Remove a server runtime on shutdown.
 pub(crate) fn unregister_runtime(server_ctx: &Arc<ServerContextSlot>) {
     let slot_key = Arc::as_ptr(server_ctx) as usize;
