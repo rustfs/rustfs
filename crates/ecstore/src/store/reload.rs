@@ -2313,7 +2313,7 @@ mod tests {
     }
 
     #[test]
-    fn analyze_topology_transition_rejects_local_to_distributed_mode_change() {
+    fn analyze_topology_transition_accepts_local_to_distributed_promotion() {
         let mut local_pool = make_pool(0, "local-a", 4);
         for ep in local_pool.endpoints.as_mut() {
             ep.is_local = true;
@@ -2324,14 +2324,10 @@ mod tests {
         let meta = pool_meta_from(&current, &[]);
 
         let diff = analyze_topology_transition(&current, &target, &meta, Some(TopologyReloadMode::Expand));
-        assert_eq!(diff.kind, TopologyTransitionKind::Invalid);
-        assert!(
-            diff.errors
-                .iter()
-                .any(|e| e.contains("cannot transition between single-node local topology and distributed")),
-            "expected local <-> distributed transition error, got {:?}",
-            diff.errors
-        );
+        assert_eq!(diff.kind, TopologyTransitionKind::Expand);
+        assert!(diff.errors.is_empty(), "unexpected errors: {:?}", diff.errors);
+        assert_eq!(diff.retained_pools.len(), 1);
+        assert_eq!(diff.added_pools.len(), 1);
     }
 
     #[test]

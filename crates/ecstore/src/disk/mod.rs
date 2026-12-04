@@ -2914,6 +2914,20 @@ pub struct DeleteRecoveryJournal {
 }
 
 impl DeleteRecoveryJournal {
+    fn is_superseded_null_generation(
+        local: &DeleteRecoveryVersionIdentity,
+        original: &DeleteRecoveryVersionIdentity,
+    ) -> bool {
+        local.version_id.is_none_or(|id| id.is_nil())
+            && original.version_id.is_none_or(|id| id.is_nil())
+            && !local.deleted
+            && !original.deleted
+            && matches!(
+                (local.mod_time, original.mod_time),
+                (Some(local_mod), Some(original_mod)) if local_mod < original_mod
+            )
+    }
+
     /// Checks source generations only; the coordinator must supply a certified
     /// decision and the receiver must retain its namespace/incarnation fences.
     pub(crate) fn matches_adoption_source(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
@@ -2937,9 +2951,40 @@ impl DeleteRecoveryJournal {
                 return !id.is_nil() && !locals.contains_key(&id);
             };
             match locals.get(&id) {
-                Some(local) => local == original,
+                Some(local) => {
+                    local == original || (id.is_nil() && !request.deleted && Self::is_superseded_null_generation(local, original))
+                }
                 None => !id.is_nil(),
             }
+        })
+    }
+
+    /// Returns true when adopting `self` against `current` relies on superseding a strictly older
+    /// unversioned null generation (e.g. a drive that missed an overwrite during a partition before
+    /// the newer generation was quorum-deleted). Callers must verify the local null object carries
+    /// no ObjectLock or tiering protection before removing it.
+    pub(crate) fn uses_superseded_null_adoption(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
+        let mut originals = std::collections::HashMap::with_capacity(self.original_versions.len());
+        for version in &self.original_versions {
+            originals.entry(version.version_id.unwrap_or_default()).or_insert(version);
+        }
+        let mut locals = std::collections::HashMap::with_capacity(current.len());
+        for version in current {
+            locals.entry(version.version_id.unwrap_or_default()).or_insert(version);
+        }
+        self.requests.iter().any(|request| {
+            if request.deleted {
+                return false;
+            }
+            let id = request.version_id.unwrap_or_default();
+            if !id.is_nil() {
+                return false;
+            }
+            matches!(
+                (locals.get(&id), originals.get(&id)),
+                (Some(local), Some(original))
+                    if local != original && Self::is_superseded_null_generation(local, original)
+            )
         })
     }
 
@@ -4569,6 +4614,31 @@ mod delete_recovery_adoption_tests {
         journal.original_versions[0].version_id = None;
         assert!(!journal.matches_adoption_source(&[]), "null absence does not establish its generation");
         assert!(journal.matches_adoption_source(std::slice::from_ref(&journal.original_versions[0])));
+        // Strictly older unversioned null generation (e.g. a drive that missed an overwrite during a
+        // partition prior to a quorum delete) must be adoptable, whereas newer or equal-timestamp
+        // foreign null generations must remain rejected as real conflicts.
+        let mut older_null = journal.original_versions[0].clone();
+        older_null.mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5));
+        older_null.metadata_digest = [9; 32];
+        journal.original_versions[0].mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10));
+        assert!(
+            journal.matches_adoption_source(std::slice::from_ref(&older_null)),
+            "strictly older superseded null generation must be adoptable"
+        );
+        assert!(journal.uses_superseded_null_adoption(std::slice::from_ref(&older_null)));
+        let mut newer_null = journal.original_versions[0].clone();
+        newer_null.mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(15));
+        newer_null.metadata_digest = [8; 32];
+        assert!(
+            !journal.matches_adoption_source(std::slice::from_ref(&newer_null)),
+            "newer null generation must remain rejected as a live conflict"
+        );
+        let mut same_time_foreign_null = journal.original_versions[0].clone();
+        same_time_foreign_null.metadata_digest = [7; 32];
+        assert!(
+            !journal.matches_adoption_source(std::slice::from_ref(&same_time_foreign_null)),
+            "same-timestamp foreign null generation must remain rejected"
+        );
         journal.requests.clear();
         assert!(!journal.matches_adoption_source(&journal.original_versions));
 

@@ -2738,6 +2738,22 @@ impl LocalDisk {
             }
             let root = self.io_get_object_path(volume, object)?;
             let bytes = self.read_all(volume, &format!("{object}/{STORAGE_FORMAT_FILE}")).await?;
+            if authority.uses_superseded_null_adoption(&observed.current_versions) {
+                let local_meta = FileMeta::load(&bytes)?;
+                let has_protected_null = local_meta
+                    .versions
+                    .iter()
+                    .filter(|version| version.header.version_id.is_none_or(|id| id.is_nil()))
+                    .any(|version| {
+                        version
+                            .into_fileinfo(volume, object, true)
+                            .map(|info| !super::super::is_unprotected_null_object(&info))
+                            .unwrap_or(true)
+                    });
+                if has_protected_null {
+                    return Err(DiskError::OutdatedXLMeta);
+                }
+            }
             let _ = self
                 .prepare_delete_recovery(
                     volume,
