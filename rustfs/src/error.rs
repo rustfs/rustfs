@@ -1141,6 +1141,31 @@ impl ApiError {
                 return standard(code);
             }
 
+            if let Some(code) = error_chain_find(inner, |error| {
+                error
+                    .downcast_ref::<StorageError>()
+                    .and_then(|storage_error| match storage_error {
+                        StorageError::DiskFull
+                        | StorageError::StorageFull
+                        | StorageError::UnsupportedDisk
+                        | StorageError::FaultyDisk
+                        | StorageError::FaultyRemoteDisk
+                        | StorageError::DiskNotFound
+                        | StorageError::Timeout
+                        | StorageError::TooManyOpenFiles
+                        | StorageError::ErasureReadQuorum
+                        | StorageError::InsufficientReadQuorum(_, _)
+                        | StorageError::ErasureWriteQuorum
+                        | StorageError::InsufficientWriteQuorum(_, _)
+                        | StorageError::NamespaceLockQuorumUnavailable { .. }
+                        | StorageError::Lock(_) => Some(S3ErrorCode::ServiceUnavailable),
+                        StorageError::SlowDown | StorageError::DeleteRecoveryWorkLimit => Some(S3ErrorCode::SlowDown),
+                        _ => None,
+                    })
+            }) {
+                return standard(code);
+            }
+
             if inner.downcast_ref::<KmsUnavailableError>().is_some() {
                 return standard(S3ErrorCode::ServiceUnavailable);
             }
@@ -2945,6 +2970,19 @@ mod tests {
             assert_eq!(api_error.code, expected_code);
             assert!(api_error.source.is_some());
         }
+    }
+
+    #[test]
+    fn wrapped_write_quorum_failure_maps_to_retryable_service_unavailable() {
+        let api_error = ApiError::from(StorageError::Io(IoError::other(StorageError::ErasureWriteQuorum)));
+        assert_eq!(api_error.code, S3ErrorCode::ServiceUnavailable);
+
+        let response = S3Error::from(api_error);
+        assert_eq!(response.status_code(), Some(http::StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(
+            response.headers().expect("error cause headers must be preserved")["x-rustfs-error-cause"],
+            "storage_write_quorum"
+        );
     }
 
     #[test]
