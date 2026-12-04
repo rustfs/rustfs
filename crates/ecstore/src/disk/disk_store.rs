@@ -1772,6 +1772,10 @@ pub struct LocalDiskWrapper {
     disk_id: Arc<RwLock<Option<Uuid>>>,
     /// Timeout policy for scanner-sensitive operations, loaded once on wrapper initialization.
     timeout_health_policy: TimeoutHealthPolicy,
+    #[cfg(test)]
+    force_v1_multipart_source_only: Arc<AtomicBool>,
+    #[cfg(test)]
+    fail_multipart_source_recovery_with_timeout: Arc<AtomicBool>,
 }
 
 impl LocalDiskWrapper {
@@ -1851,12 +1855,25 @@ impl LocalDiskWrapper {
             .await
     }
 
+    pub(crate) async fn recover_multipart_source_v2_with_namespace_owner(
+        &self,
+        request: super::multipart_source::MultipartSourceV2Request,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<super::multipart_source::MultipartSourceV2Response> {
+        self.recover_multipart_source_v2_owned(request, namespace_owner, get_max_timeout_duration())
+            .await
+    }
+
     async fn recover_multipart_source_owned(
         &self,
         request: super::multipart_source::MultipartSourceRequest,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
         wait_timeout: Duration,
     ) -> Result<super::multipart_source::MultipartSourceResponse> {
+        #[cfg(test)]
+        if self.fail_multipart_source_recovery_with_timeout.load(Ordering::Acquire) {
+            return Err(DiskError::Timeout);
+        }
         request.validate()?;
         let mutation = request.operation.is_mutation();
         let operation = self.clone();
@@ -1884,6 +1901,48 @@ impl LocalDiskWrapper {
         }
         // Dropping this waiter detaches the owned JoinHandle. The task keeps
         // its namespace owner and resource unit until the native tail drains.
+        time::timeout(wait_timeout, owned).await.map_err(|_| DiskError::Timeout)?
+    }
+
+    async fn recover_multipart_source_v2_owned(
+        &self,
+        request: super::multipart_source::MultipartSourceV2Request,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        wait_timeout: Duration,
+    ) -> Result<super::multipart_source::MultipartSourceV2Response> {
+        #[cfg(test)]
+        if self.fail_multipart_source_recovery_with_timeout.load(Ordering::Acquire) {
+            return Err(DiskError::Timeout);
+        }
+        #[cfg(test)]
+        if self.force_v1_multipart_source_only.load(Ordering::Acquire) {
+            return Err(DiskError::UnsupportedDisk);
+        }
+        request.validate()?;
+        let mutation = request.operation.is_mutation();
+        let operation = self.clone();
+        let owner = if mutation {
+            Some(namespace_owner.unwrap_or_else(|| Arc::new(()) as Arc<dyn Send + Sync>))
+        } else {
+            namespace_owner
+        };
+        let owned = run_owned_mutation(owner, move || async move {
+            operation
+                .track_disk_health_mutation(
+                    "recover_multipart_source",
+                    if mutation {
+                        DiskMetricMutation::Write
+                    } else {
+                        DiskMetricMutation::None
+                    },
+                    || async { operation.disk.recover_multipart_source_v2(request).await },
+                    if mutation { Duration::ZERO } else { wait_timeout },
+                )
+                .await
+        });
+        if wait_timeout.is_zero() {
+            return owned.await;
+        }
         time::timeout(wait_timeout, owned).await.map_err(|_| DiskError::Timeout)?
     }
 
@@ -1925,9 +1984,29 @@ impl LocalDiskWrapper {
             retired: CancellationToken::new(),
             disk_id: Arc::new(RwLock::new(None)),
             timeout_health_policy: get_drive_timeout_health_policy(),
+            #[cfg(test)]
+            force_v1_multipart_source_only: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_multipart_source_recovery_with_timeout: Arc::new(AtomicBool::new(false)),
         };
         record_drive_runtime_state(&wrapper.disk.endpoint(), RuntimeDriveHealthState::Online);
         wrapper
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_force_v1_multipart_source_only(&self, v1_only: bool) {
+        self.force_v1_multipart_source_only.store(v1_only, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forces_v1_multipart_source_only(&self) -> bool {
+        self.force_v1_multipart_source_only.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_multipart_source_recovery_with_timeout(&self, fail: bool) {
+        self.fail_multipart_source_recovery_with_timeout
+            .store(fail, Ordering::Release);
     }
 
     pub(crate) fn health_tracker_epoch_for_reconnect(&self) -> ReconnectDiskHealthState {
@@ -3648,6 +3727,13 @@ impl DiskAPI for LocalDiskWrapper {
         request: super::multipart_source::MultipartSourceRequest,
     ) -> Result<super::multipart_source::MultipartSourceResponse> {
         self.recover_multipart_source_with_namespace_owner(request, None).await
+    }
+
+    async fn recover_multipart_source_v2(
+        &self,
+        request: super::multipart_source::MultipartSourceV2Request,
+    ) -> Result<super::multipart_source::MultipartSourceV2Response> {
+        self.recover_multipart_source_v2_with_namespace_owner(request, None).await
     }
 
     async fn list_dir(&self, origvolume: &str, volume: &str, dir_path: &str, count: i32) -> Result<Vec<String>> {

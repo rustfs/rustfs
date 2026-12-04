@@ -14,8 +14,9 @@
 
 use super::{LocalMutationTarget, NodeService};
 use crate::storage::storage_api::ecstore_disk::{
-    DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES, DELETE_RECOVERY_MAX_INSPECTION_ENTRIES, MULTIPART_SOURCE_PROTOCOL_VERSION,
-    MultipartSourceOperation, MultipartSourceRequest, POOL_META_NATIVE_CAS_METADATA_SUFFIX,
+    DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES, DELETE_RECOVERY_MAX_INSPECTION_ENTRIES, MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION,
+    MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartSourceOperation, MultipartSourceRequest, MultipartSourceV2Operation,
+    MultipartSourceV2Request, MultipartSourceV2Response, POOL_META_NATIVE_CAS_METADATA_SUFFIX,
     PoolMetaNativeRecoveryRequest as NativeRecoveryRequest, QUOTA_MUTATION_FENCE_METADATA_SUFFIX, RUSTFS_META_BUCKET,
     RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET, is_quota_mutation_fence_path, require_source_condition,
     validate_format_control_path,
@@ -100,6 +101,17 @@ impl LocalMutationTarget {
     ) -> Result<crate::storage::storage_api::ecstore_disk::MultipartSourceResponse, DiskError> {
         match self {
             Self::Ready(store) => store.recover_local_multipart_source(disk_ref, source).await,
+            Self::Bootstrap(_) | Self::Unbound => Err(DiskError::DiskNotFound),
+        }
+    }
+
+    async fn recover_local_multipart_source_v2(
+        &self,
+        disk_ref: &str,
+        source: MultipartSourceV2Request,
+    ) -> Result<MultipartSourceV2Response, DiskError> {
+        match self {
+            Self::Ready(store) => store.recover_local_multipart_source_v2(disk_ref, source).await,
             Self::Bootstrap(_) | Self::Unbound => Err(DiskError::DiskNotFound),
         }
     }
@@ -1547,6 +1559,60 @@ impl NodeService {
         #[cfg(feature = "e2e-test-hooks")]
         let request_id = super::e2e_rpc_delay::request_id(&request);
         let request = request.into_inner();
+        if request.protocol_version == u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION) {
+            let operation: MultipartSourceV2Operation =
+                rustfs_protos::decode_multipart_source_recovery_payload(&request.operation)
+                    .map_err(|_| Status::invalid_argument("invalid multipart source v2 recovery operation"))?;
+            let source = MultipartSourceV2Request::new(request.path, operation);
+            source
+                .validate_wire()
+                .map_err(|_| Status::invalid_argument("invalid multipart source v2 recovery scope"))?;
+            let target = self.local_mutation_target();
+            #[cfg(feature = "e2e-test-hooks")]
+            super::e2e_rpc_delay::disk(
+                super::e2e_rpc_delay::Method::RecoverMultipartSource,
+                RUSTFS_META_MULTIPART_BUCKET,
+                &source.path,
+                request_id.as_deref(),
+            )
+            .await;
+            #[cfg(feature = "e2e-test-hooks")]
+            if matches!(&source.operation, MultipartSourceV2Operation::DeleteAborted { .. }) {
+                super::e2e_rpc_delay::disk(
+                    super::e2e_rpc_delay::Method::DeleteAbortedMultipartSource,
+                    RUSTFS_META_MULTIPART_BUCKET,
+                    &source.path,
+                    request_id.as_deref(),
+                )
+                .await;
+            }
+            let result = target.recover_local_multipart_source_v2(&request.disk, source).await;
+            let result = result.and_then(|mut result| {
+                result.prepare_wire()?;
+                Ok(result)
+            });
+            return match result {
+                Ok(result) => {
+                    let result = rmp_serde::to_vec_named(&result)
+                        .map_err(|_| Status::internal("cannot encode multipart source v2 recovery response"))?;
+                    if result.len() > MultipartSourceV2Operation::max_wire_payload_bytes() {
+                        return Err(Status::resource_exhausted("multipart source v2 recovery response exceeds limit"));
+                    }
+                    Ok(Response::new(RecoverMultipartSourceResponse {
+                        success: true,
+                        protocol_version: u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION),
+                        result: result.into(),
+                        error: None,
+                    }))
+                }
+                Err(error) => Ok(Response::new(RecoverMultipartSourceResponse {
+                    success: false,
+                    protocol_version: u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION),
+                    result: Bytes::new(),
+                    error: Some(error.into()),
+                })),
+            };
+        }
         if request.protocol_version != u32::from(MULTIPART_SOURCE_PROTOCOL_VERSION) {
             return Err(Status::unimplemented("incompatible multipart source recovery protocol"));
         }
