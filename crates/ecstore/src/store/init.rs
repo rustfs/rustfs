@@ -95,8 +95,8 @@ fn preflight_startup_rpc_secret_with(
     }
 }
 
-const LOCAL_DECOMMISSION_RESUME_RETRY_DELAY: Duration = Duration::from_secs(30);
-const LOCAL_DECOMMISSION_WATCHDOG_INTERVAL: Duration = Duration::from_secs(30);
+const LOCAL_DECOMMISSION_RESUME_RETRY_DELAY: Duration = Duration::from_secs(5);
+const LOCAL_DECOMMISSION_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
 const LOCAL_DECOMMISSION_WATCHDOG_MAX_RETRY_DELAY: Duration = Duration::from_secs(60 * 5);
 const REBALANCE_INITIAL_RESUME_DELAY: Duration = Duration::from_secs(10);
 const REBALANCE_RESUME_RETRY_DELAY: Duration = Duration::from_secs(10);
@@ -128,7 +128,7 @@ async fn wait_for_local_decommission_resume_delay(rx: &CancellationToken, delay:
 }
 
 fn local_decommission_watchdog_retry_delay(consecutive_failures: u32) -> Duration {
-    let exponent = consecutive_failures.saturating_sub(1).min(4);
+    let exponent = consecutive_failures.saturating_sub(1).min(6);
     LOCAL_DECOMMISSION_RESUME_RETRY_DELAY
         .saturating_mul(1_u32 << exponent)
         .min(LOCAL_DECOMMISSION_WATCHDOG_MAX_RETRY_DELAY)

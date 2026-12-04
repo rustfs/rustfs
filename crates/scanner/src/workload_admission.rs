@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use rustfs_concurrency::adaptive::permit_set::{AdaptivePermitSet, NodeResourcePermit};
 use rustfs_concurrency::adaptive::{NodeAdmission, NodePermit};
 use rustfs_concurrency::{AdmissionState, WorkloadAdmissionRegistrySnapshot, WorkloadAdmissionSnapshotProvider, WorkloadClass};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::ScannerError;
@@ -265,13 +266,84 @@ pub(crate) fn clear_scanner_workload_admission_snapshot_provider_for_test() {
         .unwrap_or_else(|err| err.into_inner()) = None;
 }
 
+pub(crate) const FOREGROUND_ACTIVITY_WINDOW: Duration = Duration::from_secs(2);
+const MIN_FOREGROUND_CACHE_SAVE_GAP: Duration = Duration::from_millis(40);
+
+static FOREGROUND_ACTIVITY_MONOTONIC_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+static LAST_FOREGROUND_ACTIVITY_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
+static FOREGROUND_CACHE_SAVE_PACER: LazyLock<Mutex<Option<tokio::time::Instant>>> = LazyLock::new(|| Mutex::new(None));
+
+fn monotonic_foreground_activity_ms() -> u64 {
+    // Reserve 0 strictly for "no foreground activity recorded".
+    u64::try_from(FOREGROUND_ACTIVITY_MONOTONIC_EPOCH.elapsed().as_millis())
+        .unwrap_or(u64::MAX - 1)
+        .saturating_add(1)
+}
+
+pub(crate) fn record_foreground_activity_observed() {
+    LAST_FOREGROUND_ACTIVITY_EPOCH_MS.fetch_max(monotonic_foreground_activity_ms(), Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_recent_foreground_activity_for_test() {
+    LAST_FOREGROUND_ACTIVITY_EPOCH_MS.store(0, Ordering::Relaxed);
+}
+
+fn has_recent_foreground_activity_at(now_ms: u64, last_ms: u64, window: Duration) -> bool {
+    if last_ms == 0 {
+        return false;
+    }
+    let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+    now_ms.saturating_sub(last_ms) <= window_ms
+}
+
+pub(crate) fn has_recent_foreground_activity(window: Duration) -> bool {
+    if foreground_workload_activity() > 0 {
+        return true;
+    }
+    let last_ms = LAST_FOREGROUND_ACTIVITY_EPOCH_MS.load(Ordering::Relaxed);
+    has_recent_foreground_activity_at(monotonic_foreground_activity_ms(), last_ms, window)
+}
+
+pub(crate) async fn pace_scanner_cache_save_for_foreground<F, T>(ctx: &CancellationToken, save_fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if crate::resolve_scanner_object_store_handle().is_none() || !has_recent_foreground_activity(FOREGROUND_ACTIVITY_WINDOW) {
+        return save_fut.await;
+    }
+
+    let mut guard = tokio::select! {
+        biased;
+        _ = ctx.cancelled() => return save_fut.await,
+        guard = FOREGROUND_CACHE_SAVE_PACER.lock() => guard,
+    };
+    if let Some(last_saved_at) = *guard {
+        let elapsed = last_saved_at.elapsed();
+        if elapsed < MIN_FOREGROUND_CACHE_SAVE_GAP {
+            let wait = MIN_FOREGROUND_CACHE_SAVE_GAP - elapsed;
+            tokio::select! {
+                biased;
+                _ = ctx.cancelled() => {}
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+    let out = save_fut.await;
+    *guard = Some(tokio::time::Instant::now());
+    out
+}
+
 pub(crate) fn foreground_workload_activity() -> u64 {
     let local_activity = crate::current_foreground_read_activity();
-    let Some(provider) = scanner_workload_admission_snapshot_provider() else {
-        return local_activity;
+    let activity = match scanner_workload_admission_snapshot_provider() {
+        Some(provider) => local_activity.max(foreground_activity_from_snapshot(&provider.workload_admission_snapshot())),
+        None => local_activity,
     };
-
-    local_activity.max(foreground_activity_from_snapshot(&provider.workload_admission_snapshot()))
+    if activity > 0 {
+        record_foreground_activity_observed();
+    }
+    activity
 }
 
 fn foreground_activity_from_snapshot(snapshot: &WorkloadAdmissionRegistrySnapshot) -> u64 {
@@ -385,5 +457,31 @@ mod tests {
         assert_eq!(foreground_workload_activity(), 1);
 
         clear_scanner_workload_admission_snapshot_provider_for_test();
+        crate::reset_foreground_read_activity_for_test();
+    }
+
+    #[test]
+    #[serial]
+    fn recent_foreground_activity_window_tracks_completed_ops_and_expires() {
+        clear_scanner_workload_admission_snapshot_provider_for_test();
+        crate::reset_foreground_read_activity_for_test();
+        assert!(!has_recent_foreground_activity(FOREGROUND_ACTIVITY_WINDOW));
+
+        {
+            let _guard = crate::ForegroundReadGuard::new();
+            assert!(has_recent_foreground_activity(FOREGROUND_ACTIVITY_WINDOW));
+        }
+        assert_eq!(foreground_workload_activity(), 0);
+        assert!(
+            has_recent_foreground_activity(FOREGROUND_ACTIVITY_WINDOW),
+            "recently completed foreground op must stay inside the sliding window"
+        );
+
+        assert!(!has_recent_foreground_activity_at(5_000, 0, Duration::from_secs(2)));
+        assert!(has_recent_foreground_activity_at(5_000, 3_000, Duration::from_secs(2)));
+        assert!(!has_recent_foreground_activity_at(5_001, 3_000, Duration::from_secs(2)));
+
+        crate::reset_foreground_read_activity_for_test();
+        assert!(!has_recent_foreground_activity(FOREGROUND_ACTIVITY_WINDOW));
     }
 }

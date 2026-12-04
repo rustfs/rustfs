@@ -174,6 +174,17 @@ async fn create_part_writers(
 const MULTIPART_LIST_IO_CONCURRENCY: usize = 16;
 const STAGED_QUOTA_SCAN_PAGE_SIZE: usize = 1000;
 const STAGED_QUOTA_RESCAN_COST_FACTOR: u32 = 10;
+const STAGED_QUOTA_MAX_RESCAN_COOLDOWN: Duration = Duration::from_millis(250);
+const MULTIPART_ABORTED_MARKER: &str = "aborted.marker";
+const INTERNAL_ALLOW_QUORUM_ABORT_KEY: &str = "x-rustfs-internal-allow-quorum-abort";
+const DEFAULT_MULTIPART_STAGING_IDLE_EVICT_SECS: u64 = 5;
+
+fn allow_quorum_abort(opts: &ObjectOptions) -> bool {
+    opts.eval_metadata
+        .as_ref()
+        .and_then(|meta| meta.get(INTERNAL_ALLOW_QUORUM_ABORT_KEY))
+        .is_some_and(|value| value == "1")
+}
 
 fn staged_part_budget_bytes(physical_size: usize, actual_size: i64) -> u64 {
     let physical = u64::try_from(physical_size).unwrap_or(u64::MAX);
@@ -211,8 +222,12 @@ struct BucketStagingState {
     initialized_from_disk: bool,
     truncated_above_limit: bool,
     last_reconciled: Option<(Instant, Duration)>,
+    reconcile_seq: u64,
     rescan_hint: bool,
     uploads: HashMap<String, HashMap<usize, u64>>,
+    upload_activity: HashMap<String, Instant>,
+    scanned_activity: HashMap<String, Instant>,
+    upload_in_flight: HashMap<String, usize>,
     staged_total: u64,
     in_flight: u64,
     scan_active: bool,
@@ -231,12 +246,24 @@ impl BucketStagingState {
             self.last_reconciled = None;
             self.rescan_hint = false;
             self.uploads.clear();
+            self.upload_activity.clear();
+            self.scanned_activity.clear();
+            self.upload_in_flight.clear();
             self.staged_total = 0;
             self.in_flight = 0;
             self.scan_active = false;
             self.scan_events.clear();
         } else if self.incarnation.is_none() {
             self.incarnation = incarnation;
+        }
+    }
+
+    fn decrement_upload_in_flight(&mut self, upload_path: &str) {
+        if let Some(count) = self.upload_in_flight.get_mut(upload_path) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.upload_in_flight.remove(upload_path);
+            }
         }
     }
 
@@ -267,8 +294,12 @@ impl BucketStagingState {
         if self.rescan_hint {
             return true;
         }
-        self.last_reconciled
-            .is_none_or(|(finished, cost)| finished.elapsed() >= cost.saturating_mul(STAGED_QUOTA_RESCAN_COST_FACTOR))
+        self.last_reconciled.is_none_or(|(finished, cost)| {
+            let cooldown = cost
+                .saturating_mul(STAGED_QUOTA_RESCAN_COST_FACTOR)
+                .min(STAGED_QUOTA_MAX_RESCAN_COOLDOWN);
+            finished.elapsed() >= cooldown
+        })
     }
 
     fn record_committed_part(&mut self, upload_path: String, part_id: usize, bytes: u64) {
@@ -278,6 +309,7 @@ impl BucketStagingState {
             .or_default()
             .insert(part_id, bytes)
             .unwrap_or(0);
+        self.upload_activity.insert(upload_path.clone(), Instant::now());
         self.staged_total = self.staged_total.saturating_sub(prev).saturating_add(bytes);
         if self.scan_active {
             self.scan_events.push(StagingScanEvent::Commit {
@@ -289,6 +321,8 @@ impl BucketStagingState {
     }
 
     fn remove_upload(&mut self, upload_path: &str) {
+        self.upload_activity.remove(upload_path);
+        self.scanned_activity.remove(upload_path);
         if let Some(parts) = self.uploads.remove(upload_path) {
             let upload_bytes = parts.values().copied().fold(0_u64, u64::saturating_add);
             self.staged_total = self.staged_total.saturating_sub(upload_bytes);
@@ -323,6 +357,7 @@ impl Drop for StagingScanActiveGuard<'_> {
             if state.epoch == self.epoch {
                 state.scan_active = false;
                 state.scan_events.clear();
+                state.scanned_activity.clear();
             }
         }
     }
@@ -333,6 +368,46 @@ impl BucketStagingBudget {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn record_scanned_activity(&self, upload_path: &str, activity: Instant) {
+        let mut state = self.lock_state();
+        state
+            .scanned_activity
+            .entry(upload_path.to_owned())
+            .and_modify(|existing| {
+                if activity > *existing {
+                    *existing = activity;
+                }
+            })
+            .or_insert(activity);
+    }
+
+    fn idle_reclaim_candidates(&self, current_upload_path: &str, idle_threshold: Duration) -> Vec<(String, u64)> {
+        let state = self.lock_state();
+        let mut candidates = Vec::new();
+        for (upload_path, parts) in &state.uploads {
+            if upload_path == current_upload_path || upload_path.starts_with(DATA_MOVEMENT_MULTIPART_PREFIX) {
+                continue;
+            }
+            if state.upload_in_flight.get(upload_path).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            let bytes = parts.values().copied().fold(0_u64, u64::saturating_add);
+            if bytes == 0 {
+                continue;
+            }
+            let idle = state
+                .upload_activity
+                .get(upload_path)
+                .map_or(Duration::ZERO, Instant::elapsed);
+            if idle >= idle_threshold {
+                candidates.push((upload_path.clone(), bytes, idle));
+            }
+        }
+        candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+        candidates.into_iter().map(|(path, bytes, _)| (path, bytes)).collect()
+    }
+
+    #[cfg(test)]
     async fn refresh_for<F, Fut>(
         &self,
         incarnation: Option<Uuid>,
@@ -346,23 +421,56 @@ impl BucketStagingBudget {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(HashMap<String, HashMap<usize, u64>>, bool)>>,
     {
-        {
+        self.refresh_for_with_force(incarnation, limit, upload_path, part_id, bytes, false, scan)
+            .await
+            .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_for_with_force<F, Fut>(
+        &self,
+        incarnation: Option<Uuid>,
+        limit: u64,
+        upload_path: &str,
+        part_id: usize,
+        bytes: u64,
+        force: bool,
+        scan: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(HashMap<String, HashMap<usize, u64>>, bool)>>,
+    {
+        let seq_before = {
             let mut state = self.lock_state();
             state.sync_incarnation(incarnation);
-            if !state.needs_scan(limit, upload_path, part_id, bytes) {
-                return Ok(());
+            if force {
+                if state.initialized_from_disk && state.staged_total == 0 {
+                    return Ok(false);
+                }
+            } else if !state.needs_scan(limit, upload_path, part_id, bytes) {
+                return Ok(false);
             }
-        }
+            state.reconcile_seq
+        };
 
         let _scan_gate = self.scan_gate.lock().await;
         let scan_epoch = {
             let mut state = self.lock_state();
             state.sync_incarnation(incarnation);
-            if !state.needs_scan(limit, upload_path, part_id, bytes) {
-                return Ok(());
+            if force {
+                if state.reconcile_seq != seq_before {
+                    return Ok(true);
+                }
+                if state.initialized_from_disk && state.staged_total == 0 {
+                    return Ok(false);
+                }
+            } else if !state.needs_scan(limit, upload_path, part_id, bytes) {
+                return Ok(state.reconcile_seq != seq_before);
             }
             state.scan_active = true;
             state.scan_events.clear();
+            state.scanned_activity.clear();
             state.rescan_hint = false;
             state.epoch
         };
@@ -378,9 +486,11 @@ impl BucketStagingBudget {
         let mut state = self.lock_state();
         active_guard.finished = true;
         if state.epoch != scan_epoch {
-            return Ok(());
+            return Ok(true);
         }
         state.scan_active = false;
+        let mut scanned_activity = std::mem::take(&mut state.scanned_activity);
+        let now = Instant::now();
         let events = std::mem::take(&mut state.scan_events);
         for event in events {
             match event {
@@ -389,13 +499,29 @@ impl BucketStagingBudget {
                     part_id,
                     bytes,
                 } => {
-                    scanned_uploads.entry(upload_path).or_default().insert(part_id, bytes);
+                    scanned_uploads.entry(upload_path.clone()).or_default().insert(part_id, bytes);
+                    state.upload_activity.insert(upload_path, now);
                 }
                 StagingScanEvent::RemoveUpload(upload_path) => {
                     scanned_uploads.remove(&upload_path);
+                    scanned_activity.remove(&upload_path);
+                    state.upload_activity.remove(&upload_path);
                 }
             }
         }
+        for upload_path in scanned_uploads.keys() {
+            let activity = match (state.upload_activity.get(upload_path).copied(), scanned_activity.remove(upload_path)) {
+                (Some(existing), Some(scanned)) => existing.max(scanned),
+                (Some(existing), None) => existing,
+                (None, Some(scanned)) => scanned,
+                (None, None) => now,
+            };
+            state.upload_activity.insert(upload_path.clone(), activity);
+        }
+        let in_flight_snapshot = state.upload_in_flight.clone();
+        state
+            .upload_activity
+            .retain(|path, _| scanned_uploads.contains_key(path) || in_flight_snapshot.contains_key(path));
         let staged_total = scanned_uploads
             .values()
             .flat_map(|parts| parts.values().copied())
@@ -404,8 +530,9 @@ impl BucketStagingBudget {
         state.staged_total = staged_total;
         state.truncated_above_limit = truncated_above_limit;
         state.initialized_from_disk = true;
-        state.last_reconciled = Some((Instant::now(), started.elapsed()));
-        Ok(())
+        state.reconcile_seq = state.reconcile_seq.wrapping_add(1);
+        state.last_reconciled = Some((now, started.elapsed()));
+        Ok(true)
     }
 
     fn try_admit(
@@ -432,6 +559,8 @@ impl BucketStagingBudget {
             return Err(StorageError::QuotaExceeded { current, limit });
         }
         state.in_flight = state.in_flight.saturating_add(declared_bytes);
+        *state.upload_in_flight.entry(upload_path.to_owned()).or_insert(0) += 1;
+        state.upload_activity.insert(upload_path.to_owned(), Instant::now());
         Ok(StagedPartReservation {
             budget: Arc::clone(self),
             epoch: state.epoch,
@@ -439,6 +568,7 @@ impl BucketStagingBudget {
             part_id,
             reserved_bytes: declared_bytes,
             committed: false,
+            in_flight_tracked: true,
         })
     }
 }
@@ -453,6 +583,7 @@ struct StagedPartReservation {
     part_id: usize,
     reserved_bytes: u64,
     committed: bool,
+    in_flight_tracked: bool,
 }
 
 impl StagedPartReservation {
@@ -488,11 +619,15 @@ impl StagedPartReservation {
 
     fn commit(mut self, committed_bytes: u64) {
         self.committed = true;
+        let tracked = std::mem::take(&mut self.in_flight_tracked);
         let reserved = std::mem::take(&mut self.reserved_bytes);
         let upload_path = std::mem::take(&mut self.upload_path);
         let mut state = self.budget.lock_state();
         if state.epoch == self.epoch {
             state.in_flight = state.in_flight.saturating_sub(reserved);
+            if tracked {
+                state.decrement_upload_in_flight(&upload_path);
+            }
             state.record_committed_part(upload_path, self.part_id, committed_bytes);
         }
     }
@@ -500,10 +635,15 @@ impl StagedPartReservation {
 
 impl Drop for StagedPartReservation {
     fn drop(&mut self) {
-        if !self.committed && self.reserved_bytes > 0 {
+        if !self.committed {
             let mut state = self.budget.lock_state();
             if state.epoch == self.epoch {
-                state.in_flight = state.in_flight.saturating_sub(self.reserved_bytes);
+                if self.reserved_bytes > 0 {
+                    state.in_flight = state.in_flight.saturating_sub(self.reserved_bytes);
+                }
+                if self.in_flight_tracked {
+                    state.decrement_upload_in_flight(&self.upload_path);
+                }
             }
         }
     }
@@ -1841,10 +1981,289 @@ impl SetDisks {
     }
 
     pub(crate) async fn first_multipart_upload_path_for_decommission(&self, bucket: &str) -> Result<Option<String>> {
-        let (_, paths, _, _) = self
+        let (disks, paths, _, _) = self
             .discover_multipart_upload_paths(bucket, RUSTFS_META_MULTIPART_BUCKET, "", false)
             .await?;
-        Ok(paths.into_iter().next())
+        for path in paths {
+            if !Self::has_multipart_aborted_marker(&disks, &path).await {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn has_multipart_aborted_marker(disks: &[Option<DiskStore>], upload_id_path: &str) -> bool {
+        let marker_path = format!("{upload_id_path}/{MULTIPART_ABORTED_MARKER}");
+        let probes = join_all(disks.iter().map(|disk| {
+            let marker_path = marker_path.clone();
+            async move {
+                let Some(disk) = disk else {
+                    return false;
+                };
+                matches!(
+                    disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &marker_path).await,
+                    Ok(bytes) if bytes.as_ref() == b"aborted"
+                )
+            }
+        }))
+        .await;
+        probes.into_iter().any(std::convert::identity)
+    }
+
+    async fn write_aborted_marker_and_sweep_parts(
+        disks: &[Option<DiskStore>],
+        upload_id_path: &str,
+        write_quorum: usize,
+    ) -> Result<()> {
+        let online_count = disks.iter().filter(|d| d.is_some()).count();
+        if online_count < write_quorum || write_quorum == 0 {
+            return Err(Error::ErasureWriteQuorum);
+        }
+        let marker_path = format!("{upload_id_path}/{MULTIPART_ABORTED_MARKER}");
+        let write_results = join_all(disks.iter().map(|disk| {
+            let marker_path = marker_path.clone();
+            async move {
+                let Some(disk) = disk else {
+                    return false;
+                };
+                disk.write_all(RUSTFS_META_MULTIPART_BUCKET, &marker_path, Bytes::from_static(b"aborted"))
+                    .await
+                    .is_ok()
+            }
+        }))
+        .await;
+        let written = write_results.into_iter().filter(|ok| *ok).count();
+        if written < write_quorum {
+            return Err(Error::ErasureWriteQuorum);
+        }
+        let _ = join_all(disks.iter().map(|disk| {
+            let upload_id_path = upload_id_path.to_owned();
+            async move {
+                let Some(disk) = disk else {
+                    return;
+                };
+                let Ok(entries) = disk.list_dir("", RUSTFS_META_MULTIPART_BUCKET, &upload_id_path, -1).await else {
+                    return;
+                };
+                for raw_entry in entries {
+                    let entry = raw_entry.trim_end_matches('/');
+                    if entry.is_empty() || entry == MULTIPART_ABORTED_MARKER {
+                        continue;
+                    }
+                    if entry.starts_with("part.") || Uuid::parse_str(entry).is_ok() {
+                        let target = format!("{upload_id_path}/{entry}");
+                        let _ = disk
+                            .delete(
+                                RUSTFS_META_MULTIPART_BUCKET,
+                                &target,
+                                crate::disk::DeleteOptions {
+                                    recursive: true,
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
+        }))
+        .await;
+        Ok(())
+    }
+
+    async fn read_quorum_abort_fallback_fileinfo(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        upload_id_path: &str,
+    ) -> Result<FileInfo> {
+        let disks = self.get_disks_internal().await;
+        if Self::has_multipart_aborted_marker(&disks, upload_id_path).await {
+            return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+        }
+        let (mut parts_metadata, mut errs) =
+            Self::read_all_fileinfo(&disks, bucket, RUSTFS_META_MULTIPART_BUCKET, upload_id_path, "", false, false, false)
+                .await?;
+        match cleanup_source_metadata(
+            &disks,
+            (bucket, object, upload_id_path),
+            parts_metadata.clone(),
+            errs.clone(),
+            &self.multipart_proof_verification_context(),
+        )
+        .await
+        {
+            Ok(observed) => {
+                if let Some(original) = observed.certified_original {
+                    return Ok(original);
+                }
+                parts_metadata = observed.metadata;
+                errs = observed.errors;
+            }
+            Err(DiskError::ErasureWriteQuorum | DiskError::ErasureReadQuorum) => {
+                for (slot, disk) in disks.iter().enumerate() {
+                    if errs[slot].is_none() {
+                        continue;
+                    }
+                    let Some(disk) = disk else {
+                        continue;
+                    };
+                    if let Ok(crate::disk::multipart_source::MultipartSourceResponse::Inspected(inspection)) = disk
+                        .recover_multipart_source(crate::disk::multipart_source::MultipartSourceRequest {
+                            protocol_version: crate::disk::multipart_source::MULTIPART_SOURCE_PROTOCOL_VERSION,
+                            path: upload_id_path.to_owned(),
+                            operation: crate::disk::multipart_source::MultipartSourceOperation::Inspect { lineage: None },
+                        })
+                        .await
+                        && let Some(raw) = inspection.original
+                        && let Ok(original) = rustfs_filemeta::get_file_info(
+                            &raw,
+                            RUSTFS_META_MULTIPART_BUCKET,
+                            upload_id_path,
+                            "",
+                            rustfs_filemeta::FileInfoOpts {
+                                data: false,
+                                include_free_versions: false,
+                                include_part_checksums: true,
+                            },
+                        )
+                    {
+                        parts_metadata[slot] = original;
+                        errs[slot] = None;
+                    }
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+        let mut reachable = 0_usize;
+        let mut candidate: Option<FileInfo> = None;
+        for (info, err) in parts_metadata.into_iter().zip(&errs) {
+            match err {
+                None => {
+                    reachable += 1;
+                    if candidate.is_none() && file_info_is_valid_for_metadata(&info) {
+                        candidate = Some(info);
+                    }
+                }
+                Some(
+                    DiskError::FileNotFound
+                    | DiskError::FileVersionNotFound
+                    | DiskError::VolumeNotFound
+                    | DiskError::ErasureWriteQuorum,
+                ) => {
+                    reachable += 1;
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(fi) = candidate {
+            let write_quorum = fi.write_quorum(self.default_write_quorum());
+            if reachable < write_quorum {
+                return Err(Error::ErasureWriteQuorum);
+            }
+            return Ok(fi);
+        }
+        if reachable >= self.default_read_quorum() {
+            return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+        }
+        Err(Error::ErasureWriteQuorum)
+    }
+
+    async fn try_evict_idle_staged_upload_on_set(&self, bucket: &str, candidate_path: &str) -> bool {
+        if CAPPED_MULTIPART_STAGING.get().is_some_and(|map| {
+            map.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(candidate_path)
+                .is_some_and(|sem| sem.available_permits() == 0)
+        }) {
+            return false;
+        }
+        let disks = self.get_disks_internal().await;
+        if Self::has_multipart_aborted_marker(&disks, candidate_path).await {
+            remove_capped_multipart_staging_semaphore(candidate_path);
+            release_multipart_staging_upload(&self.ctx, bucket, candidate_path);
+            return true;
+        }
+        let Ok(ns_lock) = <Self as crate::storage_api_contracts::namespace::NamespaceLocking>::new_ns_lock(
+            self,
+            RUSTFS_META_MULTIPART_BUCKET,
+            candidate_path,
+        )
+        .await
+        else {
+            return false;
+        };
+        let Ok(lock_guard) = ns_lock.get_write_lock(Duration::from_millis(150)).await else {
+            return false;
+        };
+        let disks = self.get_disks_internal().await;
+        if Self::has_multipart_aborted_marker(&disks, candidate_path).await {
+            remove_capped_multipart_staging_semaphore(candidate_path);
+            release_multipart_staging_upload(&self.ctx, bucket, candidate_path);
+            return true;
+        }
+        let mut any_present = false;
+        for disk in disks.iter().flatten() {
+            if disk
+                .list_dir("", RUSTFS_META_MULTIPART_BUCKET, candidate_path, 1)
+                .await
+                .is_ok_and(|entries| !entries.is_empty())
+            {
+                any_present = true;
+                break;
+            }
+        }
+        if !any_present {
+            return false;
+        }
+        let mut write_quorum = self.default_write_quorum();
+        if let Ok((parts_metadata, errs)) =
+            Self::read_all_fileinfo(&disks, bucket, RUSTFS_META_MULTIPART_BUCKET, candidate_path, "", false, false, false).await
+        {
+            for (info, err) in parts_metadata.iter().zip(&errs) {
+                if err.is_none() && file_info_is_valid_for_metadata(info) {
+                    if rustfs_utils::http::contains_key_str(&info.metadata, rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD) {
+                        return false;
+                    }
+                    if info
+                        .metadata
+                        .get(RUSTFS_MULTIPART_BUCKET_KEY)
+                        .is_some_and(|owner_bucket| owner_bucket != bucket)
+                    {
+                        return false;
+                    }
+                    write_quorum = info.write_quorum(self.default_write_quorum());
+                    break;
+                }
+            }
+        }
+        if lock_guard.is_lock_lost() {
+            return false;
+        }
+        if Self::write_aborted_marker_and_sweep_parts(&disks, candidate_path, write_quorum)
+            .await
+            .is_ok()
+        {
+            remove_capped_multipart_staging_semaphore(candidate_path);
+            release_multipart_staging_upload(&self.ctx, bucket, candidate_path);
+            return true;
+        }
+        false
+    }
+
+    async fn try_evict_idle_staged_upload(&self, bucket: &str, candidate_path: &str) -> bool {
+        if let Some(store) = metadata_sys::object_store_if_initialized_in(&self.ctx).await {
+            for pool in &store.pools {
+                for set in &pool.disk_set {
+                    if set.try_evict_idle_staged_upload_on_set(bucket, candidate_path).await {
+                        return true;
+                    }
+                }
+            }
+            false
+        } else {
+            self.try_evict_idle_staged_upload_on_set(bucket, candidate_path).await
+        }
     }
 
     pub(crate) async fn data_movement_multipart_upload_ids(
@@ -2309,6 +2728,9 @@ impl SetDisks {
     ) -> Result<(FileInfo, Vec<FileInfo>)> {
         // Slow metadata I/O must not hold the topology registry's read lock.
         let disks = self.get_disks_internal().await;
+        if Self::has_multipart_aborted_marker(&disks, upload_id_path).await {
+            return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+        }
 
         let (mut parts_metadata, mut errs) =
             Self::read_all_fileinfo(&disks, bucket, RUSTFS_META_MULTIPART_BUCKET, upload_id_path, "", false, false, false)
@@ -2624,6 +3046,9 @@ impl SetDisks {
                 return Err(Error::ErasureReadQuorum);
             }
             for upload_path in paths {
+                if Self::has_multipart_aborted_marker(&disks, &upload_path).await {
+                    continue;
+                }
                 let (sha_dir, _) = upload_path
                     .rsplit_once('/')
                     .filter(|(directory, upload_id)| !directory.is_empty() && !upload_id.is_empty())
@@ -2766,13 +3191,31 @@ impl SetDisks {
                         Err(err) => return Err(err),
                     };
                     let upload_parts = uploads.entry(upload_path.clone()).or_default();
+                    let mut latest_mod = upload.initiated;
                     for part in &parts.parts {
+                        if let Some(last_mod) = part.last_mod
+                            && latest_mod.is_none_or(|prev| last_mod > prev)
+                        {
+                            latest_mod = Some(last_mod);
+                        }
                         let bytes = staged_part_budget_bytes(part.size, part.actual_size);
                         let prev = upload_parts.insert(part.part_num, bytes).unwrap_or(0);
                         *total = total.saturating_sub(prev).saturating_add(bytes);
                         if *total > limit {
+                            if let Some(ts) = latest_mod {
+                                let age_ms = (OffsetDateTime::now_utc() - ts).whole_milliseconds().max(0);
+                                let age = Duration::from_millis(u64::try_from(age_ms).unwrap_or(u64::MAX));
+                                let activity = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+                                bucket_staging_budget(&self.ctx, bucket).record_scanned_activity(&upload_path, activity);
+                            }
                             return Ok(true);
                         }
+                    }
+                    if let Some(ts) = latest_mod {
+                        let age_ms = (OffsetDateTime::now_utc() - ts).whole_milliseconds().max(0);
+                        let age = Duration::from_millis(u64::try_from(age_ms).unwrap_or(u64::MAX));
+                        let activity = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+                        bucket_staging_budget(&self.ctx, bucket).record_scanned_activity(&upload_path, activity);
                     }
                     if !parts.is_truncated || parts.next_part_number_marker.is_none() {
                         break;
@@ -2806,30 +3249,75 @@ impl SetDisks {
             };
             return Err(StorageError::QuotaExceeded { current, limit });
         }
-        budget
-            .refresh_for(incarnation, limit, upload_path, part_id, declared_bytes, || async {
-                if let Some(store) = metadata_sys::object_store_if_initialized_in(&self.ctx).await {
-                    store
-                        .scan_bucket_staged_multipart_parts(bucket, incarnation, bucket_lifecycle_lock_fence, limit)
-                        .await
-                } else {
-                    let mut uploads = HashMap::new();
-                    let mut total = 0_u64;
-                    let truncated = self
-                        .scan_set_staged_multipart_parts(
-                            bucket,
-                            incarnation,
-                            bucket_lifecycle_lock_fence,
-                            limit,
-                            &mut uploads,
-                            &mut total,
-                        )
-                        .await?;
-                    Ok((uploads, truncated))
-                }
-            })
+        let scan_disk_staging = || async {
+            if let Some(store) = metadata_sys::object_store_if_initialized_in(&self.ctx).await {
+                store
+                    .scan_bucket_staged_multipart_parts(bucket, incarnation, bucket_lifecycle_lock_fence, limit)
+                    .await
+            } else {
+                let mut uploads = HashMap::new();
+                let mut total = 0_u64;
+                let truncated = self
+                    .scan_set_staged_multipart_parts(
+                        bucket,
+                        incarnation,
+                        bucket_lifecycle_lock_fence,
+                        limit,
+                        &mut uploads,
+                        &mut total,
+                    )
+                    .await?;
+                Ok((uploads, truncated))
+            }
+        };
+        let scanned = budget
+            .refresh_for_with_force(incarnation, limit, upload_path, part_id, declared_bytes, false, &scan_disk_staging)
             .await?;
-        budget.try_admit(incarnation, limit, upload_path, part_id, declared_bytes)
+        let admit_result = match budget.try_admit(incarnation, limit, upload_path, part_id, declared_bytes) {
+            Ok(reservation) => Ok(reservation),
+            Err(StorageError::QuotaExceeded { .. }) if !scanned && budget.lock_state().staged_total > 0 => {
+                // Force one unthrottled disk rescan before rejecting or evicting so
+                // cross-node completions/aborts are observed immediately.
+                let _ = budget
+                    .refresh_for_with_force(incarnation, limit, upload_path, part_id, declared_bytes, true, &scan_disk_staging)
+                    .await?;
+                budget.try_admit(incarnation, limit, upload_path, part_id, declared_bytes)
+            }
+            Err(err) => Err(err),
+        };
+        match admit_result {
+            Ok(reservation) => Ok(reservation),
+            Err(StorageError::QuotaExceeded { current, limit }) => {
+                let idle_secs = rustfs_utils::get_env_u64(
+                    "RUSTFS_MULTIPART_STAGING_IDLE_EVICT_SECS",
+                    DEFAULT_MULTIPART_STAGING_IDLE_EVICT_SECS,
+                );
+                if idle_secs > 0 {
+                    let candidates = budget.idle_reclaim_candidates(upload_path, Duration::from_secs(idle_secs));
+                    if !candidates.is_empty() {
+                        let replaced = budget.lock_state().replaced_bytes(upload_path, part_id);
+                        let needed_to_free = current
+                            .saturating_sub(replaced)
+                            .saturating_add(declared_bytes)
+                            .saturating_sub(limit);
+                        let mut freed = 0_u64;
+                        for (candidate_path, candidate_bytes) in candidates {
+                            if freed >= needed_to_free && needed_to_free > 0 {
+                                break;
+                            }
+                            if self.try_evict_idle_staged_upload(bucket, &candidate_path).await {
+                                freed = freed.saturating_add(candidate_bytes);
+                            }
+                        }
+                        if freed > 0 {
+                            return budget.try_admit(incarnation, limit, upload_path, part_id, declared_bytes);
+                        }
+                    }
+                }
+                Err(StorageError::QuotaExceeded { current, limit })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Index coverage only locates candidates. Every candidate still traverses
@@ -2928,6 +3416,9 @@ impl SetDisks {
                         .rsplit_once('/')
                         .filter(|(sha_dir, upload_id)| !sha_dir.is_empty() && !upload_id.is_empty())
                         .ok_or(DiskError::CorruptedFormat)?;
+                    if Self::has_multipart_aborted_marker(disks, &upload_path).await {
+                        return Ok(None);
+                    }
                     let (parts_metadata, errs) = Self::read_all_fileinfo(
                         disks,
                         bucket,
@@ -4506,9 +4997,27 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         // Identify the upload with read quorum; deletion below still requires
         // its full write quorum and the upload's incarnation/lifecycle fences.
         let upload_id_path = Self::validated_multipart_upload_path(bucket, object, upload_id, opts.data_movement)?;
-        let (fi, _) = self
+        let quorum_abort = allow_quorum_abort(opts);
+        let fi = match self
             .check_multipart_upload_path_exists(bucket, object, upload_id, &upload_id_path, MultipartMetadataQuorum::Read, true)
-            .await?;
+            .await
+        {
+            Ok((fi, _)) => fi,
+            Err(err)
+                if quorum_abort
+                    && matches!(
+                        err,
+                        Error::ErasureWriteQuorum
+                            | Error::ErasureReadQuorum
+                            | Error::InsufficientWriteQuorum(..)
+                            | Error::InsufficientReadQuorum(..)
+                    ) =>
+            {
+                self.read_quorum_abort_fallback_fileinfo(bucket, object, upload_id, &upload_id_path)
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
         ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
         ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
             .await?;
@@ -4518,7 +5027,8 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             authorization.authorize(owner.as_ref())?;
         }
         let disks = self.get_disks_internal().await;
-        let cleanup = prepare_source_cleanup(
+        let write_quorum = fi.write_quorum(self.default_write_quorum());
+        let cleanup = match prepare_source_cleanup(
             &disks,
             self.cohort_disk_ids()?,
             bucket,
@@ -4527,20 +5037,32 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             recognized_native_source_controls(&fi)?,
             &self.multipart_proof_verification_context(),
         )
-        .await?;
+        .await
+        {
+            Ok(cleanup) => Some(cleanup),
+            Err(DiskError::ErasureWriteQuorum) if quorum_abort => None,
+            Err(err) => return Err(err.into()),
+        };
         fence_commit_on_lock_loss(_upload_guard.as_ref(), "abort_multipart_upload_commit", &upload_id_path)?;
         ensure_data_movement_upload_access(&fi, bucket, object, upload_id, opts)?;
         ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
             .await?;
         ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
-        let result = self
-            .delete_multipart_source_with_authority(
-                &disks,
-                (bucket, object, &upload_id_path),
-                cleanup,
-                fi.write_quorum(self.default_write_quorum()),
-            )
-            .await;
+        let result = match cleanup {
+            Some(cleanup) => {
+                match self
+                    .delete_multipart_source_with_authority(&disks, (bucket, object, &upload_id_path), cleanup, write_quorum)
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(err) if quorum_abort && matches!(err, Error::ErasureWriteQuorum | Error::InsufficientWriteQuorum(..)) => {
+                        Self::write_aborted_marker_and_sweep_parts(&disks, &upload_id_path, write_quorum).await
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            None => Self::write_aborted_marker_and_sweep_parts(&disks, &upload_id_path, write_quorum).await,
+        };
         if result.is_ok() {
             remove_capped_multipart_staging_semaphore(&upload_id_path);
             release_multipart_staging_upload(&self.ctx, bucket, &upload_id_path);
@@ -4700,6 +5222,9 @@ impl SetDisks {
                     return Err(err);
                 }
                 let disks = self.get_disks_internal().await;
+                if Self::has_multipart_aborted_marker(&disks, &upload_id_path).await {
+                    return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+                }
                 // An interrupted legacy marker upgrade can split the normal
                 // source quorum before it selects a FileInfo. Resume its exact
                 // source CAS here; native recovery states are not upgraded.

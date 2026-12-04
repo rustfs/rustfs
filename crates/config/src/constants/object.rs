@@ -787,7 +787,7 @@ pub const DEFAULT_OBJECT_LOCK_RPC_DETACHED_LIMIT: usize = 256;
 pub const ENV_OBJECT_LOCK_RPC_REQUEST_LIMIT: &str = "RUSTFS_OBJECT_LOCK_RPC_REQUEST_LIMIT";
 
 /// Default per-peer in-flight lock acquisition RPC admission limit.
-pub const DEFAULT_OBJECT_LOCK_RPC_REQUEST_LIMIT: usize = 128;
+pub const DEFAULT_OBJECT_LOCK_RPC_REQUEST_LIMIT: usize = 256;
 
 /// Environment variable to enable object namespace lock diagnostics.
 ///

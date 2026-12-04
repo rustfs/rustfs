@@ -804,18 +804,30 @@ pub(super) async fn init_local_peer(endpoint_pools: &EndpointServerPools, host: 
     runtime_sources::set_local_node_name(resolved).await;
 }
 
-pub async fn get_disk_infos(disks: &[Option<DiskStore>]) -> Vec<Option<DiskInfo>> {
-    let opts = &DiskInfoOptions::default();
-    let mut res = vec![None; disks.len()];
-    for (idx, disk_op) in disks.iter().enumerate() {
-        if let Some(disk) = disk_op
-            && let Ok(info) = disk.disk_info(opts).await
-        {
-            res[idx] = Some(info);
-        }
+async fn get_disk_infos_with<'a, D, F, Fut>(disks: &'a [Option<D>], mut fetch: F) -> Vec<Option<DiskInfo>>
+where
+    F: FnMut(&'a D) -> Fut,
+    Fut: std::future::Future<Output = DiskResult<DiskInfo>>,
+{
+    let mut futures = Vec::with_capacity(disks.len());
+    for disk_op in disks {
+        let fut = disk_op.as_ref().map(&mut fetch);
+        futures.push(async move {
+            match fut {
+                Some(fut) => fut.await.ok(),
+                None => None,
+            }
+        });
     }
+    join_all(futures).await
+}
 
-    res
+pub async fn get_disk_infos(disks: &[Option<DiskStore>]) -> Vec<Option<DiskInfo>> {
+    get_disk_infos_with(disks, |disk| async move {
+        let opts = DiskInfoOptions::default();
+        disk.disk_info(&opts).await
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -2485,5 +2497,37 @@ mod tests {
         assert!(Arc::ptr_eq(&active, &replacement));
         assert!(record_local_disk_id_if_active(&instance_ctx, &replacement, disk_id).await);
         assert_eq!(instance_ctx.local_disk_id_map().read().await.get(&disk_id), Some(&endpoint));
+    }
+
+    #[tokio::test]
+    async fn get_disk_infos_queries_disks_in_parallel() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let disks = vec![Some(0usize), None, Some(1usize), Some(2usize), Some(3usize)];
+        let infos = tokio::time::timeout(
+            Duration::from_secs(2),
+            get_disk_infos_with(&disks, |idx| {
+                let idx = *idx;
+                let barrier = Arc::clone(&barrier);
+                async move {
+                    if idx == 3 {
+                        return Err(DiskError::DiskNotFound);
+                    }
+                    barrier.wait().await;
+                    Ok(DiskInfo {
+                        endpoint: format!("disk-{idx}"),
+                        ..Default::default()
+                    })
+                }
+            }),
+        )
+        .await
+        .expect("get_disk_infos must query disks concurrently rather than sequentially");
+
+        assert_eq!(infos.len(), 5);
+        assert_eq!(infos[0].as_ref().map(|info| info.endpoint.as_str()), Some("disk-0"));
+        assert!(infos[1].is_none());
+        assert_eq!(infos[2].as_ref().map(|info| info.endpoint.as_str()), Some("disk-1"));
+        assert_eq!(infos[3].as_ref().map(|info| info.endpoint.as_str()), Some("disk-2"));
+        assert!(infos[4].is_none());
     }
 }

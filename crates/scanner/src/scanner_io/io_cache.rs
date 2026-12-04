@@ -19,6 +19,13 @@ use rustfs_scanner_metrics::scan_observation::{ScannerBucketReuseKind, ScannerSc
 mod walker_slots;
 use walker_slots::AvailableWalkers;
 
+pub(super) async fn pace_scanner_cache_save_for_foreground<F, T>(ctx: &CancellationToken, save_fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    crate::workload_admission::pace_scanner_cache_save_for_foreground(ctx, save_fut).await
+}
+
 pub(super) async fn collect_completed_bucket_results(
     ctx: CancellationToken,
     mut cache: DataUsageCache,
@@ -494,6 +501,20 @@ impl ScannerIOCache for SetDisks {
         // Captured before `prepare_for_scan` clears the mark: only a complete
         // snapshot may stand in for a bucket whose walk stops early.
         let old_cache_certified = old_cache.info.snapshot_complete && old_cache.info.last_update.is_some();
+        // Snapshot each bucket's last completed cycle before `prepare_for_scan`
+        // clears `scan_bucket_value_origins`. Mixing this completed-cycle salt
+        // into walker selection rotates fresh full sweeps across disks while an
+        // interrupted/checkpointed sweep keeps its prior completed cycle (and
+        // stable disk endpoint) across turns and leader failovers.
+        let bucket_rotation_cycles: Arc<HashMap<String, u64>> = Arc::new(
+            old_cache
+                .info
+                .scan_bucket_value_origins
+                .iter()
+                .filter(|(_, origin)| origin.cycle > 0)
+                .map(|(bucket, origin)| (bucket.clone(), origin.cycle))
+                .collect(),
+        );
         let expected_incarnations = continuation
             .as_ref()
             .map_or(&old_cache.info.scan_bucket_incarnations, |previous| {
@@ -652,13 +673,16 @@ impl ScannerIOCache for SetDisks {
                 cache.replace(DATA_USAGE_ROOT, "", DataUsageEntry::default());
             }
             reset_disk_bucket_scan_gauges(&pool_label, &set_label);
-            return persist_and_publish_cache_snapshot(
-                self,
-                &updates,
-                cache,
-                initial_revisions.as_ref(),
-                cache_cycle_floor.as_ref(),
-                expected_publication_epoch,
+            return pace_scanner_cache_save_for_foreground(
+                &owner_ctx,
+                persist_and_publish_cache_snapshot(
+                    self,
+                    &updates,
+                    cache,
+                    initial_revisions.as_ref(),
+                    cache_cycle_floor.as_ref(),
+                    expected_publication_epoch,
+                ),
             )
             .await
             .map(|_| ScannerSourceTurnReceipt::default())
@@ -1063,6 +1087,7 @@ impl ScannerIOCache for SetDisks {
         }));
         for _ in 0..walker_count {
             let available_walkers = available_walkers.clone();
+            let bucket_rotation_cycles_clone = bucket_rotation_cycles.clone();
             let service_cohort_clone = service_cohort.clone();
             let usage_watch_cohort_clone = usage_watch_cohort.clone();
             let usage_watch_store_clone = usage_watch_store.clone();
@@ -1129,7 +1154,8 @@ impl ScannerIOCache for SetDisks {
                             // Select while still owning FIFO admission, so the oldest bucket
                             // gets its preferred disk before later waiters can borrow it.
                             let parked = crate::scanner_folder::parked_bucket_disks(&bucket.name);
-                            let slot = available_walkers.take_for_bucket(&bucket.name, |disk| {
+                            let rotation_cycle = bucket_rotation_cycles_clone.get(&bucket.name).copied();
+                            let slot = available_walkers.take_for_bucket_for_cycle(&bucket.name, rotation_cycle, |disk| {
                                 parked.iter().any(|owner| owner.ptr_eq(&Arc::downgrade(disk)))
                             });
                             Some((bucket, slot))
@@ -2148,15 +2174,17 @@ impl ScannerIOCache for SetDisks {
                         let partial_saved = if owner_ctx_clone.is_cancelled() || cache_guard.is_lock_lost() {
                             false
                         } else {
-                            match cache
-                                .save_with_revisions_for_epoch(
+                            match pace_scanner_cache_save_for_foreground(
+                                &owner_ctx_clone,
+                                cache.save_with_revisions_for_epoch(
                                     store_clone_clone.clone(),
                                     cache_name.as_str(),
                                     &revisions,
                                     expected_publication_epoch_clone,
                                     CancellationToken::new(),
-                                )
-                                .await
+                                ),
+                            )
+                            .await
                             {
                                 Ok(_) => true,
                                 Err(e) => {
@@ -2291,15 +2319,17 @@ impl ScannerIOCache for SetDisks {
                     }
 
                     let done_save = Metrics::time(Metric::SaveUsage);
-                    if let Err(e) = cache
-                        .save_with_revisions_for_epoch(
+                    if let Err(e) = pace_scanner_cache_save_for_foreground(
+                        &owner_ctx_clone,
+                        cache.save_with_revisions_for_epoch(
                             store_clone_clone.clone(),
                             &cache_name,
                             &revisions,
                             expected_publication_epoch_clone,
                             CancellationToken::new(),
-                        )
-                        .await
+                        ),
+                    )
+                    .await
                     {
                         done_save();
                         if scanner_bucket_generation_is_retired(
@@ -2563,13 +2593,16 @@ impl ScannerIOCache for SetDisks {
                 cold_zero_walk_reuse_observed.store(true, Ordering::Release);
             }
             cache.info.scan_bucket_service = service_ledger.or(persisted_bucket_service);
-            let _ = persist_and_publish_cache_snapshot(
-                self.clone(),
-                &updates,
-                cache,
-                initial_revisions.as_ref(),
-                cache_cycle_floor.as_ref(),
-                expected_publication_epoch,
+            let _ = pace_scanner_cache_save_for_foreground(
+                &owner_ctx,
+                persist_and_publish_cache_snapshot(
+                    self.clone(),
+                    &updates,
+                    cache,
+                    initial_revisions.as_ref(),
+                    cache_cycle_floor.as_ref(),
+                    expected_publication_epoch,
+                ),
             )
             .await;
         } else {

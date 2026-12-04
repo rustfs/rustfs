@@ -112,9 +112,25 @@ fn target_path_style(path: &str) -> PathStyle {
 
 impl From<&BucketTarget> for RemoteS3EndpointSpec {
     fn from(target: &BucketTarget) -> Self {
+        let trimmed = target.endpoint.trim();
+        let (endpoint, secure) = if let Some(rest) = trimmed
+            .get(..8)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+            .and_then(|_| trimmed.get(8..))
+        {
+            (rest.to_string(), true)
+        } else if let Some(rest) = trimmed
+            .get(..7)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
+            .and_then(|_| trimmed.get(7..))
+        {
+            (rest.to_string(), target.secure)
+        } else {
+            (trimmed.to_string(), target.secure)
+        };
         RemoteS3EndpointSpec {
-            endpoint: target.endpoint.clone(),
-            secure: target.secure,
+            endpoint,
+            secure,
             region: target.region.clone(),
             path_style: target_path_style(&target.path),
             credentials: target
@@ -647,17 +663,30 @@ impl BucketTargetSys {
         self.init_hc(&target.to_url()).await;
     }
 
-    pub async fn heartbeat(&self) {
-        // Probe interval: `RUSTFS_REPL_HEALTH_CHECK_INTERVAL_MS` (default 5000ms,
-        // clamped to >=10ms), read once when the heartbeat task starts.
-        let mut interval = tokio::time::interval(crate::bucket::replication::replication_timing::health_check_interval());
-        loop {
-            interval.tick().await;
-            self.heartbeat_once().await;
+    /// Faster probe interval while any replication target is offline so target
+    /// recovery triggers MRF replay and scanner wake within <=2s.
+    const OFFLINE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+
+    fn next_heartbeat_delay(base_interval: Duration, any_target_offline: bool) -> Duration {
+        if any_target_offline {
+            base_interval.min(Self::OFFLINE_HEARTBEAT_INTERVAL)
+        } else {
+            base_interval
         }
     }
 
-    async fn heartbeat_once(&self) {
+    pub async fn heartbeat(&self) {
+        // Probe interval: `RUSTFS_REPL_HEALTH_CHECK_INTERVAL_MS` (default 5000ms,
+        // clamped to >=10ms), read once when the heartbeat task starts. When any
+        // target is currently offline, cap the sleep at 2s for faster recovery detection.
+        let base_interval = crate::bucket::replication::replication_timing::health_check_interval();
+        loop {
+            let any_target_offline = self.heartbeat_once().await;
+            tokio::time::sleep(Self::next_heartbeat_delay(base_interval, any_target_offline)).await;
+        }
+    }
+
+    async fn heartbeat_once(&self) -> bool {
         let targets = {
             let remotes = self.arn_remotes_map.read().await;
             remotes
@@ -674,6 +703,8 @@ impl BucketTargetSys {
         }));
         let mut checks = checks.buffer_unordered(MAX_CONCURRENT_TARGET_HEALTH_CHECKS);
         let mut endpoint_checks = HashMap::<String, (String, bool, Duration)>::new();
+        let mut any_target_recovered = false;
+        let mut any_target_offline = false;
 
         while let Some((target, online, duration)) = checks.next().await {
             let url = target.to_url();
@@ -691,7 +722,14 @@ impl BucketTargetSys {
                     .or_default()
                     .entry(target.arn.clone())
                     .or_insert_with(|| target_health(&target));
+                let was_online = health.online;
                 update_endpoint_health(health, online, duration, OffsetDateTime::now_utc());
+                if !was_online && online {
+                    any_target_recovered = true;
+                }
+                if !online {
+                    any_target_offline = true;
+                }
             }
 
             let endpoint = endpoint_health_key(&url);
@@ -704,16 +742,27 @@ impl BucketTargetSys {
                 .or_insert_with(|| (url.scheme().to_string(), online, duration));
         }
 
-        let mut health_map = self.h_mutex.write().await;
-        for (endpoint, (scheme, online, duration)) in endpoint_checks {
-            let health = health_map.entry(endpoint.clone()).or_insert_with(|| EpHealth {
-                endpoint,
-                scheme,
-                online: true,
-                ..Default::default()
-            });
-            update_endpoint_health(health, online, duration, OffsetDateTime::now_utc());
+        {
+            let mut health_map = self.h_mutex.write().await;
+            for (endpoint, (scheme, online, duration)) in endpoint_checks {
+                let health = health_map.entry(endpoint.clone()).or_insert_with(|| EpHealth {
+                    endpoint,
+                    scheme,
+                    online: true,
+                    ..Default::default()
+                });
+                update_endpoint_health(health, online, duration, OffsetDateTime::now_utc());
+            }
         }
+
+        if any_target_recovered {
+            if let Some(pool) = runtime_sources::replication_pool() {
+                pool.notify_mrf_replay();
+            }
+            runtime_sources::notify_scanner_recovery_wake();
+        }
+
+        any_target_offline
     }
 
     async fn check_endpoint_health(target: &TargetClient) -> bool {
@@ -5659,5 +5708,100 @@ mod tests {
         let err = BucketTargetSys::upsert_target_entry(&mut targets, &duplicate_bucket_target, false)
             .expect_err("duplicate endpoint + target_bucket should be rejected");
         assert!(matches!(err, BucketTargetError::BucketRemoteAlreadyExists { .. }));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(scanner_recovery_wake_hook)]
+    async fn heartbeat_wakes_scanner_recovery_only_on_offline_to_online_transition() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RestoreWakeHook(Option<runtime_sources::ScannerRecoveryWakeHook>);
+        impl Drop for RestoreWakeHook {
+            fn drop(&mut self) {
+                runtime_sources::register_scanner_recovery_wake_hook(self.0.take());
+            }
+        }
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let _restore = RestoreWakeHook(runtime_sources::register_scanner_recovery_wake_hook(Some(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+        }))));
+
+        let sys = BucketTargetSys::default();
+        let (port, stop, server) = spawn_http_status_server(200);
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let client = s3_client_for_endpoint_test(endpoint.clone(), None);
+        let target = target_client_for_test("arn:recovery-wake", endpoint, client);
+        sys.register_test_client(&target).await;
+
+        // Online -> online must not trigger a spurious recovery wake.
+        sys.heartbeat_once().await;
+        assert!(!sys.is_target_offline(&target).await);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        // Transition offline -> online must wake scanner recovery immediately.
+        sys.mark_target_offline(&target).await;
+        assert!(sys.is_target_offline(&target).await);
+        sys.heartbeat_once().await;
+        assert!(!sys.is_target_offline(&target).await);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        // Subsequent healthy heartbeats stay online -> online without extra wakes.
+        sys.heartbeat_once().await;
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        stop.send(()).expect("test HTTP server should be running");
+        let _ = server.join().expect("test HTTP server should stop");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_shortens_interval_while_any_target_is_offline() {
+        assert_eq!(
+            BucketTargetSys::next_heartbeat_delay(Duration::from_secs(5), false),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            BucketTargetSys::next_heartbeat_delay(Duration::from_secs(5), true),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            BucketTargetSys::next_heartbeat_delay(Duration::from_millis(250), true),
+            Duration::from_millis(250)
+        );
+
+        let sys = BucketTargetSys::default();
+        let (ok_port, ok_stop, ok_server) = spawn_http_status_server(200);
+        let ok_endpoint = format!("http://127.0.0.1:{ok_port}");
+        let ok_client = s3_client_for_endpoint_test(ok_endpoint.clone(), None);
+        let ok_target = target_client_for_test("arn:online-target", ok_endpoint, ok_client);
+        sys.register_test_client(&ok_target).await;
+
+        assert!(
+            !sys.heartbeat_once().await,
+            "all-online targets should keep the normal heartbeat interval"
+        );
+
+        let (down_port, down_stop, down_server) = spawn_http_status_server(503);
+        let down_endpoint = format!("http://127.0.0.1:{down_port}");
+        let down_client = S3Client::from_conf(
+            s3_client_for_endpoint_test(down_endpoint.clone(), None)
+                .config()
+                .to_builder()
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .build(),
+        );
+        let down_target = target_client_for_test("arn:offline-target", down_endpoint, down_client);
+        sys.register_test_client(&down_target).await;
+
+        assert!(
+            sys.heartbeat_once().await,
+            "any offline target should switch heartbeat polling to the faster 2s cadence"
+        );
+
+        ok_stop.send(()).expect("online test HTTP server should be running");
+        down_stop.send(()).expect("offline test HTTP server should be running");
+        let _ = ok_server.join().expect("online test HTTP server should stop");
+        let _ = down_server.join().expect("offline test HTTP server should stop");
     }
 }

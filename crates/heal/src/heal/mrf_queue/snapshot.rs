@@ -30,7 +30,7 @@
 
 #[cfg(test)]
 use super::decode_journal;
-use super::{MRF_JOURNAL_PATH, MRF_SCOPED_JOURNAL_PATH, distinct_journal_disks, journal_disk_io, journal_is_complete};
+use super::{MRF_JOURNAL_PATH, MRF_SCOPED_JOURNAL_PATH, distinct_journal_disks, journal_disk_io_bounded, journal_is_complete};
 use crate::heal::RUSTFS_META_BUCKET;
 use crate::heal::storage_api::owner::{
     EcstoreConditionalFileUpdate, EcstoreDiskAPI, EcstoreDiskBytes, EcstoreDiskError, EcstoreDiskStore,
@@ -277,22 +277,29 @@ async fn read_committed_with_stats(
     limit: usize,
     mut stats: Option<&mut SnapshotReadStats>,
 ) -> Result<Option<CommittedSnapshot>, SnapshotError> {
+    let disks = distinct_journal_disks(disks.iter());
     let mut selected = None;
     let mut damaged = None;
     let mut identities = HashMap::new();
-    // Overlap the small manifest reads across disks, retaining disk/slot order for
-    // deterministic selection. A payload is loaded only when its manifest
-    // has no already verified identical replica.
-    let manifests = journal_disk_io((0..disks.len()).map(|index| async move {
-        let disk = &disks[index];
-        let [first, second] = MANIFEST_PATHS;
-        [
-            read_bounded(disk, first, MANIFEST_LEN).await,
-            read_bounded(disk, second, MANIFEST_LEN).await,
-        ]
-    }))
+    // Overlap the small manifest reads across disks with bounded straggler
+    // grace, retaining disk/slot order for deterministic selection. A payload
+    // is loaded only when its manifest has no already verified identical replica.
+    let manifests = journal_disk_io_bounded(
+        &disks,
+        |disk| async move {
+            let [first, second] = MANIFEST_PATHS;
+            let slot_manifests = [
+                read_bounded(&disk, first, MANIFEST_LEN).await,
+                read_bounded(&disk, second, MANIFEST_LEN).await,
+            ];
+            (disk, slot_manifests)
+        },
+        |(_, slot_manifests)| {
+            slot_manifests.iter().any(|res| matches!(res, Ok(Some(_)))) || slot_manifests.iter().all(Result::is_ok)
+        },
+    )
     .await;
-    for (disk, manifests) in disks.iter().zip(manifests) {
+    for (disk, manifests) in manifests {
         for (slot, manifest) in manifests.into_iter().enumerate() {
             let candidate = async {
                 let Some(manifest) = manifest? else {
@@ -308,7 +315,7 @@ async fn read_committed_with_stats(
                 if identities.get(&header.sequence) == Some(&header) {
                     return Ok(None);
                 }
-                let payload = read_bounded_with_stats(disk, PAYLOAD_PATHS[slot], header.payload_len, stats.as_deref_mut())
+                let payload = read_bounded_with_stats(&disk, PAYLOAD_PATHS[slot], header.payload_len, stats.as_deref_mut())
                     .await?
                     .ok_or(SnapshotError::Corrupt)?;
                 CommittedSnapshot::from_manifest(slot, header, payload).map(Some)
@@ -495,38 +502,42 @@ where
     let payload = &payload;
     let companion = &companion;
     let commit_allowed = &commit_allowed;
-    let results = journal_disk_io(disks.into_iter().map(|disk| async move {
-        let mut payload_written = false;
-        let manifest_written: Result<bool, SnapshotError> = async {
-            let expected_manifest = read_bounded(&disk, MANIFEST_PATHS[slot], MANIFEST_LEN).await?;
-            validate_reusable_manifest_slot(expected_manifest.as_deref(), sequence, limit)?;
-            match cas_replace(&disk, PAYLOAD_PATHS[slot], payload.clone(), limit).await? {
-                EcstoreConditionalFileUpdate::Updated => payload_written = true,
-                EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch => return Ok(false),
-            }
-            if let Some((companion_paths, companion_bytes, companion_limit)) = companion {
-                match cas_replace(&disk, companion_paths[slot], companion_bytes.clone(), *companion_limit).await? {
-                    EcstoreConditionalFileUpdate::Updated => {}
+    let results = journal_disk_io_bounded(
+        &disks,
+        |disk| async move {
+            let mut payload_written = false;
+            let manifest_written: Result<bool, SnapshotError> = async {
+                let expected_manifest = read_bounded(&disk, MANIFEST_PATHS[slot], MANIFEST_LEN).await?;
+                validate_reusable_manifest_slot(expected_manifest.as_deref(), sequence, limit)?;
+                match cas_replace(&disk, PAYLOAD_PATHS[slot], payload.clone(), limit).await? {
+                    EcstoreConditionalFileUpdate::Updated => payload_written = true,
                     EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch => return Ok(false),
                 }
+                if let Some((companion_paths, companion_bytes, companion_limit)) = companion {
+                    match cas_replace(&disk, companion_paths[slot], companion_bytes.clone(), *companion_limit).await? {
+                        EcstoreConditionalFileUpdate::Updated => {}
+                        EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch => return Ok(false),
+                    }
+                }
+                if !commit_allowed(SnapshotPublicationStage::Manifest).await {
+                    return Err(SnapshotError::WriterCapabilityUnavailable);
+                }
+                Ok(matches!(
+                    cas_replace_expected(
+                        &disk,
+                        MANIFEST_PATHS[slot],
+                        expected_manifest.map(EcstoreDiskBytes::from),
+                        manifest.clone(),
+                    )
+                    .await?,
+                    EcstoreConditionalFileUpdate::Updated
+                ))
             }
-            if !commit_allowed(SnapshotPublicationStage::Manifest).await {
-                return Err(SnapshotError::WriterCapabilityUnavailable);
-            }
-            Ok(matches!(
-                cas_replace_expected(
-                    &disk,
-                    MANIFEST_PATHS[slot],
-                    expected_manifest.map(EcstoreDiskBytes::from),
-                    manifest.clone(),
-                )
-                .await?,
-                EcstoreConditionalFileUpdate::Updated
-            ))
-        }
-        .await;
-        (payload_written, manifest_written)
-    }))
+            .await;
+            (payload_written, manifest_written)
+        },
+        |(_, manifest_written)| matches!(manifest_written, Ok(true)),
+    )
     .await;
     let mut payload_replicas = 0usize;
     let mut manifest_replicas = 0usize;
@@ -566,59 +577,81 @@ pub async fn read_committed_companion(
     checkpoint_limit: usize,
     companion_limit: usize,
 ) -> Result<Option<Vec<u8>>, SnapshotError> {
+    let disks = distinct_journal_disks(disks.iter());
+    let per_disk = journal_disk_io_bounded(
+        &disks,
+        |disk| async move {
+            let mut disk_error = None;
+            let mut checkpoint_slot = None;
+            for (slot, (manifest_path, payload_path)) in MANIFEST_PATHS.into_iter().zip(PAYLOAD_PATHS).enumerate() {
+                let manifest_bytes = match read_bounded(&disk, manifest_path, MANIFEST_LEN).await {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => continue,
+                    Err(error @ SnapshotError::Unsupported) => return Err(error),
+                    Err(error) => {
+                        if disk_error.is_none() {
+                            disk_error = Some(error);
+                        }
+                        continue;
+                    }
+                };
+                let manifest = match Manifest::decode(&manifest_bytes, checkpoint_limit) {
+                    Ok(manifest) if manifest.owner == owner && manifest.sequence == sequence => manifest,
+                    Ok(_) | Err(SnapshotError::Corrupt) | Err(SnapshotError::TooLarge) => continue,
+                    Err(error) => return Err(error),
+                };
+                let payload = match read_bounded(&disk, payload_path, manifest.payload_len).await {
+                    Ok(Some(payload)) => payload,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        if disk_error.is_none() {
+                            disk_error = Some(error);
+                        }
+                        continue;
+                    }
+                };
+                if manifest.validate_payload(&payload).is_ok() {
+                    checkpoint_slot = Some(slot);
+                    break;
+                }
+            }
+            let Some(checkpoint_slot) = checkpoint_slot else {
+                return match disk_error {
+                    Some(error) => Err(error),
+                    None => Ok(None),
+                };
+            };
+            match read_bounded(&disk, companion_paths[checkpoint_slot], companion_limit).await {
+                Ok(Some(companion)) => Ok(Some(companion)),
+                Ok(None) => match disk_error {
+                    Some(error) => Err(error),
+                    None => Ok(None),
+                },
+                Err(error) => Err(disk_error.unwrap_or(error)),
+            }
+        },
+        Result::is_ok,
+    )
+    .await;
+
     let mut selected: Option<Vec<u8>> = None;
     let mut first_error = None;
-    for disk in disks {
-        let mut checkpoint_slot = None;
-        for (slot, (manifest_path, payload_path)) in MANIFEST_PATHS.into_iter().zip(PAYLOAD_PATHS).enumerate() {
-            let manifest_bytes = match read_bounded(disk, manifest_path, MANIFEST_LEN).await {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => continue,
-                Err(error @ SnapshotError::Unsupported) => return Err(error),
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
+    for outcome in per_disk {
+        match outcome {
+            Ok(Some(companion)) => {
+                if selected.as_ref().is_some_and(|existing| existing != &companion) {
+                    return Err(SnapshotError::Conflict);
                 }
-            };
-            let manifest = match Manifest::decode(&manifest_bytes, checkpoint_limit) {
-                Ok(manifest) if manifest.owner == owner && manifest.sequence == sequence => manifest,
-                Ok(_) | Err(SnapshotError::Corrupt) | Err(SnapshotError::TooLarge) => continue,
-                Err(error) => return Err(error),
-            };
-            let payload = match read_bounded(disk, payload_path, manifest.payload_len).await {
-                Ok(Some(payload)) => payload,
-                Ok(None) => continue,
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-            };
-            if manifest.validate_payload(&payload).is_ok() {
-                checkpoint_slot = Some(slot);
-                break;
+                selected = Some(companion);
             }
-        }
-        let Some(checkpoint_slot) = checkpoint_slot else {
-            continue;
-        };
-        let companion = match read_bounded(disk, companion_paths[checkpoint_slot], companion_limit).await {
-            Ok(Some(companion)) => companion,
-            Ok(None) => continue,
+            Ok(None) => {}
+            Err(error @ SnapshotError::Unsupported) => return Err(error),
             Err(error) => {
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
-                continue;
             }
-        };
-        if selected.as_ref().is_some_and(|existing| existing != &companion) {
-            return Err(SnapshotError::Conflict);
         }
-        selected = Some(companion);
     }
     if selected.is_some() {
         Ok(selected)
@@ -776,93 +809,104 @@ async fn delete_committed_snapshots_through_on(
     if disks.is_empty() {
         return Err(SnapshotError::NoWritableReplica);
     }
-    let mut first_error = None;
-    for disk in disks {
-        for (manifest_path, payload_path) in MANIFEST_PATHS.into_iter().zip(PAYLOAD_PATHS) {
-            let manifest_bytes = match read_bounded(disk, manifest_path, MANIFEST_LEN).await {
-                Ok(Some(existing)) => existing,
-                Ok(None) => continue,
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
+    let disks = distinct_journal_disks(disks.iter());
+    let per_disk = journal_disk_io_bounded(
+        &disks,
+        |disk| async move {
+            let mut disk_error = None;
+            for (manifest_path, payload_path) in MANIFEST_PATHS.into_iter().zip(PAYLOAD_PATHS) {
+                let manifest_bytes = match read_bounded(&disk, manifest_path, MANIFEST_LEN).await {
+                    Ok(Some(existing)) => existing,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        if disk_error.is_none() {
+                            disk_error = Some(error);
+                        }
+                        continue;
+                    }
+                };
+                let manifest = match Manifest::decode(&manifest_bytes, max_bytes) {
+                    Ok(manifest) => manifest,
+                    Err(error) => {
+                        if disk_error.is_none() {
+                            disk_error = Some(error);
+                        }
+                        continue;
+                    }
+                };
+                if manifest.owner != owner || manifest.sequence > committed_through {
+                    continue;
+                }
+                let payload_bytes = match read_bounded(&disk, payload_path, manifest.payload_len).await {
+                    Ok(Some(payload)) => payload,
+                    Ok(None) => {
+                        if disk_error.is_none() {
+                            disk_error = Some(SnapshotError::Corrupt);
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        if disk_error.is_none() {
+                            disk_error = Some(error);
+                        }
+                        continue;
+                    }
+                };
+                if let Err(error) = manifest.validate_payload(&payload_bytes) {
+                    if disk_error.is_none() {
+                        disk_error = Some(error);
                     }
                     continue;
                 }
-            };
-            let manifest = match Manifest::decode(&manifest_bytes, max_bytes) {
-                Ok(manifest) => manifest,
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-            };
-            if manifest.owner != owner || manifest.sequence > committed_through {
-                continue;
-            }
-            let payload_bytes = match read_bounded(disk, payload_path, manifest.payload_len).await {
-                Ok(Some(payload)) => payload,
-                Ok(None) => {
-                    if first_error.is_none() {
-                        first_error = Some(SnapshotError::Corrupt);
-                    }
-                    continue;
-                }
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-            };
-            if let Err(error) = manifest.validate_payload(&payload_bytes) {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-                continue;
-            }
-            match EcstoreDiskAPI::compare_and_update_file(
-                disk.as_ref(),
-                RUSTFS_META_BUCKET,
-                manifest_path,
-                Some(EcstoreDiskBytes::from(manifest_bytes)),
-                None,
-            )
-            .await
-            {
-                Ok(EcstoreConditionalFileUpdate::Updated) => {
-                    match EcstoreDiskAPI::compare_and_update_file(
-                        disk.as_ref(),
-                        RUSTFS_META_BUCKET,
-                        payload_path,
-                        Some(EcstoreDiskBytes::from(payload_bytes)),
-                        None,
-                    )
-                    .await
-                    {
-                        Ok(
-                            EcstoreConditionalFileUpdate::Updated
-                            | EcstoreConditionalFileUpdate::Missing
-                            | EcstoreConditionalFileUpdate::Mismatch,
-                        ) => {}
-                        Err(error) => {
-                            if first_error.is_none() {
-                                first_error = Some(SnapshotError::Disk(error));
+                match EcstoreDiskAPI::compare_and_update_file(
+                    disk.as_ref(),
+                    RUSTFS_META_BUCKET,
+                    manifest_path,
+                    Some(EcstoreDiskBytes::from(manifest_bytes)),
+                    None,
+                )
+                .await
+                {
+                    Ok(EcstoreConditionalFileUpdate::Updated) => {
+                        match EcstoreDiskAPI::compare_and_update_file(
+                            disk.as_ref(),
+                            RUSTFS_META_BUCKET,
+                            payload_path,
+                            Some(EcstoreDiskBytes::from(payload_bytes)),
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(
+                                EcstoreConditionalFileUpdate::Updated
+                                | EcstoreConditionalFileUpdate::Missing
+                                | EcstoreConditionalFileUpdate::Mismatch,
+                            ) => {}
+                            Err(error) => {
+                                if disk_error.is_none() {
+                                    disk_error = Some(SnapshotError::Disk(error));
+                                }
                             }
                         }
                     }
-                }
-                Ok(EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch) => {}
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(SnapshotError::Disk(error));
+                    Ok(EcstoreConditionalFileUpdate::Missing | EcstoreConditionalFileUpdate::Mismatch) => {}
+                    Err(error) => {
+                        if disk_error.is_none() {
+                            disk_error = Some(SnapshotError::Disk(error));
+                        }
                     }
                 }
             }
-        }
+            disk_error
+        },
+        Option::is_none,
+    )
+    .await;
+    if let Some(error) = per_disk.into_iter().flatten().next() {
+        Err(error)
+    } else {
+        Ok(true)
     }
-    if let Some(error) = first_error { Err(error) } else { Ok(true) }
 }
 
 async fn read_recovery_snapshot(disks: &[EcstoreDiskStore], limit: usize) -> Result<Option<RecoverySnapshot>, SnapshotError> {

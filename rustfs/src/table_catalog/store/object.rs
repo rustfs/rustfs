@@ -5942,236 +5942,242 @@ where
         let destination_namespace = parse_namespace_for_store(destination_namespace)?;
         let destination_table = parse_table_for_store(destination_table)?;
         let publication = TableCommitLockPublication::new(&self.backend, &self.paths);
-        let _migration_guard = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
-        publication.begin_table_bucket(table_bucket).await?;
-        if !publication.holds_table_bucket(table_bucket) {
-            return Err(TableCatalogStoreError::Internal(
-                "table rename requires a table-bucket publication fence".to_string(),
-            ));
-        }
-        let _publication_completion = TableCommitPublicationCompletion::new(&publication);
-        let interrupted_request = if let Some((bucket, _)) = self
-            .read_entry::<TableBucketEntry>(self.catalog_bucket(), &self.paths.table_bucket_entry_path(table_bucket))
-            .await?
-            && let Some(rename_id) = bucket.active_rename_id.as_deref()
-        {
-            self.read_entry::<TableRenameIntent>(
-                self.catalog_bucket(),
-                &self.paths.table_rename_intent_path(table_bucket, rename_id),
-            )
-            .await?
-            .map(|(intent, _)| {
-                intent.source.namespace == source_namespace.public_name()
-                    && intent.source.table == source_table.as_str()
-                    && intent.destination.namespace == destination_namespace.public_name()
-                    && intent.destination.table == destination_table.as_str()
-            })
-            .unwrap_or(false)
-        } else {
-            false
-        };
-        let mutation_fence = publication.object_mutation_fence().unwrap_or_default();
-        self.recover_active_table_rename(table_bucket, &publication).await?;
-        if interrupted_request {
-            return Ok(());
-        }
-
-        {
-            let bucket_object = self.paths.table_bucket_entry_path(table_bucket);
-            let _bucket_guard = self.backend.acquire_write_lock(self.catalog_bucket(), &bucket_object).await?;
-            let Some((mut bucket_entry, bucket_etag)) = self.read_table_bucket_with_etag_unlocked(table_bucket).await? else {
-                return Err(TableCatalogStoreError::NotFound(format!("table bucket {table_bucket}")));
-            };
-            if bucket_entry.state != TableCatalogEntryState::Active {
-                return Err(TableCatalogStoreError::NotFound(format!("table bucket {table_bucket}")));
-            }
-            if bucket_entry.active_rename_id.is_some() {
-                return Err(TableCatalogStoreError::Unavailable(format!(
-                    "table bucket {table_bucket} has an active table rename"
-                )));
-            }
-            if self
-                .backend
-                .object_exists(self.catalog_bucket(), &maintenance_rename_intent_path(table_bucket))
-                .await?
-            {
-                return Err(maintenance_rename_recovery_error(TableCatalogStoreError::Unavailable(
-                    "maintenance rename intent has no owning bucket fence".to_string(),
-                )));
-            }
-
-            let rename_id = Uuid::new_v4().to_string();
-            let intent_object = self.paths.table_rename_intent_path(table_bucket, &rename_id);
-            let _intent_guard = self.backend.acquire_write_lock(self.catalog_bucket(), &intent_object).await?;
-            let source_object = self.paths.table_entry_path(table_bucket, &source_namespace, &source_table);
-            let destination_object = self
-                .paths
-                .table_entry_path(table_bucket, &destination_namespace, &destination_table);
-            let _catalog_guards = self
-                .acquire_catalog_write_locks(vec![
-                    self.paths.namespace_entry_path(table_bucket, &source_namespace),
-                    self.paths.namespace_entry_path(table_bucket, &destination_namespace),
-                    source_object.clone(),
-                    destination_object.clone(),
-                    self.paths
-                        .view_entry_path(table_bucket, &destination_namespace, &destination_table),
-                ])
-                .await?;
-            self.require_active_namespace_unlocked(
-                table_bucket,
-                &source_namespace,
-                &self.paths.namespace_entry_path(table_bucket, &source_namespace),
-            )
-            .await
-            .map_err(|err| match err {
-                TableCatalogStoreError::NotFound(_) => TableCatalogStoreError::TableNotFound(format!(
-                    "{table_bucket}/{}/{}",
-                    source_namespace.public_name(),
-                    source_table.as_str()
-                )),
-                err => err,
-            })?;
-            self.require_active_namespace_unlocked(
-                table_bucket,
-                &destination_namespace,
-                &self.paths.namespace_entry_path(table_bucket, &destination_namespace),
-            )
-            .await
-            .map_err(|err| match err {
-                TableCatalogStoreError::NotFound(_) => {
-                    TableCatalogStoreError::NamespaceNotFound(format!("{table_bucket}/{}", destination_namespace.public_name()))
-                }
-                err => err,
-            })?;
-            let Some((source, source_etag)) = self
-                .read_table_with_etag_unlocked(table_bucket, &source_namespace, &source_table)
-                .await?
-            else {
-                return Err(TableCatalogStoreError::TableNotFound(format!(
-                    "{table_bucket}/{}/{}",
-                    source_namespace.public_name(),
-                    source_table.as_str()
-                )));
-            };
-            if source.state != TableCatalogEntryState::Active {
-                return Err(TableCatalogStoreError::TableNotFound(format!(
-                    "{table_bucket}/{}/{}",
-                    source_namespace.public_name(),
-                    source_table.as_str()
-                )));
-            }
-            if !is_valid_table_metadata_location_for_entry(&source, &source.metadata_location) {
-                return Err(TableCatalogStoreError::Invalid(
-                    "current metadata location must be inside the table metadata directory".to_string(),
+        let operation = Box::pin(async {
+            let _migration_guard = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
+            publication.begin_table_bucket(table_bucket).await?;
+            if !publication.holds_table_bucket(table_bucket) {
+                return Err(TableCatalogStoreError::Internal(
+                    "table rename requires a table-bucket publication fence".to_string(),
                 ));
             }
-            let destination_etag = match self
-                .read_table_with_etag_unlocked(table_bucket, &destination_namespace, &destination_table)
+            retain_publication_preparation_fence(&publication);
+            let _publication_completion = TableCommitPublicationCompletion::new(&publication);
+            let interrupted_request = if let Some((bucket, _)) = self
+                .read_entry::<TableBucketEntry>(self.catalog_bucket(), &self.paths.table_bucket_entry_path(table_bucket))
                 .await?
+                && let Some(rename_id) = bucket.active_rename_id.as_deref()
             {
-                None => None,
-                Some((current, etag)) if current.state == TableCatalogEntryState::Deleted => Some(etag),
-                Some(_) => {
+                self.read_entry::<TableRenameIntent>(
+                    self.catalog_bucket(),
+                    &self.paths.table_rename_intent_path(table_bucket, rename_id),
+                )
+                .await?
+                .map(|(intent, _)| {
+                    intent.source.namespace == source_namespace.public_name()
+                        && intent.source.table == source_table.as_str()
+                        && intent.destination.namespace == destination_namespace.public_name()
+                        && intent.destination.table == destination_table.as_str()
+                })
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            let mut mutation_fence = publication.object_mutation_fence().unwrap_or_default();
+            mutation_fence.extend_signals([_migration_guard.lock_lost_signal()]);
+            self.recover_active_table_rename(table_bucket, &publication).await?;
+            if interrupted_request {
+                return Ok(());
+            }
+
+            {
+                let bucket_object = self.paths.table_bucket_entry_path(table_bucket);
+                let _bucket_guard = self.backend.acquire_write_lock(self.catalog_bucket(), &bucket_object).await?;
+                let Some((mut bucket_entry, bucket_etag)) = self.read_table_bucket_with_etag_unlocked(table_bucket).await? else {
+                    return Err(TableCatalogStoreError::NotFound(format!("table bucket {table_bucket}")));
+                };
+                if bucket_entry.state != TableCatalogEntryState::Active {
+                    return Err(TableCatalogStoreError::NotFound(format!("table bucket {table_bucket}")));
+                }
+                if bucket_entry.active_rename_id.is_some() {
+                    return Err(TableCatalogStoreError::Unavailable(format!(
+                        "table bucket {table_bucket} has an active table rename"
+                    )));
+                }
+                if self
+                    .backend
+                    .object_exists(self.catalog_bucket(), &maintenance_rename_intent_path(table_bucket))
+                    .await?
+                {
+                    return Err(maintenance_rename_recovery_error(TableCatalogStoreError::Unavailable(
+                        "maintenance rename intent has no owning bucket fence".to_string(),
+                    )));
+                }
+
+                let rename_id = Uuid::new_v4().to_string();
+                let intent_object = self.paths.table_rename_intent_path(table_bucket, &rename_id);
+                let _intent_guard = self.backend.acquire_write_lock(self.catalog_bucket(), &intent_object).await?;
+                let source_object = self.paths.table_entry_path(table_bucket, &source_namespace, &source_table);
+                let destination_object = self
+                    .paths
+                    .table_entry_path(table_bucket, &destination_namespace, &destination_table);
+                let _catalog_guards = self
+                    .acquire_catalog_write_locks(vec![
+                        self.paths.namespace_entry_path(table_bucket, &source_namespace),
+                        self.paths.namespace_entry_path(table_bucket, &destination_namespace),
+                        source_object.clone(),
+                        destination_object.clone(),
+                        self.paths
+                            .view_entry_path(table_bucket, &destination_namespace, &destination_table),
+                    ])
+                    .await?;
+                self.require_active_namespace_unlocked(
+                    table_bucket,
+                    &source_namespace,
+                    &self.paths.namespace_entry_path(table_bucket, &source_namespace),
+                )
+                .await
+                .map_err(|err| match err {
+                    TableCatalogStoreError::NotFound(_) => TableCatalogStoreError::TableNotFound(format!(
+                        "{table_bucket}/{}/{}",
+                        source_namespace.public_name(),
+                        source_table.as_str()
+                    )),
+                    err => err,
+                })?;
+                self.require_active_namespace_unlocked(
+                    table_bucket,
+                    &destination_namespace,
+                    &self.paths.namespace_entry_path(table_bucket, &destination_namespace),
+                )
+                .await
+                .map_err(|err| match err {
+                    TableCatalogStoreError::NotFound(_) => TableCatalogStoreError::NamespaceNotFound(format!(
+                        "{table_bucket}/{}",
+                        destination_namespace.public_name()
+                    )),
+                    err => err,
+                })?;
+                let Some((source, source_etag)) = self
+                    .read_table_with_etag_unlocked(table_bucket, &source_namespace, &source_table)
+                    .await?
+                else {
+                    return Err(TableCatalogStoreError::TableNotFound(format!(
+                        "{table_bucket}/{}/{}",
+                        source_namespace.public_name(),
+                        source_table.as_str()
+                    )));
+                };
+                if source.state != TableCatalogEntryState::Active {
+                    return Err(TableCatalogStoreError::TableNotFound(format!(
+                        "{table_bucket}/{}/{}",
+                        source_namespace.public_name(),
+                        source_table.as_str()
+                    )));
+                }
+                if !is_valid_table_metadata_location_for_entry(&source, &source.metadata_location) {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "current metadata location must be inside the table metadata directory".to_string(),
+                    ));
+                }
+                let destination_etag = match self
+                    .read_table_with_etag_unlocked(table_bucket, &destination_namespace, &destination_table)
+                    .await?
+                {
+                    None => None,
+                    Some((current, etag)) if current.state == TableCatalogEntryState::Deleted => Some(etag),
+                    Some(_) => {
+                        return Err(TableCatalogStoreError::AlreadyExists(format!(
+                            "destination table already exists: {table_bucket}/{}/{}",
+                            destination_namespace.public_name(),
+                            destination_table.as_str()
+                        )));
+                    }
+                };
+                if self
+                    .read_entry_unlocked::<ViewEntry>(
+                        self.catalog_bucket(),
+                        &self
+                            .paths
+                            .view_entry_path(table_bucket, &destination_namespace, &destination_table),
+                    )
+                    .await?
+                    .is_some()
+                {
                     return Err(TableCatalogStoreError::AlreadyExists(format!(
                         "destination table already exists: {table_bucket}/{}/{}",
                         destination_namespace.public_name(),
                         destination_table.as_str()
                     )));
                 }
-            };
-            if self
-                .read_entry_unlocked::<ViewEntry>(
+
+                let now = next_table_catalog_update_time(bucket_entry.updated_at.as_deref());
+                let mut destination = source.clone();
+                destination.namespace = destination_namespace.public_name();
+                destination.table = destination_table.as_str().to_string();
+                destination.updated_at = Some(now.clone());
+                let source_index = table_warehouse_index_entry(&source)?;
+                let index_object = self
+                    .paths
+                    .warehouse_index_entry_path(table_bucket, &source_index.warehouse_object_prefix);
+                let _index_guard = self.backend.acquire_write_lock(self.catalog_bucket(), &index_object).await?;
+                let warehouse_index_etag = match self
+                    .read_entry_unlocked::<TableWarehouseIndexEntry>(self.catalog_bucket(), &index_object)
+                    .await?
+                {
+                    Some((current, Some(etag))) if current == source_index => etag,
+                    Some((current, None)) if current == source_index => {
+                        return Err(TableCatalogStoreError::Internal(format!(
+                            "catalog warehouse index entry has no etag: {index_object}"
+                        )));
+                    }
+                    Some(_) => {
+                        return Err(TableCatalogStoreError::Conflict(
+                            "table warehouse index does not match the rename source".to_string(),
+                        ));
+                    }
+                    None => {
+                        self.write_exact_entry_unlocked_with_fence(
+                            self.catalog_bucket(),
+                            &index_object,
+                            &source_index,
+                            TableCatalogPutPrecondition::IfAbsent,
+                            _index_guard.write_commit_guards(),
+                            Some(&mutation_fence),
+                        )
+                        .await?
+                    }
+                };
+                let intent = TableRenameIntent {
+                    version: TABLE_RENAME_INTENT_VERSION,
+                    rename_id: rename_id.clone(),
+                    table_bucket: table_bucket.to_string(),
+                    source,
+                    destination,
+                    source_etag,
+                    destination_etag,
+                    warehouse_index_etag,
+                    state: TableRenameIntentState::Prepared,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                };
+                validate_table_rename_intent_object(&self.paths, &intent_object, &intent)?;
+
+                // An orphan intent has no catalog effect; a published bucket fence without its intent cannot be recovered safely.
+                self.write_exact_entry_unlocked_with_fence(
                     self.catalog_bucket(),
-                    &self
-                        .paths
-                        .view_entry_path(table_bucket, &destination_namespace, &destination_table),
+                    &intent_object,
+                    &intent,
+                    TableCatalogPutPrecondition::IfAbsent,
+                    _intent_guard.write_commit_guards(),
+                    Some(&mutation_fence),
                 )
-                .await?
-                .is_some()
-            {
-                return Err(TableCatalogStoreError::AlreadyExists(format!(
-                    "destination table already exists: {table_bucket}/{}/{}",
-                    destination_namespace.public_name(),
-                    destination_table.as_str()
-                )));
+                .await?;
+                bucket_entry.active_rename_id = Some(rename_id);
+                bucket_entry.updated_at = Some(now);
+                self.write_exact_entry_unlocked_with_fence(
+                    self.catalog_bucket(),
+                    &bucket_object,
+                    &bucket_entry,
+                    TableCatalogPutPrecondition::IfMatch(bucket_etag),
+                    _bucket_guard.write_commit_guards(),
+                    Some(&mutation_fence),
+                )
+                .await?;
             }
 
-            let now = next_table_catalog_update_time(bucket_entry.updated_at.as_deref());
-            let mut destination = source.clone();
-            destination.namespace = destination_namespace.public_name();
-            destination.table = destination_table.as_str().to_string();
-            destination.updated_at = Some(now.clone());
-            let source_index = table_warehouse_index_entry(&source)?;
-            let index_object = self
-                .paths
-                .warehouse_index_entry_path(table_bucket, &source_index.warehouse_object_prefix);
-            let _index_guard = self.backend.acquire_write_lock(self.catalog_bucket(), &index_object).await?;
-            let warehouse_index_etag = match self
-                .read_entry_unlocked::<TableWarehouseIndexEntry>(self.catalog_bucket(), &index_object)
-                .await?
-            {
-                Some((current, Some(etag))) if current == source_index => etag,
-                Some((current, None)) if current == source_index => {
-                    return Err(TableCatalogStoreError::Internal(format!(
-                        "catalog warehouse index entry has no etag: {index_object}"
-                    )));
-                }
-                Some(_) => {
-                    return Err(TableCatalogStoreError::Conflict(
-                        "table warehouse index does not match the rename source".to_string(),
-                    ));
-                }
-                None => {
-                    self.write_exact_entry_unlocked_with_fence(
-                        self.catalog_bucket(),
-                        &index_object,
-                        &source_index,
-                        TableCatalogPutPrecondition::IfAbsent,
-                        _index_guard.write_commit_guards(),
-                        Some(&mutation_fence),
-                    )
-                    .await?
-                }
-            };
-            let intent = TableRenameIntent {
-                version: TABLE_RENAME_INTENT_VERSION,
-                rename_id: rename_id.clone(),
-                table_bucket: table_bucket.to_string(),
-                source,
-                destination,
-                source_etag,
-                destination_etag,
-                warehouse_index_etag,
-                state: TableRenameIntentState::Prepared,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            };
-            validate_table_rename_intent_object(&self.paths, &intent_object, &intent)?;
-
-            // An orphan intent has no catalog effect; a published bucket fence without its intent cannot be recovered safely.
-            self.write_exact_entry_unlocked_with_fence(
-                self.catalog_bucket(),
-                &intent_object,
-                &intent,
-                TableCatalogPutPrecondition::IfAbsent,
-                _intent_guard.write_commit_guards(),
-                Some(&mutation_fence),
-            )
-            .await?;
-            bucket_entry.active_rename_id = Some(rename_id);
-            bucket_entry.updated_at = Some(now);
-            self.write_exact_entry_unlocked_with_fence(
-                self.catalog_bucket(),
-                &bucket_object,
-                &bucket_entry,
-                TableCatalogPutPrecondition::IfMatch(bucket_etag),
-                _bucket_guard.write_commit_guards(),
-                Some(&mutation_fence),
-            )
-            .await?;
-        }
-
-        self.recover_active_table_rename(table_bucket, &publication).await
+            self.recover_active_table_rename(table_bucket, &publication).await
+        });
+        publication_preparation(&publication, operation).await
     }
 
     async fn resolve_table_data_plane_resource(

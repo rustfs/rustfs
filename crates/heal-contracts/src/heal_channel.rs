@@ -207,6 +207,7 @@ impl<'de> Deserialize<'de> for HealScanMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct HealOpts {
     pub recursive: bool,
     #[serde(rename = "dryRun")]

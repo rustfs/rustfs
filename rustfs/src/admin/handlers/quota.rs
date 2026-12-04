@@ -535,7 +535,14 @@ impl Operation for SetBucketQuotaHandler {
             None
         };
 
-        let quota = match request.reservation_protocol {
+        let effective_protocol = match request.reservation_protocol {
+            Some(protocol) => Some(protocol),
+            None if rustfs_utils::get_env_bool("RUSTFS_QUOTA_V2", false) => {
+                Some(crate::admin::storage_api::bucket::quota::QUOTA_RESERVATION_PROTOCOL_V2)
+            }
+            None => None,
+        };
+        let quota = match effective_protocol {
             None | Some(crate::admin::storage_api::bucket::quota::QUOTA_RESERVATION_PROTOCOL_V1) => {
                 BucketQuota::new(request.quota)
             }
@@ -667,10 +674,14 @@ impl Operation for GetBucketQuotaHandler {
             return Ok(AdminResponse::new(StatusCode::OK, Body::from(json)));
         }
 
-        let (quota, current_usage) = quota_checker
+        let (quota, mut current_usage) = quota_checker
             .get_quota_stats(&bucket)
             .await
             .map_err(|error| map_quota_query_error(error, &bucket, "get quota"))?;
+
+        if current_usage.is_none() {
+            current_usage = quota_checker.get_durable_accounted_usage(&bucket).await;
+        }
 
         let response = BucketQuotaResponse {
             bucket,
@@ -842,10 +853,14 @@ impl Operation for GetBucketQuotaStatsHandler {
 
         let quota_checker = QuotaChecker::new(metadata_sys_lock.clone());
 
-        let (quota, current_usage) = quota_checker
+        let (quota, mut current_usage) = quota_checker
             .get_quota_stats(&bucket)
             .await
             .map_err(|error| map_quota_query_error(error, &bucket, "get quota stats"))?;
+
+        if current_usage.is_none() {
+            current_usage = quota_checker.get_durable_accounted_usage(&bucket).await;
+        }
 
         let usage_percentage = match (quota.quota, current_usage) {
             (Some(limit), Some(current_usage)) if limit > 0 => Some((current_usage as f64 / limit as f64) * 100.0),

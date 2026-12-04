@@ -312,6 +312,10 @@ struct HealTaskStatus {
     heal_settings: HealStatusSettings,
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BackgroundHealStatus<'a> {
@@ -321,6 +325,12 @@ struct BackgroundHealStatus<'a> {
     heal_queue_length: u64,
     heal_active_tasks: u64,
     heal_operations: rustfs_heal::HealOperationsSnapshot,
+    #[serde(rename = "healed_items", skip_serializing_if = "is_zero_u64")]
+    healed_items: u64,
+    #[serde(rename = "read_repair_count", skip_serializing_if = "is_zero_u64")]
+    read_repair_count: u64,
+    #[serde(rename = "eexist_failures")]
+    eexist_failures: u64,
     cluster_status_complete: bool,
     coverage: &'a BackgroundHealCoverage,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1351,12 +1361,21 @@ fn encode_background_heal_status(
     cluster_status_complete: bool,
     coverage: &BackgroundHealCoverage,
 ) -> S3Result<Vec<u8>> {
+    let progress_healed = progress.as_ref().map_or(0, |p| p.objects_healed);
+    let healed_items = heal_operations.admission.accepted.max(progress_healed);
+    let read_repair_count = heal_operations
+        .queued_by_source
+        .read_repair
+        .saturating_add(heal_operations.active_by_source.read_repair);
     let status = BackgroundHealStatus {
         info,
         state,
         heal_queue_length: heal_operations.queue_length,
         heal_active_tasks: heal_operations.active_tasks,
         heal_operations,
+        healed_items,
+        read_repair_count,
+        eexist_failures: 0,
         cluster_status_complete,
         coverage,
         progress,

@@ -517,6 +517,12 @@ impl ECStore {
             if result.moved && !result.superseded && version.transition_status == rustfs_filemeta::TRANSITION_COMPLETE {
                 cleanup_transferred_tier_versions.push(data_movement::source_cleanup_version_identity(version));
             }
+            if !cfg!(any(test, feature = "test-util")) && result.moved && self.ctx.is_dist_erasure().await {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(Error::OperationCanceled),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                }
+            }
         }
 
         if should_cleanup_rebalance_source_entry(rebalanced, fivs.versions.len(), expired) {
@@ -676,6 +682,14 @@ impl ECStore {
         rebalance_id: Arc<str>,
     ) -> Result<RebalanceBucketOutcome> {
         ensure_valid_rebalance_pool_index(self.pools.len(), pool_index)?;
+        let objects_before_bucket = self
+            .rebalance_meta
+            .read()
+            .await
+            .as_ref()
+            .and_then(|meta| meta.pool_stats.get(pool_index))
+            .map(|stat| stat.num_objects)
+            .unwrap_or(0);
 
         // Placeholder for actual bucket rebalance logic
         debug!(
@@ -856,6 +870,23 @@ impl ECStore {
         resolve_rebalance_bucket_error(entry_error, worker_error)?;
         if let Some(last_error) = deferred_error {
             return Ok(RebalanceBucketOutcome::Deferred { last_error });
+        }
+
+        if !cfg!(any(test, feature = "test-util")) && self.ctx.is_dist_erasure().await {
+            let objects_after_bucket = self
+                .rebalance_meta
+                .read()
+                .await
+                .as_ref()
+                .and_then(|meta| meta.pool_stats.get(pool_index))
+                .map(|stat| stat.num_objects)
+                .unwrap_or(0);
+            if objects_after_bucket > objects_before_bucket {
+                tokio::select! {
+                    _ = rx.cancelled() => return Err(Error::OperationCanceled),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+            }
         }
 
         debug!(

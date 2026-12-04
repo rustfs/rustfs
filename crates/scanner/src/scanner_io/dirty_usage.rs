@@ -155,6 +155,22 @@ fn notify_dirty_usage_mutation(
         return;
     }
     SCANNER_PROCESS_MUTATED.store(true, Ordering::Release);
+    if crate::resolve_scanner_object_store_handle().is_some()
+        && producers.iter().any(|producer| {
+            matches!(
+                producer,
+                crate::segment_invalidation::SegmentInvalidationProducerIdentity::PutObject
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::DeleteObject
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::DeleteMarker
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::CompleteMultipartUpload
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::AbortMultipartUpload
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::ObjectMetadata
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::DirectoryObject
+            )
+        })
+    {
+        crate::workload_admission::record_foreground_activity_observed();
+    }
     let observer = DIRTY_USAGE_MUTATION_OBSERVER
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

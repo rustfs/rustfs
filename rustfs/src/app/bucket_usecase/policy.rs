@@ -130,17 +130,41 @@ impl DefaultBucketUsecase {
         .await
         .map_err(ApiError::from)?;
 
+        let get_object_allowed = PolicySys::try_is_allowed(&BucketPolicyArgs {
+            bucket,
+            action: Action::S3Action(S3Action::GetObjectAction),
+            is_owner: false,
+            account: "",
+            groups: &None,
+            conditions: &conditions,
+            object: "*",
+        })
+        .await
+        .map_err(ApiError::from)?;
+
         let policy_public = match metadata_sys::get_bucket_policy(bucket).await {
-            Ok((cfg, _)) => cfg.statements.iter().any(|statement| {
-                // Object grants can apply only to a prefix, even when the bucket cannot be listed.
-                matches!(statement.effect, Effect::Allow)
-                    && statement.principal.is_public()
-                    && statement.conditions.is_empty()
-                    && statement
-                        .actions
-                        .iter()
-                        .any(|action| matches!(action, Action::All | Action::S3Action(_)))
-            }),
+            Ok((cfg, _)) => {
+                let has_blanket_public_deny = cfg.statements.iter().any(|statement| {
+                    matches!(statement.effect, Effect::Deny)
+                        && statement.principal.is_match("*")
+                        && statement.conditions.is_empty()
+                        && statement.actions.is_match(&Action::All)
+                        && statement.not_actions.is_empty()
+                        && statement.not_resources.is_empty()
+                });
+                !has_blanket_public_deny
+                    && cfg.statements.iter().any(|statement| {
+                        // Object grants can apply only to a prefix, even when the bucket cannot be listed.
+                        matches!(statement.effect, Effect::Allow)
+                            && statement.principal.is_public()
+                            && statement.conditions.is_empty()
+                            && (!statement.not_actions.is_empty()
+                                || statement
+                                    .actions
+                                    .iter()
+                                    .any(|action| matches!(action, Action::All | Action::S3Action(_))))
+                    })
+            }
             Err(err) => {
                 if err == StorageError::ConfigNotFound {
                     false
@@ -152,7 +176,7 @@ impl DefaultBucketUsecase {
 
         Ok(gateway_dto::GetBucketPolicyStatusOutput {
             policy_status: Some(gateway_dto::PolicyStatus {
-                is_public: Some(read_allowed || write_allowed || policy_public),
+                is_public: Some(read_allowed || write_allowed || get_object_allowed || policy_public),
             }),
         })
     }

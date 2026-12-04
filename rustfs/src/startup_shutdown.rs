@@ -676,6 +676,7 @@ pub(crate) async fn run_startup_shutdown_sequence(
         "Shutdown signal received"
     );
     state_manager.update(ServiceState::Stopping);
+    rustfs_common::disarm_all_startup_readiness_holds();
 
     if let Some(handle) = &s3_shutdown_handle {
         handle.signal();
@@ -902,6 +903,19 @@ pub(crate) async fn run_startup_shutdown_sequence(
         },
     )
     .await;
+    let remaining_lock_releases = rustfs_lock::wait_for_pending_lock_releases(std::time::Duration::from_millis(2500)).await;
+    if remaining_lock_releases > 0 {
+        warn!(
+            target: "rustfs::main::handle_shutdown",
+            event = EVENT_BACKGROUND_SERVICE_SHUTDOWN,
+            component = LOG_COMPONENT_MAIN,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            service = "pending_lock_releases",
+            state = "drain_incomplete",
+            remaining = remaining_lock_releases,
+            "Timed out draining background distributed lock releases before shutdown"
+        );
+    }
     state_manager.update(ServiceState::Stopped);
     info!(
         target: "rustfs::main::handle_shutdown",

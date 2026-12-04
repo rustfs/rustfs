@@ -27,6 +27,9 @@ use super::super::{
 use crate::api::bucket::metadata_sys;
 use crate::disk::{DiskAPI, DiskStore, VolumeInfo};
 use futures::{Stream, StreamExt, stream::FuturesUnordered};
+use std::time::Duration;
+
+const MAKE_BUCKET_POST_QUORUM_GRACE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy)]
 pub(crate) enum BucketInfoQuorum {
@@ -66,6 +69,66 @@ async fn collect_bucket_presence(
     Err(reduce_read_quorum_errs(&errors, BUCKET_OP_IGNORED_ERRS, required)
         .unwrap_or(DiskError::ErasureReadQuorum)
         .into())
+}
+
+async fn collect_make_bucket_quorum<F>(
+    mut pending: FuturesUnordered<F>,
+    disk_count: usize,
+    post_quorum_grace: Duration,
+) -> Result<()>
+where
+    F: std::future::Future<Output = crate::disk::error::Result<()>> + Send + 'static,
+{
+    let write_quorum = (disk_count / 2) + 1;
+    let mut errs: Vec<Option<DiskError>> = Vec::with_capacity(disk_count);
+    let mut successes = 0usize;
+
+    while let Some(result) = pending.next().await {
+        match result {
+            Ok(()) => {
+                successes += 1;
+                errs.push(None);
+                // Because `write_quorum = (disk_count / 2) + 1` is a strict majority,
+                // once `successes >= write_quorum` no remaining disk outcome can overturn
+                // `reduce_write_quorum_errs`.
+                if successes >= write_quorum {
+                    break;
+                }
+            }
+            Err(err) => errs.push(Some(err)),
+        }
+    }
+
+    if successes >= write_quorum {
+        if !pending.is_empty() {
+            let grace = tokio::time::sleep(post_quorum_grace);
+            tokio::pin!(grace);
+            loop {
+                tokio::select! {
+                    biased;
+                    next = pending.next() => {
+                        if next.is_none() {
+                            break;
+                        }
+                    }
+                    () = &mut grace => {
+                        break;
+                    }
+                }
+            }
+
+            if !pending.is_empty() {
+                tokio::spawn(async move { while pending.next().await.is_some() {} });
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(err) = reduce_write_quorum_errs(&errs, BUCKET_OP_IGNORED_ERRS, write_quorum) {
+        return Err(err.into());
+    }
+
+    Ok(())
 }
 
 impl SetDisks {
@@ -303,35 +366,27 @@ impl BucketOperations for SetDisks {
     #[tracing::instrument(level = "trace", skip(self))]
     async fn make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
         let disks = self.disk_inventory().await;
-        let write_quorum = (disks.len() / 2) + 1;
+        let disk_count = disks.len();
         let force_create = opts.force_create;
 
-        let mut futures = Vec::with_capacity(disks.len());
-        for disk in disks {
-            let bucket = bucket.to_string();
-            futures.push(async move {
-                match disk {
-                    Some(disk) => match disk.make_volume(&bucket).await {
-                        Ok(()) => Ok(()),
-                        Err(err) if force_create && matches!(err, DiskError::VolumeExists) => Ok(()),
-                        Err(err) => Err(err),
-                    },
-                    None => Err(DiskError::DiskNotFound),
-                }
-            });
-        }
-
-        let results = join_all(futures).await;
-        let errs = results
+        let pending = disks
             .into_iter()
-            .map(|result| result.err())
-            .collect::<Vec<Option<DiskError>>>();
+            .map(|disk| {
+                let bucket = bucket.to_string();
+                async move {
+                    match disk {
+                        Some(disk) => match disk.make_volume(&bucket).await {
+                            Ok(()) => Ok(()),
+                            Err(err) if force_create && matches!(err, DiskError::VolumeExists) => Ok(()),
+                            Err(err) => Err(err),
+                        },
+                        None => Err(DiskError::DiskNotFound),
+                    }
+                }
+            })
+            .collect::<FuturesUnordered<_>>();
 
-        if let Some(err) = reduce_write_quorum_errs(&errs, BUCKET_OP_IGNORED_ERRS, write_quorum) {
-            return Err(err.into());
-        }
-
-        Ok(())
+        collect_make_bucket_quorum(pending, disk_count, MAKE_BUCKET_POST_QUORUM_GRACE).await
     }
 
     #[tracing::instrument(level = "trace", skip(self))]
@@ -442,5 +497,79 @@ mod tests {
             Err(DiskError::DiskNotFound),
         ]);
         assert!(matches!(collect_bucket_presence(unavailable, 4).await, Err(Error::ErasureReadQuorum)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn make_bucket_returns_after_post_quorum_grace_when_straggler_stalls() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let straggler_finished = Arc::new(AtomicBool::new(false));
+        let straggler_flag = Arc::clone(&straggler_finished);
+
+        let tasks: [Option<(tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>)>; 4] =
+            [None, None, None, Some((release_rx, done_tx))];
+        let pending = tasks
+            .into_iter()
+            .map(|gate| {
+                let flag = Arc::clone(&straggler_flag);
+                async move {
+                    if let Some((rx, tx)) = gate {
+                        let _ = rx.await;
+                        flag.store(true, Ordering::SeqCst);
+                        let _ = tx.send(());
+                    }
+                    Ok(())
+                }
+            })
+            .collect::<FuturesUnordered<_>>();
+
+        let start = tokio::time::Instant::now();
+        collect_make_bucket_quorum(pending, 4, MAKE_BUCKET_POST_QUORUM_GRACE)
+            .await
+            .expect("quorum of 3/4 drives must succeed after post-quorum grace");
+        assert!(
+            start.elapsed() >= MAKE_BUCKET_POST_QUORUM_GRACE,
+            "healthy stragglers should get the post-quorum grace window"
+        );
+        assert!(
+            !straggler_finished.load(Ordering::SeqCst),
+            "make_bucket must return without waiting indefinitely for the stalled fourth drive"
+        );
+
+        release_tx
+            .send(())
+            .expect("background drain task must still hold the straggler future");
+        done_rx
+            .await
+            .expect("background drain task must drive the straggler future to completion");
+        assert!(straggler_finished.load(Ordering::SeqCst));
+
+        let already_exists = [
+            Ok(()),
+            Err(DiskError::VolumeExists),
+            Err(DiskError::VolumeExists),
+            Err(DiskError::VolumeExists),
+        ]
+        .into_iter()
+        .map(|res| async move { res })
+        .collect::<FuturesUnordered<_>>();
+        assert!(matches!(
+            collect_make_bucket_quorum(already_exists, 4, MAKE_BUCKET_POST_QUORUM_GRACE).await,
+            Err(Error::VolumeExists)
+        ));
+
+        let no_quorum = [Ok(()), Ok(()), Err(DiskError::DiskNotFound), Err(DiskError::DiskNotFound)]
+            .into_iter()
+            .map(|res| async move { res })
+            .collect::<FuturesUnordered<_>>();
+        assert!(matches!(
+            collect_make_bucket_quorum(no_quorum, 4, MAKE_BUCKET_POST_QUORUM_GRACE).await,
+            Err(Error::ErasureWriteQuorum)
+        ));
     }
 }

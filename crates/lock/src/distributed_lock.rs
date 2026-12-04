@@ -27,8 +27,8 @@ use rustfs_io_metrics::{
     record_lock_refresh_quorum_lost, record_read_lock_held_acquire, record_read_lock_held_release,
     record_write_lock_held_acquire, record_write_lock_held_release,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
@@ -43,15 +43,14 @@ const LOG_SUBSYSTEM_NAMESPACE: &str = "namespace";
 const UNLOCK_RETRY_ATTEMPTS: usize = 3;
 const UNLOCK_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 /// Slow retry schedule for unlocks that survive the fast retry loop. Lock RPC
-/// timeouts under load are transient (issue #7363); giving up after three
-/// quick attempts left orphaned entries for the server lease to expire.
-const DEFERRED_UNLOCK_BACKOFF: [Duration; 5] = [
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-    Duration::from_secs(16),
-];
+/// timeouts under load or nemesis partitions/SIGSTOP are transient (issue #7363);
+/// cap each step at 1s so deferred unlocks drain promptly once connectivity heals.
+const DEFERRED_UNLOCK_BACKOFF: [Duration; 60] = {
+    let mut delays = [Duration::from_secs(1); 60];
+    delays[0] = Duration::from_millis(250);
+    delays[1] = Duration::from_millis(500);
+    delays
+};
 const LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const ENV_LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF_MS: &str = "RUSTFS_LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF_MS";
 const DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_INITIAL_BACKOFF_MS: u64 = 5;
@@ -69,9 +68,67 @@ const LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(DEFAUL
 // A retrying writer must keep its queue position through longer reader holds.
 const LOCK_PEER_WRITER_RETRY_TIMEOUT: Duration = LOCK_PEER_ACQUIRE_TIMEOUT.saturating_mul(2);
 const LOCK_ACQUIRE_SPARE_HEDGES: usize = 1;
+const CANONICAL_COORD_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(1500);
+const CANONICAL_COORD_ONLINE_PROBE_DELAY: Duration = Duration::from_millis(350);
+const CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(80);
+const CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT_MAX: Duration = Duration::from_millis(1000);
+const CANONICAL_FOLLOWER_DELIVERY_SLACK: Duration = Duration::from_millis(40);
+const CANONICAL_BATCH_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(250);
+const CANONICAL_BATCH_LARGE_KEY_THRESHOLD: usize = 128;
+const CANONICAL_BATCH_LARGE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(1);
+const HEARTBEAT_JITTER_MIN_INTERVAL: Duration = Duration::from_secs(1);
+const HEARTBEAT_JITTER_MIN_LEAD: Duration = Duration::from_millis(50);
 const REMOTE_LOCK_RPC_FAILED_PREFIX: &str = "remote lock rpc failed:";
 const REMOTE_LOCK_RPC_TIMED_OUT_PREFIX: &str = "remote lock rpc timed out:";
 const UNRECOVERABLE_QUORUM_FAILURE_PREFIX: &str = "unrecoverable quorum failure";
+
+static PENDING_CLEANUP_TASKS: AtomicUsize = AtomicUsize::new(0);
+static PENDING_CLEANUP_DRAINED: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+struct PendingCleanupGuard;
+
+impl PendingCleanupGuard {
+    fn new() -> Self {
+        PENDING_CLEANUP_TASKS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for PendingCleanupGuard {
+    fn drop(&mut self) {
+        if PENDING_CLEANUP_TASKS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            PENDING_CLEANUP_DRAINED.notify_waiters();
+        }
+    }
+}
+
+/// Wait up to `timeout` for all background distributed lock release/cleanup tasks spawned
+/// via [`DistributedLockGuard::drop`] / [`DistributedLock::spawn_cleanup`] to finish.
+///
+/// Returns the number of cleanup tasks still in flight when the call returns (`0` when drained).
+pub async fn wait_for_pending_lock_releases(timeout: Duration) -> usize {
+    if PENDING_CLEANUP_TASKS.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let now = Instant::now();
+    let deadline = now.checked_add(timeout).unwrap_or(now);
+    loop {
+        let notified = PENDING_CLEANUP_DRAINED.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let remaining = PENDING_CLEANUP_TASKS.load(Ordering::Acquire);
+        if remaining == 0 || Instant::now() >= deadline {
+            return remaining;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut notified => {}
+            _ = tokio::time::sleep_until(deadline) => {
+                return PENDING_CLEANUP_TASKS.load(Ordering::Acquire);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum LockAcquireFailureKind {
@@ -196,6 +253,35 @@ impl BatchLockPeerDiagnostics {
     }
 }
 
+fn fnv1a_64_coordinator_index(namespace: &str, resource: &ObjectKey, peer_count: usize) -> usize {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+
+    if peer_count <= 1 {
+        return 0;
+    }
+    let mut hash = FNV_OFFSET_BASIS;
+    for &byte in namespace
+        .as_bytes()
+        .iter()
+        .chain(std::iter::once(&b':'))
+        .chain(resource.bucket.as_bytes().iter())
+        .chain(std::iter::once(&b'/'))
+        .chain(resource.object.as_bytes().iter())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    if let Some(version) = resource.version.as_deref() {
+        hash ^= u64::from(b'@');
+        hash = hash.wrapping_mul(FNV_PRIME);
+        for &byte in version.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+    (hash as usize) % peer_count
+}
 fn is_remote_lock_rpc_failure(error: &str) -> bool {
     has_case_insensitive_prefix(error, REMOTE_LOCK_RPC_FAILED_PREFIX)
         || has_case_insensitive_prefix(error, REMOTE_LOCK_RPC_TIMED_OUT_PREFIX)
@@ -239,6 +325,67 @@ fn derive_refresh_interval(entries_len: usize, ttl: Duration, injected: Option<D
         return None;
     }
     Some(interval)
+}
+
+/// Compute the initial heartbeat tick with bounded downward jitter (`0..interval/4`)
+/// for intervals `>= 1s`, clamped safely to `>= now + 50ms` and strictly below
+/// `quorum_valid_until` so large batches do not fire all `Refresh` RPCs on the exact
+/// same millisecond. When `batch_slot` is `Some((slot, total))` with `total > 1`,
+/// jitter is stratified evenly across `total` disjoint sub-windows within
+/// `0..interval/4` (with `jitter_seed` decorrelating concurrent batches inside each
+/// slot) so every batch guard refreshes smoothly across `[interval * 3 / 4, interval]`
+/// without birthday-paradox clumping or missing `ttl / 3`. Short sub-second intervals
+/// and delayed acquisitions whose base tick is already within `50ms` of `now` keep
+/// their exact unjittered deadline.
+fn first_heartbeat_instant(
+    now: Instant,
+    quorum_valid_until: Option<Instant>,
+    ttl: Duration,
+    interval: Duration,
+    jitter_seed: u64,
+    batch_slot: Option<(usize, usize)>,
+) -> Instant {
+    // Acquisition can consume most of the original lease. Anchor the first tick
+    // to that lease instead of waiting another full interval after admission.
+    let base = quorum_valid_until
+        .and_then(|deadline| deadline.checked_sub(ttl.saturating_sub(interval)))
+        .unwrap_or(now)
+        .min(now.checked_add(interval).unwrap_or(now));
+
+    if interval < HEARTBEAT_JITTER_MIN_INTERVAL {
+        return base;
+    }
+
+    let Some(valid_until) = quorum_valid_until else {
+        return base;
+    };
+    let min_first_refresh = now.checked_add(HEARTBEAT_JITTER_MIN_LEAD).unwrap_or(now);
+    if base <= min_first_refresh || valid_until <= min_first_refresh {
+        return base;
+    }
+
+    let max_jitter = interval / 4;
+    let max_jitter_nanos = u64::try_from(max_jitter.as_nanos()).unwrap_or(u64::MAX);
+    if max_jitter_nanos == 0 {
+        return base;
+    }
+
+    let jitter_nanos = match batch_slot {
+        Some((slot, total)) if total > 1 => {
+            let bounded_slot = u128::from((slot % total) as u64);
+            let total_u128 = u128::from(total as u64);
+            let max_u128 = u128::from(max_jitter_nanos);
+            let slot_start = (max_u128 * bounded_slot) / total_u128;
+            let slot_end = (max_u128 * (bounded_slot + 1)) / total_u128;
+            let slot_width = slot_end.saturating_sub(slot_start).max(1);
+            let offset = u128::from(jitter_seed) % slot_width;
+            u64::try_from((slot_start + offset).min(max_u128.saturating_sub(1))).unwrap_or(0)
+        }
+        _ => jitter_seed % max_jitter_nanos,
+    };
+    let jitter = Duration::from_nanos(jitter_nanos);
+    let jittered = base.checked_sub(jitter).unwrap_or(min_first_refresh).max(min_first_refresh);
+    if jittered < valid_until { jittered } else { base }
 }
 
 fn classify_lock_failure(error: &str) -> LockAcquireFailureKind {
@@ -473,6 +620,7 @@ struct LockHeartbeatConfig {
     refresh_quorum: usize,
     owner: String,
     resource: ObjectKey,
+    batch_slot: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -480,6 +628,48 @@ struct LockRefreshStats {
     refreshed: usize,
     not_found: usize,
     refresh_errors: usize,
+}
+
+struct HeartbeatContext {
+    config: LockHeartbeatConfig,
+    lock_lost: Arc<LockLostSignal>,
+    release_claimed: Arc<Mutex<bool>>,
+    write_votes: Option<Arc<[WriteVote]>>,
+}
+
+impl HeartbeatContext {
+    fn signal_refresh_quorum_lost(&self, entries: &[HeldLockEntry], absent: &[bool], stats: LockRefreshStats) {
+        warn!(
+            resource = %self.config.resource,
+            owner = self.config.owner,
+            refreshed = stats.refreshed,
+            not_found = stats.not_found,
+            refresh_errors = stats.refresh_errors,
+            entries = entries.len(),
+            refresh_quorum = self.config.refresh_quorum,
+            "lock refresh lost quorum"
+        );
+        record_lock_refresh_quorum_lost();
+        let surviving: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !absent.get(*idx).copied().unwrap_or(false))
+            .map(|(_, entry)| entry.release_entry())
+            .collect();
+        {
+            let mut claimed = self.release_claimed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !*claimed {
+                *claimed = true;
+                DistributedLock::spawn_release_cleanup(surviving, "distributed_lock_heartbeat_quorum_lost");
+            }
+        }
+        if let Some(votes) = self.write_votes.as_deref() {
+            for vote in votes {
+                vote.lease.mark_lost();
+            }
+        }
+        self.lock_lost.mark_lost();
+    }
 }
 
 /// One confirmed writer grant, renewed only by the guard that acquired it.
@@ -507,6 +697,9 @@ pub struct DistributedLockGuard {
     lock_type: LockType,
     /// If true, Drop will not try to release (used if user manually released).
     disarmed: bool,
+    /// Shared claim ensuring either heartbeat quorum-loss cleanup or `release()` spawns
+    /// release cleanup once, keeping `Drop::release()` idempotent and avoiding redundant RPCs.
+    release_claimed: Arc<Mutex<bool>>,
     /// Background lease task for renewable leases.
     refresh_task: Option<JoinHandle<()>>,
     /// Lock-loss signal, shared with the heartbeat task.
@@ -571,11 +764,17 @@ impl DistributedLockGuard {
                 })
                 .collect()
         });
+        let release_claimed = Arc::new(Mutex::new(false));
         let refresh_task = heartbeat.interval.and_then(|_| {
             tokio::runtime::Handle::try_current().ok().map(|handle| {
                 let entries = entries.clone();
-                let lock_lost = lock_lost.clone();
-                handle.spawn(Self::run_heartbeat(entries, heartbeat, lock_lost, write_votes.clone()))
+                let ctx = HeartbeatContext {
+                    config: heartbeat,
+                    lock_lost: lock_lost.clone(),
+                    release_claimed: release_claimed.clone(),
+                    write_votes: write_votes.clone(),
+                };
+                handle.spawn(Self::run_heartbeat(entries, ctx))
             })
         });
         Self {
@@ -589,6 +788,7 @@ impl DistributedLockGuard {
             entries,
             lock_type,
             disarmed: false,
+            release_claimed,
             refresh_task,
             lock_lost,
             cache_fence_proof,
@@ -606,63 +806,42 @@ impl DistributedLockGuard {
         deadlines.get(deadlines.len() - refresh_quorum).copied()
     }
 
-    fn signal_refresh_quorum_lost(
-        lock_lost: &LockLostSignal,
-        config: &LockHeartbeatConfig,
-        entries: usize,
-        stats: LockRefreshStats,
-    ) {
-        warn!(
-            resource = %config.resource,
-            owner = config.owner,
-            refreshed = stats.refreshed,
-            not_found = stats.not_found,
-            refresh_errors = stats.refresh_errors,
-            entries,
-            refresh_quorum = config.refresh_quorum,
-            "lock refresh lost quorum"
-        );
-        record_lock_refresh_quorum_lost();
-        lock_lost.mark_lost();
-    }
-
     /// Refresh every tracked lease while a quorum is still known to be valid.
     ///
     /// A successful refresh extends only that entry's conservative local deadline. RPC errors
     /// retain the previous deadline, so transient jitter is tolerated but an unconfirmed lease
     /// can never remain valid beyond its backend TTL. Waiting for a slow refresh is also fenced
     /// by the current quorum deadline.
-    async fn run_heartbeat(
-        mut entries: Vec<HeldLockEntry>,
-        config: LockHeartbeatConfig,
-        lock_lost: Arc<LockLostSignal>,
-        write_votes: Option<Arc<[WriteVote]>>,
-    ) {
-        let Some(interval) = config.interval else {
+    async fn run_heartbeat(mut entries: Vec<HeldLockEntry>, ctx: HeartbeatContext) {
+        let Some(interval) = ctx.config.interval else {
             return;
         };
 
         let now = Instant::now();
-        // Acquisition can consume most of the original lease. Anchor the first tick
-        // to that lease instead of waiting another full interval after admission.
-        let first_refresh = Self::quorum_valid_until(&entries, config.refresh_quorum)
-            .and_then(|deadline| deadline.checked_sub(config.ttl.saturating_sub(interval)))
-            .unwrap_or(now)
-            .min(now.checked_add(interval).unwrap_or(now));
+        let jitter_seed: u64 = rand::rng().random();
+        let first_refresh = first_heartbeat_instant(
+            now,
+            Self::quorum_valid_until(&entries, ctx.config.refresh_quorum),
+            ctx.config.ttl,
+            interval,
+            jitter_seed,
+            ctx.config.batch_slot,
+        );
         let mut ticker = tokio::time::interval_at(first_refresh, interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut absent = vec![false; entries.len()];
 
         loop {
-            let Some(valid_until) = Self::quorum_valid_until(&entries, config.refresh_quorum) else {
-                Self::signal_refresh_quorum_lost(&lock_lost, &config, entries.len(), LockRefreshStats::default());
+            let Some(valid_until) = Self::quorum_valid_until(&entries, ctx.config.refresh_quorum) else {
+                ctx.signal_refresh_quorum_lost(&entries, &absent, LockRefreshStats::default());
                 return;
             };
-            lock_lost.set_valid_until(valid_until);
+            ctx.lock_lost.set_valid_until(valid_until);
 
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(valid_until) => {
-                    Self::signal_refresh_quorum_lost(&lock_lost, &config, entries.len(), LockRefreshStats::default());
+                    ctx.signal_refresh_quorum_lost(&entries, &absent, LockRefreshStats::default());
                     return;
                 }
                 _ = ticker.tick() => {}
@@ -671,6 +850,9 @@ impl DistributedLockGuard {
             let mut stats = LockRefreshStats::default();
             let mut pending = FuturesUnordered::new();
             for (idx, entry) in entries.iter().enumerate() {
+                if absent[idx] {
+                    continue;
+                }
                 let refresh_started = Instant::now();
                 let lock_id = entry.lock_id.clone();
                 let client = entry.client.clone();
@@ -678,16 +860,16 @@ impl DistributedLockGuard {
             }
 
             while !pending.is_empty() {
-                let Some(valid_until) = Self::quorum_valid_until(&entries, config.refresh_quorum) else {
-                    Self::signal_refresh_quorum_lost(&lock_lost, &config, entries.len(), stats);
+                let Some(valid_until) = Self::quorum_valid_until(&entries, ctx.config.refresh_quorum) else {
+                    ctx.signal_refresh_quorum_lost(&entries, &absent, stats);
                     return;
                 };
-                lock_lost.set_valid_until(valid_until);
+                ctx.lock_lost.set_valid_until(valid_until);
 
                 let next = tokio::select! {
                     biased;
                     _ = tokio::time::sleep_until(valid_until) => {
-                        Self::signal_refresh_quorum_lost(&lock_lost, &config, entries.len(), stats);
+                        ctx.signal_refresh_quorum_lost(&entries, &absent, stats);
                         return;
                     }
                     next = pending.next() => next
@@ -699,19 +881,30 @@ impl DistributedLockGuard {
                 match result {
                     Ok(true) => {
                         stats.refreshed += 1;
-                        entries[idx].valid_until = refresh_started.checked_add(config.ttl).unwrap_or(refresh_started);
-                        if let Some(vote) = write_votes.as_deref().and_then(|votes| votes.get(idx)) {
+                        entries[idx].valid_until = refresh_started.checked_add(ctx.config.ttl).unwrap_or(refresh_started);
+                        if let Some(vote) = ctx.write_votes.as_deref().and_then(|votes| votes.get(idx)) {
                             vote.lease.set_valid_until(entries[idx].valid_until);
                         }
                     }
                     Ok(false) => {
                         stats.not_found += 1;
+                        absent[idx] = true;
                         entries[idx].valid_until = Instant::now();
-                        if let Some(vote) = write_votes.as_deref().and_then(|votes| votes.get(idx)) {
+                        if let Some(vote) = ctx.write_votes.as_deref().and_then(|votes| votes.get(idx)) {
                             vote.lease.mark_lost();
                         }
                     }
                     Err(_) => stats.refresh_errors += 1,
+                }
+            }
+
+            match Self::quorum_valid_until(&entries, ctx.config.refresh_quorum) {
+                Some(valid_until) if valid_until > Instant::now() => {
+                    ctx.lock_lost.set_valid_until(valid_until);
+                }
+                _ => {
+                    ctx.signal_refresh_quorum_lost(&entries, &absent, stats);
+                    return;
                 }
             }
         }
@@ -784,6 +977,7 @@ impl DistributedLockGuard {
     pub fn disarm(&mut self) {
         // Stop renewing a lock the caller says it released elsewhere.
         self.stop_heartbeat();
+        *self.release_claimed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
         if !self.disarmed {
             self.invalidate_write_votes();
             record_lock_held_release(self.lock_type);
@@ -811,7 +1005,13 @@ impl DistributedLockGuard {
         }
 
         let entries = self.entries.iter().map(HeldLockEntry::release_entry).collect();
-        DistributedLock::spawn_release_cleanup(entries, "distributed_lock_guard_release");
+        {
+            let mut claimed = self.release_claimed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !*claimed {
+                *claimed = true;
+                DistributedLock::spawn_release_cleanup(entries, "distributed_lock_guard_release");
+            }
+        }
         self.invalidate_write_votes();
 
         // Disarm to prevent double-release on drop
@@ -840,6 +1040,10 @@ pub struct DistributedLock {
     namespace: Arc<str>,
     /// Quorum size for exclusive/write operations
     quorum: usize,
+    /// Serialize single-key exclusive acquisitions through a deterministic key coordinator
+    /// before follower fanout so multi-node hot-key writers queue in FIFO order instead of
+    /// split-voting across peers.
+    canonical_coordinator: bool,
     order_object_writes: bool,
 }
 
@@ -918,8 +1122,15 @@ impl DistributedLock {
             clients,
             namespace,
             quorum: q,
+            canonical_coordinator: false,
             order_object_writes: false,
         }
+    }
+
+    /// Enable or disable two-phase canonical-coordinator serialization for exclusive locks.
+    pub fn with_canonical_coordinator(mut self, enabled: bool) -> Self {
+        self.canonical_coordinator = enabled;
+        self
     }
 
     pub(crate) fn order_object_writes(&mut self) {
@@ -1000,6 +1211,7 @@ impl DistributedLock {
                     refresh_quorum: required_quorum,
                     owner: request.owner.clone(),
                     resource: request.resource.clone(),
+                    batch_slot: None,
                 };
                 Ok(Some(DistributedLockGuard::new_with_stats(
                     LockId::new_unique(&request.resource),
@@ -1172,6 +1384,7 @@ impl DistributedLock {
             entries: Vec::new(),
             lock_type: LockType::Exclusive,
             disarmed: false,
+            release_claimed: Arc::new(Mutex::new(false)),
             refresh_task: None,
             lock_lost,
             cache_fence_proof: None,
@@ -1315,9 +1528,40 @@ impl DistributedLock {
                     Ok(None) | Err(_) => break,
                 }
             }
+            if self.canonical_coordinator && self.clients.len() > 1 && required_quorum > 1 {
+                let mut unresolved = results
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(key, res)| res.is_none().then_some(key));
+                if let (Some(single_key), None) = (unresolved.next(), unresolved.next())
+                    && !cleanup_pending[single_key]
+                    && !peer_cleanup_pending[single_key].iter().any(|&pending| pending)
+                    && eligible[single_key].iter().all(|&enabled| enabled)
+                {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let single_req = LockRequest::new(resources[single_key].clone(), LockType::Exclusive, owner)
+                        .with_acquire_timeout(remaining)
+                        .with_ttl(ttl);
+                    results[single_key] = Some(match self.acquire_guard(&single_req).await {
+                        Ok(Some(guard)) => Ok(guard),
+                        Ok(None) => Err(LockError::QuorumNotReached {
+                            required: required_quorum,
+                            achieved: achieved[single_key],
+                        }),
+                        Err(err) => Err(err),
+                    });
+                    break;
+                }
+            }
             attempt = attempt.saturating_add(1);
             let round_started = Instant::now();
-            let wait = self.peer_acquire_timeout(deadline.saturating_duration_since(round_started), LOCK_PEER_ACQUIRE_TIMEOUT);
+            let unresolved_keys = results
+                .iter()
+                .enumerate()
+                .filter(|&(key, res)| res.is_none() && !cleanup_pending[key])
+                .count();
+            let batch_wait_limit = self.batch_wait_limit(unresolved_keys);
+            let wait = self.peer_acquire_timeout(deadline.saturating_duration_since(round_started), batch_wait_limit);
             let round_deadline = round_started.checked_add(wait).unwrap_or(round_started).min(deadline);
             let requests: Vec<_> = resources
                 .iter()
@@ -1483,6 +1727,7 @@ impl DistributedLock {
                             refresh_quorum: required_quorum,
                             owner: owner.to_owned(),
                             resource: resource.clone(),
+                            batch_slot: (resources.len() > 1).then_some((key, resources.len())),
                         };
                         results[key] = Some(Ok(DistributedLockGuard::new(
                             LockId::new_unique(resource),
@@ -1617,7 +1862,12 @@ impl DistributedLock {
             }
             if results.iter().any(Option::is_none) && Instant::now() < deadline {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                let backoff = Self::lock_acquire_retry_backoff(attempt, &mut rand::rng()).min(remaining / 2);
+                let raw_backoff = if self.canonical_coordinator && self.clients.len() > 1 {
+                    Self::jittered_duration_ms(10, 25)
+                } else {
+                    Self::lock_acquire_retry_backoff(attempt, &mut rand::rng())
+                };
+                let backoff = raw_backoff.min(remaining / 2);
                 if backoff.is_zero() {
                     break;
                 }
@@ -1637,20 +1887,23 @@ impl DistributedLock {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_lock_requests_until(
         &self,
         pending: &mut JoinSet<LockAcquireTaskResult>,
         request: &LockRequest,
         next_client_index: &mut usize,
         target_pending: usize,
+        start_offset: usize,
         quorum_deadline: Instant,
         dispatched_vote_rpcs: &mut u32,
     ) {
+        let peer_count = self.clients.len();
         while pending.len() < target_pending {
-            if *next_client_index >= self.clients.len() {
+            if *next_client_index >= peer_count {
                 break;
             }
-            let idx = *next_client_index;
+            let idx = (start_offset + *next_client_index) % peer_count;
             *next_client_index = (*next_client_index).saturating_add(1);
             self.spawn_lock_request(pending, request, idx, quorum_deadline, dispatched_vote_rpcs);
         }
@@ -1763,6 +2016,21 @@ impl DistributedLock {
         let upper_nanos = u64::try_from(upper.as_nanos()).unwrap_or(u64::MAX);
 
         Duration::from_nanos(rng.random_range(lower_nanos..=upper_nanos))
+    }
+
+    fn batch_wait_limit(&self, unresolved_keys: usize) -> Duration {
+        if self.canonical_coordinator && self.clients.len() > 1 {
+            if unresolved_keys >= CANONICAL_BATCH_LARGE_KEY_THRESHOLD {
+                // Give >= 128-key batches the full 1s Round-1 wait so concurrent
+                // hot-key writers do not prematurely time out Round 1 and force
+                // rollback/retry storms before the batch deadline.
+                CANONICAL_BATCH_LARGE_ACQUIRE_TIMEOUT
+            } else {
+                CANONICAL_BATCH_ACQUIRE_TIMEOUT
+            }
+        } else {
+            LOCK_PEER_ACQUIRE_TIMEOUT
+        }
     }
 
     fn peer_acquire_timeout(&self, remaining: Duration, peer_wait_limit: Duration) -> Duration {
@@ -2025,7 +2293,12 @@ impl DistributedLock {
     }
 
     fn spawn_cleanup(cleanup: impl std::future::Future<Output = ()> + Send + 'static, context: &'static str) {
-        let cleanup = cleanup.in_current_span();
+        let guard = PendingCleanupGuard::new();
+        let cleanup = async move {
+            let _guard = guard;
+            cleanup.await;
+        }
+        .in_current_span();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let join_handle = handle.spawn(cleanup);
             drop(join_handle);
@@ -2034,15 +2307,18 @@ impl DistributedLock {
 
         let join_handle = std::thread::spawn(move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime.block_on(cleanup),
-            Err(err) => warn!(
-                event = EVENT_DISTRIBUTED_LOCK_CLEANUP,
-                component = LOG_COMPONENT_LOCK,
-                subsystem = LOG_SUBSYSTEM_NAMESPACE,
-                state = "runtime_failed",
-                context,
-                error = %err,
-                "Failed to create fallback unlock runtime"
-            ),
+            Err(err) => {
+                drop(cleanup);
+                warn!(
+                    event = EVENT_DISTRIBUTED_LOCK_CLEANUP,
+                    component = LOG_COMPONENT_LOCK,
+                    subsystem = LOG_SUBSYSTEM_NAMESPACE,
+                    state = "runtime_failed",
+                    context,
+                    error = %err,
+                    "Failed to create fallback unlock runtime"
+                );
+            }
         });
         drop(join_handle);
     }
@@ -2215,11 +2491,392 @@ impl DistributedLock {
         }
     }
 
+    fn jittered_duration_ms(low_ms: u64, high_ms: u64) -> Duration {
+        let mut rng = rand::rng();
+        Duration::from_millis(rng.random_range(low_ms..=high_ms))
+    }
+
+    fn jittered_duration_us(low_us: u64, high_us: u64) -> Duration {
+        let mut rng = rand::rng();
+        Duration::from_micros(rng.random_range(low_us..=high_us))
+    }
+
+    async fn acquire_canonical_exclusive_quorum(
+        &self,
+        request: &LockRequest,
+        contended_hint: bool,
+    ) -> Result<LockAcquireQuorumResult> {
+        let peer_count = self.clients.len();
+        let required_quorum = self.required_quorum(LockType::Exclusive);
+        let start = Instant::now();
+        let deadline = start.checked_add(request.acquire_timeout).unwrap_or(start);
+        let base_coord = fnv1a_64_coordinator_index(&self.namespace, &request.resource, peer_count);
+        let mut failed_peers = vec![false; peer_count];
+        let mut coord_offset = 0usize;
+        let mut split_contention = false;
+        let mut phase2_contentions: u32 = 0;
+        let mut dispatched_vote_rpcs = 0_u32;
+        let mut attempts = 0_u32;
+        let mut had_contention = contended_hint;
+        let mut last_failure: Option<String> = None;
+        let mut last_failure_kind: Option<LockAcquireFailureKind> = None;
+        let mut last_hard_failure_kind: Option<LockAcquireFailureKind> = None;
+        let mut quorum_impossible_observed = false;
+
+        while Instant::now() < deadline {
+            let failed_count = failed_peers.iter().filter(|&&failed| failed).count();
+            if peer_count.saturating_sub(failed_count) < required_quorum {
+                if matches!(last_hard_failure_kind, Some(LockAcquireFailureKind::RetryableContention)) {
+                    quorum_impossible_observed = true;
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let backoff = Self::lock_acquire_retry_backoff(attempts as usize, &mut rand::rng());
+                    let sleep_for = backoff.min(rem / 2).max(Duration::from_millis(1)).min(rem);
+                    tokio::time::sleep(sleep_for).await;
+                    failed_peers.fill(false);
+                    coord_offset = 0;
+                    continue;
+                }
+                let mut error =
+                    format!("Unrecoverable quorum failure: 0/{required_quorum} required; {failed_count} clients failed");
+                if let Some(last_failure) = last_failure {
+                    error.push_str("; last failure: ");
+                    error.push_str(&last_failure);
+                }
+                return Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
+                    error,
+                    achieved: 0,
+                    kind: LockAcquireFailureKind::UnrecoverableQuorum,
+                    quorum_impossible: true,
+                    attempt_timed_out: false,
+                    dispatched_vote_rpcs,
+                }));
+            }
+
+            while coord_offset < peer_count && failed_peers[(base_coord + coord_offset) % peer_count] {
+                coord_offset += 1;
+            }
+            if coord_offset >= peer_count {
+                break;
+            }
+            let coord_idx = (base_coord + coord_offset) % peer_count;
+
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                break;
+            }
+            attempts = attempts.saturating_add(1);
+
+            // Phase 1: Queue exclusively on the canonical coordinator while holding 0 follower locks.
+            let coord_limit = if split_contention && coord_offset > 0 {
+                Duration::from_millis(25)
+            } else {
+                CANONICAL_COORD_ACQUIRE_TIMEOUT
+            };
+            let mut coord_req = request.clone();
+            coord_req.lock_id = LockId::new_unique(&request.resource);
+            coord_req.acquire_timeout = remaining.min(coord_limit);
+            let mut follower_req = request.clone();
+            follower_req.lock_id = LockId::new_unique(&request.resource);
+            let coord_started = Instant::now();
+            let coord_valid_until = coord_started.checked_add(request.ttl).unwrap_or(coord_started);
+            let mut round = LockAcquireRound {
+                pending: JoinSet::new(),
+                grants: Vec::new(),
+                clients: &self.clients,
+                fallback_lock_id: &coord_req.lock_id,
+            };
+            self.spawn_lock_request(&mut round.pending, &coord_req, coord_idx, deadline, &mut dispatched_vote_rpcs);
+
+            let mut online_probed = self.clients[coord_idx].is_local().await;
+            let probe_at = coord_started
+                .checked_add(CANONICAL_COORD_ONLINE_PROBE_DELAY)
+                .unwrap_or(deadline)
+                .min(deadline);
+            let mut coord_blackholed = false;
+            let mut coord_joined = None;
+
+            while !round.pending.is_empty() {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    res = round.pending.join_next() => {
+                        coord_joined = res;
+                        break;
+                    }
+                    _ = tokio::time::sleep_until(probe_at), if !online_probed => {
+                        online_probed = true;
+                        if !self.clients[coord_idx].is_online().await {
+                            coord_blackholed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if coord_blackholed {
+                failed_peers[coord_idx] = true;
+                coord_offset += 1;
+                last_failure = Some(format!("canonical coordinator {coord_idx} offline during acquire"));
+                last_failure_kind = Some(LockAcquireFailureKind::RetryableContention);
+                last_hard_failure_kind = Some(LockAcquireFailureKind::UnrecoverableQuorum);
+                drop(round);
+                continue;
+            }
+
+            let Some(coord_joined) = coord_joined else {
+                drop(round);
+                break;
+            };
+
+            match coord_joined {
+                // A scheduled vote can observe the deadline before the timer wakes this round.
+                Ok(None) => {
+                    drop(round);
+                    break;
+                }
+                Ok(Some((idx, Ok(resp)))) if resp.success => {
+                    let cache_fence_stamp = resp.cache_fence_stamp;
+                    let lock_id = resp
+                        .lock_info
+                        .as_ref()
+                        .map(|info| info.id.clone())
+                        .unwrap_or_else(|| (*round.fallback_lock_id).clone());
+                    if let Some(client) = self.clients.get(idx) {
+                        round.grants.push(HeldLockEntry {
+                            lock_id,
+                            client: client.clone(),
+                            valid_until: coord_valid_until,
+                            cache_fence_stamp,
+                        });
+                    }
+                }
+                Ok(Some((idx, Ok(resp)))) => {
+                    let error = resp.error.unwrap_or_else(|| "unknown error".to_string());
+                    let failure_kind = classify_lock_failure(&error);
+                    self.log_failed_lock_response(request, idx, &error);
+                    last_failure = Some(error.clone());
+                    last_failure_kind = Some(failure_kind);
+                    drop(round);
+                    if is_definitive_lock_contention(&error) {
+                        quorum_impossible_observed = false;
+                        had_contention = true;
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if !rem.is_zero() {
+                            tokio::time::sleep(Self::jittered_duration_us(1000, 3000).min(rem)).await;
+                        }
+                        continue;
+                    }
+                    if is_remote_lock_rpc_failure(&error) || matches!(failure_kind, LockAcquireFailureKind::RetryableContention) {
+                        failed_peers[coord_idx] = true;
+                        coord_offset += 1;
+                        if !is_remote_lock_rpc_timeout(&error) {
+                            last_hard_failure_kind = Some(failure_kind);
+                        }
+                        continue;
+                    }
+                    return Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
+                        error,
+                        achieved: 0,
+                        kind: failure_kind,
+                        quorum_impossible: matches!(failure_kind, LockAcquireFailureKind::UnrecoverableQuorum),
+                        attempt_timed_out: false,
+                        dispatched_vote_rpcs,
+                    }));
+                }
+                Ok(Some((idx, Err(err)))) => {
+                    let failure_kind = classify_lock_error_failure(&err);
+                    tracing::warn!("Failed to acquire canonical coordinator lock on client {}: {}", idx, err);
+                    last_failure = Some(err.to_string());
+                    last_failure_kind = Some(failure_kind);
+                    last_hard_failure_kind = Some(failure_kind);
+                    failed_peers[coord_idx] = true;
+                    coord_offset += 1;
+                    drop(round);
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!("Canonical coordinator lock task join failed: {}", err);
+                    last_failure = Some(err.to_string());
+                    last_failure_kind = Some(LockAcquireFailureKind::NonRetryable);
+                    last_hard_failure_kind = Some(LockAcquireFailureKind::NonRetryable);
+                    failed_peers[coord_idx] = true;
+                    coord_offset += 1;
+                    drop(round);
+                    continue;
+                }
+            }
+
+            // Phase 2: Fast parallel fanout to remaining healthy followers.
+            // Escalate follower wait across consecutive Phase-2 contentions:
+            // 80ms -> 160ms -> 320ms -> 640ms, capped at 1000ms and `remaining`.
+            let now = Instant::now();
+            if now >= deadline || now >= coord_valid_until {
+                drop(round);
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let scaled_follower_wait = CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT
+                .saturating_mul(1u32.checked_shl(phase2_contentions.min(4)).unwrap_or(16))
+                .min(CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT_MAX);
+            let follower_wait = remaining.min(scaled_follower_wait);
+            follower_req.acquire_timeout = follower_wait;
+            round.fallback_lock_id = &follower_req.lock_id;
+            let follower_started = Instant::now();
+            let follower_valid_until = follower_started.checked_add(request.ttl).unwrap_or(follower_started);
+            let phase2_deadline = follower_started
+                .checked_add(follower_wait.saturating_add(CANONICAL_FOLLOWER_DELIVERY_SLACK))
+                .unwrap_or(deadline)
+                .min(deadline);
+            for (idx, &failed) in failed_peers.iter().enumerate() {
+                if idx != coord_idx && !failed {
+                    self.spawn_lock_request(&mut round.pending, &follower_req, idx, phase2_deadline, &mut dispatched_vote_rpcs);
+                }
+            }
+
+            while !round.pending.is_empty() && round.grants.len() < required_quorum {
+                if round.grants.len() + round.pending.len() < required_quorum {
+                    break;
+                }
+                let next = tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(phase2_deadline) => break,
+                    res = round.pending.join_next() => res,
+                };
+                let Some(joined) = next else { break };
+                match joined {
+                    // A scheduled vote can observe the deadline before the timer wakes this round.
+                    Ok(None) => break,
+                    Ok(Some((idx, Ok(resp)))) if resp.success => {
+                        let cache_fence_stamp = resp.cache_fence_stamp;
+                        let lock_id = resp
+                            .lock_info
+                            .as_ref()
+                            .map(|info| info.id.clone())
+                            .unwrap_or_else(|| (*round.fallback_lock_id).clone());
+                        if let Some(client) = self.clients.get(idx) {
+                            round.grants.push(HeldLockEntry {
+                                lock_id,
+                                client: client.clone(),
+                                valid_until: follower_valid_until.min(coord_valid_until),
+                                cache_fence_stamp,
+                            });
+                        }
+                    }
+                    Ok(Some((idx, Ok(resp)))) => {
+                        let error = resp.error.unwrap_or_else(|| "unknown error".to_string());
+                        if is_definitive_lock_contention(&error) {
+                            had_contention = true;
+                        }
+                        let failure_kind = classify_lock_failure(&error);
+                        if is_remote_lock_rpc_failure(&error) && !is_remote_lock_rpc_timeout(&error) {
+                            failed_peers[idx] = true;
+                            last_hard_failure_kind = Some(failure_kind);
+                        }
+                        self.log_failed_lock_response(request, idx, &error);
+                        last_failure = Some(error);
+                        last_failure_kind = Some(failure_kind);
+                    }
+                    Ok(Some((idx, Err(err)))) => {
+                        failed_peers[idx] = true;
+                        let failure_kind = classify_lock_error_failure(&err);
+                        tracing::warn!("Failed to acquire follower lock on client {}: {}", idx, err);
+                        last_failure = Some(err.to_string());
+                        last_failure_kind = Some(failure_kind);
+                        last_hard_failure_kind = Some(failure_kind);
+                    }
+                    Err(err) => {
+                        tracing::warn!("Follower lock acquisition task join failed: {}", err);
+                        last_failure = Some(err.to_string());
+                        last_failure_kind = Some(LockAcquireFailureKind::NonRetryable);
+                    }
+                }
+            }
+
+            if round.grants.len() >= required_quorum {
+                let now = Instant::now();
+                if now < deadline && now < coord_valid_until && now < follower_valid_until {
+                    round.release_pending("distributed_lock_canonical_success_cleanup");
+                    return Ok(LockAcquireQuorumResult::Granted(
+                        std::mem::take(&mut round.grants),
+                        LockAcquireStats {
+                            vote_rpcs_dispatched: dispatched_vote_rpcs,
+                            attempts,
+                            contended: had_contention || attempts > 1,
+                        },
+                    ));
+                }
+            }
+
+            let phase2_failed_count = failed_peers.iter().filter(|&&failed| failed).count();
+            if peer_count.saturating_sub(phase2_failed_count) >= required_quorum {
+                quorum_impossible_observed = false;
+            }
+            had_contention = true;
+            split_contention = true;
+            phase2_contentions = phase2_contentions.saturating_add(1);
+            let held = std::mem::take(&mut round.grants);
+            drop(round);
+            if !held.is_empty() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                Self::spawn_cleanup(
+                    async move {
+                        let confirmed = Self::release_batch_for_retry(held).await;
+                        let _ = tx.send(confirmed);
+                    },
+                    "distributed_lock_canonical_phase2_rollback",
+                );
+                let _ = tokio::time::timeout_at(deadline, rx).await;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if !rem.is_zero() {
+                let backoff = if coord_offset > 0 {
+                    Self::jittered_duration_ms(8, 25)
+                } else {
+                    Self::jittered_duration_ms(5, 15)
+                };
+                tokio::time::sleep(backoff.min(rem)).await;
+            }
+        }
+
+        let failed_count = failed_peers.iter().filter(|&&failed| failed).count();
+        if peer_count.saturating_sub(failed_count) < required_quorum || quorum_impossible_observed {
+            let mut error = format!("Unrecoverable quorum failure: 0/{required_quorum} required; {failed_count} clients failed");
+            if let Some(last_failure) = last_failure {
+                error.push_str("; last failure: ");
+                error.push_str(&last_failure);
+            }
+            return Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
+                error,
+                achieved: 0,
+                kind: LockAcquireFailureKind::UnrecoverableQuorum,
+                quorum_impossible: true,
+                attempt_timed_out: false,
+                dispatched_vote_rpcs,
+            }));
+        }
+
+        let mut failure = Self::lock_acquire_attempt_timeout(0, last_failure, last_failure_kind);
+        failure.dispatched_vote_rpcs = dispatched_vote_rpcs;
+        Ok(LockAcquireQuorumResult::Failed(failure))
+    }
+
     async fn acquire_lock_quorum_with_retry(
         &self,
         request: &LockRequest,
         contended_hint: bool,
     ) -> Result<LockAcquireQuorumResult> {
+        if self.canonical_coordinator
+            && request.lock_type == LockType::Exclusive
+            && self.clients.len() > self.required_quorum(LockType::Exclusive)
+            && self.required_quorum(LockType::Exclusive) > 1
+        {
+            return self.acquire_canonical_exclusive_quorum(request, contended_hint).await;
+        }
+
         let start = Instant::now();
         let deadline = start.checked_add(request.acquire_timeout).unwrap_or(start);
         let mut attempt = 1;
@@ -2301,7 +2958,13 @@ impl DistributedLock {
             if remaining.is_zero() {
                 break;
             }
-            let backoff = Self::lock_acquire_retry_backoff(attempt, &mut rand::rng());
+            let backoff = if self.canonical_coordinator && request.lock_type == LockType::Shared && self.clients.len() > 1 {
+                Self::jittered_duration_ms(10, 25)
+            } else {
+                Self::lock_acquire_retry_backoff(attempt, &mut rand::rng())
+            };
+            // Keep time for another acquire attempt instead of abandoning the
+            // caller's remaining budget when the jittered backoff grows large.
             tokio::time::sleep(backoff.min(remaining / 2)).await;
             attempt += 1;
         }
@@ -2359,6 +3022,12 @@ impl DistributedLock {
             fallback_lock_id: &request.lock_id,
         };
         let mut next_client_index = 0usize;
+        let start_offset = if self.canonical_coordinator && request.lock_type == LockType::Shared && self.clients.len() > 1 {
+            let coord_idx = fnv1a_64_coordinator_index(&self.namespace, &request.resource, self.clients.len());
+            (coord_idx + 1) % self.clients.len()
+        } else {
+            0
+        };
         let mut dispatched_vote_rpcs = 0_u32;
         let mut had_voter_contention = false;
         let initial_target = if awaiting_anchor {
@@ -2373,6 +3042,7 @@ impl DistributedLock {
             request,
             &mut next_client_index,
             initial_target,
+            start_offset,
             quorum_deadline,
             &mut dispatched_vote_rpcs,
         );
@@ -2426,7 +3096,13 @@ impl DistributedLock {
                         };
                         awaiting_anchor = false;
                         self.spawn_lock_requests_until(
-                            &mut round.pending, request, &mut next_client_index, target_pending, quorum_deadline, &mut dispatched_vote_rpcs,
+                            &mut round.pending,
+                            request,
+                            &mut next_client_index,
+                            target_pending,
+                            start_offset,
+                            quorum_deadline,
+                            &mut dispatched_vote_rpcs,
                         );
                     }
                     hedge_timer.as_mut().reset(now.checked_add(hedge_interval).unwrap_or(quorum_deadline));
@@ -2488,7 +3164,14 @@ impl DistributedLock {
                             }
                             let retry = &mut retries[idx];
                             retry.attempts = retry.attempts.saturating_add(1);
-                            let backoff = LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF.saturating_mul(retry.attempts);
+                            let backoff = if self.canonical_coordinator
+                                && request.lock_type == LockType::Shared
+                                && self.clients.len() > 1
+                            {
+                                Self::jittered_duration_ms(10, 25)
+                            } else {
+                                LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF.saturating_mul(retry.attempts)
+                            };
                             retry.deadline = Instant::now()
                                 .checked_add(backoff)
                                 .filter(|deadline| *deadline < quorum_deadline);
@@ -2573,6 +3256,7 @@ impl DistributedLock {
                     request,
                     &mut next_client_index,
                     1,
+                    start_offset,
                     quorum_deadline,
                     &mut dispatched_vote_rpcs,
                 );
@@ -2585,6 +3269,7 @@ impl DistributedLock {
                 request,
                 &mut next_client_index,
                 needed.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES),
+                start_offset,
                 quorum_deadline,
                 &mut dispatched_vote_rpcs,
             );
@@ -2646,7 +3331,8 @@ mod batch_retry_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        BatchLockPeerDiagnostics, DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_INITIAL_BACKOFF_MS,
+        BatchLockPeerDiagnostics, CANONICAL_BATCH_ACQUIRE_TIMEOUT, CANONICAL_BATCH_LARGE_ACQUIRE_TIMEOUT,
+        CANONICAL_BATCH_LARGE_KEY_THRESHOLD, DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_INITIAL_BACKOFF_MS,
         DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_MAX_BACKOFF_MS, DEFERRED_UNLOCK_BACKOFF, DistributedLock, HeldLockEntry,
         LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF, LOCK_ACQUIRE_SPARE_HEDGES, LOCK_PEER_ACQUIRE_TIMEOUT,
         LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT, LOCK_PEER_WRITER_RETRY_TIMEOUT, LockAcquireFailureKind, LockAcquireQuorumFailure,
@@ -3675,6 +4361,7 @@ mod tests {
     struct AckLossClient {
         backend: Arc<LocalClient>,
         lose_ack: AtomicBool,
+        legacy_skip_absent_tombstone: bool,
         release_calls: AtomicUsize,
         released: tokio::sync::Notify,
         resume: tokio::sync::Notify,
@@ -3685,9 +4372,19 @@ mod tests {
             Self {
                 backend: Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new()))),
                 lose_ack: AtomicBool::new(lose_ack),
+                legacy_skip_absent_tombstone: false,
                 release_calls: AtomicUsize::new(0),
                 released: tokio::sync::Notify::new(),
                 resume: tokio::sync::Notify::new(),
+            }
+        }
+
+        /// Simulate a legacy peer (e.g. `v1.0.7` during rolling upgrade) whose
+        /// absent release does not install a cancelled-`LockId` tombstone.
+        fn new_legacy_without_absent_tombstone() -> Self {
+            Self {
+                legacy_skip_absent_tombstone: true,
+                ..Self::new(false)
             }
         }
     }
@@ -3706,6 +4403,9 @@ mod tests {
 
         async fn cleanup_grant(&self, lock_id: &LockId) -> crate::Result<LockCleanupOutcome> {
             self.release_calls.fetch_add(1, Ordering::SeqCst);
+            if self.legacy_skip_absent_tombstone && self.backend.check_status(lock_id).await?.is_none() {
+                return Ok(LockCleanupOutcome::AlreadyAbsent);
+            }
             let outcome = self.backend.cleanup_grant(lock_id).await?;
             if outcome == LockCleanupOutcome::Released {
                 self.released.notify_one();
@@ -3809,8 +4509,61 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn release_before_acquire_keeps_the_pending_grant_cleanup_owner() {
-        let client = Arc::new(AckLossClient::new(false));
+        // Part A: On a legacy non-tombstoning peer (rolling upgrade), an early absent release
+        // does not prevent a late grant; `spawn_pending_cleanup` must still retain independent
+        // cleanup ownership and release the grant once it arrives.
+        let legacy_client = Arc::new(AckLossClient::new_legacy_without_absent_tombstone());
         let blocker = LockRequest::new(ObjectKey::new("bucket", "release-before-grant"), LockType::Exclusive, "blocker");
+        assert!(legacy_client.acquire_lock(&blocker).await.expect("acquire blocker").success);
+        let late = LockRequest::new(blocker.resource.clone(), LockType::Exclusive, "late-owner");
+        let late_id = late.lock_id.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let task_started = started.clone();
+        let acquire_client = legacy_client.clone();
+        let mut pending = tokio::task::JoinSet::new();
+        pending.spawn(async move {
+            task_started.notify_one();
+            Some((0, acquire_client.acquire_lock(&late).await))
+        });
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .expect("pending acquire task started");
+        assert!(!legacy_client.release(&late_id).await.expect("release arrived before grant"));
+        let clients: Arc<[Arc<dyn LockClient>]> = vec![legacy_client.clone() as Arc<dyn LockClient>].into();
+        DistributedLock::spawn_pending_cleanup(pending, clients, late_id.clone(), "test_release_before_grant");
+        assert!(
+            legacy_client
+                .backend
+                .release(&blocker.lock_id)
+                .await
+                .expect("unblock pending acquire")
+        );
+        tokio::time::timeout(Duration::from_secs(1), legacy_client.released.notified())
+            .await
+            .expect("late grant retained its independent cleanup owner");
+
+        assert!(
+            legacy_client
+                .backend
+                .check_status(&late_id)
+                .await
+                .expect("check late grant")
+                .is_none()
+        );
+        assert_eq!(
+            legacy_client.release_calls.load(Ordering::SeqCst),
+            2,
+            "clean up again after the late grant actually succeeds"
+        );
+
+        // Part B: On an upgraded tombstoning `LocalClient`, the early absent release tombstones
+        // `late_id` so the late acquire is rejected without ever registering a zombie lock.
+        let client = Arc::new(AckLossClient::new(false));
+        let blocker = LockRequest::new(
+            ObjectKey::new("bucket", "release-before-grant-tombstoned"),
+            LockType::Exclusive,
+            "blocker",
+        );
         assert!(client.acquire_lock(&blocker).await.expect("acquire blocker").success);
         let late = LockRequest::new(blocker.resource.clone(), LockType::Exclusive, "late-owner");
         let late_id = late.lock_id.clone();
@@ -3825,32 +4578,33 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), started.notified())
             .await
             .expect("pending acquire task started");
-        assert!(!client.release(&late_id).await.expect("release arrived before grant"));
+        assert!(!client.release(&late_id).await.expect("tombstone before grant"));
         let clients: Arc<[Arc<dyn LockClient>]> = vec![client.clone() as Arc<dyn LockClient>].into();
-        DistributedLock::spawn_pending_cleanup(pending, clients, late_id.clone(), "test_release_before_grant");
+        DistributedLock::spawn_pending_cleanup(pending, clients, late_id.clone(), "test_release_before_grant_tombstoned");
         assert!(
             client
                 .backend
                 .release(&blocker.lock_id)
                 .await
-                .expect("unblock pending acquire")
+                .expect("unblock tombstoned pending acquire")
         );
-        tokio::time::timeout(Duration::from_secs(1), client.released.notified())
-            .await
-            .expect("late grant retained its independent cleanup owner");
-
+        assert_eq!(
+            crate::wait_for_pending_lock_releases(Duration::from_secs(1)).await,
+            0,
+            "pending cleanup must drain cleanly after tombstoned rejection"
+        );
         assert!(
             client
                 .backend
                 .check_status(&late_id)
                 .await
-                .expect("check late grant")
+                .expect("check tombstoned late grant")
                 .is_none()
         );
         assert_eq!(
             client.release_calls.load(Ordering::SeqCst),
-            2,
-            "clean up again after the late grant actually succeeds"
+            1,
+            "tombstoned late acquire is rejected on the server without needing a second release"
         );
     }
 
@@ -5778,5 +6532,713 @@ mod tests {
             "only the below-quorum key's partial grant is released synchronously"
         );
         drop(results);
+    }
+
+    #[tokio::test]
+    async fn exclusive_retry_fans_out_to_remaining_voters_when_anchor_times_out_or_breaker_opens() {
+        #[derive(Debug)]
+        struct FixedResponseClient {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            response: LockResponse,
+        }
+
+        #[async_trait::async_trait]
+        impl LockClient for FixedResponseClient {
+            async fn acquire_lock(&self, request: &LockRequest) -> crate::Result<LockResponse> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.response.success {
+                    Ok(LockResponse::success(
+                        LockInfo {
+                            id: request.lock_id.clone(),
+                            resource: request.resource.clone(),
+                            lock_type: request.lock_type,
+                            status: crate::LockStatus::Acquired,
+                            owner: request.owner.clone(),
+                            acquired_at: std::time::SystemTime::now(),
+                            expires_at: std::time::SystemTime::now() + request.ttl,
+                            last_refreshed: std::time::SystemTime::now(),
+                            metadata: request.metadata.clone(),
+                            priority: request.priority,
+                            wait_start_time: None,
+                        },
+                        Duration::ZERO,
+                    ))
+                } else {
+                    Ok(self.response.clone())
+                }
+            }
+
+            async fn release(&self, _lock_id: &LockId) -> crate::Result<bool> {
+                Ok(true)
+            }
+
+            async fn refresh(&self, _lock_id: &LockId) -> crate::Result<bool> {
+                Ok(true)
+            }
+
+            async fn force_release(&self, _lock_id: &LockId) -> crate::Result<bool> {
+                Ok(true)
+            }
+
+            async fn check_status(&self, _lock_id: &LockId) -> crate::Result<Option<LockInfo>> {
+                Ok(None)
+            }
+
+            async fn get_stats(&self) -> crate::Result<LockStats> {
+                Ok(LockStats::default())
+            }
+
+            async fn close(&self) -> crate::Result<()> {
+                Ok(())
+            }
+
+            async fn is_online(&self) -> bool {
+                true
+            }
+
+            async fn is_local(&self) -> bool {
+                false
+            }
+        }
+
+        for anchor_error in [
+            "RPC request backoff active for lock on http://127.0.0.1:9000",
+            "remote lock RPC lock on http://127.0.0.1:9000 timed out after 1s",
+        ] {
+            let c0_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let c1_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let c2_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let c0: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
+                calls: Arc::clone(&c0_calls),
+                response: LockResponse::failure(anchor_error, Duration::ZERO),
+            });
+            let grant_template = LockResponse::success(
+                LockInfo {
+                    id: LockId::new(ObjectKey::new("bucket", "key")),
+                    resource: ObjectKey::new("bucket", "key"),
+                    lock_type: LockType::Exclusive,
+                    status: crate::LockStatus::Acquired,
+                    owner: "owner".to_string(),
+                    acquired_at: std::time::SystemTime::now(),
+                    expires_at: std::time::SystemTime::now() + Duration::from_secs(30),
+                    last_refreshed: std::time::SystemTime::now(),
+                    metadata: Default::default(),
+                    priority: Default::default(),
+                    wait_start_time: None,
+                },
+                Duration::ZERO,
+            );
+            let c1: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
+                calls: Arc::clone(&c1_calls),
+                response: grant_template.clone(),
+            });
+            let c2: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
+                calls: Arc::clone(&c2_calls),
+                response: grant_template,
+            });
+
+            let lock = DistributedLock::new("anchor-breaker-test".to_string(), vec![c0, c1, c2], 2);
+            let request = LockRequest::new(ObjectKey::new("bucket", "key"), LockType::Exclusive, "owner")
+                .with_acquire_timeout(Duration::from_millis(500))
+                .with_ttl(Duration::from_secs(30));
+
+            let outcome = lock
+                .acquire_lock_quorum_once(&request, Instant::now() + Duration::from_millis(500), true)
+                .await
+                .expect("quorum attempt must complete");
+            assert!(
+                matches!(outcome, LockAcquireQuorumResult::Granted(..)),
+                "anchor error `{anchor_error}` must fall through to remaining voters and reach 2/3 quorum"
+            );
+            assert_eq!(c0_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(c1_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(c2_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        // Conversely, definitive contention on the anchor must still short-circuit without
+        // contacting the remaining voters.
+        let c0_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c1_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c0: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
+            calls: Arc::clone(&c0_calls),
+            response: LockResponse::failure("Lock conflict: resource held by other", Duration::ZERO),
+        });
+        let c1: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
+            calls: Arc::clone(&c1_calls),
+            response: LockResponse::failure("unused", Duration::ZERO),
+        });
+        let c2: Arc<dyn LockClient> = Arc::new(FixedResponseClient {
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            response: LockResponse::failure("unused", Duration::ZERO),
+        });
+        let lock = DistributedLock::new("anchor-contention-test".to_string(), vec![c0, c1, c2], 2);
+        let request = LockRequest::new(ObjectKey::new("bucket", "key"), LockType::Exclusive, "owner")
+            .with_acquire_timeout(Duration::from_millis(500))
+            .with_ttl(Duration::from_secs(30));
+        let outcome = lock
+            .acquire_lock_quorum_once(&request, Instant::now() + Duration::from_millis(500), true)
+            .await
+            .expect("contention attempt must complete");
+        assert!(matches!(
+            outcome,
+            LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
+                kind: LockAcquireFailureKind::AnchorContention,
+                ..
+            })
+        ));
+        assert_eq!(c0_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(c1_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn canonical_coordinator_serializes_high_concurrency_hot_key_writers_and_batch_handoff() {
+        let peers: Vec<Arc<dyn LockClient>> = (0..4)
+            .map(|_| Arc::new(crate::LocalClient::with_manager(Arc::new(crate::GlobalLockManager::new()))) as Arc<dyn LockClient>)
+            .collect();
+        let lock = Arc::new(DistributedLock::new("s3c-1307-test".to_string(), peers.clone(), 3).with_canonical_coordinator(true));
+        let hot_key = ObjectKey::new("bucket", "target/0000");
+
+        let started = Instant::now();
+        let mut writers = tokio::task::JoinSet::new();
+        for idx in 0..16 {
+            let lock = Arc::clone(&lock);
+            let resource = hot_key.clone();
+            writers.spawn(async move {
+                let owner = format!("node-{}:9000", idx % 4);
+                let guard = lock
+                    .lock_guard(resource, &owner, Duration::from_secs(5), Duration::from_secs(30))
+                    .await
+                    .expect("hot-key acquire result")
+                    .expect("hot-key writer must acquire within 5s without split-vote livelock");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                drop(guard);
+            });
+        }
+
+        let batch_lock = Arc::clone(&lock);
+        let batch_resources: Vec<ObjectKey> = (0..16)
+            .map(|idx| ObjectKey::new("bucket", format!("target/{idx:04}")))
+            .collect();
+        let batch_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let guards = batch_lock
+                .acquire_guard_batch(&batch_resources, "batch-owner:9000", Duration::from_secs(5), Duration::from_secs(30))
+                .await;
+            assert_eq!(guards.len(), 16);
+            for (idx, res) in guards.iter().enumerate() {
+                assert!(res.is_ok(), "batch key {idx} failed under hot-key contention: {res:?}");
+            }
+            drop(guards);
+        });
+
+        while let Some(joined) = writers.join_next().await {
+            joined.expect("writer task must not panic");
+        }
+        batch_task.await.expect("batch task must not panic");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "16 serialized 10ms writers + 1 batch must finish well within 5s budget, took {:?}",
+            started.elapsed()
+        );
+
+        let _ = crate::wait_for_pending_lock_releases(Duration::from_secs(2)).await;
+        let probe =
+            LockRequest::new(hot_key, LockType::Exclusive, "verifier:9000").with_acquire_timeout(Duration::from_millis(50));
+        for peer in &peers {
+            let resp = peer.acquire_lock(&probe).await.expect("verifier acquire");
+            assert!(resp.success, "no grant may remain leaked on any peer after contention test");
+            assert!(peer.release(&probe.lock_id).await.expect("verifier release"));
+        }
+    }
+
+    #[tokio::test]
+    async fn canonical_coordinator_fails_over_when_primary_coordinator_errors() {
+        #[derive(Debug)]
+        struct OfflinePeer;
+        #[async_trait::async_trait]
+        impl LockClient for OfflinePeer {
+            async fn acquire_lock(&self, _request: &LockRequest) -> crate::Result<LockResponse> {
+                Err(LockError::network(
+                    "primary coordinator unreachable",
+                    std::io::Error::other("unreachable"),
+                ))
+            }
+            async fn release(&self, _lock_id: &LockId) -> crate::Result<bool> {
+                Ok(false)
+            }
+            async fn refresh(&self, _lock_id: &LockId) -> crate::Result<bool> {
+                Ok(false)
+            }
+            async fn force_release(&self, _lock_id: &LockId) -> crate::Result<bool> {
+                Ok(false)
+            }
+            async fn check_status(&self, _lock_id: &LockId) -> crate::Result<Option<LockInfo>> {
+                Ok(None)
+            }
+            async fn get_stats(&self) -> crate::Result<LockStats> {
+                Ok(LockStats::default())
+            }
+            async fn close(&self) -> crate::Result<()> {
+                Ok(())
+            }
+            async fn is_online(&self) -> bool {
+                false
+            }
+            async fn is_local(&self) -> bool {
+                false
+            }
+        }
+
+        let resource = ObjectKey::new("bucket", "failover-key");
+        let coord_idx = super::fnv1a_64_coordinator_index("failover-ns", &resource, 4);
+        let clients: Vec<Arc<dyn LockClient>> = (0..4)
+            .map(|idx| {
+                if idx == coord_idx {
+                    Arc::new(OfflinePeer) as Arc<dyn LockClient>
+                } else {
+                    Arc::new(crate::LocalClient::with_manager(Arc::new(crate::GlobalLockManager::new()))) as Arc<dyn LockClient>
+                }
+            })
+            .collect();
+        let lock = DistributedLock::new("failover-ns".to_string(), clients, 3).with_canonical_coordinator(true);
+        let guard = lock
+            .lock_guard(resource, "owner:9000", Duration::from_secs(2), Duration::from_secs(30))
+            .await
+            .expect("failover acquire result")
+            .expect("canonical coordinator must fail over to next healthy peer");
+        assert_eq!(guard.entries.len(), 3);
+        drop(guard);
+        let _ = crate::wait_for_pending_lock_releases(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn canonical_coordinator_shared_probes_skip_coordinator_first() {
+        let resource = ObjectKey::new("bucket", "shared-order-key");
+        let peer_count = 4;
+        let coord_idx = super::fnv1a_64_coordinator_index("shared-order-ns", &resource, peer_count);
+        let call_counts: Vec<Arc<AtomicUsize>> = (0..peer_count).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+
+        #[derive(Debug)]
+        struct CountingLocalPeer {
+            inner: crate::LocalClient,
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl LockClient for CountingLocalPeer {
+            async fn acquire_lock(&self, request: &LockRequest) -> crate::Result<LockResponse> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.acquire_lock(request).await
+            }
+            async fn release(&self, lock_id: &LockId) -> crate::Result<bool> {
+                self.inner.release(lock_id).await
+            }
+            async fn refresh(&self, lock_id: &LockId) -> crate::Result<bool> {
+                self.inner.refresh(lock_id).await
+            }
+            async fn force_release(&self, lock_id: &LockId) -> crate::Result<bool> {
+                self.inner.force_release(lock_id).await
+            }
+            async fn check_status(&self, lock_id: &LockId) -> crate::Result<Option<LockInfo>> {
+                self.inner.check_status(lock_id).await
+            }
+            async fn get_stats(&self) -> crate::Result<LockStats> {
+                self.inner.get_stats().await
+            }
+            async fn close(&self) -> crate::Result<()> {
+                self.inner.close().await
+            }
+            async fn is_online(&self) -> bool {
+                self.inner.is_online().await
+            }
+            async fn is_local(&self) -> bool {
+                self.inner.is_local().await
+            }
+        }
+
+        let clients: Vec<Arc<dyn LockClient>> = call_counts
+            .iter()
+            .map(|calls| {
+                Arc::new(CountingLocalPeer {
+                    inner: crate::LocalClient::with_manager(Arc::new(crate::GlobalLockManager::new())),
+                    calls: Arc::clone(calls),
+                }) as Arc<dyn LockClient>
+            })
+            .collect();
+        // 4 peers -> read_quorum = 2, initial probes = read_quorum + 1 spare = 3 -> coord_idx must be skipped!
+        let lock = DistributedLock::new("shared-order-ns".to_string(), clients, 3).with_canonical_coordinator(true);
+        let guard = lock
+            .rlock_guard(resource, "reader:9000", Duration::from_secs(2), Duration::from_secs(30))
+            .await
+            .expect("shared acquire result")
+            .expect("shared lock should succeed without probing canonical coordinator");
+        assert_eq!(
+            call_counts[coord_idx].load(Ordering::SeqCst),
+            0,
+            "shared read lock should probe (coord_idx + 1) % peer_count first and leave coord_idx last"
+        );
+        drop(guard);
+        let _ = crate::wait_for_pending_lock_releases(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_heartbeat_instant_bounds_and_stratifies_batch_slots() {
+        let now = Instant::now();
+
+        // Sub-second intervals keep their exact unjittered deadline.
+        let short_ttl = Duration::from_millis(300);
+        let short_interval = Duration::from_millis(100);
+        assert_eq!(
+            super::first_heartbeat_instant(now, Some(now + short_ttl), short_ttl, short_interval, 12_345, Some((7, 16))),
+            now + short_interval
+        );
+
+        // Delayed acquisitions within HEARTBEAT_JITTER_MIN_LEAD keep their exact base tick.
+        let ttl = Duration::from_secs(30);
+        let interval = Duration::from_secs(10);
+        let tight_valid_until = now + Duration::from_millis(20_020);
+        assert_eq!(
+            super::first_heartbeat_instant(now, Some(tight_valid_until), ttl, interval, 999_999, Some((15, 16))),
+            now + Duration::from_millis(20)
+        );
+
+        // Single-guard jitter stays within (base - interval/4, base] and strictly below valid_until.
+        let valid_until = now + ttl;
+        let min_jittered = now + Duration::from_millis(7_500);
+        let base = now + interval;
+        for seed in [0u64, 1, 42, 999_999_999, u64::MAX] {
+            let tick = super::first_heartbeat_instant(now, Some(valid_until), ttl, interval, seed, None);
+            assert!(tick > min_jittered && tick <= base, "seed {seed} out of [7.5s, 10s]");
+            assert!(tick < valid_until);
+        }
+
+        // Stratified batch slots partition (7.5s, 10s] strictly monotonically with zero bucket collisions.
+        let mut ticks = Vec::with_capacity(16);
+        for slot in 0..16 {
+            let tick = super::first_heartbeat_instant(now, Some(valid_until), ttl, interval, 777_777, Some((slot, 16)));
+            assert!(tick > min_jittered && tick <= base);
+            ticks.push(tick);
+        }
+        for pair in ticks.windows(2) {
+            assert!(pair[0] > pair[1], "higher batch slots should fire strictly earlier in the window");
+        }
+        let midpoint = now + Duration::from_millis(8_750);
+        assert!(ticks[..8].iter().all(|&tick| tick > midpoint));
+        assert!(ticks[8..].iter().all(|&tick| tick <= midpoint));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquire_guard_batch_staggers_heartbeats_across_jitter_window() {
+        #[derive(Debug)]
+        struct RecordingRefreshPeer {
+            inner: LocalClient,
+            refreshes: Arc<Mutex<HashMap<ObjectKey, Vec<Instant>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LockClient for RecordingRefreshPeer {
+            async fn acquire_lock(&self, request: &LockRequest) -> crate::Result<LockResponse> {
+                self.inner.acquire_lock(request).await
+            }
+
+            async fn acquire_locks_batch_until(
+                &self,
+                requests: &[LockRequest],
+                deadline: Instant,
+            ) -> Vec<crate::client::BatchAcquireOutcome> {
+                self.inner.acquire_locks_batch_until(requests, deadline).await
+            }
+
+            async fn release(&self, lock_id: &LockId) -> crate::Result<bool> {
+                self.inner.release(lock_id).await
+            }
+
+            async fn refresh(&self, lock_id: &LockId) -> crate::Result<bool> {
+                let ok = self.inner.refresh(lock_id).await?;
+                if ok {
+                    self.refreshes
+                        .lock()
+                        .expect("refresh log lock")
+                        .entry(lock_id.resource.clone())
+                        .or_default()
+                        .push(Instant::now());
+                }
+                Ok(ok)
+            }
+
+            async fn force_release(&self, lock_id: &LockId) -> crate::Result<bool> {
+                self.inner.force_release(lock_id).await
+            }
+
+            async fn check_status(&self, lock_id: &LockId) -> crate::Result<Option<LockInfo>> {
+                self.inner.check_status(lock_id).await
+            }
+
+            async fn get_stats(&self) -> crate::Result<LockStats> {
+                self.inner.get_stats().await
+            }
+
+            async fn close(&self) -> crate::Result<()> {
+                self.inner.close().await
+            }
+
+            async fn is_online(&self) -> bool {
+                self.inner.is_online().await
+            }
+
+            async fn is_local(&self) -> bool {
+                self.inner.is_local().await
+            }
+        }
+
+        let refreshes: Arc<Mutex<HashMap<ObjectKey, Vec<Instant>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let clients: Vec<Arc<dyn LockClient>> = (0..4)
+            .map(|_| {
+                Arc::new(RecordingRefreshPeer {
+                    inner: LocalClient::with_manager(Arc::new(GlobalLockManager::new())),
+                    refreshes: Arc::clone(&refreshes),
+                }) as Arc<dyn LockClient>
+            })
+            .collect();
+        let lock = DistributedLock::new("batch-stagger-ns".to_string(), clients, 3);
+        let resources: Vec<ObjectKey> = (0..16)
+            .map(|idx| ObjectKey::new("bucket", format!("batch-stagger-key-{idx}")))
+            .collect();
+
+        let acquired_at = Instant::now();
+        let guards: Vec<_> = lock
+            .acquire_guard_batch(&resources, "batch-owner:9000", Duration::from_secs(5), Duration::from_secs(30))
+            .await
+            .into_iter()
+            .map(|res| res.expect("batch guard should acquire"))
+            .collect();
+        assert_eq!(guards.len(), 16);
+
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        // Use `sleep_until` (not `advance`) so Tokio paused time auto-advances to each
+        // heartbeat timer's own firing instant instead of collapsing all due timers onto
+        // one jump timestamp.
+        // Before interval * 3 / 4 (7.5s), no guard should refresh yet.
+        tokio::time::sleep_until(acquired_at + Duration::from_millis(7_450)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            refreshes.lock().expect("refresh log").is_empty(),
+            "batch heartbeats must not fire before the [7.5s, 10s] jitter window"
+        );
+
+        // At the 8.75s midpoint, exactly half (slots 8..16) have refreshed.
+        tokio::time::sleep_until(acquired_at + Duration::from_millis(8_750)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            refreshes.lock().expect("refresh log").len(),
+            8,
+            "stratified batch heartbeats must spread across [7.5s, 10s] instead of firing together at 10s"
+        );
+
+        // By t=10.0s (ttl / 3), every guard in the batch must have refreshed across its quorum.
+        tokio::time::sleep_until(acquired_at + Duration::from_millis(10_000)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let first_instants: Vec<Instant> = {
+            let log = refreshes.lock().expect("refresh log");
+            assert_eq!(log.len(), 16, "every batch guard must refresh by ttl / 3");
+            for (key, times) in log.iter() {
+                assert!(times.len() >= 3, "key {key} should refresh at least quorum (3) peers");
+            }
+            log.values().filter_map(|times| times.first().copied()).collect()
+        };
+        let min_refresh = *first_instants.iter().min().expect("min refresh");
+        let max_refresh = *first_instants.iter().max().expect("max refresh");
+        assert!(
+            min_refresh >= acquired_at + Duration::from_millis(7_500)
+                && max_refresh <= acquired_at + Duration::from_millis(10_005),
+            "all batch refreshes must land within [7.5s, 10s] jitter window"
+        );
+        assert!(
+            max_refresh.saturating_duration_since(min_refresh) >= Duration::from_millis(2_100),
+            "stratified batch heartbeats must span the [7.5s, 10s] jitter window"
+        );
+        let distinct_instants: std::collections::HashSet<Instant> = first_instants.into_iter().collect();
+        assert!(
+            distinct_instants.len() >= 14,
+            "stratified batch guards must refresh across distinct sub-windows, got {} distinct instants",
+            distinct_instants.len()
+        );
+
+        drop(guards);
+        let _ = crate::wait_for_pending_lock_releases(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn canonical_batch_wait_limit_uses_full_1s_round_wait_at_128_keys_and_above() {
+        #[derive(Debug)]
+        struct RecordingBatchTimeoutPeer {
+            inner: LocalClient,
+            observed_round_timeouts: Arc<Mutex<Vec<(usize, Duration)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LockClient for RecordingBatchTimeoutPeer {
+            async fn acquire_lock(&self, request: &LockRequest) -> crate::Result<LockResponse> {
+                self.inner.acquire_lock(request).await
+            }
+
+            async fn acquire_locks_batch_until(
+                &self,
+                requests: &[LockRequest],
+                deadline: Instant,
+            ) -> Vec<crate::client::BatchAcquireOutcome> {
+                if let Some(first) = requests.first() {
+                    self.observed_round_timeouts
+                        .lock()
+                        .expect("batch timeout log")
+                        .push((requests.len(), first.acquire_timeout));
+                }
+                self.inner.acquire_locks_batch_until(requests, deadline).await
+            }
+
+            async fn release(&self, lock_id: &LockId) -> crate::Result<bool> {
+                self.inner.release(lock_id).await
+            }
+
+            async fn refresh(&self, lock_id: &LockId) -> crate::Result<bool> {
+                self.inner.refresh(lock_id).await
+            }
+
+            async fn force_release(&self, lock_id: &LockId) -> crate::Result<bool> {
+                self.inner.force_release(lock_id).await
+            }
+
+            async fn check_status(&self, lock_id: &LockId) -> crate::Result<Option<LockInfo>> {
+                self.inner.check_status(lock_id).await
+            }
+
+            async fn get_stats(&self) -> crate::Result<LockStats> {
+                self.inner.get_stats().await
+            }
+
+            async fn close(&self) -> crate::Result<()> {
+                self.inner.close().await
+            }
+
+            async fn is_online(&self) -> bool {
+                self.inner.is_online().await
+            }
+
+            async fn is_local(&self) -> bool {
+                self.inner.is_local().await
+            }
+        }
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let clients: Vec<Arc<dyn LockClient>> = (0..4)
+            .map(|_| {
+                Arc::new(RecordingBatchTimeoutPeer {
+                    inner: LocalClient::with_manager(Arc::new(GlobalLockManager::new())),
+                    observed_round_timeouts: Arc::clone(&observed),
+                }) as Arc<dyn LockClient>
+            })
+            .collect();
+        let canonical =
+            DistributedLock::new("batch-wait-limit-canonical".to_string(), clients.clone(), 3).with_canonical_coordinator(true);
+        let non_canonical = DistributedLock::new("batch-wait-limit-plain".to_string(), clients.clone(), 3);
+        let single_peer = DistributedLock::new("batch-wait-limit-single".to_string(), vec![clients[0].clone()], 1)
+            .with_canonical_coordinator(true);
+
+        for small_len in [0usize, 1, 16, CANONICAL_BATCH_LARGE_KEY_THRESHOLD - 1] {
+            assert_eq!(
+                canonical.batch_wait_limit(small_len),
+                CANONICAL_BATCH_ACQUIRE_TIMEOUT,
+                "canonical batch of {small_len} keys (< 128) must use 250ms round wait"
+            );
+            assert_eq!(non_canonical.batch_wait_limit(small_len), LOCK_PEER_ACQUIRE_TIMEOUT);
+            assert_eq!(single_peer.batch_wait_limit(small_len), LOCK_PEER_ACQUIRE_TIMEOUT);
+        }
+        for large_len in [
+            CANONICAL_BATCH_LARGE_KEY_THRESHOLD,
+            CANONICAL_BATCH_LARGE_KEY_THRESHOLD + 1,
+            255,
+            256,
+            384,
+            1000,
+        ] {
+            assert_eq!(
+                canonical.batch_wait_limit(large_len),
+                CANONICAL_BATCH_LARGE_ACQUIRE_TIMEOUT,
+                "canonical batch of {large_len} keys (>= 128) must get the full 1s round wait"
+            );
+            assert_eq!(canonical.batch_wait_limit(large_len), Duration::from_secs(1));
+        }
+
+        let resources_127: Vec<ObjectKey> = (0..(CANONICAL_BATCH_LARGE_KEY_THRESHOLD - 1))
+            .map(|idx| ObjectKey::new("bucket", format!("small-batch-{idx:04}")))
+            .collect();
+        let guards_127: Vec<_> = canonical
+            .acquire_guard_batch(&resources_127, "batch-owner:9000", Duration::from_secs(5), Duration::from_secs(30))
+            .await
+            .into_iter()
+            .map(|res| res.expect("127-key batch guard should acquire"))
+            .collect();
+        assert_eq!(guards_127.len(), 127);
+        {
+            let recorded = observed.lock().expect("batch timeout log");
+            assert_eq!(recorded.len(), 4);
+            assert!(
+                recorded
+                    .iter()
+                    .all(|&(count, timeout)| count == 127 && timeout == CANONICAL_BATCH_ACQUIRE_TIMEOUT),
+                "127-key Round 1 must deliver 250ms timeout to every peer: {recorded:?}"
+            );
+        }
+        drop(guards_127);
+        observed.lock().expect("batch timeout log").clear();
+
+        let resources_128: Vec<ObjectKey> = (0..CANONICAL_BATCH_LARGE_KEY_THRESHOLD)
+            .map(|idx| ObjectKey::new("bucket", format!("large-batch-{idx:04}")))
+            .collect();
+        let guards_128: Vec<_> = canonical
+            .acquire_guard_batch(&resources_128, "batch-owner:9000", Duration::from_secs(5), Duration::from_secs(30))
+            .await
+            .into_iter()
+            .map(|res| res.expect("128-key batch guard should acquire"))
+            .collect();
+        assert_eq!(guards_128.len(), 128);
+        {
+            let recorded = observed.lock().expect("batch timeout log");
+            assert_eq!(recorded.len(), 4);
+            assert!(
+                recorded
+                    .iter()
+                    .all(|&(count, timeout)| count == 128 && timeout == CANONICAL_BATCH_LARGE_ACQUIRE_TIMEOUT),
+                "128-key Round 1 must deliver the full 1s timeout to every peer: {recorded:?}"
+            );
+        }
+        drop(guards_128);
+        let _ = crate::wait_for_pending_lock_releases(Duration::from_secs(1)).await;
+    }
+
+    #[test]
+    fn deferred_unlock_backoff_covers_default_lock_ttl_with_bounded_steps() {
+        let max_delay = DEFERRED_UNLOCK_BACKOFF
+            .iter()
+            .copied()
+            .max()
+            .expect("deferred unlock schedule must be non-empty");
+        assert!(
+            max_delay <= Duration::from_secs(1),
+            "deferred unlock steps must cap at 1s for prompt post-heal recovery, got {max_delay:?}"
+        );
+        let total_window: Duration = DEFERRED_UNLOCK_BACKOFF.iter().copied().sum();
+        assert!(
+            total_window >= crate::fast_lock::DEFAULT_LOCK_TIMEOUT,
+            "deferred unlock retry window must cover the 30s default lock TTL, got {total_window:?}"
+        );
     }
 }

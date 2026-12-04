@@ -586,14 +586,48 @@ impl ECStore {
 
             let disks = pool.get_disks_by_key(object).disk_inventory().await;
             let disk_infos = get_disk_infos(&disks).await;
-            #[cfg(all(test, feature = "test-util"))]
-            let disk_infos = pool_space_for_test(self.id, idx, disk_infos);
 
             (idx, pool.set_count, disk_infos)
         }))
         .await;
 
-        for (idx, set_count, disk_infos) in pool_inputs {
+        let mut cluster_non_root_totals = Vec::new();
+        for (_, _, disk_infos) in &pool_inputs {
+            for info in disk_infos.iter().flatten() {
+                if !info.root_disk && info.total > 0 {
+                    cluster_non_root_totals.push(info.total);
+                }
+            }
+        }
+        cluster_non_root_totals.sort_unstable();
+        let cluster_median = cluster_non_root_totals.get(cluster_non_root_totals.len() / 2).copied();
+
+        for (idx, set_count, mut disk_infos) in pool_inputs {
+            if let Some(fallback_median) = cluster_median {
+                let mut pool_non_root = disk_infos
+                    .iter()
+                    .flatten()
+                    .filter(|info| !info.root_disk && info.total > 0)
+                    .map(|info| info.total)
+                    .collect::<Vec<_>>();
+                pool_non_root.sort_unstable();
+                let median_total = if pool_non_root.is_empty() {
+                    fallback_median
+                } else {
+                    pool_non_root[pool_non_root.len() / 2]
+                };
+                if median_total > 0 {
+                    for info in disk_infos.iter_mut().flatten() {
+                        if info.root_disk || info.total > median_total.saturating_mul(2) {
+                            info.total = median_total;
+                            info.used = 0;
+                            info.free = median_total;
+                        }
+                    }
+                }
+            }
+            #[cfg(all(test, feature = "test-util"))]
+            let disk_infos = pool_space_for_test(self.id, idx, disk_infos);
             n_sets[idx] = set_count;
             infos[idx] = disk_infos;
         }
@@ -1276,6 +1310,11 @@ impl ECStore {
                 final_count
             );
         }
+
+        let (online_disks, offline_disks, _unknown_disks) =
+            crate::diagnostics::admin_server_info::get_online_offline_disks_stats(&info.disks);
+        info.backend.online_disks = online_disks;
+        info.backend.offline_disks = offline_disks;
 
         info
     }

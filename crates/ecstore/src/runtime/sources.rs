@@ -59,6 +59,7 @@ const TEST_RPC_SECRET: &str = "test-rpc-secret";
 
 pub(crate) type WorkloadSnapshotProviderRef = Arc<dyn WorkloadAdmissionSnapshotProvider + Send + Sync>;
 pub type ScannerDirtyUsageMutationObserver = Arc<dyn Fn(&str, &str, ScannerDirtyUsageMutationSource) + Send + Sync + 'static>;
+pub type ScannerRecoveryWakeHook = Arc<dyn Fn() + Send + Sync + 'static>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScannerDirtyUsageMutationSource {
@@ -98,6 +99,7 @@ impl LockRegistry {
 static WORKLOAD_ADMISSION_SNAPSHOT_PROVIDER: OnceLock<WorkloadSnapshotProviderRef> = OnceLock::new();
 static SCANNER_DIRTY_USAGE_MUTATION_OBSERVER: LazyLock<StdRwLock<Option<ScannerDirtyUsageMutationObserver>>> =
     LazyLock::new(|| StdRwLock::new(None));
+static SCANNER_RECOVERY_WAKE_HOOK: LazyLock<StdRwLock<Option<ScannerRecoveryWakeHook>>> = LazyLock::new(|| StdRwLock::new(None));
 
 pub(crate) fn set_workload_admission_snapshot_provider(
     provider: WorkloadSnapshotProviderRef,
@@ -128,6 +130,23 @@ pub(crate) fn notify_scanner_dirty_usage_mutation(bucket: &str, object: &str, so
         .clone();
     if let Some(observer) = observer {
         observer(bucket, object, source);
+    }
+}
+
+pub fn register_scanner_recovery_wake_hook(hook: Option<ScannerRecoveryWakeHook>) -> Option<ScannerRecoveryWakeHook> {
+    let mut slot = SCANNER_RECOVERY_WAKE_HOOK
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::replace(&mut *slot, hook)
+}
+
+pub(crate) fn notify_scanner_recovery_wake() {
+    let hook = SCANNER_RECOVERY_WAKE_HOOK
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -884,7 +903,8 @@ pub(crate) async fn init_tier_config_mgr_handle(handle: Arc<RwLock<TierConfigMgr
 mod tests {
     use super::{
         LockRegistry, ScannerDirtyUsageMutationSource, clear_local_disk_id_map_for_test, local_disk_path_by_id, local_node_name,
-        notify_scanner_dirty_usage_mutation, reconcile_local_disk_ids, replace_local_disk_id, set_local_node_name,
+        notify_scanner_dirty_usage_mutation, notify_scanner_recovery_wake, reconcile_local_disk_ids,
+        register_scanner_recovery_wake_hook, replace_local_disk_id, set_local_node_name,
         set_scanner_dirty_usage_mutation_observer,
     };
     use crate::disk::{DiskAPI, endpoint::Endpoint};
@@ -961,6 +981,30 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    #[serial_test::serial(scanner_recovery_wake_hook)]
+    fn scanner_recovery_wake_hook_invokes_registered_callback_and_is_noop_when_unset() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let previous = register_scanner_recovery_wake_hook(None);
+        notify_scanner_recovery_wake();
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let _ = register_scanner_recovery_wake_hook(Some(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+        })));
+        notify_scanner_recovery_wake();
+        notify_scanner_recovery_wake();
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+        register_scanner_recovery_wake_hook(None);
+        notify_scanner_recovery_wake();
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+        register_scanner_recovery_wake_hook(previous);
     }
 
     #[tokio::test]

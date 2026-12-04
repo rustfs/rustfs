@@ -32,7 +32,7 @@ use crate::heal::storage_api::{
     ecstore_mrf_lifecycle_writer_fleet_proof_current, ecstore_mrf_lifecycle_writer_fleet_proof_matches,
     ecstore_with_mrf_lifecycle_writer_fleet_proof,
 };
-use futures::{StreamExt, stream};
+use futures::stream::{FuturesUnordered, StreamExt};
 use metrics::{counter, gauge};
 use rustfs_common::mrf_channel::{
     MRF_MAX_ATTEMPTS, MRF_MAX_DELETE_MARKER_BYTES, MrfDeleteMarkerPurge, MrfDeleteMarkerPurgeIdentity, MrfDurableAdmissionError,
@@ -57,12 +57,40 @@ use partial_write::{PartialWrites, ResponsibilityCheckpoint};
 
 const MRF_LIFECYCLE_CONTROL_CAPACITY: usize = 128;
 const MRF_JOURNAL_DISK_CONCURRENCY: usize = 4;
+const MRF_JOURNAL_POST_QUORUM_GRACE: Duration = Duration::from_millis(250);
+const MRF_JOURNAL_STRAGGLER_COOLDOWN: Duration = Duration::from_secs(5);
 const MRF_HELD_ABSENCE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const MRF_HELD_ABSENCE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MRF_BUCKET_RETIREMENT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MRF_LIFECYCLE_LIST_MAX_LIMIT: usize = 256;
 
 static GLOBAL_MRF_LIFECYCLE_SENDER: std::sync::OnceLock<mpsc::Sender<MrfLifecycleCommand>> = std::sync::OnceLock::new();
+static MRF_DURABLE_DISCHARGE_WAKER: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>> = std::sync::Mutex::new(None);
+
+/// Wake the live MRF consumer immediately after recording a durable repair proof
+/// or unverified-legacy park notice so discharge does not wait for the next flush tick.
+pub(crate) fn notify_mrf_durable_discharge() {
+    let waker = MRF_DURABLE_DISCHARGE_WAKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(notify) = waker {
+        notify.notify_one();
+    }
+}
+
+struct ClearDurableDischargeWaker(Arc<tokio::sync::Notify>);
+
+impl Drop for ClearDurableDischargeWaker {
+    fn drop(&mut self) {
+        let mut slot = MRF_DURABLE_DISCHARGE_WAKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &self.0)) {
+            *slot = None;
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum MrfLifecycleControlError {
@@ -873,22 +901,243 @@ fn distinct_journal_disks<'a>(disks: impl IntoIterator<Item = &'a DiskStore>) ->
 
 // Bound disk fan-out and return every result in input order. Publication
 // callers keep each replica's commit steps in one future.
+#[cfg(test)]
 fn journal_disk_io<I, F>(operations: I) -> impl std::future::Future<Output = Vec<F::Output>>
 where
     I: IntoIterator<Item = F>,
     F: std::future::Future,
 {
-    stream::iter(operations).buffered(MRF_JOURNAL_DISK_CONCURRENCY).collect()
+    futures::stream::iter(operations)
+        .buffered(MRF_JOURNAL_DISK_CONCURRENCY)
+        .collect()
+}
+
+static MRF_JOURNAL_STRAGGLER_COOLDOWN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+type StragglerCooldownKey = (Option<tokio::runtime::Id>, std::path::PathBuf);
+
+fn current_straggler_cooldown_runtime() -> Option<tokio::runtime::Id> {
+    tokio::runtime::Handle::try_current().ok().map(|handle| handle.id())
+}
+
+fn mrf_journal_straggler_cooldowns() -> &'static std::sync::Mutex<HashMap<StragglerCooldownKey, tokio::time::Instant>> {
+    static COOLDOWNS: std::sync::OnceLock<std::sync::Mutex<HashMap<StragglerCooldownKey, tokio::time::Instant>>> =
+        std::sync::OnceLock::new();
+    COOLDOWNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn is_straggler_cooldown_active(now: tokio::time::Instant, expiry: tokio::time::Instant) -> bool {
+    expiry > now && expiry.saturating_duration_since(now) <= MRF_JOURNAL_STRAGGLER_COOLDOWN
+}
+
+fn disk_straggler_cooldown_key(disk: &DiskStore) -> Option<std::path::PathBuf> {
+    crate::heal::storage_api::owner::EcstoreDiskAPI::is_local(disk.as_ref())
+        .then(|| crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()))
+}
+
+type IndexedDisks = Vec<(usize, DiskStore)>;
+
+fn partition_disks_by_straggler_cooldown(disks: &[DiskStore], majority: usize) -> (IndexedDisks, IndexedDisks) {
+    let total = disks.len();
+    let max_skippable = total.saturating_sub(majority);
+    if max_skippable == 0 || MRF_JOURNAL_STRAGGLER_COOLDOWN_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return (disks.iter().cloned().enumerate().collect(), Vec::new());
+    }
+    let runtime_id = current_straggler_cooldown_runtime();
+    let now = tokio::time::Instant::now();
+    let mut cooled: Vec<(usize, tokio::time::Instant)> = Vec::new();
+    {
+        let mut map = mrf_journal_straggler_cooldowns()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|(entry_rt, _), expiry| *entry_rt != runtime_id || is_straggler_cooldown_active(now, *expiry));
+        MRF_JOURNAL_STRAGGLER_COOLDOWN_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
+        for (idx, disk) in disks.iter().enumerate() {
+            if let Some(path) = disk_straggler_cooldown_key(disk)
+                && let Some(&expiry) = map.get(&(runtime_id, path))
+                && is_straggler_cooldown_active(now, expiry)
+            {
+                cooled.push((idx, expiry));
+            }
+        }
+    }
+    if cooled.is_empty() {
+        return (disks.iter().cloned().enumerate().collect(), Vec::new());
+    }
+    // Skip disks with the latest cooldown expiry first so the oldest-cooled
+    // disk is probed first if multiple disks cooled down simultaneously.
+    cooled.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let skipped_indices: HashSet<usize> = cooled.into_iter().take(max_skippable).map(|(idx, _)| idx).collect();
+    let mut active = Vec::with_capacity(total - skipped_indices.len());
+    let mut skipped = Vec::with_capacity(skipped_indices.len());
+    for (idx, disk) in disks.iter().cloned().enumerate() {
+        if skipped_indices.contains(&idx) {
+            skipped.push((idx, disk));
+        } else {
+            active.push((idx, disk));
+        }
+    }
+    (active, skipped)
+}
+
+fn update_straggler_cooldowns(healthy_completed: &[DiskStore], stragglers: &[DiskStore]) {
+    let has_stragglers = !stragglers.is_empty();
+    let has_existing = MRF_JOURNAL_STRAGGLER_COOLDOWN_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0;
+    if !has_stragglers && !has_existing {
+        return;
+    }
+    let runtime_id = current_straggler_cooldown_runtime();
+    let now = tokio::time::Instant::now();
+    let expiry = now + MRF_JOURNAL_STRAGGLER_COOLDOWN;
+    let mut map = mrf_journal_straggler_cooldowns()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.retain(|(entry_rt, _), existing| *entry_rt != runtime_id || is_straggler_cooldown_active(now, *existing));
+    for disk in healthy_completed {
+        if let Some(path) = disk_straggler_cooldown_key(disk) {
+            map.remove(&(runtime_id, path));
+        }
+    }
+    for disk in stragglers {
+        if let Some(path) = disk_straggler_cooldown_key(disk) {
+            map.insert((runtime_id, path), expiry);
+        }
+    }
+    MRF_JOURNAL_STRAGGLER_COOLDOWN_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
+}
+
+async fn run_journal_disk_io_batch<T, F, Fut, P>(
+    selected: Vec<(usize, DiskStore)>,
+    majority: usize,
+    grace: Duration,
+    record_cooldowns: bool,
+    make_op: &F,
+    is_quorum_success: &P,
+) -> (Vec<(usize, T)>, usize)
+where
+    F: Fn(DiskStore) -> Fut,
+    Fut: std::future::Future<Output = T>,
+    P: Fn(&T) -> bool,
+{
+    let mut remaining = selected.into_iter();
+    let mut pending = FuturesUnordered::new();
+    let mut in_flight: HashMap<usize, DiskStore> = HashMap::new();
+    let mut completed: Vec<(usize, T)> = Vec::new();
+    let mut healthy_completed: Vec<DiskStore> = Vec::new();
+    let mut succeeded = 0usize;
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        while pending.len() < MRF_JOURNAL_DISK_CONCURRENCY {
+            let Some((idx, disk)) = remaining.next() else {
+                break;
+            };
+            in_flight.insert(idx, disk.clone());
+            let fut = make_op(disk);
+            pending.push(async move { (idx, fut.await) });
+        }
+        if pending.is_empty() {
+            break;
+        }
+        let next = if let Some(deadline) = grace_deadline {
+            tokio::select! {
+                biased;
+                item = pending.next() => item,
+                _ = tokio::time::sleep_until(deadline) => None,
+            }
+        } else {
+            pending.next().await
+        };
+        let Some((idx, output)) = next else {
+            break;
+        };
+        let completed_disk = in_flight.remove(&idx);
+        if is_quorum_success(&output) {
+            succeeded += 1;
+            if let Some(disk) = completed_disk {
+                healthy_completed.push(disk);
+            }
+            if grace_deadline.is_none() && succeeded >= majority && (!pending.is_empty() || remaining.len() > 0) {
+                grace_deadline = Some(tokio::time::Instant::now() + grace);
+            }
+        }
+        completed.push((idx, output));
+    }
+
+    // Drop unfinished straggler futures before returning so no replica future
+    // outlives caller-scoped authority guards (e.g., fleet-proof task-locals).
+    drop(pending);
+
+    if record_cooldowns {
+        let stragglers: Vec<DiskStore> = if succeeded >= majority {
+            in_flight.into_values().collect()
+        } else {
+            Vec::new()
+        };
+        update_straggler_cooldowns(&healthy_completed, &stragglers);
+    }
+
+    (completed, succeeded)
+}
+
+/// Execute local MRF multi-disk operations concurrently with bounded post-quorum
+/// straggler grace and short per-disk cooldown on slow drives.
+///
+/// Once a strict majority (`disks.len() / 2 + 1`) of disks have returned a
+/// quorum-contributing outcome, any remaining stragglers get at most
+/// `MRF_JOURNAL_POST_QUORUM_GRACE` before their futures are dropped in place.
+/// Stragglers that miss grace are cooled down for `MRF_JOURNAL_STRAGGLER_COOLDOWN`
+/// and skipped on subsequent calls while at least `majority` peer disks remain
+/// active.
+pub(super) async fn journal_disk_io_bounded<T, F, Fut, P>(disks: &[DiskStore], make_op: F, is_quorum_success: P) -> Vec<T>
+where
+    F: Fn(DiskStore) -> Fut,
+    Fut: std::future::Future<Output = T>,
+    P: Fn(&T) -> bool,
+{
+    if disks.is_empty() {
+        return Vec::new();
+    }
+    let majority = disks.len() / 2 + 1;
+    let record_cooldowns = disks.len() >= 3;
+    let (active, skipped) = partition_disks_by_straggler_cooldown(disks, majority);
+    let (mut completed, succeeded) = run_journal_disk_io_batch(
+        active,
+        majority,
+        MRF_JOURNAL_POST_QUORUM_GRACE,
+        record_cooldowns,
+        &make_op,
+        &is_quorum_success,
+    )
+    .await;
+    // If all non-skipped disks failed to make any quorum progress, fall back to
+    // cooled-down disks so skipping a slow drive can never mask the last healthy replica.
+    if succeeded == 0 && !skipped.is_empty() {
+        let fallback_majority = skipped.len();
+        let (fallback_completed, _) = run_journal_disk_io_batch(
+            skipped,
+            fallback_majority,
+            MRF_JOURNAL_POST_QUORUM_GRACE,
+            record_cooldowns,
+            &make_op,
+            &is_quorum_success,
+        )
+        .await;
+        completed.extend(fallback_completed);
+    }
+    completed.sort_by_key(|(idx, _)| *idx);
+    completed.into_iter().map(|(_, output)| output).collect()
 }
 
 async fn read_journal(path: &str) -> Option<Vec<u8>> {
-    for disk in journal_disks().await {
-        match disk.read_all(super::RUSTFS_META_BUCKET, path).await {
-            Ok(bytes) => return Some(bytes.to_vec()),
-            Err(_) => continue,
-        }
-    }
-    None
+    let disks = journal_disks().await;
+    let results = journal_disk_io_bounded(
+        &disks,
+        |disk| async move { disk.read_all(super::RUSTFS_META_BUCKET, path).await },
+        |res| matches!(res, Ok(_) | Err(super::DiskError::FileNotFound | super::DiskError::VolumeNotFound)),
+    )
+    .await;
+    results.into_iter().find_map(|res| res.ok().map(|bytes| bytes.to_vec()))
 }
 
 async fn read_mrf_lifecycle_checkpoint(
@@ -916,15 +1165,19 @@ async fn read_mrf_lifecycle_checkpoint(
     Ok(Some(decoded))
 }
 
-/// Write the snapshot to every local disk; returns true when at least one
+/// Write the snapshot to local disks; returns true when at least one
 /// disk accepted it, so a total write failure keeps the runtime dirty and
 /// the next tick retries the persist.
 async fn write_journal(path: &str, data: &bytes::Bytes) -> bool {
     let disks = journal_disks().await;
-    let results = journal_disk_io(disks.into_iter().map(|disk| {
-        let payload = data.clone();
-        async move { disk.write_all(super::RUSTFS_META_BUCKET, path, payload).await }
-    }))
+    let results = journal_disk_io_bounded(
+        &disks,
+        |disk| {
+            let payload = data.clone();
+            async move { disk.write_all(super::RUSTFS_META_BUCKET, path, payload).await }
+        },
+        Result::is_ok,
+    )
     .await;
     let mut any_persisted = false;
     for result in results {
@@ -942,16 +1195,20 @@ async fn delete_journal(path: &str) -> bool {
         counter!("rustfs_heal_mrf_journal_delete_failures_total").increment(1);
         return false;
     }
-    let results = journal_disk_io(disks.into_iter().map(|disk| async move {
-        disk.delete(
-            super::RUSTFS_META_BUCKET,
-            path,
-            crate::heal::storage_api::owner::EcstoreDeleteOptions::default(),
-        )
-        .await
-    }))
+    let results = journal_disk_io_bounded(
+        &disks,
+        |disk| async move {
+            disk.delete(
+                super::RUSTFS_META_BUCKET,
+                path,
+                crate::heal::storage_api::owner::EcstoreDeleteOptions::default(),
+            )
+            .await
+        },
+        |res| matches!(res, Ok(()) | Err(super::DiskError::FileNotFound | super::DiskError::VolumeNotFound)),
+    )
     .await;
-    let mut all_deleted = true;
+    let mut all_deleted = !results.is_empty();
     for result in results {
         if let Err(err) = result {
             // Delete is idempotent: a compatibility mirror that was never
@@ -1801,6 +2058,7 @@ impl MrfRuntime {
         if !self.replay_readable || self.partial_writes.pending_lifecycle_transition.is_some() {
             return;
         }
+        self.discharge_durable_replay_anchors();
         self.dispatch_partial_writes(manager).await;
         if self.partial_writes.pending_lifecycle_transition.is_some() {
             return;
@@ -2467,6 +2725,21 @@ async fn run_mrf_consumer_with_stop(
     let mut held_probe = tokio::task::JoinSet::new();
     let mut retirement_probe = tokio::task::JoinSet::new();
     let mut next_held_probe = tokio::time::Instant::now();
+    let peer_recovery_notify = Arc::new(tokio::sync::Notify::new());
+    {
+        let notify = Arc::clone(&peer_recovery_notify);
+        rustfs_common::mrf_channel::register_mrf_peer_recovery_waker(Arc::new(move || {
+            notify.notify_one();
+        }));
+    }
+    let durable_discharge_notify = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut slot = MRF_DURABLE_DISCHARGE_WAKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(Arc::clone(&durable_discharge_notify));
+    }
+    let _clear_durable_discharge_waker = ClearDurableDischargeWaker(Arc::clone(&durable_discharge_notify));
 
     loop {
         if stop.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
@@ -2552,6 +2825,42 @@ async fn run_mrf_consumer_with_stop(
                 };
                 runtime.handle_lifecycle_command(manager.as_ref(), command).await;
             }
+            _ = peer_recovery_notify.notified() => {
+                runtime.backoff_until = None;
+                runtime.discharge_durable_replay_anchors();
+                let in_flight = manager.try_in_flight_durable_mrf_anchors();
+                runtime.partial_writes.wake_all_active_scopes(in_flight.as_ref());
+                runtime.dispatch(manager.as_ref()).await;
+                if runtime.dirty {
+                    runtime.flush().await;
+                }
+                runtime.publish_metrics();
+            }
+            _ = durable_discharge_notify.notified() => {
+                runtime.discharge_durable_replay_anchors();
+                match tick_action(
+                    runtime.dirty,
+                    runtime.queue.depth() + runtime.partial_writes.depth(),
+                    runtime.journal_on_disk,
+                    runtime.retained_replay_journal(),
+                ) {
+                    TickAction::Flush => {
+                        runtime.flush().await;
+                        runtime.dispatch(manager.as_ref()).await;
+                    }
+                    TickAction::Retry => {
+                        runtime.dispatch(manager.as_ref()).await;
+                    }
+                    TickAction::DeleteJournal => {
+                        if runtime.delete_idle_recovery_anchors().await {
+                            runtime.journal_on_disk = false;
+                            gauge!("rustfs_heal_mrf_journal_bytes").set(0.0);
+                        }
+                    }
+                    TickAction::Idle => {}
+                }
+                runtime.publish_metrics();
+            }
             received = receiver.recv_many(&mut batch, runtime.config.replay_batch) => {
                 if received == 0 {
                     if stop.is_some() {
@@ -2610,6 +2919,7 @@ async fn run_mrf_consumer_with_stop(
                 counter!("rustfs_heal_mrf_held_absence_probe_total", "result" => result).increment(1);
             }
             _ = flush_tick.tick() => {
+                runtime.discharge_durable_replay_anchors();
                 if runtime.partial_writes.depth() > 0 {
                     let mut recovered_scopes = HashSet::new();
                     for (scope, online_count) in manager.online_drive_counts_by_set().await {
@@ -2619,7 +2929,12 @@ async fn run_mrf_consumer_with_stop(
                             recovered_scopes.insert(scope);
                         }
                     }
-                    runtime.partial_writes.wake_recovered_scopes(&recovered_scopes);
+                    if !recovered_scopes.is_empty() {
+                        let in_flight = manager.try_in_flight_durable_mrf_anchors();
+                        runtime
+                            .partial_writes
+                            .wake_recovered_scopes(&recovered_scopes, in_flight.as_ref());
+                    }
                 } else if !observed_online_drives.is_empty() {
                     for (scope, online_count) in manager.online_drive_counts_by_set().await {
                         observed_online_drives.insert(scope, online_count);
@@ -2853,6 +3168,219 @@ mod tests {
             .expect_err("the unfinished fan-out must remain cancellable");
         assert_eq!(started.load(Ordering::SeqCst), MRF_JOURNAL_DISK_CONCURRENCY);
         assert_eq!(active.load(Ordering::SeqCst), 0, "fan-out must not detach replica tasks");
+    }
+
+    async fn test_local_mrf_disks(root: &tempfile::TempDir, count: usize) -> Vec<DiskStore> {
+        let mut disks = Vec::with_capacity(count);
+        for index in 0..count {
+            let path = root.path().join(format!("disk-{index}"));
+            fs::create_dir_all(&path).expect("create test disk directory");
+            let endpoint = crate::heal::Endpoint::try_from(path.to_string_lossy().as_ref()).expect("valid endpoint");
+            let disk = crate::heal::new_disk(
+                &endpoint,
+                &crate::heal::DiskOption {
+                    cleanup: false,
+                    health_check: false,
+                },
+            )
+            .await
+            .expect("open test disk");
+            let result = crate::heal::storage_api::owner::EcstoreDiskAPI::make_volume(disk.as_ref(), RUSTFS_META_BUCKET).await;
+            assert!(
+                matches!(result, Ok(()) | Err(DiskError::VolumeExists)),
+                "initialize metadata volume on test disk {index}: {result:?}"
+            );
+            disks.push(disk);
+        }
+        disks
+    }
+
+    #[tokio::test]
+    async fn journal_disk_io_bounded_does_not_stall_on_fourth_local_disk_and_cools_down_straggler() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct InFlight<'a>(&'a AtomicUsize);
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let root = tempfile::TempDir::new().expect("create temp root");
+        let disks = test_local_mrf_disks(&root, 4).await;
+        let slow_path = crate::heal::storage_api::owner::EcstoreDiskAPI::path(disks[0].as_ref());
+        let payload = bytes::Bytes::from_static(b"mrf-bounded-straggler-payload");
+        let slow_attempts = AtomicUsize::new(0);
+        let slow_in_flight = AtomicUsize::new(0);
+
+        let started = Instant::now();
+        let first = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                let payload = payload.clone();
+                let (slow_attempts, slow_in_flight) = (&slow_attempts, &slow_in_flight);
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        slow_attempts.fetch_add(1, Ordering::SeqCst);
+                        slow_in_flight.fetch_add(1, Ordering::SeqCst);
+                        let _guard = InFlight(slow_in_flight);
+                        tokio::time::sleep(StdDuration::from_secs(10)).await;
+                    }
+                    disk.write_all(RUSTFS_META_BUCKET, MRF_SCOPED_JOURNAL_PATH, payload).await
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        let first_elapsed = started.elapsed();
+
+        assert!(
+            first_elapsed < StdDuration::from_secs(1),
+            "stalled 4th local disk must not block MRF flush (took {first_elapsed:?})"
+        );
+        assert_eq!(first.len(), 3, "three healthy local disks should complete before grace expiry");
+        assert!(first.iter().all(Result::is_ok));
+        assert_eq!(slow_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            slow_in_flight.load(Ordering::SeqCst),
+            0,
+            "straggler future must be dropped in place when grace expires"
+        );
+
+        // Immediately following call should skip cooled-down disk 0 without touching it.
+        let second_started = Instant::now();
+        let second = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                let payload = payload.clone();
+                let slow_attempts = &slow_attempts;
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        slow_attempts.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(StdDuration::from_secs(10)).await;
+                    }
+                    disk.write_all(RUSTFS_META_BUCKET, MRF_JOURNAL_PATH, payload).await
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        let second_elapsed = second_started.elapsed();
+
+        assert!(
+            second_elapsed < StdDuration::from_secs(1),
+            "cooled-down straggler must be skipped without stalling (took {second_elapsed:?})"
+        );
+        assert_eq!(second.len(), 3);
+        assert!(second.iter().all(Result::is_ok));
+        assert_eq!(
+            slow_attempts.load(Ordering::SeqCst),
+            1,
+            "cooled-down disk 0 must not receive new ops while 3 healthy peers satisfy majority"
+        );
+
+        for healthy in &disks[1..] {
+            let stored = healthy
+                .read_all(RUSTFS_META_BUCKET, MRF_SCOPED_JOURNAL_PATH)
+                .await
+                .expect("healthy replica must persist journal");
+            assert_eq!(stored.as_ref(), payload.as_ref());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn journal_disk_io_bounded_cooldown_expires_and_falls_back_when_peers_fail() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::TempDir::new().expect("create temp root");
+        let disks = test_local_mrf_disks(&root, 4).await;
+        let slow_path = crate::heal::storage_api::owner::EcstoreDiskAPI::path(disks[0].as_ref());
+        let slow_attempts = AtomicUsize::new(0);
+
+        // Step 1: stall disk 0 so it misses the post-quorum grace and enters cooldown.
+        let first = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                let slow_attempts = &slow_attempts;
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        slow_attempts.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    Ok::<usize, &'static str>(1)
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        assert_eq!(first.len(), 3);
+        assert_eq!(slow_attempts.load(Ordering::SeqCst), 1);
+
+        // Step 2: while disk 0 is cooled down, if all 3 peers fail, fallback still queries disk 0.
+        let fallback = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                let slow_attempts = &slow_attempts;
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        slow_attempts.fetch_add(1, Ordering::SeqCst);
+                        Ok::<usize, &'static str>(42)
+                    } else {
+                        Err("peer failed")
+                    }
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        assert_eq!(
+            slow_attempts.load(Ordering::SeqCst),
+            2,
+            "fallback must probe cooled-down disk when all peers fail"
+        );
+        assert_eq!(fallback.iter().filter(|res| matches!(res, Ok(42))).count(), 1);
+
+        // Step 3: re-trigger cooldown on disk 0, advance past 5s cooldown, verify disk 0 rejoins.
+        let _ = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                let slow_attempts = &slow_attempts;
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        slow_attempts.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    Ok::<usize, &'static str>(1)
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        assert_eq!(slow_attempts.load(Ordering::SeqCst), 3);
+
+        tokio::time::advance(MRF_JOURNAL_STRAGGLER_COOLDOWN + Duration::from_millis(10)).await;
+        let recovered = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                let slow_attempts = &slow_attempts;
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        slow_attempts.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok::<usize, &'static str>(7)
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        assert_eq!(recovered.len(), 4, "recovered disk should rejoin once cooldown expires");
+        assert_eq!(slow_attempts.load(Ordering::SeqCst), 4);
     }
 
     const W13_EVIDENCE_DIR_ENV: &str = "RUSTFS_SCANNER_HEAL_W13_EVIDENCE_DIR";
@@ -4744,5 +5272,31 @@ mod tests {
         assert!(matches!(partial.heal_type, HealType::Object { .. }));
         assert_eq!(partial.priority, HealPriority::Normal);
         assert_eq!(partial.options.scan_mode, rustfs_heal_contracts::heal_channel::HealScanMode::Deep);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn notify_mrf_durable_discharge_wakes_registered_consumer_and_cleans_up() {
+        let notify = StdArc::new(tokio::sync::Notify::new());
+        {
+            let mut slot = MRF_DURABLE_DISCHARGE_WAKER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(StdArc::clone(&notify));
+        }
+        let guard = ClearDurableDischargeWaker(StdArc::clone(&notify));
+        let notified = notify.notified();
+        notify_mrf_durable_discharge();
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("durable discharge notification must wake the registered consumer");
+        drop(guard);
+        assert!(
+            MRF_DURABLE_DISCHARGE_WAKER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "dropping the active consumer guard should clear the discharge waker"
+        );
     }
 }

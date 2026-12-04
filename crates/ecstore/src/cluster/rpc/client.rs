@@ -1200,6 +1200,7 @@ fn apply_peer_capabilities_response(
     );
 }
 
+#[cfg(test)]
 fn apply_peer_capabilities_response_for_connection(
     audience: String,
     sent_state: PeerReplayStateSnapshot,
@@ -1207,7 +1208,27 @@ fn apply_peer_capabilities_response_for_connection(
     msgpack_response: Option<std::io::Result<AuthenticatedPeerMsgpackCapabilities>>,
     current_connection: Option<GrpcConnectionSnapshot>,
 ) {
-    let mut changed_boot_epoch: Option<(Uuid, Uuid)> = None;
+    apply_peer_capabilities_response_for_connection_inner(
+        audience,
+        sent_state,
+        replay_response,
+        msgpack_response,
+        current_connection,
+        false,
+    );
+}
+
+fn apply_peer_capabilities_response_for_connection_inner(
+    audience: String,
+    sent_state: PeerReplayStateSnapshot,
+    replay_response: std::io::Result<AuthenticatedPeerReplayCapabilities>,
+    msgpack_response: Option<std::io::Result<AuthenticatedPeerMsgpackCapabilities>>,
+    current_connection: Option<GrpcConnectionSnapshot>,
+    allow_revoked_legacy_rollback: bool,
+) {
+    let mut changed_boot_epoch: Option<(Uuid, Uuid, bool)> = None;
+    let mut first_capable_boot = false;
+    let new_peer_has_dynamic_replay_cache = replay_response.as_ref().is_ok_and(|response| response.dynamic_replay_cache);
     if let Ok(mut states) = PEER_REPLAY_STATES.lock() {
         let current_snapshot = states.snapshot(&audience, sent_state.connection);
         let current_state = current_snapshot.replay;
@@ -1225,6 +1246,12 @@ fn apply_peer_capabilities_response_for_connection(
             .ok()
             .filter(|response| response.dynamic_replay_cache)
             .map(|response| response.boot_epoch);
+        let authenticated_legacy_rollback = matches!(
+            &replay_response,
+            Ok(response)
+                if !response.dynamic_replay_cache
+                    && Some(response.boot_epoch) != current_state.boot_epoch
+        ) && !internode_rpc_body_digest_strict();
         match (sent_state.replay.cache_capability, current_state.cache_capability, response_capability) {
             (None, None, Some(boot_epoch))
             | (Some(PeerReplayCapability::Revoked), Some(PeerReplayCapability::Revoked), Some(boot_epoch)) => {
@@ -1252,7 +1279,16 @@ fn apply_peer_capabilities_response_for_connection(
                 }),
                 None,
             ) if sent_boot_epoch == current_boot_epoch => {
-                next_state.cache_capability = Some(PeerReplayCapability::Revoked);
+                if authenticated_legacy_rollback {
+                    next_state.cache_capability = None;
+                } else {
+                    next_state.cache_capability = Some(PeerReplayCapability::Revoked);
+                }
+            }
+            (Some(PeerReplayCapability::Revoked), Some(PeerReplayCapability::Revoked), None)
+                if allow_revoked_legacy_rollback && authenticated_legacy_rollback =>
+            {
+                next_state.cache_capability = None;
             }
             _ => {}
         }
@@ -1261,7 +1297,9 @@ fn apply_peer_capabilities_response_for_connection(
             states.msgpack_by_channel.remove(&audience);
             states.rename_batch_rejections.remove(&audience);
             if let (Some(old_epoch), Some(new_epoch)) = (current_state.boot_epoch, next_state.boot_epoch) {
-                changed_boot_epoch = Some((old_epoch, new_epoch));
+                changed_boot_epoch = Some((old_epoch, new_epoch, new_peer_has_dynamic_replay_cache));
+            } else if current_state.boot_epoch.is_none() && next_state.boot_epoch.is_some() && new_peer_has_dynamic_replay_cache {
+                first_capable_boot = true;
             }
         }
         if next_state.cache_capability == Some(PeerReplayCapability::Revoked) {
@@ -1291,10 +1329,14 @@ fn apply_peer_capabilities_response_for_connection(
         }
         states.replay.insert(audience.clone(), next_state);
     }
-    if let Some((old_epoch, new_epoch)) = changed_boot_epoch {
-        super::internode_data_transport::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+    if let Some((old_epoch, new_epoch, capable)) = changed_boot_epoch {
+        super::internode_data_transport::on_authenticated_peer_boot_epoch_changed_with_capability(
+            &audience, old_epoch, new_epoch, capable,
+        );
         super::remote_locker::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
         super::remote_disk::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+    } else if first_capable_boot {
+        super::internode_data_transport::on_authenticated_peer_capable_first_boot(&audience);
     }
 }
 
@@ -1469,12 +1511,13 @@ where
                 } else {
                     None
                 };
-                apply_peer_capabilities_response_for_connection(
+                apply_peer_capabilities_response_for_connection_inner(
                     audience,
                     sent_state,
                     response_state,
                     msgpack_response,
                     current_connection,
+                    force_boot_epoch_probe,
                 );
                 if let Some((audience, connection, boot_epoch)) = rejection {
                     remember_rename_batch_rejection(audience, connection, boot_epoch);
@@ -3159,6 +3202,41 @@ mod tests {
 
         assert_eq!(error.code(), tonic::Code::Unauthenticated);
         assert_eq!(error.message(), RPC_PEER_REPLAY_CAPABILITY_CHANGED);
+        clear_peer_capability(audience);
+    }
+
+    #[test]
+    fn authenticated_legacy_rollback_unpins_capability_and_rejects_same_epoch_strip() {
+        ensure_test_rpc_secret();
+        let audience = "legacy-rollback-capability-client-test:9000";
+        let main_epoch = Uuid::new_v4();
+        let v107_epoch = Uuid::new_v4();
+        let capable = PeerReplayState {
+            boot_epoch: Some(main_epoch),
+            cache_capability: Some(PeerReplayCapability::Capable { boot_epoch: main_epoch }),
+            msgpack_capability: None,
+        };
+        set_peer_capability(audience, capable);
+
+        // Stripping capability header under the SAME boot_epoch must fail closed -> Revoked.
+        apply_peer_replay_response(audience.to_string(), capable, Ok(authenticated_peer_response(main_epoch, false)));
+        assert_eq!(peer_replay_state(audience).cache_capability, Some(PeerReplayCapability::Revoked));
+
+        // Reset to Capable and simulate authenticated rolling rollback to v1.0.7 (fresh boot_epoch).
+        set_peer_capability(audience, capable);
+        apply_peer_replay_response(audience.to_string(), capable, Ok(authenticated_peer_response(v107_epoch, false)));
+        assert_eq!(
+            peer_replay_state(audience),
+            PeerReplayState {
+                boot_epoch: Some(v107_epoch),
+                cache_capability: None,
+                msgpack_capability: None,
+            }
+        );
+        let mut interceptor = test_interceptor_for(audience, false);
+        interceptor
+            .call(rolling_mutation_request("Lock"))
+            .expect("authenticated rolling rollback to v1.0.7 must permit lock RPCs");
         clear_peer_capability(audience);
     }
 

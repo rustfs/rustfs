@@ -742,10 +742,58 @@ where
     .outcome()
 }
 
+fn scanner_usage_rpc_background_request() -> bool {
+    crate::workload_admission::scanner_node_admission().is_some()
+}
+
+/// Control-plane publication-fence probes (`scanner_verify_usage_watches`,
+/// `acquire_scanner_publication_leases`, `probe_scanner_activity`) must never
+/// inherit `RPC_BACKGROUND_REQUEST = true`, even when adaptive background
+/// admission is enabled.
+async fn run_usage_route_probe<F, Fut>(route_probe: &F) -> Option<ScannerCycleDeferReason>
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = Option<ScannerCycleDeferReason>> + Send,
+{
+    crate::storage_api::ecstore_with_rpc_background_request(false, route_probe()).await
+}
+
 pub(super) async fn store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence<
     F,
     Fut,
 >(
+    ctx: CancellationToken,
+    storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
+    receiver: mpsc::Receiver<DataUsageInfo>,
+    leader_epoch: Option<u64>,
+    initial_baseline: Option<DataUsagePersistBaseline>,
+    publication_fence: ScannerPublicationFence,
+    route_probe: F,
+) -> DataUsagePublicationResult
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = Option<ScannerCycleDeferReason>> + Send,
+{
+    let disk_io_cancel = ctx.clone();
+    crate::storage_api::ecstore_with_background_disk_io(
+        disk_io_cancel,
+        crate::storage_api::ecstore_with_rpc_background_request(
+            scanner_usage_rpc_background_request(),
+            store_data_usage_in_backend_with_outcome_inner(
+                ctx,
+                storeapi,
+                receiver,
+                leader_epoch,
+                initial_baseline,
+                publication_fence,
+                route_probe,
+            ),
+        ),
+    )
+    .await
+}
+
+async fn store_data_usage_in_backend_with_outcome_inner<F, Fut>(
     ctx: CancellationToken,
     storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
     mut receiver: mpsc::Receiver<DataUsageInfo>,
@@ -812,7 +860,7 @@ where
         } else {
             DATA_USAGE_OBJ_NAME_PATH.as_str()
         };
-        if let Some(reason) = route_probe().await {
+        if let Some(reason) = run_usage_route_probe(&route_probe).await {
             debug!(
                 target: "rustfs::scanner",
                 event = EVENT_SCANNER_PERSIST_STATE,
@@ -997,14 +1045,17 @@ where
                 };
                 let encoded =
                     Bytes::from(serde_json::to_vec(&primary).map_err(|_| EcstoreError::other("bucket-history encode failed"))?);
-                let saved = crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
-                    storeapi.clone(),
-                    DATA_USAGE_OBJ_NAME_PATH.as_str(),
-                    encoded,
-                    None,
-                    revision.preconditions(),
-                    scanner_publication_lease_fence.as_deref(),
-                    scope.clone(),
+                let saved = crate::workload_admission::pace_scanner_cache_save_for_foreground(
+                    &ctx,
+                    crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
+                        storeapi.clone(),
+                        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+                        encoded,
+                        None,
+                        revision.preconditions(),
+                        scanner_publication_lease_fence.as_deref(),
+                        scope.clone(),
+                    ),
                 )
                 .await;
                 drop(legacy_admission);
@@ -1192,7 +1243,7 @@ where
             if ctx.is_cancelled() {
                 break 'updates;
             }
-            if let Some(reason) = route_probe().await {
+            if let Some(reason) = run_usage_route_probe(&route_probe).await {
                 debug!(
                     target: "rustfs::scanner",
                     event = EVENT_SCANNER_PERSIST_STATE,
@@ -1251,14 +1302,17 @@ where
                     done_save();
                     break DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::PublicationLeaseDeadlineExceeded);
                 }
-                let save_result = crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
-                    storeapi.clone(),
-                    target_path,
-                    data.clone(),
-                    sha256hex.clone(),
-                    revision.preconditions(),
-                    scanner_publication_lease_fence.as_deref(),
-                    publication_scope.clone(),
+                let save_result = crate::workload_admission::pace_scanner_cache_save_for_foreground(
+                    &ctx,
+                    crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
+                        storeapi.clone(),
+                        target_path,
+                        data.clone(),
+                        sha256hex.clone(),
+                        revision.preconditions(),
+                        scanner_publication_lease_fence.as_deref(),
+                        publication_scope.clone(),
+                    ),
                 )
                 .await;
                 drop(legacy_publication_admission);
@@ -1323,7 +1377,7 @@ where
                     );
                 }
                 Err(e @ EcstoreError::ObjectNotFound(_, _)) => {
-                    if let Some(reason) = route_probe().await {
+                    if let Some(reason) = run_usage_route_probe(&route_probe).await {
                         warn!(
                             target: "rustfs::scanner",
                             event = EVENT_SCANNER_PERSIST_STATE,
@@ -1488,14 +1542,17 @@ where
 
         if backup_due {
             let done_save = Metrics::time(Metric::SaveUsage);
-            let backup_result = sync_data_usage_backup_from_primary_for_epoch_and_lease_and_fence_and_scope(
+            let backup_result = crate::workload_admission::pace_scanner_cache_save_for_foreground(
                 &ctx,
-                storeapi.clone(),
-                expected_publication_epoch,
-                remote_lease_deadline,
-                scanner_publication_lease_fence.as_deref(),
-                remote_lease_tokens.clone(),
-                Arc::clone(&lease_release_safe),
+                sync_data_usage_backup_from_primary_for_epoch_and_lease_and_fence_and_scope(
+                    &ctx,
+                    storeapi.clone(),
+                    expected_publication_epoch,
+                    remote_lease_deadline,
+                    scanner_publication_lease_fence.as_deref(),
+                    remote_lease_tokens.clone(),
+                    Arc::clone(&lease_release_safe),
+                ),
             )
             .await;
             done_save();
@@ -1701,4 +1758,110 @@ async fn cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::Method;
+    use rustfs_concurrency::adaptive::NodeAdmission;
+    use std::num::NonZeroU16;
+
+    #[tokio::test]
+    async fn usage_store_rpc_background_flag_tracks_node_admission() {
+        let _ = rustfs_credentials::set_global_rpc_secret("scanner-usage-store-rpc-bg-test-secret".to_string());
+
+        assert!(!scanner_usage_rpc_background_request());
+        let disabled_headers = crate::storage_api::ecstore_with_background_disk_io(
+            CancellationToken::new(),
+            crate::storage_api::ecstore_with_rpc_background_request(scanner_usage_rpc_background_request(), async {
+                crate::storage_api::ecstore_gen_signature_headers("/rustfs/rpc/read?disk=a", &Method::GET)
+                    .expect("HTTP signature")
+            }),
+        )
+        .await;
+        assert!(
+            !crate::storage_api::ecstore_rpc_background_admission(&disabled_headers).expect("parse disabled admission"),
+            "background RPC class must be false when scanner_node_admission() is None"
+        );
+        assert!(
+            !disabled_headers.contains_key("x-rustfs-rpc-background"),
+            "x-rustfs-rpc-background header must not be emitted when adaptive admission is disabled"
+        );
+
+        let owner = NodeAdmission::new(NonZeroU16::MIN);
+        let enabled_headers = crate::workload_admission::TEST_SCANNER_NODE_ADMISSION
+            .scope(owner, async {
+                assert!(scanner_usage_rpc_background_request());
+                crate::storage_api::ecstore_with_background_disk_io(
+                    CancellationToken::new(),
+                    crate::storage_api::ecstore_with_rpc_background_request(scanner_usage_rpc_background_request(), async {
+                        crate::storage_api::ecstore_gen_signature_headers("/rustfs/rpc/read?disk=a", &Method::GET)
+                            .expect("HTTP signature")
+                    }),
+                )
+                .await
+            })
+            .await;
+        assert!(
+            crate::storage_api::ecstore_rpc_background_admission(&enabled_headers).expect("parse enabled admission"),
+            "background RPC class should be true when scanner_node_admission() is Some"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_route_probe_clears_rpc_background_request_flag_even_when_nested() {
+        let _ = rustfs_credentials::set_global_rpc_secret("scanner-usage-store-rpc-bg-test-secret".to_string());
+
+        let (outer_background, probe_background, probe_has_header, after_probe_background) =
+            crate::storage_api::ecstore_with_background_disk_io(
+                CancellationToken::new(),
+                crate::storage_api::ecstore_with_rpc_background_request(true, async {
+                    let outer_headers =
+                        crate::storage_api::ecstore_gen_signature_headers("/rustfs/rpc/read?disk=a", &Method::GET)
+                            .expect("outer signature");
+                    let outer_bg = crate::storage_api::ecstore_rpc_background_admission(&outer_headers).expect("parse outer");
+
+                    let probe_headers = Arc::new(std::sync::Mutex::new(None));
+                    let probe_headers_capture = Arc::clone(&probe_headers);
+                    let reason = run_usage_route_probe(&move || {
+                        let probe_headers = Arc::clone(&probe_headers_capture);
+                        async move {
+                            let headers = crate::storage_api::ecstore_gen_signature_headers("/rustfs/rpc/probe", &Method::GET)
+                                .expect("probe signature");
+                            *probe_headers.lock().expect("probe headers lock") = Some(headers);
+                            None
+                        }
+                    })
+                    .await;
+                    assert!(reason.is_none());
+                    let probe_headers = probe_headers
+                        .lock()
+                        .expect("probe headers lock")
+                        .take()
+                        .expect("probe should have run");
+                    let probe_bg = crate::storage_api::ecstore_rpc_background_admission(&probe_headers).expect("parse probe");
+                    let probe_has_hdr = probe_headers.contains_key("x-rustfs-rpc-background");
+
+                    let after_headers =
+                        crate::storage_api::ecstore_gen_signature_headers("/rustfs/rpc/read?disk=a", &Method::GET)
+                            .expect("after signature");
+                    let after_bg = crate::storage_api::ecstore_rpc_background_admission(&after_headers).expect("parse after");
+
+                    (outer_bg, probe_bg, probe_has_hdr, after_bg)
+                }),
+            )
+            .await;
+
+        assert!(outer_background, "outer background scope should set background RPC class");
+        assert!(
+            !probe_background,
+            "route_probe must clear RPC_BACKGROUND_REQUEST even inside a background scope"
+        );
+        assert!(!probe_has_header, "route_probe must not emit x-rustfs-rpc-background header");
+        assert!(
+            after_probe_background,
+            "outer background RPC scope must remain intact after route_probe returns"
+        );
+    }
 }

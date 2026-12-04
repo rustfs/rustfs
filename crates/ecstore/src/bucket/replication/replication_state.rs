@@ -339,6 +339,13 @@ impl ReplicationStats {
         stats.record_resync_status(status, duration);
     }
 
+    /// Increment the counter for replication HEAD probes that encountered raw HTTP 405 on an error/retry path.
+    pub async fn inc_head405_retries(&self, bucket: &str) {
+        let mut cache = self.cache.write().await;
+        let stats = cache.entry(bucket.to_string()).or_insert_with(BucketReplicationStats::new);
+        stats.head405_retries = stats.head405_retries.saturating_add(1);
+    }
+
     /// Site replication update replica statistics
     #[allow(
         dead_code,
@@ -640,6 +647,10 @@ impl ReplicationStats {
             observed_node_count: u32::try_from(bucket_stats.len()).unwrap_or(u32::MAX),
             expected_node_count: u32::try_from(bucket_stats.len()).unwrap_or(u32::MAX),
             queue_scope: ReplicationMetricScope::ClusterAggregated,
+            head405_retries: bucket_stats
+                .iter()
+                .map(|stats| stats.replication_stats.head405_retries)
+                .fold(0u64, u64::saturating_add),
         };
 
         let qs = Default::default();
@@ -1221,6 +1232,38 @@ mod tests {
         assert_eq!(got.replication_stats.resync_failed_count, 1);
         assert_eq!(got.replication_stats.resync_canceled_count, 1);
         assert_eq!(got.replication_stats.resync_duration_ms, 3500);
+    }
+
+    #[tokio::test]
+    async fn test_head405_retries_increments_and_aggregates_across_peers() {
+        let stats = ReplicationStats::new();
+        stats.inc_head405_retries("repl-bucket").await;
+        stats.inc_head405_retries("repl-bucket").await;
+        let local = stats.get("repl-bucket").await;
+        assert_eq!(local.head405_retries, 2);
+
+        let aggregated = stats
+            .calculate_bucket_replication_stats(
+                "repl-bucket",
+                vec![
+                    BucketStats {
+                        replication_stats: BucketReplicationStats {
+                            head405_retries: 2,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    BucketStats {
+                        replication_stats: BucketReplicationStats {
+                            head405_retries: 5,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ],
+            )
+            .await;
+        assert_eq!(aggregated.replication_stats.head405_retries, 7);
     }
 
     #[test]

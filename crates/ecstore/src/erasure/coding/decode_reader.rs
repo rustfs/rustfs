@@ -789,11 +789,36 @@ where
         return Ok(false);
     }
     if !state.can_decode() {
+        if let Some(err) = state.parts_mut().1.iter_mut().find_map(|slot| match slot.take() {
+            Some(DiskError::Io(err)) if err.kind() == ErrorKind::InvalidData => Some(err),
+            other => {
+                *slot = other;
+                None
+            }
+        }) {
+            return Err(err);
+        }
         return Err(DiskError::ErasureReadQuorum.into());
     }
 
     let reconstruct_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
     if state.data_shards_complete(engine.data_shards()) {
+        if engine.parity_shards() > 0
+            && state.available_shards() > engine.data_shards()
+            && state.integrity.is_none()
+            && engine.engine_name() == crate::erasure::codec::bridge::GET_CODEC_STREAMING_ENGINE_RUSTFS
+        {
+            let shard_len = state.shards_mut().iter().flatten().next().map_or(0, |shard| shard.len());
+            if shard_len > 0 {
+                let erasure =
+                    crate::erasure::coding::Erasure::try_new(engine.data_shards(), engine.parity_shards(), engine.block_size())
+                        .map_err(|err| err.into_io_error())?;
+                if let Err(err) = erasure.verify_and_localize_corrupt_shard_buffers(state.shards_mut(), shard_len) {
+                    record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_RECONSTRUCT, reconstruct_stage_start);
+                    return Err(err);
+                }
+            }
+        }
         rustfs_io_metrics::record_get_object_reconstruct_outcome(
             metrics_path,
             engine.engine_name(),

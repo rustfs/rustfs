@@ -162,7 +162,12 @@ pub(crate) fn node_id(grid_host: &str) -> String {
 
 pub(crate) async fn execute(operation: MrfOperation) -> MrfReply {
     let result = match operation {
-        MrfOperation::Summary {} => management::lifecycle_summary().map(|summary| MrfReply::Summary { summary }),
+        MrfOperation::Summary {} => management::lifecycle_summary().map(|summary| {
+            if summary.active_responsibility_count > summary.held_count || summary.best_effort_queue_depth > 0 {
+                rustfs_common::mrf_channel::notify_mrf_peer_recovered();
+            }
+            MrfReply::Summary { summary }
+        }),
         MrfOperation::List { cursor, limit } => {
             mrf_queue::list_legacy_responsibilities(cursor, limit)
                 .await

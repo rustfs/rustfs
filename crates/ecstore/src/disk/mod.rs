@@ -533,7 +533,10 @@ impl Disk {
                 disk.try_publish_prepared_delete_local(volume, object, transaction, namespace_owner, work_budget)
                     .await
             }
-            Self::Remote(_) => Ok(None),
+            Self::Remote(disk) => disk
+                .try_publish_prepared_delete(volume, object, transaction)
+                .await
+                .map(|opt| opt.map(|(journal, sole, satisfied)| (journal, sole, satisfied, None))),
             #[cfg(feature = "dst")]
             Self::Sim(_) => Ok(None),
         }
@@ -563,10 +566,40 @@ impl Disk {
                 )
                 .await
             }
-            Self::Remote(_) => Ok(false),
+            Self::Remote(disk) => {
+                disk.try_finish_and_finalize_prepared_delete(volume, object, transaction, journal)
+                    .await
+            }
             #[cfg(feature = "dst")]
             Self::Sim(_) => Ok(false),
         }
+    }
+
+    pub async fn try_publish_prepared_delete_for_rpc(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+    ) -> Result<Option<(DeleteRecoveryJournal, bool, bool)>> {
+        self.try_publish_prepared_delete_local(volume, object, transaction, None, None)
+            .await
+            .map(|opt| {
+                opt.map(|(journal, sole, satisfied, state)| {
+                    drop(state);
+                    (journal, sole, satisfied)
+                })
+            })
+    }
+
+    pub async fn try_finish_and_finalize_prepared_delete_for_rpc(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+        journal: &DeleteRecoveryJournal,
+    ) -> Result<bool> {
+        self.try_finish_and_finalize_prepared_delete_local(volume, object, transaction, journal, None, None, None)
+            .await
     }
 
     pub(crate) async fn delete_version_recoverable_with_namespace_owner(
@@ -3163,6 +3196,15 @@ pub enum DeleteRecoveryRpcOperation {
     Exists {
         object: String,
     },
+    TryPublishPrepared {
+        object: String,
+        transaction: Uuid,
+    },
+    TryFinishAndFinalizePrepared {
+        object: String,
+        transaction: Uuid,
+        journal: Box<DeleteRecoveryJournal>,
+    },
 }
 
 impl DeleteRecoveryRpcOperation {
@@ -3175,6 +3217,7 @@ impl DeleteRecoveryRpcOperation {
             })
             | Self::ApplyVersion { .. }
             | Self::ApplyVersions { .. }
+            | Self::TryFinishAndFinalizePrepared { .. }
             | Self::Settle {
                 action: DeleteRecoveryAction::AdoptCommit { .. },
                 ..
@@ -3197,6 +3240,8 @@ pub enum DeleteRecoveryRpcReply {
     AppliedVersion,
     AppliedVersions(Vec<Option<u32>>),
     Evidence { present: bool },
+    TryPublishedPrepared(Option<(Box<DeleteRecoveryJournal>, bool, bool)>),
+    TryFinishedAndFinalizedPrepared(bool),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

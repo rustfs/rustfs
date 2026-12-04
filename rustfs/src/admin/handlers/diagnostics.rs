@@ -403,11 +403,20 @@ async fn collect_top_locks_with_clients(
 }
 
 async fn collect_top_locks(limit: usize) -> TopLocksResponse {
+    let _ = rustfs_lock::wait_for_pending_lock_releases(Duration::from_millis(250)).await;
+    let _ = rustfs_lock::client::local::reclaim_expired_local_guards().await;
     let manager = get_global_lock_manager();
     let clients = get_global_lock_clients()
         .map(|clients| clients.values().cloned().collect())
         .unwrap_or_default();
-    collect_top_locks_with_clients(limit, manager, clients).await
+    let mut response = collect_top_locks_with_clients(TOP_LOCKS_MAX_LIMIT, manager, clients).await;
+    response.locks.retain(|entry| !entry.object.is_empty());
+    response.total = response.locks.len();
+    response.truncated = response.total > limit;
+    if response.locks.len() > limit {
+        response.locks.truncate(limit);
+    }
+    response
 }
 
 fn parse_top_locks_limit(uri: &Uri) -> usize {
@@ -1828,7 +1837,7 @@ mod tests {
         let manager = Arc::new(GlobalLockManager::Enabled(Arc::new(FastObjectLockManager::new())));
         let client = Arc::new(LocalClient::with_manager(manager.clone()));
         let resource = ObjectKey::new("diag-bucket", "subsecond-read-lock");
-        // Half-second offset puts expiry between the t=30s and t=31s 1s reaper ticks.
+        // Half-second offset puts expiry (t=30.5s) between the t=30.4s and t=30.6s 200ms reaper ticks.
         let request = LockRequest::new(resource.clone(), LockType::Shared, "peer-n6").with_ttl(Duration::from_millis(30_500));
         assert!(
             client
@@ -1837,7 +1846,7 @@ mod tests {
                 .expect("shared lock acquisition should succeed")
                 .success
         );
-        // Let the lazily spawned 1s reaper initialize its interval at t=0 before advancing virtual time.
+        // Let the lazily spawned 200ms reaper initialize its interval at t=0 before advancing virtual time.
         tokio::task::yield_now().await;
 
         let clients: Vec<Arc<dyn rustfs_lock::client::LockClient>> = vec![client.clone()];
@@ -1863,12 +1872,12 @@ mod tests {
             LockStatus::Acquired
         );
 
-        // Step through the t=30.0s tick while the lease is still live (deadline is t=30.5s),
-        // then move to t=30.6s: the lease is expired, while the next 1s reaper tick is at t=31.0s.
+        // Step through the t=30.4s tick while the lease is still live (deadline is t=30.5s),
+        // then move to t=30.55s: the lease is expired, while the next 200ms reaper tick is at t=30.6s.
         // Calling top/locks must remain read-only and keep reporting the still-held physical guard.
-        tokio::time::advance(Duration::from_millis(400)).await;
+        tokio::time::advance(Duration::from_millis(800)).await;
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(600)).await;
+        tokio::time::advance(Duration::from_millis(150)).await;
         tokio::task::yield_now().await;
         let before_reap = collect_top_locks_with_clients(TOP_LOCKS_DEFAULT_LIMIT, manager.clone(), clients.clone()).await;
         let expired_entry = before_reap
@@ -1887,8 +1896,8 @@ mod tests {
             LockStatus::Expired
         );
 
-        // After the t=31.0s reaper tick runs, the background reaper frees the guard on its own.
-        tokio::time::advance(Duration::from_millis(500)).await;
+        // After the t=30.6s reaper tick runs, the background reaper frees the guard on its own.
+        tokio::time::advance(Duration::from_millis(100)).await;
         tokio::task::yield_now().await;
         let after_reap = collect_top_locks_with_clients(TOP_LOCKS_DEFAULT_LIMIT, manager, clients).await;
         assert!(after_reap.locks.is_empty(), "expired read lock must disappear after background reaping");

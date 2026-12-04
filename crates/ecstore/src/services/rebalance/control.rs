@@ -985,6 +985,206 @@ impl ECStore {
     }
 
     #[tracing::instrument(skip(self))]
+    pub async fn rebalance_pool_disk_stats(&self, buckets: &[String]) -> Vec<DiskStat> {
+        const MAX_SAMPLED_ENTRIES_PER_SET: usize = 50_000;
+
+        fn median_u64(values: &mut [u64]) -> Option<u64> {
+            if values.is_empty() {
+                return None;
+            }
+            values.sort_unstable();
+            Some(values[values.len() / 2])
+        }
+
+        let si = StorageAdminApi::storage_info(self).await;
+        let mut disk_stats = vec![DiskStat::default(); self.pools.len()];
+
+        let mut cluster_non_root = si
+            .disks
+            .iter()
+            .filter(|disk| !disk.root_disk && disk.total_space > 0)
+            .map(|disk| disk.total_space)
+            .collect::<Vec<_>>();
+        let cluster_median = median_u64(&mut cluster_non_root);
+
+        let user_buckets = buckets
+            .iter()
+            .filter(|bucket| !crate::bucket::utils::is_meta_bucketname(bucket))
+            .cloned()
+            .collect::<Vec<_>>();
+
+        for (pool_idx, pool) in self.pools.iter().enumerate() {
+            let Ok(pool_idx_i32) = i32::try_from(pool_idx) else {
+                continue;
+            };
+            let pool_disks = si
+                .disks
+                .iter()
+                .filter(|disk| disk.pool_index == pool_idx_i32)
+                .collect::<Vec<_>>();
+            if pool_disks.is_empty() {
+                continue;
+            }
+
+            let mut non_root = pool_disks
+                .iter()
+                .filter(|disk| !disk.root_disk && disk.total_space > 0)
+                .map(|disk| disk.total_space)
+                .collect::<Vec<_>>();
+            let mut all_pos = pool_disks
+                .iter()
+                .filter(|disk| disk.total_space > 0)
+                .map(|disk| disk.total_space)
+                .collect::<Vec<_>>();
+            let median_drive_total = median_u64(&mut non_root)
+                .or(cluster_median)
+                .or_else(|| median_u64(&mut all_pos))
+                .unwrap_or(0);
+
+            let expected_drives: usize = pool.disk_set.iter().map(|set| set.set_drive_count).sum();
+            let mut pool_capacity = 0_u64;
+            for disk in &pool_disks {
+                let effective_total = if median_drive_total > 0
+                    && ((disk.root_disk && cluster_median.is_some())
+                        || disk.total_space == 0
+                        || disk.total_space > median_drive_total.saturating_mul(2))
+                {
+                    median_drive_total
+                } else {
+                    disk.total_space
+                };
+                pool_capacity = pool_capacity.saturating_add(effective_total);
+            }
+            if median_drive_total > 0 && pool_disks.len() < expected_drives {
+                let missing = u64::try_from(expected_drives - pool_disks.len()).unwrap_or(0);
+                pool_capacity = pool_capacity.saturating_add(missing.saturating_mul(median_drive_total));
+            }
+
+            let mut owned_physical_bytes = 0_u64;
+            for set in &pool.disk_set {
+                let width = u64::try_from(set.set_drive_count.max(1)).unwrap_or(1);
+                let parity = u64::try_from(set.default_parity_count.min(set.set_drive_count.saturating_sub(1))).unwrap_or(0);
+                let data = width.saturating_sub(parity).max(1);
+
+                if let Ok(cache) =
+                    crate::data_usage::load_data_usage_cache(set.as_ref(), crate::data_usage::DATA_USAGE_CACHE_NAME).await
+                {
+                    let dui = cache.dui(crate::data_usage::DATA_USAGE_ROOT, &[]);
+                    if dui.is_complete_bucket_usage_snapshot() {
+                        let meta_overhead = dui.objects_total_count.saturating_mul(4096);
+                        let ec_bytes = dui
+                            .objects_total_size
+                            .saturating_mul(width)
+                            .div_ceil(data)
+                            .saturating_add(meta_overhead);
+                        owned_physical_bytes = owned_physical_bytes.saturating_add(ec_bytes);
+                        continue;
+                    }
+                }
+
+                let (online_disks, _) = set.get_online_disks_with_healing(false).await;
+                if online_disks.is_empty() {
+                    continue;
+                }
+                let listing_quorum = set.set_drive_count.div_ceil(2).max(1);
+                let sampled_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let sampled_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let option_disks = online_disks.into_iter().map(Some).collect::<Vec<_>>();
+
+                for bucket in &user_buckets {
+                    if sampled_entries.load(std::sync::atomic::Ordering::Relaxed) >= MAX_SAMPLED_ENTRIES_PER_SET {
+                        break;
+                    }
+                    let walk_rx = tokio_util::sync::CancellationToken::new();
+                    let resolver = rustfs_filemeta::MetadataResolutionParams {
+                        dir_quorum: listing_quorum,
+                        obj_quorum: listing_quorum,
+                        bucket: bucket.clone(),
+                        ..Default::default()
+                    };
+                    let record_entry =
+                        move |entry: rustfs_filemeta::MetaCacheEntry,
+                              bucket_name: &str,
+                              bytes_acc: &std::sync::atomic::AtomicU64,
+                              count_acc: &std::sync::atomic::AtomicUsize,
+                              cancel_tok: &tokio_util::sync::CancellationToken| {
+                            if !entry.is_object() {
+                                return;
+                            }
+                            let seen = count_acc.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            if seen >= MAX_SAMPLED_ENTRIES_PER_SET {
+                                cancel_tok.cancel();
+                            }
+                            let mut entry_bytes = 4096_u64;
+                            if let Ok(fivs) = entry.file_info_versions_with_free_versions(bucket_name) {
+                                let mut version_sum = 0_u64;
+                                for ver in &fivs.versions {
+                                    if !ver.deleted && !ver.is_remote() {
+                                        let logical = u64::try_from(ver.size.max(0)).unwrap_or(0);
+                                        let ec_bytes = logical.saturating_mul(width).div_ceil(data);
+                                        version_sum = version_sum.saturating_add(ec_bytes.saturating_add(4096));
+                                    } else {
+                                        version_sum = version_sum.saturating_add(1024);
+                                    }
+                                }
+                                if version_sum > 0 {
+                                    entry_bytes = version_sum;
+                                }
+                            }
+                            bytes_acc.fetch_add(entry_bytes, std::sync::atomic::Ordering::Relaxed);
+                        };
+
+                    let agreed_bucket = bucket.clone();
+                    let agreed_bytes = Arc::clone(&sampled_bytes);
+                    let agreed_count = Arc::clone(&sampled_entries);
+                    let agreed_cancel = walk_rx.clone();
+
+                    let partial_bucket = bucket.clone();
+                    let partial_bytes = Arc::clone(&sampled_bytes);
+                    let partial_count = Arc::clone(&sampled_entries);
+                    let partial_cancel = walk_rx.clone();
+
+                    let _ = crate::cache_value::metacache_set::list_path_raw(
+                        walk_rx,
+                        crate::cache_value::metacache_set::ListPathRawOptions {
+                            disks: option_disks.clone(),
+                            bucket: bucket.clone(),
+                            recursive: true,
+                            min_disks: listing_quorum,
+                            skip_walkdir_total_timeout: true,
+                            walkdir_stall_timeout: Some(std::time::Duration::from_secs(5)),
+                            agreed: Some(Box::new(move |entry: rustfs_filemeta::MetaCacheEntry| {
+                                record_entry(entry, &agreed_bucket, &agreed_bytes, &agreed_count, &agreed_cancel);
+                                Box::pin(async { Ok(()) })
+                            })),
+                            partial: Some(Box::new(
+                                move |entries: rustfs_filemeta::MetaCacheEntries, _: &[Option<crate::disk::error::DiskError>]| {
+                                    if let Some(entry) = entries.resolve(resolver.clone()) {
+                                        record_entry(entry, &partial_bucket, &partial_bytes, &partial_count, &partial_cancel);
+                                    }
+                                    Box::pin(async {})
+                                },
+                            )),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                }
+
+                owned_physical_bytes =
+                    owned_physical_bytes.saturating_add(sampled_bytes.load(std::sync::atomic::Ordering::Relaxed));
+            }
+
+            disk_stats[pool_idx] = DiskStat {
+                total_space: pool_capacity,
+                available_space: pool_capacity.saturating_sub(owned_physical_bytes),
+            };
+        }
+
+        disk_stats
+    }
+
+    #[tracing::instrument(skip(self))]
     pub async fn init_rebalance_meta(&self, bucktes: Vec<String>) -> Result<String> {
         info!(
             event = EVENT_REBALANCE_STATE,
@@ -994,18 +1194,8 @@ impl ECStore {
             bucket_count = bucktes.len(),
             "Initializing rebalance metadata"
         );
-        let si = StorageAdminApi::storage_info(self).await;
-
-        let mut disk_stats = vec![DiskStat::default(); self.pools.len()];
-
-        for disk in si.disks.iter() {
-            if disk.pool_index < 0 || disk_stats.len() <= disk.pool_index as usize {
-                continue;
-            }
-
-            disk_stats[disk.pool_index as usize].total_space += disk.total_space;
-            disk_stats[disk.pool_index as usize].available_space += disk.available_space;
-        }
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut disk_stats = self.rebalance_pool_disk_stats(&bucktes).await;
 
         #[cfg(test)]
         if let Some(overridden) = take_rebalance_disk_stats_override_for_test(self.id) {

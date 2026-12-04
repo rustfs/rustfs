@@ -299,6 +299,10 @@ pub(super) fn notify_scanner_cycle_recovery_wake() {
     SCANNER_CYCLE_RECOVERY_WAKE.notify_one();
 }
 
+fn register_scanner_recovery_wake() {
+    let _ = crate::storage_api::ecstore_register_scanner_recovery_wake_hook(Some(Arc::new(notify_scanner_cycle_recovery_wake)));
+}
+
 #[cfg(test)]
 struct ScannerCycleStatePersistTestHookGuard;
 
@@ -1235,6 +1239,7 @@ where
     let (startup_features, startup_maintenance_generation) = configure_scanner_defaults(&ctx, &startup_store).await;
     // Force init global sleeper so config is read once at startup.
     let _ = &*SCANNER_SLEEPER;
+    register_scanner_recovery_wake();
     if let Err(err) = refresh_scanner_runtime_config_from_global() {
         warn!(
             target: "rustfs::scanner",
@@ -1836,27 +1841,33 @@ where
     LockLost: Future<Output = ()>,
 {
     let fence_ctx = ctx.child_token();
-    let claim = claim_scanner_leadership(
-        &fence_ctx,
-        storeapi,
-        cycle_info,
-        cycle_revision,
-        leader_epoch,
-        allow_bootstrap_pending,
-        ScannerCycleResetPolicy::None,
-    );
-    tokio::pin!(claim);
-    tokio::pin!(lock_lost);
-    tokio::select! {
-        biased;
-        _ = &mut lock_lost => {
-            fence_ctx.cancel();
-            false
+    let claimed = {
+        let claim = claim_scanner_leadership(
+            &fence_ctx,
+            storeapi,
+            cycle_info,
+            cycle_revision,
+            leader_epoch,
+            allow_bootstrap_pending,
+            ScannerCycleResetPolicy::None,
+        );
+        tokio::pin!(claim);
+        tokio::pin!(lock_lost);
+        tokio::select! {
+            biased;
+            _ = &mut lock_lost => {
+                fence_ctx.cancel();
+                false
+            }
+            result = tokio::time::timeout(SCANNER_CYCLE_EPOCH_FENCE_TIMEOUT, &mut claim) => {
+                result.unwrap_or(false) && !fence_ctx.is_cancelled()
+            }
         }
-        result = tokio::time::timeout(SCANNER_CYCLE_EPOCH_FENCE_TIMEOUT, &mut claim) => {
-            result.unwrap_or(false) && !fence_ctx.is_cancelled()
-        }
+    };
+    if claimed {
+        record_scanner_leader_epoch_healthy(*leader_epoch);
     }
+    claimed
 }
 
 /// Scheduling and mutation witnesses retained across a clean local deadline.
@@ -2296,13 +2307,18 @@ where
         // fence remains enforced by the usage store and the cycle is advanced
         // as partial without acknowledging dirty usage.
         Ok(result)
-            if publication_plan.is_observational()
+            if (publication_plan.is_observational()
+                || (result.has_partial_bucket_progress() && !publication_plan.has_usage_update()))
                 && matches!(
                     result.status,
                     ScannerCycleStatus::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable)
                 ) =>
         {
-            None
+            if publication_plan.is_observational() {
+                None
+            } else {
+                scanner_local_publication_defer_reason(storeapi.as_ref(), true).await
+            }
         }
         Ok(result) => {
             final_data_usage_publication_defer_reason(storeapi.as_ref(), result.status, publication_plan.is_observational()).await
@@ -2475,7 +2491,7 @@ where
                         let usage_watch_proofs = usage_watch_proofs.clone();
                         let observational_only = route_probe_observational_only;
                         async move {
-                            if !storeapi.scanner_verify_usage_watches(&usage_watch_proofs).await {
+                            if !observational_only && !storeapi.scanner_verify_usage_watches(&usage_watch_proofs).await {
                                 return Some(ScannerCycleDeferReason::ActivityBaselineUnavailable);
                             }
                             if let Some((notification_system, grants)) = remote_lease_probe.as_ref()
@@ -3068,7 +3084,7 @@ where
         event = EVENT_SCANNER_CYCLE_STATE,
         component = LOG_COMPONENT_SCANNER,
         subsystem = LOG_SUBSYSTEM_RUNTIME,
-        cycle = cycle_info.current,
+        cycle = previous_cycle_info.current,
         scan_mode = ?scan_mode,
         state = "completed",
         duration = ?now.elapsed(),
@@ -3129,6 +3145,7 @@ where
     S: ScannerStorage,
 {
     let runtime_guard = ScannerRuntimeGuard::new();
+    register_scanner_recovery_wake();
     let (maintenance_features, maintenance_generation) = configure_scanner_defaults(&ctx, &storeapi).await;
     run_data_scanner_with_maintenance_state(
         ctx,
@@ -3562,6 +3579,8 @@ where
         .unwrap_or_default();
     if rebuild_from_quarantine {
         record_scanner_cycle_state_rebuilt_from_quarantine(cycle_info.next, leader_epoch);
+    } else {
+        record_scanner_leader_epoch_healthy(leader_epoch);
     }
     if usage_floor_startup == PersistedUsageFloorStartup::RecoveredLegacyIncompleteFence
         && let Err(err) = complete_legacy_incomplete_usage_floor_recovery(storeapi.clone(), leader_epoch).await
@@ -3580,6 +3599,9 @@ where
         global_metrics().set_cycle(None).await;
         finish_scanner_leader_iteration(false, "usage_floor_recovery_pending", error).await;
         return Ok(());
+    }
+    if usage_floor_startup == PersistedUsageFloorStartup::RecoveredLegacyIncompleteFence {
+        record_scanner_leader_epoch_healthy(leader_epoch);
     }
 
     let initial_pause_backlog_attempt = if usage_bootstrap_rebuild.pending() {
@@ -3775,7 +3797,7 @@ where
         let mut wait_plan =
             scanner_cycle_wait_plan(&runtime_config, clean_idle_backoff, backoff_enabled, randomized_cycle_delay_for);
         let superseded_retry_interval = scanner_superseded_retry_interval(superseded_backoff, &runtime_config);
-        let deferred_retry_interval = deferred_backoff.retry_interval(runtime_config.cycle_interval);
+        let deferred_retry_interval = scanner_deferred_retry_interval(deferred_backoff, &runtime_config);
         let scope_fallback_retry_interval = scanner_scope_fallback_retry_interval(scope_fallback_backoff, &runtime_config);
         let pending_maintenance_retry_interval =
             scanner_pending_maintenance_retry_interval(pending_maintenance_backoff, &runtime_config);
@@ -4617,8 +4639,10 @@ fn scanner_cycle_completion_outcome_for_result(
 ) -> ScannerCycleOutcome {
     let has_dirty_usage = scan_cycle_result.has_dirty_usage_to_acknowledge();
     let has_failed_dirty_usage = scan_cycle_result.has_failed_dirty_usage();
-    if scan_cycle_result.status == ScannerCycleStatus::Incomplete
-        && scan_cycle_result.has_partial_bucket_progress()
+    if matches!(
+        scan_cycle_result.status,
+        ScannerCycleStatus::Incomplete | ScannerCycleStatus::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable)
+    ) && scan_cycle_result.has_partial_bucket_progress()
         && !scan_cycle_result.has_usage_update()
         && !has_failed_dirty_usage
         && usage_persist_outcome == DataUsagePersistOutcome::NoUpdate
@@ -4740,6 +4764,34 @@ pub use backlog::{
 };
 #[cfg(test)]
 pub(crate) use cycle_state::encode_scanner_cycle_fence_for_test;
+/// Read the persisted nonconverged observational usage snapshot if present and valid.
+///
+/// This is a read-only helper for status/observability callers; it never mutates or
+/// repairs persisted scanner state.
+///
+/// # Errors
+/// Returns an error if the observed snapshot could not be read from storage.
+pub async fn read_scanner_observed_data_usage<S: ScannerObjectIO>(store: Arc<S>) -> Result<Option<DataUsageInfo>, ScannerError> {
+    let data = match read_config(store, DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str()).await {
+        Ok(data) => data,
+        Err(EcstoreError::ConfigNotFound) => return Ok(None),
+        Err(err) => {
+            return Err(ScannerError::Other(format!(
+                "failed to read persisted observed data usage snapshot: {err}"
+            )));
+        }
+    };
+    match serde_json::from_slice::<DataUsageInfo>(&data) {
+        Ok(info)
+            if info.usage_snapshot_converged == Some(false)
+                && (info.is_complete_bucket_usage_snapshot() || info.is_valid_partial_snapshot()) =>
+        {
+            Ok(Some(info))
+        }
+        Ok(_) | Err(_) => Ok(None),
+    }
+}
+
 pub use cycle_state::read_scanner_status_fence;
 pub use cycle_state::{
     SCANNER_RECOVERY_INTENT_ACTION_USAGE_FULL_REBUILD, ScannerCycleRecoveryMarker, ScannerCycleRecoveryStatus,

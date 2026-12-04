@@ -80,6 +80,7 @@ impl SetDisks {
             let lockers_count = lockers.len();
             let write_quorum = if lockers_count > 1 { (lockers_count / 2) + 1 } else { 1 };
             NamespaceLock::with_clients_and_quorum_shared(self.set_lock_namespace.clone(), lockers, write_quorum)
+                .with_canonical_coordinator(true)
         } else {
             NamespaceLock::with_local_manager_shared(self.set_lock_namespace.clone(), self.local_lock_manager.clone())
         };
@@ -453,6 +454,13 @@ impl SetDisks {
                         && disk.get_disk_location().set_idx.is_some()
                         && let disk::Disk::Local(local) = disk.as_ref()
                         && local.can_skip_background_probe().await
+                    {
+                        return None;
+                    }
+                    if !local_retired
+                        && disk.get_disk_location().set_idx.is_some()
+                        && let disk::Disk::Local(local) = disk.as_ref()
+                        && local.is_fault_recovery_active()
                     {
                         return None;
                     }
@@ -1731,5 +1739,68 @@ mod tests {
             .expect("delete_all public entry should stay in sync");
 
         drop(temp_dirs);
+    }
+
+    #[tokio::test]
+    async fn connect_disks_skips_closing_and_reconnecting_local_disk_with_active_fault_recovery() {
+        use disk::health_state::RuntimeDriveHealthState;
+
+        let format = FormatV3::new(1, 1);
+        let (_dir, endpoint, disk) = make_formatted_local_disk(0, &format).await;
+        assert!(disk.is_online().await, "initialize disk identity before fault injection");
+        let set = SetDisks::new(
+            "local-fault-recovery".to_owned(),
+            Arc::new(RwLock::new(vec![Some(disk.clone())])),
+            1,
+            0,
+            0,
+            0,
+            vec![endpoint.clone()],
+            format,
+            Vec::new(),
+        )
+        .await;
+
+        let disk::Disk::Local(local) = disk.as_ref() else {
+            panic!("fixture must use a local disk");
+        };
+        assert!(!local.is_fault_recovery_active());
+        let monitor_guard = local.enter_fault_recovery_monitor_for_test();
+        assert!(local.is_fault_recovery_active());
+        assert!(!disk.is_online().await);
+
+        for active_monitoring in [true, false] {
+            set.connect_disks_with_active_monitoring(active_monitoring).await;
+            let current = set.get_disks_internal().await[0]
+                .clone()
+                .expect("quarantined local disk must remain attached");
+            assert!(
+                Arc::ptr_eq(&current, &disk),
+                "active_monitoring={active_monitoring}: connect_disks must not close/replace a local disk with active fault recovery"
+            );
+            assert!(
+                !local.retirement_token().is_cancelled(),
+                "active_monitoring={active_monitoring}: quarantined local wrapper must not be retired"
+            );
+            assert_eq!(current.runtime_state(), RuntimeDriveHealthState::Offline);
+            assert!(local.is_fault_recovery_active());
+        }
+
+        // Once the recovery monitor stops (e.g. yielded on missing/unformatted disk),
+        // connect_disks resumes normal reconnect ownership.
+        drop(monitor_guard);
+        assert!(!local.is_fault_recovery_active());
+
+        set.connect_disks_with_active_monitoring(true).await;
+        let recovered = set.get_disks_internal().await[0]
+            .clone()
+            .expect("disk should reconnect after recovery monitor stops");
+        assert!(!Arc::ptr_eq(&recovered, &disk), "reconnect should install a fresh wrapper");
+        assert!(recovered.is_online().await);
+        recovered.close().await.expect("close reconnected disk");
+        runtime_sources::local_disk_map_handle()
+            .write()
+            .await
+            .remove(&endpoint.to_string());
     }
 }

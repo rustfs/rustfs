@@ -24,8 +24,8 @@ use time::OffsetDateTime;
 use tracing::error;
 
 use super::replication_config_boundary::{
-    ObjectOpts, ReplicationConfigurationExt as _, ReplicationRuleExt as _, invalid_replication_config_status_field,
-    legacy_role_target_arn, site_replication_rule_deployment_id,
+    ObjectOpts, ReplicationConfigurationExt as _, ReplicationRuleExt as _, effective_role_target_arn,
+    invalid_replication_config_status_field, site_replication_rule_deployment_id,
 };
 use super::replication_error_boundary::Result;
 use super::replication_filemeta_boundary::{
@@ -144,7 +144,7 @@ fn validate_delete_replication_config(
             )));
         }
 
-        let role = legacy_role_target_arn(&config.role).unwrap_or_default();
+        let role = effective_role_target_arn(config).unwrap_or_default();
         let mut role_destination = None;
         for rule in &config.rules {
             if rule.status.as_str() == Status::ENABLED.as_str() {

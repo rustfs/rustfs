@@ -177,10 +177,16 @@ pub struct RemoteS3EndpointSpec {
 impl RemoteS3EndpointSpec {
     /// Full endpoint URL (`scheme://host[:port]`) as handed to the SDK.
     pub fn endpoint_url(&self) -> String {
+        let trimmed = self.endpoint.trim();
+        if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            || trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            return trimmed.to_string();
+        }
         if self.secure {
-            format!("https://{}", self.endpoint)
+            format!("https://{trimmed}")
         } else {
-            format!("http://{}", self.endpoint)
+            format!("http://{trimmed}")
         }
     }
 
@@ -618,11 +624,30 @@ pub(crate) fn replication_request_checksum_calculation() -> RequestChecksumCalcu
     }
 }
 
+pub(crate) fn url_matches_configured_cluster_peer(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+        return false;
+    }
+    let Some(pools) = crate::runtime::global::get_global_endpoints_opt() else {
+        return false;
+    };
+    pools.0.iter().any(|pool| {
+        pool.endpoints.as_ref().iter().any(|ep| {
+            ep.url
+                .host_str()
+                .is_some_and(|peer_host| peer_host.eq_ignore_ascii_case(host))
+        })
+    })
+}
+
 /// Outbound gate for operator-configured remote endpoints (replication
 /// targets, on-demand migration sources). See
 /// `docs/operations/outbound-connection-policy.md`.
 pub fn validate_remote_endpoint(url: &Url) -> Result<(), OutboundUrlError> {
-    validate_remote_endpoint_inner(url, loopback_replication_targets_allowed())
+    validate_remote_endpoint_inner(url, loopback_replication_targets_allowed() || url_matches_configured_cluster_peer(url))
 }
 
 pub(crate) fn validate_remote_endpoint_inner(url: &Url, allow_loopback: bool) -> Result<(), OutboundUrlError> {
@@ -694,7 +719,11 @@ fn outbound_policy_error_to_remote_client_error(err: OutboundPolicyError) -> Rem
 /// storage endpoint (replication target or on-demand migration source).
 pub fn build_remote_endpoint_dns_resolver(url: &Url) -> Result<OutboundDnsResolver, RemoteS3ClientError> {
     OutboundPolicy::default()
-        .resolver_for_storage_endpoint(url, true, loopback_replication_targets_allowed())
+        .resolver_for_storage_endpoint(
+            url,
+            true,
+            loopback_replication_targets_allowed() || url_matches_configured_cluster_peer(url),
+        )
         .map_err(outbound_policy_error_to_remote_client_error)
 }
 
