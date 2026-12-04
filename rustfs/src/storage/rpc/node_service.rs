@@ -3606,8 +3606,9 @@ mod tests {
     };
     use crate::storage::rpc::node_service::heal::heal_topology_fingerprint;
     use crate::storage::storage_api::ecstore_disk::{
-        DiskAPI as _, MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartSourceOperation, RUSTFS_META_MULTIPART_BUCKET,
-        RUSTFS_META_TMP_BUCKET, capture_source_condition, require_source_condition, strip_native_controls,
+        DiskAPI as _, MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION, MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartSourceOperation,
+        RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET, capture_source_condition, require_source_condition,
+        strip_native_controls,
     };
     use crate::storage::storage_api::rpc_consumer::node_service::{DiskError, HealBucketInfo};
     use crate::storage::storage_api::set_tonic_canonical_body_digest;
@@ -6065,7 +6066,7 @@ mod tests {
             tonic::Code::PermissionDenied
         );
         let mut unsupported = message.clone();
-        unsupported.protocol_version += 1;
+        unsupported.protocol_version = u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION) + 1;
         assert_eq!(
             service
                 .recover_multipart_source(signed(unsupported))
