@@ -210,6 +210,14 @@ pub struct SourceGeometry {
     pub distribution: Vec<usize>,
 }
 impl SourceGeometry {
+    pub fn from_erasure(erasure: &rustfs_filemeta::ErasureInfo) -> Self {
+        Self {
+            data_blocks: erasure.data_blocks,
+            parity_blocks: erasure.parity_blocks,
+            block_size: erasure.block_size,
+            distribution: erasure.distribution.clone(),
+        }
+    }
     pub fn disks(&self) -> usize {
         self.data_blocks + self.parity_blocks
     }

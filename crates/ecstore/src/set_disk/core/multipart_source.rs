@@ -158,16 +158,44 @@ async fn inspect_slot_on_disk(
             lineage: lineage.clone(),
         },
     );
-    match recover_v2_on_disk(disk, v2_request, namespace_owner.clone()).await {
-        Ok(MultipartSourceV2Response::Inspected(inspection)) => Ok(InspectedSlot::from_v2(*inspection)),
-        Ok(_) => Err(DiskError::FileCorrupt),
-        Err(DiskError::UnsupportedDisk) => {
+    // Fall back to the v1 `Inspect` only when the peer itself does not speak protocol v2.
+    // An in-process disk always runs this binary's v2 engine, and a remote v2 peer answers
+    // with `protocol_version = 2`; an `UnsupportedDisk` returned by either engine is a real
+    // local refusal and must propagate rather than trigger a second (v1) inspection.
+    let v2_outcome = match disk.as_ref() {
+        crate::disk::Disk::Local(local) => {
+            #[cfg(test)]
+            let v1_only_peer = local.forces_v1_multipart_source_only();
+            #[cfg(not(test))]
+            let v1_only_peer = false;
+            if v1_only_peer {
+                None
+            } else {
+                Some(
+                    local
+                        .recover_multipart_source_v2_with_namespace_owner(v2_request, namespace_owner.clone())
+                        .await?,
+                )
+            }
+        }
+        crate::disk::Disk::Remote(remote) => remote.recover_multipart_source_v2_negotiated(v2_request).await?,
+        // The simulator implements only the v1 surface and models a v1-only peer.
+        #[cfg(feature = "dst")]
+        crate::disk::Disk::Sim(sim) => match sim.recover_multipart_source_v2(v2_request).await {
+            Ok(response) => Some(response),
+            Err(DiskError::UnsupportedDisk) => None,
+            Err(err) => return Err(err),
+        },
+    };
+    match v2_outcome {
+        Some(MultipartSourceV2Response::Inspected(inspection)) => Ok(InspectedSlot::from_v2(*inspection)),
+        Some(_) => Err(DiskError::FileCorrupt),
+        None => {
             match recover_on_disk(disk, request(path, MultipartSourceOperation::Inspect { lineage }), namespace_owner).await? {
                 MultipartSourceResponse::Inspected(inspection) => Ok(InspectedSlot::from_v1(inspection)),
                 _ => Err(DiskError::FileCorrupt),
             }
         }
-        Err(err) => Err(err),
     }
 }
 
@@ -926,6 +954,7 @@ pub(in crate::set_disk) async fn cleanup_source_metadata(
 }
 
 /// Disposition of a candidate upload directory during set-wide `ListMultipartUploads`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::set_disk) enum MultipartListingCandidateDisposition {
     ReadQuorumCandidate,
     QuorumRetiredNative,
@@ -933,8 +962,45 @@ pub(in crate::set_disk) enum MultipartListingCandidateDisposition {
     CorruptBelowQuorum,
 }
 
-/// Classify a candidate directory's metadata replies using the set's authoritative
-/// zero-size upload metadata read quorum (`ceil(N / 2)` when parity > 0).
+/// True when every healthy head is a native source of one valid `N`-disk geometry and the
+/// replies satisfy `SourceGeometry::is_quorum_retired(healthy_heads, missing_metadata)`.
+fn listing_heads_quorum_retired(
+    drives_per_set: usize,
+    metadata: &[rustfs_filemeta::FileInfo],
+    errors: &[Option<DiskError>],
+    healthy_heads: usize,
+    missing_metadata: usize,
+) -> bool {
+    let mut geometry: Option<SourceGeometry> = None;
+    for (fi, err) in metadata.iter().zip(errors) {
+        if err.is_some() {
+            continue;
+        }
+        if !recognized_native_source_controls(fi).unwrap_or(false) {
+            return false;
+        }
+        let candidate = SourceGeometry::from_erasure(&fi.erasure);
+        if candidate.validate().is_err()
+            || candidate.disks() != drives_per_set
+            || geometry.as_ref().is_some_and(|existing| existing != &candidate)
+        {
+            return false;
+        }
+        geometry = Some(candidate);
+    }
+    geometry.is_some_and(|geometry| geometry.is_quorum_retired(healthy_heads, missing_metadata))
+}
+
+/// Classify a candidate directory's metadata replies for `ListMultipartUploads`.
+///
+/// Listing visibility is a non-destructive read decision and uses the set's zero-size upload
+/// metadata read quorum (`ceil(N / 2)` when parity > 0), exactly as before write-quorum Abort:
+/// heads at read quorum are resolved as live candidates, and sub-read-quorum leftovers whose
+/// missing replies reach read quorum are omitted. `QuorumRetiredNative` only narrows that
+/// omission to native heads proven retired by `SourceGeometry::is_quorum_retired`, so their
+/// IDs are never synthesized for exact-key listings. Destructive or authoritative decisions
+/// (stale cleanup, Abort/Complete `NoSuchUpload`, `DeleteBucket`) require the write-quorum
+/// retirement predicate instead.
 pub(in crate::set_disk) fn classify_multipart_listing_candidate(
     drives_per_set: usize,
     default_parity_count: usize,
@@ -951,16 +1017,11 @@ pub(in crate::set_disk) fn classify_multipart_listing_candidate(
         .iter()
         .filter(|err| matches!(err, Some(DiskError::FileNotFound | DiskError::VolumeNotFound)))
         .count();
+    if healthy_heads > 0 && listing_heads_quorum_retired(drives_per_set, metadata, errors, healthy_heads, missing_metadata) {
+        return MultipartListingCandidateDisposition::QuorumRetiredNative;
+    }
     if missing_metadata >= read_quorum {
-        let has_native = metadata
-            .iter()
-            .zip(errors)
-            .any(|(fi, err)| err.is_none() && recognized_native_source_controls(fi).unwrap_or(false));
-        return if healthy_heads > 0 && has_native {
-            MultipartListingCandidateDisposition::QuorumRetiredNative
-        } else {
-            MultipartListingCandidateDisposition::AbsentOrPostCompletion
-        };
+        return MultipartListingCandidateDisposition::AbsentOrPostCompletion;
     }
     let corrupt_metadata = errors.iter().filter(|err| err.as_ref().is_some_and(&is_corrupt)).count();
     if corrupt_metadata > 0 && missing_metadata + corrupt_metadata >= read_quorum {
@@ -991,14 +1052,17 @@ pub(in crate::set_disk) async fn is_bucket_absence_candidate_retired(
     let (original, is_quorum_deleted) = if let Some(original) = observed.quorum_retired_original {
         (original, true)
     } else if let Some(original) = observed.certified_original {
+        let surviving_snapshots = observed.errors.iter().filter(|err| err.is_none()).count();
         let verified_missing = observed
             .errors
             .iter()
             .filter(|err| matches!(err, Some(DiskError::FileNotFound)))
             .count();
-        let write_quorum =
-            original.erasure.data_blocks + usize::from(original.erasure.data_blocks == original.erasure.parity_blocks);
-        (original, write_quorum > 0 && verified_missing >= write_quorum)
+        let geometry = SourceGeometry::from_erasure(&original.erasure);
+        let retired = geometry.validate().is_ok()
+            && geometry.disks() == disks.len()
+            && geometry.is_quorum_retired(surviving_snapshots, verified_missing);
+        (original, retired)
     } else {
         return Ok(false);
     };
@@ -1412,13 +1476,14 @@ pub(in crate::set_disk) async fn prepare_source_cleanup(
             };
             if inspection.root_missing && inspection.snapshot.is_none() {
                 return Ok(None);
-            }
+            };
             if !certificate.has_prepared_participant(slot, inspection.disk_id) {
                 return Ok(None);
             }
             let Some(disk) = disk.as_ref() else {
                 return Ok(None);
             };
+            let peer_supports_v2 = inspection.peer_supports_v2;
             let expected = inspection.snapshot.clone().ok_or(DiskError::ErasureWriteQuorum)?;
             match certificate {
                 NativeAbortCertificate::V1(v1) => {
@@ -1440,7 +1505,7 @@ pub(in crate::set_disk) async fn prepare_source_cleanup(
                             if proof.kind != MultipartAbortProofKind::Committed || proof.certificate_sha256 != Some(digest) {
                                 return Err(DiskError::FileCorrupt);
                             }
-                            Ok(Some((proof.round, proof.challenge, proof.snapshot)))
+                            Ok(Some((proof.round, proof.challenge, proof.snapshot, peer_supports_v2)))
                         }
                         Ok(_) | Err(DiskError::FileCorrupt) => Err(DiskError::FileCorrupt),
                         Err(_) => Ok(None),
@@ -1465,7 +1530,7 @@ pub(in crate::set_disk) async fn prepare_source_cleanup(
                             if proof.kind != MultipartAbortV2ProofKind::Committed || proof.certificate_sha256 != Some(digest) {
                                 return Err(DiskError::FileCorrupt);
                             }
-                            Ok(Some((proof.round, proof.challenge, proof.snapshot)))
+                            Ok(Some((proof.round, proof.challenge, proof.snapshot, peer_supports_v2)))
                         }
                         Ok(_) | Err(DiskError::FileCorrupt) => Err(DiskError::FileCorrupt),
                         Err(_) => Ok(None),
@@ -1477,8 +1542,9 @@ pub(in crate::set_disk) async fn prepare_source_cleanup(
     .await;
     let mut snapshots = Vec::with_capacity(disks.len());
     let mut committed_count = 0;
+    let mut v2_committed_count = 0;
     for result in committed {
-        let Some((proof_round, proof_challenge, snapshot)) = result? else {
+        let Some((proof_round, proof_challenge, snapshot, peer_supports_v2)) = result? else {
             snapshots.push(None);
             continue;
         };
@@ -1486,9 +1552,17 @@ pub(in crate::set_disk) async fn prepare_source_cleanup(
             return Err(DiskError::FileCorrupt);
         }
         committed_count += 1;
+        if peer_supports_v2 {
+            v2_committed_count += 1;
+        }
         snapshots.push(Some(snapshot));
     }
-    let required_commits = if certificate.as_v1().is_some() && missing_roots == 0 {
+    // A healthy all-participant v1 round may lose a peer between `PrepareAbort` and
+    // `CommitAbort`. Its uncommitted `Aborting` straggler is later closed by a v2 epoch+1
+    // round (`Prepared` + `RootMissing` proofs), so write-quorum commits suffice whenever at
+    // least `write_quorum` v2-capable cohort slots committed. Mixed sets with fewer v2 peers
+    // cannot run that recovery round and still require every participant to commit.
+    let required_commits = if certificate.as_v1().is_some() && missing_roots == 0 && v2_committed_count < q {
         disks.len()
     } else {
         q.saturating_sub(missing_roots)

@@ -153,12 +153,22 @@ pub(super) struct SourceStore {
     pub authority: ProofVerificationContext,
 }
 
-const MISSING_ABORT_FENCE_MAX_ENTRIES: usize = 16_384;
-const MISSING_ABORT_FENCE_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const MISSING_ABORT_FENCE_MAX_ENTRIES: usize = 65_536;
+const MISSING_ABORT_FENCE_MIN_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-/// Bounded in-memory absence fence recorded under `UploadEntry.lock` when a disk
-/// signs a `RootMissing` abort proof, preventing delayed `WriteMetadata(initial=true)`
-/// RPCs from creating an upload root without writing any tombstone files to disk.
+/// Bounded in-memory absence fence recorded under `UploadEntry.lock` (`SourceRW`) when a
+/// local disk signs a `RootMissing` abort proof, rejecting delayed in-flight
+/// `WriteMetadata(initial=true)` RPCs without creating any tombstone directories or files
+/// under `.rustfs.sys/multipart/`.
+///
+/// Process-local retention is sufficient because `SetDisks::new_multipart_upload` issues a
+/// single non-retried `write_unique_file_info` fan-out whose unary `WriteMetadata` gRPC is
+/// bounded by `get_max_timeout_duration()` (`DEFAULT_DRIVE_MAX_TIMEOUT_DURATION_SECS = 30s`):
+/// - If this storage node restarts after signing `RootMissing`, inbound HTTP/2 gRPC streams
+///   reset immediately on exit, and a new `CreateMultipartUpload` mints a fresh UUIDv4 path.
+/// - `effective_ttl()` enforces `>= max(30m, 4 * get_max_timeout_duration())`, exceeding the
+///   maximum lifetime of any in-flight unary `WriteMetadata` RPC even under custom timeouts.
+/// - `record()` prunes expired entries before applying the 65,536-entry cap.
 #[derive(Default)]
 pub(in crate::disk::local) struct MissingAbortFenceSet {
     inner: parking_lot::Mutex<MissingAbortFenceMap>,
@@ -171,13 +181,17 @@ struct MissingAbortFenceMap {
 }
 
 impl MissingAbortFenceSet {
+    fn effective_ttl() -> std::time::Duration {
+        MISSING_ABORT_FENCE_MIN_TTL.max(crate::disk::disk_store::get_max_timeout_duration().saturating_mul(4))
+    }
+
     fn normalize_scope(scope: &str) -> String {
         super::multipart_staging::upload_scope_root(scope, false).to_ascii_lowercase()
     }
 
-    fn prune_expired(map: &mut MissingAbortFenceMap, now: std::time::Instant) {
+    fn prune_expired(map: &mut MissingAbortFenceMap, now: std::time::Instant, ttl: std::time::Duration) {
         while let Some((_, front_ts)) = map.order.front() {
-            if now.saturating_duration_since(*front_ts) <= MISSING_ABORT_FENCE_TTL {
+            if now.saturating_duration_since(*front_ts) <= ttl {
                 break;
             }
             let (expired_key, expired_ts) = map.order.pop_front().expect("front checked");
@@ -193,9 +207,10 @@ impl MissingAbortFenceSet {
             return;
         }
         let now = std::time::Instant::now();
+        let ttl = Self::effective_ttl();
         let mut guard = self.inner.lock();
         let map = &mut *guard;
-        Self::prune_expired(map, now);
+        Self::prune_expired(map, now, ttl);
         map.entries.insert(key.clone(), now);
         map.order.push_back((key, now));
         if map.order.len() > MISSING_ABORT_FENCE_MAX_ENTRIES * 2 {
@@ -218,10 +233,11 @@ impl MissingAbortFenceSet {
             return false;
         }
         let now = std::time::Instant::now();
+        let ttl = Self::effective_ttl();
         let mut map = self.inner.lock();
-        Self::prune_expired(&mut map, now);
+        Self::prune_expired(&mut map, now, ttl);
         match map.entries.get(&key).copied() {
-            Some(ts) if now.saturating_duration_since(ts) <= MISSING_ABORT_FENCE_TTL => true,
+            Some(ts) if now.saturating_duration_since(ts) <= ttl => true,
             Some(_) => {
                 map.entries.remove(&key);
                 false

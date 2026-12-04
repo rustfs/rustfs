@@ -1999,6 +1999,11 @@ impl LocalDiskWrapper {
     }
 
     #[cfg(test)]
+    pub(crate) fn forces_v1_multipart_source_only(&self) -> bool {
+        self.force_v1_multipart_source_only.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_fail_multipart_source_recovery_with_timeout(&self, fail: bool) {
         self.fail_multipart_source_recovery_with_timeout
             .store(fail, Ordering::Release);
