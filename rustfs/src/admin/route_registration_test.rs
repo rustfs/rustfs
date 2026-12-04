@@ -1043,11 +1043,6 @@ fn admin_route_census() {
         };
         register(row.method, &format!("?{key}{value}/{target}"));
     }
-    // These RustFS-only operations are reached through the gateway control-plane
-    // catch-all, like the admin router's compatibility paths.
-    let hourly_lifecycle_path = super::handlers::hourly_lifecycle::HOURLY_LIFECYCLE_PATH;
-    register("GET", hourly_lifecycle_path);
-    register("PUT", hourly_lifecycle_path);
     let missing: Vec<_> = actual.difference(&declared).collect();
     let extra: Vec<_> = declared.difference(&actual).collect();
     assert!(

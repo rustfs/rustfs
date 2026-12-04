@@ -13,7 +13,7 @@ Buckets opted in to `RUSTFS_LOCKLESS_CACHE_BUCKETS` retain the concurrent write 
 
 ## API
 
-Use signed `GET` and `PUT` requests on `/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly`. The target bucket requires `s3:GetLifecycleConfiguration` for GET and `s3:PutLifecycleConfiguration` for PUT. A GET returns `version`, `revision`, and `rules`, with the revision also supplied as `ETag`.
+Use `GET` and `PUT` requests with a SigV4 `Authorization` header on `/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly`. The target bucket requires `s3:GetLifecycleConfiguration` for GET and `s3:PutLifecycleConfiguration` for PUT. A GET returns `version`, `revision`, and `rules`, with the revision also supplied as `ETag`.
 
 To replace the hourly configuration, send that ETag as `If-Match` and sign it along with the JSON body's SHA-256. Submit the full set of hourly rules. Use an empty `rules` array to clear the hourly configuration. A concurrent update returns `412 Precondition Failed`. Read the latest configuration before retrying.
 
