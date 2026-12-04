@@ -89,6 +89,10 @@ impl Drop for RegisteredProbe {
 
 async fn recovery_fixture(bucket: &str, before: bool, replace: bool, faulty: bool, eof: bool) -> Option<(usize, DataUsageEntry)> {
     let (dir, store) = setup_local_scanner_store(1, 1).await;
+    // This fixture controls when a replacement becomes available.
+    tokio::time::timeout(Duration::from_secs(30), store.pools[0].stop_endpoint_monitor_for_test())
+        .await
+        .expect("fixture endpoint monitor stops");
     clear_dirty_usage_buckets_for_tests();
     for name in [bucket, "unaffected-bucket"] {
         store

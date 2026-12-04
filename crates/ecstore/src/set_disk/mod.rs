@@ -6002,7 +6002,7 @@ impl SetDisks {
 
     async fn object_write_namespace_lock(&self, op: &str, bucket: &str, object: &str) -> Result<NamespaceLockWrapper> {
         let mut lock = self.new_ns_lock(bucket, object).await?;
-        if op == "put_object_commit" {
+        if matches!(op, "put_object_commit" | "delete_object" | "recover_delete") {
             lock.order_object_writes();
         }
         Ok(lock)

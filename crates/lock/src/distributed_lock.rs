@@ -53,6 +53,7 @@ const DEFERRED_UNLOCK_BACKOFF: [Duration; 5] = [
     Duration::from_secs(16),
 ];
 const LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const LOCK_ORDERED_ANCHOR_HEDGE_INTERVAL: Duration = Duration::from_millis(250);
 const ENV_LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF_MS: &str = "RUSTFS_LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF_MS";
 const DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_INITIAL_BACKOFF_MS: u64 = 5;
 const ENV_LOCK_ACQUIRE_RETRY_MAX_BACKOFF_MS: &str = "RUSTFS_LOCK_ACQUIRE_RETRY_MAX_BACKOFF_MS";
@@ -79,6 +80,13 @@ enum LockAcquireFailureKind {
     RetryableContention,
     AnchorContention,
     UnrecoverableQuorum,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockAcquireOrder {
+    Parallel,
+    Anchor,
+    ContendedAnchor,
 }
 
 #[derive(PartialEq, Eq)]
@@ -2235,7 +2243,8 @@ impl DistributedLock {
             let mut attempt_request = request.clone();
             // Give later writer attempts enough queue time to outlast readers that entered the gap.
             let exclusive = request.lock_type == LockType::Exclusive;
-            let exclusive_retry = exclusive && (attempt > 1 || contended_hint);
+            let ordered = self.order_object_writes && exclusive;
+            let exclusive_retry = exclusive && (attempt > 1 || (contended_hint && !ordered));
             let peer_wait_limit = if exclusive_retry {
                 LOCK_PEER_WRITER_RETRY_TIMEOUT
             } else if exclusive && !crate::fast_lock::is_publication_fence(&request.resource) {
@@ -2246,16 +2255,23 @@ impl DistributedLock {
             attempt_request.acquire_timeout = self.peer_acquire_timeout(remaining, peer_wait_limit);
             attempt_request.lock_id = LockId::new_unique(&request.resource);
 
-            // Object writers start at the anchor. An anchor-only refusal can represent
-            // a single stale or contended voter, so the next attempt may bypass it.
-            let serialize_on_anchor = (exclusive_retry || (self.order_object_writes && exclusive))
-                && !last_failure
-                    .as_ref()
-                    .is_some_and(|failure| matches!(failure.kind, LockAcquireFailureKind::AnchorContention));
-            let failure = match self
-                .acquire_lock_quorum_once(&attempt_request, deadline, serialize_on_anchor)
-                .await?
-            {
+            let anchor_reported_contention = last_failure
+                .as_ref()
+                .is_some_and(|failure| matches!(failure.kind, LockAcquireFailureKind::AnchorContention));
+            let order = if ordered {
+                // Give a responsive anchor one queued retry after its short
+                // contention probe, even if the caller came through a local queue.
+                if anchor_reported_contention && attempt == 2 {
+                    LockAcquireOrder::ContendedAnchor
+                } else {
+                    LockAcquireOrder::Anchor
+                }
+            } else if exclusive_retry && !anchor_reported_contention {
+                LockAcquireOrder::Anchor
+            } else {
+                LockAcquireOrder::Parallel
+            };
+            let failure = match self.acquire_lock_quorum_once(&attempt_request, deadline, order).await? {
                 LockAcquireQuorumResult::Granted(grants, mut stats) => {
                     stats.vote_rpcs_dispatched = stats.vote_rpcs_dispatched.saturating_add(dispatched_vote_rpcs);
                     stats.attempts = u32::try_from(attempt).unwrap_or(u32::MAX);
@@ -2340,12 +2356,12 @@ impl DistributedLock {
         &self,
         request: &LockRequest,
         quorum_deadline: Instant,
-        serialize_on_anchor: bool,
+        order: LockAcquireOrder,
     ) -> Result<LockAcquireQuorumResult> {
         let voter_count =
             u32::try_from(self.clients.len().max(1)).map_err(|_| LockError::internal("lock voter count exceeds u32"))?;
         let required_quorum = self.required_quorum(request.lock_type);
-        let mut awaiting_anchor = serialize_on_anchor && self.clients.len() > 1;
+        let mut awaiting_anchor = order != LockAcquireOrder::Parallel && self.clients.len() > 1;
         let attempt_started = Instant::now();
         let quorum_timeout = quorum_deadline.saturating_duration_since(attempt_started);
         if quorum_timeout.is_zero() {
@@ -2361,6 +2377,7 @@ impl DistributedLock {
         let mut next_client_index = 0usize;
         let mut dispatched_vote_rpcs = 0_u32;
         let mut had_voter_contention = false;
+        let mut using_fallback_anchor = false;
         let initial_target = if awaiting_anchor {
             1
         } else {
@@ -2385,7 +2402,14 @@ impl DistributedLock {
         // Let the anchor use its peer wait before hedging where the budget allows.
         // Keep at least half the round available for a quorum without the anchor.
         let first_hedge = if awaiting_anchor {
-            request.acquire_timeout.saturating_add(hedge_interval).min(quorum_timeout / 2)
+            let anchor_wait = if self.order_object_writes && order == LockAcquireOrder::Anchor {
+                // The peer's lock wait omits the RPC round-trip. A quick probe
+                // can still report authoritative contention before this hedge.
+                LOCK_ORDERED_ANCHOR_HEDGE_INTERVAL
+            } else {
+                request.acquire_timeout.saturating_add(hedge_interval)
+            };
+            anchor_wait.min(quorum_timeout / 2)
         } else {
             hedge_interval
         };
@@ -2395,6 +2419,10 @@ impl DistributedLock {
 
         while !round.pending.is_empty() {
             let next_retry = retries.iter().filter_map(|retry| retry.deadline).min();
+            // Once only the required voters remain, let one order the writers
+            // before asking the rest to vote.
+            let can_hedge = next_client_index < self.clients.len()
+                && (!awaiting_anchor || !self.order_object_writes || self.clients.len() - next_client_index >= required_quorum);
             let next_result = tokio::select! {
                 biased;
                 _ = &mut deadline_timer => None,
@@ -2415,21 +2443,26 @@ impl DistributedLock {
                     }
                     continue;
                 }
-                _ = &mut hedge_timer, if next_client_index < self.clients.len() => {
+                _ = &mut hedge_timer, if can_hedge => {
                     let now = Instant::now();
                     if now < quorum_deadline {
-                        // A silent anchor should not force one timer interval per voter.
-                        let target_pending = if awaiting_anchor {
+                        // Object writers probe one fallback at a time until a voter orders them.
+                        let target_pending = if awaiting_anchor && !self.order_object_writes {
+                            awaiting_anchor = false;
                             required_quorum.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
                         } else {
                             round.pending.len().saturating_add(1)
                         };
-                        awaiting_anchor = false;
                         self.spawn_lock_requests_until(
                             &mut round.pending, request, &mut next_client_index, target_pending, quorum_deadline, &mut dispatched_vote_rpcs,
                         );
                     }
-                    hedge_timer.as_mut().reset(now.checked_add(hedge_interval).unwrap_or(quorum_deadline));
+                    let wait = if awaiting_anchor {
+                        LOCK_ORDERED_ANCHOR_HEDGE_INTERVAL.min(quorum_deadline.saturating_duration_since(now) / 2)
+                    } else {
+                        hedge_interval
+                    };
+                    hedge_timer.as_mut().reset(now.checked_add(wait).unwrap_or(quorum_deadline));
                     continue;
                 }
             };
@@ -2442,6 +2475,12 @@ impl DistributedLock {
                 Ok(None) => break,
                 Ok(Some((idx, Ok(resp)))) => {
                     if resp.success {
+                        if awaiting_anchor && self.order_object_writes && idx > 0 {
+                            // A later anchor must not hold votes while waiting
+                            // for an earlier voter. Hand any late grant to cleanup.
+                            using_fallback_anchor = true;
+                            round.release_pending("distributed_lock_fallback_anchor_cleanup");
+                        }
                         let cache_fence_stamp = resp.cache_fence_stamp;
                         let lock_id = resp
                             .lock_info
@@ -2465,14 +2504,19 @@ impl DistributedLock {
                         // the same ID. A successful or still-pending voter is never retried.
                         if is_definitive_lock_contention(&error) {
                             had_voter_contention = true;
-                            // Before a hedge starts, let the anchor arbitrate contention
-                            // without acquiring partial votes at the remaining peers.
+                            // Let the newest anchor arbitrate contention until one
+                            // of the probes grants the request.
                             if awaiting_anchor {
+                                if idx + 1 < next_client_index && !round.pending.is_empty() {
+                                    continue;
+                                }
                                 // A required replacement must remain ordered on retry.
                                 let can_bypass_anchor = self.clients.len().saturating_sub(next_client_index) >= required_quorum;
+                                let achieved =
+                                    round.rollback("distributed_lock_anchor_rollback", "distributed_lock_anchor_cleanup");
                                 return Ok(LockAcquireQuorumResult::Failed(LockAcquireQuorumFailure {
                                     error,
-                                    achieved: 0,
+                                    achieved,
                                     kind: if can_bypass_anchor {
                                         LockAcquireFailureKind::AnchorContention
                                     } else {
@@ -2591,8 +2635,11 @@ impl DistributedLock {
             let unstarted_clients = self.clients.len().saturating_sub(next_client_index);
             // A split cohort must yield to competing callers. For transport
             // failures, retain the remaining replies to distinguish a retryable
-            // round from one that has actually lost too many voters.
-            if had_voter_contention && round.grants.len() + round.pending.len() + unstarted_clients < required_quorum {
+            // round from one that has actually lost too many voters. A fallback
+            // anchor can only form a quorum using the later slots.
+            if (had_voter_contention || using_fallback_anchor)
+                && round.grants.len() + round.pending.len() + unstarted_clients < required_quorum
+            {
                 break;
             }
         }
@@ -2649,9 +2696,9 @@ mod tests {
         BatchLockPeerDiagnostics, DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_INITIAL_BACKOFF_MS,
         DEFAULT_LOCK_ACQUIRE_ROUND_RETRY_MAX_BACKOFF_MS, DEFERRED_UNLOCK_BACKOFF, DistributedLock, HeldLockEntry,
         LOCK_ACQUIRE_RETRY_INITIAL_BACKOFF, LOCK_ACQUIRE_SPARE_HEDGES, LOCK_PEER_ACQUIRE_TIMEOUT,
-        LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT, LOCK_PEER_WRITER_RETRY_TIMEOUT, LockAcquireFailureKind, LockAcquireQuorumFailure,
-        LockAcquireQuorumResult, LockLostSignal, UNLOCK_RETRY_ATTEMPTS, UNLOCK_RETRY_BACKOFF, is_definitive_lock_contention,
-        is_remote_lock_rpc_failure, should_warn_lock_failure,
+        LOCK_PEER_EXCLUSIVE_PROBE_TIMEOUT, LOCK_PEER_WRITER_RETRY_TIMEOUT, LockAcquireFailureKind, LockAcquireOrder,
+        LockAcquireQuorumFailure, LockAcquireQuorumResult, LockLostSignal, UNLOCK_RETRY_ATTEMPTS, UNLOCK_RETRY_BACKOFF,
+        is_definitive_lock_contention, is_remote_lock_rpc_failure, should_warn_lock_failure,
     };
     use crate::{
         GlobalLockManager, LocalClient, LockCleanupOutcome, LockError, LockId, LockInfo, LockRequest, LockResponse, LockStats,
@@ -3183,7 +3230,7 @@ mod tests {
             LockRequest::new(ObjectKey::new("bucket", "hot"), LockType::Exclusive, "writer").with_acquire_timeout(budget);
         let started = Instant::now();
         let votes = lock
-            .acquire_lock_quorum_once(&request, started + budget, true)
+            .acquire_lock_quorum_once(&request, started + budget, LockAcquireOrder::Anchor)
             .await
             .expect("retry round");
         let LockAcquireQuorumResult::Granted(votes, _) = votes else {
@@ -4294,7 +4341,7 @@ mod tests {
             let started = tokio::time::Instant::now();
 
             let result = lock
-                .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, true)
+                .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, LockAcquireOrder::Anchor)
                 .await
                 .expect("the three remaining peers can form quorum");
 
@@ -4339,7 +4386,7 @@ mod tests {
                 .with_acquire_timeout(Duration::from_secs(1));
             let started = Instant::now();
 
-            lock.acquire_lock_quorum_once(&request, started + request.acquire_timeout, true)
+            lock.acquire_lock_quorum_once(&request, started + request.acquire_timeout, LockAcquireOrder::Anchor)
                 .await
                 .expect("ordered fallback round should complete");
 
@@ -4351,6 +4398,123 @@ mod tests {
                 assert_eq!(dispatched_at.duration_since(started), Duration::from_millis(50));
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordered_write_probes_only_one_replacement_while_the_anchor_is_silent() {
+        let peers: [Arc<SequencedClient>; 4] = std::array::from_fn(|index| {
+            let delay = match index {
+                0 => Duration::from_secs(30),
+                1 => Duration::from_millis(450),
+                _ => Duration::ZERO,
+            };
+            Arc::new(SequencedClient::new(vec![AcquirePlan::Success { delay }], Arc::default()))
+        });
+        let mut lock = DistributedLock::new(
+            "ordered-fallback".to_owned(),
+            peers.iter().map(|peer| peer.clone() as Arc<dyn LockClient>).collect(),
+            3,
+        );
+        lock.order_object_writes();
+        let writer = tokio::spawn(async move {
+            let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "writer")
+                .with_acquire_timeout(Duration::from_secs(5));
+            lock.acquire_guard(&request).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(275)).await;
+        assert_eq!(peers[0].requested_acquires.load(Ordering::SeqCst), 1);
+        assert_eq!(peers[1].requested_acquires.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            peers[2..]
+                .iter()
+                .all(|peer| peer.requested_acquires.load(Ordering::SeqCst) == 0),
+            "the slow fallback must order writers before the rest of the quorum votes"
+        );
+        let guard = writer.await.expect("writer task").expect("acquire").expect("write quorum");
+        assert_eq!(guard.entries.len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordered_write_retry_waits_at_an_anchor_that_reported_contention() {
+        for contended_hint in [false, true] {
+            let peers: [Arc<SequencedClient>; 4] = std::array::from_fn(|index| {
+                let plans = if index == 0 {
+                    vec![
+                        AcquirePlan::Failure {
+                            error: "Lock acquisition timeout",
+                            delay: Duration::ZERO,
+                        },
+                        AcquirePlan::Success {
+                            delay: Duration::from_millis(450),
+                        },
+                    ]
+                } else {
+                    vec![AcquirePlan::Success { delay: Duration::ZERO }]
+                };
+                Arc::new(SequencedClient::new(plans, Arc::default()))
+            });
+            let mut lock = DistributedLock::new(
+                "ordered-contention".to_owned(),
+                peers.iter().map(|peer| peer.clone() as Arc<dyn LockClient>).collect(),
+                3,
+            );
+            lock.order_object_writes();
+            let writer = tokio::spawn(async move {
+                let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "writer")
+                    .with_acquire_timeout(Duration::from_secs(5));
+                lock.acquire_guard_with_contended_hint(&request, contended_hint).await
+            });
+
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            assert_eq!(peers[0].requested_acquires.load(Ordering::SeqCst), 2);
+            assert!(
+                peers[1..]
+                    .iter()
+                    .all(|peer| peer.requested_acquires.load(Ordering::SeqCst) == 0)
+            );
+            let guard = writer.await.expect("writer task").expect("acquire").expect("write quorum");
+            assert_eq!(guard.entries.len(), 3);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordered_write_fallback_does_not_wait_for_an_earlier_vote() {
+        let peers: [Arc<SequencedClient>; 4] = std::array::from_fn(|index| {
+            let plans = match index {
+                0 => vec![
+                    AcquirePlan::Success {
+                        delay: Duration::from_secs(2),
+                    },
+                    AcquirePlan::Success { delay: Duration::ZERO },
+                ],
+                2 => vec![
+                    AcquirePlan::Failure {
+                        error: "Remote lock RPC timed out: peer request breaker is open",
+                        delay: Duration::ZERO,
+                    };
+                    2
+                ],
+                _ => vec![AcquirePlan::Success { delay: Duration::ZERO }; 2],
+            };
+            Arc::new(SequencedClient::new(plans, Arc::default()))
+        });
+        let mut lock = DistributedLock::new(
+            "ordered-fallback-late-vote".to_owned(),
+            peers.iter().map(|peer| peer.clone() as Arc<dyn LockClient>).collect(),
+            3,
+        );
+        lock.order_object_writes();
+        let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "writer")
+            .with_acquire_timeout(Duration::from_secs(5));
+        let guard = tokio::time::timeout(Duration::from_secs(1), lock.acquire_guard(&request))
+            .await
+            .expect("the fallback with insufficient later voters should yield to a fresh round")
+            .expect("acquire")
+            .expect("write quorum");
+        assert_eq!(peers[0].requested_acquires.load(Ordering::SeqCst), 2);
+        assert_eq!(guard.entries.len(), 3);
     }
 
     #[tokio::test(start_paused = true)]
@@ -4370,7 +4534,7 @@ mod tests {
             .with_acquire_timeout(Duration::from_secs(1));
 
         let failure = expect_quorum_failure(
-            lock.acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, true)
+            lock.acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, LockAcquireOrder::Anchor)
                 .await
                 .expect("contended replacement must finish the ordered round"),
         );
@@ -4401,7 +4565,7 @@ mod tests {
                 .with_acquire_timeout(Duration::from_secs(2));
 
             let result = lock
-                .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, true)
+                .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, LockAcquireOrder::Anchor)
                 .await
                 .expect("the first voter can report definitive contention");
 
@@ -4433,7 +4597,7 @@ mod tests {
         let started = tokio::time::Instant::now();
 
         let result = lock
-            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, true)
+            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, LockAcquireOrder::Anchor)
             .await
             .expect("the silent anchor must leave time for the remaining voters");
 
@@ -4793,7 +4957,7 @@ mod tests {
         tokio::time::advance(request.acquire_timeout).await;
 
         let failure = expect_quorum_failure(
-            lock.acquire_lock_quorum_once(&request, deadline, false)
+            lock.acquire_lock_quorum_once(&request, deadline, LockAcquireOrder::Parallel)
                 .await
                 .expect("expired round should finish without a peer request"),
         );
@@ -4838,7 +5002,7 @@ mod tests {
         let request = LockRequest::new(ObjectKey::new("bucket", "partial-grants"), LockType::Shared, "owner")
             .with_acquire_timeout(Duration::from_secs(1));
         let result = lock
-            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
+            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, LockAcquireOrder::Parallel)
             .await
             .expect("partial quorum should return a timeout response");
         let failure = expect_quorum_failure(result);
@@ -5048,7 +5212,7 @@ mod tests {
             let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
                 .with_acquire_timeout(Duration::from_secs(2));
             let result = lock
-                .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
+                .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, LockAcquireOrder::Parallel)
                 .await
                 .expect("round result");
             let failure = expect_quorum_failure(result);
@@ -5070,7 +5234,7 @@ mod tests {
             .with_acquire_timeout(Duration::from_secs(2));
         let started = Instant::now();
         let result = lock
-            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
+            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, LockAcquireOrder::Parallel)
             .await
             .expect("round result");
         let failure = expect_quorum_failure(result);
@@ -5107,7 +5271,7 @@ mod tests {
             .with_acquire_timeout(Duration::from_secs(2));
         let started = Instant::now();
         let result = lock
-            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
+            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, LockAcquireOrder::Parallel)
             .await
             .expect("round result");
         let failure = expect_quorum_failure(result);
@@ -5135,7 +5299,7 @@ mod tests {
         let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
             .with_acquire_timeout(Duration::from_secs(1));
         let result = lock
-            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, false)
+            .acquire_lock_quorum_once(&request, Instant::now() + request.acquire_timeout, LockAcquireOrder::Parallel)
             .await
             .expect("round result");
         let failure = expect_quorum_failure(result);
@@ -5251,7 +5415,7 @@ mod tests {
         let mut attempt = Box::pin(tokio::task::unconstrained(lock.acquire_lock_quorum_once(
             &request,
             Instant::now() + request.acquire_timeout,
-            false,
+            LockAcquireOrder::Parallel,
         )));
         assert!(matches!(poll!(&mut attempt), Poll::Pending));
         tokio::time::timeout(Duration::from_secs(1), async {

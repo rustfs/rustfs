@@ -16,6 +16,7 @@
 //! participant and related transaction for the exact key converges.
 
 use crate::disk::error::{DiskError, Result, RpcStatusError};
+use crate::disk::health_state::RuntimeDriveHealthState;
 use crate::disk::{
     DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryAction, DeleteRecoveryInspection, DeleteRecoveryJournal, DeleteRecoveryState,
     DeleteRecoveryVersionIdentity, DeleteTransactionId, DiskAPI, DiskStore, ReadOptions, is_unprotected_null_object,
@@ -1055,6 +1056,21 @@ impl SetDisks {
         object: &str,
         mut context: DeleteRecoveryContext<'_>,
     ) -> Result<DeleteRecoverySummary> {
+        // Settlement needs every drive. Leave it pending without competing
+        // for the key lock when a drive is already known to be unavailable.
+        let disks = self.disk_inventory().await;
+        if disks.len() != self.set_drive_count
+            || disks.iter().any(|disk| {
+                disk.as_ref()
+                    .is_none_or(|disk| disk.runtime_state() == RuntimeDriveHealthState::Offline)
+            })
+        {
+            return Ok(DeleteRecoverySummary {
+                pending: 1,
+                ..Default::default()
+            });
+        }
+
         // Lock order: caller's bucket lifecycle fence, then one exact key.
         let guard = Arc::new(
             self.acquire_write_lock_diag("recover_delete", bucket, object)
@@ -2144,8 +2160,9 @@ mod tests {
                 "an unproven prefix must not move its scan into background recovery"
             );
         }
+        let allowance = 32_768;
         for distinct_versions in [false, true] {
-            let budget = Arc::new(DeleteRecoveryWorkBudget::new(32_768));
+            let budget = Arc::new(DeleteRecoveryWorkBudget::new(allowance));
             let objects = (0..1000)
                 .map(|_| ObjectToDelete {
                     object_name: "prefix".to_owned(),
@@ -2163,12 +2180,21 @@ mod tests {
                     },
                 )
                 .await;
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| matches!(error, Some(StorageError::DeleteRecoveryWorkLimit))),
-                "repeated actions must not each obtain a new allowance: {distinct_versions}"
-            );
+            assert_eq!(errors.len(), 1000);
+            if distinct_versions {
+                assert!(
+                    errors
+                        .iter()
+                        .any(|error| matches!(error, Some(StorageError::DeleteRecoveryWorkLimit))),
+                    "distinct versions must share the request's work allowance"
+                );
+            } else {
+                assert!(errors.iter().all(Option::is_none), "identical actions share one successful no-op");
+                assert!(
+                    (1..allowance).contains(&budget.remaining()),
+                    "the shared action uses only part of the allowance"
+                );
+            }
             assert!(dirs.iter().all(|dir| {
                 std::fs::read_dir(dir.path().join(bucket).join("prefix"))
                     .map(|entries| entries.count() == 64)
@@ -2785,8 +2811,9 @@ mod tests {
     #[tokio::test]
     async fn delete_recovery_offline_bucket_reports_pending_without_hiding_exact_object_error() {
         let bucket = "recover-offline-status";
-        let (_dirs, store, _disks) = fixture(bucket).await;
-        store.pools[0].disk_set[0].disks.write().await[3] = None;
+        let (_dirs, store, disks) = fixture(bucket).await;
+        let set = &store.pools[0].disk_set[0];
+        set.disks.write().await[3] = None;
 
         let result = store
             .recover_delete_transactions(bucket, &HealOpts::default())
@@ -2801,6 +2828,22 @@ mod tests {
             .await
             .expect_err("exact-object workers require a typed retry error");
         assert!(matches!(error, crate::error::StorageError::ErasureReadQuorum));
+
+        let lock = set.new_ns_lock(bucket, "object").await.expect("create key lock");
+        let _guard = lock
+            .get_write_lock(std::time::Duration::from_secs(1))
+            .await
+            .expect("foreground owns the key lock");
+        disks[3].force_offline_for_test();
+        set.disks.write().await[3] = Some(disks[3].clone());
+        let recovery = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            set.recover_delete_object(bucket, "object", DeleteRecoveryContext::new(None, &|| true)),
+        )
+        .await
+        .expect("known-offline recovery must not wait on the foreground lock")
+        .expect("report pending recovery");
+        assert_eq!(recovery.pending, 1);
     }
 
     fn snapshot(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {

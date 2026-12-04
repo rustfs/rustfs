@@ -14752,6 +14752,12 @@ mod tests {
             return (paths.clone(), ecstore.clone());
         }
 
+        let env = create_stale_multipart_test_env().await;
+        let _ = STALE_MULTIPART_TEST_ENV.set(env.clone());
+        env
+    }
+
+    async fn create_stale_multipart_test_env() -> (Vec<PathBuf>, Arc<ECStore>) {
         let test_base_dir = format!("/tmp/rustfs_stale_multipart_test_{}", Uuid::new_v4());
         let temp_dir = PathBuf::from(&test_base_dir);
         if temp_dir.exists() {
@@ -14810,8 +14816,6 @@ mod tests {
             .map(|bucket| bucket.name)
             .collect();
         metadata_sys::init_bucket_metadata_sys(ecstore.clone(), buckets).await;
-
-        let _ = STALE_MULTIPART_TEST_ENV.set((disk_paths.clone(), ecstore.clone()));
 
         (disk_paths, ecstore)
     }
@@ -16770,6 +16774,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial]
     async fn stale_multipart_cleanup_preserves_partial_metadata_without_upload_part_warning() {
+        use crate::disk::DiskAPI as _;
         use tracing::instrument::WithSubscriber as _;
         #[derive(Clone, Default)]
         struct CapturedLogs(Arc<StdMutex<Vec<u8>>>);
@@ -16790,7 +16795,12 @@ mod tests {
             }
         }
 
-        let (paths, ecstore) = setup_test_env().await;
+        let (paths, ecstore) = create_stale_multipart_test_env().await;
+        let pool = &ecstore.pools[0];
+        tokio::time::timeout(StdDuration::from_secs(30), pool.stop_endpoint_monitor_for_test())
+            .await
+            .expect("fixture endpoint monitor stops");
+        let set = &pool.disk_set[0];
         let bucket = format!("stale-partial-{}", Uuid::new_v4().simple());
         create_test_bucket(&ecstore, &bucket).await;
         for copies in [1, 2] {
@@ -16820,7 +16830,6 @@ mod tests {
                 .collect();
             let original: Vec<_> = physical_paths
                 .iter()
-                .take(copies)
                 .map(|path| std::fs::read(path.join(STORAGE_FORMAT_FILE)).unwrap())
                 .collect();
             let info = super::get_file_info(
@@ -16836,9 +16845,19 @@ mod tests {
             )
             .unwrap();
             assert_eq!((info.erasure.data_blocks, info.erasure.parity_blocks), (2, 2));
-            for path in physical_paths.iter().skip(copies) {
-                fs::remove_dir_all(path).await.expect("remove selected metadata copies");
-            }
+            // An unreachable drive cannot attest that its upload metadata is absent.
+            let unavailable = {
+                let mut disks = set.disks.write().await;
+                disks
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(|(index, slot)| {
+                        let endpoint_index = slot.as_ref()?.get_disk_location().disk_idx.expect("fixture disk index");
+                        (endpoint_index >= copies).then(|| (index, slot.take().unwrap()))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(unavailable.len(), paths.len() - copies);
             if copies == 2 {
                 ecstore
                     .get_multipart_info(&bucket, &object, &upload.upload_id, &ObjectOptions::default())
@@ -16863,6 +16882,12 @@ mod tests {
             .with_subscriber(subscriber)
             .await;
             drop(recorder_guard);
+            {
+                let mut disks = set.disks.write().await;
+                for (index, disk) in unavailable {
+                    assert!(disks[index].replace(disk).is_none());
+                }
+            }
             for (path, expected) in physical_paths.iter().zip(&original) {
                 assert_eq!(fs::read(path.join(STORAGE_FORMAT_FILE)).await.unwrap(), *expected);
             }
@@ -16881,7 +16906,7 @@ mod tests {
                 "each observed recheck failure must increment the metric exactly once"
             );
             assert!(!log_output.contains("op=\"upload_part\""), "unexpected upload-part warning: {log_output}");
-            for path in physical_paths.iter().take(copies) {
+            for path in &physical_paths {
                 fs::remove_dir_all(path).await.unwrap();
             }
         }
