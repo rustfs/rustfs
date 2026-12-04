@@ -33,6 +33,7 @@ mod error;
 mod bucket_access;
 #[cfg(test)]
 pub(crate) use bucket_access::prepare_notification_configuration;
+pub(crate) mod bucket_config_delete;
 mod bucket_configs;
 mod bucket_core;
 mod bucket_replication_lifecycle;
@@ -173,10 +174,10 @@ fn register_one<O: Served>(builder: ServiceBuilder, backend: &Arc<GatewayBackend
 /// A table of served operations, one slice per family.
 pub(crate) type OperationTable = &'static [&'static [OpRow]];
 
-/// Every operation the gateway stack serves, in the order of the migration batches. A batch
-/// appends to its own family's `ROWS`; this list does not change.
+/// Every operation the gateway stack serves, grouped by family.
 pub(crate) static OPERATIONS: OperationTable = &[
     bucket_core::ROWS,
+    bucket_config_delete::ROWS,
     bucket_configs::ROWS,
     bucket_access::ROWS,
     bucket_replication_lifecycle::ROWS,
@@ -216,7 +217,13 @@ mod tests {
     fn every_operation_the_gateway_knows_is_served_by_one_row_or_by_none() {
         let names: Vec<&str> = rows(OPERATIONS).map(|row| row.name).collect();
         let served: BTreeSet<&str> = names.iter().copied().collect();
-        let known: BTreeSet<&str> = OperationSet::aws_full().names().collect();
+        let known: BTreeSet<&str> = OperationSet::aws_full()
+            .names()
+            .chain([
+                <bucket_config_delete::DeleteBucketNotificationConfiguration as rustfs_gateway::Operation>::NAME,
+                <bucket_config_delete::DeleteBucketLogging as rustfs_gateway::Operation>::NAME,
+            ])
+            .collect();
 
         assert_eq!(names.len(), served.len(), "an operation has two rows: {names:?}");
         assert!(!served.is_empty(), "the table serves nothing");
