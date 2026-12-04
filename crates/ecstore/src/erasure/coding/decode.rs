@@ -2257,7 +2257,7 @@ where
                 }
             } else if self.verify_reconstruction && self.erasure.parity_shards > 0 && state.available_shards() > self.data_shards
             {
-                let shard_len = state.shards_mut().iter().flatten().next().map_or(0, |shard| shard.len());
+                let shard_len = state.shards_mut().iter().flatten().map(ShardBuf::len).max().unwrap_or(0);
                 if shard_len > 0 {
                     match self.erasure.verify_and_localize_corrupt_shard_buffers_with_budget(
                         state.shards_mut(),
@@ -2273,6 +2273,12 @@ where
                                     }
                                     if idx < self.readers.len() {
                                         self.readers[idx] = None;
+                                    }
+                                    if let Some(reopener) = self.deferred_reopeners.get_mut(idx) {
+                                        *reopener = None;
+                                    }
+                                    if let Some(hedged) = self.hedged_readers.get_mut(idx) {
+                                        *hedged = false;
                                     }
                                 }
                                 if let Some(evidence) = &self.repair_evidence {
@@ -3014,7 +3020,7 @@ impl Erasure {
             None
         };
         let decode_result = if proof.is_none() && self.parity_shards > 0 && available_shards > self.data_shards {
-            let stripe_shard_len = shards.iter().flatten().next().map_or(0, |shard| shard.len());
+            let stripe_shard_len = shards.iter().flatten().map(ShardBuf::len).max().unwrap_or(0);
             match self.verify_and_localize_corrupt_shard_buffers_with_budget(
                 shards,
                 stripe_shard_len,

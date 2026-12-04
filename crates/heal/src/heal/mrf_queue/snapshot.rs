@@ -274,6 +274,7 @@ fn select_snapshot(selected: &mut Option<CommittedSnapshot>, candidate: Committe
 #[cfg(test)]
 tokio::task_local! {
     static TEST_RECOVERY_DISK_DELAY: (std::path::PathBuf, std::time::Duration);
+    static TEST_RECOVERY_PAYLOAD_DELAY: (std::path::PathBuf, std::time::Duration);
 }
 
 #[cfg(test)]
@@ -285,8 +286,41 @@ async fn maybe_delay_recovery_disk_for_test(disk: &EcstoreDiskStore) {
     }
 }
 
+#[cfg(test)]
+async fn maybe_delay_recovery_payload_for_test(disk: &EcstoreDiskStore) {
+    if let Ok(Some(delay)) =
+        TEST_RECOVERY_PAYLOAD_DELAY.try_with(|(path, delay)| (EcstoreDiskAPI::path(disk.as_ref()) == *path).then_some(*delay))
+    {
+        tokio::time::sleep(delay).await;
+    }
+}
+
 fn recovery_read_timed_out(message: &'static str) -> SnapshotError {
     SnapshotError::Read(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
+}
+
+fn is_incomplete_scan_error(error: &SnapshotError) -> bool {
+    match error {
+        SnapshotError::Read(err) => err.kind() == std::io::ErrorKind::TimedOut,
+        SnapshotError::Disk(EcstoreDiskError::Timeout | EcstoreDiskError::DiskOngoingReq | EcstoreDiskError::SourceStalled) => {
+            true
+        }
+        SnapshotError::Disk(EcstoreDiskError::Io(err)) => err.kind() == std::io::ErrorKind::TimedOut,
+        _ => false,
+    }
+}
+
+fn is_verified_disk_corruption(error: &EcstoreDiskError) -> bool {
+    matches!(
+        error,
+        EcstoreDiskError::FileCorrupt
+            | EcstoreDiskError::CorruptedFormat
+            | EcstoreDiskError::CorruptedBackend
+            | EcstoreDiskError::BitrotHashAlgoInvalid
+            | EcstoreDiskError::LessData
+            | EcstoreDiskError::MoreData
+            | EcstoreDiskError::PartMissingOrCorrupt
+    )
 }
 
 async fn read_committed(disks: &[EcstoreDiskStore], limit: usize) -> Result<Option<CommittedSnapshot>, SnapshotError> {
@@ -301,14 +335,20 @@ async fn read_committed_with_stats(
     let disks = distinct_journal_disks(disks.iter());
     let mut selected = None;
     let mut damaged = None;
+    let mut incomplete = None;
+    let mut unresolved_payloads: Vec<(Manifest, SnapshotError)> = Vec::new();
     let mut identities = HashMap::new();
     // Single-replica checkpoints (both newly published and legacy) can live on
     // any individual disk. Overlap the small manifest reads across every disk
     // without post-quorum straggler early-drop or cooldown skipping so faster
     // stale peers can never hide a slower disk's sole newer checkpoint or
     // unsupported future manifest, while still bounding truly hung disks via
-    // the per-disk recovery timeout. A payload is loaded only when its manifest
-    // has no already verified identical replica.
+    // the per-disk recovery timeout. Distinguish an unobserved/timed-out scan
+    // (or an unverified decoded manifest whose payload could not be read) from
+    // verified corruption so an incomplete scan never returns an older
+    // generation as authoritative or lets publication choose a slot from stale
+    // state. A payload is loaded only when its manifest has no already verified
+    // identical replica.
     let manifests = journal_disk_io_all_bounded(&disks, |disk| async move {
         #[cfg(test)]
         maybe_delay_recovery_disk_for_test(&disk).await;
@@ -323,51 +363,99 @@ async fn read_committed_with_stats(
         let manifests = match outcome {
             Ok(manifests) => manifests,
             Err(_) => {
-                damaged = Some(recovery_read_timed_out("MRF checkpoint manifest read timed out"));
+                incomplete.get_or_insert_with(|| recovery_read_timed_out("MRF checkpoint manifest read timed out"));
                 continue;
             }
         };
         for (slot, manifest) in manifests.into_iter().enumerate() {
-            let candidate = async {
-                let Some(manifest) = manifest? else {
-                    return Ok(None);
-                };
-                if let Some(stats) = stats.as_deref_mut() {
-                    stats.record_file(manifest.len())?;
-                }
-                let header = Manifest::decode(&manifest, limit)?;
-                // A verified replica already supplies the exact payload named by
-                // this manifest. Still inspect every manifest for newer commits,
-                // conflicting histories and unsupported formats.
-                if identities.get(&header.sequence) == Some(&header) {
-                    return Ok(None);
-                }
-                let payload = tokio::time::timeout(
-                    MRF_JOURNAL_RECOVERY_DISK_TIMEOUT,
-                    read_bounded_with_stats(&disk, PAYLOAD_PATHS[slot], header.payload_len, stats.as_deref_mut()),
-                )
-                .await
-                .map_err(|_| recovery_read_timed_out("MRF checkpoint payload read timed out"))??
-                .ok_or(SnapshotError::Corrupt)?;
-                CommittedSnapshot::from_manifest(slot, header, payload).map(Some)
-            }
-            .await;
-            match candidate {
-                Ok(Some(candidate)) => {
-                    if identities
-                        .insert(candidate.manifest.sequence, candidate.manifest)
-                        .is_some_and(|previous| previous != candidate.manifest)
-                    {
-                        return Err(SnapshotError::Conflict);
+            let manifest = match manifest {
+                Ok(Some(manifest)) => manifest,
+                Ok(None) => continue,
+                Err(SnapshotError::Unsupported) => return Err(SnapshotError::Unsupported),
+                Err(error) => {
+                    if is_incomplete_scan_error(&error) {
+                        incomplete.get_or_insert(error);
+                    } else {
+                        damaged = Some(error);
                     }
-                    select_snapshot(&mut selected, candidate)?;
+                    continue;
                 }
-                Ok(None) => {}
+            };
+            if let Some(stats) = stats.as_deref_mut()
+                && let Err(error) = stats.record_file(manifest.len())
+            {
+                damaged = Some(error);
+                continue;
+            }
+            let header = match Manifest::decode(&manifest, limit) {
+                Ok(header) => header,
                 // A future committed format may supersede all readable slots.
                 Err(SnapshotError::Unsupported) => return Err(SnapshotError::Unsupported),
-                Err(error) => damaged = Some(error),
+                Err(error) => {
+                    damaged = Some(error);
+                    continue;
+                }
+            };
+            // A verified replica already supplies the exact payload named by
+            // this manifest. Still inspect every manifest for newer commits,
+            // conflicting histories and unsupported formats.
+            if identities.get(&header.sequence) == Some(&header) {
+                continue;
             }
+            let payload_stats = stats.as_deref_mut();
+            let payload_result = tokio::time::timeout(MRF_JOURNAL_RECOVERY_DISK_TIMEOUT, async {
+                #[cfg(test)]
+                maybe_delay_recovery_payload_for_test(&disk).await;
+                read_bounded_with_stats(&disk, PAYLOAD_PATHS[slot], header.payload_len, payload_stats).await
+            })
+            .await;
+            let payload = match payload_result {
+                Ok(Ok(Some(payload))) => payload,
+                Ok(Ok(None)) => {
+                    damaged = Some(SnapshotError::Corrupt);
+                    continue;
+                }
+                Ok(Err(SnapshotError::Disk(error))) if is_verified_disk_corruption(&error) => {
+                    damaged = Some(SnapshotError::Disk(error));
+                    continue;
+                }
+                Ok(Err(error @ (SnapshotError::Disk(_) | SnapshotError::Read(_)))) => {
+                    unresolved_payloads.push((header, error));
+                    continue;
+                }
+                Ok(Err(error)) => {
+                    damaged = Some(error);
+                    continue;
+                }
+                Err(_) => {
+                    unresolved_payloads.push((header, recovery_read_timed_out("MRF checkpoint payload read timed out")));
+                    continue;
+                }
+            };
+            let candidate = match CommittedSnapshot::from_manifest(slot, header, payload) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    damaged = Some(error);
+                    continue;
+                }
+            };
+            if identities
+                .insert(candidate.manifest.sequence, candidate.manifest)
+                .is_some_and(|previous| previous != candidate.manifest)
+            {
+                return Err(SnapshotError::Conflict);
+            }
+            select_snapshot(&mut selected, candidate)?;
         }
+    }
+    if let Some(error) = incomplete {
+        return Err(error);
+    }
+    if let Some((_, error)) = unresolved_payloads
+        .into_iter()
+        .find(|(header, _)| identities.get(&header.sequence) != Some(header))
+    {
+        return Err(error);
     }
     match (selected, damaged) {
         (Some(snapshot), _) => Ok(Some(snapshot)),
@@ -599,7 +687,8 @@ where
 
 /// Read a companion only from replicas that also contain its matching
 /// committed checkpoint. Differing companions for the same checkpoint fail
-/// closed rather than selecting one replica arbitrarily.
+/// closed rather than selecting one replica arbitrarily, and an incomplete
+/// (timed-out) scan defers rather than ignoring an unobserved replica.
 pub async fn read_committed_companion(
     disks: &[EcstoreDiskStore],
     owner: Uuid,
@@ -613,6 +702,7 @@ pub async fn read_committed_companion(
         #[cfg(test)]
         maybe_delay_recovery_disk_for_test(&disk).await;
         let mut disk_error = None;
+        let mut incomplete_error = None;
         let mut checkpoint_slot = None;
         for (slot, (manifest_path, payload_path)) in MANIFEST_PATHS.into_iter().zip(PAYLOAD_PATHS).enumerate() {
             let manifest_bytes = match read_bounded(&disk, manifest_path, MANIFEST_LEN).await {
@@ -620,8 +710,10 @@ pub async fn read_committed_companion(
                 Ok(None) => continue,
                 Err(error @ SnapshotError::Unsupported) => return Err(error),
                 Err(error) => {
-                    if disk_error.is_none() {
-                        disk_error = Some(error);
+                    if is_incomplete_scan_error(&error) {
+                        incomplete_error.get_or_insert(error);
+                    } else {
+                        disk_error.get_or_insert(error);
                     }
                     continue;
                 }
@@ -631,12 +723,16 @@ pub async fn read_committed_companion(
                 Ok(_) | Err(SnapshotError::Corrupt) | Err(SnapshotError::TooLarge) => continue,
                 Err(error) => return Err(error),
             };
+            #[cfg(test)]
+            maybe_delay_recovery_payload_for_test(&disk).await;
             let payload = match read_bounded(&disk, payload_path, manifest.payload_len).await {
                 Ok(Some(payload)) => payload,
                 Ok(None) => continue,
                 Err(error) => {
-                    if disk_error.is_none() {
-                        disk_error = Some(error);
+                    if is_incomplete_scan_error(&error) {
+                        incomplete_error.get_or_insert(error);
+                    } else {
+                        disk_error.get_or_insert(error);
                     }
                     continue;
                 }
@@ -645,6 +741,9 @@ pub async fn read_committed_companion(
                 checkpoint_slot = Some(slot);
                 break;
             }
+        }
+        if let Some(error) = incomplete_error {
+            return Err(error);
         }
         let Some(checkpoint_slot) = checkpoint_slot else {
             return match disk_error {
@@ -658,6 +757,7 @@ pub async fn read_committed_companion(
                 Some(error) => Err(error),
                 None => Ok(None),
             },
+            Err(error) if is_incomplete_scan_error(&error) => Err(error),
             Err(error) => Err(disk_error.unwrap_or(error)),
         }
     })
@@ -665,8 +765,15 @@ pub async fn read_committed_companion(
 
     let mut selected: Option<Vec<u8>> = None;
     let mut first_error = None;
+    let mut incomplete = None;
     for (_, outcome) in per_disk {
-        let outcome = outcome.unwrap_or_else(|_| Err(recovery_read_timed_out("MRF checkpoint companion read timed out")));
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                incomplete.get_or_insert_with(|| recovery_read_timed_out("MRF checkpoint companion read timed out"));
+                continue;
+            }
+        };
         match outcome {
             Ok(Some(companion)) => {
                 if selected.as_ref().is_some_and(|existing| existing != &companion) {
@@ -677,13 +784,17 @@ pub async fn read_committed_companion(
             Ok(None) => {}
             Err(error @ SnapshotError::Unsupported) => return Err(error),
             Err(error) => {
-                if first_error.is_none() {
-                    first_error = Some(error);
+                if is_incomplete_scan_error(&error) {
+                    incomplete.get_or_insert(error);
+                } else {
+                    first_error.get_or_insert(error);
                 }
             }
         }
     }
-    if selected.is_some() {
+    if let Some(error) = incomplete {
+        Err(error)
+    } else if selected.is_some() {
         Ok(selected)
     } else if let Some(error) = first_error {
         Err(error)
@@ -2459,5 +2570,259 @@ mod tests {
             matches!(unsupported, Err(SnapshotError::Unsupported)),
             "slow 4th disk's unsupported future manifest must not be hidden: {unsupported:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn manifest_timeout_past_recovery_window_defers_replay_and_publication() {
+        const COMPANIONS: [&str; 2] = [".heal-mrf-lifecycle.0.bin", ".heal-mrf-lifecycle.1.bin"];
+
+        let root = TempDir::new().expect("test directory");
+        let fast_0 = disk(&root, "fast-0").await;
+        let fast_1 = disk(&root, "fast-1").await;
+        let fast_2 = disk(&root, "fast-2").await;
+        let slow_3 = disk(&root, "slow-3").await;
+        let slow_path = EcstoreDiskAPI::path(slow_3.as_ref());
+
+        let owner = Uuid::new_v4();
+        let gen_1 = payload("gen-1-older");
+        let gen_2 = payload("gen-2-newer");
+        let gen_3 = payload("gen-3-attempted-publish");
+
+        for fast in [&fast_0, &fast_1, &fast_2] {
+            commit(fast, 0, owner, 1, &gen_1).await;
+        }
+        install(&fast_0, COMPANIONS[0], b"gen-1-companion").await;
+        commit(&slow_3, 1, owner, 2, &gen_2).await;
+        install(&slow_3, COMPANIONS[1], b"gen-2-companion").await;
+
+        let disks = [fast_0.clone(), fast_1.clone(), fast_2.clone(), slow_3.clone()];
+        let timeout_delay = MRF_JOURNAL_RECOVERY_DISK_TIMEOUT + std::time::Duration::from_secs(1);
+
+        // Cross the actual MRF_JOURNAL_RECOVERY_DISK_TIMEOUT on the slow 4th disk's
+        // manifest read. Even though 3 fast disks hold valid generation 1, neither
+        // committed replay nor recovery/companion inspection may accept it.
+        let started = std::time::Instant::now();
+        let mut stats = SnapshotReadStats::default();
+        let (committed, recovery, companion) = TEST_RECOVERY_DISK_DELAY
+            .scope((slow_path.clone(), timeout_delay), async {
+                tokio::join!(
+                    read_committed_with_stats(&disks, 4096, Some(&mut stats)),
+                    read_recovery_snapshot(&disks, 4096),
+                    read_committed_companion(&disks, owner, 1, &COMPANIONS, 4096, 4096),
+                )
+            })
+            .await;
+        assert!(
+            started.elapsed() >= MRF_JOURNAL_RECOVERY_DISK_TIMEOUT,
+            "manifest timeout test must cross MRF_JOURNAL_RECOVERY_DISK_TIMEOUT (elapsed {:?})",
+            started.elapsed()
+        );
+        assert_eq!(
+            stats.file_reads, 4,
+            "3 fast disks must have loaded their seq=1 manifests and shared payload before slow_3 timed out"
+        );
+        assert!(
+            matches!(committed, Err(SnapshotError::Read(ref err)) if err.kind() == std::io::ErrorKind::TimedOut),
+            "timed-out manifest scan must fail closed instead of accepting seq=1: {committed:?}"
+        );
+        assert!(
+            matches!(recovery, Err(SnapshotError::Read(ref err)) if err.kind() == std::io::ErrorKind::TimedOut),
+            "recovery inspection must defer on timed-out manifest scan: {recovery:?}"
+        );
+        assert!(
+            matches!(companion, Err(SnapshotError::Read(ref err)) if err.kind() == std::io::ErrorKind::TimedOut),
+            "companion scan must defer when a replica times out: {companion:?}"
+        );
+
+        // Publication must also defer instead of picking a slot from the stale scan.
+        let published = TEST_RECOVERY_DISK_DELAY
+            .scope((slow_path, timeout_delay), async {
+                publish_committed_snapshot(&disks, owner, 3, &gen_3, 4096).await
+            })
+            .await;
+        assert!(
+            matches!(published, Err(SnapshotError::Read(ref err)) if err.kind() == std::io::ErrorKind::TimedOut),
+            "publication must fail closed when manifest scan times out: {published:?}"
+        );
+        for fast in [&fast_0, &fast_1, &fast_2] {
+            assert!(
+                matches!(
+                    EcstoreDiskAPI::read_all(fast.as_ref(), RUSTFS_META_BUCKET, MANIFEST_PATHS[1]).await,
+                    Err(EcstoreDiskError::FileNotFound | EcstoreDiskError::VolumeNotFound)
+                ),
+                "deferred publication must not write slot 1 manifest on fast peers"
+            );
+            assert!(
+                matches!(
+                    EcstoreDiskAPI::read_all(fast.as_ref(), RUSTFS_META_BUCKET, PAYLOAD_PATHS[1]).await,
+                    Err(EcstoreDiskError::FileNotFound | EcstoreDiskError::VolumeNotFound)
+                ),
+                "deferred publication must not stage slot 1 payload on fast peers"
+            );
+        }
+        assert_eq!(
+            EcstoreDiskAPI::read_all(slow_3.as_ref(), RUSTFS_META_BUCKET, PAYLOAD_PATHS[1])
+                .await
+                .expect("slow disk seq=2 payload must remain intact")
+                .as_ref(),
+            gen_2.as_slice()
+        );
+
+        // Once the slow disk responds normally, generation 2 is recovered intact.
+        let recovered = read_committed(&disks, 4096)
+            .await
+            .expect("scan succeeds once slow disk recovers")
+            .expect("generation 2 must be recovered");
+        assert_eq!(recovered.sequence(), 2);
+        assert_eq!(recovered.payload(), gen_2.as_slice());
+    }
+
+    #[tokio::test]
+    async fn newer_manifest_with_payload_timeout_never_accepts_older_generation() {
+        let root = TempDir::new().expect("test directory");
+        let fast_0 = disk(&root, "fast-0").await;
+        let fast_1 = disk(&root, "fast-1").await;
+        let fast_2 = disk(&root, "fast-2").await;
+        let slow_3 = disk(&root, "slow-3").await;
+        let slow_path = EcstoreDiskAPI::path(slow_3.as_ref());
+
+        let owner = Uuid::new_v4();
+        let gen_1 = payload("gen-1-older");
+        let gen_2 = payload("gen-2-newer");
+        let gen_3 = payload("gen-3-attempted-publish");
+
+        for fast in [&fast_0, &fast_1, &fast_2] {
+            commit(fast, 0, owner, 1, &gen_1).await;
+        }
+        commit(&slow_3, 1, owner, 2, &gen_2).await;
+
+        let disks = [fast_0.clone(), fast_1.clone(), fast_2.clone(), slow_3.clone()];
+        let reversed = [slow_3.clone(), fast_0.clone(), fast_1.clone(), fast_2.clone()];
+        let timeout_delay = MRF_JOURNAL_RECOVERY_DISK_TIMEOUT + std::time::Duration::from_secs(1);
+
+        // Disk 3 serves its seq=2 manifest promptly, then stalls ONLY on its
+        // payload read past MRF_JOURNAL_RECOVERY_DISK_TIMEOUT. Neither disk order
+        // may accept the older seq=1 snapshot from fast_0..2 as authoritative.
+        let started = std::time::Instant::now();
+        let mut stats_fwd = SnapshotReadStats::default();
+        let mut stats_rev = SnapshotReadStats::default();
+        let (fwd, rev, recovery) = TEST_RECOVERY_PAYLOAD_DELAY
+            .scope((slow_path.clone(), timeout_delay), async {
+                tokio::join!(
+                    read_committed_with_stats(&disks, 4096, Some(&mut stats_fwd)),
+                    read_committed_with_stats(&reversed, 4096, Some(&mut stats_rev)),
+                    read_recovery_snapshot(&disks, 4096),
+                )
+            })
+            .await;
+        assert!(
+            started.elapsed() >= MRF_JOURNAL_RECOVERY_DISK_TIMEOUT,
+            "payload timeout test must cross MRF_JOURNAL_RECOVERY_DISK_TIMEOUT (elapsed {:?})",
+            started.elapsed()
+        );
+        assert_eq!(
+            stats_fwd.file_reads, 5,
+            "forward scan must decode slow_3's seq=2 manifest after loading seq=1 from fast peers"
+        );
+        assert_eq!(
+            stats_rev.file_reads, 5,
+            "reverse scan must decode slow_3's seq=2 manifest and load seq=1 from fast peers"
+        );
+        assert!(
+            matches!(fwd, Err(SnapshotError::Read(ref err)) if err.kind() == std::io::ErrorKind::TimedOut),
+            "forward scan with timed-out newer payload must never accept seq=1: {fwd:?}"
+        );
+        assert!(
+            matches!(rev, Err(SnapshotError::Read(ref err)) if err.kind() == std::io::ErrorKind::TimedOut),
+            "reverse scan with timed-out newer payload must never accept seq=1: {rev:?}"
+        );
+        assert!(
+            matches!(recovery, Err(SnapshotError::Read(ref err)) if err.kind() == std::io::ErrorKind::TimedOut),
+            "recovery scan with timed-out newer payload must fail closed: {recovery:?}"
+        );
+
+        // Publication must also defer when a known newer manifest's payload times out.
+        let published = TEST_RECOVERY_PAYLOAD_DELAY
+            .scope((slow_path, timeout_delay), async {
+                publish_committed_snapshot(&disks, owner, 3, &gen_3, 4096).await
+            })
+            .await;
+        assert!(
+            matches!(published, Err(SnapshotError::Read(ref err)) if err.kind() == std::io::ErrorKind::TimedOut),
+            "publication must fail closed when newer manifest payload times out: {published:?}"
+        );
+        for fast in [&fast_0, &fast_1, &fast_2] {
+            assert!(
+                matches!(
+                    EcstoreDiskAPI::read_all(fast.as_ref(), RUSTFS_META_BUCKET, MANIFEST_PATHS[1]).await,
+                    Err(EcstoreDiskError::FileNotFound | EcstoreDiskError::VolumeNotFound)
+                ),
+                "deferred publication must not write slot 1 manifest on fast peers"
+            );
+            assert!(
+                matches!(
+                    EcstoreDiskAPI::read_all(fast.as_ref(), RUSTFS_META_BUCKET, PAYLOAD_PATHS[1]).await,
+                    Err(EcstoreDiskError::FileNotFound | EcstoreDiskError::VolumeNotFound)
+                ),
+                "deferred publication must not stage slot 1 payload on fast peers"
+            );
+        }
+        assert_eq!(
+            EcstoreDiskAPI::read_all(slow_3.as_ref(), RUSTFS_META_BUCKET, PAYLOAD_PATHS[1])
+                .await
+                .expect("slow disk seq=2 payload must remain intact")
+                .as_ref(),
+            gen_2.as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_corrupt_newer_payload_still_falls_back_to_valid_committed_snapshot() {
+        let root = TempDir::new().expect("test directory");
+        let fast_0 = disk(&root, "fast-0").await;
+        let fast_1 = disk(&root, "fast-1").await;
+        let fast_2 = disk(&root, "fast-2").await;
+        let corrupt_3 = disk(&root, "corrupt-3").await;
+
+        let owner = Uuid::new_v4();
+        let gen_1 = payload("gen-1-valid");
+        let gen_2 = payload("gen-2-corrupt-payload");
+        let gen_3 = payload("gen-3-successor");
+
+        for fast in [&fast_0, &fast_1, &fast_2] {
+            commit(fast, 0, owner, 1, &gen_1).await;
+        }
+        let mut corrupt_bytes = gen_2.clone();
+        corrupt_bytes[0] ^= 0xff;
+        install(&corrupt_3, PAYLOAD_PATHS[1], &corrupt_bytes).await;
+        install(&corrupt_3, MANIFEST_PATHS[1], &manifest(owner, 2, &gen_2)).await;
+
+        let mut disks = [fast_0, fast_1, fast_2, corrupt_3];
+        for _ in 0..2 {
+            let recovered = read_committed(&disks, 4096)
+                .await
+                .expect("verified corrupt payload on one disk must fall back to valid committed snapshot")
+                .expect("valid seq=1 snapshot must be selected");
+            assert_eq!(recovered.sequence(), 1);
+            assert_eq!(recovered.slot(), 0);
+            assert_eq!(recovered.payload(), gen_1.as_slice());
+            disks.reverse();
+        }
+
+        let publication = publish_committed_snapshot(&disks, owner, 3, &gen_3, 4096)
+            .await
+            .expect("verified corrupt payload must not block successor publication");
+        assert_eq!(publication.sequence, 3);
+        assert_eq!(publication.slot, 1);
+        assert!(
+            publication.manifest_replicas >= 1,
+            "healthy replicas should commit successor: {publication:?}"
+        );
+        let recovered = read_committed(&disks, 4096)
+            .await
+            .expect("read successor after publication")
+            .expect("successor committed");
+        assert_eq!(recovered.sequence(), 3);
+        assert_eq!(recovered.payload(), gen_3.as_slice());
     }
 }

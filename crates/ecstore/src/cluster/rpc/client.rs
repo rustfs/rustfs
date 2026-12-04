@@ -1337,32 +1337,20 @@ fn apply_peer_capabilities_response_for_connection_inner(
             &audience, old_epoch, new_epoch, capable,
         );
         let retired_active = rustfs_lock::client::local::promote_authenticated_owner_incarnation(&audience, new_epoch);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let owner = audience.clone();
-            handle.spawn(async move {
-                let _ = rustfs_lock::client::local::reclaim_stale_local_guards_for_authenticated_incarnation(
-                    &owner,
-                    new_epoch,
-                    retired_active,
-                )
-                .await;
-            });
-        }
+        let _ = rustfs_lock::client::local::reclaim_stale_local_guards_for_authenticated_incarnation_sync(
+            &audience,
+            new_epoch,
+            retired_active,
+        );
         super::remote_locker::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
         super::remote_disk::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
     } else if let Some((new_epoch, capable)) = first_authenticated_boot {
         let retired_active = rustfs_lock::client::local::promote_authenticated_owner_incarnation(&audience, new_epoch);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let owner = audience.clone();
-            handle.spawn(async move {
-                let _ = rustfs_lock::client::local::reclaim_stale_local_guards_for_authenticated_incarnation(
-                    &owner,
-                    new_epoch,
-                    retired_active,
-                )
-                .await;
-            });
-        }
+        let _ = rustfs_lock::client::local::reclaim_stale_local_guards_for_authenticated_incarnation_sync(
+            &audience,
+            new_epoch,
+            retired_active,
+        );
         if capable {
             super::internode_data_transport::on_authenticated_peer_capable_first_boot(&audience);
         }
@@ -3649,7 +3637,7 @@ mod tests {
         assert!(!rustfs_lock::client::local::is_local_owner_incarnation_retired(&audience, old_epoch));
 
         // Authenticated boot-epoch proof promotes new_epoch, synchronously retires old_epoch,
-        // and reclaims old_epoch's orphaned guard asynchronously.
+        // and synchronously reclaims old_epoch's orphaned guard before returning.
         apply_peer_replay_response(
             audience.clone(),
             PeerReplayState::default(),
@@ -3659,19 +3647,14 @@ mod tests {
             rustfs_lock::client::local::is_local_owner_incarnation_retired(&audience, old_epoch),
             "authenticated boot proof must synchronously retire previous active incarnation"
         );
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while local_client
+        assert!(
+            local_client
                 .check_status(&old_req.lock_id)
                 .await
                 .expect("check old status")
-                .is_some()
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("authenticated boot proof must reclaim stale incarnation guard");
+                .is_none(),
+            "authenticated boot proof must synchronously reclaim stale incarnation guard"
+        );
 
         let new_req = LockRequest::new(key, LockType::Exclusive, &audience)
             .with_owner_incarnation(new_epoch)
@@ -3679,6 +3662,103 @@ mod tests {
             .with_acquire_timeout(Duration::from_millis(50));
         assert!(local_client.acquire_lock(&new_req).await.expect("new grant").success);
         assert!(local_client.release(&new_req.lock_id).await.expect("release new grant"));
+        clear_peer_capability(&audience);
+    }
+
+    #[tokio::test]
+    async fn authenticated_boot_proof_reclaims_stale_guards_synchronously_without_tokio_runtime() {
+        use rustfs_lock::{GlobalLockManager, LocalClient, LockClient, LockRequest, LockType, ObjectKey};
+
+        let audience = format!("auth-sync-no-rt-reclaim-{}:9000", Uuid::new_v4());
+        let initial_epoch = Uuid::new_v4();
+        let epoch_one = Uuid::new_v4();
+        let epoch_two = Uuid::new_v4();
+        clear_peer_capability(&audience);
+
+        let local_client = LocalClient::with_manager(Arc::new(GlobalLockManager::new()));
+        let key_first = ObjectKey::new("bucket", "sync-reclaim-first-boot");
+        let (reclaimed_init, _) =
+            rustfs_lock::client::local::observe_inbound_owner_incarnation_and_reclaim(&audience, initial_epoch, Some(1000)).await;
+        assert_eq!(reclaimed_init, 0);
+
+        let initial_req = LockRequest::new(key_first.clone(), LockType::Exclusive, &audience)
+            .with_owner_incarnation(initial_epoch)
+            .with_ttl(Duration::from_secs(30));
+        assert!(local_client.acquire_lock(&initial_req).await.expect("initial grant").success);
+
+        // 1. first_authenticated_boot on a non-Tokio OS thread must synchronously reclaim initial_epoch.
+        let audience_first = audience.clone();
+        std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "helper thread must have no Tokio runtime handle"
+            );
+            apply_peer_replay_response(
+                audience_first,
+                PeerReplayState::default(),
+                Ok(authenticated_peer_response(epoch_one, true)),
+            );
+        })
+        .join()
+        .expect("first boot sync reclaim thread should not panic");
+
+        assert!(rustfs_lock::client::local::is_local_owner_incarnation_retired(&audience, initial_epoch));
+        assert!(
+            local_client
+                .check_status(&initial_req.lock_id)
+                .await
+                .expect("check initial guard status")
+                .is_none(),
+            "first_authenticated_boot must synchronously reclaim stale guard even without Tokio Handle"
+        );
+
+        let epoch_one_req = LockRequest::new(key_first, LockType::Exclusive, &audience)
+            .with_owner_incarnation(epoch_one)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        assert!(
+            local_client
+                .acquire_lock(&epoch_one_req)
+                .await
+                .expect("epoch_one grant")
+                .success
+        );
+
+        // 2. changed_boot_epoch on a non-Tokio OS thread must synchronously reclaim epoch_one.
+        let sent_state = peer_replay_state(&audience);
+        let audience_second = audience.clone();
+        std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "helper thread must have no Tokio runtime handle"
+            );
+            apply_peer_replay_response(audience_second, sent_state, Ok(authenticated_peer_response(epoch_two, true)));
+        })
+        .join()
+        .expect("changed boot sync reclaim thread should not panic");
+
+        assert!(rustfs_lock::client::local::is_local_owner_incarnation_retired(&audience, epoch_one));
+        assert!(
+            local_client
+                .check_status(&epoch_one_req.lock_id)
+                .await
+                .expect("check epoch_one guard status")
+                .is_none(),
+            "changed_boot_epoch must synchronously reclaim stale guard even without Tokio Handle"
+        );
+
+        let epoch_two_req = LockRequest::new(ObjectKey::new("bucket", "sync-reclaim-first-boot"), LockType::Exclusive, &audience)
+            .with_owner_incarnation(epoch_two)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        assert!(
+            local_client
+                .acquire_lock(&epoch_two_req)
+                .await
+                .expect("epoch_two grant")
+                .success
+        );
+        assert!(local_client.release(&epoch_two_req.lock_id).await.expect("release epoch_two"));
         clear_peer_capability(&audience);
     }
 }

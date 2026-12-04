@@ -118,10 +118,12 @@ where
             }
         }
         // Cancel any remaining straggler `make_volume` futures in-place rather
-        // than detaching them: a background `make_volume` future could outlive
-        // `make_bucket` and recreate a bucket directory after a subsequent
-        // `delete_bucket`. Normal bucket heal/MRF reconciles missing volume
-        // directories on slow drives only while the bucket still exists on quorum.
+        // than detaching them: `LocalDisk::make_volume` pairs this drop-cancel
+        // with a per-volume native mutation fence (cancel flag + delete epoch
+        // checked inside the blocking worker before mkdir) so an already-submitted
+        // native worker cannot recreate a volume after a subsequent `delete_bucket`.
+        // Normal bucket heal/MRF reconciles missing volume directories on slow
+        // drives only while the bucket still exists on quorum.
         drop(pending);
         return Ok(());
     }
@@ -645,5 +647,128 @@ mod tests {
             disk_volumes.iter().all(|v| !v.load(Ordering::SeqCst)),
             "no disk may recreate a deleted bucket after make_bucket returned"
         );
+    }
+
+    #[tokio::test]
+    async fn make_bucket_fences_paused_native_make_volume_worker_across_concurrent_delete() {
+        use crate::disk::endpoint::Endpoint;
+        use crate::disk::local::{LocalDisk, make_volume_native_worker_test_hooks};
+        use std::sync::{Arc, Mutex, mpsc};
+
+        let bucket = "quorum-native-fence-bucket";
+        let mut temp_dirs = Vec::with_capacity(4);
+        let mut disks = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let dir = tempfile::tempdir().expect("temporary disk root should be created");
+            let ep = Endpoint::try_from(dir.path().to_string_lossy().as_ref()).expect("endpoint should parse");
+            let disk = Arc::new(LocalDisk::new(&ep, false).await.expect("local disk should initialize"));
+            temp_dirs.push(dir);
+            disks.push(disk);
+        }
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (exited_tx, exited_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let entered_slot = Mutex::new(Some(entered_tx));
+        let release_slot = Mutex::new(Some(release_rx));
+        let before_hook = make_volume_native_worker_test_hooks::install(
+            make_volume_native_worker_test_hooks::Stage::BeforeFence,
+            &disks[3].path(),
+            bucket,
+            move || {
+                if let Some(tx) = entered_slot.lock().expect("entered slot").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_slot.lock().expect("release slot").take() {
+                    let _ = rx.recv();
+                }
+            },
+        );
+        let exited_slot = Mutex::new(Some(exited_tx));
+        let after_hook = make_volume_native_worker_test_hooks::install(
+            make_volume_native_worker_test_hooks::Stage::AfterUnlock,
+            &disks[3].path(),
+            bucket,
+            move || {
+                if let Some(tx) = exited_slot.lock().expect("exited slot").take() {
+                    let _ = tx.send(());
+                }
+            },
+        );
+
+        let mut entered_rx_slot = Some(entered_rx);
+        let pending = disks
+            .iter()
+            .enumerate()
+            .map(|(idx, disk)| {
+                let disk = Arc::clone(disk);
+                let gate = if idx == 2 { entered_rx_slot.take() } else { None };
+                async move {
+                    // Hold the third quorum vote until disk 3 is proven to be paused
+                    // inside its real native blocking worker.
+                    if let Some(rx) = gate {
+                        tokio::time::timeout(Duration::from_secs(5), rx)
+                            .await
+                            .expect("disk 3 native make_volume worker should enter BeforeFence")
+                            .expect("entered channel should succeed");
+                    }
+                    disk.make_volume(bucket).await
+                }
+            })
+            .collect::<FuturesUnordered<_>>();
+
+        collect_make_bucket_quorum(pending, 4, Duration::from_millis(30))
+            .await
+            .expect("3/4 quorum should succeed after post-quorum grace while disk 3 worker is paused");
+
+        for (idx, disk) in disks.iter().enumerate() {
+            if idx < 3 {
+                assert!(disk.stat_volume(bucket).await.is_ok(), "disk {idx} should have created volume");
+            } else {
+                assert!(
+                    matches!(disk.stat_volume(bucket).await, Err(DiskError::VolumeNotFound)),
+                    "paused disk 3 must not have created volume yet"
+                );
+            }
+        }
+
+        // Concurrent delete_volume across all 4 disks completes while disk 3's native
+        // make_volume worker is still paused (disk 3 observes absence and advances its fence).
+        for (idx, disk) in disks.iter().enumerate() {
+            disk.delete_volume(bucket, false)
+                .await
+                .unwrap_or_else(|err| panic!("delete_volume on disk {idx} failed: {err:?}"));
+        }
+        for (idx, disk) in disks.iter().enumerate() {
+            assert!(
+                matches!(disk.stat_volume(bucket).await, Err(DiskError::VolumeNotFound)),
+                "disk {idx} should have volume absent after delete"
+            );
+        }
+
+        // Release disk 3's paused native worker and wait for it to exit.
+        release_tx.send(()).expect("release paused native worker");
+        tokio::time::timeout(Duration::from_secs(5), exited_rx)
+            .await
+            .expect("disk 3 native worker should finish after release")
+            .expect("exited channel should succeed");
+
+        assert!(
+            !disks[3].path().join(bucket).exists(),
+            "released native make_volume worker must not recreate volume after concurrent delete"
+        );
+        assert!(matches!(disks[3].stat_volume(bucket).await, Err(DiskError::VolumeNotFound)));
+
+        drop(before_hook);
+        drop(after_hook);
+
+        // A later legitimate create on disk 3 still works cleanly.
+        disks[3]
+            .make_volume(bucket)
+            .await
+            .expect("subsequent make_volume after fenced delete should succeed");
+        assert!(disks[3].stat_volume(bucket).await.is_ok());
+        drop(temp_dirs);
     }
 }

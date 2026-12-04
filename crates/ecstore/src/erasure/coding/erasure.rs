@@ -145,10 +145,80 @@ pub(crate) const MAX_LOCALIZE_CANDIDATES_HEAL: usize = 160;
 pub(crate) const MAX_LOCALIZE_CANDIDATES_FOREGROUND: usize = 64;
 const MAX_LOCALIZE_PROBE_WINDOWS: usize = 4;
 
-#[derive(Default)]
 struct LocalizationScratch {
-    reconstruct_buf: Vec<u8>,
-    parity_buf: Vec<u8>,
+    reconstruct_buf: BackgroundBuffer,
+    parity_buf: BackgroundBuffer,
+}
+
+impl LocalizationScratch {
+    fn new(budget: Option<Arc<BackgroundMemoryBudget>>) -> Self {
+        Self {
+            reconstruct_buf: BackgroundBuffer::new(budget.clone()),
+            parity_buf: BackgroundBuffer::new(budget),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TestVerificationInvocation {
+    pub(crate) max_candidates: usize,
+    pub(crate) candidates_evaluated: usize,
+}
+
+#[cfg(test)]
+static TEST_VERIFICATION_RECORDERS: OnceLock<std::sync::Mutex<HashMap<usize, Vec<TestVerificationInvocation>>>> = OnceLock::new();
+#[cfg(test)]
+static TEST_VERIFICATION_RECORDER_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) struct TestVerificationRecorder {
+    block_size: usize,
+}
+
+#[cfg(test)]
+impl TestVerificationRecorder {
+    pub(crate) fn for_block_size(block_size: usize) -> Self {
+        let map = TEST_VERIFICATION_RECORDERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = guard.insert(block_size, Vec::new());
+        assert!(prev.is_none(), "duplicate TestVerificationRecorder for block_size={block_size}");
+        TEST_VERIFICATION_RECORDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Self { block_size }
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<TestVerificationInvocation> {
+        let map = TEST_VERIFICATION_RECORDERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let guard = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&self.block_size).cloned().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestVerificationRecorder {
+    fn drop(&mut self) {
+        let map = TEST_VERIFICATION_RECORDERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.remove(&self.block_size).is_some() {
+            TEST_VERIFICATION_RECORDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+fn record_test_verification_invocation(block_size: usize, max_candidates: usize, candidates_evaluated: usize) {
+    if TEST_VERIFICATION_RECORDER_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    if let Some(map) = TEST_VERIFICATION_RECORDERS.get() {
+        let mut guard = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entries) = guard.get_mut(&block_size) {
+            entries.push(TestVerificationInvocation {
+                max_candidates,
+                candidates_evaluated,
+            });
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -496,7 +566,7 @@ impl LegacyReedSolomonEncoder {
         active_mask: &[bool],
         offset: usize,
         check_len: usize,
-        reconstructed_buf: &mut Vec<u8>,
+        reconstructed_buf: &mut BackgroundBuffer,
     ) -> io::Result<Option<usize>> {
         let cached_decoder = self
             .decoder_cache
@@ -545,9 +615,8 @@ impl LegacyReedSolomonEncoder {
 
         let missing_data_count = active_mask.iter().take(self.data_shards).filter(|&&active| !active).count();
         let needed_bytes = missing_data_count.checked_mul(check_len).ok_or(io::ErrorKind::OutOfMemory)?;
-        if reconstructed_buf.len() < needed_bytes {
-            reconstructed_buf.resize(needed_bytes, 0);
-        }
+        reconstructed_buf.ensure_len(needed_bytes)?;
+        let reconstructed_mut = reconstructed_buf.as_mut_slice();
         let mut missing_slot: SmallVec<[Option<usize>; 16]> = SmallVec::with_capacity(self.data_shards);
         let mut next_slot = 0usize;
         for (index, &active) in active_mask.iter().take(self.data_shards).enumerate() {
@@ -558,7 +627,7 @@ impl LegacyReedSolomonEncoder {
                     .restored_original(index)
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing data shard after SIMD reconstruction"))?;
                 let start = next_slot * check_len;
-                reconstructed_buf[start..start + check_len].copy_from_slice(restored);
+                reconstructed_mut[start..start + check_len].copy_from_slice(restored);
                 missing_slot.push(Some(next_slot));
                 next_slot += 1;
             }
@@ -576,11 +645,12 @@ impl LegacyReedSolomonEncoder {
             }
         }
 
+        let reconstructed_slice = reconstructed_buf.as_slice();
         let mut data_refs: SmallVec<[&[u8]; 16]> = SmallVec::with_capacity(self.data_shards);
         for (index, slot_idx) in missing_slot.into_iter().enumerate() {
             if let Some(slot) = slot_idx {
                 let start = slot * check_len;
-                data_refs.push(&reconstructed_buf[start..start + check_len]);
+                data_refs.push(&reconstructed_slice[start..start + check_len]);
             } else {
                 let slice = shards[index].ok_or_else(|| io::Error::other("missing active data shard slice"))?;
                 data_refs.push(&slice[offset..offset + check_len]);
@@ -1549,7 +1619,10 @@ impl Erasure {
         let found = {
             let slice_refs: SmallVec<[Option<&[u8]>; 16]> = shards.iter().map(|slot| slot.as_ref().map(AsRef::as_ref)).collect();
             let mut stats = LocalizationStats::default();
-            self.find_corrupt_shards_and_reconstruct_with_budget(&slice_refs, shard_len, max_candidates, &mut stats)?
+            let result = self.find_corrupt_shards_and_reconstruct_with_budget(&slice_refs, shard_len, max_candidates, &mut stats);
+            #[cfg(test)]
+            record_test_verification_invocation(self.block_size, max_candidates, stats.candidates_evaluated);
+            result?
         };
         let Some((bad_indices, rebuilt)) = found else {
             return Ok(Vec::new());
@@ -1605,7 +1678,8 @@ impl Erasure {
             return Ok(None);
         }
 
-        let mut scratch = LocalizationScratch::default();
+        let budget = current_resource_unit().and_then(|resources| resources.memory_budget());
+        let mut scratch = LocalizationScratch::new(budget.clone());
         stats.full_stripe_checks += 1;
         let Some(initial_mismatch) = self.find_first_slice_inconsistency(shards, &active_mask, 0, shard_len, &mut scratch)?
         else {
@@ -1637,78 +1711,82 @@ impl Erasure {
             let mut matched: Option<SmallVec<[usize; 4]>> = None;
             let mut ambiguous = false;
 
-            let mut test_candidate = |mask: &mut [bool], candidate: &[usize]| -> io::Result<bool> {
-                stats.candidates_evaluated += 1;
-                for &idx in candidate {
-                    mask[idx] = false;
-                }
-                let mut consistent = true;
-                for &(w_off, w_len) in &probe_windows {
-                    if self
-                        .find_first_slice_inconsistency(shards, mask, w_off, w_len, &mut scratch)?
-                        .is_some()
-                    {
-                        consistent = false;
-                        break;
+            {
+                let mut test_candidate = |mask: &mut [bool], candidate: &[usize]| -> io::Result<bool> {
+                    stats.candidates_evaluated += 1;
+                    for &idx in candidate {
+                        mask[idx] = false;
                     }
-                }
-                if consistent {
-                    stats.full_stripe_checks += 1;
-                    if let Some(full_mismatch) = self.find_first_slice_inconsistency(shards, mask, 0, shard_len, &mut scratch)? {
-                        consistent = false;
-                        let new_window = localization_probe_window(full_mismatch, shard_len, self.uses_legacy);
-                        if new_window.1 < shard_len
-                            && probe_windows.len() < MAX_LOCALIZE_PROBE_WINDOWS
-                            && !probe_windows.contains(&new_window)
+                    let mut consistent = true;
+                    for &(w_off, w_len) in &probe_windows {
+                        if self
+                            .find_first_slice_inconsistency(shards, mask, w_off, w_len, &mut scratch)?
+                            .is_some()
                         {
-                            probe_windows.push(new_window);
-                        }
-                    }
-                }
-                for &idx in candidate {
-                    mask[idx] = true;
-                }
-                if consistent {
-                    if matched.is_some() {
-                        return Ok(true);
-                    }
-                    matched = Some(SmallVec::from_slice(candidate));
-                }
-                Ok(false)
-            };
-
-            match t {
-                1 => {
-                    for &b0 in &present {
-                        if test_candidate(&mut active_mask, &[b0])? {
-                            ambiguous = true;
+                            consistent = false;
                             break;
                         }
                     }
-                }
-                2 => {
-                    'outer2: for (i0, &b0) in present.iter().enumerate() {
-                        for &b1 in &present[(i0 + 1)..] {
-                            if test_candidate(&mut active_mask, &[b0, b1])? {
-                                ambiguous = true;
-                                break 'outer2;
+                    if consistent {
+                        stats.full_stripe_checks += 1;
+                        if let Some(full_mismatch) =
+                            self.find_first_slice_inconsistency(shards, mask, 0, shard_len, &mut scratch)?
+                        {
+                            consistent = false;
+                            let new_window = localization_probe_window(full_mismatch, shard_len, self.uses_legacy);
+                            if new_window.1 < shard_len
+                                && probe_windows.len() < MAX_LOCALIZE_PROBE_WINDOWS
+                                && !probe_windows.contains(&new_window)
+                            {
+                                probe_windows.push(new_window);
                             }
                         }
                     }
-                }
-                3 => {
-                    'outer3: for (i0, &b0) in present.iter().enumerate() {
-                        for (offset1, &b1) in present[(i0 + 1)..].iter().enumerate() {
-                            for &b2 in &present[(i0 + 1 + offset1 + 1)..] {
-                                if test_candidate(&mut active_mask, &[b0, b1, b2])? {
+                    for &idx in candidate {
+                        mask[idx] = true;
+                    }
+                    if consistent {
+                        if matched.is_some() {
+                            return Ok(true);
+                        }
+                        matched = Some(SmallVec::from_slice(candidate));
+                    }
+                    Ok(false)
+                };
+
+                match t {
+                    1 => {
+                        for &b0 in &present {
+                            if test_candidate(&mut active_mask, &[b0])? {
+                                ambiguous = true;
+                                break;
+                            }
+                        }
+                    }
+                    2 => {
+                        'outer2: for (i0, &b0) in present.iter().enumerate() {
+                            for &b1 in &present[(i0 + 1)..] {
+                                if test_candidate(&mut active_mask, &[b0, b1])? {
                                     ambiguous = true;
-                                    break 'outer3;
+                                    break 'outer2;
                                 }
                             }
                         }
                     }
+                    3 => {
+                        'outer3: for (i0, &b0) in present.iter().enumerate() {
+                            for (offset1, &b1) in present[(i0 + 1)..].iter().enumerate() {
+                                for &b2 in &present[(i0 + 1 + offset1 + 1)..] {
+                                    if test_candidate(&mut active_mask, &[b0, b1, b2])? {
+                                        ambiguous = true;
+                                        break 'outer3;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
                 }
-                _ => unreachable!(),
             }
 
             if ambiguous {
@@ -1716,6 +1794,9 @@ impl Erasure {
             }
 
             if let Some(bad) = matched {
+                drop(scratch);
+                let rebuilt_bytes = expected_shards.checked_mul(shard_len).ok_or(io::ErrorKind::OutOfMemory)?;
+                let _rebuilt_memory = budget.as_ref().map(|budget| budget.reserve(rebuilt_bytes)).transpose()?;
                 let mut rebuilt: Vec<Option<Vec<u8>>> = (0..expected_shards)
                     .map(|idx| {
                         if active_mask[idx] && !bad.contains(&idx) {
@@ -1799,15 +1880,17 @@ impl Erasure {
                     .as_deref()
                     .ok_or_else(|| io::Error::other("missing Reed-Solomon encoder"))?;
                 let scratch_len = check_len.checked_mul(m).ok_or(io::ErrorKind::OutOfMemory)?;
-                if scratch.parity_buf.len() < scratch_len {
-                    scratch.parity_buf.resize(scratch_len, 0);
-                }
-                let mut outputs: SmallVec<[&mut [u8]; 16]> =
-                    scratch.parity_buf[..scratch_len].chunks_exact_mut(check_len).collect();
+                scratch.parity_buf.ensure_len(scratch_len)?;
+                let mut outputs: SmallVec<[&mut [u8]; 16]> = scratch.parity_buf.as_mut_slice()[..scratch_len]
+                    .chunks_exact_mut(check_len)
+                    .collect();
                 rs.encode_sep(&data_refs, &mut outputs)
                     .map_err(|_| io::Error::other("Reed-Solomon encode failed"))?;
                 drop(outputs);
-                for (p_offset, expected_parity) in scratch.parity_buf[..scratch_len].chunks_exact(check_len).enumerate() {
+                for (p_offset, expected_parity) in scratch.parity_buf.as_slice()[..scratch_len]
+                    .chunks_exact(check_len)
+                    .enumerate()
+                {
                     let idx = k + p_offset;
                     if active_mask[idx] {
                         let actual = shards[idx].ok_or_else(|| io::Error::other("missing active parity shard slice"))?;
@@ -1844,10 +1927,8 @@ impl Erasure {
                 .as_deref()
                 .ok_or_else(|| io::Error::other("missing Reed-Solomon encoder"))?;
             let total_buf_len = total.checked_mul(check_len).ok_or(io::ErrorKind::OutOfMemory)?;
-            if scratch.reconstruct_buf.len() < total_buf_len {
-                scratch.reconstruct_buf.resize(total_buf_len, 0);
-            }
-            for (idx, dst) in scratch.reconstruct_buf[..total_buf_len]
+            scratch.reconstruct_buf.ensure_len(total_buf_len)?;
+            for (idx, dst) in scratch.reconstruct_buf.as_mut_slice()[..total_buf_len]
                 .chunks_exact_mut(check_len)
                 .enumerate()
             {
@@ -1856,7 +1937,7 @@ impl Erasure {
                     dst.copy_from_slice(&slice[offset..offset + check_len]);
                 }
             }
-            let mut slots: SmallVec<[(&mut [u8], bool); 16]> = scratch.reconstruct_buf[..total_buf_len]
+            let mut slots: SmallVec<[(&mut [u8], bool); 16]> = scratch.reconstruct_buf.as_mut_slice()[..total_buf_len]
                 .chunks_exact_mut(check_len)
                 .zip(active_mask.iter().copied())
                 .collect();
@@ -1864,17 +1945,22 @@ impl Erasure {
                 .map_err(|_| io::Error::other("Reed-Solomon reconstruct failed"))?;
             drop(slots);
 
-            let data_refs: SmallVec<[&[u8]; 16]> = scratch.reconstruct_buf[..(k * check_len)].chunks_exact(check_len).collect();
+            let data_refs: SmallVec<[&[u8]; 16]> = scratch.reconstruct_buf.as_slice()[..(k * check_len)]
+                .chunks_exact(check_len)
+                .collect();
             let parity_len = check_len.checked_mul(m).ok_or(io::ErrorKind::OutOfMemory)?;
-            if scratch.parity_buf.len() < parity_len {
-                scratch.parity_buf.resize(parity_len, 0);
-            }
-            let mut outputs: SmallVec<[&mut [u8]; 16]> = scratch.parity_buf[..parity_len].chunks_exact_mut(check_len).collect();
+            scratch.parity_buf.ensure_len(parity_len)?;
+            let mut outputs: SmallVec<[&mut [u8]; 16]> = scratch.parity_buf.as_mut_slice()[..parity_len]
+                .chunks_exact_mut(check_len)
+                .collect();
             rs.encode_sep(&data_refs, &mut outputs)
                 .map_err(|_| io::Error::other("Reed-Solomon encode failed"))?;
             drop(outputs);
 
-            for (p_offset, expected_parity) in scratch.parity_buf[..parity_len].chunks_exact(check_len).enumerate() {
+            for (p_offset, expected_parity) in scratch.parity_buf.as_slice()[..parity_len]
+                .chunks_exact(check_len)
+                .enumerate()
+            {
                 let idx = k + p_offset;
                 if active_mask[idx] {
                     let actual = shards[idx].ok_or_else(|| io::Error::other("missing active parity shard slice"))?;
@@ -2151,6 +2237,70 @@ mod tests {
             );
         })
         .await;
+        assert_eq!(memory.snapshot().used, 0);
+    }
+
+    #[tokio::test]
+    async fn background_localization_charges_scratch_and_releases_budget_on_error_and_success() {
+        use crate::disk::{test_resource_units, with_optional_resource_unit};
+        use std::time::Duration;
+
+        // 2+1 healthy stripe: parity scratch requires parity_shards * shard_len = 8 bytes.
+        let erasure_2_1 = Erasure::new(2, 1, 16);
+        let encoded_2_1 = erasure_2_1.encode_data(&[37u8; 16]).expect("encode 2+1 stripe");
+        let memory = BackgroundMemoryBudget::new();
+        memory.set_sampled_limit(7, Duration::from_secs(30));
+        let (resources, _) = test_resource_units(1);
+        let err = with_optional_resource_unit(Some(resources.with_memory_budget(memory.clone())), async {
+            let mut shards: Vec<Option<Bytes>> = encoded_2_1.iter().cloned().map(Some).collect();
+            erasure_2_1.verify_and_localize_corrupt_shards(&mut shards, 8)
+        })
+        .await
+        .expect_err("parity scratch below 8 bytes must fail with WouldBlock");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(memory.snapshot().used, 0);
+
+        memory.set_sampled_limit(8, Duration::from_secs(30));
+        let (resources, _) = test_resource_units(1);
+        let bad = with_optional_resource_unit(Some(resources.with_memory_budget(memory.clone())), async {
+            let mut shards: Vec<Option<Bytes>> = encoded_2_1.iter().cloned().map(Some).collect();
+            erasure_2_1.verify_and_localize_corrupt_shards(&mut shards, 8)
+        })
+        .await
+        .expect("exact 8-byte parity scratch fits");
+        assert!(bad.is_empty());
+        assert_eq!(memory.snapshot().used, 0);
+
+        // 2+2 stripe with 1 corrupt data shard: parity_buf (16) + reconstruct_buf (32) = 48 bytes.
+        let erasure_2_2 = Erasure::new(2, 2, 16);
+        let encoded_2_2 = erasure_2_2.encode_data(&[53u8; 16]).expect("encode 2+2 stripe");
+        let mut corrupt_shard0 = encoded_2_2[0].to_vec();
+        corrupt_shard0[0] ^= 0x80;
+
+        memory.set_sampled_limit(47, Duration::from_secs(30));
+        let (resources, _) = test_resource_units(1);
+        let err = with_optional_resource_unit(Some(resources.with_memory_budget(memory.clone())), async {
+            let mut shards: Vec<Option<Bytes>> = encoded_2_2.iter().cloned().map(Some).collect();
+            shards[0] = Some(Bytes::from(corrupt_shard0.clone()));
+            erasure_2_2.verify_and_localize_corrupt_shards(&mut shards, 8)
+        })
+        .await
+        .expect_err("reconstruct scratch denial must surface WouldBlock");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(memory.snapshot().used, 0);
+
+        memory.set_sampled_limit(48, Duration::from_secs(30));
+        let (resources, _) = test_resource_units(1);
+        let (bad, repaired_shard0) = with_optional_resource_unit(Some(resources.with_memory_budget(memory.clone())), async {
+            let mut shards: Vec<Option<Bytes>> = encoded_2_2.iter().cloned().map(Some).collect();
+            shards[0] = Some(Bytes::from(corrupt_shard0));
+            let bad = erasure_2_2.verify_and_localize_corrupt_shards(&mut shards, 8)?;
+            Ok::<_, io::Error>((bad, shards[0].clone()))
+        })
+        .await
+        .expect("exact 48-byte localization scratch fits");
+        assert_eq!(bad, vec![0]);
+        assert_eq!(repaired_shard0.as_ref(), Some(&encoded_2_2[0]));
         assert_eq!(memory.snapshot().used, 0);
     }
     use proptest::collection::{btree_set, vec};

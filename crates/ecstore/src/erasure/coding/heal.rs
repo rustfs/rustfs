@@ -442,6 +442,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heal_succeeds_at_exact_verification_memory_budget() {
+        use crate::disk::{test_resource_units, with_optional_resource_unit};
+
+        let erasure = Erasure::new(2, 1, 16);
+        let encoded = erasure.encode_data(&[37; 16]).expect("valid source shards");
+        // 3 shards * 8 (read_heal_shards) + 8 (_source_memory) + 8 (parity scratch) = 40 bytes.
+        let memory = BackgroundMemoryBudget::new();
+        memory.set_sampled_limit(40, Duration::from_secs(30));
+        let readers = encoded
+            .iter()
+            .map(|shard| Some(BitrotReader::new(Cursor::new(shard.clone()), 8, HashAlgorithm::None, false)))
+            .collect();
+        let mut writers = vec![Some(inline_writer(8)), None, None];
+        let (resources, _) = test_resource_units(1);
+        with_optional_resource_unit(
+            Some(resources.with_memory_budget(memory.clone())),
+            erasure.heal(&mut writers, readers, 16, &[]),
+        )
+        .await
+        .expect("exact 40-byte budget must cover heal read, source parity, and verification scratch");
+        let healed = writers[0]
+            .take()
+            .expect("target writer should remain")
+            .into_inline_data()
+            .expect("inline target data");
+        assert_eq!(healed, encoded[0].to_vec());
+        assert_eq!(memory.snapshot().used, 0);
+    }
+
+    #[tokio::test]
     async fn cancelled_heal_shard_reads_release_allocated_payloads() {
         use crate::disk::{test_resource_units, with_optional_resource_unit};
 

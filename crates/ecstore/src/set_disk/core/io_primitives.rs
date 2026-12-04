@@ -17786,8 +17786,8 @@ mod tests {
             ..Default::default()
         };
 
-        // Commit a non-inline V1 object across all 4 drives.
-        let v1_body = vec![0x11u8; 256 * 1024];
+        // Commit a non-inline V1 object across all 4 drives (256 KiB/shard > 128 KiB inline threshold on 4-disk EC:2).
+        let v1_body = vec![0x11u8; 512 * 1024];
         set.put_object(bucket, object, &mut PutObjReader::from_vec(v1_body), &opts)
             .await
             .expect("commit V1");
@@ -17797,7 +17797,12 @@ mod tests {
             .read_version("", bucket, object, "", &ReadOptions::default())
             .await
             .expect("read V1 FileInfo on disk 0");
+        assert!(!v1_fi0.inline_data(), "V1 must be stored non-inline on a 4-disk EC:2 set");
         let v1_data_dir = v1_fi0.data_dir.expect("V1 must be non-inline");
+        assert!(
+            object_dir0.join(v1_data_dir.to_string()).is_dir(),
+            "V1 physical data_dir must exist on disk"
+        );
 
         // Stage a real native multipart upload V2 and publish ONLY on disk 0.
         let upload = set
@@ -17805,7 +17810,7 @@ mod tests {
             .await
             .expect("initiate V2 multipart upload");
         let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload.upload_id);
-        let v2_body = vec![0x22u8; 256 * 1024];
+        let v2_body = vec![0x22u8; 512 * 1024];
         set.put_object_part(bucket, object, &upload.upload_id, 1, &mut PutObjReader::from_vec(v2_body), &opts)
             .await
             .expect("upload V2 part 1");
