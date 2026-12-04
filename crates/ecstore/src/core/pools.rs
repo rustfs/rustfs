@@ -2394,7 +2394,7 @@ fn grow_decommission_target_reservation(
             .unwrap_or(target_capacity.layout);
         let data_bytes = expected_data_bytes.max(1);
         let required_target_bytes = capacity_target_physical_bytes(data_bytes, target_layout)?;
-        let required_peak = required_target_bytes.saturating_mul(1usize.saturating_add(reservation.temporary_copies));
+        let base_peak = required_target_bytes.saturating_mul(1usize.saturating_add(reservation.temporary_copies));
         let existing_target = reservation
             .targets
             .iter()
@@ -2417,6 +2417,22 @@ fn grow_decommission_target_reservation(
             .map(|target| target.physical_free_at_reservation)
             .unwrap_or_default()
             .max(target_capacity.physical_free);
+        let existing_inflight = existing_target
+            .filter(|target| !target.exceeds_temporary_copy_budget(reservation.temporary_copies))
+            .map(|target| target.inflight_physical_bytes)
+            .unwrap_or_default();
+        let with_inflight_peak = existing_inflight
+            .saturating_add(required_target_bytes)
+            .saturating_mul(1usize.saturating_add(reservation.temporary_copies));
+        let required_peak = if existing_inflight > 0
+            && with_inflight_peak > existing_remaining
+            && (base_peak > existing_remaining
+                || existing_reserved.saturating_add(with_inflight_peak.saturating_sub(existing_remaining)) <= allocation_limit)
+        {
+            with_inflight_peak
+        } else {
+            base_peak
+        };
         if required_peak <= existing_remaining {
             return Ok(false);
         }
@@ -11683,6 +11699,7 @@ impl DecommissionFastCapacityGrantKey {
 
 struct DecommissionFastCapacityGrantEntry {
     refresh_gate: Arc<tokio::sync::Mutex<()>>,
+    ops_rwlock: Arc<tokio::sync::RwLock<()>>,
     remaining_physical_bytes: usize,
     expires_at: Option<std::time::Instant>,
     pending_committed_data_bytes: usize,
@@ -11693,6 +11710,7 @@ impl DecommissionFastCapacityGrantEntry {
     fn new() -> Self {
         Self {
             refresh_gate: Arc::new(tokio::sync::Mutex::new(())),
+            ops_rwlock: Arc::new(tokio::sync::RwLock::new(())),
             remaining_physical_bytes: 0,
             expires_at: None,
             pending_committed_data_bytes: 0,
@@ -11734,6 +11752,18 @@ fn decommission_fast_capacity_refresh_gate(key: DecommissionFastCapacityGrantKey
             .entry(key)
             .or_insert_with(DecommissionFastCapacityGrantEntry::new)
             .refresh_gate,
+    )
+}
+
+fn decommission_fast_capacity_ops_rwlock(key: DecommissionFastCapacityGrantKey) -> Arc<tokio::sync::RwLock<()>> {
+    let mut grants = decommission_fast_capacity_grants()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        &grants
+            .entry(key)
+            .or_insert_with(DecommissionFastCapacityGrantEntry::new)
+            .ops_rwlock,
     )
 }
 
@@ -11852,12 +11882,11 @@ fn refresh_decommission_fast_capacity_grant(
                 && res.expires_at > now + DECOMMISSION_CAPACITY_FAST_MIN_LEASE_REMAINING
         })
         .and_then(|res| {
-            let owner_remaining = res
-                .targets
-                .iter()
-                .find(|target| target.pool_index == key.target_pool_index)
-                .map(|target| target.remaining_reserved_physical_bytes(res.temporary_copies))
-                .unwrap_or(0);
+            let target = res.targets.iter().find(|target| target.pool_index == key.target_pool_index)?;
+            if target.inflight_physical_bytes > 0 {
+                return None;
+            }
+            let owner_remaining = target.remaining_reserved_physical_bytes(res.temporary_copies);
             if surplus >= DECOMMISSION_CAPACITY_FAST_HEADROOM_FLOOR_BYTES
                 && owner_remaining >= DECOMMISSION_CAPACITY_FAST_MIN_REMAINING_RESERVATION_BYTES
             {
@@ -14833,13 +14862,16 @@ impl ECStore {
                     .and_then(|res| {
                         res.targets
                             .iter()
-                            .find(|target| target.pool_index == target_pool_index)
+                            .find(|target| target.pool_index == target_pool_index && target.inflight_physical_bytes == 0)
                             .map(|target| target.layout)
                     })
             };
             if let Some(local_layout) = local_target_layout {
                 let req_phys = capacity_target_physical_bytes(data_bytes.max(1), local_layout)?;
-                if try_consume_decommission_fast_capacity_grant(fast_key, req_phys) {
+                let ops_rwlock = decommission_fast_capacity_ops_rwlock(fast_key);
+                if let Ok(_fast_op_guard) = ops_rwlock.clone().try_read_owned()
+                    && try_consume_decommission_fast_capacity_grant(fast_key, req_phys)
+                {
                     let result = operation.take().expect("capacity-admitted operation should run once")(None).await;
                     if result.is_ok() {
                         record_decommission_fast_capacity_consumption(fast_key, data_bytes.max(1), req_phys);
@@ -14863,9 +14895,16 @@ impl ECStore {
                             res.admits_owner(owner, now)
                                 && res.model_version == DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION
                                 && res.expires_at > now + DECOMMISSION_CAPACITY_FAST_MIN_LEASE_REMAINING
+                                && res
+                                    .targets
+                                    .iter()
+                                    .any(|target| target.pool_index == target_pool_index && target.inflight_physical_bytes == 0)
                         })
                 };
-                if still_valid && try_consume_decommission_fast_capacity_grant(fast_key, req_phys) {
+                if still_valid
+                    && let Ok(_fast_op_guard) = ops_rwlock.try_read_owned()
+                    && try_consume_decommission_fast_capacity_grant(fast_key, req_phys)
+                {
                     drop(refresh_guard);
                     let result = operation.take().expect("capacity-admitted operation should run once")(None).await;
                     if result.is_ok() {
@@ -15089,6 +15128,18 @@ impl ECStore {
                 .lock_lost_signal()
         };
 
+        // While a temporary (multipart) write measures target disk free-space deltas,
+        // fence out concurrent fast-grant durable writes on the same target so their
+        // disk consumption cannot inflate `before_free - after_free` into this
+        // mutation's temporary inflight budget.
+        let _temp_fast_fence = if temporary || temporary_release {
+            let key = DecommissionFastCapacityGrantKey::new(self.id, target_pool_index, owner);
+            invalidate_decommission_fast_capacity_grant(key);
+            Some(decommission_fast_capacity_ops_rwlock(key).write_owned().await)
+        } else {
+            None
+        };
+
         // Intent persistence changes disk usage. Refresh the target baseline,
         // while admission and finalization retain their global reservation checks.
         let before_free = if pending_added > 0 {
@@ -15178,6 +15229,37 @@ impl ECStore {
                         now,
                     )?;
                 } else {
+                    if observed_physical_bytes > 0 {
+                        let needs_observed_growth = snapshot
+                            .pools
+                            .get(source_pool_index)
+                            .and_then(|pool| pool.decommission.as_ref())
+                            .and_then(|info| info.capacity_reservation.as_ref())
+                            .and_then(|res| {
+                                res.targets
+                                    .iter()
+                                    .find(|t| t.pool_index == target_pool_index)
+                                    .map(|t| {
+                                        !t.exceeds_temporary_copy_budget(res.temporary_copies)
+                                            && t.inflight_physical_bytes.saturating_add(observed_physical_bytes)
+                                                > t.temporary_copy_budget(res.temporary_copies)
+                                    })
+                            })
+                            .unwrap_or(false);
+                        if needs_observed_growth {
+                            let observed_data_equiv =
+                                capacity_source_data_equivalent(observed_physical_bytes, target_layout)?;
+                            let _ = grow_decommission_target_reservation(
+                                &mut snapshot,
+                                &capacity_infos,
+                                source_pool_index,
+                                target_pool_index,
+                                observed_data_equiv,
+                                mutation_id,
+                                now,
+                            );
+                        }
+                    }
                     record_decommission_target_inflight(
                         &mut snapshot,
                         source_pool_index,
