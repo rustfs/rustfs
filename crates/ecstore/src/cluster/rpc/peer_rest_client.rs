@@ -2126,6 +2126,20 @@ impl PeerRestClient {
         Ok((self.topology_member.clone(), maximum_format_version, epoch))
     }
 
+    /// Verifies this peer can interpret hourly lifecycle rules on the given topology.
+    ///
+    /// # Errors
+    /// Returns an error for an unreachable peer, unsupported protocol, mismatched
+    /// topology/member identity, or unverified response.
+    pub async fn probe_hourly_lifecycle(&self, topology_fingerprint: String) -> Result<()> {
+        let probe = rustfs_protos::hourly_lifecycle_capability_probe(Uuid::new_v4().as_bytes());
+        let result = self
+            .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
+            .await?;
+        decode_remote_version_state_capability(&self.topology_member, &result)?;
+        Ok(())
+    }
+
     pub async fn probe_ilm_recovery_export(&self, topology_fingerprint: String) -> Result<(String, Uuid)> {
         let probe = rustfs_protos::ilm_recovery_export_capability_probe(Uuid::new_v4().as_bytes());
         let result = self

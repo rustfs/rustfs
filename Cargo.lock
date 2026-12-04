@@ -12581,6 +12581,8 @@ dependencies = [
  "rustfs-replication",
  "rustfs-scanner-metrics",
  "rustfs-storage-api",
+ "serde",
+ "serde_json",
  "serial_test",
  "temp-env",
  "time",
