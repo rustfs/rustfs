@@ -348,7 +348,8 @@ jobs:
 
       - name: Archive workspace test binaries
         env:
-          # Workspace test compilation has high per-process memory use.
+          # Local NVMe Ephemeral OS disks lift the old overlay I/O cap (#5394);
+          # 8 jobs utilizes the 15-CPU pod while staying within the 28 GiB memory budget.
           CARGO_BUILD_JOBS: "8"
         run: |
           ./scripts/ci/resource_sampler.sh start workspace-archive

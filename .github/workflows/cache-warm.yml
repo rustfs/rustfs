@@ -153,9 +153,8 @@ jobs:
       - name: Build ci-dev reader selections
         if: steps.setup.outputs.cache-hit != 'true'
         env:
-          # Same limit ci.yml puts on its archive steps: three concurrent test
-          # binary links saturate the self-hosted runner's overlay I/O and can
-          # wedge Cargo (#5394).
+          # Match ci.yml's archive concurrency: local NVMe Ephemeral OS disks
+          # lift the old #5394 overlay I/O cap while 8 jobs stays within the 28 GiB pod RAM budget.
           CARGO_BUILD_JOBS: "8"
         run: |
           python3 scripts/ci_test_artifact.py cargo warm --configuration workspace
@@ -224,7 +223,7 @@ jobs:
       - name: Build ci-feat-proto superset
         if: steps.setup.outputs.cache-hit != 'true'
         env:
-          # Avoid an unbounded burst of concurrent test-binary links (#5394).
+          # Bounded for the 28 GiB pod RAM budget on local NVMe Ephemeral OS disks.
           CARGO_BUILD_JOBS: "8"
         run: |
           cargo build -p rustfs -p rustfs-protocols --all-targets --features swift
