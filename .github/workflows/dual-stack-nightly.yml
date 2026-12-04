@@ -104,8 +104,9 @@ jobs:
   leg:
     name: ${{ matrix.profile }}
     needs: [ build ]
-    # Retain the producer workspace_root and image for ci_test_artifact.py verify.
-    runs-on: sm-standard-4
+    # Retains ARC workspace_root/image for ci_test_artifact.py verify; runs only
+    # prebuilt binaries, so sm-standard-2 suffices instead of 14-CPU sm-standard-4.
+    runs-on: sm-standard-2
     timeout-minutes: 120
     strategy:
       fail-fast: false
