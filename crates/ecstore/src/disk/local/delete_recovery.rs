@@ -1597,7 +1597,7 @@ fn link_from_dir_fd(
 }
 
 #[cfg(unix)]
-fn rename_into_dir_fd(
+pub(super) fn rename_into_dir_fd(
     src_path: &Path,
     dst_dir_fd: Option<&std::fs::File>,
     dst_name: &str,
@@ -1610,7 +1610,7 @@ fn rename_into_dir_fd(
 }
 
 #[cfg(not(unix))]
-fn rename_into_dir_fd(
+pub(super) fn rename_into_dir_fd(
     src_path: &Path,
     _dst_dir_fd: Option<&std::fs::File>,
     _dst_name: &str,
@@ -1631,7 +1631,7 @@ fn child_regular_file_exists_in_dir(dir_fd: Option<&std::fs::File>, child_name: 
 }
 
 #[cfg(unix)]
-fn unlink_child_file(dir_fd: Option<&std::fs::File>, child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
+pub(super) fn unlink_child_file(dir_fd: Option<&std::fs::File>, child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
     if let Some(d_fd) = dir_fd {
         return rustix::fs::unlinkat(d_fd, child_name, rustix::fs::AtFlags::empty()).map_err(std::io::Error::from);
     }
@@ -1639,7 +1639,7 @@ fn unlink_child_file(dir_fd: Option<&std::fs::File>, child_name: &str, fallback_
 }
 
 #[cfg(not(unix))]
-fn unlink_child_file(_dir_fd: Option<&std::fs::File>, _child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
+pub(super) fn unlink_child_file(_dir_fd: Option<&std::fs::File>, _child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(fallback_path)
 }
 
@@ -2692,7 +2692,7 @@ impl LocalDisk {
                     finished: false,
                 };
                 write_delete_rollback_file(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     &root,
                     transaction,
@@ -2721,7 +2721,7 @@ impl LocalDisk {
                     finished: false,
                 };
                 write_delete_rollback_file(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     &root,
                     transaction,
@@ -2761,7 +2761,7 @@ impl LocalDisk {
                 finished: false,
             };
             write_delete_rollback_file(
-                self.io_root(),
+                &self.publication_root,
                 volume,
                 &root,
                 transaction,
@@ -2959,7 +2959,7 @@ impl LocalDisk {
                 };
                 let inspect_after = (!cfg!(feature = "e2e-test-hooks")).then_some(object);
                 let inspected = write_delete_rollback_files(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     &root,
                     transaction,
@@ -3090,7 +3090,7 @@ impl LocalDisk {
                     &[STORAGE_FORMAT_FILE_BACKUP, DELETE_MARKER_ROLLBACK_FILE]
                 };
                 if let Some(inspected) = write_delete_rollback_files(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     &root,
                     transaction,
@@ -3119,7 +3119,7 @@ impl LocalDisk {
                 ] {
                     let path = rollback.join(name);
                     let lease = os::acquire_namespace_mutation_lease_with_owner(&path, owner.clone()).await;
-                    file_leases.push((path, lease));
+                    file_leases.push((name, path, lease));
                 }
                 let receipt_path = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
                 let receipt_lease = os::acquire_namespace_mutation_lease_with_owner(&receipt_path, owner.clone()).await;
@@ -3139,22 +3139,34 @@ impl LocalDisk {
                 let publication_root = self.publication_root.clone();
                 let scope = recovery_operation_scope();
                 return os::run_blocking_namespace_operation_with_sync(receipt_lease, sync, move || {
-                    let _publication_root = publication_root;
-                    for (path, _) in &file_leases {
+                    #[cfg(target_os = "linux")]
+                    let rollback_fd = Some(publication_root.open_directory(&rollback_buf)?);
+                    #[cfg(not(target_os = "linux"))]
+                    let (_publication_root, rollback_fd) = (publication_root, None);
+                    for (name, path, _) in &file_leases {
                         #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                         os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, path);
-                        match std::fs::remove_file(path) {
+                        match unlink_child_file(rollback_fd.as_ref(), name, path) {
                             Ok(()) => {}
                             Err(err) if err.kind() == ErrorKind::NotFound => {}
                             Err(err) => return Err(err),
                         }
                     }
                     if sync {
-                        os::fsync_dir_std(&rollback_buf)?;
+                        os::fsync_directory_handle_std(&rollback_buf, rollback_fd.as_ref())?;
                     }
                     #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &receipt_path);
-                    std::fs::remove_file(&receipt_path)?;
+                    // The receipt remains authoritative until proof removal is
+                    // durable and the pinned directory still owns this path.
+                    #[cfg(target_os = "linux")]
+                    if let Some(fd) = &rollback_fd
+                        && !os::same_inode(fd, &publication_root.open_directory(&rollback_buf)?)?
+                    {
+                        return Err(DiskError::OutdatedXLMeta.into());
+                    }
+                    unlink_child_file(rollback_fd.as_ref(), DELETE_QUORUM_COMMITTED_FILE, &receipt_path)?;
+                    drop(rollback_fd);
                     for (dir_path, _) in &prune_dirs {
                         #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                         os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, dir_path);
@@ -8195,6 +8207,168 @@ mod tests {
             .await
             .expect("unchanged proof");
         assert_eq!(full.inspection.fingerprint, unchanged.fingerprint);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn delete_recovery_receipt_publication_uses_unnamed_file_for_first_receipt() {
+        for existing in [false, true] {
+            let (temp, disk, _, _) = fixture().await;
+            let probe = tempfile::tempdir_in(temp.path()).expect("probe the disk filesystem");
+            let probe_fd = open_dir_fd(probe.path()).expect("open probe");
+            let supports_unnamed =
+                try_publish_unnamed_delete_receipt(&probe_fd, b"first", true).expect("probe unnamed publication");
+            eprintln!("unnamed receipt publication supported: {supports_unnamed}");
+            if supports_unnamed {
+                assert!(
+                    !try_publish_unnamed_delete_receipt(&probe_fd, b"second", true).expect("no replacement on link"),
+                    "an existing name belongs to the atomic replacement path"
+                );
+                assert_eq!(
+                    std::fs::read(probe.path().join(DELETE_QUORUM_COMMITTED_FILE)).expect("probe bytes"),
+                    b"first"
+                );
+            }
+            drop(probe);
+
+            let transaction = Uuid::new_v4();
+            let prepared = apply(&disk, transaction).await;
+            let receipt = disk
+                .io_get_object_path("recovery", &format!("object/{transaction}/{DELETE_QUORUM_COMMITTED_FILE}"))
+                .expect("receipt path");
+            if existing {
+                std::fs::write(&receipt, []).expect("legacy empty commit receipt");
+            }
+            let observed = disk
+                .inspect_delete_transaction("recovery", "object", transaction)
+                .await
+                .expect("inspect stage 1");
+            let staging = disk.io_root().join(RUSTFS_META_TMP_BUCKET);
+            let parked_staging = temp.path().join(format!("parked-{transaction}"));
+            if staging.exists() {
+                std::fs::rename(&staging, parked_staging).expect("park the shared staging root");
+            }
+            let result = disk
+                .settle_delete_transaction(
+                    "recovery",
+                    "object",
+                    transaction,
+                    observed.fingerprint,
+                    DeleteRecoveryAction::PublishCommit,
+                )
+                .await
+                .expect("publish wrapped receipt");
+            assert_eq!(result.state, DeleteRecoveryState::QuorumCommitted);
+            let published: CommitReceipt =
+                serde_json::from_slice(&std::fs::read(&receipt).expect("read receipt")).expect("wrapped receipt");
+            assert_eq!(&published.journal, prepared.journal.as_ref().expect("prepared journal"));
+            assert!(!published.finished);
+            assert_eq!(
+                staging.exists(),
+                existing || !supports_unnamed,
+                "only the replacement or unsupported path needs staging"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn delete_recovery_finalize_preserves_receipt_when_transaction_directory_is_replaced() {
+        let _strict = durability_mode_override::set(DurabilityMode::Strict);
+        let (_temp, disk, _, _) = fixture().await;
+        let transaction = Uuid::new_v4();
+        let prepared = apply(&disk, transaction).await;
+        let committed = disk
+            .settle_delete_transaction(
+                "recovery",
+                "object",
+                transaction,
+                prepared.fingerprint,
+                DeleteRecoveryAction::PublishCommit,
+            )
+            .await
+            .expect("publish receipt");
+        let finished = disk
+            .settle_delete_transaction(
+                "recovery",
+                "object",
+                transaction,
+                committed.fingerprint,
+                DeleteRecoveryAction::FinishCommit,
+            )
+            .await
+            .expect("finish transaction");
+        assert_eq!(finished.state, DeleteRecoveryState::CommitFinished);
+        let rollback = disk
+            .io_get_object_path("recovery", "object")
+            .expect("object path")
+            .join(transaction.to_string());
+        let moved = rollback.with_extension("moved");
+        let original = rollback.clone();
+        let detached = moved.clone();
+        let _hook = os::prepared_publication_test_hooks::install_at(
+            os::prepared_publication_test_hooks::Stage::Remove,
+            &rollback.join(STORAGE_FORMAT_FILE_BACKUP),
+            move || {
+                std::fs::rename(&original, &detached).expect("move finished transaction");
+                std::fs::create_dir(&original).expect("create replacement directory");
+                std::fs::write(original.join(PREPARED), b"replacement proof").expect("replacement evidence");
+                std::fs::write(original.join(DELETE_QUORUM_COMMITTED_FILE), b"replacement receipt").expect("replacement receipt");
+            },
+        );
+        let error = disk
+            .settle_delete_transaction(
+                "recovery",
+                "object",
+                transaction,
+                finished.fingerprint,
+                DeleteRecoveryAction::FinalizeCommit,
+            )
+            .await
+            .expect_err("cleanup must stop before removing a detached receipt");
+        assert_eq!(error, DiskError::OutdatedXLMeta);
+        assert_eq!(
+            std::fs::read(rollback.join(PREPARED)).expect("replacement proof remains"),
+            b"replacement proof"
+        );
+        assert_eq!(
+            std::fs::read(rollback.join(DELETE_QUORUM_COMMITTED_FILE)).expect("replacement receipt remains"),
+            b"replacement receipt"
+        );
+        let durable: CommitReceipt =
+            serde_json::from_slice(&std::fs::read(moved.join(DELETE_QUORUM_COMMITTED_FILE)).expect("original receipt remains"))
+                .expect("wrapped durable receipt");
+        assert!(durable.finished);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn delete_recovery_receipt_publication_rejects_replaced_transaction_directory() {
+        let (_temp, disk, _, _) = fixture().await;
+        let transaction = Uuid::new_v4();
+        let prepared = apply(&disk, transaction).await;
+        let rollback = disk
+            .io_get_object_path("recovery", "object")
+            .expect("object root")
+            .join(transaction.to_string());
+        let moved = rollback.with_extension("moved");
+        let receipt = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
+        let original = rollback.clone();
+        set_owned_file_before_open(&receipt, move || {
+            std::fs::rename(&original, &moved).expect("move original transaction directory");
+            std::fs::create_dir(&original).expect("create replacement directory");
+        });
+        let result = disk
+            .settle_delete_transaction(
+                "recovery",
+                "object",
+                transaction,
+                prepared.fingerprint,
+                DeleteRecoveryAction::PublishCommit,
+            )
+            .await;
+        assert_eq!(result.expect_err("a detached transaction must not vote"), DiskError::OutdatedXLMeta);
+        assert!(!receipt.exists(), "publication must never write into the replacement directory");
     }
 
     #[tokio::test]

@@ -1200,7 +1200,6 @@ fn apply_peer_capabilities_response(
     );
 }
 
-#[cfg(test)]
 fn apply_peer_capabilities_response_for_connection(
     audience: String,
     sent_state: PeerReplayStateSnapshot,
@@ -1208,104 +1207,86 @@ fn apply_peer_capabilities_response_for_connection(
     msgpack_response: Option<std::io::Result<AuthenticatedPeerMsgpackCapabilities>>,
     current_connection: Option<GrpcConnectionSnapshot>,
 ) {
-    apply_peer_capabilities_response_for_connection_inner(
-        audience,
-        sent_state,
-        replay_response,
-        msgpack_response,
-        current_connection,
-        false,
-    );
-}
-
-fn apply_peer_capabilities_response_for_connection_inner(
-    audience: String,
-    sent_state: PeerReplayStateSnapshot,
-    replay_response: std::io::Result<AuthenticatedPeerReplayCapabilities>,
-    msgpack_response: Option<std::io::Result<AuthenticatedPeerMsgpackCapabilities>>,
-    current_connection: Option<GrpcConnectionSnapshot>,
-    force_boot_epoch_update: bool,
-) {
     let mut changed_boot_epoch: Option<(Uuid, Uuid)> = None;
     if let Ok(mut states) = PEER_REPLAY_STATES.lock() {
         let current_snapshot = states.snapshot(&audience, sent_state.connection);
         let current_state = current_snapshot.replay;
+        // A forced probe changes request signing only. Its response still belongs to the dispatch epoch.
+        if sent_state.replay.boot_epoch != current_state.boot_epoch {
+            return;
+        }
         let mut next_state = current_state;
-        if let Ok(response) = &replay_response
-            && (force_boot_epoch_update || sent_state.replay.boot_epoch == current_state.boot_epoch)
-        {
+        if let Ok(response) = &replay_response {
             next_state.boot_epoch = Some(response.boot_epoch);
         }
 
-        if force_boot_epoch_update || sent_state.replay.boot_epoch == current_state.boot_epoch {
-            let response_capability = replay_response
-                .as_ref()
-                .ok()
-                .filter(|response| response.dynamic_replay_cache)
-                .map(|response| response.boot_epoch);
-            match (sent_state.replay.cache_capability, current_state.cache_capability, response_capability) {
-                (None, None, Some(boot_epoch))
-                | (Some(PeerReplayCapability::Revoked), Some(PeerReplayCapability::Revoked), Some(boot_epoch)) => {
-                    next_state.cache_capability = Some(PeerReplayCapability::Capable { boot_epoch });
-                }
-                (
-                    Some(PeerReplayCapability::Capable {
-                        boot_epoch: sent_boot_epoch,
-                    }),
-                    Some(PeerReplayCapability::Capable {
-                        boot_epoch: current_boot_epoch,
-                    }),
-                    Some(response_boot_epoch),
-                ) if sent_boot_epoch == current_boot_epoch => {
-                    next_state.cache_capability = Some(PeerReplayCapability::Capable {
-                        boot_epoch: response_boot_epoch,
-                    });
-                }
-                (
-                    Some(PeerReplayCapability::Capable {
-                        boot_epoch: sent_boot_epoch,
-                    }),
-                    Some(PeerReplayCapability::Capable {
-                        boot_epoch: current_boot_epoch,
-                    }),
-                    None,
-                ) if sent_boot_epoch == current_boot_epoch => {
-                    next_state.cache_capability = Some(PeerReplayCapability::Revoked);
-                }
-                _ => {}
+        let response_capability = replay_response
+            .as_ref()
+            .ok()
+            .filter(|response| response.dynamic_replay_cache)
+            .map(|response| response.boot_epoch);
+        match (sent_state.replay.cache_capability, current_state.cache_capability, response_capability) {
+            (None, None, Some(boot_epoch))
+            | (Some(PeerReplayCapability::Revoked), Some(PeerReplayCapability::Revoked), Some(boot_epoch)) => {
+                next_state.cache_capability = Some(PeerReplayCapability::Capable { boot_epoch });
             }
+            (
+                Some(PeerReplayCapability::Capable {
+                    boot_epoch: sent_boot_epoch,
+                }),
+                Some(PeerReplayCapability::Capable {
+                    boot_epoch: current_boot_epoch,
+                }),
+                Some(response_boot_epoch),
+            ) if sent_boot_epoch == current_boot_epoch => {
+                next_state.cache_capability = Some(PeerReplayCapability::Capable {
+                    boot_epoch: response_boot_epoch,
+                });
+            }
+            (
+                Some(PeerReplayCapability::Capable {
+                    boot_epoch: sent_boot_epoch,
+                }),
+                Some(PeerReplayCapability::Capable {
+                    boot_epoch: current_boot_epoch,
+                }),
+                None,
+            ) if sent_boot_epoch == current_boot_epoch => {
+                next_state.cache_capability = Some(PeerReplayCapability::Revoked);
+            }
+            _ => {}
+        }
 
-            if current_state.boot_epoch != next_state.boot_epoch {
-                states.msgpack_by_channel.remove(&audience);
-                states.rename_batch_rejections.remove(&audience);
-                if let (Some(old_epoch), Some(new_epoch)) = (current_state.boot_epoch, next_state.boot_epoch) {
-                    changed_boot_epoch = Some((old_epoch, new_epoch));
-                }
+        if current_state.boot_epoch != next_state.boot_epoch {
+            states.msgpack_by_channel.remove(&audience);
+            states.rename_batch_rejections.remove(&audience);
+            if let (Some(old_epoch), Some(new_epoch)) = (current_state.boot_epoch, next_state.boot_epoch) {
+                changed_boot_epoch = Some((old_epoch, new_epoch));
             }
-            if next_state.cache_capability == Some(PeerReplayCapability::Revoked) {
-                states.rename_batch_rejections.remove(&audience);
-            }
-            if sent_state.msgpack_capability == current_snapshot.msgpack_capability
-                && sent_state.connection == current_connection
-                && let Some(response) = msgpack_response
-            {
-                let connection_generation = sent_state.connection.map_or(0, |connection| connection.generation);
-                let capability = match response {
-                    Ok(response) if response.msgpack_compat_manifest => PeerMsgpackCapability::Capable {
-                        boot_epoch: response.boot_epoch,
-                        connection_generation,
-                    },
-                    Ok(response) => PeerMsgpackCapability::Unsupported {
-                        boot_epoch: response.boot_epoch,
-                        connection_generation,
-                    },
-                    Err(_) => PeerMsgpackCapability::Revoked { connection_generation },
-                };
-                if sent_state.connection.is_some() {
-                    states.set_msgpack_capability(&audience, sent_state.connection, capability);
-                } else {
-                    next_state.msgpack_capability = Some(capability);
-                }
+        }
+        if next_state.cache_capability == Some(PeerReplayCapability::Revoked) {
+            states.rename_batch_rejections.remove(&audience);
+        }
+        if sent_state.msgpack_capability == current_snapshot.msgpack_capability
+            && sent_state.connection == current_connection
+            && let Some(response) = msgpack_response
+        {
+            let connection_generation = sent_state.connection.map_or(0, |connection| connection.generation);
+            let capability = match response {
+                Ok(response) if response.msgpack_compat_manifest => PeerMsgpackCapability::Capable {
+                    boot_epoch: response.boot_epoch,
+                    connection_generation,
+                },
+                Ok(response) => PeerMsgpackCapability::Unsupported {
+                    boot_epoch: response.boot_epoch,
+                    connection_generation,
+                },
+                Err(_) => PeerMsgpackCapability::Revoked { connection_generation },
+            };
+            if sent_state.connection.is_some() {
+                states.set_msgpack_capability(&audience, sent_state.connection, capability);
+            } else {
+                next_state.msgpack_capability = Some(capability);
             }
         }
         states.replay.insert(audience.clone(), next_state);
@@ -1488,13 +1469,12 @@ where
                 } else {
                     None
                 };
-                apply_peer_capabilities_response_for_connection_inner(
+                apply_peer_capabilities_response_for_connection(
                     audience,
                     sent_state,
                     response_state,
                     msgpack_response,
                     current_connection,
-                    force_boot_epoch_probe,
                 );
                 if let Some((audience, connection, boot_epoch)) = rejection {
                     remember_rename_batch_rejection(audience, connection, boot_epoch);
@@ -2624,6 +2604,41 @@ mod tests {
                 msgpack_capability: None,
             }
         );
+        clear_peer_capability(audience);
+    }
+
+    #[test]
+    fn forced_probe_keeps_newer_authenticated_peer_state() {
+        ensure_test_rpc_secret();
+        let audience = "forced-boot-proof-client-test:9000";
+        clear_peer_capability(audience);
+        let initial_epoch = Uuid::new_v4();
+        apply_peer_replay_response(
+            audience.to_string(),
+            PeerReplayState::default(),
+            Ok(authenticated_peer_response(initial_epoch, true)),
+        );
+        let service = EpochProofService {
+            audience: audience.to_string(),
+            include_capability: true,
+            seen_headers: std::sync::Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut channel = ReplayScopeChannel::new(service, Some(audience.to_string()), None);
+        let mut request = replay_scope_request(audience, "Ping");
+        request.extensions_mut().insert(ForceBootEpochProbe);
+        futures::executor::block_on(channel.call(request)).expect("forced probe must learn the authenticated peer epoch");
+        let before = peer_replay_state(audience);
+        assert!(before.boot_epoch.is_some_and(|epoch| epoch != initial_epoch));
+
+        let mut request = replay_scope_request(audience, "Ping");
+        request.extensions_mut().insert(ForceBootEpochProbe);
+        let pending_response = channel.call(request);
+        let newer_epoch = Uuid::new_v4();
+        apply_peer_replay_response(audience.to_string(), before, Ok(authenticated_peer_response(newer_epoch, true)));
+        let newer_state = peer_replay_state(audience);
+        assert_eq!(newer_state.boot_epoch, Some(newer_epoch));
+        futures::executor::block_on(pending_response).expect("in-flight probe must still return its transport response");
+        assert_eq!(peer_replay_state(audience), newer_state);
         clear_peer_capability(audience);
     }
 

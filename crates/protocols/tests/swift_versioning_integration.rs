@@ -195,25 +195,20 @@ fn test_version_name_nested_paths() {
     assert!(version.ends_with("/photos/2024/cat.jpg"));
 }
 
-/// Test version name generation is deterministic for same inputs at same time
+/// Test repeated version names for the same object have unique, ordered timestamps
 #[test]
-fn test_version_name_determinism() {
-    // Note: This test may be flaky if system time changes between calls
-    // But should pass under normal conditions
-
+fn test_version_name_repeated_inputs_have_unique_ordered_timestamps() {
     let version1 = generate_version_name("container", "object");
     let version2 = generate_version_name("container", "object");
 
-    // Same inputs should produce similar (but not identical) timestamps
-    // Extract timestamps
+    // Newer versions use smaller inverted timestamps and sort first.
     let ts1 = version1.split('/').next().unwrap();
     let ts2 = version2.split('/').next().unwrap();
 
-    // Timestamps should be very close (within 1 millisecond)
-    let t1: f64 = ts1.parse().unwrap();
-    let t2: f64 = ts2.parse().unwrap();
-
-    assert!((t1 - t2).abs() < 0.001, "Timestamps {} and {} differ by more than 1ms", t1, t2);
+    assert!(version2 < version1, "newer version should sort first: {version2} >= {version1}");
+    assert_ne!(ts1, ts2, "each generated version must have a unique timestamp");
+    assert!(version1.ends_with("/container/object"));
+    assert!(version2.ends_with("/container/object"));
 }
 
 /// Test version sorting with realistic timestamps
@@ -330,13 +325,11 @@ fn test_version_high_count_performance() {
     let mut versions = Vec::new();
     for _ in 0..1000 {
         versions.push(generate_version_name("container", "object"));
-        // Small delay to prevent excessive collisions on low-precision systems
-        std::thread::sleep(std::time::Duration::from_micros(10));
     }
 
     let duration = start.elapsed();
 
-    // Should complete in reasonable time (< 200ms with delays)
+    // Should complete in reasonable time without artificial delays (< 200ms).
     assert!(
         duration.as_millis() < 200,
         "Generating 1000 versions took {}ms (expected < 200ms)",
