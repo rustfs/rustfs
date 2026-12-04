@@ -212,16 +212,16 @@ impl DefaultBucketUsecase {
                     .await
                     .map_err(ApiError::from)?;
 
-                let region =
-                    resolve_notification_region(self.global_region().map(|region| region.to_string()), envelope.region());
-                let notify = current_notify_interface_for_context(self.context.as_deref());
                 let event_rules = build_notification_event_rules(destinations)?;
-
-                // The metadata publisher applies rules only after the durable update.
-                notify
-                    .validate_event_specific_rules(bucket, &region, &event_rules)
-                    .await
-                    .map_err(|e| s3_error!(InternalError, "Failed to add rules: {e}"))?;
+                if !event_rules.is_empty() {
+                    let region =
+                        resolve_notification_region(self.global_region().map(|region| region.to_string()), envelope.region());
+                    // The metadata publisher applies rules only after the durable update.
+                    current_notify_interface_for_context(self.context.as_deref())
+                        .validate_event_specific_rules(bucket, &region, &event_rules)
+                        .await
+                        .map_err(|e| s3_error!(InternalError, "Failed to add rules: {e}"))?;
+                }
 
                 let data = serialize_config(&persisted_notification_configuration)?;
                 update_bucket_config_for_incarnation(bucket, BUCKET_NOTIFICATION_CONFIG, data, expected_incarnation_id)

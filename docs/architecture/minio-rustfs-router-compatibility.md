@@ -25,7 +25,8 @@ Run `python3 scripts/s3-tests/api_coverage.py` for the registered gateway operat
 | GetBucketReplicationMetrics | 缺失 | No `get_bucket_replication_metrics`; replication metrics are exposed via admin `/v3/replicationmetrics`. |
 | GetBucketOwnershipControls | 缺失 | No handler; s3tests entries remain in `scripts/s3-tests/unimplemented_tests.txt`. |
 | PutBucketOwnershipControls, DeleteBucketOwnershipControls | 缺失 | No handler. |
-| DeleteBucketNotification, DeleteBucketLogging, DeleteBucketRequestPayment, DeleteBucketAccelerate | 部分兼容 | No distinct DELETE handlers; clear the config by writing an empty configuration through the PUT path. |
+| DeleteBucketNotification, DeleteBucketLogging | 部分兼容 | DELETE is unsupported. Use the corresponding PUT operation with an empty configuration to disable notifications or access logging. |
+| DeleteBucketRequestPayment, DeleteBucketAccelerate | 部分兼容 | DELETE is unsupported. Use `PutBucketRequestPayment` with `BucketOwner` to restore owner billing, or `PutBucketAccelerateConfiguration` with `Suspended` to disable transfer acceleration. |
 | PutBucketAcl, PutObjectAcl | 部分兼容 | Canned-ACL headers only; XML grant bodies return `NotImplemented` (`put_bucket_acl`, `put_object_acl`). |
 | GetObjectTorrent | 行为不一致 | `get_object_torrent` returns `404 NoSuchKey` by design, not `501 NotImplemented`, so clients degrade gracefully. |
 
