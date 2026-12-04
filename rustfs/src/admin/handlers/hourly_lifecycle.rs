@@ -32,34 +32,44 @@ const CONTENT_SHA256: &str = "x-amz-content-sha256";
 pub(crate) const HOURLY_LIFECYCLE_PATH: &str = "/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly";
 
 pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    router.insert(Method::GET, HOURLY_LIFECYCLE_PATH, AdminOperation(&HourlyLifecycle))?;
-    router.insert(Method::PUT, HOURLY_LIFECYCLE_PATH, AdminOperation(&HourlyLifecycle))
+    router.insert(Method::GET, HOURLY_LIFECYCLE_PATH, AdminOperation(&GetHourlyLifecycle))?;
+    router.insert(Method::PUT, HOURLY_LIFECYCLE_PATH, AdminOperation(&PutHourlyLifecycle))
 }
 
-struct HourlyLifecycle;
+struct GetHourlyLifecycle;
 
 #[async_trait::async_trait]
-impl Operation for HourlyLifecycle {
+impl Operation for GetHourlyLifecycle {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = params
             .get("bucket")
             .ok_or_else(|| s3_error!(InvalidRequest, "bucket is required"))?;
-        authorize(&mut req, bucket).await?;
-        let incarnation = bucket_config_mutation_incarnation(req.envelope(), bucket)?
-            .ok_or_else(|| s3_error!(InternalError, "bucket incarnation is unavailable"))?;
+        let incarnation = authorize(&mut req, bucket, S3Action::GetBucketLifecycleAction).await?;
         let context =
             app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(InternalError, "object store is unavailable"))?;
         let store = context.object_store();
-        if req.method() == Method::GET {
-            let metadata = store.instance_bucket_metadata_sys().await.map_err(ApiError::from)?;
-            return config_response(
-                &metadata
-                    .read_hourly_lifecycle_config(bucket, incarnation)
-                    .await
-                    .map_err(ApiError::from)?,
-            );
-        }
+        let metadata = store.instance_bucket_metadata_sys().await.map_err(ApiError::from)?;
+        config_response(
+            &metadata
+                .read_hourly_lifecycle_config(bucket, incarnation)
+                .await
+                .map_err(ApiError::from)?,
+        )
+    }
+}
 
+struct PutHourlyLifecycle;
+
+#[async_trait::async_trait]
+impl Operation for PutHourlyLifecycle {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let bucket = params
+            .get("bucket")
+            .ok_or_else(|| s3_error!(InvalidRequest, "bucket is required"))?;
+        let incarnation = authorize(&mut req, bucket, S3Action::PutBucketLifecycleAction).await?;
+        let context =
+            app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(InternalError, "object store is unavailable"))?;
+        let store = context.object_store();
         let revision = conditional_update_revision(req.headers(), req.uri().query())?;
         let request_context = req.request_context().cloned();
         let body = req
@@ -82,7 +92,7 @@ impl Operation for HourlyLifecycle {
     }
 }
 
-async fn authorize(req: &mut AdminRequest, bucket: &str) -> S3Result<()> {
+async fn authorize(req: &mut AdminRequest, bucket: &str, action: S3Action) -> S3Result<Uuid> {
     let credentials = req
         .credentials()
         .ok_or_else(|| s3_error!(AccessDenied, "authentication required"))?;
@@ -103,16 +113,13 @@ async fn authorize(req: &mut AdminRequest, bucket: &str) -> S3Result<()> {
         .server_context()
         .cloned()
         .ok_or_else(|| s3_error!(InternalError, "server context is unavailable"))?;
-    let action = if req.method() == Method::GET {
-        S3Action::GetBucketLifecycleAction
-    } else {
-        S3Action::PutBucketLifecycleAction
-    };
     let action = Action::S3Action(action);
     // Capturing an incarnation may upgrade legacy bucket metadata. Authorize
     // first, then repeat the decision with the bucket incarnation bound.
     authorize_bucket_request(req.envelope_mut(), bucket, action.clone()).await?;
-    authorize_bucket_config_mutation(&server, req.envelope_mut(), bucket, action).await
+    authorize_bucket_config_mutation(&server, req.envelope_mut(), bucket, action).await?;
+    bucket_config_mutation_incarnation(req.envelope(), bucket)?
+        .ok_or_else(|| s3_error!(InternalError, "bucket incarnation is unavailable"))
 }
 
 fn conditional_update_revision(headers: &HeaderMap, query: Option<&str>) -> S3Result<Uuid> {
@@ -215,16 +222,17 @@ mod tests {
     #[tokio::test]
     async fn hourly_lifecycle_requires_authentication_for_reads_and_writes() {
         for method in [Method::GET, Method::PUT] {
-            let request = TestRequest::new(method, "/rustfs/admin/v4/buckets/cache/lifecycle/hourly").build();
+            let request = TestRequest::new(method.clone(), "/rustfs/admin/v4/buckets/cache/lifecycle/hourly").build();
             let mut params = matchit::Router::new();
             params.insert(HOURLY_LIFECYCLE_PATH, ()).expect("route");
             let matched = params
                 .at("/rustfs/admin/v4/buckets/cache/lifecycle/hourly")
                 .expect("bucket path");
-            let error = HourlyLifecycle
-                .call(request, matched.params)
-                .await
-                .expect_err("unsigned request");
+            let result = match method {
+                Method::GET => GetHourlyLifecycle.call(request, matched.params).await,
+                _ => PutHourlyLifecycle.call(request, matched.params).await,
+            };
+            let error = result.expect_err("unsigned request");
             assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
         }
     }

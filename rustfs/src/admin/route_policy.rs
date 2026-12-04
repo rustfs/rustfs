@@ -1924,12 +1924,12 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     deferred(HttpMethod::Get, "/rustfs/admin/v3/accountinfo", DeferredRoutePolicyReason::S3Action),
     deferred(
         HttpMethod::Get,
-        crate::admin::handlers::hourly_lifecycle::HOURLY_LIFECYCLE_PATH,
+        "/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly",
         DeferredRoutePolicyReason::S3Action,
     ),
     deferred(
         HttpMethod::Put,
-        crate::admin::handlers::hourly_lifecycle::HOURLY_LIFECYCLE_PATH,
+        "/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly",
         DeferredRoutePolicyReason::S3Action,
     ),
     deferred(
