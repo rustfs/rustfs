@@ -326,6 +326,24 @@ impl ECStore {
         wrapper.recover_multipart_source_with_namespace_owner(request, owner).await
     }
 
+    pub async fn recover_local_multipart_source_v2(
+        &self,
+        disk_ref: &str,
+        request: crate::disk::multipart_source::MultipartSourceV2Request,
+    ) -> DiskResult<crate::disk::multipart_source::MultipartSourceV2Response> {
+        request.validate()?;
+        let (disk, id) = local_disk_candidate(&self.ctx, disk_ref).await?;
+        let owner = admit_local_disk(&self.ctx, &disk, id, request.operation.is_mutation(), None).await?;
+        let Disk::Local(wrapper) = disk.as_ref() else {
+            return Err(DiskError::DiskNotFound);
+        };
+        wrapper
+            .get_disk()
+            .bind_multipart_proof_authority(&self.ctx.multipart_proof_verification_context())?;
+        let owner = owner.map(|owner| owner as Arc<dyn Send + Sync>);
+        wrapper.recover_multipart_source_v2_with_namespace_owner(request, owner).await
+    }
+
     pub async fn undo_local_write(
         &self,
         disk_ref: &str,

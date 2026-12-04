@@ -280,7 +280,15 @@ fn lifecycle_event_allowed(resolution: &SizeResolution, event: &Event, lifecycle
         // rule actually depends on that size. Time/version-only actions retain
         // their existing semantics, including intrinsic events without a rule ID.
         SizeResolution::Unknown { .. } | SizeResolution::Corrupt { .. } => {
-            !lifecycle_rule_has_size_filter(lifecycle, &event.rule_id)
+            if let Some(policy) = event
+                .expiry_policy
+                .as_ref()
+                .filter(|snapshot| snapshot.hourly_revision().is_some())
+            {
+                !policy.hourly_size_filtered()
+            } else {
+                !lifecycle_rule_has_size_filter(lifecycle, &event.rule_id)
+            }
         }
         SizeResolution::Known { .. } => true,
     }
@@ -550,6 +558,7 @@ pub struct ScannerItem {
     pub object_name: String,
     pub file_type: FileType,
     pub lifecycle: Option<Arc<BucketLifecycleConfiguration>>,
+    pub hourly_lifecycle: Option<Arc<rustfs_lifecycle::HourlyLifecycleConfiguration>>,
     pub object_lock: Option<Arc<ObjectLockConfiguration>>,
     pub replication: Option<Arc<ReplicationConfig>>,
     /// Actual scanning-disk location; refreshed by the disk reader before actions.
@@ -703,7 +712,7 @@ impl ScannerItem {
         // `versioning_config` is resolved once per object by the caller
         // (`get_size`) and handed in; only `prefix_enabled` is consulted here.
 
-        let Some(lifecycle) = self.lifecycle.clone() else {
+        if self.lifecycle.is_none() && self.hourly_lifecycle.is_none() {
             let mut cumulative_size: i64 = 0;
             for (oi, resolved_size) in object_infos.iter().zip(resolved_sizes.iter()) {
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -748,14 +757,21 @@ impl ScannerItem {
                 "Scanner lifecycle action finished without lifecycle rules"
             );
             return;
-        };
+        }
 
+        let lifecycle = self.lifecycle.clone().unwrap_or_default();
         let object_opts = object_infos
             .iter()
-            .map(crate::ecstore_object_opts_from_object_info)
+            .zip(&resolved_sizes)
+            .map(|(object, resolution)| {
+                let mut opts = crate::ecstore_object_opts_from_object_info(object);
+                opts.hourly_logical_size = resolution.known_size();
+                opts
+            })
             .collect::<Vec<ObjectOpts>>();
 
         let events = match Evaluator::new(lifecycle.clone())
+            .with_hourly(self.hourly_lifecycle.clone())
             .with_lock_retention(lock_retention)
             .with_replication_config(scanner_replication_config_for_lifecycle_eval(self.replication.clone()))
             .eval(&object_opts)
@@ -1560,6 +1576,7 @@ mod tests {
                 .expect("temp dir metadata should be readable")
                 .file_type(),
             lifecycle: None,
+            hourly_lifecycle: None,
             object_lock: None,
             replication: None,
             heal_scope: None,

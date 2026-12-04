@@ -182,6 +182,7 @@ async fn run_overwritten_unversioned_generation_observation() {
         object_name: object.into(),
         file_type: std::fs::metadata(root.path()).expect("fixture root metadata").file_type(),
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: None,
         replication: None,
         heal_enabled: true,

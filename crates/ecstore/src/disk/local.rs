@@ -8479,6 +8479,7 @@ pub struct LocalDisk {
     publication_history: Option<os::NativePublicationRegistration>,
     delete_reserve: Arc<delete_reserve::DeleteReserve>,
     multipart_proof_authority: OnceLock<crate::disk::multipart_source::ProofVerificationContext>,
+    missing_abort_fences: Arc<multipart_source_state::MissingAbortFenceSet>,
     pub(crate) usage_watch_binding: Arc<super::usage_watch::DiskUsageWatchBinding>,
     multipart_index: Arc<multipart_index::IndexOwner>,
     /// I/O root pinned to the mount instance that was opened while the disk
@@ -9280,6 +9281,7 @@ impl LocalDisk {
             publication_root,
             publication_history,
             multipart_proof_authority: OnceLock::new(),
+            missing_abort_fences: Arc::new(multipart_source_state::MissingAbortFenceSet::default()),
             usage_watch_binding: Arc::new(super::usage_watch::DiskUsageWatchBinding::default()),
             io_root: io_root.clone(),
             #[cfg(target_os = "linux")]
@@ -13014,6 +13016,9 @@ impl LocalDisk {
             if fuse_with_admission {
                 self.multipart_index.prepare_record_head(path, &buf).await
             } else {
+                if let Some(ref admission) = admission {
+                    admission.validate().map_err(to_file_error)?;
+                }
                 index_pin = self.multipart_index.record_head(path, &buf).await?;
                 None
             }
@@ -13044,6 +13049,9 @@ impl LocalDisk {
             let root = self.publication_root.clone();
             let lease = os::acquire_namespace_mutation_lease_with_owner(&file_path, namespace_owner).await;
             let precomputed_stamp = os::run_blocking_namespace_operation_with_sync(lease, uses_sync_lane, move || {
+                if let Some(check) = precondition.as_deref() {
+                    check()?;
+                }
                 let _index_pin = prepared_index.map(|record| record.run_std()).transpose()?;
                 #[cfg(test)]
                 if let Some(pin) = &_index_pin {
@@ -18605,6 +18613,13 @@ impl DiskAPI for LocalDisk {
         request: crate::disk::multipart_source::MultipartSourceRequest,
     ) -> Result<crate::disk::multipart_source::MultipartSourceResponse> {
         self.recover_multipart_source_native(request).await
+    }
+
+    async fn recover_multipart_source_v2(
+        &self,
+        request: crate::disk::multipart_source::MultipartSourceV2Request,
+    ) -> Result<crate::disk::multipart_source::MultipartSourceV2Response> {
+        self.recover_multipart_source_v2_native(request).await
     }
 
     async fn write_metadata(&self, _org_volume: &str, volume: &str, path: &str, fi: FileInfo) -> Result<()> {

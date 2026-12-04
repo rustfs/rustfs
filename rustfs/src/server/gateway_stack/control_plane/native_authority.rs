@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pre-body IAM admission for the mounted native admin operations.
+//! Pre-body admission for the mounted native admin operations.
 
 use super::ClaimedHead;
 use crate::admin::handlers::site_replication::reject_site_replicator_on_public_admin;
@@ -74,6 +74,7 @@ pub(super) async fn authorize(context: &RequestContext<'_>, request: &AuthzReque
 #[derive(Debug, PartialEq, Eq)]
 enum Permission<'a> {
     Caller,
+    HourlyLifecycle,
     Admin { action: Action, bucket: Option<&'a str> },
 }
 
@@ -86,6 +87,23 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             return Ok(Permission::Caller);
         }
         return Err(s3_error!(AccessDenied, "permission queries require the caller subject"));
+    }
+    let lifecycle_action = match request.operation {
+        ops::get_v4_buckets_by_bucket_lifecycle_hourly::NAME => Some("s3:GetLifecycleConfiguration"),
+        ops::put_v4_buckets_by_bucket_lifecycle_hourly::NAME => Some("s3:PutLifecycleConfiguration"),
+        _ => None,
+    };
+    if let Some(action) = lifecycle_action {
+        if request.action != action
+            || request.resource != ResourceShape::Bucket
+            || request.bucket.is_none()
+            || request.subject.is_some()
+        {
+            return Err(s3_error!(AccessDenied, "unexpected hourly lifecycle authorization requirement"));
+        }
+        // The handler evaluates the complete S3 policy, including bucket-policy
+        // grants and explicit denials, and binds the result to the bucket incarnation.
+        return Ok(Permission::HourlyLifecycle);
     }
     let (action, shape) = match request.operation {
         ops::delete_v3_bucket_etag_by_bucket::NAME
@@ -150,6 +168,23 @@ mod tests {
             identity: None,
             target_origin: TargetOrigin::Path,
             subject: None,
+        }
+    }
+
+    #[test]
+    fn hourly_lifecycle_routes_require_the_matching_bucket_action() {
+        use ops::{get_v4_buckets_by_bucket_lifecycle_hourly as get, put_v4_buckets_by_bucket_lifecycle_hourly as put};
+
+        let bucket = BucketName::new("runner-cache").expect("valid bucket name");
+        for (operation, auth, wrong_action) in [
+            (get::NAME, get::AUTH, put::AUTH.action),
+            (put::NAME, put::AUTH, get::AUTH.action),
+        ] {
+            let mut request = route(operation, auth, Some(&bucket));
+            assert_eq!(permission(&request).unwrap(), Permission::HourlyLifecycle);
+            request.action = wrong_action;
+            assert_eq!(permission(&request).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+            assert_eq!(permission(&route(operation, auth, None)).unwrap_err().code(), &S3ErrorCode::AccessDenied);
         }
     }
 

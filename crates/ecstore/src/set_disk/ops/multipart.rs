@@ -69,9 +69,9 @@ use crate::crash_inject::{self, CrashPoint};
 use crate::disk::DiskOption;
 use crate::disk::STORAGE_FORMAT_FILE;
 use crate::disk::multipart_source::{
-    bind_multipart_proof_snapshot, capture_source_condition, copy_publication_controls, is_active_source,
-    is_initial_native_source, mark_initial_native_source, native_source_protocol, publication_identity,
-    recognized_native_source_controls, strip_native_controls,
+    SourceGeometry, bind_multipart_proof_snapshot, capture_source_condition, copy_publication_controls, is_active_source,
+    is_initial_native_source, mark_initial_native_source, multipart_metadata_discovery_quorum, multipart_metadata_read_quorum,
+    native_source_protocol, publication_identity, recognized_native_source_controls, strip_native_controls,
 };
 #[cfg(test)]
 use crate::disk::new_disk;
@@ -81,8 +81,9 @@ use crate::multipart_listing::paginate_multipart_listing;
 #[cfg(test)]
 use crate::object_api::ObjectLockConfigSnapshot;
 use crate::set_disk::core::multipart_source::{
-    SourceCleanupAuthority, SourceRecovery, cleanup_source_metadata, confirm_target, delete_closed_source,
-    prepare_source_cleanup, recover_source, upgrade_legacy_source,
+    MultipartListingCandidateDisposition, SourceCleanupAuthority, SourceRecovery, classify_multipart_listing_candidate,
+    cleanup_source_metadata, confirm_target, delete_closed_source, is_bucket_absence_candidate_retired, prepare_source_cleanup,
+    recover_source, upgrade_legacy_source,
 };
 use crate::set_disk::mem;
 use crate::set_disk::metadata_sys;
@@ -2131,14 +2132,25 @@ impl SetDisks {
         root_prefix: &str,
         require_all_disks: bool,
     ) -> Result<(Vec<Option<DiskStore>>, Vec<String>, usize, bool)> {
+        let (disks, candidate_paths, minority_paths, discovery_quorum) = self
+            .discover_multipart_upload_paths_with_minorities(disks, orig_bucket, error_path, root_prefix, require_all_disks)
+            .await?;
+        let has_minority_candidate = !minority_paths.is_empty();
+        Ok((disks, candidate_paths, discovery_quorum, has_minority_candidate))
+    }
+
+    async fn discover_multipart_upload_paths_with_minorities(
+        &self,
+        disks: Vec<Option<DiskStore>>,
+        orig_bucket: &str,
+        error_path: &str,
+        root_prefix: &str,
+        require_all_disks: bool,
+    ) -> Result<(Vec<Option<DiskStore>>, Vec<String>, Vec<String>, usize)> {
         if disks.len() != self.set_drive_count || self.set_drive_count == 0 {
             return Err(Error::ErasureReadQuorum);
         }
-        let discovery_quorum = if self.default_parity_count == 0 {
-            self.set_drive_count
-        } else {
-            (self.set_drive_count / 2).max(1)
-        };
+        let discovery_quorum = multipart_metadata_discovery_quorum(self.set_drive_count, self.default_parity_count);
         let mut discovery_errors = (0..disks.len()).map(|_| Some(DiskError::DiskNotFound)).collect::<Vec<_>>();
         let mut candidate_counts = HashMap::<String, usize>::new();
         let mut discovery_tasks = JoinSet::new();
@@ -2175,20 +2187,18 @@ impl SetDisks {
             return Err(to_object_err(err.into(), vec![orig_bucket, error_path]));
         }
 
-        let mut has_minority_candidate = false;
-        let mut candidate_paths = candidate_counts
-            .into_iter()
-            .filter_map(|(path, count)| {
-                if count >= discovery_quorum {
-                    Some(path)
-                } else {
-                    has_minority_candidate = true;
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut candidate_paths = Vec::new();
+        let mut minority_paths = Vec::new();
+        for (path, count) in candidate_counts {
+            if count >= discovery_quorum {
+                candidate_paths.push(path);
+            } else {
+                minority_paths.push(path);
+            }
+        }
         candidate_paths.sort_unstable();
-        Ok((disks, candidate_paths, discovery_quorum, has_minority_candidate))
+        minority_paths.sort_unstable();
+        Ok((disks, candidate_paths, minority_paths, discovery_quorum))
     }
 
     pub(crate) async fn first_multipart_upload_path_for_decommission(&self, bucket: &str) -> Result<Option<String>> {
@@ -3550,13 +3560,41 @@ impl SetDisks {
     pub(crate) async fn ensure_no_multipart_uploads(&self, bucket: &str) -> Result<()> {
         // Every disk must confirm absence in both namespaces before cleanup can
         // remove catalog protection from the bucket.
+        let authority = self.multipart_proof_verification_context();
         for root_prefix in ["", DATA_MOVEMENT_MULTIPART_PREFIX] {
-            let (disks, paths, _, has_minority_candidate) =
-                self.discover_multipart_upload_paths(bucket, "", root_prefix, true).await?;
-            if has_minority_candidate {
-                return Err(Error::ErasureReadQuorum);
+            let disks = self.disks.read().await.clone();
+            let (disks, paths, minority_paths, _) = self
+                .discover_multipart_upload_paths_with_minorities(disks, bucket, "", root_prefix, true)
+                .await?;
+            for upload_path in minority_paths {
+                let (sha_dir, _) = upload_path
+                    .rsplit_once('/')
+                    .filter(|(directory, upload_id)| !directory.is_empty() && !upload_id.is_empty())
+                    .ok_or(DiskError::CorruptedFormat)?;
+                let expected_sha_dir = sha_dir
+                    .strip_prefix(DATA_MOVEMENT_MULTIPART_PREFIX)
+                    .and_then(|suffix| suffix.strip_prefix('/'))
+                    .unwrap_or(sha_dir);
+                let (metadata, errors) =
+                    Self::read_all_fileinfo(&disks, bucket, RUSTFS_META_MULTIPART_BUCKET, &upload_path, "", false, false, false)
+                        .await?;
+                let retired = is_bucket_absence_candidate_retired(
+                    &disks,
+                    bucket,
+                    expected_sha_dir,
+                    &upload_path,
+                    metadata,
+                    errors,
+                    &authority,
+                )
+                .await
+                .map_err(|err| to_object_err(err.into(), vec![bucket, &upload_path]))?;
+                if !retired {
+                    return Err(Error::ErasureReadQuorum);
+                }
             }
             let write_quorum = self.default_write_quorum();
+            let metadata_read_quorum = multipart_metadata_read_quorum(disks.len(), self.default_parity_count);
             for upload_path in paths {
                 if Self::has_multipart_aborted_marker(&disks, &upload_path, write_quorum).await {
                     continue;
@@ -3565,9 +3603,29 @@ impl SetDisks {
                     .rsplit_once('/')
                     .filter(|(directory, upload_id)| !directory.is_empty() && !upload_id.is_empty())
                     .ok_or(DiskError::CorruptedFormat)?;
+                let expected_sha_dir = sha_dir
+                    .strip_prefix(DATA_MOVEMENT_MULTIPART_PREFIX)
+                    .and_then(|suffix| suffix.strip_prefix('/'))
+                    .unwrap_or(sha_dir);
                 let (metadata, errors) =
                     Self::read_all_fileinfo(&disks, bucket, RUSTFS_META_MULTIPART_BUCKET, &upload_path, "", false, false, false)
                         .await?;
+                if errors.iter().filter(|err| err.is_none()).count() < metadata_read_quorum {
+                    let retired = is_bucket_absence_candidate_retired(
+                        &disks,
+                        bucket,
+                        expected_sha_dir,
+                        &upload_path,
+                        metadata.clone(),
+                        errors.clone(),
+                        &authority,
+                    )
+                    .await
+                    .map_err(|err| to_object_err(err.into(), vec![bucket, &upload_path]))?;
+                    if retired {
+                        continue;
+                    }
+                }
                 let (read_quorum, _) = Self::object_quorum_from_meta(&metadata, &errors, self.default_parity_count)?;
                 let read_quorum = usize::try_from(read_quorum).map_err(|_| DiskError::ErasureReadQuorum)?;
                 if let Some(error) = reduce_read_quorum_errs(&errors, OBJECT_OP_IGNORED_ERRS, read_quorum) {
@@ -3583,11 +3641,7 @@ impl SetDisks {
                 };
                 if owner_bucket.is_empty()
                     || owner_object.is_empty()
-                    || Self::get_multipart_sha_dir(owner_bucket, owner_object)
-                        != sha_dir
-                            .strip_prefix(DATA_MOVEMENT_MULTIPART_PREFIX)
-                            .and_then(|suffix| suffix.strip_prefix('/'))
-                            .unwrap_or(sha_dir)
+                    || Self::get_multipart_sha_dir(owner_bucket, owner_object) != expected_sha_dir
                 {
                     return Err(to_object_err(DiskError::CorruptedFormat.into(), vec![bucket, &upload_path]));
                 }
@@ -3857,11 +3911,7 @@ impl SetDisks {
         if disks.len() != self.set_drive_count || self.set_drive_count == 0 {
             return None;
         }
-        let quorum = if self.default_parity_count == 0 {
-            self.set_drive_count
-        } else {
-            (self.set_drive_count / 2).max(1)
-        };
+        let quorum = multipart_metadata_discovery_quorum(self.set_drive_count, self.default_parity_count);
         let required = self.set_drive_count.checked_sub(quorum)?.checked_add(1)?.max(quorum);
         let mut tasks = JoinSet::new();
         for disk in disks.iter().flatten().cloned() {
@@ -3909,7 +3959,7 @@ impl SetDisks {
         } else {
             self.multipart_index_roots(bucket).await
         };
-        let (disks, candidate_paths, discovery_quorum, _) = if let Some((disks, mut roots, quorum)) = covered {
+        let (disks, candidate_paths, _, _) = if let Some((disks, mut roots, quorum)) = covered {
             // Legacy no-incarnation callers can list an exact-prefix orphan after
             // completion moved xl.meta. Its SHA is known without foreign scanning.
             if expected_incarnation_id.is_none() && !prefix.is_empty() {
@@ -3956,61 +4006,47 @@ impl SetDisks {
                         false,
                     )
                     .await?;
-                    let missing_metadata = errs
-                        .iter()
-                        .filter(|err| matches!(err, Some(DiskError::FileNotFound | DiskError::VolumeNotFound)))
-                        .count();
-                    // At half-set parity, both successful heads and missing or corrupt
-                    // replies can reach discovery quorum. Resolve the surviving heads
-                    // through the authoritative layout and identity checks in that tie.
-                    let below_discovery_quorum = errs.iter().filter(|err| err.is_none()).count() < discovery_quorum;
-                    if below_discovery_quorum && missing_metadata >= discovery_quorum {
-                        if expected_incarnation_id.is_some() {
+                    match classify_multipart_listing_candidate(
+                        disks.len(),
+                        self.default_parity_count,
+                        &parts_metadata,
+                        &errs,
+                        is_corrupt_upload_metadata_error,
+                    ) {
+                        MultipartListingCandidateDisposition::QuorumRetiredNative => return Ok(None),
+                        MultipartListingCandidateDisposition::AbsentOrPostCompletion => {
+                            if expected_incarnation_id.is_some() {
+                                return Ok(None);
+                            }
+                            // Completion moves the authoritative upload metadata into the
+                            // committed object before it removes the staging directory. A
+                            // crash in that window intentionally leaves a reclaimable
+                            // upload directory whose object name can still be proven for
+                            // an exact-key listing by matching the namespace hash.
+                            if !prefix.is_empty() && sha_dir == Self::get_multipart_sha_dir(bucket, &encode_dir_object(prefix)) {
+                                let initiated = raw_upload_id
+                                    .rsplit_once('x')
+                                    .and_then(|(_, timestamp)| timestamp.parse::<i128>().ok())
+                                    .and_then(|timestamp| OffsetDateTime::from_unix_timestamp_nanos(timestamp).ok());
+                                return Ok(Some(MultipartInfo {
+                                    bucket: bucket.to_owned(),
+                                    object: prefix.to_owned(),
+                                    upload_id: runtime_sources::deployment_upload_id(raw_upload_id),
+                                    initiated,
+                                    ..Default::default()
+                                }));
+                            }
                             return Ok(None);
                         }
-                        // Completion moves the authoritative upload metadata into the
-                        // committed object before it removes the staging directory. A
-                        // crash in that window intentionally leaves a reclaimable
-                        // upload directory whose object name can still be proven for
-                        // an exact-key listing by matching the namespace hash.
-                        if !prefix.is_empty() && sha_dir == Self::get_multipart_sha_dir(bucket, &encode_dir_object(prefix)) {
-                            let initiated = raw_upload_id
-                                .rsplit_once('x')
-                                .and_then(|(_, timestamp)| timestamp.parse::<i128>().ok())
-                                .and_then(|timestamp| OffsetDateTime::from_unix_timestamp_nanos(timestamp).ok());
-                            return Ok(Some(MultipartInfo {
-                                bucket: bucket.to_owned(),
-                                object: prefix.to_owned(),
-                                upload_id: runtime_sources::deployment_upload_id(raw_upload_id),
-                                initiated,
-                                ..Default::default()
-                            }));
+                        MultipartListingCandidateDisposition::CorruptBelowQuorum => {
+                            debug!(
+                                bucket,
+                                upload_path = %upload_path,
+                                "skipping multipart upload directory with corrupt metadata during listing"
+                            );
+                            return Ok(None);
                         }
-                        return Ok(None);
-                    }
-                    // Affirmative per-upload damage (issue #5716): the staging
-                    // namespace is one flat set of sha256(bucket/object)
-                    // directories shared by every bucket, so a directory whose
-                    // metadata is torn or undecodable must degrade to that
-                    // upload alone. Erroring out instead turns one damaged
-                    // directory into a permanent InternalError for every
-                    // ListMultipartUploads of the bucket. Only the corrupt
-                    // error family counts as damage — transient faults (offline
-                    // disks, timeouts, IO churn) keep failing the listing below
-                    // so clients retry instead of silently losing entries.
-                    let corrupt_metadata = errs
-                        .iter()
-                        .filter(|err| err.as_ref().is_some_and(is_corrupt_upload_metadata_error))
-                        .count();
-                    if below_discovery_quorum && corrupt_metadata > 0 && missing_metadata + corrupt_metadata >= discovery_quorum {
-                        debug!(
-                            bucket,
-                            upload_path = %upload_path,
-                            missing_metadata,
-                            corrupt_metadata,
-                            "skipping multipart upload directory with corrupt metadata during listing"
-                        );
-                        return Ok(None);
+                        MultipartListingCandidateDisposition::ReadQuorumCandidate => {}
                     }
                     let decoded: disk::error::Result<Option<(FileInfo, String)>> = (|| {
                         let (read_quorum, _) = Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count)?;
@@ -4384,6 +4420,12 @@ impl SetDisks {
             return Err(DiskError::ErasureWriteQuorum.into());
         }
         if source.is_none() && matching_minority {
+            // All target slots were readable. A quorum abort marker can rule
+            // out replay of the remaining minority publication.
+            let upload_id_path = Self::get_upload_id_dir(bucket, object, upload_id);
+            if Self::has_multipart_aborted_marker(&disks, &upload_id_path, min_multipart_write_quorum(disks.len())).await {
+                return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+            }
             return Err(to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]));
         }
         Ok(None)
@@ -5757,19 +5799,6 @@ impl SetDisks {
                         return Ok(existing);
                     }
                     Ok(None) | Err(StorageError::InsufficientWriteQuorum(..)) => {}
-                    Err(replay_error @ StorageError::ErasureWriteQuorum) => {
-                        let disks = self.get_disks_internal().await;
-                        if Self::has_multipart_aborted_marker(&disks, &upload_id_path, min_multipart_write_quorum(disks.len()))
-                            .await
-                        {
-                            return Err(StorageError::InvalidUploadID(
-                                bucket.to_owned(),
-                                object.to_owned(),
-                                upload_id.to_owned(),
-                            ));
-                        }
-                        return Err(replay_error);
-                    }
                     Err(replay_error) => return Err(replay_error),
                 }
                 if !orphan_multipart_upload_id_is_canonical(upload_id) {
@@ -5794,11 +5823,33 @@ impl SetDisks {
                     Ok(()) => SourceRecovery::Active,
                     Err(DiskError::FileCorrupt) => return Err(StorageError::FileCorrupt),
                     Err(_) => {
+                        let storage_class_config = self.storage_class_config_snapshot();
+                        let WriteLayout {
+                            data_drives,
+                            parity_drives,
+                            ..
+                        } = resolve_write_layout(
+                            &storage_class_config,
+                            self.pool_index,
+                            disks.len(),
+                            self.default_parity_count,
+                            opts.user_defined
+                                .get(metadata_keys::STORAGE_CLASS)
+                                .filter(|sc| sc.as_str() != storageclass::STANDARD)
+                                .map(String::as_str),
+                            opts.max_parity,
+                        )?;
+                        let template = FileInfo::new([bucket, object].join("/").as_str(), data_drives, parity_drives);
+                        let fallback_geometry = SourceGeometry {
+                            data_blocks: template.erasure.data_blocks,
+                            parity_blocks: template.erasure.parity_blocks,
+                            block_size: template.erasure.block_size,
+                            distribution: template.erasure.distribution,
+                        };
                         recover_source(
                             &disks,
-                            bucket,
-                            object,
-                            &upload_id_path,
+                            &fallback_geometry,
+                            (bucket, object, &upload_id_path),
                             None,
                             &self.multipart_proof_verification_context(),
                             None,

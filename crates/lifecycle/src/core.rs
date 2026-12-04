@@ -366,7 +366,7 @@ fn validate_lifecycle_tag(tag: &rustfs_gateway_types::persistence::PersistedLife
     Ok(())
 }
 
-fn validate_lifecycle_size_bounds(greater_than: Option<i64>, less_than: Option<i64>) -> Result<(), std::io::Error> {
+pub(crate) fn validate_lifecycle_size_bounds(greater_than: Option<i64>, less_than: Option<i64>) -> Result<(), std::io::Error> {
     if greater_than.is_some_and(|size| size < 0) || less_than.is_some_and(|size| size < 0) {
         return Err(std::io::Error::other(ERR_LIFECYCLE_FILTER_NEGATIVE_SIZE));
     }
@@ -395,7 +395,7 @@ fn lifecycle_rule_prefix(rule: &PersistedLifecycleRule) -> Option<&str> {
     filter.and.as_ref().and_then(|and| and.prefix.as_deref())
 }
 
-fn lifecycle_mod_time(obj: &ObjectOpts) -> Option<OffsetDateTime> {
+pub(crate) fn lifecycle_mod_time(obj: &ObjectOpts) -> Option<OffsetDateTime> {
     let reason = match obj.mod_time {
         None => "missing",
         Some(mod_time) if mod_time < OffsetDateTime::UNIX_EPOCH => "before_unix_epoch",
@@ -1265,6 +1265,8 @@ pub async fn abort_incomplete_multipart_upload_due(
 
 #[derive(Debug, Default)]
 pub struct ObjectOpts {
+    /// Verified logical size, when available, for native expiry filters.
+    pub hourly_logical_size: Option<i64>,
     pub name: String,
     pub user_tags: String,
     pub mod_time: Option<OffsetDateTime>,
@@ -1333,7 +1335,7 @@ pub fn expiration_action_has_valid_target(
 
 /// Eligible logical expiration takes precedence over transition and restore-copy
 /// cleanup. Deadlines break ties within an action class.
-fn ilm_action_priority_rank(action: &IlmAction) -> u8 {
+pub(crate) fn ilm_action_priority_rank(action: &IlmAction) -> u8 {
     match action {
         IlmAction::DeleteAllVersionsAction
         | IlmAction::DelMarkerDeleteAllVersionsAction
@@ -1349,17 +1351,42 @@ fn ilm_action_priority_rank(action: &IlmAction) -> u8 {
 #[derive(Clone)]
 pub struct ExpiryPolicySnapshot {
     configuration: Arc<PersistedLifecycleConfiguration>,
+    hourly_revision: Option<Uuid>,
+    hourly_size_filtered: bool,
 }
 
 impl From<Arc<PersistedLifecycleConfiguration>> for ExpiryPolicySnapshot {
     fn from(configuration: Arc<PersistedLifecycleConfiguration>) -> Self {
-        Self { configuration }
+        Self {
+            configuration,
+            hourly_revision: None,
+            hourly_size_filtered: false,
+        }
     }
 }
 
 impl ExpiryPolicySnapshot {
+    pub(crate) fn hourly(configuration: Arc<PersistedLifecycleConfiguration>, revision: Uuid, size_filtered: bool) -> Self {
+        Self {
+            configuration,
+            hourly_revision: Some(revision),
+            hourly_size_filtered: size_filtered,
+        }
+    }
+
+    /// Revision of the RustFS policy that authorized this deletion.
+    pub fn hourly_revision(&self) -> Option<Uuid> {
+        self.hourly_revision
+    }
+
+    /// An hour-based size predicate requires a trusted logical size.
+    pub fn hourly_size_filtered(&self) -> bool {
+        self.hourly_size_filtered
+    }
+
     pub fn matches_configuration(&self, current: Option<&PersistedLifecycleConfiguration>) -> bool {
         current == Some(self.configuration.as_ref())
+            || (self.hourly_revision.is_some() && current.is_none() && self.configuration.rules.is_empty())
     }
 }
 

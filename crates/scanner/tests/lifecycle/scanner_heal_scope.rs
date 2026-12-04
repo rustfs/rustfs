@@ -116,6 +116,7 @@ async fn check_scanner_object_scope() {
                 object_name: STORAGE_FORMAT_FILE.to_string(),
                 file_type: tokio::fs::metadata(&path).await.expect("stat original metadata").file_type(),
                 lifecycle: None,
+                hourly_lifecycle: None,
                 object_lock: None,
                 replication: None,
                 // This foreign caller-provided scope must never reach admission.

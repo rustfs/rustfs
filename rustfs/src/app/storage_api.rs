@@ -907,6 +907,10 @@ pub(crate) mod bucket {
             crate::storage::storage_api::ecstore_bucket::metadata_sys::get_global_bucket_metadata_sys()
         }
 
+        pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
+            HourlyLifecycleConfiguration, get_hourly_lifecycle_config,
+        };
+
         pub(crate) async fn get_lifecycle_config(
             bucket: &str,
         ) -> Result<(PersistedLifecycleConfiguration, OffsetDateTime), crate::storage::storage_api::StorageError> {

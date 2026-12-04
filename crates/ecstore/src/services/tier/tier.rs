@@ -20235,7 +20235,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replayed_committed_mutation_does_not_refence_converged_manager() {
+    async fn replayed_committed_mutation_does_not_fence_converged_manager_again() {
         let store = Arc::new(CasConfigStore::default());
         let empty = empty_mgr();
         empty

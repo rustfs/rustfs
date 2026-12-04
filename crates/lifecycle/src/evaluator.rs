@@ -37,6 +37,7 @@ const EVENT_LIFECYCLE_VERSION_SCAN_SKIPPED: &str = "lifecycle_version_scan_skipp
 pub struct Evaluator {
     policy: Arc<PersistedLifecycleConfiguration>,
     lock_retention: Option<Arc<ObjectLockConfiguration>>,
+    hourly: Option<Arc<crate::HourlyLifecycleConfiguration>>,
 }
 
 impl Evaluator {
@@ -45,7 +46,14 @@ impl Evaluator {
         Self {
             policy,
             lock_retention: None,
+            hourly: None,
         }
+    }
+
+    /// Add the bucket-specific RustFS rules to the same guarded evaluation.
+    pub fn with_hourly(mut self, hourly: Option<Arc<crate::HourlyLifecycleConfiguration>>) -> Self {
+        self.hourly = hourly;
+        self
     }
 
     /// WithLockRetention - sets the lock retention configuration for the evaluator
@@ -84,6 +92,9 @@ impl Evaluator {
         'top_loop: {
             for (i, obj) in objs.iter().enumerate() {
                 let mut event = self.policy.eval_inner(obj, now, newer_noncurrent_versions).await;
+                if let Some(hourly) = &self.hourly {
+                    event = hourly.evaluate(obj, event, now, &self.policy);
+                }
                 if !expiration_action_has_valid_target(event.action, obj.version_id, obj.is_latest, obj.delete_marker) {
                     event = Event::default();
                 }
@@ -143,7 +154,7 @@ impl Evaluator {
             }
         }
         for event in &mut events {
-            if event.requires_expiry_policy() {
+            if event.requires_expiry_policy() && event.expiry_policy.is_none() {
                 event.expiry_policy = Some(Arc::clone(&self.policy).into());
             }
         }

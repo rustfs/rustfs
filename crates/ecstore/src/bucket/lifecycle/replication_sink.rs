@@ -103,6 +103,7 @@ mod tests {
             user_tags: String::new(),
             mod_time: None,
             size: 0,
+            hourly_logical_size: None,
             version_id: None,
             is_latest: true,
             delete_marker: false,

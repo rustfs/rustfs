@@ -338,6 +338,9 @@ pub(crate) mod remote_s3_client {
 pub(crate) mod metadata_sys {
     #[cfg(test)]
     pub(crate) use super::ecstore_bucket::metadata_sys::ConfigWriteLockProbe;
+    pub(crate) use super::ecstore_bucket::metadata_sys::{
+        HourlyLifecycleConfiguration, HourlyLifecycleUpdate, MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, replace_hourly_lifecycle_config,
+    };
     use std::sync::Arc;
 
     use rustfs_gateway_types::persistence::{
