@@ -28,7 +28,7 @@ use rustfs_gateway_types::persistence::{
 };
 use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_s3_ops::S3Operation;
-use rustfs_s3_types::S3Result;
+use rustfs_s3_types::{S3Result, s3_error};
 use std::sync::Arc;
 
 pub(super) const ROWS: &[OpRow] = &[
@@ -120,6 +120,12 @@ impl Served for dto::DeleteBucket {
     }
 
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
+        // The legacy gateway selector can fall back to DeleteBucket for unsupported subresources.
+        if url::form_urlencoded::parse(request.context().raw_query().as_bytes())
+            .any(|(key, _)| matches!(key.as_ref(), "notification" | "logging"))
+        {
+            return Err(s3_error!(NotImplemented, "Use PUT with an empty bucket configuration to disable it"));
+        }
         let output = DefaultBucketUsecase::with_context(context)
             .execute_delete_bucket(envelope, request.into_input())
             .await?;

@@ -775,6 +775,36 @@ async fn stored_notification(bucket: &str) -> Vec<u8> {
         .notification_config_xml
 }
 
+#[test]
+fn empty_bucket_notification_put_clears_configuration_without_targets() {
+    with_stack(GATEWAY, |server| async move {
+        const BUCKET: &str = "notification-clear-without-targets";
+        create_bucket_in_the_store(BUCKET).await;
+        store_bucket_config(BUCKET, "notification.xml", EVENT_BRIDGE_NOTIFICATION).await;
+        assert!(
+            rustfs_notify::notification_system()
+                .expect("notify runtime")
+                .get_active_targets()
+                .await
+                .is_empty()
+        );
+
+        let root = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+        put_notification_document(&root, BUCKET, EMPTY_NOTIFICATION)
+            .await
+            .expect("disable notifications without targets");
+        assert_eq!(stored_notification(BUCKET).await, EMPTY_NOTIFICATION.as_bytes());
+        let response = root
+            .get_bucket_notification_configuration()
+            .bucket(BUCKET)
+            .send()
+            .await
+            .expect("read cleared config");
+        assert!(response.event_bridge_configuration().is_none());
+        server.shutdown().await;
+    });
+}
+
 async fn notification_writes_preserve_authorization_and_stored_bytes(server: RustFSServer) {
     use aws_sdk_s3::error::ProvideErrorMetadata as _;
 
