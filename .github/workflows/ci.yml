@@ -403,11 +403,12 @@ jobs:
   workspace-tests:
     name: Workspace tests
     needs: [ workspace-lint-and-build, classify-changes ]
-    # The archive retains compile-time fixture paths and the large test set
-    # requires the same runner image until the hosted-runtime pilot passes.
+    # Disk & workspace_root: retains ARC checkout path for ci_test_artifact.py verify
+    # and unpacks the prebuilt archive without compiling, so sm-standard-2 suffices
+    # instead of the 14-CPU sm-standard-4 builder pod.
     # Full mode runs archive extraction, the 75m workspace suite, the 80m
     # serial ILM suite, and Vector KMS verification under their own step budgets.
-    runs-on: sm-standard-4
+    runs-on: sm-standard-2
     timeout-minutes: 180
     env:
       CI_PACKAGES: ${{ needs.classify-changes.outputs.packages }}
@@ -890,8 +891,9 @@ jobs:
   core-contract:
     name: Core contract
     needs: [ build-rustfs-debug-binary ]
-    # Compile-time fixture paths must match the producer until the pilot passes.
-    runs-on: sm-standard-4
+    # Retains ARC workspace_root/image for ci_test_artifact.py verify; runs only
+    # prebuilt binaries, so sm-standard-2 suffices instead of 14-CPU sm-standard-4.
+    runs-on: sm-standard-2
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -930,8 +932,9 @@ jobs:
   e2e-tests:
     name: End-to-End Tests
     needs: [ build-rustfs-debug-binary ]
-    # Retain the producer image and fixture paths until the runtime pilot passes.
-    runs-on: sm-standard-4
+    # Retains ARC workspace_root/image for ci_test_artifact.py verify; runs only
+    # prebuilt binaries, so sm-standard-2 suffices instead of 14-CPU sm-standard-4.
+    runs-on: sm-standard-2
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -1066,8 +1069,9 @@ jobs:
       github.event_name == 'merge_group' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main')
     needs: [ build-rustfs-debug-binary ]
-    # Retain the producer image and fixture paths until the runtime pilot passes.
-    runs-on: sm-standard-4
+    # Retains ARC workspace_root/image for ci_test_artifact.py verify; runs only
+    # prebuilt binaries, so sm-standard-2 suffices instead of 14-CPU sm-standard-4.
+    runs-on: sm-standard-2
     timeout-minutes: 55
     steps:
       - name: Checkout repository
