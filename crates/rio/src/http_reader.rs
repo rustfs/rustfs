@@ -859,41 +859,14 @@ fn classify_transport_error(
     InternodeHttpErrorKind::Unknown
 }
 
-/// Classify transient Unix socket/resource exhaustion errors that surface as
+/// Classify transient Unix socket/descriptor exhaustion errors that surface as
 /// `io::ErrorKind::Other` into a retryable transport disruption rather than an
-/// opaque `Unknown` error.
+/// opaque `Unknown` error. Memory exhaustion (`ENOMEM`) is intentionally excluded
+/// so OOM pressure is not amplified by retries.
 #[cfg(unix)]
 fn classify_unix_os_error(raw: i32) -> Option<InternodeHttpErrorKind> {
-    #[cfg(target_os = "linux")]
-    const ENOBUFS: i32 = 105;
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-    ))]
-    const ENOBUFS: i32 = 55;
-    const EMFILE: i32 = 24;
-    const ENFILE: i32 = 23;
-    const ENOMEM: i32 = 12;
-
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-    ))]
-    if raw == ENOBUFS {
-        return Some(InternodeHttpErrorKind::ConnectionReset);
-    }
-
     match raw {
-        EMFILE | ENFILE | ENOMEM => Some(InternodeHttpErrorKind::ConnectionReset),
+        libc::ENOBUFS | libc::EMFILE | libc::ENFILE => Some(InternodeHttpErrorKind::ConnectionReset),
         _ => None,
     }
 }
@@ -920,9 +893,7 @@ fn find_transport_error_kind_in_chain(
                 | io::ErrorKind::BrokenPipe
                 | io::ErrorKind::ConnectionAborted
                 | io::ErrorKind::NotConnected
-                | io::ErrorKind::WriteZero
-                | io::ErrorKind::WouldBlock
-                | io::ErrorKind::OutOfMemory => {
+                | io::ErrorKind::WriteZero => {
                     return Some(InternodeHttpErrorKind::ConnectionReset);
                 }
                 io::ErrorKind::TimedOut => return Some(InternodeHttpErrorKind::ConnectTimeout),
@@ -957,16 +928,50 @@ fn find_transport_error_kind_in_chain(
     request_closed.then_some(InternodeHttpErrorKind::ConnectionReset)
 }
 
-/// Format only the inner source chain of a `reqwest::Error` (excluding the top-level
-/// wrapper that includes the request URL) for structured diagnostics when an
-/// internode transport failure falls through to `Unknown`.
-fn format_reqwest_source_chain(err: &reqwest::Error) -> String {
+/// Summarize only allowlisted typed properties of an error's inner source chain
+/// for warning diagnostics when an internode request falls through to `Unknown`.
+/// Arbitrary error `Display`/`Debug` payloads are replaced with `<redacted>` so
+/// URLs, query parameters, paths, or credentials never leak into logs.
+fn summarize_error_source_chain(err: &(dyn std::error::Error + 'static)) -> String {
     let mut parts = Vec::new();
-    let mut source = std::error::Error::source(err);
+    let mut source = err.source();
     for _ in 0..16 {
         let Some(current) = source else { break };
-        parts.push(format!("{current:?}"));
-        source = current.source();
+        let summary = if let Some(io_err) = current.downcast_ref::<io::Error>() {
+            format!("io(kind={:?}, os={:?})", io_err.kind(), io_err.raw_os_error())
+        } else if let Some(hyper_err) = current.downcast_ref::<hyper::Error>() {
+            format!(
+                "hyper(parse={}, user={}, canceled={}, closed={}, incomplete={}, body_write_aborted={}, shutdown={}, timeout={})",
+                hyper_err.is_parse(),
+                hyper_err.is_user(),
+                hyper_err.is_canceled(),
+                hyper_err.is_closed(),
+                hyper_err.is_incomplete_message(),
+                hyper_err.is_body_write_aborted(),
+                hyper_err.is_shutdown(),
+                hyper_err.is_timeout(),
+            )
+        } else if let Some(internode_err) = current.downcast_ref::<InternodeHttpError>() {
+            format!("internode(kind={:?}, op={:?})", internode_err.kind(), internode_err.context().operation())
+        } else if let Some(reqwest_err) = current.downcast_ref::<reqwest::Error>() {
+            format!(
+                "reqwest(timeout={}, connect={}, body={}, request={}, decode={}, status={:?})",
+                reqwest_err.is_timeout(),
+                reqwest_err.is_connect(),
+                reqwest_err.is_body(),
+                reqwest_err.is_request(),
+                reqwest_err.is_decode(),
+                reqwest_err.status().map(|s| s.as_u16()),
+            )
+        } else {
+            "<redacted>".to_string()
+        };
+        parts.push(summary);
+        source = current
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| current.source());
     }
     if parts.is_empty() {
         "<no source>".to_string()
@@ -1722,7 +1727,7 @@ impl HttpWriter {
                             is_request = e.is_request(),
                             is_decode = e.is_decode(),
                             is_status = e.is_status(),
-                            source_chain = %format_reqwest_source_chain(&e),
+                            source_chain = %summarize_error_source_chain(&e),
                             "Unclassified internode HTTP request error"
                         );
                     }
@@ -2518,18 +2523,12 @@ mod tests {
 
     #[test]
     fn classify_transient_io_and_unix_resource_exhaustion_errors() {
-        for kind in [
-            io::ErrorKind::WriteZero,
-            io::ErrorKind::WouldBlock,
-            io::ErrorKind::OutOfMemory,
-        ] {
-            let err = WrapperError::new("transport write failure", Some(io_source(kind)));
-            assert_eq!(
-                classify_transport_error(&err, false, false, false),
-                InternodeHttpErrorKind::ConnectionReset,
-                "{kind:?} must classify as retryable ConnectionReset"
-            );
-        }
+        let write_zero = WrapperError::new("transport write failure", Some(io_source(io::ErrorKind::WriteZero)));
+        assert_eq!(
+            classify_transport_error(&write_zero, false, false, false),
+            InternodeHttpErrorKind::ConnectionReset,
+            "WriteZero must classify as retryable ConnectionReset"
+        );
 
         let addr_in_use = WrapperError::new("local port exhausted", Some(io_source(io::ErrorKind::AddrInUse)));
         assert_eq!(
@@ -2537,21 +2536,20 @@ mod tests {
             InternodeHttpErrorKind::ConnectionRefused
         );
 
+        // Local memory-admission backpressure (WouldBlock) and memory exhaustion (OutOfMemory)
+        // must remain non-retryable Unknown so retries do not amplify pressure.
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::OutOfMemory] {
+            let err = WrapperError::new("non-retryable local pressure", Some(io_source(kind)));
+            assert_eq!(
+                classify_transport_error(&err, false, false, false),
+                InternodeHttpErrorKind::Unknown,
+                "{kind:?} must remain non-retryable Unknown"
+            );
+        }
+
         #[cfg(unix)]
         {
-            #[cfg(target_os = "linux")]
-            let enobufs = 105;
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd",
-                target_os = "dragonfly",
-            ))]
-            let enobufs = 55;
-
-            for raw in [enobufs, 24, 23, 12] {
+            for raw in [libc::ENOBUFS, libc::EMFILE, libc::ENFILE] {
                 let err = WrapperError::new("unix socket exhaustion", Some(Box::new(io::Error::from_raw_os_error(raw))));
                 assert_eq!(
                     classify_transport_error(&err, false, false, false),
@@ -2560,9 +2558,46 @@ mod tests {
                 );
             }
 
-            // Non-transport OS errors must remain Unknown so genuine bugs are not masked.
+            // ENOMEM and non-transport OS errors must remain Unknown.
+            let enomem = WrapperError::new("unix enomem", Some(Box::new(io::Error::from_raw_os_error(libc::ENOMEM))));
+            assert_eq!(classify_transport_error(&enomem, false, false, false), InternodeHttpErrorKind::Unknown);
             let perm = WrapperError::new("permission denied", Some(io_source(io::ErrorKind::PermissionDenied)));
             assert_eq!(classify_transport_error(&perm, false, false, false), InternodeHttpErrorKind::Unknown);
+        }
+    }
+
+    #[test]
+    fn summarize_error_source_chain_redacts_nested_sensitive_details() {
+        let sensitive_inner = WrapperError::new(
+            "secret-url https://alice:super-secret-token@node0:9000/bucket/key?X-Amz-Signature=deadbeef",
+            Some(Box::new(io::Error::new(io::ErrorKind::BrokenPipe, "sensitive /private/key/path"))),
+        );
+        let middle_io = io::Error::other(sensitive_inner);
+        let outer = WrapperError::new("outer wrapper with token=should-not-leak", Some(Box::new(middle_io)));
+
+        let summary = summarize_error_source_chain(&outer);
+        assert!(summary.contains("io(kind=Other, os=None)"), "expected typed io summary, got: {summary}");
+        assert!(
+            summary.contains("<redacted>"),
+            "expected redacted placeholder for unknown source type, got: {summary}"
+        );
+        assert!(
+            summary.contains("io(kind=BrokenPipe, os=None)"),
+            "expected nested typed io summary, got: {summary}"
+        );
+        for forbidden in [
+            "alice",
+            "super-secret-token",
+            "X-Amz-Signature",
+            "deadbeef",
+            "/private/key/path",
+            "should-not-leak",
+            "secret-url",
+        ] {
+            assert!(
+                !summary.contains(forbidden),
+                "summary must redact sensitive token {forbidden:?}, got: {summary}"
+            );
         }
     }
 
