@@ -79,6 +79,15 @@ enum Permission<'a> {
 }
 
 fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
+    if request.operation == ops::post_v4_account_permissions::NAME {
+        if request.action == ops::post_v4_account_permissions::AUTH.action
+            && request.resource == ResourceShape::Service
+            && matches!(request.subject, Some(Subject::Caller))
+        {
+            return Ok(Permission::Caller);
+        }
+        return Err(s3_error!(AccessDenied, "permission queries require the caller subject"));
+    }
     let lifecycle_action = match request.operation {
         ops::get_v4_buckets_by_bucket_lifecycle_hourly::NAME => Some("s3:GetLifecycleConfiguration"),
         ops::put_v4_buckets_by_bucket_lifecycle_hourly::NAME => Some("s3:PutLifecycleConfiguration"),
@@ -95,15 +104,6 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         // The handler evaluates the complete S3 policy, including bucket-policy
         // grants and explicit denials, and binds the result to the bucket incarnation.
         return Ok(Permission::HourlyLifecycle);
-    }
-    if request.operation == ops::post_v4_account_permissions::NAME {
-        if request.action == ops::post_v4_account_permissions::AUTH.action
-            && request.resource == ResourceShape::Service
-            && matches!(request.subject, Some(Subject::Caller))
-        {
-            return Ok(Permission::Caller);
-        }
-        return Err(s3_error!(AccessDenied, "permission queries require the caller subject"));
     }
     let (action, shape) = match request.operation {
         ops::delete_v3_bucket_etag_by_bucket::NAME
