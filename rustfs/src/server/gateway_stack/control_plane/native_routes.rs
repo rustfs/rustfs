@@ -14,7 +14,7 @@
 
 //! Native admin routes served ahead of the host's control-plane catch-all.
 //!
-//! All 18 native control-plane admin routes are mounted here; Object Lambda requests route
+//! All native control-plane admin routes are mounted here. Object Lambda requests route
 //! through `GatewayStack::object_lambda_fallback`, preserving header-signed and presigned
 //! `?lambdaArn=...` requests (#1577).
 
@@ -62,6 +62,7 @@ native_routes!(
     get_v3_bucket_etag_by_bucket::GetV3BucketEtagByBucket,
     get_v3_pools_maintenance_status::GetV3PoolsMaintenanceStatus,
     get_v3_site_replication_remove_v2_capabilities::GetV3SiteReplicationRemoveV2Capabilities,
+    get_v4_buckets_by_bucket_lifecycle_hourly::GetV4BucketsByBucketLifecycleHourly,
     get_v4_heal_mrf_cluster::GetV4HealMrfCluster,
     get_v4_heal_mrf_cluster_responsibilities::GetV4HealMrfClusterResponsibilities,
     get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::GetV4HealMrfClusterResponsibilitiesByNodeIdById,
@@ -75,6 +76,7 @@ native_routes!(
     put_v3_bucket_etag_by_bucket::PutV3BucketEtagByBucket,
     put_v3_site_replication_peer_remove_v2::PutV3SiteReplicationPeerRemoveV2,
     put_v3_site_replication_remove_v2::PutV3SiteReplicationRemoveV2,
+    put_v4_buckets_by_bucket_lifecycle_hourly::PutV4BucketsByBucketLifecycleHourly,
 );
 
 pub(super) fn append_rows(rows: &mut Vec<OverlayRow>) {
@@ -105,9 +107,9 @@ mod tests {
             .collect();
         let deferred: Vec<_> = added.iter().copied().filter(|record| !contains(record.operation)).collect();
 
-        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 6);
-        assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 12);
-        assert_eq!(added.len(), 18);
+        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 7);
+        assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 13);
+        assert_eq!(added.len(), 20);
         assert!(deferred.is_empty(), "deferred native routes remain: {deferred:?}");
         assert_eq!(ROWS.len(), added.len());
 

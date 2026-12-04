@@ -320,6 +320,12 @@ threads-required = "num-test-threads"
 filter = 'package(rustfs) & test(/^admin::handlers::site_replication::(tests::durable_iam_state_|removal_tests::decommission_durable_)/)'
 threads-required = "num-test-threads"
 
+# Keep unrelated fixtures off the runner during the hot-key latency assertions.
+# The test still runs all of its concurrent voters, readers, and writers.
+[[profile.default.overrides]]
+filter = 'package(rustfs-ecstore) & test(=set_disk::hot_key_commit_tests::preferred_voter_offline_set_disks_hot_and_cold_control_commits_and_stage_trace)'
+threads-required = "num-test-threads"
+
 # Real target-repair and rebalance-stop fixtures commit durable metadata while
 # peers wait on production locks or bounded cancellation checks. Reserve IO
 # capacity for each fixture; its internal races and deadlines remain intact.

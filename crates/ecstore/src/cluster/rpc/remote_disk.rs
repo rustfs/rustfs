@@ -24,7 +24,9 @@ use crate::cluster::rpc::internode_data_transport::{
 };
 use crate::disk::error::{Error, Result};
 use crate::disk::multipart_source::{
-    MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartSourceOperation, MultipartSourceRequest, MultipartSourceResponse,
+    MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION, MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartSourceOperation,
+    MultipartSourceRequest, MultipartSourceResponse, MultipartSourceV2Operation, MultipartSourceV2Request,
+    MultipartSourceV2Response,
 };
 use crate::disk::{
     BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION, BatchReadVersionReq, BatchReadVersionResp, CheckPartsResp, ConditionalFileUpdate,
@@ -378,6 +380,36 @@ fn decode_multipart_source_recovery_response(
     result.validate_wire()?;
     result.validate_for(request)?;
     Ok(result)
+}
+
+fn decode_multipart_source_v2_recovery_response(
+    request: &MultipartSourceV2Request,
+    response: RecoverMultipartSourceRpcResponse,
+) -> Result<Option<MultipartSourceV2Response>> {
+    if response.protocol_version != u32::from(MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION) {
+        return Ok(None);
+    }
+    if response.result.len() > MultipartSourceV2Operation::max_wire_payload_bytes() {
+        return Err(DiskError::FileCorrupt);
+    }
+    if !response.success {
+        if !response.result.is_empty() {
+            return Err(DiskError::FileCorrupt);
+        }
+        let error = response.error.ok_or(DiskError::FileCorrupt)?;
+        if DiskError::from_u32(error.code).is_none() {
+            return Err(DiskError::FileCorrupt);
+        }
+        return Err(error.into());
+    }
+    if response.error.is_some() {
+        return Err(DiskError::FileCorrupt);
+    }
+    let result: MultipartSourceV2Response =
+        rustfs_protos::decode_multipart_source_recovery_payload(&response.result).map_err(|_| DiskError::FileCorrupt)?;
+    result.validate_wire()?;
+    result.validate_for(request)?;
+    Ok(Some(result))
 }
 
 fn decode_volume_infos(volume_infos: Vec<String>) -> Result<Vec<VolumeInfo>> {
@@ -4511,6 +4543,42 @@ impl RemoteDisk {
             result => result,
         }
     }
+
+    pub(crate) async fn recover_multipart_source_v2_negotiated(
+        &self,
+        mut source: MultipartSourceV2Request,
+    ) -> Result<Option<MultipartSourceV2Response>> {
+        source.prepare_wire()?;
+        let payload = rmp_serde::to_vec_named(&source.operation).map_err(Error::other)?;
+        if payload.len() > MultipartSourceV2Operation::max_wire_payload_bytes() {
+            return Err(DiskError::FileCorrupt);
+        }
+        let _bulk_body = self.acquire_bulk_body().await?;
+        self.execute_with_timeout_for_op(
+            "recover_multipart_source",
+            || async {
+                let mut client = self.get_bulk_client().await?;
+                let mut request = Request::new(RecoverMultipartSourceRpcRequest {
+                    disk: self.endpoint.to_string(),
+                    path: source.path.clone(),
+                    protocol_version: u32::from(source.protocol_version),
+                    operation: payload.into(),
+                });
+                let body = rustfs_protos::canonical_recover_multipart_source_request_body(request.get_ref())
+                    .map_err(|_| Error::other("multipart source recovery request length cannot be represented"))?;
+                crate::cluster::rpc::set_tonic_canonical_body_digest(&mut request, &body).map_err(Error::other)?;
+                match client.recover_multipart_source(request).await {
+                    Ok(response) => decode_multipart_source_v2_recovery_response(&source, response.into_inner()),
+                    // Old v1 peers reject `protocol_version = 2` with `Code::Unimplemented`
+                    // before decoding or mutating local source state.
+                    Err(status) if status.code() == Code::Unimplemented => Ok(None),
+                    Err(status) => Err(status.into()),
+                }
+            },
+            get_max_timeout_duration(),
+        )
+        .await
+    }
 }
 
 #[async_trait::async_trait]
@@ -5579,6 +5647,12 @@ impl DiskAPI for RemoteDisk {
             get_max_timeout_duration(),
         )
         .await
+    }
+
+    async fn recover_multipart_source_v2(&self, source: MultipartSourceV2Request) -> Result<MultipartSourceV2Response> {
+        self.recover_multipart_source_v2_negotiated(source)
+            .await?
+            .ok_or(DiskError::UnsupportedDisk)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]

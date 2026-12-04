@@ -46,6 +46,12 @@ async fn retire(probe: &Probe, disk: &Arc<Disk>) {
             .find(|slot| slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, disk)))
             .expect("old wrapper in authoritative inventory");
         *slot = Some(next);
+    } else {
+        // Keep this drive unavailable to both the scanner and any recovery monitor.
+        let root = crate::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref());
+        tokio::fs::rename(&root, root.with_extension("retired"))
+            .await
+            .expect("move the retired test drive out of the configured slot");
     }
 }
 
@@ -119,10 +125,10 @@ async fn recovery_fixture(bucket: &str, before: bool, replace: bool, faulty: boo
         .expect("probe registry")
         .insert(bucket.to_string(), probe.clone());
     let registered = RegisteredProbe(bucket.to_string());
-    let status = run_full_cycle(&store, 1).await;
+    let (result, snapshot) = run_full_cycle(&store, 1).await;
     let attempts = probe.attempts.load(Ordering::SeqCst);
     let recovered = if replace || faulty {
-        assert_eq!(status, ScannerCycleStatus::Complete);
+        assert_eq!(result.status, ScannerCycleStatus::Complete);
         assert_eq!(attempts, 2, "one recovery attempt including zero-progress interruption");
         let mut cache = DataUsageCache::default();
         cache
@@ -135,8 +141,15 @@ async fn recovery_fixture(bucket: &str, before: bool, replace: bool, faulty: boo
         assert_eq!(total.size, 21);
         Some((attempts, total))
     } else {
-        assert_ne!(status, ScannerCycleStatus::Complete, "retired drive cannot certify completion");
-        assert_eq!(attempts, 1, "no repeated scans on a retired wrapper");
+        assert_eq!(attempts, 1, "no repeated scans on a retired wrapper: {result:?}");
+        if result.status == ScannerCycleStatus::Complete {
+            let snapshot = snapshot.expect("a complete cycle should publish usage");
+            assert_eq!(snapshot.usage_snapshot_converged, Some(false), "{result:?}");
+            assert!(
+                snapshot.usage_snapshot_pending_buckets.iter().any(|name| name == bucket),
+                "a complete cycle must leave the bucket on the retired drive pending"
+            );
+        }
         None
     };
     clear_dirty_usage_buckets_for_tests();

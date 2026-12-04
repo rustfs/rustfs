@@ -32,6 +32,7 @@ pub mod gateway_key_inventory;
 pub mod group;
 pub mod heal;
 pub mod health;
+pub(crate) mod hourly_lifecycle;
 pub(crate) mod iam_error;
 pub mod idp_compat;
 pub mod ilm_transition;

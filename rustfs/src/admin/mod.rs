@@ -82,6 +82,7 @@ fn register_admin_routes(r: &mut S3Router<AdminOperation>) -> std::io::Result<()
     bucket_recovery::register_bucket_recovery_route(r)?;
     on_demand_migration::register_on_demand_migration_route(r)?;
     bucket_meta::register_bucket_meta_route(r)?;
+    handlers::hourly_lifecycle::register(r)?;
     config_admin::register_config_route(r)?;
     scanner::register_scanner_route(r)?;
     usage_prefix::register_usage_prefix_route(r)?;

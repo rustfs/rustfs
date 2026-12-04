@@ -6154,6 +6154,26 @@ impl ECStore {
         if _object_lock_guard.is_some() {
             notify_delete_namespace_acquired(bucket);
         }
+        if let Some(expected) = &opts.hourly_expiry_target {
+            // The lifecycle delete owns the object write lock here. A fresh upload
+            // with the same key, or a concurrent tag edit, invalidates the event.
+            let (current, _) = self
+                .get_latest_object_info_for_conditional_write(
+                    bucket,
+                    object,
+                    &ObjectOptions {
+                        no_lock: true,
+                        metadata_cache_safe: false,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if !expected.matches(&current)
+                || crate::bucket::lifecycle::bucket_lifecycle_ops::lifecycle_replication_blocks_action(&current)
+            {
+                return Err(StorageError::PreconditionFailed);
+            }
+        }
         if let Some(trigger) = opts.lifecycle_delete_all.as_ref() {
             let configs = delete_all_configs.as_ref().ok_or(StorageError::PreconditionFailed)?;
             let expected_bucket_incarnation_id = opts.expected_bucket_incarnation_id.ok_or(StorageError::PreconditionFailed)?;

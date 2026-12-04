@@ -14,16 +14,17 @@
 
 //! Method-selective delay and post-entry peer-loss coverage. Four nodes with
 //! EC:2 require three write acknowledgements. The lifecycle shared lock needs
-//! two grants, so three/two-survivor Create/Part/Complete straddle the ordinary
-//! write quorum. Initial Abort closure still requires all four participants;
-//! its metadata hook selects deletion only after that closure. Losing peers
-//! affects both RPC planes; these
+//! two grants, so three/two-survivor Create/Part/Complete/Abort straddle the
+//! ordinary write quorum. Native Abort selects deletion only after write-quorum
+//! closure or absence proof. Losing peers affects both RPC planes; these
 //! cases do not attribute their final error solely to metadata latency.
 //!
-//! Ordinary Create/Part/Complete keep write quorum three. Initial native Abort
-//! needs every original participant: a Q-only Create is settled by completing
-//! that same upload, while an unacknowledged sub-Q orphan retains its bytes.
-//! Peer restart supplies availability, not a missing original or cleanup vote.
+//! Ordinary Create/Part/Complete/Abort share write quorum three: a Q-only
+//! Create can both Abort cleanly (before or after the fourth peer rejoins,
+//! leaving zero directories across all peers) and Complete after rejoin (with
+//! UploadPart leaving zero directories on the uninitialized fourth peer), while
+//! discoverable sub-Q Create orphans can be aborted once write-quorum peers
+//! return and undiscoverable sub-read-quorum roots remain untouched.
 //!
 //! RPC entry owner IDs and real lock-table snapshots are recorded. Full owner
 //! lifetime intervals and exported lock counters remain separate acceptance
@@ -286,7 +287,7 @@ impl Session {
 
     async fn verify_and_cleanup(
         &self,
-        run: &Run,
+        run: &mut Run,
         operation: Operation,
         ack: Option<Ack>,
         available_at_create: usize,
@@ -367,8 +368,8 @@ impl Session {
             }
             Operation::Abort => {
                 // A Q delete ACK can precede the last participant's cleanup.
-                // Resume the same already all-N-closed upload directly; a
-                // remaining single root need not appear in a read-Q listing.
+                // Resume the same closed upload directly; a remaining single
+                // root need not appear in a read-Q listing.
                 match self.execute(&client, Operation::Abort).await {
                     Ok(_) => {}
                     Err(failure) if failure.status == Some(404) && failure.code.as_deref() == Some("NoSuchUpload") => {}
@@ -528,7 +529,91 @@ impl Session {
         Ok(ids)
     }
 
-    async fn verify_created_upload(&self, run: &Run, ack: Option<Ack>, available_at_create: usize) -> TestResult {
+    async fn settle_admitted_create(&self, run: &Run, upload_id: String, original_nodes: BTreeSet<usize>) -> TestResult {
+        let client = run.client(0)?;
+        // A 3/4-created upload remains Complete-able after the 4th peer rejoins
+        // as root_missing; UploadPart must keep actual_head_count == 3 and
+        // materialize zero directories on the rejoined 4th peer.
+        let part = client
+            .upload_part()
+            .bucket(&self.bucket)
+            .key(&self.key)
+            .upload_id(&upload_id)
+            .part_number(1)
+            .body(ByteStream::from_static(NEW_PART))
+            .send()
+            .await?;
+        run.drained(&self.bucket, Uuid::new_v4()).await?;
+        let path = self.upload_path(&upload_id)?;
+        let raw = path.split_once('/').ok_or("admitted upload path missing root")?.1;
+        let sources = actual_upload_sources(run, self)?;
+        assert_eq!(sources.len(), 1, "Part must not invent another upload directory");
+        let part_copies = sources.get(raw).ok_or("admitted source disappeared after Part")?;
+        assert_eq!(
+            part_copies.len(),
+            3,
+            "Part must not materialize any directory on the uninitialized 4th peer"
+        );
+        assert_eq!(
+            actual_head_count(part_copies),
+            3,
+            "Part must use ordinary Q3 without initializing the missing original"
+        );
+        assert_eq!(
+            part_copies.iter().map(|copy| copy.node).collect::<BTreeSet<_>>(),
+            original_nodes,
+            "Part must stay confined to the original three initialized peers"
+        );
+        let completed = client
+            .complete_multipart_upload()
+            .bucket(&self.bucket)
+            .key(&self.key)
+            .upload_id(&upload_id)
+            .multipart_upload(
+                CompletedMultipartUpload::builder()
+                    .parts(
+                        CompletedPart::builder()
+                            .part_number(1)
+                            .e_tag(part.e_tag().ok_or("admitted upload's part omitted ETag")?)
+                            .build(),
+                    )
+                    .build(),
+            )
+            .send()
+            .await?;
+        let etag = completed.e_tag().ok_or("admitted upload completion omitted ETag")?;
+        for node in 0..4 {
+            let response = run
+                .client(node)?
+                .get_object()
+                .bucket(&self.bucket)
+                .key(&self.key)
+                .set_version_id(completed.version_id().map(str::to_owned))
+                .send()
+                .await?;
+            assert_eq!(response.e_tag(), Some(etag), "same-upload completion identity through node {node}");
+            if let Some(version) = completed.version_id() {
+                assert_eq!(response.version_id(), Some(version), "same-upload version through node {node}");
+            }
+            assert_eq!(
+                response.body.collect().await?.into_bytes().as_ref(),
+                NEW_PART,
+                "same admitted upload must retain its complete acknowledged payload through node {node}"
+            );
+        }
+        run.drained(&self.bucket, Uuid::new_v4()).await?;
+        assert!(
+            self.listed_upload_ids(&client).await?.is_empty(),
+            "same-upload completion must settle its upload"
+        );
+        assert!(
+            actual_upload_sources(run, self)?.is_empty(),
+            "settled Q-only upload must leave zero staging directories across all four peers"
+        );
+        Ok(())
+    }
+
+    async fn verify_created_upload(&self, run: &mut Run, ack: Option<Ack>, available_at_create: usize) -> TestResult {
         // A returned HTTP response does not itself prove ownership drain.
         run.drained(&self.bucket, Uuid::new_v4()).await?;
         let client = run.client(0)?;
@@ -541,24 +626,120 @@ impl Session {
             let copies = sources.get(raw).ok_or("acknowledged Create has no actual source")?;
             assert_eq!(sources.len(), 1, "the isolated Create must not invent another upload");
             assert_eq!(
+                copies.len(),
+                available_at_create,
+                "uninitialized peers must have no physical upload directory"
+            );
+            assert_eq!(
                 actual_head_count(copies),
                 available_at_create,
                 "count actual initialized physical participants"
             );
             assert!(available_at_create >= 3, "an acknowledgement still needs ordinary write quorum three");
-            let abort = client
+            // Case (ii-after): Abort of the matrix's 3/4- or 4/4-created upload
+            // after all four peers are online (with any missing peer as root_missing).
+            client
                 .abort_multipart_upload()
                 .bucket(&self.bucket)
                 .key(&self.key)
                 .upload_id(&upload_id)
                 .send()
-                .await;
-            abort?;
+                .await?;
+            run.drained(&self.bucket, Uuid::new_v4()).await?;
             assert!(
                 self.listed_upload_ids(&client).await?.is_empty(),
                 "quorum native Abort must clean its upload whether initialized on 3 or 4 peers"
             );
+            assert!(
+                actual_upload_sources(run, self)?.is_empty(),
+                "quorum native Abort after rejoin must leave zero directories across all four peers"
+            );
             self.assert_no_target(run).await?;
+
+            if available_at_create < 4 {
+                // Also verify both:
+                // (ii-before) a 3/4-created upload aborts cleanly (204, zero dirs) BEFORE the 4th peer rejoins, and
+                // (i) a 3/4-created upload remains Complete-able (UploadPart keeping 3 heads and zero dir on the 4th peer) AFTER rejoin.
+                let offline_peer = 3;
+                run.dist.cluster.stop_node(offline_peer)?;
+                let abort_down_id = client
+                    .create_multipart_upload()
+                    .bucket(&self.bucket)
+                    .key(&self.key)
+                    .send()
+                    .await?
+                    .upload_id()
+                    .ok_or("3/4 Create for pre-rejoin Abort omitted ID")?
+                    .to_owned();
+                let settle_rejoin_id = client
+                    .create_multipart_upload()
+                    .bucket(&self.bucket)
+                    .key(&self.key)
+                    .send()
+                    .await?
+                    .upload_id()
+                    .ok_or("3/4 Create for post-rejoin Complete omitted ID")?
+                    .to_owned();
+                wait_until(
+                    Duration::from_secs(60),
+                    || async {
+                        run.lock_snapshot(&self.bucket, "drained_degraded", Uuid::new_v4(), &[0, 1, 2])
+                            .await
+                    },
+                    "degraded three-peer scoped lock tables drained",
+                )
+                .await?;
+                let abort_down_path = self.upload_path(&abort_down_id)?;
+                let abort_down_raw = abort_down_path.split_once('/').ok_or("abort_down path missing root")?.1;
+                let settle_rejoin_path = self.upload_path(&settle_rejoin_id)?;
+                let settle_rejoin_raw = settle_rejoin_path.split_once('/').ok_or("settle_rejoin path missing root")?.1;
+                let degraded_sources = actual_upload_sources(run, self)?;
+                let expected_nodes: BTreeSet<usize> = [0, 1, 2].into_iter().collect();
+                for check_raw in [abort_down_raw, settle_rejoin_raw] {
+                    let check_copies = degraded_sources.get(check_raw).ok_or("3/4 Create missing physical source")?;
+                    assert_eq!(check_copies.len(), 3, "offline 4th peer must have no directory");
+                    assert_eq!(actual_head_count(check_copies), 3);
+                    assert_eq!(check_copies.iter().map(|copy| copy.node).collect::<BTreeSet<_>>(), expected_nodes);
+                }
+
+                client
+                    .abort_multipart_upload()
+                    .bucket(&self.bucket)
+                    .key(&self.key)
+                    .upload_id(&abort_down_id)
+                    .send()
+                    .await?;
+                wait_until(
+                    Duration::from_secs(60),
+                    || async {
+                        run.lock_snapshot(&self.bucket, "drained_abort_down", Uuid::new_v4(), &[0, 1, 2])
+                            .await
+                    },
+                    "degraded three-peer Abort lock tables drained",
+                )
+                .await?;
+                assert_eq!(
+                    self.listed_upload_ids(&client).await?,
+                    vec![settle_rejoin_id.clone()],
+                    "pre-rejoin 3/4 Abort must remove only its own upload from listing"
+                );
+                let after_down_abort = actual_upload_sources(run, self)?;
+                assert!(
+                    !after_down_abort.contains_key(abort_down_raw),
+                    "pre-rejoin 3/4 Abort must leave zero directories across all four peers"
+                );
+
+                run.dist.cluster.start_node_process(offline_peer).await?;
+                run.fully_rejoined("settle_rejoin", Uuid::new_v4()).await?;
+                self.assert_no_target(run).await?;
+                atomic_json(
+                    &run.directory.join(format!("create-q-only.{}.json", Uuid::new_v4())),
+                    &json!({"physical_originals": available_at_create, "abort_before_rejoin": "ok_204",
+                        "abort_after_rejoin": "ok_204", "settlement": "same_upload_part_and_complete", "write_quorum": 3}),
+                )
+                .await?;
+                self.settle_admitted_create(run, settle_rejoin_id, expected_nodes).await?;
+            }
             return Ok(());
         }
 
@@ -568,10 +749,11 @@ impl Session {
             "failed Create cannot become an acknowledged source quorum"
         );
         let retained_ids = self.listed_upload_ids(&client).await?;
+        let mut aborted_raws = BTreeSet::new();
         for upload_id in &retained_ids {
             let path = self.upload_path(upload_id)?;
-            let raw = path.split_once('/').ok_or("listed path omitted upload root")?.1;
-            assert!(sources.contains_key(raw), "listed orphan must have actual physical source bytes");
+            let raw = path.split_once('/').ok_or("listed path omitted upload root")?.1.to_owned();
+            assert!(sources.contains_key(&raw), "listed orphan must have actual physical source bytes");
             client
                 .abort_multipart_upload()
                 .bucket(&self.bucket)
@@ -579,13 +761,34 @@ impl Session {
                 .upload_id(upload_id)
                 .send()
                 .await?;
+            aborted_raws.insert(raw);
         }
+        run.drained(&self.bucket, Uuid::new_v4()).await?;
         assert!(
             self.listed_upload_ids(&client).await?.is_empty(),
             "discoverable sub-quorum Create orphans can be aborted once write quorum peers rejoin"
         );
         self.assert_no_target(run).await?;
         let remaining_after_orphan_abort = actual_upload_sources(run, self)?;
+        for raw in &aborted_raws {
+            assert!(
+                !remaining_after_orphan_abort.contains_key(raw),
+                "quorum orphan Abort must delete physical roots and materialize no directory on uninitialized peers"
+            );
+        }
+        for (raw, expected) in &sources {
+            if !aborted_raws.contains(raw) {
+                assert!(
+                    remaining_after_orphan_abort.get(raw) == Some(expected),
+                    "undiscoverable sub-read-quorum roots must remain byte-for-byte unchanged"
+                );
+            }
+        }
+        assert_eq!(
+            remaining_after_orphan_abort.len(),
+            sources.len() - aborted_raws.len(),
+            "orphan Abort must not create unexpected physical upload roots"
+        );
         // A genuinely new admission proves recovery without manufacturing the
         // failed upload's missing originals or laundering it through a donor.
         let fresh = self
@@ -610,6 +813,7 @@ impl Session {
             .upload_id(&fresh_id)
             .send()
             .await?;
+        run.drained(&self.bucket, Uuid::new_v4()).await?;
         assert_sources_unchanged(run, self, &remaining_after_orphan_abort)?;
         assert!(
             self.listed_upload_ids(&client).await?.is_empty(),
@@ -999,7 +1203,7 @@ async fn run_matrix(plane: Plane) -> TestResult {
             if !killed.is_empty() {
                 run.fully_rejoined("restart", nonce).await?;
             }
-            session.verify_and_cleanup(&run, operation, ack, 4 - killed.len()).await?;
+            session.verify_and_cleanup(&mut run, operation, ack, 4 - killed.len()).await?;
             run.drained(&session.bucket, nonce).await?;
         }
     }
