@@ -136,7 +136,7 @@ jobs:
       - name: Build the workspace with --timings
         if: inputs.emit_timings
         env:
-          CARGO_BUILD_JOBS: "8"
+          CARGO_BUILD_JOBS: "4"
         run: cargo build --workspace --all-targets --timings
 
       - name: Upload cargo timings report
@@ -154,8 +154,8 @@ jobs:
         if: steps.setup.outputs.cache-hit != 'true'
         env:
           # Match ci.yml's archive concurrency: local NVMe Ephemeral OS disks
-          # lift the old #5394 overlay I/O cap while 8 jobs stays within the 28 GiB pod RAM budget.
-          CARGO_BUILD_JOBS: "8"
+          # lift the old #5394 overlay I/O cap while 4 jobs stays within the 28 GiB pod RAM budget.
+          CARGO_BUILD_JOBS: "4"
         run: |
           python3 scripts/ci_test_artifact.py cargo warm --configuration workspace
           python3 scripts/ci_test_artifact.py cargo warm --configuration e2e
@@ -224,7 +224,7 @@ jobs:
         if: steps.setup.outputs.cache-hit != 'true'
         env:
           # Bounded for the 28 GiB pod RAM budget on local NVMe Ephemeral OS disks.
-          CARGO_BUILD_JOBS: "8"
+          CARGO_BUILD_JOBS: "4"
         run: |
           cargo build -p rustfs -p rustfs-protocols --all-targets --features swift
           cargo build -p rustfs -p rustfs-protocols --all-targets --features sftp
