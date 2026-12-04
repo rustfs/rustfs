@@ -43,7 +43,7 @@ use handlers::{
     ilm_transition, inspect_archive, integrity, kms, mfa, module_switch, object_data_cache, object_zip_download, oidc,
     on_demand_migration, plugins_catalog, plugins_instances, pools, profile_admin, quota as quota_handler, rebalance,
     replication as replication_handler, scanner, site_replication, sts, system, table_catalog, tier, tls_debug, usage_prefix,
-    user,
+    user, version_check,
 };
 use router::{AdminOperation, S3Router};
 
@@ -89,6 +89,7 @@ fn register_admin_routes(r: &mut S3Router<AdminOperation>) -> std::io::Result<()
     object_data_cache::register_object_data_cache_route(r)?;
     audit::register_audit_target_route(r)?;
     module_switch::register_module_switch_route(r)?;
+    version_check::register_version_check_route(r)?;
     cluster_snapshot::register_cluster_snapshot_route(r)?;
     extensions::register_extension_route(r)?;
     object_zip_download::register_object_zip_download_route(r)?;
