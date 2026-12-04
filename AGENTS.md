@@ -82,7 +82,7 @@ Select checks from the final task-owned diff. Scoped `AGENTS.md` files may add a
 
 ### Issue Fixes and External Regression Coverage
 
-When fixing a bug, check existing coverage in this repository and in the relevant test suites in `rustfs/auto-testing`, `rustfs/dst`, and `rustfs/jepsen`. Reuse existing regression coverage or extend an existing case where practical. Add a case to the appropriate suite only when it fills a distinct coverage gap.
+When fixing a bug, check existing coverage in this repository and in the relevant test suites in `rustfs/auto-testing`, `rustfs/dst`, and `rustfs/jepsen`. Reuse existing regression coverage or extend an existing case where practical. Add a case to the appropriate suite only when it fills a distinct coverage gap. Whenever practical, run the applicable tests on your local machine or a test cluster you control before committing the fix or opening its PR.
 
 After fixing a bug tracked by an issue and running the applicable local checks, ask the developer once per fixed issue whether to cover it in [rustfs/auto-testing](https://github.com/rustfs/auto-testing). Ask before opening or updating the fix PR, or before reporting completion if there is no PR. Reuse a choice already made for that fix. Investigation alone and documentation-only changes do not trigger this prompt.
 
