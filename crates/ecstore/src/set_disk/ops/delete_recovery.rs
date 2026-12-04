@@ -2102,11 +2102,12 @@ mod tests {
         use crate::storage_api_contracts::object::ObjectToDelete;
         let bucket = "recover-bounded-request";
         let (dirs, store, _) = fixture(bucket).await;
+        let children: Vec<_> = (0..64).map(|_| Uuid::new_v4().to_string()).collect();
         for dir in &dirs {
             let prefix = dir.path().join(bucket).join("prefix");
             std::fs::create_dir_all(&prefix).expect("physical prefix");
-            for _ in 0..64 {
-                std::fs::create_dir(prefix.join(Uuid::new_v4().to_string())).expect("legitimate child");
+            for child in &children {
+                std::fs::create_dir_all(prefix.join(child).join(Uuid::new_v4().to_string())).expect("legitimate child");
             }
         }
         let error = store
@@ -2145,10 +2146,15 @@ mod tests {
             );
         }
         for distinct_versions in [false, true] {
-            let budget = Arc::new(DeleteRecoveryWorkBudget::new(32_768));
+            let budget = Arc::new(DeleteRecoveryWorkBudget::new(128));
             let objects = (0..1000)
-                .map(|_| ObjectToDelete {
-                    object_name: "prefix".to_owned(),
+                .map(|index| ObjectToDelete {
+                    // The store correctly coalesces duplicate key/version pairs.
+                    object_name: if distinct_versions {
+                        "prefix".to_owned()
+                    } else {
+                        format!("prefix/{}", children[index % children.len()])
+                    },
                     version_id: distinct_versions.then(Uuid::new_v4),
                     ..Default::default()
                 })
@@ -2167,8 +2173,9 @@ mod tests {
                 errors
                     .iter()
                     .any(|error| matches!(error, Some(StorageError::DeleteRecoveryWorkLimit))),
-                "repeated actions must not each obtain a new allowance: {distinct_versions}"
+                "distinct actions must share one allowance: {distinct_versions}"
             );
+            assert_eq!(budget.remaining(), 0, "the shared credit must be exhausted");
             assert!(dirs.iter().all(|dir| {
                 std::fs::read_dir(dir.path().join(bucket).join("prefix"))
                     .map(|entries| entries.count() == 64)

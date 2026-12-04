@@ -1497,44 +1497,29 @@ mod decommission_lock_order_tests {
         });
     }
 
-    /// An earlier attempt copied `object` to target 1, but its source cleanup
-    /// never ran, so the object stays pinned to target 1.
-    async fn copy_source_object_to_target_1(store: &Arc<crate::store::ECStore>, bucket: &str, object: &str) {
-        let incarnation = store
-            .bucket_incarnation_id(bucket)
+    /// Keep target 1 pinned by an older generation that still requires a new copy.
+    async fn seed_older_object_on_target_1(store: &Arc<crate::store::ECStore>, bucket: &str, object: &str) {
+        let source = store.pools[0]
+            .get_object_info(bucket, object, &ObjectOptions::default())
             .await
-            .expect("load the pinned bucket incarnation");
-        let owner = decommission_capacity_owner(&*store.pool_meta.read().await);
-        let source_reader = store.pools[0]
-            .get_object_reader(
+            .expect("read the source identity");
+        let bytes = usize::try_from(source.size).expect("fixture size");
+        let target = store.pools[1]
+            .put_object(
                 bucket,
                 object,
-                None,
-                HeaderMap::new(),
+                &mut PutObjReader::from_vec(vec![0xa5; bytes]),
                 &ObjectOptions {
-                    no_lock: true,
-                    data_movement: true,
-                    raw_data_movement_read: true,
+                    mod_time: source.mod_time.map(|value| value - time::Duration::seconds(1)),
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
                     ..Default::default()
                 },
             )
             .await
-            .expect("read the source object");
-        data_movement::migrate_decommission_object(
-            Arc::clone(store),
-            0,
-            bucket.to_string(),
-            source_reader,
-            Some(incarnation),
-            "pinned_copy",
-            Some(owner),
-        )
-        .await
-        .expect("copy the object to target 1");
-        store.pools[1]
-            .get_object_info(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("the earlier copy should be on target 1");
+            .expect("seed the older generation on target 1");
+        assert!(target.mod_time < source.mod_time);
+        assert_ne!(target.etag, source.etag);
+        commit_other_mutation_on_target_1(store, bytes).await;
     }
 
     #[test]
@@ -1545,7 +1530,7 @@ mod decommission_lock_order_tests {
             let object = "pinned.bin";
             put_source_object(&store, &bucket, object, b"already copied to target 1".to_vec()).await;
             start_over_budget_routine_decommission(&store, &bucket, 0).await;
-            copy_source_object_to_target_1(&store, &bucket, object).await;
+            seed_older_object_on_target_1(&store, &bucket, object).await;
             // Target 1 then goes over its 50 MiB budget.
             strand_decommission_target_marker(&store, 1, 60 << 20).await;
 
@@ -1608,8 +1593,8 @@ mod decommission_lock_order_tests {
             let object = "pinned-large.bin";
             put_source_object(&store, &bucket, object, vec![0x34; 4 << 20]).await;
             start_over_budget_routine_decommission(&store, &bucket, 0).await;
-            copy_source_object_to_target_1(&store, &bucket, object).await;
-            // The copy consumed 4 MiB of target 1's 100 MiB; a 44 MiB commit
+            seed_older_object_on_target_1(&store, &bucket, object).await;
+            // The older generation consumed 4 MiB of target 1's 100 MiB; a 44 MiB commit
             // leaves 4 MiB, under the object's 8 MiB peak, while target 1 stays
             // within its temporary-copy budget.
             commit_other_mutation_on_target_1(&store, 44 << 20).await;
@@ -1635,7 +1620,7 @@ mod decommission_lock_order_tests {
             let busy = source_key_after(&store, pinned, "busy");
             put_source_object(&store, &bucket, &busy, b"deferred on a busy gate".to_vec()).await;
             start_over_budget_routine_decommission(&store, &bucket, 0).await;
-            copy_source_object_to_target_1(&store, &bucket, pinned).await;
+            seed_older_object_on_target_1(&store, &bucket, pinned).await;
             commit_other_mutation_on_target_1(&store, 44 << 20).await;
             let _fault = DecommissionTestFaultGuard::install_with_error(
                 Arc::new({
