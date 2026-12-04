@@ -150,14 +150,40 @@ impl DisksLayout {
         }
 
         let mut layout = Vec::with_capacity(args.len());
-        for arg in args.iter() {
+        let mut anchor_width = set_drive_count;
+        for (pool_idx, arg) in args.iter().enumerate() {
             if !has_ellipses(&[arg]) && args.len() > 1 {
                 return Err(Error::other(
                     "all args must have ellipses for pool expansion (Invalid arguments specified)",
                 ));
             }
 
-            let set_args = get_all_sets(set_drive_count, is_ellipses, &[arg])?;
+            let set_args = if set_drive_count > 0 || pool_idx == 0 || anchor_width < SET_SIZES[0] {
+                get_all_sets(set_drive_count, is_ellipses, &[arg])?
+            } else {
+                // Multi-pool uniform-width contract: subsequent pools inherit pool 0's active
+                // stripe width `W` whenever their total drive count is a valid multiple of `W`
+                // (e.g. `4x4` W=16 + `8x8` 4x16 + `12x4` 3x16). If a pool's drive count cannot
+                // evenly form sets of width `W` (e.g. `4x4` + `3x2`, `2x4` + `1x4`, `1x4` + `1x2`),
+                // fall back to its natural width so downstream admission rejects with the exact
+                // stripe-width mismatch diagnostic.
+                match get_all_sets(anchor_width, is_ellipses, &[arg]) {
+                    Ok(matched) => matched,
+                    Err(err)
+                        if matches!(
+                            err.get_ref().and_then(|source| source.downcast_ref::<PoolDriveCountError>()),
+                            Some(PoolDriveCountError::BelowSetWidth { size: 1, .. })
+                        ) =>
+                    {
+                        return Err(err);
+                    }
+                    Err(_) => get_all_sets(0, is_ellipses, &[arg])?,
+                }
+            };
+
+            if pool_idx == 0 && anchor_width == 0 {
+                anchor_width = set_args.first().map_or(0, Vec::len);
+            }
 
             layout.push(PoolDisksLayout::new(arg.as_ref(), set_args));
         }
@@ -380,15 +406,13 @@ fn possible_set_counts_with_symmetry(set_counts: &[usize], arg_patterns: &[ArgPa
     let mut new_set_counts: HashSet<usize> = HashSet::new();
 
     for &ss in set_counts {
-        let mut symmetry = true;
+        let mut symmetry = false;
         for arg_pattern in arg_patterns {
             for p in arg_pattern.as_ref().iter() {
-                if p.len() == 0 {
-                    symmetry = false;
-                } else if p.len() > ss {
-                    symmetry &= (p.len() % ss) == 0;
+                if p.len() > ss {
+                    symmetry = (p.len() % ss) == 0;
                 } else {
-                    symmetry &= (ss % p.len()) == 0;
+                    symmetry = (ss % p.len()) == 0;
                 }
             }
         }
@@ -448,38 +472,34 @@ fn get_set_indexes<T: AsRef<str>>(
     }
 
     let common_size = get_divisible_size(total_sizes);
-    let mut set_counts = possible_set_counts(common_size);
-    if set_counts.is_empty() {
+    let divisible_set_counts = possible_set_counts(common_size);
+    if divisible_set_counts.is_empty() {
         return Err(Error::other(format!(
             "Incorrect number of endpoints provided, number of drives {} is not divisible by any supported erasure set sizes {}",
             common_size, 0
         )));
     }
 
-    // Returns possible set counts with symmetry.
-    set_counts = possible_set_counts_with_symmetry(&set_counts, arg_patterns);
-    if set_counts.is_empty() {
-        return Err(Error::other("No symmetric distribution detected with input endpoints provided"));
-    }
-
     let set_size = {
         if set_drive_count > 0 {
-            let has_set_drive_count = set_counts.contains(&set_drive_count);
-
-            if !has_set_drive_count {
+            if !divisible_set_counts.contains(&set_drive_count) {
+                let symmetric = possible_set_counts_with_symmetry(&divisible_set_counts, arg_patterns);
+                let acceptable = if symmetric.is_empty() {
+                    divisible_set_counts
+                } else {
+                    symmetric
+                };
                 return Err(Error::other(format!(
                     "Invalid set drive count {}. Acceptable values for {:?} number drives are {:?}",
-                    set_drive_count, common_size, set_counts
+                    set_drive_count, common_size, acceptable
                 )));
             }
             set_drive_count
         } else {
-            set_counts = possible_set_counts_with_symmetry(&set_counts, arg_patterns);
+            // Returns possible set counts with symmetry for automatic default selection.
+            let set_counts = possible_set_counts_with_symmetry(&divisible_set_counts, arg_patterns);
             if set_counts.is_empty() {
-                return Err(Error::other(format!(
-                    "No symmetric distribution detected with input endpoints , drives {} cannot be spread symmetrically by any supported erasure set sizes {:?}",
-                    common_size, set_counts
-                )));
+                return Err(Error::other("No symmetric distribution detected with input endpoints provided"));
             }
             // Final set size with all the symmetry accounted for.
             common_set_drive_count(common_size, &set_counts)
@@ -1078,6 +1098,59 @@ mod test {
             assert_eq!(layout_4x8.get_drives_per_set(0), 16);
             assert_eq!(layout_4x8.get_set_count(1), 2);
             assert_eq!(layout_4x8.get_drives_per_set(1), 16);
+
+            // Heterogeneous 4x4 (1x16) + 8x8 (4x16) + 12x4 (3x16): Pool 2 (48 drives across 12 hosts)
+            // must inherit Pool 0's W=16 into 3 sets of 16 drives spanning all 12 hosts (max 2 drives/host).
+            let layout_hetero_3pool = DisksLayout::from_volumes(&[
+                "http://b6-n{01...04}:9000/data/rustfs{1...4}",
+                "http://b6-n{05...12}:9000/data/rustfs{1...8}",
+                "http://b6-n{13...24}:9000/data/rustfs{1...4}",
+            ])
+            .expect("4x4 + 8x8 + 12x4 must form 1x16 + 4x16 + 3x16");
+            assert_eq!(layout_hetero_3pool.pools.len(), 3);
+            assert_eq!((layout_hetero_3pool.get_set_count(0), layout_hetero_3pool.get_drives_per_set(0)), (1, 16));
+            assert_eq!((layout_hetero_3pool.get_set_count(1), layout_hetero_3pool.get_drives_per_set(1)), (4, 16));
+            assert_eq!((layout_hetero_3pool.get_set_count(2), layout_hetero_3pool.get_drives_per_set(2)), (3, 16));
+            for set in &layout_hetero_3pool.pools[2].layout {
+                let mut host_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+                for ep in set {
+                    let host = ep.strip_prefix("http://").unwrap().split(':').next().unwrap();
+                    *host_counts.entry(host).or_default() += 1;
+                }
+                assert_eq!(host_counts.len(), 12, "each set of 16 must span all 12 hosts");
+                assert!(
+                    host_counts.values().all(|&c| c <= 2),
+                    "each host must hold at most 2 drives per set of 16: {host_counts:?}"
+                );
+            }
+
+            // Standalone single-pool 12x4 still uses its symmetric default (4x12), while explicit W=16 yields 3x16.
+            let standalone_12x4 = DisksLayout::from_volumes(&["http://b6-n{13...24}:9000/data/rustfs{1...4}"])
+                .expect("standalone 12x4 must parse");
+            assert_eq!((standalone_12x4.get_set_count(0), standalone_12x4.get_drives_per_set(0)), (4, 12));
+            let explicit_12x4_w16 = DisksLayout::from_volumes_with_set_drive_count(
+                &["http://b6-n{13...24}:9000/data/rustfs{1...4}"],
+                16,
+            )
+            .expect("explicit W=16 on 12x4 must yield 3x16");
+            assert_eq!((explicit_12x4_w16.get_set_count(0), explicit_12x4_w16.get_drives_per_set(0)), (3, 16));
+
+            // Incompatible widths must NOT be coerced; they retain their natural widths so validation rejects them.
+            let mismatched_1x1_1x3 = DisksLayout::from_volumes(&[
+                "http://node1:9000/data/rustfs{1...1}",
+                "http://node2:9000/data/rustfs{1...3}",
+            ])
+            .expect("layout parses before width-mismatch admission check");
+            assert_eq!(mismatched_1x1_1x3.get_drives_per_set(0), 1);
+            assert_eq!(mismatched_1x1_1x3.get_drives_per_set(1), 3);
+
+            let mismatched_4x4_3x2 = DisksLayout::from_volumes(&[
+                "http://node{1...4}:9000/data/rustfs{1...4}",
+                "http://node{5...7}:9000/data/rustfs{1...2}",
+            ])
+            .expect("layout parses before width-mismatch admission check");
+            assert_eq!(mismatched_4x4_3x2.get_drives_per_set(0), 16);
+            assert_eq!(mismatched_4x4_3x2.get_drives_per_set(1), 6);
         });
     }
 
