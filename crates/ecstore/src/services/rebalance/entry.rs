@@ -43,6 +43,23 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
+const REBALANCE_ENTRY_CONCURRENCY_ENV: &str = "RUSTFS_REBALANCE_ENTRY_CONCURRENCY";
+#[cfg(not(test))]
+const REBALANCE_ENTRY_CONCURRENCY_DEFAULT_CAP: usize = 16;
+const REBALANCE_ENTRY_CONCURRENCY_HARD_CAP: usize = 64;
+
+fn rebalance_entry_concurrency_limit(set_count: usize) -> usize {
+    let min_workers = set_count.max(1);
+    #[cfg(test)]
+    let default_limit = min_workers;
+    #[cfg(not(test))]
+    let default_limit = num_cpus::get()
+        .clamp(4, REBALANCE_ENTRY_CONCURRENCY_DEFAULT_CAP)
+        .max(min_workers);
+    rustfs_utils::get_env_usize(REBALANCE_ENTRY_CONCURRENCY_ENV, default_limit)
+        .clamp(1, REBALANCE_ENTRY_CONCURRENCY_HARD_CAP)
+}
+
 fn ensure_rebalance_entry_active(cancel: &CancellationToken) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(Error::OperationCanceled);
@@ -693,7 +710,7 @@ impl ECStore {
 
         let mut jobs = Vec::new();
         let entry_error = Arc::new(tokio::sync::Mutex::new(None::<Error>));
-        let entry_workers = Arc::new(tokio::sync::Semaphore::new(pool.disk_set.len().max(1)));
+        let entry_workers = Arc::new(tokio::sync::Semaphore::new(rebalance_entry_concurrency_limit(pool.disk_set.len())));
 
         for (set_idx, set) in pool.disk_set.iter().enumerate() {
             let entry_tasks = Arc::new(tokio::sync::Mutex::new(Vec::<RebalanceEntryTask>::new()));
