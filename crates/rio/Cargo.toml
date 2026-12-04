@@ -91,6 +91,9 @@ sha2.workspace = true
 xxhash-rust = { workspace = true, features = ["xxh64", "xxh3"] }
 hex-simd.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 md-5 = { workspace = true }
 faster-hex.workspace = true

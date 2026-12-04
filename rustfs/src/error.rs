@@ -797,15 +797,18 @@ pub(crate) fn classify_api_error_503(api_error: &ApiError) -> Option<(&'static s
         S3ErrorCode::Custom(name) if &**name == SLOW_DOWN_READ_CODE => "SlowDownRead",
         _ => return None,
     };
-    let subcause = classify_s3_503_subcause(
-        &api_error.code,
-        Some(api_error.message.as_str()),
-        None,
-        api_error
-            .source
-            .as_deref()
-            .map(|err| err as &(dyn std::error::Error + 'static)),
-    );
+    let source = api_error
+        .source
+        .as_deref()
+        .map(|err| err as &(dyn std::error::Error + 'static));
+    // Mirror `From<ApiError> for S3Error`, which attaches `x-rustfs-error-cause`
+    // via `service_unavailable_cause` before gateway 503 classification runs.
+    let subcause = if api_error.code == S3ErrorCode::ServiceUnavailable {
+        source.and_then(service_unavailable_cause)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| classify_s3_503_subcause(&api_error.code, Some(api_error.message.as_str()), None, source));
     Some((code_label, subcause))
 }
 
@@ -3365,6 +3368,49 @@ mod tests {
             ),
             "namespace_lock_timeout"
         );
+    }
+
+    #[test]
+    fn test_classify_api_error_503_preserves_namespace_lock_subcauses() {
+        let lock_timeout = ApiError::from(StorageError::Lock(LockError::Timeout {
+            resource: "bucket/hot-key".to_owned(),
+            timeout: std::time::Duration::from_secs(5),
+        }));
+        assert_eq!(
+            classify_api_error_503(&lock_timeout),
+            Some(("ServiceUnavailable", "namespace_lock_timeout"))
+        );
+
+        let lock_quorum = ApiError::from(StorageError::NamespaceLockQuorumUnavailable {
+            mode: "delete_objects_commit",
+            bucket: "bucket".to_owned(),
+            object: "hot-key".to_owned(),
+            required: 3,
+            achieved: 1,
+        });
+        assert_eq!(
+            classify_api_error_503(&lock_quorum),
+            Some(("ServiceUnavailable", "namespace_lock_unavailable"))
+        );
+
+        let lock_unavailable = ApiError::from(StorageError::Lock(LockError::QuorumNotReached {
+            required: 3,
+            achieved: 1,
+        }));
+        assert_eq!(
+            classify_api_error_503(&lock_unavailable),
+            Some(("ServiceUnavailable", "namespace_lock_unavailable"))
+        );
+
+        assert_eq!(
+            classify_api_error_503(&ApiError::from(StorageError::ErasureWriteQuorum)),
+            Some(("ServiceUnavailable", "storage_write_quorum"))
+        );
+        assert_eq!(
+            classify_api_error_503(&ApiError::from(StorageError::ErasureReadQuorum)),
+            Some(("ServiceUnavailable", "storage_read_quorum"))
+        );
+        assert_eq!(classify_api_error_503(&ApiError::from(StorageError::PreconditionFailed)), None);
     }
 
     #[test]
