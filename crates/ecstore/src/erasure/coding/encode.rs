@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::adaptive_queue::{AdaptiveQueue, EncodeStream, QueuePressure, node_queue_bytes};
 use crate::disk::error::Error;
 use crate::disk::error_reduce::{
     OBJECT_OP_IGNORED_ERRS, WriteQuorumFailureSummary, build_write_quorum_failure_summary, reduce_write_quorum_errs,
@@ -24,9 +25,14 @@ use crate::runtime::sources as runtime_sources;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use rustfs_utils::HashAlgorithm;
+use rustfs_config::{
+    DEFAULT_ERASURE_ENCODE_AUTO_ADAPTIVE, ENV_ERASURE_ENCODE_AUTO_ADAPTIVE, ENV_ERASURE_ENCODE_AUTO_BUFFER_MS,
+    ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS, ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC,
+};
+use rustfs_object_data_cache::{EffectiveMemory, resolve_effective_memory};
+use rustfs_utils::{EnvParseOutcome, HashAlgorithm};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use std::vec;
 use tokio::io::AsyncRead;
@@ -44,6 +50,11 @@ const DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES: usize = 32 * 1024 * 1024
 const DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BLOCKS: usize = 32;
 const DEFAULT_RUSTFS_ERASURE_ENCODE_BATCH_BLOCKS: usize = 4;
 const DEFAULT_RUSTFS_ERASURE_ENCODE_BYTESMUT_INGEST: bool = true;
+const ENCODE_QUEUE_BLOCK_TIERS: [usize; 8] = [1, 2, 4, 8, 12, 16, 24, DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BLOCKS];
+const EVENT_EC_ENCODE_QUEUE_BUDGET: &str = "ec_encode_queue_budget";
+const EVENT_EC_ENCODE_QUEUE_CAPACITY: &str = "ec_encode_queue_capacity";
+const LOG_COMPONENT_ECSTORE: &str = "ecstore";
+const LOG_SUBSYSTEM_ERASURE_ENCODE: &str = "erasure_encode";
 
 pub(crate) enum IntegrityEncodeMode {
     Inline(usize),
@@ -52,11 +63,103 @@ pub(crate) enum IntegrityEncodeMode {
     Batched,
 }
 
-/// Cached value of `RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES` env var.
-/// Read once at first use via `OnceLock` to avoid per-encode syscall.
-static CACHED_MAX_INFLIGHT_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-static CACHED_BATCH_BLOCKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-static CACHED_BYTESMUT_INGEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static ENCODE_QUEUE_BUDGET: OnceLock<EncodeQueueBudget> = OnceLock::new();
+static ADAPTIVE_QUEUE: OnceLock<AdaptiveQueue> = OnceLock::new();
+static FIXED_ENCODE_QUEUE_BYTES: OnceLock<EnvParseOutcome<usize>> = OnceLock::new();
+static CACHED_BATCH_BLOCKS: OnceLock<usize> = OnceLock::new();
+static CACHED_BYTESMUT_INGEST: OnceLock<bool> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+enum EncodeQueueBudget {
+    Fixed(usize),
+    Auto {
+        target_logical_bytes: u64,
+        memory: EffectiveMemory,
+        peak_streams: u64,
+    },
+}
+
+impl EncodeQueueBudget {
+    fn resolve(fixed: EnvParseOutcome<usize>, auto: impl FnOnce() -> Option<Self>) -> Self {
+        let fallback = Self::Fixed(DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES);
+        match fixed {
+            EnvParseOutcome::Parsed(bytes) => Self::Fixed(bytes),
+            EnvParseOutcome::Invalid => fallback,
+            EnvParseOutcome::Absent => auto().unwrap_or(fallback),
+        }
+    }
+
+    fn auto(
+        stream_mib_per_sec: u64,
+        buffer_ms: u64,
+        peak_streams: u64,
+        memory: impl FnOnce() -> EffectiveMemory,
+    ) -> Option<Self> {
+        if stream_mib_per_sec == 0 || buffer_ms == 0 || peak_streams == 0 {
+            return None;
+        }
+        let target_logical_bytes = stream_mib_per_sec
+            .checked_mul(buffer_ms)?
+            .checked_mul(1024 * 1024)?
+            .div_ceil(1000);
+        let memory = memory();
+        if memory.total_bytes == 0 {
+            return None;
+        }
+        Some(Self::Auto {
+            target_logical_bytes,
+            memory,
+            peak_streams,
+        })
+    }
+
+    fn capacity(
+        self,
+        block_size: usize,
+        expanded_block_bytes: usize,
+        batch_blocks: usize,
+        stream: Option<&EncodeStream>,
+    ) -> usize {
+        match self {
+            Self::Fixed(bytes) => encode_channel_capacity(expanded_block_bytes, bytes),
+            Self::Auto {
+                mut target_logical_bytes,
+                memory,
+                peak_streams,
+            } => {
+                let mut node_bytes = node_queue_bytes(memory);
+                let mut streams = peak_streams;
+                if let Some(stream) = stream {
+                    match stream.pressure {
+                        QueuePressure::Clear => {}
+                        QueuePressure::Writer => target_logical_bytes /= 2,
+                        QueuePressure::Memory => return 1,
+                    }
+                    node_bytes = stream.node_bytes;
+                    streams = streams.max(stream.active);
+                }
+                let per_stream_bytes = node_bytes / streams;
+                let target_blocks = u128::from(target_logical_bytes).div_ceil(block_size as u128);
+                let top_tier = ENCODE_QUEUE_BLOCK_TIERS
+                    .iter()
+                    .position(|&blocks| blocks as u128 >= target_blocks)
+                    .unwrap_or(ENCODE_QUEUE_BLOCK_TIERS.len() - 1);
+                ENCODE_QUEUE_BLOCK_TIERS[..=top_tier]
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|&blocks| {
+                        let batch = batch_blocks.min(blocks);
+                        let queued = blocks.div_ceil(batch) * batch;
+                        // Reserve one producer batch, one writer batch, and an ingest block.
+                        let buffered = queued + 2 * batch + 1;
+                        buffered as u128 * expanded_block_bytes as u128 <= u128::from(per_stream_bytes)
+                    })
+                    .unwrap_or(1)
+            }
+        }
+    }
+}
 
 #[inline(always)]
 fn stage_timer_if_enabled() -> Option<Instant> {
@@ -87,13 +190,91 @@ fn encode_batch_block_count() -> usize {
     })
 }
 
-fn erasure_encode_max_inflight_bytes() -> usize {
-    *CACHED_MAX_INFLIGHT_BYTES.get_or_init(|| {
-        rustfs_utils::get_env_usize(
-            ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES,
-            DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES,
-        )
+fn fixed_encode_queue_bytes() -> EnvParseOutcome<usize> {
+    FIXED_ENCODE_QUEUE_BYTES
+        .get_or_init(|| {
+            let key = ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES;
+            let outcome = rustfs_utils::get_env_parse_outcome(key);
+            if matches!(outcome, EnvParseOutcome::Absent) && std::env::var_os(key).is_some() {
+                // The shared parser also reports a non-Unicode value as absent.
+                return EnvParseOutcome::Invalid;
+            }
+            outcome
+        })
+        .clone()
+}
+
+fn encode_queue_budget() -> EncodeQueueBudget {
+    ENCODE_QUEUE_BUDGET
+        .get()
+        .copied()
+        .unwrap_or_else(|| EncodeQueueBudget::resolve(fixed_encode_queue_bytes(), || None))
+}
+
+fn start_encode_queue(block_size: usize, expanded_block_bytes: usize, batch_blocks: usize) -> (usize, Option<EncodeStream>) {
+    let budget = encode_queue_budget();
+    let stream = match budget {
+        EncodeQueueBudget::Auto { .. } => ADAPTIVE_QUEUE.get().map(AdaptiveQueue::start_stream),
+        EncodeQueueBudget::Fixed(_) => None,
+    };
+    let capacity = budget.capacity(block_size, expanded_block_bytes, batch_blocks, stream.as_ref());
+    if let Some(stream) = &stream {
+        tracing::debug!(
+            event = EVENT_EC_ENCODE_QUEUE_CAPACITY,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_ERASURE_ENCODE,
+            state = stream.pressure.as_str(),
+            capacity_blocks = capacity,
+            active_streams = stream.active,
+            node_bytes = stream.node_bytes,
+            expanded_block_bytes,
+            "Selected adaptive encode queue capacity"
+        );
+    }
+    (capacity, stream)
+}
+
+pub(crate) async fn init_encode_queue_budget() {
+    if ENCODE_QUEUE_BUDGET.get().is_some() {
+        return;
+    }
+    // Standalone encoders and an interrupted startup probe use the fixed policy.
+    let _ = tokio::task::spawn_blocking(|| {
+        ENCODE_QUEUE_BUDGET.get_or_init(|| {
+            let budget = EncodeQueueBudget::resolve(fixed_encode_queue_bytes(), || {
+                EncodeQueueBudget::auto(
+                    rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC)?,
+                    rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_BUFFER_MS)?,
+                    rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS)?,
+                    resolve_effective_memory,
+                )
+            });
+            if let EncodeQueueBudget::Auto {
+                target_logical_bytes,
+                memory,
+                peak_streams,
+            } = budget
+            {
+                let adaptive = rustfs_utils::get_env_bool(ENV_ERASURE_ENCODE_AUTO_ADAPTIVE, DEFAULT_ERASURE_ENCODE_AUTO_ADAPTIVE);
+                if adaptive {
+                    let _ = ADAPTIVE_QUEUE.set(AdaptiveQueue::new(memory));
+                }
+                let per_stream_bytes = node_queue_bytes(memory) / peak_streams;
+                tracing::info!(
+                    event = EVENT_EC_ENCODE_QUEUE_BUDGET,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_ERASURE_ENCODE,
+                    state = "auto",
+                    target_logical_bytes,
+                    per_stream_bytes,
+                    adaptive,
+                    "Initialized encode queue budget"
+                );
+            }
+            budget
+        });
     })
+    .await;
 }
 
 fn use_bytesmut_ingest() -> bool {
@@ -269,7 +450,17 @@ async fn send_queued<T>(
     entry: T,
     bytes: usize,
 ) -> Result<(), mpsc::error::SendError<InflightEntry<T>>> {
-    sender.send(InflightEntry::new(entry, bytes)).await
+    let wait = ADAPTIVE_QUEUE
+        .get()
+        .filter(|_| sender.capacity() == 0)
+        .map(|adaptive| (adaptive, Instant::now()));
+    let result = sender.send(InflightEntry::new(entry, bytes)).await;
+    if let Some((adaptive, started)) = wait
+        && result.is_ok()
+    {
+        adaptive.observe_send_wait(started.elapsed());
+    }
+    result
 }
 
 fn queued_batch_bytes(batch: &[EncodedBlock]) -> usize {
@@ -1007,8 +1198,7 @@ impl Erasure {
         // Bound queued encoded blocks by a queue budget; this does not bound
         // reader, encoder, writer, allocator, or process-RSS memory.
         let expanded_block_bytes = self.shard_size().saturating_mul(self.total_shard_count());
-        let max_inflight_bytes = erasure_encode_max_inflight_bytes();
-        let inflight_blocks = encode_channel_capacity(expanded_block_bytes, max_inflight_bytes);
+        let (inflight_blocks, _stream) = start_encode_queue(self.block_size, expanded_block_bytes, 1);
         let (tx, mut rx) = mpsc::channel::<InflightEntry<EncodedBlock>>(inflight_blocks);
 
         let mut task = AbortOnDropTask::new(tokio::spawn(async move {
@@ -1170,9 +1360,9 @@ impl Erasure {
         }
 
         let expanded_block_bytes = self.shard_size().saturating_mul(self.total_shard_count());
-        let max_inflight_bytes = erasure_encode_max_inflight_bytes();
-        let inflight_blocks = encode_channel_capacity(expanded_block_bytes, max_inflight_bytes);
-        let batch_blocks = encode_batch_block_count().min(inflight_blocks);
+        let batch_blocks = encode_batch_block_count();
+        let (inflight_blocks, _stream) = start_encode_queue(self.block_size, expanded_block_bytes, batch_blocks);
+        let batch_blocks = batch_blocks.min(inflight_blocks);
         let channel_capacity = inflight_blocks.div_ceil(batch_blocks).max(1);
         let (tx, mut rx) = mpsc::channel::<InflightEntry<Vec<EncodedBlock>>>(channel_capacity);
 
@@ -2098,9 +2288,12 @@ mod tests {
         };
         rustfs_io_metrics::set_put_stage_metrics_enabled(true);
         let erasure = Arc::new(Erasure::new(1, 0, block_size));
-        let batch_blocks = encode_batch_block_count().min(encode_channel_capacity(
+        let configured_batch_blocks = encode_batch_block_count();
+        let batch_blocks = configured_batch_blocks.min(encode_queue_budget().capacity(
+            erasure.block_size,
             erasure.shard_size().saturating_mul(erasure.total_shard_count()),
-            erasure_encode_max_inflight_bytes(),
+            configured_batch_blocks,
+            None,
         ));
         let blocks_before_pending = match pipeline {
             EncodePipeline::Batched => batch_blocks,
@@ -2188,9 +2381,12 @@ mod tests {
         const BLOCK_SIZE: usize = 16;
 
         let erasure = Arc::new(Erasure::new(1, 0, BLOCK_SIZE));
-        let batch_blocks = encode_batch_block_count().min(encode_channel_capacity(
+        let configured_batch_blocks = encode_batch_block_count();
+        let batch_blocks = configured_batch_blocks.min(encode_queue_budget().capacity(
+            erasure.block_size,
             erasure.shard_size().saturating_mul(erasure.total_shard_count()),
-            erasure_encode_max_inflight_bytes(),
+            configured_batch_blocks,
+            None,
         ));
         let blocks_before_error = match pipeline {
             EncodePipeline::Batched => batch_blocks,
@@ -2228,9 +2424,11 @@ mod tests {
         let writer_baseline = rustfs_io_metrics::current_ec_encode_writer_bytes();
         rustfs_io_metrics::set_put_stage_metrics_enabled(true);
         let erasure = Arc::new(Erasure::new(1, 0, BLOCK_SIZE));
-        let inflight_blocks = encode_channel_capacity(
+        let inflight_blocks = encode_queue_budget().capacity(
+            erasure.block_size,
             erasure.shard_size().saturating_mul(erasure.total_shard_count()),
-            erasure_encode_max_inflight_bytes(),
+            1,
+            None,
         );
         let (reader, _reader_blocked, reader_dropped, final_block) =
             BlocksThenPendingReader::new(inflight_blocks + 2, BLOCK_SIZE);
@@ -3853,6 +4051,147 @@ mod tests {
         assert_eq!(encode_channel_capacity(1536 * 1024, 32 * 1024 * 1024), 21);
         assert_eq!(encode_channel_capacity(16 * 1024 * 1024, 32 * 1024 * 1024), 2);
         assert_eq!(encode_channel_capacity(1, usize::MAX), DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BLOCKS);
+    }
+
+    #[tokio::test]
+    async fn encode_queue_budget_startup_honors_environment_precedence() {
+        const CHILD_CASE: &str = "RUSTFS_TEST_ENCODE_QUEUE_BUDGET_CASE";
+        const MIB: usize = 1024 * 1024;
+
+        if let Ok(case) = std::env::var(CHILD_CASE) {
+            init_encode_queue_budget().await;
+            let memory_detected = resolve_effective_memory().total_bytes > 0;
+            let expected = match case.as_str() {
+                "auto" | "adaptive" if memory_detected => 1,
+                "fixed" | "fixed_with_adaptive" => 4,
+                "auto" | "adaptive" | "invalid" | "non_unicode" | "incomplete" => 16,
+                _ => panic!("unexpected encode queue budget case: {case}"),
+            };
+            assert_eq!(encode_queue_budget().capacity(MIB, 2 * MIB, 4, None), expected, "case {case}");
+            assert_eq!(ADAPTIVE_QUEUE.get().is_some(), case == "adaptive" && memory_detected, "case {case}");
+            return;
+        }
+
+        let cases = [
+            "auto",
+            "adaptive",
+            "fixed",
+            "fixed_with_adaptive",
+            "invalid",
+            "incomplete",
+            #[cfg(unix)]
+            "non_unicode",
+        ];
+        for case in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().expect("encode queue budget test executable"));
+            child.args([
+                "--exact",
+                "erasure::coding::encode::tests::encode_queue_budget_startup_honors_environment_precedence",
+                "--nocapture",
+            ]);
+            child
+                .env(CHILD_CASE, case)
+                .env_remove(ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES)
+                .env_remove(ENV_ERASURE_ENCODE_AUTO_BUFFER_MS)
+                .env_remove(ENV_ERASURE_ENCODE_AUTO_ADAPTIVE)
+                .env(ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC, "1")
+                .env(ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS, "1");
+            if case != "incomplete" {
+                child.env(ENV_ERASURE_ENCODE_AUTO_BUFFER_MS, "1");
+            }
+            if matches!(case, "adaptive" | "fixed_with_adaptive") {
+                child.env(ENV_ERASURE_ENCODE_AUTO_ADAPTIVE, "true");
+            }
+            match case {
+                "fixed" | "fixed_with_adaptive" => child.env(ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES, (8 * MIB).to_string()),
+                "invalid" => child.env(ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES, "invalid"),
+                #[cfg(unix)]
+                "non_unicode" => {
+                    use std::os::unix::ffi::OsStrExt;
+                    child.env(ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES, std::ffi::OsStr::from_bytes(&[0xff]))
+                }
+                _ => &mut child,
+            };
+            let output = child.output().expect("start isolated encode queue budget test");
+            assert!(
+                output.status.success(),
+                "encode queue budget case {case} failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+
+    #[test]
+    fn encode_queue_budget_auto_limits_capacity_by_geometry_and_batch_rounding() {
+        const MIB: usize = 1024 * 1024;
+        let memory = || EffectiveMemory {
+            total_bytes: 8 << 30,
+            available_bytes: 184 << 20,
+            basis: rustfs_object_data_cache::MemoryBasis::Cgroup,
+        };
+        let budget = EncodeQueueBudget::auto(70, 80, 4, memory).expect("complete auto profile");
+        // The rate and window round up to tier 8. The memory budget is 23 MiB per stream.
+        let erasure = Erasure::new(4, 2, MIB);
+        let expanded = erasure.shard_size() * erasure.total_shard_count();
+        assert_eq!(budget.capacity(erasure.block_size, expanded, 1, None), 8);
+        assert_eq!(budget.capacity(erasure.block_size, expanded, 3, None), 4); // Tier 8 retains 9 + 6 + 1 blocks.
+        let budget_with_low_limit = EncodeQueueBudget::auto(70, 80, 4, || EffectiveMemory {
+            total_bytes: 1 << 30,
+            available_bytes: 1 << 30,
+            ..memory()
+        })
+        .expect("complete profile on a small node");
+        assert_eq!(budget_with_low_limit.capacity(erasure.block_size, expanded, 1, None), 4);
+        let erasure = Erasure::new(4, 4, 2 * MIB);
+        let expanded = erasure.shard_size() * erasure.total_shard_count();
+        assert_eq!(budget.capacity(erasure.block_size, expanded, 4, None), 1);
+    }
+
+    #[test]
+    fn encode_queue_budget_auto_rejects_invalid_inputs_and_keeps_minimum_on_pressure() {
+        let memory = || EffectiveMemory {
+            total_bytes: 1 << 30,
+            available_bytes: 0,
+            basis: rustfs_object_data_cache::MemoryBasis::Cgroup,
+        };
+        for (rate, window, streams) in [(0, 1, 1), (1, 0, 1), (1, 1, 0), (u64::MAX, 2, 1)] {
+            assert!(EncodeQueueBudget::auto(rate, window, streams, memory).is_none());
+        }
+        assert!(
+            EncodeQueueBudget::auto(1, 1, 1, || EffectiveMemory {
+                total_bytes: 0,
+                ..memory()
+            })
+            .is_none()
+        );
+        let budget = EncodeQueueBudget::auto(100, 100, 1, memory).expect("known limit with zero headroom");
+        assert_eq!(budget.capacity(1024, 2048, 4, None), 1);
+    }
+
+    #[tokio::test]
+    async fn encode_queue_capacity_uses_live_pressure_and_stream_count() {
+        const MIB: usize = 1024 * 1024;
+        static ADAPTIVE: OnceLock<AdaptiveQueue> = OnceLock::new();
+        let memory = || EffectiveMemory {
+            total_bytes: 1200 << 20,
+            available_bytes: 1200 << 20,
+            basis: rustfs_object_data_cache::MemoryBasis::Cgroup,
+        };
+        let budget = EncodeQueueBudget::auto(200, 100, 1, memory).expect("complete auto profile");
+        let adaptive = ADAPTIVE.get_or_init(|| AdaptiveQueue::new(memory()));
+        let first = adaptive.start_stream();
+        assert_eq!(budget.capacity(MIB, 2 * MIB, 1, Some(&first)), 24);
+        let mut second = adaptive.start_stream();
+        assert_eq!(budget.capacity(MIB, 2 * MIB, 1, Some(&second)), 12);
+        drop(first);
+        drop(second);
+        second = adaptive.start_stream();
+        assert_eq!(second.active, 1);
+        second.pressure = QueuePressure::Writer;
+        assert_eq!(budget.capacity(MIB, 2 * MIB, 1, Some(&second)), 12);
+        second.pressure = QueuePressure::Memory;
+        assert_eq!(budget.capacity(MIB, 2 * MIB, 1, Some(&second)), 1);
     }
 
     #[tokio::test]

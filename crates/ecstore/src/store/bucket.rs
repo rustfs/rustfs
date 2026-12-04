@@ -4780,18 +4780,17 @@ mod tests {
         let generation_before_put = ecstore.scanner_namespace_mutation_generation();
         let mut reader = PutObjReader::from_vec(b"delete bucket semantics".to_vec());
         ecstore
-            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
+            .put_object(
+                bucket,
+                object,
+                &mut reader,
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("object should be written");
-        let lock = ecstore.pools[0].disk_set[0]
-            .new_ns_lock(bucket, object)
-            .await
-            .expect("fixture namespace lock should be created");
-        drop(
-            lock.get_write_lock(Duration::from_secs(30))
-                .await
-                .expect("fixture rename tail should finish before checking its generation"),
-        );
         assert_eq!(
             ecstore.scanner_namespace_mutation_generation(),
             generation_before_put.saturating_add(3),

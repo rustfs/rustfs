@@ -16837,7 +16837,10 @@ mod tests {
             .unwrap();
             assert_eq!((info.erasure.data_blocks, info.erasure.parity_blocks), (2, 2));
             for path in physical_paths.iter().skip(copies) {
-                fs::remove_dir_all(path).await.expect("remove selected metadata copies");
+                // Keep the roots present so these slots do not prove quorum retirement.
+                fs::remove_file(path.join(STORAGE_FORMAT_FILE))
+                    .await
+                    .expect("remove selected metadata copies while retaining their upload roots");
             }
             if copies == 2 {
                 ecstore
@@ -16881,7 +16884,7 @@ mod tests {
                 "each observed recheck failure must increment the metric exactly once"
             );
             assert!(!log_output.contains("op=\"upload_part\""), "unexpected upload-part warning: {log_output}");
-            for path in physical_paths.iter().take(copies) {
+            for path in &physical_paths {
                 fs::remove_dir_all(path).await.unwrap();
             }
         }
