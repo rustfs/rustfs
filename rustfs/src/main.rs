@@ -114,12 +114,7 @@ static GLOBAL: rustfs_mimalloc::MiMalloc = rustfs_mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: MiMallocAllocator = MiMallocAllocator;
 
-mod upgrade_bridge;
-
 fn main() -> std::process::ExitCode {
-    if std::env::args().nth(1).as_deref() == Some(upgrade_bridge::SUBCOMMAND_NAME) {
-        return upgrade_bridge::run_from_args();
-    }
     #[cfg(target_os = "linux")]
     #[allow(unsafe_code)]
     // SAFETY: The binary entrypoint runs this before RustFS creates any threads.

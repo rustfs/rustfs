@@ -44,9 +44,10 @@ const UNLOCK_RETRY_ATTEMPTS: usize = 3;
 const UNLOCK_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 /// Slow retry schedule for unlocks that survive the fast retry loop. Lock RPC
 /// timeouts under load or nemesis partitions/SIGSTOP are transient (issue #7363);
-/// cap each step at 1s so deferred unlocks drain promptly once connectivity heals.
-const DEFERRED_UNLOCK_BACKOFF: [Duration; 60] = {
-    let mut delays = [Duration::from_secs(1); 60];
+/// cap each step at 1s across ~158.75s so deferred unlocks cover the full 150s
+/// inbound lock signed-age window and drain promptly once connectivity heals.
+const DEFERRED_UNLOCK_BACKOFF: [Duration; 160] = {
+    let mut delays = [Duration::from_secs(1); 160];
     delays[0] = Duration::from_millis(250);
     delays[1] = Duration::from_millis(500);
     delays
@@ -7236,6 +7237,10 @@ mod tests {
             "deferred unlock steps must cap at 1s for prompt post-heal recovery, got {max_delay:?}"
         );
         let total_window: Duration = DEFERRED_UNLOCK_BACKOFF.iter().copied().sum();
+        assert!(
+            total_window >= Duration::from_secs(150),
+            "deferred unlock retry window must cover the 150s inbound lock signed-age window, got {total_window:?}"
+        );
         assert!(
             total_window >= crate::fast_lock::DEFAULT_LOCK_TIMEOUT,
             "deferred unlock retry window must cover the 30s default lock TTL, got {total_window:?}"

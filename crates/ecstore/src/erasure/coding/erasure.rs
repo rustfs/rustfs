@@ -136,6 +136,55 @@ const LEGACY_REED_SOLOMON_CACHE_MAX_ENTRIES: usize = 16;
 // Vec growth may retain twice the requested logical length. Keeping the logical
 // workspace at half the budget bounds each cached workspace's shard allocation to 1 MiB.
 const LEGACY_REED_SOLOMON_CACHE_MAX_LOGICAL_SHARD_BYTES_PER_WORKSPACE: usize = 512 * 1024;
+/// Maximum exclusion subsets evaluated per stripe during background heal/verify
+/// localization. Allows 1-bad and 2-bad localization on 12+4 stripes (16 + 120 = 136)
+/// while refusing the 3rd-tier 560-subset combinatorial blowup on wide stripes.
+pub(crate) const MAX_LOCALIZE_CANDIDATES_HEAL: usize = 160;
+/// Tighter per-stripe exclusion budget on foreground GET reads so a multi-corrupt
+/// wide stripe fails closed quickly instead of blocking async GET workers.
+pub(crate) const MAX_LOCALIZE_CANDIDATES_FOREGROUND: usize = 64;
+const MAX_LOCALIZE_PROBE_WINDOWS: usize = 4;
+
+#[derive(Default)]
+struct LocalizationScratch {
+    reconstruct_buf: Vec<u8>,
+    parity_buf: Vec<u8>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LocalizationStats {
+    candidates_evaluated: usize,
+    #[allow(dead_code)]
+    full_stripe_checks: usize,
+}
+
+fn binomial_candidates(n: usize, k: usize) -> usize {
+    match k {
+        0 => 1,
+        1 => n,
+        2 => n.saturating_mul(n.saturating_sub(1)) / 2,
+        3 => n.saturating_mul(n.saturating_sub(1)).saturating_mul(n.saturating_sub(2)) / 6,
+        _ => usize::MAX,
+    }
+}
+
+/// Maps a mismatch byte offset to its self-contained 64-byte RS chunk
+/// `[offset..offset + len]`. Both modern GF(2^8) and legacy `reed-solomon-simd`
+/// GF(2^16) Leopard encode every 64-byte chunk (and the trailing even-length
+/// partial chunk) independently.
+fn localization_probe_window(mismatch_offset: usize, shard_len: usize, uses_legacy: bool) -> (usize, usize) {
+    if shard_len <= 64 {
+        return (0, shard_len);
+    }
+    let clamped = mismatch_offset.min(shard_len.saturating_sub(1));
+    let offset = (clamped / 64) * 64;
+    let len = (shard_len - offset).min(64);
+    if uses_legacy && !len.is_multiple_of(2) {
+        (0, shard_len)
+    } else {
+        (offset, len)
+    }
+}
 
 type ModernReedSolomonCache = RwLock<HashMap<(usize, usize), Arc<ReedSolomon>>>;
 type LegacyReedSolomonCache = RwLock<HashMap<(usize, usize), Arc<LegacyReedSolomonEncoder>>>;
@@ -438,6 +487,125 @@ impl LegacyReedSolomonEncoder {
         Ok(())
     }
 
+    /// Reconstructs inactive data shards for the slice window `[offset..offset + check_len]`
+    /// into the reusable `reconstructed_buf` and returns the local byte offset of the
+    /// first parity mismatch across active parity shards (or `None` when consistent).
+    fn find_inconsistency_in_masked_slices(
+        &self,
+        shards: &[Option<&[u8]>],
+        active_mask: &[bool],
+        offset: usize,
+        check_len: usize,
+        reconstructed_buf: &mut Vec<u8>,
+    ) -> io::Result<Option<usize>> {
+        let cached_decoder = self
+            .decoder_cache
+            .write()
+            .map_err(|_| io::Error::other("Failed to acquire decoder cache lock"))?
+            .take();
+        let budget = current_resource_unit().and_then(|resources| resources.memory_budget());
+        let payload_bound = self
+            .logical_shard_bytes_upper_bound(check_len)
+            .ok_or(io::ErrorKind::OutOfMemory)?
+            .max(256);
+        let mut workspace = LegacyWorkspace::prepare(
+            cached_decoder,
+            payload_bound,
+            budget.as_ref(),
+            || {
+                reed_solomon_simd::ReedSolomonDecoder::new(self.data_shards, self.parity_shards, check_len)
+                    .map_err(|_| io::Error::other("Failed to create SIMD decoder"))
+            },
+            |decoder| {
+                decoder
+                    .reset(self.data_shards, self.parity_shards, check_len)
+                    .map_err(|_| io::Error::other("Failed to reset SIMD decoder"))
+            },
+        )?;
+        let decoder = &mut workspace.codec;
+
+        for (i, (&active, slot)) in active_mask.iter().zip(shards.iter()).enumerate() {
+            if !active {
+                continue;
+            }
+            let slice = slot.ok_or_else(|| io::Error::other("missing active shard slice"))?;
+            let window = &slice[offset..offset + check_len];
+            if i < self.data_shards {
+                decoder
+                    .add_original_shard(i, window)
+                    .map_err(|_| io::Error::other("Failed to add original shard for reconstruction"))?;
+            } else {
+                decoder
+                    .add_recovery_shard(i - self.data_shards, window)
+                    .map_err(|_| io::Error::other("Failed to add recovery shard for reconstruction"))?;
+            }
+        }
+
+        let result = decoder.decode().map_err(|_| io::Error::other("SIMD decode error"))?;
+
+        let missing_data_count = active_mask.iter().take(self.data_shards).filter(|&&active| !active).count();
+        let needed_bytes = missing_data_count.checked_mul(check_len).ok_or(io::ErrorKind::OutOfMemory)?;
+        if reconstructed_buf.len() < needed_bytes {
+            reconstructed_buf.resize(needed_bytes, 0);
+        }
+        let mut missing_slot: SmallVec<[Option<usize>; 16]> = SmallVec::with_capacity(self.data_shards);
+        let mut next_slot = 0usize;
+        for (index, &active) in active_mask.iter().take(self.data_shards).enumerate() {
+            if active {
+                missing_slot.push(None);
+            } else {
+                let restored = result
+                    .restored_original(index)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing data shard after SIMD reconstruction"))?;
+                let start = next_slot * check_len;
+                reconstructed_buf[start..start + check_len].copy_from_slice(restored);
+                missing_slot.push(Some(next_slot));
+                next_slot += 1;
+            }
+        }
+
+        drop(result);
+
+        if self.should_cache_workspace(check_len) {
+            let mut cache = self
+                .decoder_cache
+                .write()
+                .map_err(|_| io::Error::other("Failed to return decoder to cache"))?;
+            if cache.is_none() {
+                *cache = Some(workspace);
+            }
+        }
+
+        let mut data_refs: SmallVec<[&[u8]; 16]> = SmallVec::with_capacity(self.data_shards);
+        for (index, slot_idx) in missing_slot.into_iter().enumerate() {
+            if let Some(slot) = slot_idx {
+                let start = slot * check_len;
+                data_refs.push(&reconstructed_buf[start..start + check_len]);
+            } else {
+                let slice = shards[index].ok_or_else(|| io::Error::other("missing active data shard slice"))?;
+                data_refs.push(&slice[offset..offset + check_len]);
+            }
+        }
+
+        self.with_encoded_parity(data_refs.iter().copied(), check_len, |encoded| {
+            for (p_offset, recovery) in encoded.recovery_iter().enumerate() {
+                let idx = self.data_shards + p_offset;
+                if active_mask[idx] {
+                    let Some(actual) = shards[idx] else {
+                        return Err(io::Error::other("missing active parity shard slice"));
+                    };
+                    let actual_window = &actual[offset..offset + check_len];
+                    if actual_window != recovery {
+                        let pos = actual_window.iter().zip(recovery).position(|(a, b)| a != b).unwrap_or(0);
+                        return Ok(Some(pos));
+                    }
+                }
+            }
+            Ok(None)
+        })?
+    }
+
+    #[cfg(test)]
     fn verify(&self, shards: &[&[u8]]) -> io::Result<bool> {
         let expected_shards = self.data_shards + self.parity_shards;
         if shards.len() != expected_shards {
@@ -1354,28 +1522,14 @@ impl Erasure {
     /// mismatch is detected, uniquely localize up to
     /// `min(parity_shards, present - (data_shards + 1), 3)` corrupt/swapped
     /// shards whose complement (`>= data_shards + 1` shards) is mutually
-    /// RS-consistent. Reconstructs all missing and localized shards in-place
-    /// and returns the localized corrupt shard indices.
+    /// RS-consistent within the default (heal) candidate budget. Reconstructs
+    /// all missing and localized shards in-place and returns the localized
+    /// corrupt shard indices.
     ///
     /// Fails closed with `ErrorKind::InvalidData` when parity fails and either
-    /// zero or multiple minimal subsets satisfy RS consistency.
+    /// zero, multiple, or over-budget subsets would be required.
     pub fn verify_and_localize_corrupt_shards(&self, shards: &mut [Option<Bytes>], shard_len: usize) -> io::Result<Vec<usize>> {
-        let found = {
-            let slice_refs: SmallVec<[Option<&[u8]>; 16]> = shards.iter().map(Option::as_deref).collect();
-            self.find_corrupt_shards_and_reconstruct(&slice_refs, shard_len)?
-        };
-        let Some((bad_indices, rebuilt)) = found else {
-            return Ok(Vec::new());
-        };
-        for &idx in &bad_indices {
-            shards[idx] = None;
-        }
-        for (slot, shard) in shards.iter_mut().zip(rebuilt) {
-            if slot.is_none() {
-                *slot = Some(Bytes::from(shard));
-            }
-        }
-        Ok(bad_indices)
+        self.verify_and_localize_corrupt_shard_buffers_with_budget(shards, shard_len, MAX_LOCALIZE_CANDIDATES_HEAL)
     }
 
     pub(crate) fn verify_and_localize_corrupt_shard_buffers<S: ShardBytes>(
@@ -1383,10 +1537,19 @@ impl Erasure {
         shards: &mut [Option<S>],
         shard_len: usize,
     ) -> io::Result<Vec<usize>> {
+        self.verify_and_localize_corrupt_shard_buffers_with_budget(shards, shard_len, MAX_LOCALIZE_CANDIDATES_HEAL)
+    }
+
+    pub(crate) fn verify_and_localize_corrupt_shard_buffers_with_budget<S: AsRef<[u8]> + From<Vec<u8>>>(
+        &self,
+        shards: &mut [Option<S>],
+        shard_len: usize,
+        max_candidates: usize,
+    ) -> io::Result<Vec<usize>> {
         let found = {
-            let slice_refs: SmallVec<[Option<&[u8]>; 16]> =
-                shards.iter().map(|slot| slot.as_ref().map(ShardBytes::as_slice)).collect();
-            self.find_corrupt_shards_and_reconstruct(&slice_refs, shard_len)?
+            let slice_refs: SmallVec<[Option<&[u8]>; 16]> = shards.iter().map(|slot| slot.as_ref().map(AsRef::as_ref)).collect();
+            let mut stats = LocalizationStats::default();
+            self.find_corrupt_shards_and_reconstruct_with_budget(&slice_refs, shard_len, max_candidates, &mut stats)?
         };
         let Some((bad_indices, rebuilt)) = found else {
             return Ok(Vec::new());
@@ -1403,10 +1566,12 @@ impl Erasure {
     }
 
     #[allow(clippy::type_complexity)]
-    fn find_corrupt_shards_and_reconstruct(
+    fn find_corrupt_shards_and_reconstruct_with_budget(
         &self,
         shards: &[Option<&[u8]>],
         shard_len: usize,
+        max_candidates: usize,
+        stats: &mut LocalizationStats,
     ) -> io::Result<Option<(Vec<usize>, Vec<Vec<u8>>)>> {
         let expected_shards = self
             .data_shards
@@ -1440,9 +1605,12 @@ impl Erasure {
             return Ok(None);
         }
 
-        if self.are_shard_slices_consistent(shards, &active_mask, shard_len)? {
+        let mut scratch = LocalizationScratch::default();
+        stats.full_stripe_checks += 1;
+        let Some(initial_mismatch) = self.find_first_slice_inconsistency(shards, &active_mask, 0, shard_len, &mut scratch)?
+        else {
             return Ok(None);
-        }
+        };
 
         let max_t = self
             .parity_shards
@@ -1452,21 +1620,51 @@ impl Erasure {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "inconsistent read source shards"));
         }
 
-        let mut probe_len = shard_len.min(64);
-        if self.uses_legacy && !probe_len.is_multiple_of(2) {
-            probe_len = shard_len;
+        let mut probe_windows: SmallVec<[(usize, usize); MAX_LOCALIZE_PROBE_WINDOWS]> = SmallVec::new();
+        let initial_window = localization_probe_window(initial_mismatch, shard_len, self.uses_legacy);
+        if initial_window.1 < shard_len {
+            probe_windows.push(initial_window);
         }
 
-        let test_candidate =
-            |mask: &mut [bool], candidate: &[usize], matched: &mut Option<SmallVec<[usize; 4]>>| -> io::Result<bool> {
+        for t in 1..=max_t {
+            // Uniqueness requires checking an entire tier; stop before entering
+            // any tier whose size would exceed the caller's candidate budget.
+            let tier_candidates = binomial_candidates(present.len(), t);
+            if stats.candidates_evaluated.saturating_add(tier_candidates) > max_candidates {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "inconsistent read source shards"));
+            }
+
+            let mut matched: Option<SmallVec<[usize; 4]>> = None;
+            let mut ambiguous = false;
+
+            let mut test_candidate = |mask: &mut [bool], candidate: &[usize]| -> io::Result<bool> {
+                stats.candidates_evaluated += 1;
                 for &idx in candidate {
                     mask[idx] = false;
                 }
-                let consistent = if probe_len < shard_len && !self.are_shard_slices_consistent(shards, mask, probe_len)? {
-                    false
-                } else {
-                    self.are_shard_slices_consistent(shards, mask, shard_len)?
-                };
+                let mut consistent = true;
+                for &(w_off, w_len) in &probe_windows {
+                    if self
+                        .find_first_slice_inconsistency(shards, mask, w_off, w_len, &mut scratch)?
+                        .is_some()
+                    {
+                        consistent = false;
+                        break;
+                    }
+                }
+                if consistent {
+                    stats.full_stripe_checks += 1;
+                    if let Some(full_mismatch) = self.find_first_slice_inconsistency(shards, mask, 0, shard_len, &mut scratch)? {
+                        consistent = false;
+                        let new_window = localization_probe_window(full_mismatch, shard_len, self.uses_legacy);
+                        if new_window.1 < shard_len
+                            && probe_windows.len() < MAX_LOCALIZE_PROBE_WINDOWS
+                            && !probe_windows.contains(&new_window)
+                        {
+                            probe_windows.push(new_window);
+                        }
+                    }
+                }
                 for &idx in candidate {
                     mask[idx] = true;
                 }
@@ -1474,18 +1672,15 @@ impl Erasure {
                     if matched.is_some() {
                         return Ok(true);
                     }
-                    *matched = Some(SmallVec::from_slice(candidate));
+                    matched = Some(SmallVec::from_slice(candidate));
                 }
                 Ok(false)
             };
 
-        for t in 1..=max_t {
-            let mut matched: Option<SmallVec<[usize; 4]>> = None;
-            let mut ambiguous = false;
             match t {
                 1 => {
                     for &b0 in &present {
-                        if test_candidate(&mut active_mask, &[b0], &mut matched)? {
+                        if test_candidate(&mut active_mask, &[b0])? {
                             ambiguous = true;
                             break;
                         }
@@ -1494,7 +1689,7 @@ impl Erasure {
                 2 => {
                     'outer2: for (i0, &b0) in present.iter().enumerate() {
                         for &b1 in &present[(i0 + 1)..] {
-                            if test_candidate(&mut active_mask, &[b0, b1], &mut matched)? {
+                            if test_candidate(&mut active_mask, &[b0, b1])? {
                                 ambiguous = true;
                                 break 'outer2;
                             }
@@ -1505,7 +1700,7 @@ impl Erasure {
                     'outer3: for (i0, &b0) in present.iter().enumerate() {
                         for (offset1, &b1) in present[(i0 + 1)..].iter().enumerate() {
                             for &b2 in &present[(i0 + 1 + offset1 + 1)..] {
-                                if test_candidate(&mut active_mask, &[b0, b1, b2], &mut matched)? {
+                                if test_candidate(&mut active_mask, &[b0, b1, b2])? {
                                     ambiguous = true;
                                     break 'outer3;
                                 }
@@ -1545,47 +1740,31 @@ impl Erasure {
         Err(io::Error::new(io::ErrorKind::InvalidData, "inconsistent read source shards"))
     }
 
-    fn are_shard_slices_consistent(&self, shards: &[Option<&[u8]>], active_mask: &[bool], check_len: usize) -> io::Result<bool> {
+    fn find_first_slice_inconsistency(
+        &self,
+        shards: &[Option<&[u8]>],
+        active_mask: &[bool],
+        offset: usize,
+        check_len: usize,
+        scratch: &mut LocalizationScratch,
+    ) -> io::Result<Option<usize>> {
         let total = self.total_shard_count();
         let k = self.data_shards;
         let m = self.parity_shards;
         if m == 0 || check_len == 0 {
-            return Ok(true);
+            return Ok(None);
         }
         let active_count = active_mask.iter().filter(|&&active| active).count();
         if active_count <= k {
-            return Ok(false);
+            return Ok(Some(0));
         }
 
         let geometry = (k, m);
-        if active_count == total {
-            let mut refs: SmallVec<[&[u8]; 16]> = SmallVec::with_capacity(total);
-            for slot in shards.iter().take(total) {
-                let slice = slot.ok_or_else(|| io::Error::other("missing active shard slice"))?;
-                refs.push(&slice[..check_len]);
-            }
-            return if self.uses_legacy {
-                let encoder = self
-                    .legacy_encoder
-                    .as_ref()
-                    .ok_or_else(|| io::Error::other("missing legacy erasure encoder"))?;
-                validate_decoder_geometry(geometry, (encoder.data_shards, encoder.parity_shards))?;
-                encoder.verify(&refs)
-            } else {
-                let encoder = self
-                    .encoder
-                    .as_ref()
-                    .ok_or_else(|| io::Error::other("missing erasure encoder"))?;
-                validate_decoder_geometry(geometry, (encoder.data_shards, encoder.parity_shards))?;
-                encoder.verify(&refs)
-            };
-        }
-
         if active_mask.iter().take(k).all(|&active| active) {
             let mut data_refs: SmallVec<[&[u8]; 16]> = SmallVec::with_capacity(k);
             for slot in shards.iter().take(k) {
                 let slice = slot.ok_or_else(|| io::Error::other("missing active data shard slice"))?;
-                data_refs.push(&slice[..check_len]);
+                data_refs.push(&slice[offset..offset + check_len]);
             }
             return if self.uses_legacy {
                 let encoder = self
@@ -1598,15 +1777,17 @@ impl Erasure {
                         let idx = k + p_offset;
                         if active_mask[idx] {
                             let Some(actual) = shards[idx] else {
-                                return false;
+                                return Err(io::Error::other("missing active parity shard slice"));
                             };
-                            if &actual[..check_len] != recovery {
-                                return false;
+                            let actual_window = &actual[offset..offset + check_len];
+                            if actual_window != recovery {
+                                let pos = actual_window.iter().zip(recovery).position(|(a, b)| a != b).unwrap_or(0);
+                                return Ok(Some(pos));
                             }
                         }
                     }
-                    true
-                })
+                    Ok(None)
+                })?
             } else {
                 let encoder = self
                     .encoder
@@ -1618,41 +1799,40 @@ impl Erasure {
                     .as_deref()
                     .ok_or_else(|| io::Error::other("missing Reed-Solomon encoder"))?;
                 let scratch_len = check_len.checked_mul(m).ok_or(io::ErrorKind::OutOfMemory)?;
-                let mut scratch = vec![0u8; scratch_len];
-                let mut outputs: SmallVec<[&mut [u8]; 16]> = scratch.chunks_exact_mut(check_len).collect();
+                if scratch.parity_buf.len() < scratch_len {
+                    scratch.parity_buf.resize(scratch_len, 0);
+                }
+                let mut outputs: SmallVec<[&mut [u8]; 16]> =
+                    scratch.parity_buf[..scratch_len].chunks_exact_mut(check_len).collect();
                 rs.encode_sep(&data_refs, &mut outputs)
                     .map_err(|_| io::Error::other("Reed-Solomon encode failed"))?;
                 drop(outputs);
-                for (p_offset, expected_parity) in scratch.chunks_exact(check_len).enumerate() {
+                for (p_offset, expected_parity) in scratch.parity_buf[..scratch_len].chunks_exact(check_len).enumerate() {
                     let idx = k + p_offset;
                     if active_mask[idx] {
                         let actual = shards[idx].ok_or_else(|| io::Error::other("missing active parity shard slice"))?;
-                        if &actual[..check_len] != expected_parity {
-                            return Ok(false);
+                        let actual_window = &actual[offset..offset + check_len];
+                        if actual_window != expected_parity {
+                            let pos = actual_window
+                                .iter()
+                                .zip(expected_parity)
+                                .position(|(a, b)| a != b)
+                                .unwrap_or(0);
+                            return Ok(Some(pos));
                         }
                     }
                 }
-                Ok(true)
+                Ok(None)
             };
         }
 
-        let mut temp: Vec<Option<Vec<u8>>> = (0..total)
-            .map(|idx| {
-                if active_mask[idx] {
-                    shards[idx].map(|slice| slice[..check_len].to_vec())
-                } else {
-                    None
-                }
-            })
-            .collect();
         if self.uses_legacy {
             let encoder = self
                 .legacy_encoder
                 .as_ref()
                 .ok_or_else(|| io::Error::other("missing legacy erasure encoder"))?;
             validate_decoder_geometry(geometry, (encoder.data_shards, encoder.parity_shards))?;
-            encoder.reconstruct_missing_data(&mut temp)?;
-            Ok(encoder.verify_and_rebuild_parity(&mut temp)?.is_none())
+            encoder.find_inconsistency_in_masked_slices(shards, active_mask, offset, check_len, &mut scratch.reconstruct_buf)
         } else {
             let encoder = self
                 .encoder
@@ -1663,8 +1843,53 @@ impl Erasure {
                 .encoder
                 .as_deref()
                 .ok_or_else(|| io::Error::other("missing Reed-Solomon encoder"))?;
-            ReedSolomonEncoder::reconstruct_missing_data(rs, &mut temp)?;
-            Ok(encoder.verify_and_rebuild_parity(rs, &mut temp)?.is_none())
+            let total_buf_len = total.checked_mul(check_len).ok_or(io::ErrorKind::OutOfMemory)?;
+            if scratch.reconstruct_buf.len() < total_buf_len {
+                scratch.reconstruct_buf.resize(total_buf_len, 0);
+            }
+            for (idx, dst) in scratch.reconstruct_buf[..total_buf_len]
+                .chunks_exact_mut(check_len)
+                .enumerate()
+            {
+                if active_mask[idx] {
+                    let slice = shards[idx].ok_or_else(|| io::Error::other("missing active shard slice"))?;
+                    dst.copy_from_slice(&slice[offset..offset + check_len]);
+                }
+            }
+            let mut slots: SmallVec<[(&mut [u8], bool); 16]> = scratch.reconstruct_buf[..total_buf_len]
+                .chunks_exact_mut(check_len)
+                .zip(active_mask.iter().copied())
+                .collect();
+            rs.reconstruct_data(&mut slots)
+                .map_err(|_| io::Error::other("Reed-Solomon reconstruct failed"))?;
+            drop(slots);
+
+            let data_refs: SmallVec<[&[u8]; 16]> = scratch.reconstruct_buf[..(k * check_len)].chunks_exact(check_len).collect();
+            let parity_len = check_len.checked_mul(m).ok_or(io::ErrorKind::OutOfMemory)?;
+            if scratch.parity_buf.len() < parity_len {
+                scratch.parity_buf.resize(parity_len, 0);
+            }
+            let mut outputs: SmallVec<[&mut [u8]; 16]> = scratch.parity_buf[..parity_len].chunks_exact_mut(check_len).collect();
+            rs.encode_sep(&data_refs, &mut outputs)
+                .map_err(|_| io::Error::other("Reed-Solomon encode failed"))?;
+            drop(outputs);
+
+            for (p_offset, expected_parity) in scratch.parity_buf[..parity_len].chunks_exact(check_len).enumerate() {
+                let idx = k + p_offset;
+                if active_mask[idx] {
+                    let actual = shards[idx].ok_or_else(|| io::Error::other("missing active parity shard slice"))?;
+                    let actual_window = &actual[offset..offset + check_len];
+                    if actual_window != expected_parity {
+                        let pos = actual_window
+                            .iter()
+                            .zip(expected_parity)
+                            .position(|(a, b)| a != b)
+                            .unwrap_or(0);
+                        return Ok(Some(pos));
+                    }
+                }
+            }
+            Ok(None)
         }
     }
 
@@ -3878,6 +4103,127 @@ mod tests {
                     .verify_and_localize_corrupt_shards(&mut ambiguous, shard_len)
                     .expect_err("ambiguous s - t == k must fail closed");
                 assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+
+        #[test]
+        fn verify_and_localize_bounds_work_on_12_plus_4_with_matching_64_byte_prefix() {
+            for uses_legacy in [false, true] {
+                let erasure = Erasure::new_with_options(12, 4, 1024 * 1024, uses_legacy);
+                let target_data = make_seeded_payload(7041, 150_000);
+                let target_shards = erasure.encode_data(&target_data).expect("encode target");
+                let shard_len = target_shards[0].len();
+                assert!(shard_len > 256);
+                let mut donor_data = target_data;
+                // Keep the first 256 bytes (including the first 64-byte chunk) of EVERY
+                // data and parity shard identical while diverging after offset 256.
+                for (shard_idx, chunk) in donor_data.chunks_mut(shard_len).enumerate() {
+                    let seed = 0x37_u8.wrapping_add((shard_idx as u8).wrapping_mul(29));
+                    for (offset, byte) in chunk.iter_mut().enumerate().skip(256) {
+                        *byte ^= seed.wrapping_add((offset & 0xff) as u8);
+                    }
+                }
+                let donor_shards = erasure.encode_data(&donor_data).expect("encode donor");
+                for (t_shard, d_shard) in target_shards.iter().zip(&donor_shards) {
+                    assert_eq!(&t_shard[..64], &d_shard[..64], "first 64 bytes of every shard must match");
+                }
+
+                // 1. Pathological 4-swapped 12+4 stripe: must fail closed within strict
+                // candidate and full-stripe-check budgets on both foreground and heal paths.
+                let mut four_swapped: Vec<Option<Bytes>> = target_shards.iter().cloned().map(Some).collect();
+                for idx in [0, 3, 7, 13] {
+                    four_swapped[idx] = Some(donor_shards[idx].clone());
+                }
+                let refs: Vec<Option<&[u8]>> = four_swapped.iter().map(Option::as_deref).collect();
+
+                let mut fg_stats = LocalizationStats::default();
+                let fg_err = erasure
+                    .find_corrupt_shards_and_reconstruct_with_budget(
+                        &refs,
+                        shard_len,
+                        MAX_LOCALIZE_CANDIDATES_FOREGROUND,
+                        &mut fg_stats,
+                    )
+                    .expect_err("four swapped shards must fail closed on foreground budget");
+                assert_eq!(fg_err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(fg_stats.candidates_evaluated, 16, "foreground 12+4 must cap at tier 1");
+                assert!(fg_stats.candidates_evaluated <= MAX_LOCALIZE_CANDIDATES_FOREGROUND);
+                assert_eq!(
+                    fg_stats.full_stripe_checks, 1,
+                    "targeted mismatch-chunk probe must reject all wrong candidates without extra full-stripe checks"
+                );
+
+                let mut heal_stats = LocalizationStats::default();
+                let heal_err = erasure
+                    .find_corrupt_shards_and_reconstruct_with_budget(
+                        &refs,
+                        shard_len,
+                        MAX_LOCALIZE_CANDIDATES_HEAL,
+                        &mut heal_stats,
+                    )
+                    .expect_err("four swapped shards must fail closed on heal budget");
+                assert_eq!(heal_err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(
+                    heal_stats.candidates_evaluated,
+                    16 + 120,
+                    "heal 12+4 must cap at tier 1+2 and never run the 560-subset tier 3"
+                );
+                assert!(heal_stats.candidates_evaluated <= MAX_LOCALIZE_CANDIDATES_HEAL);
+                assert_eq!(
+                    heal_stats.full_stripe_checks, 1,
+                    "targeted mismatch-chunk probe must avoid full-stripe checks across all 136 rejected candidates"
+                );
+
+                // 2. Single swapped shard with matching 64-byte prefix: foreground localizes
+                // in 16 candidates with only 2 full-stripe checks (initial + confirming match).
+                let mut one_swapped: Vec<Option<Bytes>> = target_shards.iter().cloned().map(Some).collect();
+                one_swapped[5] = Some(donor_shards[5].clone());
+                let one_refs: Vec<Option<&[u8]>> = one_swapped.iter().map(Option::as_deref).collect();
+                let mut one_stats = LocalizationStats::default();
+                let (bad, _) = erasure
+                    .find_corrupt_shards_and_reconstruct_with_budget(
+                        &one_refs,
+                        shard_len,
+                        MAX_LOCALIZE_CANDIDATES_FOREGROUND,
+                        &mut one_stats,
+                    )
+                    .expect("single swapped shard with matching 64-byte prefix must localize")
+                    .expect("localization must identify swapped shard");
+                assert_eq!(bad, vec![5]);
+                assert_eq!(one_stats.candidates_evaluated, 16);
+                assert_eq!(one_stats.full_stripe_checks, 2);
+
+                // 3. Two swapped shards with matching 64-byte prefix: heal localizes cleanly,
+                // while foreground stays strictly within its tighter budget.
+                let mut two_swapped: Vec<Option<Bytes>> = target_shards.iter().cloned().map(Some).collect();
+                two_swapped[2] = Some(donor_shards[2].clone());
+                two_swapped[14] = Some(donor_shards[14].clone());
+                let two_refs: Vec<Option<&[u8]>> = two_swapped.iter().map(Option::as_deref).collect();
+                let mut two_heal_stats = LocalizationStats::default();
+                let (bad, _) = erasure
+                    .find_corrupt_shards_and_reconstruct_with_budget(
+                        &two_refs,
+                        shard_len,
+                        MAX_LOCALIZE_CANDIDATES_HEAL,
+                        &mut two_heal_stats,
+                    )
+                    .expect("two swapped shards with matching 64-byte prefix must localize on heal budget")
+                    .expect("localization must identify both swapped shards");
+                assert_eq!(bad, vec![2, 14]);
+                assert_eq!(two_heal_stats.candidates_evaluated, 16 + 120);
+                assert_eq!(two_heal_stats.full_stripe_checks, 2);
+
+                let mut two_fg_stats = LocalizationStats::default();
+                let two_fg_err = erasure
+                    .find_corrupt_shards_and_reconstruct_with_budget(
+                        &two_refs,
+                        shard_len,
+                        MAX_LOCALIZE_CANDIDATES_FOREGROUND,
+                        &mut two_fg_stats,
+                    )
+                    .expect_err("two swapped shards on 12+4 must fail closed within foreground budget");
+                assert_eq!(two_fg_err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(two_fg_stats.candidates_evaluated, 16);
             }
         }
     }

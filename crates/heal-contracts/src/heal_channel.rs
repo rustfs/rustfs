@@ -830,6 +830,38 @@ mod tests {
     }
 
     #[test]
+    fn heal_opts_rejects_unknown_json_fields() {
+        let err = serde_json::from_str::<HealOpts>(
+            r#"{
+                "recursive": true,
+                "unknownField": true
+            }"#,
+        )
+        .expect_err("unknown JSON fields in HealOpts must fail to decode");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "unexpected error for unknown HealOpts field: {err}"
+        );
+
+        let envelope_like = serde_json::from_str::<HealOpts>(
+            r#"{
+                "options": {"recursive": true},
+                "fencedPools": [0]
+            }"#,
+        )
+        .expect_err("envelope payloads must not silently decode as default HealOpts");
+        assert!(
+            envelope_like.to_string().contains("unknown field"),
+            "unexpected error for envelope-like payload: {envelope_like}"
+        );
+
+        let empty: HealOpts = serde_json::from_str("{}").expect("empty object must still decode using defaults");
+        assert!(!empty.recursive);
+        assert!(!empty.dry_run);
+        assert_eq!(empty.scan_mode, HealScanMode::Normal);
+    }
+
+    #[test]
     fn heal_admission_result_labels_are_stable() {
         assert_eq!(HealAdmissionResult::Accepted.result_label(), "accepted");
         assert_eq!(HealAdmissionResult::Merged.result_label(), "merged");

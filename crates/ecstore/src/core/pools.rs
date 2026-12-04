@@ -6013,7 +6013,6 @@ fn is_transient_decommission_infra_error(err: &Error) -> bool {
                     | std::io::ErrorKind::ConnectionRefused
                     | std::io::ErrorKind::ConnectionAborted
                     | std::io::ErrorKind::NotConnected
-                    | std::io::ErrorKind::WouldBlock
                     | std::io::ErrorKind::Interrupted
             ) {
                 return true;
@@ -6055,7 +6054,6 @@ fn is_transient_decommission_infra_error(err: &Error) -> bool {
                     | std::io::ErrorKind::ConnectionRefused
                     | std::io::ErrorKind::ConnectionAborted
                     | std::io::ErrorKind::NotConnected
-                    | std::io::ErrorKind::WouldBlock
                     | std::io::ErrorKind::Interrupted
             ) {
                 return true;
@@ -43909,6 +43907,39 @@ mod pools_tests {
     fn test_decommission_meta_prefixes_include_s3tables_and_s3vectors() {
         assert!(super::DECOMMISSION_META_PREFIXES.contains(&"s3tables"));
         assert!(super::DECOMMISSION_META_PREFIXES.contains(&"s3vectors"));
+    }
+
+    #[test]
+    fn test_transient_decommission_infra_error_rejects_would_block_and_out_of_memory() {
+        for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::OutOfMemory] {
+            let direct = Error::Io(std::io::Error::from(kind));
+            assert!(
+                !super::is_transient_decommission_infra_error(&direct),
+                "unmarked {kind:?} must not be classified as a transient decommission infra error"
+            );
+
+            let wrapped = Error::Io(std::io::Error::other(std::io::Error::from(kind)));
+            assert!(
+                !super::is_transient_decommission_infra_error(&wrapped),
+                "source-wrapped {kind:?} must not be classified as a transient decommission infra error"
+            );
+
+            let staged = crate::data_movement::data_movement_stage_error_for_test(
+                "decommission_object",
+                "put_object",
+                "bucket",
+                "object",
+                Error::Io(std::io::Error::from(kind)),
+            );
+            assert!(
+                !super::is_transient_decommission_infra_error(&staged),
+                "stage-wrapped {kind:?} must not be classified as a transient decommission infra error"
+            );
+        }
+
+        assert!(super::is_transient_decommission_infra_error(&Error::Io(std::io::Error::from(
+            std::io::ErrorKind::TimedOut
+        ))));
     }
 
     #[test]

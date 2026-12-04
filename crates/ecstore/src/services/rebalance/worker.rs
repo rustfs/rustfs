@@ -380,7 +380,6 @@ fn is_rebalance_transient_io_error(err: &std::io::Error) -> bool {
             | std::io::ErrorKind::ConnectionRefused
             | std::io::ErrorKind::ConnectionAborted
             | std::io::ErrorKind::NotConnected
-            | std::io::ErrorKind::WouldBlock
             | std::io::ErrorKind::Interrupted
     ) {
         return true;
@@ -1096,5 +1095,23 @@ mod error_source_tests {
                 error,
             );
         }
+    }
+
+    #[test]
+    fn rebalance_transient_io_error_rejects_would_block_and_out_of_memory() {
+        for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::OutOfMemory] {
+            let io_err = std::io::Error::from(kind);
+            assert!(
+                !is_rebalance_transient_io_error(&io_err),
+                "unmarked {kind:?} must not be classified as a transient rebalance I/O error"
+            );
+            let storage_err = Error::Io(std::io::Error::from(kind));
+            assert!(
+                !is_transient_rebalance_error(&storage_err),
+                "unmarked {kind:?} must not be classified as a transient rebalance error"
+            );
+        }
+
+        assert!(is_rebalance_transient_io_error(&std::io::Error::from(std::io::ErrorKind::TimedOut)));
     }
 }

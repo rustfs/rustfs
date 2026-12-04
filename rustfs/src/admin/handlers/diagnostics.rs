@@ -269,6 +269,9 @@ fn build_top_locks_response(
     let mut lease_holders = HashMap::with_capacity(lease_infos.len());
 
     for info in lease_infos {
+        if info.resource.object.is_empty() {
+            continue;
+        }
         let mode = match info.lock_type {
             LockType::Shared => TopLockMode::Read,
             LockType::Exclusive => TopLockMode::Write,
@@ -307,6 +310,7 @@ fn build_top_locks_response(
 
     let mut infos: Vec<_> = fast_infos
         .into_iter()
+        .filter(|(info, _, _)| !info.key.object.is_empty())
         .map(|(info, holder_count, guard_ids)| {
             let mode = match info.mode {
                 LockMode::Shared => TopLockMode::Read,
@@ -409,14 +413,7 @@ async fn collect_top_locks(limit: usize) -> TopLocksResponse {
     let clients = get_global_lock_clients()
         .map(|clients| clients.values().cloned().collect())
         .unwrap_or_default();
-    let mut response = collect_top_locks_with_clients(TOP_LOCKS_MAX_LIMIT, manager, clients).await;
-    response.locks.retain(|entry| !entry.object.is_empty());
-    response.total = response.locks.len();
-    response.truncated = response.total > limit;
-    if response.locks.len() > limit {
-        response.locks.truncate(limit);
-    }
-    response
+    collect_top_locks_with_clients(limit, manager, clients).await
 }
 
 fn parse_top_locks_limit(uri: &Uri) -> usize {
@@ -1901,5 +1898,81 @@ mod tests {
         tokio::task::yield_now().await;
         let after_reap = collect_top_locks_with_clients(TOP_LOCKS_DEFAULT_LIMIT, manager, clients).await;
         assert!(after_reap.locks.is_empty(), "expired read lock must disappear after background reaping");
+    }
+
+    #[test]
+    fn top_locks_filters_bucket_entries_before_counting_and_truncating() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(20_000);
+        let mut fast_infos = Vec::with_capacity(TOP_LOCKS_MAX_LIMIT + 3);
+        // Older bucket-level entries must not displace eligible object locks or distort total/truncated.
+        for idx in 0..2 {
+            fast_infos.push((
+                rustfs_lock::ObjectLockInfo {
+                    key: ObjectKey::new(format!("bucket-lock-{idx}"), ""),
+                    mode: LockMode::Exclusive,
+                    owner: format!("bucket-owner-{idx}").into(),
+                    acquired_at: now - Duration::from_secs(15_000 - idx as u64),
+                    expires_at: now + Duration::from_secs(30),
+                    priority: rustfs_lock::fast_lock::LockPriority::Normal,
+                },
+                1,
+                None,
+            ));
+        }
+        let eligible_count = TOP_LOCKS_MAX_LIMIT + 1;
+        for idx in 0..eligible_count {
+            fast_infos.push((
+                rustfs_lock::ObjectLockInfo {
+                    key: ObjectKey::new("diag-bucket", format!("obj-{idx:05}")),
+                    mode: LockMode::Shared,
+                    owner: format!("owner-{idx:05}").into(),
+                    acquired_at: now - Duration::from_secs((eligible_count - idx) as u64),
+                    expires_at: now + Duration::from_secs(30),
+                    priority: rustfs_lock::fast_lock::LockPriority::Normal,
+                },
+                1,
+                None,
+            ));
+        }
+
+        let response = build_top_locks_response(TOP_LOCKS_MAX_LIMIT, now, Vec::new(), fast_infos);
+        assert_eq!(response.total, eligible_count, "total must reflect all eligible object locks");
+        assert!(response.truncated, "exceeding TOP_LOCKS_MAX_LIMIT must set truncated=true");
+        assert_eq!(response.locks.len(), TOP_LOCKS_MAX_LIMIT);
+        assert!(
+            response.locks.iter().all(|entry| !entry.object.is_empty()),
+            "bucket-level locks must be excluded"
+        );
+        assert_eq!(response.locks[0].object, "obj-00000");
+        assert_eq!(
+            response.locks[TOP_LOCKS_MAX_LIMIT - 1].object,
+            format!("obj-{:05}", TOP_LOCKS_MAX_LIMIT - 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_top_locks_with_clients_excludes_bucket_locks_before_limit() {
+        use rustfs_lock::{FastObjectLockManager, GlobalLockManager};
+
+        let manager = Arc::new(GlobalLockManager::Enabled(Arc::new(FastObjectLockManager::new())));
+        let fast = manager.as_fast_lock_manager().expect("enabled fixture lock manager");
+        let _bucket_lock = fast
+            .acquire_write_lock(ObjectKey::new("diag-bucket", ""), "bucket-owner")
+            .await
+            .expect("bucket-level lock");
+        let _obj_one = fast
+            .acquire_write_lock(ObjectKey::new("diag-bucket", "obj-1"), "owner-1")
+            .await
+            .expect("first object lock");
+        let _obj_two = fast
+            .acquire_write_lock(ObjectKey::new("diag-bucket", "obj-2"), "owner-2")
+            .await
+            .expect("second object lock");
+
+        let response = collect_top_locks_with_clients(1, manager, Vec::new()).await;
+        assert_eq!(response.total, 2, "total must count only non-empty object locks");
+        assert!(response.truncated, "limit=1 with 2 eligible locks must report truncated=true");
+        assert_eq!(response.locks.len(), 1);
+        assert!(!response.locks[0].object.is_empty());
     }
 }

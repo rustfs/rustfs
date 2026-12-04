@@ -22,6 +22,8 @@ WorkingDirectory=/opt/rustfs
 # from RUSTFS_* variables. See `../config/rustfs.env` for an example template.
 EnvironmentFile=/etc/default/rustfs
 ExecStart=/usr/bin/rustfs server
+# Reload is synchronous via Type=notify-reload + ReloadSignal=SIGHUP (RELOADING=1 / MONOTONIC_USEC / READY=1).
+TimeoutReloadSec=120s
 
 # service log configuration
 LogsDirectory=rustfs

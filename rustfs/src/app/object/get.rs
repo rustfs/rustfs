@@ -5139,12 +5139,6 @@ impl DefaultObjectUsecase {
         // Clone ObjectInfo for event notification only when an event will
         // actually be built — the clone is expensive for multipart objects.
         let event_info = helper.wants_object_info().then(|| info.clone());
-        let has_version_id = input.version_id.is_some();
-        let raw_tag_count = if !info.user_tags.is_empty() {
-            decode_tags(&info.user_tags).len()
-        } else {
-            0
-        };
 
         let output_build_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let output_context = self
@@ -5211,31 +5205,13 @@ impl DefaultObjectUsecase {
             );
         }
         let GetObjectOutputContext {
-            mut output,
+            output,
             event_info,
             effective_ec_block_size,
             response_content_length,
             optimal_buffer_size,
             extra_checksum_headers,
         } = output_context;
-        if raw_tag_count > 0 {
-            let tagging_action = if has_version_id {
-                S3Action::GetObjectVersionTaggingAction
-            } else {
-                S3Action::GetObjectTaggingAction
-            };
-            let replication_check = replication_request_authorized(&envelope)
-                && get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
-            let tag_count_allowed = match head::head_metadata_action_allowed(&envelope, tagging_action).await {
-                Ok(allowed) => allowed,
-                Err(err) => {
-                    return Self::complete_get_object_error(helper.version_id(version_id_for_event), err);
-                }
-            };
-            if replication_check || tag_count_allowed {
-                output.dto.tag_count = i32::try_from(raw_tag_count).ok();
-            }
-        }
 
         let total_duration = request_start.elapsed();
         Self::finalize_get_object_completion(

@@ -77,7 +77,7 @@ async fn collect_make_bucket_quorum<F>(
     post_quorum_grace: Duration,
 ) -> Result<()>
 where
-    F: std::future::Future<Output = crate::disk::error::Result<()>> + Send + 'static,
+    F: std::future::Future<Output = crate::disk::error::Result<()>>,
 {
     let write_quorum = (disk_count / 2) + 1;
     let mut errs: Vec<Option<DiskError>> = Vec::with_capacity(disk_count);
@@ -116,11 +116,13 @@ where
                     }
                 }
             }
-
-            if !pending.is_empty() {
-                tokio::spawn(async move { while pending.next().await.is_some() {} });
-            }
         }
+        // Cancel any remaining straggler `make_volume` futures in-place rather
+        // than detaching them: a background `make_volume` future could outlive
+        // `make_bucket` and recreate a bucket directory after a subsequent
+        // `delete_bucket`. Normal bucket heal/MRF reconciles missing volume
+        // directories on slow drives only while the bucket still exists on quorum.
+        drop(pending);
         return Ok(());
     }
 
@@ -507,21 +509,18 @@ mod tests {
         };
 
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let straggler_finished = Arc::new(AtomicBool::new(false));
         let straggler_flag = Arc::clone(&straggler_finished);
 
-        let tasks: [Option<(tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>)>; 4] =
-            [None, None, None, Some((release_rx, done_tx))];
+        let tasks: [Option<tokio::sync::oneshot::Receiver<()>>; 4] = [None, None, None, Some(release_rx)];
         let pending = tasks
             .into_iter()
             .map(|gate| {
                 let flag = Arc::clone(&straggler_flag);
                 async move {
-                    if let Some((rx, tx)) = gate {
+                    if let Some(rx) = gate {
                         let _ = rx.await;
                         flag.store(true, Ordering::SeqCst);
-                        let _ = tx.send(());
                     }
                     Ok(())
                 }
@@ -540,14 +539,36 @@ mod tests {
             !straggler_finished.load(Ordering::SeqCst),
             "make_bucket must return without waiting indefinitely for the stalled fourth drive"
         );
+        assert!(
+            release_tx.send(()).is_err(),
+            "stalled straggler future must be dropped in place rather than detached after grace expiry"
+        );
+        tokio::task::yield_now().await;
+        assert!(!straggler_finished.load(Ordering::SeqCst));
 
-        release_tx
-            .send(())
-            .expect("background drain task must still hold the straggler future");
-        done_rx
+        // A straggler that finishes within the post-quorum grace window still completes.
+        let within_grace_finished = Arc::new(AtomicBool::new(false));
+        let within_grace_flag = Arc::clone(&within_grace_finished);
+        let within_grace_tasks = [false, false, false, true]
+            .into_iter()
+            .map(|slow| {
+                let flag = Arc::clone(&within_grace_flag);
+                async move {
+                    if slow {
+                        tokio::time::sleep(MAKE_BUCKET_POST_QUORUM_GRACE / 2).await;
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    Ok(())
+                }
+            })
+            .collect::<FuturesUnordered<_>>();
+        collect_make_bucket_quorum(within_grace_tasks, 4, MAKE_BUCKET_POST_QUORUM_GRACE)
             .await
-            .expect("background drain task must drive the straggler future to completion");
-        assert!(straggler_finished.load(Ordering::SeqCst));
+            .expect("quorum with slightly slow fourth drive must succeed");
+        assert!(
+            within_grace_finished.load(Ordering::SeqCst),
+            "a straggler completing within grace must be allowed to finish"
+        );
 
         let already_exists = [
             Ok(()),
@@ -571,5 +592,58 @@ mod tests {
             collect_make_bucket_quorum(no_quorum, 4, MAKE_BUCKET_POST_QUORUM_GRACE).await,
             Err(Error::ErasureWriteQuorum)
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn make_bucket_cancelled_straggler_cannot_recreate_bucket_after_delete() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let disk_volumes: Vec<Arc<AtomicBool>> = (0..4).map(|_| Arc::new(AtomicBool::new(false))).collect();
+        let (unblock_slow_tx, unblock_slow_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut slow_rx = Some(unblock_slow_rx);
+
+        let pending = disk_volumes
+            .iter()
+            .enumerate()
+            .map(|(idx, volume_present)| {
+                let volume_present = Arc::clone(volume_present);
+                let gate = if idx == 3 { slow_rx.take() } else { None };
+                async move {
+                    if let Some(rx) = gate {
+                        let _ = rx.await;
+                    }
+                    volume_present.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .collect::<FuturesUnordered<_>>();
+
+        collect_make_bucket_quorum(pending, 4, MAKE_BUCKET_POST_QUORUM_GRACE)
+            .await
+            .expect("make_bucket succeeds on 3/4 quorum after grace expiry");
+
+        assert!(disk_volumes[..3].iter().all(|v| v.load(Ordering::SeqCst)));
+        assert!(!disk_volumes[3].load(Ordering::SeqCst));
+
+        // Subsequent delete_bucket removes the bucket across all disks.
+        for volume_present in &disk_volumes {
+            volume_present.store(false, Ordering::SeqCst);
+        }
+
+        // The stalled fourth disk's make_volume future was cancelled when make_bucket
+        // returned, so unblocking or advancing time can never recreate the deleted bucket.
+        assert!(
+            unblock_slow_tx.send(()).is_err(),
+            "timed-out make_volume future must have been cancelled before delete_bucket"
+        );
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(
+            disk_volumes.iter().all(|v| !v.load(Ordering::SeqCst)),
+            "no disk may recreate a deleted bucket after make_bucket returned"
+        );
     }
 }

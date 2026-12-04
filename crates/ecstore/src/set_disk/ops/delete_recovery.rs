@@ -796,16 +796,7 @@ impl SetDisks {
         context.namespace_owner = Some(Arc::new((owner, Arc::clone(&transaction_guard))));
         let can_commit = context.can_commit;
         let can_try_local_fast_path = disks.len() == self.set_drive_count
-            && disks.iter().all(|d| {
-                #[cfg(feature = "dst")]
-                {
-                    d.as_ref().is_some_and(|d| !matches!(**d, crate::disk::Disk::Sim(_)))
-                }
-                #[cfg(not(feature = "dst"))]
-                {
-                    d.is_some()
-                }
-            })
+            && disks.iter().all(|d| d.as_ref().is_some_and(|d| d.is_local()))
             && !crate::disk::local::has_delete_version_test_failpoints()
             && {
                 #[cfg(test)]

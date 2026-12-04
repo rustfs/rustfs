@@ -36,16 +36,32 @@ pub(crate) const DEFAULT_LEASE_REAPER_INTERVAL: Duration = Duration::from_millis
 /// guard shard so late-arriving retransmitted `Lock` / `LockBatch` RPCs (for
 /// example from Linux TCP exponential RTO backoff after a partition heals) are
 /// rejected instead of installing orphaned zombie locks.
-pub(crate) const CANCELLED_LOCK_TOMBSTONE_TTL: Duration = Duration::from_secs(90);
+///
+/// Sized to `330s` — strictly longer than `SIGNATURE_VALID_DURATION` (`300s`) in
+/// `http_auth` plus a `30s` safety margin — and paired with the fail-closed
+/// inbound `signed_at` freshness bound in `NodeService::{handle_lock,handle_lock_batch}`
+/// so a delayed `Lock` RPC cannot be granted after its cancellation tombstone
+/// could have expired.
+pub const CANCELLED_LOCK_TOMBSTONE_TTL: Duration = Duration::from_secs(330);
 /// Per-shard capacity bound for tombstones created when `release` arrives for a
 /// `LockId` that is not currently held (speculative cancellation arriving ahead
 /// of a delayed `Lock` RPC). Kept isolated from steady-state held releases so
 /// hot bucket traffic cannot evict cancelled-before-arrival tombstones.
-const MAX_CANCELLED_ABSENT_TOMBSTONES_PER_SHARD: usize = 4096;
+///
+/// Sizing: across 64 guard shards, `16_384` entries/shard holds up to `1_048_576`
+/// cancelled-before-arrival `LockId`s over the 330s tombstone/auth window (~3,177
+/// speculative cancellations/sec sustained on this voter) while capping worst-case
+/// memory under partition storms.
+const MAX_CANCELLED_ABSENT_TOMBSTONES_PER_SHARD: usize = 16_384;
 /// Per-shard capacity bound for tombstones created when `release` removes a
 /// currently held guard (guards against duplicate/replayed `Lock` frames while
 /// bounding memory under high lock turnover).
-const MAX_RELEASED_TOMBSTONES_PER_SHARD: usize = 1024;
+///
+/// Sizing: across 64 guard shards, `8_192` entries/shard holds up to `524_288`
+/// recently released `LockId`s over the 330s tombstone/auth window (~1,588 steady
+/// releases/sec sustained on this voter) without competing for slots with
+/// `cancelled_absent_tombstones`.
+const MAX_RELEASED_TOMBSTONES_PER_SHARD: usize = 8_192;
 const EVENT_NAMESPACE_LOCK_ACQUIRE: &str = "namespace_lock_acquire";
 const EVENT_NAMESPACE_LOCK_RELEASE: &str = "namespace_lock_release";
 const EVENT_LOCK_GUARD_RECLAIMED: &str = "lock_guard_reclaimed";
@@ -346,6 +362,108 @@ fn is_owner_incarnation_retired(owner: &str, incarnation: uuid::Uuid) -> bool {
         .is_some_and(|state| state.retired.contains(&incarnation))
 }
 
+/// Check whether `(owner, incarnation)` has already been retired without
+/// promoting `incarnation` or disturbing any active incarnation.
+pub fn is_local_owner_incarnation_retired(owner: &str, incarnation: uuid::Uuid) -> bool {
+    !incarnation.is_nil() && is_owner_incarnation_retired(owner, incarnation)
+}
+
+/// Synchronously promote a cryptographically authenticated peer `new_incarnation`
+/// (proven via HMAC boot-epoch challenge/response) as `owner`'s active incarnation,
+/// retiring the previous active incarnation if it differed.
+///
+/// Returns `Some(old_incarnation)` when a different previously active incarnation
+/// was retired and its local guards should be reclaimed. A retired incarnation is
+/// never un-retired.
+pub fn promote_authenticated_owner_incarnation(owner: &str, new_incarnation: uuid::Uuid) -> Option<uuid::Uuid> {
+    if new_incarnation.is_nil() {
+        return None;
+    }
+    let key = normalize_incarnation_owner(owner);
+    if key.is_empty() {
+        return None;
+    }
+    let mut states = OWNER_INCARNATION_STATE.write();
+    let state = states.entry(key).or_default();
+    if state.retired.contains(&new_incarnation) {
+        return None;
+    }
+    match state.active {
+        Some((active_id, _)) if active_id == new_incarnation => None,
+        Some((old_id, _)) => {
+            state.push_retired(old_id);
+            state.active = Some((new_incarnation, None));
+            Some(old_id)
+        }
+        None => {
+            state.active = Some((new_incarnation, None));
+            None
+        }
+    }
+}
+
+/// Reclaim local guards belonging to stale incarnations of `owner` after
+/// [`promote_authenticated_owner_incarnation`] cryptographically proved
+/// `new_incarnation`.
+///
+/// Sweeps both `retired_active` (if any) and any preexisting local guards tagged
+/// with another incarnation before `new_incarnation` became active.
+pub async fn reclaim_stale_local_guards_for_authenticated_incarnation(
+    owner: &str,
+    new_incarnation: uuid::Uuid,
+    retired_active: Option<uuid::Uuid>,
+) -> (usize, Vec<uuid::Uuid>) {
+    if new_incarnation.is_nil() {
+        return (0, Vec::new());
+    }
+    let key = normalize_incarnation_owner(owner);
+    if key.is_empty() {
+        return (0, Vec::new());
+    }
+
+    let mut stale_incarnations = Vec::new();
+    if let Some(old_id) = retired_active
+        && old_id != new_incarnation
+    {
+        stale_incarnations.push(old_id);
+    }
+    for storage in live_guard_storages() {
+        for found in collect_other_incarnations_in_storage(&storage, owner, new_incarnation).await {
+            if !stale_incarnations.contains(&found) {
+                stale_incarnations.push(found);
+            }
+        }
+    }
+    if stale_incarnations.is_empty() {
+        return (0, Vec::new());
+    }
+
+    let confirmed_stale = {
+        let mut states = OWNER_INCARNATION_STATE.write();
+        let Some(state) = states.get_mut(&key) else {
+            return (0, Vec::new());
+        };
+        let is_still_active = state.active.is_some_and(|(active_id, _)| active_id == new_incarnation);
+        let mut confirmed = Vec::with_capacity(stale_incarnations.len());
+        for old_id in stale_incarnations {
+            if old_id == new_incarnation {
+                continue;
+            }
+            if Some(old_id) == retired_active || is_still_active {
+                state.push_retired(old_id);
+                confirmed.push(old_id);
+            }
+        }
+        confirmed
+    };
+
+    let mut total_reclaimed = 0usize;
+    for old_id in &confirmed_stale {
+        total_reclaimed = total_reclaimed.saturating_add(reclaim_all_local_guards_for_owner_incarnation(owner, *old_id).await);
+    }
+    (total_reclaimed, confirmed_stale)
+}
+
 async fn collect_other_incarnations_in_storage(
     storage: &GuardStorage,
     owner: &str,
@@ -369,18 +487,26 @@ async fn collect_other_incarnations_in_storage(
 
 enum InboundIncarnationTransition {
     NoChange,
-    RetiredOld(uuid::Uuid),
     InitializedFirstObservation,
 }
 
-/// Observe an authenticated inbound lock RPC's `(owner, incarnation)` and immediately
-/// retire & reclaim any active local guards belonging to `owner`'s previous incarnation.
+/// Observe an authenticated inbound `Lock` / `LockBatch` RPC's `(owner, incarnation)`.
 ///
-/// - Retired incarnations arriving late never reclaim the newer active incarnation
+/// - Only intended for inbound `Lock` / `LockBatch` admission (never `Refresh`,
+///   `Unlock`, or `UnlockBatch`).
+/// - Retired incarnations arriving late never disturb the active incarnation
 ///   (and subsequent admission in `LocalClient::acquire_lock_until` rejects them).
-/// - When signed timestamps (`x-rustfs-timestamp`) are present on both observations,
-///   an unseen incarnation signed strictly earlier than the active incarnation is treated
-///   as an out-of-order delayed RPC and never reclaims the newer incarnation.
+/// - On first observation for `owner` (when no incarnation is active yet, e.g.
+///   startup or immediately after explicit retirement), records `incarnation` as
+///   active and discovers & reclaims preexisting guards belonging to other
+///   incarnations.
+/// - Once an active incarnation already exists for `owner`, a different unseen
+///   incarnation arriving on an inbound RPC NEVER retires the active incarnation
+///   or reclaims its guards based on wall-clock timestamps (whether `signed_at`
+///   is missing, older, equal, or later due to clock skew or reordering). Active
+///   incarnation promotion stays exclusively on the cryptographically authenticated
+///   boot-epoch / capability path ([`promote_authenticated_owner_incarnation`] /
+///   [`retire_local_owner_incarnation`]).
 ///
 /// Returns `(reclaimed_guard_count, retired_incarnations)`.
 pub async fn observe_inbound_owner_incarnation_and_reclaim(
@@ -397,7 +523,7 @@ pub async fn observe_inbound_owner_incarnation_and_reclaim(
     }
 
     // Fast path under shared read lock for steady-state requests from the active incarnation,
-    // late retired incarnations, or provably older out-of-order requests.
+    // late retired incarnations, or unseen different incarnations while an active one exists.
     {
         let states = OWNER_INCARNATION_STATE.read();
         if let Some(state) = states.get(&key) {
@@ -405,13 +531,10 @@ pub async fn observe_inbound_owner_incarnation_and_reclaim(
                 return (0, Vec::new());
             }
             if let Some((active_id, active_ts)) = state.active {
-                if active_id == incarnation {
-                    if signed_at.is_none() || active_ts.is_some_and(|prev| signed_at.is_some_and(|cur| cur <= prev)) {
-                        return (0, Vec::new());
-                    }
-                } else if let (Some(prev_ts), Some(cur_ts)) = (active_ts, signed_at)
-                    && cur_ts < prev_ts
-                {
+                if active_id != incarnation {
+                    return (0, Vec::new());
+                }
+                if signed_at.is_none() || active_ts.is_some_and(|prev| signed_at.is_some_and(|cur| cur <= prev)) {
                     return (0, Vec::new());
                 }
             }
@@ -433,16 +556,11 @@ pub async fn observe_inbound_owner_incarnation_and_reclaim(
                     }
                     InboundIncarnationTransition::NoChange
                 }
-                Some((old_id, old_ts)) => {
-                    if let (Some(prev_ts), Some(cur_ts)) = (old_ts, signed_at)
-                        && cur_ts < prev_ts
-                    {
-                        InboundIncarnationTransition::NoChange
-                    } else {
-                        state.push_retired(old_id);
-                        state.active = Some((incarnation, signed_at));
-                        InboundIncarnationTransition::RetiredOld(old_id)
-                    }
+                Some(_) => {
+                    // Fail closed: never retire or evict a live active incarnation from
+                    // unverified inbound wall-clock timestamps (missing, older, equal,
+                    // or later skewed seconds).
+                    InboundIncarnationTransition::NoChange
                 }
                 None => {
                     state.active = Some((incarnation, signed_at));
@@ -454,10 +572,6 @@ pub async fn observe_inbound_owner_incarnation_and_reclaim(
 
     match transition {
         InboundIncarnationTransition::NoChange => (0, Vec::new()),
-        InboundIncarnationTransition::RetiredOld(old_id) => {
-            let reclaimed = reclaim_all_local_guards_for_owner_incarnation(owner, old_id).await;
-            (reclaimed, vec![old_id])
-        }
         InboundIncarnationTransition::InitializedFirstObservation => {
             let mut stale_incarnations = Vec::new();
             for storage in live_guard_storages() {
@@ -2960,10 +3074,28 @@ mod tests {
             .with_ttl(Duration::from_secs(30));
         assert!(client.acquire_lock(&healthy_req).await.expect("healthy acquire").success);
 
-        // 2. Peer restarts and sends an inbound lock request with new_epoch (case-insensitive owner).
-        let (reclaimed_restart, retired_restart) =
+        // 2. Unverified inbound Lock RPC with a different incarnation must NOT retire old_epoch
+        //    purely from wall-clock timestamps.
+        let (reclaimed_unverified, retired_unverified) =
             observe_inbound_owner_incarnation_and_reclaim(&peer_owner.to_ascii_uppercase(), new_epoch, Some(1005)).await;
-        assert_eq!(reclaimed_restart, 1, "restart must immediately reclaim old_epoch's orphaned guard");
+        assert_eq!(
+            reclaimed_unverified, 0,
+            "unverified inbound timestamp must not reclaim live active incarnation"
+        );
+        assert!(retired_unverified.is_empty());
+        assert!(!is_local_owner_incarnation_retired(&peer_owner, old_epoch));
+
+        // 3. Authenticated boot-epoch transition (case-insensitive owner) promotes new_epoch
+        //    and immediately retires & reclaims old_epoch's orphaned guard.
+        let retired_active = promote_authenticated_owner_incarnation(&peer_owner.to_ascii_uppercase(), new_epoch);
+        assert_eq!(retired_active, Some(old_epoch));
+        let (reclaimed_restart, retired_restart) =
+            reclaim_stale_local_guards_for_authenticated_incarnation(&peer_owner.to_ascii_uppercase(), new_epoch, retired_active)
+                .await;
+        assert_eq!(
+            reclaimed_restart, 1,
+            "authenticated restart must immediately reclaim old_epoch's orphaned guard"
+        );
         assert_eq!(retired_restart, vec![old_epoch]);
 
         // Reclaimed key is immediately acquirable by the restarted peer's new_epoch.
@@ -2976,7 +3108,7 @@ mod tests {
             "new incarnation must immediately acquire key freed from its previous incarnation"
         );
 
-        // 3. Delayed late RPC carrying retired old_epoch must NOT reclaim new_epoch and must be rejected.
+        // 4. Delayed late RPC carrying retired old_epoch must NOT reclaim new_epoch and must be rejected.
         let (reclaimed_late, retired_late) =
             observe_inbound_owner_incarnation_and_reclaim(&peer_owner, old_epoch, Some(1006)).await;
         assert_eq!(reclaimed_late, 0, "retired incarnation must never reclaim newer incarnation");
@@ -3007,6 +3139,107 @@ mod tests {
         assert!(client.release(&new_req.lock_id).await.expect("release new"));
         assert!(client.release(&legacy_req.lock_id).await.expect("release legacy"));
         assert!(client.release(&healthy_req.lock_id).await.expect("release healthy"));
+    }
+
+    #[tokio::test]
+    async fn inbound_owner_incarnation_fails_closed_on_missing_equal_and_later_timestamps() {
+        let client = LocalClient::with_manager(Arc::new(GlobalLockManager::new()));
+        let owner_with_ts = format!("inbound-ts-peer-{}:9000", uuid::Uuid::new_v4());
+        let active_epoch = uuid::Uuid::new_v4();
+        let missing_ts_epoch = uuid::Uuid::new_v4();
+        let equal_ts_epoch = uuid::Uuid::new_v4();
+        let later_ts_epoch = uuid::Uuid::new_v4();
+
+        // Establish active_epoch at t=2000 and acquire an exclusive guard.
+        let (reclaimed_init, retired_init) =
+            observe_inbound_owner_incarnation_and_reclaim(&owner_with_ts, active_epoch, Some(2000)).await;
+        assert_eq!(reclaimed_init, 0);
+        assert!(retired_init.is_empty());
+
+        let active_key = crate::ObjectKey::new("bucket", "inbound-fail-closed-active");
+        let active_req = LockRequest::new(active_key, LockType::Exclusive, &owner_with_ts)
+            .with_owner_incarnation(active_epoch)
+            .with_ttl(Duration::from_secs(30));
+        assert!(client.acquire_lock(&active_req).await.expect("active acquire").success);
+
+        // Missing signed_at (`None`), equal unix-second (`Some(2000)`), and later wall-clock
+        // timestamp (`Some(2005)`) from unseen incarnations must ALL fail closed without
+        // retiring active_epoch or reclaiming its guard.
+        for (label, candidate_epoch, candidate_ts) in [
+            ("missing signed_at", missing_ts_epoch, None),
+            ("equal signed_at", equal_ts_epoch, Some(2000)),
+            ("later signed_at", later_ts_epoch, Some(2005)),
+        ] {
+            let (reclaimed, retired) =
+                observe_inbound_owner_incarnation_and_reclaim(&owner_with_ts, candidate_epoch, candidate_ts).await;
+            assert_eq!(reclaimed, 0, "{label} must not reclaim active incarnation guards");
+            assert!(retired.is_empty(), "{label} must not retire active incarnation");
+            assert!(
+                !is_local_owner_incarnation_retired(&owner_with_ts, active_epoch),
+                "{label} must leave active incarnation unretired"
+            );
+            assert!(
+                client
+                    .check_status(&active_req.lock_id)
+                    .await
+                    .expect("check active guard")
+                    .is_some(),
+                "{label} must preserve active guard"
+            );
+        }
+
+        // Also test when the active incarnation itself was first recorded with missing `signed_at` (`None`).
+        let owner_without_ts = format!("inbound-nots-peer-{}:9000", uuid::Uuid::new_v4());
+        let active_nots_epoch = uuid::Uuid::new_v4();
+        let challenger_a = uuid::Uuid::new_v4();
+        let challenger_b = uuid::Uuid::new_v4();
+        let _ = observe_inbound_owner_incarnation_and_reclaim(&owner_without_ts, active_nots_epoch, None).await;
+        let nots_key = crate::ObjectKey::new("bucket", "inbound-fail-closed-nots");
+        let nots_req = LockRequest::new(nots_key, LockType::Exclusive, &owner_without_ts)
+            .with_owner_incarnation(active_nots_epoch)
+            .with_ttl(Duration::from_secs(30));
+        assert!(client.acquire_lock(&nots_req).await.expect("nots acquire").success);
+
+        for (label, candidate_epoch, candidate_ts) in [
+            ("none vs none", challenger_a, None),
+            ("none vs some", challenger_b, Some(3000)),
+        ] {
+            let (reclaimed, retired) =
+                observe_inbound_owner_incarnation_and_reclaim(&owner_without_ts, candidate_epoch, candidate_ts).await;
+            assert_eq!(reclaimed, 0, "{label} must not reclaim active incarnation guards");
+            assert!(retired.is_empty(), "{label} must not retire active incarnation");
+            assert!(
+                !is_local_owner_incarnation_retired(&owner_without_ts, active_nots_epoch),
+                "{label} must leave active incarnation unretired"
+            );
+            assert!(
+                client
+                    .check_status(&nots_req.lock_id)
+                    .await
+                    .expect("check nots guard")
+                    .is_some(),
+                "{label} must preserve active guard"
+            );
+        }
+
+        // Authenticated promotion cleanly retires active_epoch and reclaims its guard.
+        let promoted_epoch = uuid::Uuid::new_v4();
+        let retired_active = promote_authenticated_owner_incarnation(&owner_with_ts, promoted_epoch);
+        assert_eq!(retired_active, Some(active_epoch));
+        let (reclaimed_auth, retired_auth) =
+            reclaim_stale_local_guards_for_authenticated_incarnation(&owner_with_ts, promoted_epoch, retired_active).await;
+        assert_eq!(reclaimed_auth, 1);
+        assert_eq!(retired_auth, vec![active_epoch]);
+        assert!(is_local_owner_incarnation_retired(&owner_with_ts, active_epoch));
+        assert!(
+            client
+                .check_status(&active_req.lock_id)
+                .await
+                .expect("check reclaimed guard")
+                .is_none()
+        );
+
+        assert!(client.release(&nots_req.lock_id).await.expect("release nots guard"));
     }
 
     #[tokio::test]

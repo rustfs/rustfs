@@ -93,7 +93,11 @@ use crate::storage_api_contracts::multipart::{ListPartsOwner, MultipartOwner};
 #[cfg(test)]
 use crate::storage_api_contracts::object::HTTPPreconditions;
 use crate::storage_api_contracts::object::ObjectOperations;
-use futures::{StreamExt, future::join_all, stream};
+use futures::{
+    StreamExt,
+    future::join_all,
+    stream::{self, FuturesUnordered},
+};
 #[cfg(test)]
 use http::HeaderMap;
 use rustfs_filemeta::metadata_keys;
@@ -177,7 +181,7 @@ const STAGED_QUOTA_RESCAN_COST_FACTOR: u32 = 10;
 const STAGED_QUOTA_MAX_RESCAN_COOLDOWN: Duration = Duration::from_millis(250);
 const MULTIPART_ABORTED_MARKER: &str = "aborted.marker";
 const INTERNAL_ALLOW_QUORUM_ABORT_KEY: &str = "x-rustfs-internal-allow-quorum-abort";
-const DEFAULT_MULTIPART_STAGING_IDLE_EVICT_SECS: u64 = 5;
+const DEFAULT_MULTIPART_STAGING_IDLE_EVICT_SECS: u64 = 0;
 
 fn allow_quorum_abort(opts: &ObjectOptions) -> bool {
     opts.eval_metadata
@@ -381,7 +385,43 @@ impl BucketStagingBudget {
             .or_insert(activity);
     }
 
+    fn record_upload_activity(&self, upload_path: &str, activity: Instant) {
+        let mut state = self.lock_state();
+        state
+            .upload_activity
+            .entry(upload_path.to_owned())
+            .and_modify(|existing| {
+                if activity > *existing {
+                    *existing = activity;
+                }
+            })
+            .or_insert(activity);
+    }
+
+    fn is_upload_idle_for_eviction(&self, upload_path: &str, idle_threshold: Duration) -> bool {
+        if idle_threshold.is_zero() || upload_path.starts_with(DATA_MOVEMENT_MULTIPART_PREFIX) {
+            return false;
+        }
+        let state = self.lock_state();
+        if state.upload_in_flight.get(upload_path).copied().unwrap_or(0) > 0 {
+            return false;
+        }
+        let Some(parts) = state.uploads.get(upload_path) else {
+            return false;
+        };
+        if parts.values().copied().fold(0_u64, u64::saturating_add) == 0 {
+            return false;
+        }
+        state
+            .upload_activity
+            .get(upload_path)
+            .is_some_and(|activity| activity.elapsed() >= idle_threshold)
+    }
+
     fn idle_reclaim_candidates(&self, current_upload_path: &str, idle_threshold: Duration) -> Vec<(String, u64)> {
+        if idle_threshold.is_zero() {
+            return Vec::new();
+        }
         let state = self.lock_state();
         let mut candidates = Vec::new();
         for (upload_path, parts) in &state.uploads {
@@ -1754,6 +1794,35 @@ struct MultipartUploadListScope<'a> {
     exact_key: bool,
 }
 
+async fn probe_multipart_aborted_marker_quorum<F, Fut>(disk_count: usize, write_quorum: usize, mut probe: F) -> bool
+where
+    F: FnMut(usize) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    if disk_count == 0 || write_quorum == 0 || write_quorum > disk_count {
+        return false;
+    }
+    let mut in_flight = FuturesUnordered::new();
+    for idx in 0..disk_count {
+        in_flight.push(probe(idx));
+    }
+    let mut aborted_count = 0usize;
+    let mut remaining = disk_count;
+    while let Some(has_marker) = in_flight.next().await {
+        remaining = remaining.saturating_sub(1);
+        if has_marker {
+            aborted_count += 1;
+            if aborted_count >= write_quorum {
+                return true;
+            }
+        }
+        if aborted_count + remaining < write_quorum {
+            return false;
+        }
+    }
+    aborted_count >= write_quorum
+}
+
 impl SetDisks {
     async fn read_multipart_info<const INCLUDE_OWNER: bool>(
         &self,
@@ -1984,30 +2053,41 @@ impl SetDisks {
         let (disks, paths, _, _) = self
             .discover_multipart_upload_paths(bucket, RUSTFS_META_MULTIPART_BUCKET, "", false)
             .await?;
+        let write_quorum = self.default_write_quorum();
         for path in paths {
-            if !Self::has_multipart_aborted_marker(&disks, &path).await {
+            if !Self::has_multipart_aborted_marker(&disks, &path, write_quorum).await {
                 return Ok(Some(path));
             }
         }
         Ok(None)
     }
 
-    async fn has_multipart_aborted_marker(disks: &[Option<DiskStore>], upload_id_path: &str) -> bool {
+    /// Returns `true` only when at least `write_quorum` disks carry a valid
+    /// committed `aborted.marker`. Uses early-return quorum termination so
+    /// healthy uploads return `false` as soon as enough fast disks confirm no
+    /// marker exists that reaching `write_quorum` is impossible — never waiting
+    /// on the slowest disk.
+    async fn has_multipart_aborted_marker(disks: &[Option<DiskStore>], upload_id_path: &str, write_quorum: usize) -> bool {
+        let total_disks = disks.len();
+        if total_disks == 0 || write_quorum == 0 || write_quorum > total_disks {
+            return false;
+        }
+        let online: Vec<DiskStore> = disks.iter().flatten().cloned().collect();
+        if online.len() < write_quorum {
+            return false;
+        }
         let marker_path = format!("{upload_id_path}/{MULTIPART_ABORTED_MARKER}");
-        let probes = join_all(disks.iter().map(|disk| {
+        probe_multipart_aborted_marker_quorum(online.len(), write_quorum, |idx| {
+            let disk = Arc::clone(&online[idx]);
             let marker_path = marker_path.clone();
             async move {
-                let Some(disk) = disk else {
-                    return false;
-                };
                 matches!(
                     disk.read_all(RUSTFS_META_MULTIPART_BUCKET, &marker_path).await,
                     Ok(bytes) if bytes.as_ref() == b"aborted"
                 )
             }
-        }))
-        .await;
-        probes.into_iter().any(std::convert::identity)
+        })
+        .await
     }
 
     async fn write_aborted_marker_and_sweep_parts(
@@ -2024,16 +2104,28 @@ impl SetDisks {
             let marker_path = marker_path.clone();
             async move {
                 let Some(disk) = disk else {
-                    return false;
+                    return None;
                 };
                 disk.write_all(RUSTFS_META_MULTIPART_BUCKET, &marker_path, Bytes::from_static(b"aborted"))
                     .await
                     .is_ok()
+                    .then(|| Arc::clone(disk))
             }
         }))
         .await;
-        let written = write_results.into_iter().filter(|ok| *ok).count();
-        if written < write_quorum {
+        let written_disks: Vec<DiskStore> = write_results.into_iter().flatten().collect();
+        if written_disks.len() < write_quorum {
+            // Roll back any minority abort markers so a failed below-quorum
+            // abort does not leave stray tombstones behind.
+            let _ = join_all(written_disks.into_iter().map(|disk| {
+                let marker_path = marker_path.clone();
+                async move {
+                    let _ = disk
+                        .delete(RUSTFS_META_MULTIPART_BUCKET, &marker_path, crate::disk::DeleteOptions::default())
+                        .await;
+                }
+            }))
+            .await;
             return Err(Error::ErasureWriteQuorum);
         }
         let _ = join_all(disks.iter().map(|disk| {
@@ -2078,7 +2170,7 @@ impl SetDisks {
         upload_id_path: &str,
     ) -> Result<FileInfo> {
         let disks = self.get_disks_internal().await;
-        if Self::has_multipart_aborted_marker(&disks, upload_id_path).await {
+        if Self::has_multipart_aborted_marker(&disks, upload_id_path, self.default_write_quorum()).await {
             return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
         }
         let (mut parts_metadata, mut errs) =
@@ -2169,17 +2261,28 @@ impl SetDisks {
         Err(Error::ErasureWriteQuorum)
     }
 
-    async fn try_evict_idle_staged_upload_on_set(&self, bucket: &str, candidate_path: &str) -> bool {
-        if CAPPED_MULTIPART_STAGING.get().is_some_and(|map| {
-            map.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(candidate_path)
-                .is_some_and(|sem| sem.available_permits() == 0)
-        }) {
+    async fn try_evict_idle_staged_upload_on_set(&self, bucket: &str, candidate_path: &str, idle_threshold: Duration) -> bool {
+        if idle_threshold.is_zero() || candidate_path.starts_with(DATA_MOVEMENT_MULTIPART_PREFIX) {
             return false;
         }
+        let has_capped_in_flight = || {
+            CAPPED_MULTIPART_STAGING.get().is_some_and(|map| {
+                map.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(candidate_path)
+                    .is_some_and(|sem| sem.available_permits() == 0)
+            })
+        };
+        if has_capped_in_flight() {
+            return false;
+        }
+        let budget = bucket_staging_budget(&self.ctx, bucket);
+        if !budget.is_upload_idle_for_eviction(candidate_path, idle_threshold) {
+            return false;
+        }
+        let default_write_quorum = self.default_write_quorum();
         let disks = self.get_disks_internal().await;
-        if Self::has_multipart_aborted_marker(&disks, candidate_path).await {
+        if Self::has_multipart_aborted_marker(&disks, candidate_path, default_write_quorum).await {
             remove_capped_multipart_staging_semaphore(candidate_path);
             release_multipart_staging_upload(&self.ctx, bucket, candidate_path);
             return true;
@@ -2196,48 +2299,101 @@ impl SetDisks {
         let Ok(lock_guard) = ns_lock.get_write_lock(Duration::from_millis(150)).await else {
             return false;
         };
+        // Revalidate authoritative activity after acquiring the upload write lock so
+        // an upload that started or committed a part while we waited is never evicted.
+        if has_capped_in_flight() || !budget.is_upload_idle_for_eviction(candidate_path, idle_threshold) {
+            return false;
+        }
         let disks = self.get_disks_internal().await;
-        if Self::has_multipart_aborted_marker(&disks, candidate_path).await {
+        if Self::has_multipart_aborted_marker(&disks, candidate_path, default_write_quorum).await {
             remove_capped_multipart_staging_semaphore(candidate_path);
             release_multipart_staging_upload(&self.ctx, bucket, candidate_path);
             return true;
         }
-        let mut any_present = false;
-        for disk in disks.iter().flatten() {
-            if disk
-                .list_dir("", RUSTFS_META_MULTIPART_BUCKET, candidate_path, 1)
-                .await
-                .is_ok_and(|entries| !entries.is_empty())
-            {
-                any_present = true;
-                break;
-            }
-        }
-        if !any_present {
-            return false;
-        }
-        let mut write_quorum = self.default_write_quorum();
-        if let Ok((parts_metadata, errs)) =
+        let Ok((parts_metadata, errs)) =
             Self::read_all_fileinfo(&disks, bucket, RUSTFS_META_MULTIPART_BUCKET, candidate_path, "", false, false, false).await
-        {
-            for (info, err) in parts_metadata.iter().zip(&errs) {
-                if err.is_none() && file_info_is_valid_for_metadata(info) {
-                    if rustfs_utils::http::contains_key_str(&info.metadata, rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD) {
-                        return false;
-                    }
-                    if info
-                        .metadata
-                        .get(RUSTFS_MULTIPART_BUCKET_KEY)
-                        .is_some_and(|owner_bucket| owner_bucket != bucket)
-                    {
-                        return false;
-                    }
-                    write_quorum = info.write_quorum(self.default_write_quorum());
-                    break;
+        else {
+            return false;
+        };
+        let mut valid_info: Option<&FileInfo> = None;
+        let mut latest_mod_time: Option<OffsetDateTime> = None;
+        for (info, err) in parts_metadata.iter().zip(&errs) {
+            if err.is_none() && file_info_is_valid_for_metadata(info) {
+                if rustfs_utils::http::contains_key_str(&info.metadata, rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD) {
+                    return false;
+                }
+                if info
+                    .metadata
+                    .get(RUSTFS_MULTIPART_BUCKET_KEY)
+                    .is_some_and(|owner_bucket| owner_bucket != bucket)
+                {
+                    return false;
+                }
+                if let Some(mod_time) = info.mod_time
+                    && latest_mod_time.is_none_or(|prev| mod_time > prev)
+                {
+                    latest_mod_time = Some(mod_time);
+                }
+                if valid_info.is_none() {
+                    valid_info = Some(info);
                 }
             }
         }
-        if lock_guard.is_lock_lost() {
+        let Some(fi) = valid_info else {
+            return false;
+        };
+        let write_quorum = fi.write_quorum(default_write_quorum);
+        let read_quorum = fi.read_quorum(self.default_read_quorum());
+        if write_quorum < default_write_quorum && Self::has_multipart_aborted_marker(&disks, candidate_path, write_quorum).await {
+            remove_capped_multipart_staging_semaphore(candidate_path);
+            release_multipart_staging_upload(&self.ctx, bucket, candidate_path);
+            return true;
+        }
+        let part_path = format!(
+            "{}{}",
+            path_join_buf(&[
+                candidate_path,
+                fi.data_dir.map(|v| v.to_string()).unwrap_or_default().as_str(),
+            ]),
+            SLASH_SEPARATOR
+        );
+        match Self::list_parts(&disks, &part_path, read_quorum, false, MissingPartDirectoryPolicy::StagingQuota).await {
+            Ok(part_numbers) if !part_numbers.is_empty() => {
+                let part_meta_paths = part_numbers
+                    .iter()
+                    .map(|v| format!("{part_path}part.{v}.meta"))
+                    .collect::<Vec<String>>();
+                let Ok(object_parts) =
+                    Self::read_parts(&disks, RUSTFS_META_MULTIPART_BUCKET, &part_meta_paths, &part_numbers, read_quorum).await
+                else {
+                    return false;
+                };
+                for part in object_parts {
+                    if let Some(mod_time) = part.mod_time
+                        && latest_mod_time.is_none_or(|prev| mod_time > prev)
+                    {
+                        latest_mod_time = Some(mod_time);
+                    }
+                }
+            }
+            Ok(_) | Err(DiskError::FileNotFound) => {}
+            Err(_) => return false,
+        }
+        if let Some(latest_mod) = latest_mod_time {
+            let age_nanos = (OffsetDateTime::now_utc() - latest_mod).whole_nanoseconds();
+            if age_nanos < 0 || (age_nanos as u128) < idle_threshold.as_nanos() {
+                let refreshed = u64::try_from(age_nanos.max(0))
+                    .ok()
+                    .and_then(|ns| Instant::now().checked_sub(Duration::from_nanos(ns)))
+                    .unwrap_or_else(Instant::now);
+                budget.record_upload_activity(candidate_path, refreshed);
+                return false;
+            }
+        }
+        if lock_guard.is_lock_lost()
+            || has_capped_in_flight()
+            || !budget.is_upload_idle_for_eviction(candidate_path, idle_threshold)
+        {
             return false;
         }
         if Self::write_aborted_marker_and_sweep_parts(&disks, candidate_path, write_quorum)
@@ -2251,18 +2407,25 @@ impl SetDisks {
         false
     }
 
-    async fn try_evict_idle_staged_upload(&self, bucket: &str, candidate_path: &str) -> bool {
+    async fn try_evict_idle_staged_upload(&self, bucket: &str, candidate_path: &str, idle_threshold: Duration) -> bool {
+        if idle_threshold.is_zero() {
+            return false;
+        }
         if let Some(store) = metadata_sys::object_store_if_initialized_in(&self.ctx).await {
             for pool in &store.pools {
                 for set in &pool.disk_set {
-                    if set.try_evict_idle_staged_upload_on_set(bucket, candidate_path).await {
+                    if set
+                        .try_evict_idle_staged_upload_on_set(bucket, candidate_path, idle_threshold)
+                        .await
+                    {
                         return true;
                     }
                 }
             }
             false
         } else {
-            self.try_evict_idle_staged_upload_on_set(bucket, candidate_path).await
+            self.try_evict_idle_staged_upload_on_set(bucket, candidate_path, idle_threshold)
+                .await
         }
     }
 
@@ -2728,7 +2891,8 @@ impl SetDisks {
     ) -> Result<(FileInfo, Vec<FileInfo>)> {
         // Slow metadata I/O must not hold the topology registry's read lock.
         let disks = self.get_disks_internal().await;
-        if Self::has_multipart_aborted_marker(&disks, upload_id_path).await {
+        let default_write_quorum = self.default_write_quorum();
+        if Self::has_multipart_aborted_marker(&disks, upload_id_path, default_write_quorum).await {
             return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
         }
 
@@ -2887,6 +3051,12 @@ impl SetDisks {
         let (_, mod_time, etag) = Self::list_online_disks(&disks, &parts_metadata, &errs, quorum);
 
         let fi = Self::pick_valid_fileinfo(&parts_metadata, mod_time, etag, quorum)?;
+        let fi_write_quorum = fi.write_quorum(default_write_quorum);
+        if fi_write_quorum < default_write_quorum
+            && Self::has_multipart_aborted_marker(&disks, upload_id_path, fi_write_quorum).await
+        {
+            return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
+        }
 
         Ok((fi, parts_metadata))
     }
@@ -3045,8 +3215,9 @@ impl SetDisks {
             if has_minority_candidate {
                 return Err(Error::ErasureReadQuorum);
             }
+            let write_quorum = self.default_write_quorum();
             for upload_path in paths {
-                if Self::has_multipart_aborted_marker(&disks, &upload_path).await {
+                if Self::has_multipart_aborted_marker(&disks, &upload_path, write_quorum).await {
                     continue;
                 }
                 let (sha_dir, _) = upload_path
@@ -3238,6 +3409,20 @@ impl SetDisks {
         opts: &ObjectOptions,
         part: (&str, usize, u64, u64),
     ) -> Result<StagedPartReservation> {
+        let idle_secs =
+            rustfs_utils::get_env_u64("RUSTFS_MULTIPART_STAGING_IDLE_EVICT_SECS", DEFAULT_MULTIPART_STAGING_IDLE_EVICT_SECS);
+        self.admit_bucket_staging_part_with_idle_evict(bucket, incarnation, opts, part, Duration::from_secs(idle_secs))
+            .await
+    }
+
+    async fn admit_bucket_staging_part_with_idle_evict(
+        &self,
+        bucket: &str,
+        incarnation: Option<Uuid>,
+        opts: &ObjectOptions,
+        part: (&str, usize, u64, u64),
+        idle_evict_threshold: Duration,
+    ) -> Result<StagedPartReservation> {
         let (upload_path, part_id, declared_bytes, limit) = part;
         let bucket_lifecycle_lock_fence = opts.bucket_lifecycle_lock_fence.as_ref();
         let budget = bucket_staging_budget(&self.ctx, bucket);
@@ -3288,12 +3473,8 @@ impl SetDisks {
         match admit_result {
             Ok(reservation) => Ok(reservation),
             Err(StorageError::QuotaExceeded { current, limit }) => {
-                let idle_secs = rustfs_utils::get_env_u64(
-                    "RUSTFS_MULTIPART_STAGING_IDLE_EVICT_SECS",
-                    DEFAULT_MULTIPART_STAGING_IDLE_EVICT_SECS,
-                );
-                if idle_secs > 0 {
-                    let candidates = budget.idle_reclaim_candidates(upload_path, Duration::from_secs(idle_secs));
+                if !idle_evict_threshold.is_zero() {
+                    let candidates = budget.idle_reclaim_candidates(upload_path, idle_evict_threshold);
                     if !candidates.is_empty() {
                         let replaced = budget.lock_state().replaced_bytes(upload_path, part_id);
                         let needed_to_free = current
@@ -3305,7 +3486,10 @@ impl SetDisks {
                             if freed >= needed_to_free && needed_to_free > 0 {
                                 break;
                             }
-                            if self.try_evict_idle_staged_upload(bucket, &candidate_path).await {
+                            if self
+                                .try_evict_idle_staged_upload(bucket, &candidate_path, idle_evict_threshold)
+                                .await
+                            {
                                 freed = freed.saturating_add(candidate_bytes);
                             }
                         }
@@ -3408,6 +3592,7 @@ impl SetDisks {
         } else {
             self.discover_multipart_upload_paths(bucket, prefix, &root, false).await?
         };
+        let default_write_quorum = self.default_write_quorum();
         let listed_uploads = stream::iter(candidate_paths)
             .map(|upload_path| {
                 let disks = &disks;
@@ -3416,7 +3601,7 @@ impl SetDisks {
                         .rsplit_once('/')
                         .filter(|(sha_dir, upload_id)| !sha_dir.is_empty() && !upload_id.is_empty())
                         .ok_or(DiskError::CorruptedFormat)?;
-                    if Self::has_multipart_aborted_marker(disks, &upload_path).await {
+                    if Self::has_multipart_aborted_marker(disks, &upload_path, default_write_quorum).await {
                         return Ok(None);
                     }
                     let (parts_metadata, errs) = Self::read_all_fileinfo(
@@ -3543,6 +3728,12 @@ impl SetDisks {
                     };
                     let object = decode_dir_object(&object);
                     if (exact_key && object != prefix) || !object.starts_with(prefix) {
+                        return Ok(None);
+                    }
+                    let fi_write_quorum = file_info.write_quorum(default_write_quorum);
+                    if fi_write_quorum < default_write_quorum
+                        && Self::has_multipart_aborted_marker(disks, &upload_path, fi_write_quorum).await
+                    {
                         return Ok(None);
                     }
 
@@ -5222,7 +5413,7 @@ impl SetDisks {
                     return Err(err);
                 }
                 let disks = self.get_disks_internal().await;
-                if Self::has_multipart_aborted_marker(&disks, &upload_id_path).await {
+                if Self::has_multipart_aborted_marker(&disks, &upload_id_path, self.default_write_quorum()).await {
                     return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
                 }
                 // An interrupted legacy marker upgrade can split the normal
@@ -20882,6 +21073,475 @@ mod multipart_staging_quota_tests {
             .expect("2048 + 2048 must fit exactly")
             .commit(2048);
         assert_eq!(budget.lock_state().staged_total, 4096);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn default_staging_quota_policy_preserves_paused_upload_under_pressure() {
+        assert_eq!(
+            DEFAULT_MULTIPART_STAGING_IDLE_EVICT_SECS, 0,
+            "idle multipart staging eviction must be disabled by default"
+        );
+        const QUOTA: u64 = 4096;
+        let (_dirs, store, bucket) = setup_quota_store_and_bucket(Some(QUOTA)).await;
+
+        let upload_a = store
+            .new_multipart_upload(&bucket, "paused-obj", &ObjectOptions::default())
+            .await
+            .expect("create paused upload");
+        let mut reader_a = PutObjReader::from_vec(vec![0x11; QUOTA as usize]);
+        let part_a = store
+            .put_object_part(&bucket, "paused-obj", &upload_a.upload_id, 1, &mut reader_a, &ObjectOptions::default())
+            .await
+            .expect("stage paused upload filling quota");
+
+        // Age the paused upload's cached activity far beyond any timeout to prove
+        // the default policy (0) never evicts paused uploads under quota pressure.
+        let upload_a_path = SetDisks::get_upload_id_dir(&bucket, "paused-obj", &upload_a.upload_id);
+        {
+            let budget = bucket_staging_budget(&store.ctx, &bucket);
+            let mut state = budget.lock_state();
+            if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(3600)) {
+                state.upload_activity.insert(upload_a_path.clone(), old_ts);
+            }
+        }
+
+        let upload_b = store
+            .new_multipart_upload(&bucket, "contender-obj", &ObjectOptions::default())
+            .await
+            .expect("create contending upload");
+        let mut reader_b = PutObjReader::from_vec(vec![0x22; 1024]);
+        let err = store
+            .put_object_part(&bucket, "contender-obj", &upload_b.upload_id, 1, &mut reader_b, &ObjectOptions::default())
+            .await
+            .expect_err("default policy must return QuotaExceeded without aborting paused upload");
+        assert!(matches!(err, StorageError::QuotaExceeded { limit: QUOTA, .. }), "{err:?}");
+
+        let listed = store
+            .list_multipart_uploads(&bucket, "", None, None, None, 10)
+            .await
+            .expect("list uploads");
+        assert!(
+            listed.uploads.iter().any(|u| u.upload_id == upload_a.upload_id),
+            "paused upload must remain listed"
+        );
+
+        let completed = store
+            .clone()
+            .complete_multipart_upload(
+                &bucket,
+                "paused-obj",
+                &upload_a.upload_id,
+                vec![CompletePart {
+                    part_num: part_a.part_num,
+                    etag: part_a.etag,
+                    ..Default::default()
+                }],
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("paused upload must still complete cleanly");
+        assert_eq!(completed.size, QUOTA as i64);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn explicit_idle_eviction_aborts_when_upload_commits_or_becomes_active_under_lock() {
+        const QUOTA: u64 = 4096;
+        let (_dirs, store, bucket) = setup_quota_store_and_bucket(Some(QUOTA)).await;
+        let set = Arc::clone(&store.pools[0].disk_set[0]);
+
+        let upload_a = store
+            .new_multipart_upload(&bucket, "racing-obj", &ObjectOptions::default())
+            .await
+            .expect("create racing upload");
+        let mut reader_a1 = PutObjReader::from_vec(vec![0x31; QUOTA as usize]);
+        let part_a1 = store
+            .put_object_part(&bucket, "racing-obj", &upload_a.upload_id, 1, &mut reader_a1, &ObjectOptions::default())
+            .await
+            .expect("stage initial part for upload A");
+        let upload_a_path = SetDisks::get_upload_id_dir(&bucket, "racing-obj", &upload_a.upload_id);
+        let upload_b = store
+            .new_multipart_upload(&bucket, "contender-obj", &ObjectOptions::default())
+            .await
+            .expect("create contender upload B");
+        let upload_b_path = SetDisks::get_upload_id_dir(&bucket, "contender-obj", &upload_b.upload_id);
+
+        // Case 1: Local cached activity looks stale (> 60s), but on-disk part mod_time
+        // is fresh (simulating a remote node committing a part). Under-lock authoritative
+        // revalidation must abort eviction and preserve upload A.
+        let budget = bucket_staging_budget(&store.ctx, &bucket);
+        {
+            let mut state = budget.lock_state();
+            if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(120)) {
+                state.upload_activity.insert(upload_a_path.clone(), old_ts);
+            }
+        }
+        let err = set
+            .admit_bucket_staging_part_with_idle_evict(
+                &bucket,
+                None,
+                &ObjectOptions::default(),
+                (&upload_b_path, 1, 1024, QUOTA),
+                Duration::from_secs(60),
+            )
+            .await
+            .err()
+            .expect("fresh on-disk part mod_time must prevent eviction");
+        assert!(matches!(err, StorageError::QuotaExceeded { limit: QUOTA, .. }), "{err:?}");
+
+        // Case 2: Eviction races directly with a fresh part commit holding upload A's
+        // commit lock; once the fresh part commits and releases the lock, eviction must
+        // revalidate under lock and refuse to evict the newly active upload.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let barrier = MultipartCommitBarrier::install(&bucket, "racing-obj", MultipartCommitPause::PutPartBeforeLockLost);
+        let commit_store = Arc::clone(&store);
+        let commit_bucket = bucket.clone();
+        let commit_upload_id = upload_a.upload_id.clone();
+        let commit_task = tokio::spawn(async move {
+            let mut reader = PutObjReader::from_vec(vec![0x32; QUOTA as usize]);
+            commit_store
+                .put_object_part(&commit_bucket, "racing-obj", &commit_upload_id, 1, &mut reader, &ObjectOptions::default())
+                .await
+        });
+        barrier.wait_until_paused().await;
+
+        // Simulate stale pre-lock view on the evictor (older cached timestamp and no
+        // locally observed in-flight counter) so eviction reaches the upload write lock.
+        let saved_in_flight = {
+            let mut state = budget.lock_state();
+            if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(60)) {
+                state.upload_activity.insert(upload_a_path.clone(), old_ts);
+            }
+            state.upload_in_flight.remove(&upload_a_path)
+        };
+        let evict_set = Arc::clone(&set);
+        let evict_bucket = bucket.clone();
+        let evict_path = upload_a_path.clone();
+        let evict_task = tokio::spawn(async move {
+            evict_set
+                .try_evict_idle_staged_upload(&evict_bucket, &evict_path, Duration::from_millis(40))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        if let Some(count) = saved_in_flight {
+            budget.lock_state().upload_in_flight.insert(upload_a_path.clone(), count);
+        }
+        barrier.release();
+
+        let refreshed_part = commit_task
+            .await
+            .expect("commit task joined")
+            .expect("racing fresh part commit must succeed");
+        let evicted = evict_task.await.expect("evict task joined");
+        assert!(!evicted, "eviction racing with a fresh part commit must not evict upload A");
+
+        let _ = part_a1;
+        let completed_a = store
+            .clone()
+            .complete_multipart_upload(
+                &bucket,
+                "racing-obj",
+                &upload_a.upload_id,
+                vec![CompletePart {
+                    part_num: refreshed_part.part_num,
+                    etag: refreshed_part.etag,
+                    ..Default::default()
+                }],
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("upload A must still complete cleanly after surviving eviction race");
+        assert_eq!(completed_a.size, QUOTA as i64);
+
+        // Case 3: When explicitly opted in and an upload is genuinely idle both in
+        // cached budget and on disk, eviction succeeds and frees space for contender B.
+        let upload_c = store
+            .new_multipart_upload(&bucket, "idle-victim", &ObjectOptions::default())
+            .await
+            .expect("create idle victim upload");
+        let mut reader_c = PutObjReader::from_vec(vec![0x44; QUOTA as usize]);
+        store
+            .put_object_part(&bucket, "idle-victim", &upload_c.upload_id, 1, &mut reader_c, &ObjectOptions::default())
+            .await
+            .expect("stage idle victim part");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let reservation = set
+            .admit_bucket_staging_part_with_idle_evict(
+                &bucket,
+                None,
+                &ObjectOptions::default(),
+                (&upload_b_path, 1, 2048, QUOTA),
+                Duration::from_millis(30),
+            )
+            .await
+            .expect("explicitly opted-in eviction must reclaim genuinely idle upload");
+        drop(reservation);
+
+        let mut after_evict = PutObjReader::from_vec(vec![0x45; 64]);
+        let victim_err = store
+            .put_object_part(
+                &bucket,
+                "idle-victim",
+                &upload_c.upload_id,
+                2,
+                &mut after_evict,
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect_err("evicted upload must reject subsequent part uploads");
+        assert!(matches!(victim_err, StorageError::InvalidUploadID(..)), "{victim_err:?}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn multipart_aborted_marker_requires_write_quorum_and_survives_disk_loss_and_recovery() {
+        let (_dirs, store, bucket) = setup_quota_store_and_bucket(None).await;
+        let set = Arc::clone(&store.pools[0].disk_set[0]);
+        assert_eq!(set.default_write_quorum(), 3);
+        let all_disks = set.get_disks_internal().await;
+        assert_eq!(all_disks.len(), 4);
+
+        // Stage upload 1 on all 4 disks.
+        let upload1 = store
+            .new_multipart_upload(&bucket, "minority-marker-obj", &ObjectOptions::default())
+            .await
+            .expect("create upload 1");
+        let mut part1_reader = PutObjReader::from_vec(vec![0x51; 1024]);
+        let part1 = store
+            .put_object_part(
+                &bucket,
+                "minority-marker-obj",
+                &upload1.upload_id,
+                1,
+                &mut part1_reader,
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("stage part 1");
+        let upload1_path = SetDisks::get_upload_id_dir(&bucket, "minority-marker-obj", &upload1.upload_id);
+        let marker1_path = format!("{upload1_path}/{MULTIPART_ABORTED_MARKER}");
+
+        // Below-quorum write_aborted_marker_and_sweep_parts (1 of 4 disks) must fail
+        // with ErasureWriteQuorum and clean up any minority marker it wrote.
+        let one_online = vec![all_disks[0].clone(), None, None, None];
+        let write_err = SetDisks::write_aborted_marker_and_sweep_parts(&one_online, &upload1_path, 3)
+            .await
+            .expect_err("below-quorum abort marker write must fail");
+        assert!(matches!(write_err, Error::ErasureWriteQuorum), "{write_err:?}");
+        assert!(
+            all_disks[0]
+                .as_ref()
+                .expect("disk 0")
+                .read_all(RUSTFS_META_MULTIPART_BUCKET, &marker1_path)
+                .await
+                .is_err(),
+            "below-quorum abort writer must not leave a stray marker on disk 0"
+        );
+
+        // Even if an orphan minority marker (1 of 4 disks) exists from a crashed writer,
+        // lookup, listing, and completion must NOT treat the upload as aborted — and must
+        // agree across loss and recovery of that disk.
+        all_disks[0]
+            .as_ref()
+            .expect("disk 0")
+            .write_all(RUSTFS_META_MULTIPART_BUCKET, &marker1_path, Bytes::from_static(b"aborted"))
+            .await
+            .expect("plant minority marker on disk 0");
+        assert!(
+            !SetDisks::has_multipart_aborted_marker(&all_disks, &upload1_path, 3).await,
+            "single minority abort marker must not reach write quorum"
+        );
+        set.check_multipart_upload_path_exists(
+            &bucket,
+            "minority-marker-obj",
+            &upload1.upload_id,
+            &upload1_path,
+            MultipartMetadataQuorum::Read,
+            true,
+        )
+        .await
+        .expect("upload with 1/4 minority abort marker must stay valid on lookup");
+
+        let listed = store
+            .list_multipart_uploads(&bucket, "", None, None, None, 10)
+            .await
+            .expect("list uploads with minority marker");
+        assert!(listed.uploads.iter().any(|u| u.upload_id == upload1.upload_id));
+
+        // Take disk 0 offline, check lookup still agrees, then bring disk 0 back online.
+        {
+            let mut guard = set.disks.write().await;
+            guard[0] = None;
+        }
+        set.check_multipart_upload_path_exists(
+            &bucket,
+            "minority-marker-obj",
+            &upload1.upload_id,
+            &upload1_path,
+            MultipartMetadataQuorum::Read,
+            true,
+        )
+        .await
+        .expect("upload lookup must remain consistent when minority marker disk goes offline");
+        {
+            let mut guard = set.disks.write().await;
+            guard[0] = all_disks[0].clone();
+        }
+        set.check_multipart_upload_path_exists(
+            &bucket,
+            "minority-marker-obj",
+            &upload1.upload_id,
+            &upload1_path,
+            MultipartMetadataQuorum::Read,
+            true,
+        )
+        .await
+        .expect("upload lookup must remain consistent after minority marker disk recovers");
+
+        let completed1 = store
+            .clone()
+            .complete_multipart_upload(
+                &bucket,
+                "minority-marker-obj",
+                &upload1.upload_id,
+                vec![CompletePart {
+                    part_num: part1.part_num,
+                    etag: part1.etag,
+                    ..Default::default()
+                }],
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("upload with below-quorum minority marker must still complete cleanly");
+        assert_eq!(completed1.size, 1024);
+
+        // Now stage upload 2 and commit a quorum abort marker on 3 of 4 disks (write_quorum = 3).
+        let upload2 = store
+            .new_multipart_upload(&bucket, "quorum-aborted-obj", &ObjectOptions::default())
+            .await
+            .expect("create upload 2");
+        let mut part2_reader = PutObjReader::from_vec(vec![0x52; 1024]);
+        let part2 = store
+            .put_object_part(
+                &bucket,
+                "quorum-aborted-obj",
+                &upload2.upload_id,
+                1,
+                &mut part2_reader,
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("stage part 2");
+        let upload2_path = SetDisks::get_upload_id_dir(&bucket, "quorum-aborted-obj", &upload2.upload_id);
+        let three_online = vec![all_disks[0].clone(), all_disks[1].clone(), all_disks[2].clone(), None];
+        SetDisks::write_aborted_marker_and_sweep_parts(&three_online, &upload2_path, 3)
+            .await
+            .expect("quorum abort marker write on 3/4 disks must succeed");
+
+        // Even with all 4 disks online (disk 3 never received the marker), committed
+        // quorum evidence invalidates lookup, listing, and completion.
+        assert!(SetDisks::has_multipart_aborted_marker(&all_disks, &upload2_path, 3).await);
+        let lookup_err = set
+            .check_multipart_upload_path_exists(
+                &bucket,
+                "quorum-aborted-obj",
+                &upload2.upload_id,
+                &upload2_path,
+                MultipartMetadataQuorum::Read,
+                true,
+            )
+            .await
+            .expect_err("quorum abort marker must invalidate lookup");
+        assert!(matches!(lookup_err, StorageError::InvalidUploadID(..)), "{lookup_err:?}");
+
+        let listed_after = store
+            .list_multipart_uploads(&bucket, "", None, None, None, 10)
+            .await
+            .expect("list uploads after quorum abort");
+        assert!(!listed_after.uploads.iter().any(|u| u.upload_id == upload2.upload_id));
+
+        let complete_err = store
+            .clone()
+            .complete_multipart_upload(
+                &bucket,
+                "quorum-aborted-obj",
+                &upload2.upload_id,
+                vec![CompletePart {
+                    part_num: part2.part_num,
+                    etag: part2.etag,
+                    ..Default::default()
+                }],
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect_err("quorum abort marker must reject completion");
+        assert!(matches!(complete_err, StorageError::InvalidUploadID(..)), "{complete_err:?}");
+    }
+
+    #[tokio::test]
+    async fn multipart_aborted_marker_quorum_probe_returns_early_without_waiting_on_slow_disk() {
+        // 4-disk set (write_quorum = 3): healthy upload returns false after 2 fast clean
+        // replies even when 1 disk stalls for 60s.
+        let started = Instant::now();
+        let healthy_4 = tokio::time::timeout(
+            Duration::from_millis(500),
+            probe_multipart_aborted_marker_quorum(4, 3, |idx| async move {
+                if idx == 3 {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                false
+            }),
+        )
+        .await
+        .expect("healthy 4-disk probe must not wait on stalled disk");
+        assert!(!healthy_4);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // 4-disk set with 1 minority marker + 2 fast clean disks + 1 stalled disk:
+        // returns false immediately without waiting on the stalled disk.
+        let minority_4 = tokio::time::timeout(
+            Duration::from_millis(500),
+            probe_multipart_aborted_marker_quorum(4, 3, |idx| async move {
+                if idx == 3 {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                idx == 0
+            }),
+        )
+        .await
+        .expect("minority-marker 4-disk probe must not wait on stalled disk");
+        assert!(!minority_4);
+
+        // 4-disk set with 3 quorum markers + 1 stalled disk: returns true immediately.
+        let aborted_4 = tokio::time::timeout(
+            Duration::from_millis(500),
+            probe_multipart_aborted_marker_quorum(4, 3, |idx| async move {
+                if idx == 3 {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                true
+            }),
+        )
+        .await
+        .expect("quorum-aborted 4-disk probe must return early without waiting on stalled disk");
+        assert!(aborted_4);
+
+        // 16-disk EC(12+4) set (write_quorum = 12): healthy upload returns false as soon
+        // as 5 fast disks confirm absence, even with an entire 4-drive peer stalled.
+        let healthy_16 = tokio::time::timeout(
+            Duration::from_millis(500),
+            probe_multipart_aborted_marker_quorum(16, 12, |idx| async move {
+                if idx >= 12 {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                false
+            }),
+        )
+        .await
+        .expect("healthy 16-disk probe must not wait on 4 stalled peer drives");
+        assert!(!healthy_16);
     }
 }
 

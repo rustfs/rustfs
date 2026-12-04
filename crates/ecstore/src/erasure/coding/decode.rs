@@ -2259,10 +2259,11 @@ where
             {
                 let shard_len = state.shards_mut().iter().flatten().next().map_or(0, |shard| shard.len());
                 if shard_len > 0 {
-                    match self
-                        .erasure
-                        .verify_and_localize_corrupt_shard_buffers(state.shards_mut(), shard_len)
-                    {
+                    match self.erasure.verify_and_localize_corrupt_shard_buffers_with_budget(
+                        state.shards_mut(),
+                        shard_len,
+                        super::erasure::MAX_LOCALIZE_CANDIDATES_FOREGROUND,
+                    ) {
                         Ok(bad_indices) => {
                             if !bad_indices.is_empty() {
                                 let (_, errors) = state.parts_mut();
@@ -3014,7 +3015,11 @@ impl Erasure {
         };
         let decode_result = if proof.is_none() && self.parity_shards > 0 && available_shards > self.data_shards {
             let stripe_shard_len = shards.iter().flatten().next().map_or(0, |shard| shard.len());
-            match self.verify_and_localize_corrupt_shard_buffers(shards, stripe_shard_len) {
+            match self.verify_and_localize_corrupt_shard_buffers_with_budget(
+                shards,
+                stripe_shard_len,
+                super::erasure::MAX_LOCALIZE_CANDIDATES_FOREGROUND,
+            ) {
                 Ok(bad_indices) => {
                     if !bad_indices.is_empty() {
                         repair.observe(&[Some(Error::FileCorrupt)]);

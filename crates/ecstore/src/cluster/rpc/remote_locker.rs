@@ -160,12 +160,12 @@ const LOCK_RPC_REQUEST_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// starting speculative `late_failure` cleanup on a fresh channel.
 const DETACH_LATE_FAILURE_GRACE: Duration = Duration::from_secs(1);
 /// Retry schedule for late lock release after an abandoned acquisition RPC.
-/// Cap each step at 1s (matching `DEFERRED_UNLOCK_BACKOFF`) across a ~57.85s
-/// window so a peer recovering from a pause, partition, or 35-45s restart
-/// clears late grants and installs server-side cancelled-ID tombstones promptly
-/// instead of sleeping 4s/8s/16s or giving up early with `late_cleanup_unconfirmed`.
-const LATE_RELEASE_RETRY_DELAYS: [Duration; 60] = {
-    let mut delays = [Duration::from_secs(1); 60];
+/// Cap each step at 1s (matching `DEFERRED_UNLOCK_BACKOFF`) across a ~157.85s
+/// window so a peer recovering from a pause, multi-minute partition, or 35-45s
+/// restart clears late grants and installs server-side cancelled-ID tombstones
+/// across the full 150s inbound lock signed-age window without giving up early.
+const LATE_RELEASE_RETRY_DELAYS: [Duration; 160] = {
+    let mut delays = [Duration::from_secs(1); 160];
     delays[0] = Duration::from_millis(100);
     delays[1] = Duration::from_millis(250);
     delays[2] = Duration::from_millis(500);
@@ -4316,8 +4316,8 @@ mod tests {
         );
         let total_window: Duration = LATE_RELEASE_RETRY_DELAYS.iter().copied().sum();
         assert!(
-            total_window >= Duration::from_secs(55),
-            "late release retry schedule must cover the 30s lock TTL and multi-ten-second peer restarts, got {total_window:?}"
+            total_window >= Duration::from_secs(150),
+            "late release retry schedule must cover the 150s inbound lock signed-age window, got {total_window:?}"
         );
     }
 

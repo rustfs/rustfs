@@ -123,10 +123,6 @@ fn tagging_directive_is_access(headers: &http::HeaderMap) -> bool {
         .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"ACCESS"))
 }
 
-pub(super) async fn head_metadata_action_allowed(req: &RequestEnvelope, action: S3Action) -> S3Result<bool> {
-    object_metadata_action_allowed(req, action).await
-}
-
 async fn maybe_insert_head_tag_count_header(
     req: &RequestEnvelope,
     headers: &mut HeaderMap,

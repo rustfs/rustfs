@@ -59,6 +59,7 @@ const MRF_LIFECYCLE_CONTROL_CAPACITY: usize = 128;
 const MRF_JOURNAL_DISK_CONCURRENCY: usize = 4;
 const MRF_JOURNAL_POST_QUORUM_GRACE: Duration = Duration::from_millis(250);
 const MRF_JOURNAL_STRAGGLER_COOLDOWN: Duration = Duration::from_secs(5);
+pub(super) const MRF_JOURNAL_RECOVERY_DISK_TIMEOUT: Duration = Duration::from_secs(5);
 const MRF_HELD_ABSENCE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const MRF_HELD_ABSENCE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MRF_BUCKET_RETIREMENT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1129,15 +1130,69 @@ where
     completed.into_iter().map(|(_, output)| output).collect()
 }
 
+/// Execute local MRF recovery/inspection operations across every distinct disk
+/// without straggler-cooldown skipping or post-quorum early-drop.
+///
+/// Single-replica checkpoints (both newly published and legacy) can live on
+/// any individual disk, so recovery readers must give every disk the full
+/// `MRF_JOURNAL_RECOVERY_DISK_TIMEOUT` per-disk I/O budget rather than cutting
+/// off slower replicas after a majority responds. Truly hung disks remain
+/// bounded by the per-disk timeout and return `Err(Elapsed)`.
+pub(super) async fn journal_disk_io_all_bounded<T, F, Fut>(
+    disks: &[DiskStore],
+    make_op: F,
+) -> Vec<(DiskStore, Result<T, tokio::time::error::Elapsed>)>
+where
+    F: Fn(DiskStore) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    journal_disk_io_all_bounded_with_timeout(disks, MRF_JOURNAL_RECOVERY_DISK_TIMEOUT, make_op).await
+}
+
+async fn journal_disk_io_all_bounded_with_timeout<T, F, Fut>(
+    disks: &[DiskStore],
+    per_disk_timeout: Duration,
+    make_op: F,
+) -> Vec<(DiskStore, Result<T, tokio::time::error::Elapsed>)>
+where
+    F: Fn(DiskStore) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    if disks.is_empty() {
+        return Vec::new();
+    }
+    let mut remaining = disks.iter().cloned().enumerate();
+    let mut pending = FuturesUnordered::new();
+    let mut completed = Vec::with_capacity(disks.len());
+
+    loop {
+        while pending.len() < MRF_JOURNAL_DISK_CONCURRENCY {
+            let Some((idx, disk)) = remaining.next() else {
+                break;
+            };
+            let fut = make_op(disk.clone());
+            pending.push(async move {
+                let outcome = tokio::time::timeout(per_disk_timeout, fut).await;
+                (idx, disk, outcome)
+            });
+        }
+        let Some(item) = pending.next().await else {
+            break;
+        };
+        completed.push(item);
+    }
+
+    completed.sort_by_key(|(idx, _, _)| *idx);
+    completed.into_iter().map(|(_, disk, outcome)| (disk, outcome)).collect()
+}
+
 async fn read_journal(path: &str) -> Option<Vec<u8>> {
     let disks = journal_disks().await;
-    let results = journal_disk_io_bounded(
-        &disks,
-        |disk| async move { disk.read_all(super::RUSTFS_META_BUCKET, path).await },
-        |res| matches!(res, Ok(_) | Err(super::DiskError::FileNotFound | super::DiskError::VolumeNotFound)),
-    )
-    .await;
-    results.into_iter().find_map(|res| res.ok().map(|bytes| bytes.to_vec()))
+    let results =
+        journal_disk_io_all_bounded(&disks, |disk| async move { disk.read_all(super::RUSTFS_META_BUCKET, path).await }).await;
+    results
+        .into_iter()
+        .find_map(|(_, res)| res.ok().and_then(Result::ok).map(|bytes| bytes.to_vec()))
 }
 
 async fn read_mrf_lifecycle_checkpoint(
@@ -1208,7 +1263,7 @@ async fn delete_journal(path: &str) -> bool {
         |res| matches!(res, Ok(()) | Err(super::DiskError::FileNotFound | super::DiskError::VolumeNotFound)),
     )
     .await;
-    let mut all_deleted = !results.is_empty();
+    let mut all_deleted = results.len() == disks.len();
     for result in results {
         if let Err(err) = result {
             // Delete is idempotent: a compatibility mirror that was never
@@ -3381,6 +3436,69 @@ mod tests {
         .await;
         assert_eq!(recovered.len(), 4, "recovered disk should rejoin once cooldown expires");
         assert_eq!(slow_attempts.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn journal_disk_io_all_bounded_ignores_cooldown_waits_past_grace_and_bounds_hung_disk() {
+        let root = tempfile::TempDir::new().expect("create temp root");
+        let disks = test_local_mrf_disks(&root, 4).await;
+        let slow_path = crate::heal::storage_api::owner::EcstoreDiskAPI::path(disks[3].as_ref());
+
+        // Put disk 3 into write-path straggler cooldown first.
+        let cooled = journal_disk_io_bounded(
+            &disks,
+            |disk| {
+                let slow_path = slow_path.clone();
+                async move {
+                    if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    Ok::<usize, &'static str>(1)
+                }
+            },
+            Result::is_ok,
+        )
+        .await;
+        assert_eq!(cooled.len(), 3);
+
+        // Recovery scans must not skip cooled-down disks or cut off slow disks after post-quorum grace.
+        let slow_delay = MRF_JOURNAL_POST_QUORUM_GRACE + Duration::from_millis(50);
+        let all = journal_disk_io_all_bounded(&disks, |disk| {
+            let slow_path = slow_path.clone();
+            async move {
+                if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                    tokio::time::sleep(slow_delay).await;
+                    return 99usize;
+                }
+                1usize
+            }
+        })
+        .await;
+        assert_eq!(all.len(), 4);
+        assert!(matches!(all[3].1, Ok(99)), "slow cooled-down 4th disk must complete past grace");
+
+        // Truly hung disks remain bounded by MRF_JOURNAL_RECOVERY_DISK_TIMEOUT.
+        let started = tokio::time::Instant::now();
+        let bounded = journal_disk_io_all_bounded(&disks, |disk| {
+            let slow_path = slow_path.clone();
+            async move {
+                if crate::heal::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()) == slow_path {
+                    std::future::pending::<usize>().await
+                } else {
+                    1usize
+                }
+            }
+        })
+        .await;
+        assert_eq!(bounded.len(), 4);
+        assert!(bounded[..3].iter().all(|(_, res)| matches!(res, Ok(1))));
+        assert!(bounded[3].1.is_err(), "truly hung disk must time out instead of hanging recovery");
+        assert!(
+            started.elapsed() >= MRF_JOURNAL_RECOVERY_DISK_TIMEOUT
+                && started.elapsed() < MRF_JOURNAL_RECOVERY_DISK_TIMEOUT + Duration::from_secs(1),
+            "hung disk timeout should stay bounded near MRF_JOURNAL_RECOVERY_DISK_TIMEOUT (elapsed {:?})",
+            started.elapsed()
+        );
     }
 
     const W13_EVIDENCE_DIR_ENV: &str = "RUSTFS_SCANNER_HEAL_W13_EVIDENCE_DIR";
