@@ -12,7 +12,6 @@ use crate::runtime::instance::InstanceContext;
 use crate::store::{ECStore, await_bucket_namespace_operation};
 use futures::future::BoxFuture;
 use rustfs_lifecycle::{HourlyLifecycleConfiguration, HourlyLifecycleUpdate};
-use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
@@ -64,11 +63,9 @@ fn decode_config(data: &[u8]) -> Result<HourlyLifecycleConfiguration> {
 
 /// Returns the cached hourly policy for background and object callers.
 /// Missing sidecars return the empty policy. Unreadable policies return an error.
-pub fn get_hourly_lifecycle_config(bucket: &str) -> impl Future<Output = Result<Arc<HourlyLifecycleConfiguration>>> + Send + '_ {
-    async move {
-        let metadata = get_bucket_metadata_sys()?.read().await.clone();
-        metadata.get_hourly_lifecycle_config(bucket).await
-    }
+pub async fn get_hourly_lifecycle_config(bucket: &str) -> Result<Arc<HourlyLifecycleConfiguration>> {
+    let metadata = get_bucket_metadata_sys()?.read().await.clone();
+    metadata.get_hourly_lifecycle_config(bucket).await
 }
 
 /// Reads the authoritative hourly sidecar when starting a bucket scan.
