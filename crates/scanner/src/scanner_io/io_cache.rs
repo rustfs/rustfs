@@ -19,12 +19,7 @@ use rustfs_scanner_metrics::scan_observation::{ScannerBucketReuseKind, ScannerSc
 mod walker_slots;
 use walker_slots::AvailableWalkers;
 
-pub(super) async fn pace_scanner_cache_save_for_foreground<F, T>(ctx: &CancellationToken, save_fut: F) -> T
-where
-    F: std::future::Future<Output = T>,
-{
-    crate::workload_admission::pace_scanner_cache_save_for_foreground(ctx, save_fut).await
-}
+pub(super) use crate::workload_admission::pace_scanner_cache_save_for_foreground;
 
 pub(super) async fn collect_completed_bucket_results(
     ctx: CancellationToken,

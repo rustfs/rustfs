@@ -3646,7 +3646,7 @@ where
             cycle_info.next,
             &cycle_ctx,
             &cycle_budget,
-            run_data_scanner_cycle_with_budget(
+            Box::pin(run_data_scanner_cycle_with_budget(
                 &cycle_ctx,
                 &storeapi,
                 &mut cycle_info,
@@ -3658,7 +3658,7 @@ where
                     service_cohort: Some(service_cohort.clone()),
                     scope_retry: None,
                 },
-            ),
+            )),
             guard.lock_lost_notified(),
         )
         .await
@@ -4076,7 +4076,7 @@ where
             cycle_info.next,
             &cycle_ctx,
             &cycle_budget,
-            run_data_scanner_cycle_with_budget(
+            Box::pin(run_data_scanner_cycle_with_budget(
                 &cycle_ctx,
                 &storeapi,
                 &mut cycle_info,
@@ -4097,7 +4097,7 @@ where
                     service_cohort: Some(service_cohort.clone()),
                     scope_retry: Some(scope_retry_slot.clone()),
                 },
-            ),
+            )),
             guard.lock_lost_notified(),
         )
         .await

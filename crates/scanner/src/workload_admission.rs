@@ -305,33 +305,40 @@ pub(crate) fn has_recent_foreground_activity(window: Duration) -> bool {
     has_recent_foreground_activity_at(monotonic_foreground_activity_ms(), last_ms, window)
 }
 
-pub(crate) async fn pace_scanner_cache_save_for_foreground<F, T>(ctx: &CancellationToken, save_fut: F) -> T
+pub(crate) fn pace_scanner_cache_save_for_foreground<F, T>(
+    ctx: &CancellationToken,
+    save_fut: F,
+) -> impl std::future::Future<Output = T>
 where
     F: std::future::Future<Output = T>,
 {
-    if crate::resolve_scanner_object_store_handle().is_none() || !has_recent_foreground_activity(FOREGROUND_ACTIVITY_WINDOW) {
-        return save_fut.await;
-    }
+    // Keep a single copy of the disk write future across pacing and cancellation branches.
+    let save_fut = Box::pin(save_fut);
+    async move {
+        if crate::resolve_scanner_object_store_handle().is_none() || !has_recent_foreground_activity(FOREGROUND_ACTIVITY_WINDOW) {
+            return save_fut.await;
+        }
 
-    let mut guard = tokio::select! {
-        biased;
-        _ = ctx.cancelled() => return save_fut.await,
-        guard = FOREGROUND_CACHE_SAVE_PACER.lock() => guard,
-    };
-    if let Some(last_saved_at) = *guard {
-        let elapsed = last_saved_at.elapsed();
-        if elapsed < MIN_FOREGROUND_CACHE_SAVE_GAP {
-            let wait = MIN_FOREGROUND_CACHE_SAVE_GAP - elapsed;
-            tokio::select! {
-                biased;
-                _ = ctx.cancelled() => {}
-                _ = tokio::time::sleep(wait) => {}
+        let mut guard = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => return save_fut.await,
+            guard = FOREGROUND_CACHE_SAVE_PACER.lock() => guard,
+        };
+        if let Some(last_saved_at) = *guard {
+            let elapsed = last_saved_at.elapsed();
+            if elapsed < MIN_FOREGROUND_CACHE_SAVE_GAP {
+                let wait = MIN_FOREGROUND_CACHE_SAVE_GAP - elapsed;
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancelled() => {}
+                    _ = tokio::time::sleep(wait) => {}
+                }
             }
         }
+        let out = save_fut.await;
+        *guard = Some(tokio::time::Instant::now());
+        out
     }
-    let out = save_fut.await;
-    *guard = Some(tokio::time::Instant::now());
-    out
 }
 
 pub(crate) fn foreground_workload_activity() -> u64 {
