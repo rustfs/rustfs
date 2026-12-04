@@ -1030,6 +1030,27 @@ pub(in crate::set_disk) fn classify_multipart_listing_candidate(
     MultipartListingCandidateDisposition::ReadQuorumCandidate
 }
 
+/// A certified Abort residual is retired for `DeleteBucket` only under the shared write-quorum
+/// predicate: its own valid geometry must span the `cohort_disks` cohort and the per-slot
+/// metadata replies must satisfy `SourceGeometry::is_quorum_retired(surviving, verified_missing)`.
+/// High-parity layouts (`parity_blocks > data_blocks`, e.g. `2+4`) therefore keep a residual
+/// with `>= data_blocks` surviving roots even when `verified_missing >= write_quorum`.
+pub(in crate::set_disk) fn certified_residual_quorum_retired(
+    erasure: &rustfs_filemeta::ErasureInfo,
+    cohort_disks: usize,
+    errors: &[Option<DiskError>],
+) -> bool {
+    let surviving_snapshots = errors.iter().filter(|err| err.is_none()).count();
+    let verified_missing = errors
+        .iter()
+        .filter(|err| matches!(err, Some(DiskError::FileNotFound)))
+        .count();
+    let geometry = SourceGeometry::from_erasure(erasure);
+    geometry.validate().is_ok()
+        && geometry.disks() == cohort_disks
+        && geometry.is_quorum_retired(surviving_snapshots, verified_missing)
+}
+
 /// Determine whether a sub-read-quorum candidate directory observed during
 /// `ensure_no_multipart_uploads` (`DeleteBucket`) is provably quorum-retired across all `N`
 /// online cohort disks (or certified-aborted in another bucket).
@@ -1052,16 +1073,7 @@ pub(in crate::set_disk) async fn is_bucket_absence_candidate_retired(
     let (original, is_quorum_deleted) = if let Some(original) = observed.quorum_retired_original {
         (original, true)
     } else if let Some(original) = observed.certified_original {
-        let surviving_snapshots = observed.errors.iter().filter(|err| err.is_none()).count();
-        let verified_missing = observed
-            .errors
-            .iter()
-            .filter(|err| matches!(err, Some(DiskError::FileNotFound)))
-            .count();
-        let geometry = SourceGeometry::from_erasure(&original.erasure);
-        let retired = geometry.validate().is_ok()
-            && geometry.disks() == disks.len()
-            && geometry.is_quorum_retired(surviving_snapshots, verified_missing);
+        let retired = certified_residual_quorum_retired(&original.erasure, disks.len(), &observed.errors);
         (original, retired)
     } else {
         return Ok(false);
@@ -1476,7 +1488,7 @@ pub(in crate::set_disk) async fn prepare_source_cleanup(
             };
             if inspection.root_missing && inspection.snapshot.is_none() {
                 return Ok(None);
-            };
+            }
             if !certificate.has_prepared_participant(slot, inspection.disk_id) {
                 return Ok(None);
             }

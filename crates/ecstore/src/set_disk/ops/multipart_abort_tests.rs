@@ -2216,6 +2216,342 @@ mod native_abort_closure_tests {
         }
     }
 
+    fn metadata_replies(
+        head: &FileInfo,
+        heads: usize,
+        missing: usize,
+        offline: usize,
+        corrupt: usize,
+    ) -> (Vec<FileInfo>, Vec<Option<DiskError>>) {
+        let mut metadata = Vec::with_capacity(heads + missing + offline + corrupt);
+        let mut errors = Vec::with_capacity(metadata.capacity());
+        for _ in 0..heads {
+            metadata.push(head.clone());
+            errors.push(None);
+        }
+        for (count, error) in [
+            (missing, DiskError::FileNotFound),
+            (offline, DiskError::DiskNotFound),
+            (corrupt, DiskError::FileCorrupt),
+        ] {
+            for _ in 0..count {
+                metadata.push(FileInfo::default());
+                errors.push(Some(error.clone()));
+            }
+        }
+        (metadata, errors)
+    }
+
+    #[tokio::test]
+    async fn bucket_absence_certified_residual_requires_shared_write_quorum_retirement_on_high_parity_layouts() {
+        use crate::set_disk::core::multipart_source::certified_residual_quorum_retired;
+
+        let template = FileInfo::default();
+        // The pre-fix certified fallback only required `verified_missing >= write_quorum`.
+        let missing_only = |data: usize, parity: usize, errors: &[Option<DiskError>]| {
+            let write_quorum = data + usize::from(data == parity);
+            errors.iter().filter(|err| matches!(err, Some(DiskError::FileNotFound))).count() >= write_quorum
+        };
+
+        // (a) High-parity `2+4` (`write_quorum = 2`): `>= data_blocks` surviving roots are never retired,
+        // even though their verified-missing count alone reaches write quorum.
+        let high_parity = FileInfo::new("bucket/high-parity", 2, 4).erasure;
+        for (surviving, missing, offline, retired, missing_only_retired) in [
+            (4, 2, 0, false, true),
+            (2, 4, 0, false, true),
+            (2, 2, 2, false, true),
+            (3, 3, 0, false, true),
+            (1, 5, 0, true, true),
+            (1, 2, 3, true, true),
+            (1, 1, 4, false, false),
+        ] {
+            let (_, errors) = metadata_replies(&template, surviving, missing, offline, 0);
+            assert_eq!(
+                certified_residual_quorum_retired(&high_parity, 6, &errors),
+                retired,
+                "2+4 certified residual with {surviving} surviving, {missing} missing, {offline} offline"
+            );
+            assert_eq!(missing_only(2, 4, &errors), missing_only_retired);
+        }
+
+        // (b) Every layout RustFS can write (`parity_blocks <= data_blocks`) keeps the exact previous
+        // decision for every reply combination, so the shared predicate is not a behavior change there.
+        for (data, parity) in [(2usize, 1usize), (2, 2), (3, 2), (3, 3), (4, 2), (6, 2), (8, 4), (12, 4), (8, 8)] {
+            let n = data + parity;
+            let erasure = FileInfo::new("bucket/supported-layout", data, parity).erasure;
+            for surviving in 1..=n {
+                for missing in 0..=(n - surviving) {
+                    let (_, errors) = metadata_replies(&template, surviving, missing, n - surviving - missing, 0);
+                    assert_eq!(
+                        certified_residual_quorum_retired(&erasure, n, &errors),
+                        missing_only(data, parity, &errors),
+                        "{data}+{parity} with {surviving} surviving and {missing} missing must keep its previous decision"
+                    );
+                }
+            }
+        }
+
+        // (c) The residual's own geometry must be valid and span the cohort.
+        let (_, one_surviving_five_missing) = metadata_replies(&template, 1, 5, 0, 0);
+        let mismatched = FileInfo::new("bucket/mismatched", 2, 2).erasure;
+        assert!(!certified_residual_quorum_retired(&mismatched, 6, &one_surviving_five_missing));
+        let mut duplicated = FileInfo::new("bucket/duplicated", 2, 4).erasure;
+        duplicated.distribution[1] = duplicated.distribution[0];
+        assert!(!certified_residual_quorum_retired(&duplicated, 6, &one_surviving_five_missing));
+
+        // (d) Production `DeleteBucket` wiring on a writable `2+2` cohort: a 1/4 certified residual is
+        // retired, while a 2/4 certified residual fails closed until cold cleanup reclaims it.
+        for survivors in [1usize, 2] {
+            let (dirs, disks, set) = hermetic_set_disks(4).await;
+            let bucket = format!("certified-residual-bucket-{survivors}");
+            let object = "object";
+            make_bucket_on_all(&disks, &bucket).await;
+            let (upload, _) = stage_upload_with_create_opts(&set, &bucket, object, &[0x2d; 4096], &ObjectOptions::default()).await;
+            let path = SetDisks::get_upload_id_dir(&bucket, object, &upload);
+            let physical = disks.iter().cloned().map(Some).collect::<Vec<_>>();
+            let SourceCleanupAuthority::Native { certificate, snapshots } = prepare_source_cleanup(
+                &physical,
+                set.cohort_disk_ids().expect("cohort disk IDs"),
+                &bucket,
+                object,
+                &path,
+                true,
+                &set.multipart_proof_verification_context(),
+            )
+            .await
+            .expect("close every original and persist the certificate") else {
+                panic!("native upload must retain a native certificate")
+            };
+            for slot in 0..(4 - survivors) {
+                let response = operation(
+                    &disks[slot],
+                    &path,
+                    MultipartSourceOperation::DeleteAborted {
+                        expected: snapshots[slot].clone().expect("actual certified source"),
+                        certificate: certificate.as_v1().expect("healthy all-N closure uses v1 certificate").clone(),
+                    },
+                )
+                .await;
+                assert!(matches!(response, MultipartSourceResponse::AbortDeleted(_)));
+            }
+            let check = set.ensure_no_multipart_uploads(&bucket).await;
+            if survivors == 1 {
+                check.expect("1 surviving < data_blocks and 3 verified missing >= write_quorum retire the residual");
+            } else {
+                check.expect_err("2 surviving == data_blocks certified roots must not be treated as retired");
+            }
+            set.lock_stale_multipart_cleanup(&path)
+                .await
+                .expect("complete certificate authorizes the background retry")
+                .delete(&set)
+                .await
+                .expect("background retry removes certified survivors");
+            for dir in &dirs {
+                assert!(!dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
+            }
+            set.ensure_no_multipart_uploads(&bucket)
+                .await
+                .expect("DeleteBucket succeeds once certified survivors are reclaimed");
+        }
+    }
+
+    #[tokio::test]
+    async fn listing_candidate_visibility_stays_on_read_quorum_and_only_narrows_omission_to_write_quorum_retired_natives() {
+        use crate::disk::multipart_source::multipart_metadata_read_quorum;
+        use crate::set_disk::core::multipart_source::{
+            MultipartListingCandidateDisposition as Disposition, classify_multipart_listing_candidate,
+        };
+
+        let (_dirs16, disks16, set16) = hermetic_set_disks_for_pool_with_default_parity_isolated(16, 0, 4).await;
+        let bucket = "listing-classify-12-4";
+        let object = "object";
+        make_bucket_on_all(&disks16, bucket).await;
+        let upload = set16
+            .new_multipart_upload(bucket, object, &ObjectOptions::default())
+            .await
+            .expect("12+4 CreateMultipartUpload")
+            .upload_id;
+        let path = SetDisks::get_upload_id_dir(bucket, object, &upload);
+        let native = disks16[0]
+            .read_version("", RUSTFS_META_MULTIPART_BUCKET, &path, "", &ReadOptions::default())
+            .await
+            .expect("actual native 12+4 upload head");
+        assert!(recognized_native_source_controls(&native).expect("native source controls decode"));
+        assert_eq!((native.erasure.data_blocks, native.erasure.parity_blocks), (12, 4));
+        let legacy = FileInfo::new(&path, 12, 4);
+        assert!(!recognized_native_source_controls(&legacy).expect("unmarked head decodes"));
+        let is_corrupt = |err: &DiskError| matches!(err, DiskError::FileCorrupt);
+        let classify = |n: usize, parity: usize, metadata: &[FileInfo], errors: &[Option<DiskError>]| {
+            classify_multipart_listing_candidate(n, parity, metadata, errors, is_corrupt)
+        };
+
+        // (a) Explicit `12+4` boundaries (`read_quorum = 8`, `write_quorum = 12`).
+        assert_eq!(multipart_metadata_read_quorum(16, 4), 8);
+        for (heads, missing, offline, corrupt, expected) in [
+            (8, 8, 0, 0, Disposition::ReadQuorumCandidate),
+            (4, 12, 0, 0, Disposition::QuorumRetiredNative),
+            (7, 9, 0, 0, Disposition::AbsentOrPostCompletion),
+            (5, 9, 2, 0, Disposition::AbsentOrPostCompletion),
+            (4, 11, 1, 0, Disposition::AbsentOrPostCompletion),
+            (7, 7, 2, 0, Disposition::ReadQuorumCandidate),
+            (7, 5, 0, 4, Disposition::CorruptBelowQuorum),
+        ] {
+            let (metadata, errors) = metadata_replies(&native, heads, missing, offline, corrupt);
+            assert_eq!(
+                classify(16, 4, &metadata, &errors),
+                expected,
+                "12+4 listing with {heads} heads, {missing} missing, {offline} offline, {corrupt} corrupt"
+            );
+        }
+        // Unmarked legacy heads and heads that disagree on geometry keep the read-quorum omission
+        // without being reported as write-quorum retired native sources.
+        let (metadata, errors) = metadata_replies(&legacy, 4, 12, 0, 0);
+        assert_eq!(classify(16, 4, &metadata, &errors), Disposition::AbsentOrPostCompletion);
+        let (mut metadata, errors) = metadata_replies(&native, 4, 12, 0, 0);
+        metadata[3].erasure.distribution.reverse();
+        assert_eq!(classify(16, 4, &metadata, &errors), Disposition::AbsentOrPostCompletion);
+
+        // (b) Exhaustive zero-regression property across every writable geometry: the classifier keeps
+        // the read-quorum visibility decision, and `QuorumRetiredNative` only relabels an omission when
+        // the shared write-quorum retirement predicate holds. It never turns a listing into an error.
+        for n in 1usize..=16 {
+            for parity in 0..=(n / 2) {
+                let data = n - parity;
+                let geometry = SourceGeometry {
+                    data_blocks: data,
+                    parity_blocks: parity,
+                    block_size: native.erasure.block_size,
+                    distribution: (1..=n).collect(),
+                };
+                let mut head = native.clone();
+                head.erasure.data_blocks = data;
+                head.erasure.parity_blocks = parity;
+                head.erasure.distribution = geometry.distribution.clone();
+                let read_quorum = multipart_metadata_read_quorum(n, parity);
+                for heads in 1..=n {
+                    for missing in 0..=(n - heads) {
+                        let (metadata, errors) = metadata_replies(&head, heads, missing, n - heads - missing, 0);
+                        let previous = if heads >= read_quorum || missing < read_quorum {
+                            Disposition::ReadQuorumCandidate
+                        } else {
+                            Disposition::AbsentOrPostCompletion
+                        };
+                        let expected = if heads < read_quorum && geometry.is_quorum_retired(heads, missing) {
+                            assert_eq!(previous, Disposition::AbsentOrPostCompletion);
+                            Disposition::QuorumRetiredNative
+                        } else {
+                            previous
+                        };
+                        assert_eq!(
+                            classify(n, parity, &metadata, &errors),
+                            expected,
+                            "{data}+{parity} listing with {heads} heads and {missing} missing"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_abort_round_closes_at_write_quorum_after_mid_abort_peer_drop_only_with_v2_capable_quorum() {
+        for v1_only_slots in [Vec::new(), vec![0usize, 1]] {
+            let (dirs, disks, set) = hermetic_set_disks(4).await;
+            let bucket = format!("mid-abort-peer-drop-{}", v1_only_slots.len());
+            let object = "object";
+            make_bucket_on_all(&disks, &bucket).await;
+            let opts = ObjectOptions::default();
+            let (upload, parts) = stage_upload_with_create_opts(&set, &bucket, object, &[0x4d; 4096], &opts).await;
+            let path = SetDisks::get_upload_id_dir(&bucket, object, &upload);
+            for &slot in &v1_only_slots {
+                set_force_v1_only(&disks[slot], true);
+            }
+
+            // Phase 1 closed all four originals under one v1 `N`-proof certificate and slot 0 already
+            // persisted it; slot 3 then drops before the coordinator commits the remaining slots.
+            let certificate = prepare_certificate(&disks, &set, &path).await;
+            assert_eq!(certificate.proofs.len(), 4);
+            let committed = operation(
+                &disks[0],
+                &path,
+                MultipartSourceOperation::CommitAbort {
+                    expected: certificate.proofs[0].snapshot.clone(),
+                    certificate,
+                },
+            )
+            .await;
+            assert!(matches!(committed, MultipartSourceResponse::AbortCommitted(_)));
+            let offline3 = set.disks.write().await[3].take().expect("take slot 3 offline mid-abort");
+
+            let aborted = set.abort_multipart_upload(&bucket, object, &upload, &opts).await;
+            if v1_only_slots.is_empty() {
+                aborted.expect("3/4 v2-capable committed participants close the v1 round at write quorum");
+                for dir in dirs.iter().take(3) {
+                    assert!(!dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
+                }
+                assert!(
+                    dirs[3].path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists(),
+                    "the offline uncommitted participant keeps its Aborting root until it rejoins"
+                );
+            } else {
+                let err = aborted.expect_err("fewer than write_quorum v2-capable participants must keep the all-N v1 barrier");
+                assert!(
+                    matches!(err, StorageError::ErasureWriteQuorum | StorageError::InsufficientWriteQuorum(..)),
+                    "mixed sub-v2-quorum mid-abort drop must return a retryable quorum error, got {err:?}"
+                );
+                for dir in &dirs {
+                    assert!(
+                        dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists(),
+                        "no slot may be deleted while the v1 barrier is incomplete"
+                    );
+                }
+            }
+
+            set.disks.write().await[3] = Some(offline3);
+            if v1_only_slots.is_empty() {
+                let listed = set
+                    .list_multipart_uploads_for_incarnation(&bucket, "", None, None, None, 100, None)
+                    .await
+                    .expect("ListMultipartUploads after the straggler rejoins");
+                assert!(listed.uploads.is_empty(), "the aborted upload must not reappear after rejoin");
+                let complete_before_gc = set
+                    .clone()
+                    .complete_multipart_upload(&bucket, object, &upload, parts.clone(), &opts)
+                    .await
+                    .expect_err("Complete while an uncommitted Aborting straggler remains must fail closed");
+                assert!(
+                    matches!(
+                        complete_before_gc,
+                        StorageError::ErasureWriteQuorum | StorageError::InsufficientWriteQuorum(..)
+                    ),
+                    "unexpected Complete error before straggler GC: {complete_before_gc:?}"
+                );
+                set.lock_stale_multipart_cleanup(&path)
+                    .await
+                    .expect("admit the rejoined Aborting straggler")
+                    .delete(&set)
+                    .await
+                    .expect("a later v2 epoch+1 round reclaims the rejoined straggler");
+                assert!(crate::error::is_err_invalid_upload_id(
+                    &set.clone()
+                        .complete_multipart_upload(&bucket, object, &upload, parts, &opts)
+                        .await
+                        .expect_err("Complete after straggler reclamation must return NoSuchUpload")
+                ));
+            } else {
+                set.abort_multipart_upload(&bucket, object, &upload, &opts)
+                    .await
+                    .expect("all four participants commit the persisted v1 round once slot 3 rejoins");
+            }
+            for dir in &dirs {
+                assert!(!dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
+            }
+            for &slot in &v1_only_slots {
+                set_force_v1_only(&disks[slot], false);
+            }
+        }
+    }
+
     mod initial_probe_tests {
         include!("multipart_initial_probe_tests.rs");
     }
