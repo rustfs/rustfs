@@ -2185,8 +2185,9 @@ async fn sync_maintenance_to_peers(
     endpoints: &EndpointServerPools,
     state: &PoolMaintenanceState,
 ) -> Vec<(String, Result<(), String>)> {
-    let notification_sys = current_notification_system().or_else(get_global_notification_sys);
-    let peers = build_peer_clients_for_endpoints(endpoints, notification_sys.as_ref());
+    // Use fresh PeerRestClients so maintenance propagation is never suppressed by a
+    // stale NotificationSys circuit breaker after a recent peer outage/restart.
+    let peers = build_peer_clients_for_endpoints(endpoints, None);
     if peers.is_empty() {
         return Vec::new();
     }
@@ -5910,6 +5911,12 @@ pub(crate) async fn verify_startup_peer_topology_agreement_pre_store(
 
         let mut drift_errors = Vec::new();
         for (host, resp) in &reached_responses {
+            // If an existing-pool coordinator confirmed maintenance is active and this
+            // node is strictly a new-pool joiner, treat same-prefix existing peers as
+            // part of that maintenance-active cluster even if async sync lagged on one peer.
+            let peer_maint_effective = resp.maintenance_active
+                || existing_maint_pool_count
+                    .is_some_and(|cnt| local_is_strictly_new_pool && resp.active_pool_topologies.len() == cnt);
             drift_errors.extend(compare_startup_peer_topology(
                 host,
                 &local_topologies,
@@ -5921,7 +5928,7 @@ pub(crate) async fn verify_startup_peer_topology_agreement_pre_store(
                 resp.effective_standard_parity,
                 resp.effective_rrs_parity,
                 resp.erasure_set_drive_count,
-                resp.maintenance_active,
+                peer_maint_effective,
             ));
             if !local_is_strictly_new_pool
                 && let Some(ref peer_drift) = resp.startup_drift_detected
