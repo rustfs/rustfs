@@ -871,11 +871,48 @@ fn classify_unix_os_error(raw: i32) -> Option<InternodeHttpErrorKind> {
     }
 }
 
+/// True when an `io::Error` reflects local memory exhaustion or `HttpWriter`
+/// memory-admission backpressure (`WouldBlock`, `OutOfMemory`, or Unix `ENOMEM`).
+/// These must remain non-retryable `Unknown` before hyper classifications and
+/// connect/body phase fallbacks so retries never amplify local resource pressure.
+fn is_local_pressure_io_error(io_err: &io::Error) -> bool {
+    if matches!(io_err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory) {
+        return true;
+    }
+    #[cfg(unix)]
+    if io_err.raw_os_error() == Some(libc::ENOMEM) {
+        return true;
+    }
+    false
+}
+
+fn chain_contains_local_pressure_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(err);
+    for _ in 0..64 {
+        let Some(current) = source else { break };
+        if let Some(io_err) = current.downcast_ref::<io::Error>()
+            && is_local_pressure_io_error(io_err)
+        {
+            return true;
+        }
+        source = current
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| current.source());
+    }
+    false
+}
+
 /// Map typed I/O failures and HTTP EOFs from the error source chain.
 fn find_transport_error_kind_in_chain(
     err: &(dyn std::error::Error + 'static),
     before_headers: bool,
 ) -> Option<InternodeHttpErrorKind> {
+    if chain_contains_local_pressure_error(err) {
+        return Some(InternodeHttpErrorKind::Unknown);
+    }
+
     let mut source = Some(err);
     let mut request_closed = false;
     for _ in 0..64 {
@@ -2537,14 +2574,17 @@ mod tests {
         );
 
         // Local memory-admission backpressure (WouldBlock) and memory exhaustion (OutOfMemory)
-        // must remain non-retryable Unknown so retries do not amplify pressure.
+        // must remain non-retryable Unknown even during connect/body phases so retries do not
+        // amplify pressure.
         for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::OutOfMemory] {
             let err = WrapperError::new("non-retryable local pressure", Some(io_source(kind)));
-            assert_eq!(
-                classify_transport_error(&err, false, false, false),
-                InternodeHttpErrorKind::Unknown,
-                "{kind:?} must remain non-retryable Unknown"
-            );
+            for (is_connect, is_body) in [(false, false), (true, false), (false, true)] {
+                assert_eq!(
+                    classify_transport_error(&err, false, is_connect, is_body),
+                    InternodeHttpErrorKind::Unknown,
+                    "{kind:?} (connect={is_connect}, body={is_body}) must remain non-retryable Unknown"
+                );
+            }
         }
 
         #[cfg(unix)]
@@ -2558,9 +2598,15 @@ mod tests {
                 );
             }
 
-            // ENOMEM and non-transport OS errors must remain Unknown.
+            // ENOMEM and non-transport OS errors must remain Unknown (including during connect/body).
             let enomem = WrapperError::new("unix enomem", Some(Box::new(io::Error::from_raw_os_error(libc::ENOMEM))));
-            assert_eq!(classify_transport_error(&enomem, false, false, false), InternodeHttpErrorKind::Unknown);
+            for (is_connect, is_body) in [(false, false), (true, false), (false, true)] {
+                assert_eq!(
+                    classify_transport_error(&enomem, false, is_connect, is_body),
+                    InternodeHttpErrorKind::Unknown,
+                    "ENOMEM (connect={is_connect}, body={is_body}) must remain non-retryable Unknown"
+                );
+            }
             let perm = WrapperError::new("permission denied", Some(io_source(io::ErrorKind::PermissionDenied)));
             assert_eq!(classify_transport_error(&perm, false, false, false), InternodeHttpErrorKind::Unknown);
         }
