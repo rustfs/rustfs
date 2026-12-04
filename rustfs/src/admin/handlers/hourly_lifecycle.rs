@@ -116,7 +116,7 @@ async fn authorize(req: &mut AdminRequest, bucket: &str, action: S3Action) -> S3
     let action = Action::S3Action(action);
     // Capturing an incarnation may upgrade legacy bucket metadata. Authorize
     // first, then repeat the decision with the bucket incarnation bound.
-    authorize_bucket_request(req.envelope_mut(), bucket, action.clone()).await?;
+    authorize_bucket_request(req.envelope_mut(), bucket, action).await?;
     authorize_bucket_config_mutation(&server, req.envelope_mut(), bucket, action).await?;
     bucket_config_mutation_incarnation(req.envelope(), bucket)?
         .ok_or_else(|| s3_error!(InternalError, "bucket incarnation is unavailable"))
