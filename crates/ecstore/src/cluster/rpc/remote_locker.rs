@@ -1617,6 +1617,17 @@ impl RemoteClient {
         }
     }
 
+    /// Treat a batch lock call as caller-truncated only when the caller's
+    /// remaining deadline at entry is strictly less than half of `rpc_timeout`.
+    /// Callers passing `Instant::now() + rpc_timeout` with a few milliseconds
+    /// of pre-call setup (for example `client.is_local().await`) retain full
+    /// timeout accounting, breaker escalation, and connection eviction on
+    /// genuine hangs, while short retry-tail deadlines cannot poison healthy
+    /// peer channels.
+    fn is_caller_budget_truncated(remaining: Duration, rpc_timeout: Duration) -> bool {
+        remaining < rpc_timeout / 2
+    }
+
     async fn acquire_locks_batch_with_budget(
         &self,
         requests: &[LockRequest],
@@ -1886,7 +1897,8 @@ impl LockClient for RemoteClient {
         let entered = Instant::now();
         let rpc_timeout = Self::rpc_timeout();
         let full_rpc_deadline = entered.checked_add(rpc_timeout).unwrap_or(total_deadline);
-        let caller_budget_truncated = total_deadline < full_rpc_deadline;
+        let remaining = total_deadline.saturating_duration_since(entered);
+        let caller_budget_truncated = Self::is_caller_budget_truncated(remaining, rpc_timeout);
         let rpc_deadline = full_rpc_deadline.min(total_deadline);
         self.acquire_locks_batch_with_budget(requests, rpc_timeout, rpc_deadline, caller_budget_truncated)
             .await
@@ -2905,6 +2917,79 @@ mod tests {
         );
 
         evict_failed_connection_with_reason(&addr, ChannelRebuildReason::LockTimeout, ConnectionEvictionLogLevel::Debug).await;
+        reset_lock_peer_health_for_test(&addr);
+    }
+
+    #[tokio::test]
+    async fn full_rpc_timeout_batch_caller_after_setup_delay_still_records_timeout_and_evicts() {
+        use crate::cluster::rpc::client::NoOpInterceptor;
+        use tonic::service::Interceptor;
+        use tonic::transport::Endpoint as TonicEndpoint;
+
+        // Boundary contract: minor setup overhead on `Instant::now() + rpc_timeout`
+        // must not classify as truncated, whereas genuinely short retry tails must.
+        let rpc_timeout = Duration::from_secs(3);
+        assert!(!RemoteClient::is_caller_budget_truncated(rpc_timeout, rpc_timeout));
+        assert!(!RemoteClient::is_caller_budget_truncated(Duration::from_millis(2_990), rpc_timeout));
+        assert!(!RemoteClient::is_caller_budget_truncated(Duration::from_millis(1_500), rpc_timeout));
+        assert!(RemoteClient::is_caller_budget_truncated(Duration::from_millis(1_499), rpc_timeout));
+        assert!(RemoteClient::is_caller_budget_truncated(Duration::from_micros(142), rpc_timeout));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dummy peer");
+        let addr = format!("http://{}", listener.local_addr().expect("peer addr"));
+        reset_lock_peer_health_for_test(&addr);
+        let channel = TonicEndpoint::from_shared(addr.clone()).expect("endpoint").connect_lazy();
+        runtime_sources::cache_test_node_channel(addr.clone(), channel).await;
+        assert!(runtime_sources::test_node_channel_is_cached(&addr).await);
+
+        // Simulate a caller passing `Instant::now() + rpc_timeout` that spent a few ms
+        // in pre-call setup (e.g. `client.is_local().await`) before entering
+        // `acquire_locks_batch_until`.
+        let configured_timeout = Duration::from_millis(40);
+        let remaining_after_setup = Duration::from_millis(35);
+        assert!(
+            !RemoteClient::is_caller_budget_truncated(remaining_after_setup, configured_timeout),
+            "minor setup overhead must preserve full RPC timeout accounting"
+        );
+        let deadline = Instant::now() + remaining_after_setup;
+        let dispatch = BatchLockRpcDeadline::new(deadline, Duration::ZERO);
+        let mut request = Request::new(());
+        request.extensions_mut().insert(dispatch.clone());
+        TonicInterceptor::NoOp(NoOpInterceptor)
+            .call(request)
+            .expect("prepare request");
+        dispatch.dispatch_payload_for_test().await.expect("payload dispatched");
+
+        let client = RemoteClient::new(addr.clone());
+        let result = client
+            .execute_rpc_until(
+                "lock_batch",
+                "bucket/object",
+                configured_timeout,
+                deadline,
+                RemoteClient::is_caller_budget_truncated(remaining_after_setup, configured_timeout),
+                async move {
+                    std::future::pending::<()>().await;
+                    Ok::<(), tonic::Status>(())
+                },
+                RpcCleanup::new(None, None, client.admit_lock_request_guard("lock_batch")).with_batch_deadline(dispatch),
+            )
+            .await;
+
+        assert!(matches!(result, Err(LockError::Timeout { .. })));
+        let health = lock_peer_health_for_test(&addr);
+        assert_eq!(
+            health.request_consecutive_timeouts, 1,
+            "full-length batch RPC hang must still record breaker timeout"
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while runtime_sources::test_node_channel_is_cached(&addr).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("full-length batch RPC hang must still evict cached channel");
+
         reset_lock_peer_health_for_test(&addr);
     }
 
