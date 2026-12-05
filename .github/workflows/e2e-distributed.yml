@@ -20,7 +20,7 @@ jobs:
       - name: Checkout exact candidate source
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: 8ac8233ef2aa70c4e9b0d8e610e77802781f1ec0
+          ref: f1c37c100ef4d84daddc18b609012ddc6de62410
           persist-credentials: false
       - name: Setup Rust environment
         uses: ./.github/actions/setup
@@ -32,7 +32,7 @@ jobs:
       - name: Build exact-source test binary
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 8ac8233ef2aa70c4e9b0d8e610e77802781f1ec0
+          test "$(git rev-parse HEAD)" = f1c37c100ef4d84daddc18b609012ddc6de62410
           test -z "$(git status --porcelain)"
           python3 scripts/e2e_binary.py build --bins --features e2e-test-hooks
           mkdir -p "$RUNNER_TEMP/heal-multipool"
