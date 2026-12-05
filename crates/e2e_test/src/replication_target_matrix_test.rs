@@ -304,12 +304,12 @@ fn expectation(mode: TargetMode, shape: ObjectShape) -> Expectation {
 /// read as "replica missing" and re-drive the PUT — one more target version
 /// per heal, MRF retry or resync. Two re-drive shapes, both must converge on
 /// the single version the first PUT created:
-/// - the first PUT lands but its response is lost, so the object is FAILED
-///   and the scanner heal pass re-drives it;
+/// - the first PUT lands but its response is lost, so the MRF journal
+///   re-drives it with the scanner disabled;
 /// - an existing-object resync re-drives a COMPLETED object unconditionally.
 ///
 /// A permanent delete of the healed version then has to remove exactly the
-/// replica the heal pass located.
+/// replica the replay located.
 #[tokio::test]
 async fn matrix_mint_own_version_ids_redrive_does_not_duplicate() -> TestResult {
     run_redrive_does_not_duplicate(RedriveObjects::Plaintext).await
@@ -319,8 +319,8 @@ async fn matrix_mint_own_version_ids_redrive_does_not_duplicate() -> TestResult 
 /// its own ETags (AWS S3). The source ETag is a keyed fingerprint
 /// (docs/operations/encrypted-etags.md) while the replica reports the MD5 of
 /// the plaintext it received, so no exact-ETag lookup can ever find the
-/// replica: the lost-response heal, the resync and the purge must locate it
-/// without comparing ETags.
+/// replica: the lost-response replay, the resync and the purge must locate
+/// it without comparing ETags. This variant also runs the scanner.
 #[tokio::test]
 async fn matrix_mint_own_version_ids_encrypted_redrive_does_not_duplicate() -> TestResult {
     run_redrive_does_not_duplicate(RedriveObjects::SseKmsOnEtagComputingTarget).await
@@ -344,14 +344,14 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
 
     let mut env_vars = replication_fast_env();
     env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
-    env_vars.extend_from_slice(&[
-        ("NO_PROXY", "127.0.0.1,localhost"),
-        ("HTTP_PROXY", ""),
-        ("HTTPS_PROXY", ""),
-        // The scanner heal pass is what re-drives a FAILED object.
-        ("RUSTFS_SCANNER_CYCLE", "1"),
-        ("RUSTFS_SCANNER_START_DELAY_SECS", "1"),
-    ]);
+    env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
+    if encrypted {
+        env_vars.extend_from_slice(&[("RUSTFS_SCANNER_CYCLE", "1"), ("RUSTFS_SCANNER_START_DELAY_SECS", "1")]);
+    } else {
+        // Isolate the journal replay so a scanner pass cannot settle the
+        // lost response before the MRF worker has to reconcile it.
+        env_vars.push(("RUSTFS_SCANNER_ENABLED", "false"));
+    }
     let env = OdmTestEnv::start_with(OdmEnvOptions {
         env: env_vars,
         local_kms: encrypted,
@@ -430,12 +430,32 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
         }
     }
 
-    // Shape 1: the PUT is stored, its response never arrives, heal re-drives.
+    // Shape 1: the PUT is stored, its response is lost, and recovery replays it.
     let heal_key = "redrive/heal.bin";
     target.inject_for_key(FakeTargetOperation::PutObject, heal_key, FakeTargetFault::DisconnectAfterResponse, 1);
     let healed = put(heal_key, 0x02, 8 * 1024).await?;
     let healed_version = healed.version_id().ok_or("source PUT returned no version id")?.to_string();
     wait_for_replication_status_and_single_version(&source_client, source_bucket, &target, &target_bucket, heal_key).await?;
+    let target_requests = target.requests();
+    let writes: Vec<_> = target_requests
+        .iter()
+        .filter(|record| record.operation == FakeTargetOperation::PutObject && record.key.as_deref() == Some(heal_key))
+        .collect();
+    let [initial_write] = writes.as_slice() else {
+        return Err(format!("{heal_key}: expected exactly one target PUT, got {writes:?}").into());
+    };
+    assert_eq!(initial_write.source_version_id.as_deref(), Some(healed_version.as_str()));
+    let initial_response = initial_write
+        .prepared_response
+        .as_ref()
+        .ok_or("target did not prepare the first response")?;
+    assert_eq!(initial_response.status, 200);
+    let replica = single_target_version(&target, &target_bucket, heal_key)?;
+    assert_eq!(
+        initial_response.version_id.as_deref(),
+        Some(replica.as_str()),
+        "the replay must preserve the version the lost response identified"
+    );
 
     // Shape 2: an existing-object resync re-drives a COMPLETED object.
     let resync_key = "redrive/resync.bin";
@@ -470,7 +490,7 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
         );
     }
 
-    // The heal pass recorded the replica it located; a permanent delete of
+    // The replay recorded the replica it located; a permanent delete of
     // that version must remove exactly it.
     source_client
         .delete_object()
@@ -922,9 +942,8 @@ async fn wait_for_replication_status_and_single_version(
     target_bucket: &str,
     key: &str,
 ) -> TestResult {
-    // The lost PUT response first settles the object FAILED; only the next
-    // scanner heal pass can turn that into COMPLETED, so FAILED is transient
-    // here and the wait is for COMPLETED alone.
+    // A lost PUT response first settles the object FAILED. Wait for the
+    // recovery path to resolve the existing replica and publish COMPLETED.
     let converged = async {
         loop {
             let head = source_client.head_object().bucket(source_bucket).key(key).send().await?;
@@ -937,8 +956,8 @@ async fn wait_for_replication_status_and_single_version(
     timeout(Duration::from_secs(90), converged)
         .await
         .map_err(|_| format!("{key}: heal re-drive did not converge to COMPLETED within 90 seconds"))??;
-    // The heal pass keeps visiting the key for a few scanner cycles; a
-    // duplicate would show up here as a second stored version.
+    // Observe the target through several recovery intervals. A duplicate
+    // would show up here as a second stored version.
     for _ in 0..12 {
         let versions = target.stored_versions(target_bucket, key);
         assert_eq!(versions.len(), 1, "{key}: target minted another version on re-drive: {versions:?}");
