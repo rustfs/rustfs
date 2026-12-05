@@ -844,25 +844,20 @@
       "workflow": ".github/workflows/dual-stack-nightly.yml",
       "name": "dual-stack-nightly",
       "roles": [
-        "periodic",
         "manual"
       ],
       "events": [
-        "workflow_dispatch",
-        "schedule"
+        "workflow_dispatch"
       ],
-      "cadence": "nightly",
+      "cadence": "event",
       "timezone": "UTC",
-      "schedule": [
-        "13 3 * * *"
-      ],
+      "schedule": [],
       "owner": "@overtrue",
       "policy": "active",
-      "monitor": "workflow",
-      "max_age_hours": 36,
+      "monitor": "none",
       "result_owner": "dual-stack-nightly.yml",
-      "disposition": "nightly run of the two e2e profiles only ci.yml runs, on the gateway stack, with the JUnit reports retained for 30 days",
-      "failure_owner": "watchdog",
+      "disposition": "manual dispatch only; ci.yml runs both e2e-smoke and e2e-full nightly at 00:11 UTC on the gateway stack, while this workflow remains available for on-demand 30-day JUnit reports and scripts/junit_diff.py comparisons",
+      "monitor_reason": "Event-driven or operator-requested work has no periodic freshness obligation.",
       "origin": "added"
     },
     {
