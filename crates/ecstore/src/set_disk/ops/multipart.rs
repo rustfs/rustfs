@@ -5632,7 +5632,7 @@ impl SetDisks {
                                 self.update_object_meta_with_opts(
                                     bucket,
                                     object,
-                                    existing_fi.clone(),
+                                    &existing_fi,
                                     &existing_disks,
                                     &crate::disk::UpdateMetadataOpts {
                                         replace_user_metadata: true,

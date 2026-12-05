@@ -7107,7 +7107,7 @@ impl SetDisks {
         &self,
         bucket: &str,
         object: &str,
-        fi: FileInfo,
+        fi: &FileInfo,
         disks: &[Option<DiskStore>],
     ) -> disk::error::Result<()> {
         self.update_object_meta_with_opts(bucket, object, fi, disks, &UpdateMetadataOpts::default())
@@ -7118,7 +7118,7 @@ impl SetDisks {
         &self,
         bucket: &str,
         object: &str,
-        fi: FileInfo,
+        fi: &FileInfo,
         disks: &[Option<DiskStore>],
         opts: &UpdateMetadataOpts,
     ) -> disk::error::Result<()> {
@@ -7146,10 +7146,9 @@ impl SetDisks {
         let mut errs = Vec::with_capacity(disks.len());
 
         for disk in disks.iter() {
-            let fi = fi.clone();
             futures.push(async move {
                 if let Some(disk) = disk {
-                    disk.update_metadata(bucket, object, fi, opts).await
+                    disk.update_metadata(bucket, object, fi.clone(), opts).await
                 } else {
                     Err(DiskError::DiskNotFound)
                 }
@@ -16025,7 +16024,7 @@ mod tests {
         let mut empty = metadata_test_fileinfo("object");
         empty.metadata.clear();
 
-        set.update_object_meta("bucket", "object", empty, &[None, None])
+        set.update_object_meta("bucket", "object", &empty, &[None, None])
             .await
             .expect("empty metadata update without replacement should be a no-op");
 
@@ -16033,7 +16032,9 @@ mod tests {
         with_metadata
             .metadata
             .insert("x-amz-meta-test".to_string(), "value".to_string());
-        let result = set.update_object_meta("bucket", "object", with_metadata, &[None, None]).await;
+        let result = set
+            .update_object_meta("bucket", "object", &with_metadata, &[None, None])
+            .await;
 
         assert!(result.is_err(), "missing disks must prevent metadata write quorum");
     }

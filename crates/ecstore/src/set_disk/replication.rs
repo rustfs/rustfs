@@ -249,7 +249,7 @@ impl SetDisks {
         self.update_object_meta_with_opts(
             bucket,
             object,
-            fi.clone(),
+            &fi,
             &disks,
             &UpdateMetadataOpts {
                 replace_user_metadata: true,
@@ -352,7 +352,7 @@ impl SetDisks {
         self.update_object_meta_with_opts(
             bucket,
             object,
-            fi,
+            &fi,
             &disks,
             &UpdateMetadataOpts {
                 replace_user_metadata: true,

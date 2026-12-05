@@ -99,11 +99,11 @@ impl ObjectMetaUsecase {
         let bypass_governance = has_bypass_governance_header(envelope.headers());
         // Keep the early check for existing response behavior; put_object_metadata
         // repeats the same check after taking the metadata write lock.
-        let check_opts: ObjectOptions = get_opts(bucket, key, version_id.clone(), None, envelope.headers())
+        let mut opts: ObjectOptions = get_opts(bucket, key, version_id.clone(), None, envelope.headers())
             .await
             .map_err(ApiError::from)?;
 
-        let existing_obj_info = store.get_object_info(bucket, key, &check_opts).await.ok();
+        let existing_obj_info = store.get_object_info(bucket, key, &opts).await.ok();
 
         if let Some(existing_obj_info) = existing_obj_info.as_ref()
             && let Some(block_reason) = check_retention_for_modification(
@@ -120,9 +120,6 @@ impl ObjectMetaUsecase {
             return Err(S3Error::with_message(S3ErrorCode::AccessDenied, block_reason.error_message()));
         }
 
-        let mut opts: ObjectOptions = get_opts(bucket, key, version_id.clone(), None, envelope.headers())
-            .await
-            .map_err(ApiError::from)?;
         apply_bucket_generation_guard(&envelope, bucket, &mut opts)?;
         opts.object_lock_retention = Some(ObjectLockRetentionOptions {
             mode: new_mode,
