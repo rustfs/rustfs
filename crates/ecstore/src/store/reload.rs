@@ -610,9 +610,7 @@ pub fn is_single_pool_local_promotion(current: &EndpointServerPools, target: &En
     if cur_p0.set_count != tgt_p0.set_count || cur_p0.drives_per_set != tgt_p0.drives_per_set {
         return false;
     }
-    if cur_p0.endpoints.as_ref().iter().any(|ep| !ep.is_local)
-        || tgt_p0.endpoints.as_ref().iter().any(|ep| !ep.is_local)
-    {
+    if cur_p0.endpoints.as_ref().iter().any(|ep| !ep.is_local) || tgt_p0.endpoints.as_ref().iter().any(|ep| !ep.is_local) {
         return false;
     }
     let cur_paths: Vec<String> = cur_p0.endpoints.as_ref().iter().map(|ep| ep.get_file_path()).collect();
@@ -1099,9 +1097,7 @@ fn classify_probed_format(
                         fmt.id, cluster_id
                     )),
                 )
-            } else if fmt.erasure.sets.len() != expected_sets
-                || observed_w.unwrap_or(0) != expected_drives_per_set
-            {
+            } else if fmt.erasure.sets.len() != expected_sets || observed_w.unwrap_or(0) != expected_drives_per_set {
                 (
                     CandidateDiskFormatState::TopologyMismatch,
                     Some(fmt.id.to_string()),
@@ -1115,12 +1111,7 @@ fn classify_probed_format(
                     )),
                 )
             } else {
-                (
-                    CandidateDiskFormatState::MatchingCluster,
-                    Some(fmt.id.to_string()),
-                    observed_w,
-                    None,
-                )
+                (CandidateDiskFormatState::MatchingCluster, Some(fmt.id.to_string()), observed_w, None)
             }
         }
         Err(err) => (
@@ -1516,7 +1507,10 @@ impl ECStore {
                             Err(err) => (0, 0, 0, String::new(), Some(err.to_string())),
                         };
 
-                        let (format_state, dep_id, on_disk_w, fmt_err) = match disk.read_all(RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE).await {
+                        let (format_state, dep_id, on_disk_w, fmt_err) = match disk
+                            .read_all(RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE)
+                            .await
+                        {
                             Ok(raw) => classify_probed_format(raw.as_ref(), cluster_id, expected_sets, expected_drives_per_set),
                             Err(DiskError::VolumeNotFound | DiskError::FileNotFound | DiskError::UnformattedDisk) => {
                                 (CandidateDiskFormatState::Unformatted, None, None, None)
@@ -2504,8 +2498,8 @@ mod tests {
         );
 
         // Unreachable drives always fail with reachability error even during initialization.
-        let offline_err = classify_added_pool_disk_probe_error(2, cmd, 47, 48, 12, 35, true)
-            .expect("offline drives must fail preflight");
+        let offline_err =
+            classify_added_pool_disk_probe_error(2, cmd, 47, 48, 12, 35, true).expect("offline drives must fail preflight");
         assert!(
             offline_err.contains("has only 47/48 reachable drives"),
             "unexpected error for offline drives: {offline_err}"

@@ -487,10 +487,7 @@ async fn resume_rebalance_after_init(store: Arc<ECStore>, rx: CancellationToken)
     }
 }
 
-fn validate_uniform_pool_stripe_and_parity_raw(
-    pools: &[(&str, usize)],
-    config: &storageclass::Config,
-) -> Result<()> {
+fn validate_uniform_pool_stripe_and_parity_raw(pools: &[(&str, usize)], config: &storageclass::Config) -> Result<()> {
     let Some(&(first_cmd_line, expected_width)) = pools.first() else {
         return Err(Error::other("storage topology requires at least one pool"));
     };
@@ -535,10 +532,7 @@ fn validate_uniform_pool_stripe_and_parity_raw(
     Ok(())
 }
 
-fn validate_uniform_pool_stripe_and_parity(
-    endpoint_pools: &EndpointServerPools,
-    config: &storageclass::Config,
-) -> Result<()> {
+fn validate_uniform_pool_stripe_and_parity(endpoint_pools: &EndpointServerPools, config: &storageclass::Config) -> Result<()> {
     let raw: Vec<(&str, usize)> = endpoint_pools
         .as_ref()
         .iter()
@@ -3524,12 +3518,10 @@ mod tests {
 
         // Concurrent readers (such as DeleteBucket usage cleanup or ScannerActivity) must NOT
         // be starved behind a queued writer.
-        let _concurrent_reader = tokio::time::timeout(
-            Duration::from_secs(1),
-            store.ctx.data_movement_operation_gate().read_owned(),
-        )
-        .await
-        .expect("movement gate readers must remain unblocked after watchdog reconcile");
+        let _concurrent_reader =
+            tokio::time::timeout(Duration::from_secs(1), store.ctx.data_movement_operation_gate().read_owned())
+                .await
+                .expect("movement gate readers must remain unblocked after watchdog reconcile");
 
         // Persist an active decommission on disk without updating in-memory `store.pool_meta`
         // while `lease_guard` is still held: reconcile must defer cleanly rather than deadlock.

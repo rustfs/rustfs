@@ -1729,10 +1729,7 @@ impl SetDisks {
                 continue;
             }
             let receipts = receipt_journals(copies);
-            let authority = receipts
-                .iter()
-                .copied()
-                .max_by_key(|journal| !journal.requests.is_empty());
+            let authority = receipts.iter().copied().max_by_key(|journal| !journal.requests.is_empty());
             let finished =
                 |copy: &DeleteRecoveryInspection| copy.state == DeleteRecoveryState::CommitFinished && copy.commit_data_safe;
             if authority.is_some() && copies.iter().all(finished) {
@@ -1837,8 +1834,7 @@ impl SetDisks {
                         }
                         Some(match adoption_fallback.as_ref().filter(|_| needs_adoption(copy)) {
                             Some(fallback) => {
-                                let copy_authority =
-                                    select_adoption_authority(&adoption_receipt_refs, copy, fallback);
+                                let copy_authority = select_adoption_authority(&adoption_receipt_refs, copy, fallback);
                                 DeleteRecoveryAction::AdoptCommit {
                                     authority: Box::new(copy_authority.clone()),
                                 }
@@ -6072,12 +6068,7 @@ mod tests {
 
         // 2. Partition disk 3 and overwrite with non-inline gen1 (D1) on quorum drives 0..3.
         let full_inventory = set.disks.read().await.clone();
-        *set.disks.write().await = vec![
-            Some(disks[0].clone()),
-            Some(disks[1].clone()),
-            Some(disks[2].clone()),
-            None,
-        ];
+        *set.disks.write().await = vec![Some(disks[0].clone()), Some(disks[1].clone()), Some(disks[2].clone()), None];
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         let payload1 = vec![0x22_u8; 256 * 1024];
         store
@@ -6131,14 +6122,24 @@ mod tests {
 
         // 1. Write gen0 (T1), snapshot its xl.meta bytes, then overwrite with gen1 (T2 > T1).
         store
-            .put_object(bucket, object, &mut PutObjReader::from_vec(b"gen0-inline".to_vec()), &ObjectOptions::default())
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(b"gen0-inline".to_vec()),
+                &ObjectOptions::default(),
+            )
             .await
             .expect("put gen0");
-        let gen0_xl = std::fs::read(dirs[3].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE))
-            .expect("read gen0 xl.meta");
+        let gen0_xl =
+            std::fs::read(dirs[3].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE)).expect("read gen0 xl.meta");
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         store
-            .put_object(bucket, object, &mut PutObjReader::from_vec(b"gen1-inline".to_vec()), &ObjectOptions::default())
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(b"gen1-inline".to_vec()),
+                &ObjectOptions::default(),
+            )
             .await
             .expect("put gen1");
 
@@ -6147,17 +6148,11 @@ mod tests {
         let backup_tx = Uuid::new_v4();
         let backup_dir = dirs[3].path().join(bucket).join(object).join(backup_tx.to_string());
         std::fs::create_dir_all(&backup_dir).expect("create stranded backup dir");
-        std::fs::write(backup_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), &gen0_xl)
-            .expect("write stranded write backup");
+        std::fs::write(backup_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), &gen0_xl).expect("write stranded write backup");
 
         // 3. Partition disk 3 and commit DELETE on quorum drives 0..3 -> T_del commits to absence.
         let full_inventory = set.disks.read().await.clone();
-        *set.disks.write().await = vec![
-            Some(disks[0].clone()),
-            Some(disks[1].clone()),
-            Some(disks[2].clone()),
-            None,
-        ];
+        *set.disks.write().await = vec![Some(disks[0].clone()), Some(disks[1].clone()), Some(disks[2].clone()), None];
         store
             .delete_object(bucket, object, ObjectOptions::default())
             .await
@@ -6166,11 +6161,7 @@ mod tests {
         // 4. Heal disk 3 and run background delete recovery (explicit_delete = false).
         *set.disks.write().await = full_inventory;
         let summary = set
-            .recover_delete_object(
-                bucket,
-                object,
-                DeleteRecoveryContext::new(Some(incarnation), &|| true),
-            )
+            .recover_delete_object(bucket, object, DeleteRecoveryContext::new(Some(incarnation), &|| true))
             .await
             .expect("background delete recovery must succeed");
         assert_eq!(summary.blocked, 0, "stranded write backup must not block recovery: {summary:?}");
@@ -6208,14 +6199,24 @@ mod tests {
             .expect("bucket incarnation");
 
         store
-            .put_object(bucket, object, &mut PutObjReader::from_vec(b"gen0-inline".to_vec()), &ObjectOptions::default())
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(b"gen0-inline".to_vec()),
+                &ObjectOptions::default(),
+            )
             .await
             .expect("put gen0");
-        let gen0_xl = std::fs::read(dirs[3].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE))
-            .expect("read gen0 xl.meta");
+        let gen0_xl =
+            std::fs::read(dirs[3].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE)).expect("read gen0 xl.meta");
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         store
-            .put_object(bucket, object, &mut PutObjReader::from_vec(b"gen1-inline".to_vec()), &ObjectOptions::default())
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(b"gen1-inline".to_vec()),
+                &ObjectOptions::default(),
+            )
             .await
             .expect("put gen1");
 
@@ -6223,18 +6224,12 @@ mod tests {
         let legacy_tx = Uuid::new_v4();
         let legacy_dir = dirs[3].path().join(bucket).join(object).join(legacy_tx.to_string());
         std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
-        std::fs::write(legacy_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), &gen0_xl)
-            .expect("write legacy backup");
+        std::fs::write(legacy_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), &gen0_xl).expect("write legacy backup");
         std::fs::write(legacy_dir.join(crate::disk::local::DELETE_QUORUM_COMMITTED_FILE), b"")
             .expect("write legacy empty quorum receipt");
 
         let full_inventory = set.disks.read().await.clone();
-        *set.disks.write().await = vec![
-            Some(disks[0].clone()),
-            Some(disks[1].clone()),
-            Some(disks[2].clone()),
-            None,
-        ];
+        *set.disks.write().await = vec![Some(disks[0].clone()), Some(disks[1].clone()), Some(disks[2].clone()), None];
         store
             .delete_object(bucket, object, ObjectOptions::default())
             .await
@@ -6242,11 +6237,7 @@ mod tests {
 
         *set.disks.write().await = full_inventory;
         let summary = set
-            .recover_delete_object(
-                bucket,
-                object,
-                DeleteRecoveryContext::new(Some(incarnation), &|| true),
-            )
+            .recover_delete_object(bucket, object, DeleteRecoveryContext::new(Some(incarnation), &|| true))
             .await
             .expect("recovery runs");
         assert_eq!(
@@ -6310,24 +6301,9 @@ mod tests {
             fingerprint: [0u8; 32],
         };
 
-        let peer_gen1 = make_inspection(
-            DeleteRecoveryState::QuorumCommitted,
-            Some(make_journal(gen1.clone())),
-            None,
-            vec![],
-        );
-        let peer_gen2 = make_inspection(
-            DeleteRecoveryState::QuorumCommitted,
-            Some(make_journal(gen2.clone())),
-            None,
-            vec![],
-        );
-        let adopting_gen2 = make_inspection(
-            DeleteRecoveryState::Absent,
-            None,
-            Some([9u8; 32]),
-            vec![gen2.clone()],
-        );
+        let peer_gen1 = make_inspection(DeleteRecoveryState::QuorumCommitted, Some(make_journal(gen1.clone())), None, vec![]);
+        let peer_gen2 = make_inspection(DeleteRecoveryState::QuorumCommitted, Some(make_journal(gen2.clone())), None, vec![]);
+        let adopting_gen2 = make_inspection(DeleteRecoveryState::Absent, None, Some([9u8; 32]), vec![gen2.clone()]);
         let copies = vec![peer_gen1, peer_gen2, adopting_gen2];
         let receipts = receipt_journals(&copies);
         let fallback = receipts[0]; // gen1 receipt would fail matches_adoption_source for gen2!
@@ -6386,18 +6362,8 @@ mod tests {
             fingerprint: [0u8; 32],
         };
         let copies = vec![
-            make_inspection(
-                DeleteRecoveryState::QuorumCommitted,
-                Some(witness_journal.clone()),
-                None,
-                vec![],
-            ),
-            make_inspection(
-                DeleteRecoveryState::Absent,
-                None,
-                Some([8u8; 32]),
-                vec![live_null],
-            ),
+            make_inspection(DeleteRecoveryState::QuorumCommitted, Some(witness_journal.clone()), None, vec![]),
+            make_inspection(DeleteRecoveryState::Absent, None, Some([8u8; 32]), vec![live_null]),
         ];
         assert!(
             has_conflicting_null_generation(&copies, &witness_journal),

@@ -403,19 +403,15 @@ async fn local_disk_candidate_with_admission(
     let map = ctx.local_disk_map();
     let path_disk = {
         let guard = map.read().await;
-        guard
-            .get(disk_ref)
-            .and_then(Option::as_ref)
-            .cloned()
-            .or_else(|| {
-                bare_local_path_for_promoted_disk_ref(disk_ref).and_then(|bare_path| {
-                    guard
-                        .get(&bare_path)
-                        .and_then(Option::as_ref)
-                        .filter(|disk| disk.endpoint().get_type() == EndpointType::Path)
-                        .cloned()
-                })
+        guard.get(disk_ref).and_then(Option::as_ref).cloned().or_else(|| {
+            bare_local_path_for_promoted_disk_ref(disk_ref).and_then(|bare_path| {
+                guard
+                    .get(&bare_path)
+                    .and_then(Option::as_ref)
+                    .filter(|disk| disk.endpoint().get_type() == EndpointType::Path)
+                    .cloned()
             })
+        })
     };
     if let Some(disk) = path_disk {
         admit_rpc_disk(&disk, admission).await?;

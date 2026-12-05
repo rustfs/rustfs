@@ -2499,10 +2499,7 @@ impl ECStore {
             return false;
         };
         let made_progress = |summary: &crate::set_disk::DeleteRecoverySummary| {
-            summary.committed > 0
-                || summary.rolled_back > 0
-                || summary.reclaimed > 0
-                || summary.discarded_write_backups > 0
+            summary.committed > 0 || summary.rolled_back > 0 || summary.reclaimed > 0 || summary.discarded_write_backups > 0
         };
 
         // Probe read-only first so genuinely non-empty buckets and raw metadata-less residue

@@ -1125,22 +1125,18 @@ mod test {
             }
 
             // Standalone single-pool 12x4 still uses its symmetric default (4x12), while explicit W=16 yields 3x16.
-            let standalone_12x4 = DisksLayout::from_volumes(&["http://b6-n{13...24}:9000/data/rustfs{1...4}"])
-                .expect("standalone 12x4 must parse");
+            let standalone_12x4 =
+                DisksLayout::from_volumes(&["http://b6-n{13...24}:9000/data/rustfs{1...4}"]).expect("standalone 12x4 must parse");
             assert_eq!((standalone_12x4.get_set_count(0), standalone_12x4.get_drives_per_set(0)), (4, 12));
-            let explicit_12x4_w16 = DisksLayout::from_volumes_with_set_drive_count(
-                &["http://b6-n{13...24}:9000/data/rustfs{1...4}"],
-                16,
-            )
-            .expect("explicit W=16 on 12x4 must yield 3x16");
+            let explicit_12x4_w16 =
+                DisksLayout::from_volumes_with_set_drive_count(&["http://b6-n{13...24}:9000/data/rustfs{1...4}"], 16)
+                    .expect("explicit W=16 on 12x4 must yield 3x16");
             assert_eq!((explicit_12x4_w16.get_set_count(0), explicit_12x4_w16.get_drives_per_set(0)), (3, 16));
 
             // Incompatible widths must NOT be coerced; they retain their natural widths so validation rejects them.
-            let mismatched_1x1_1x3 = DisksLayout::from_volumes(&[
-                "http://node1:9000/data/rustfs{1...1}",
-                "http://node2:9000/data/rustfs{1...3}",
-            ])
-            .expect("layout parses before width-mismatch admission check");
+            let mismatched_1x1_1x3 =
+                DisksLayout::from_volumes(&["http://node1:9000/data/rustfs{1...1}", "http://node2:9000/data/rustfs{1...3}"])
+                    .expect("layout parses before width-mismatch admission check");
             assert_eq!(mismatched_1x1_1x3.get_drives_per_set(0), 1);
             assert_eq!(mismatched_1x1_1x3.get_drives_per_set(1), 3);
 

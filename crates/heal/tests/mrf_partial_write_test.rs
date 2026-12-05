@@ -641,9 +641,11 @@ async fn committed_delete_adopts_strictly_older_superseded_null_generation_after
                             .disk_paths
                             .iter()
                             .all(|dp| !dp.join(bucket).join(object).join(transaction.to_string()).exists())
-                        && !mrf_queue::list_legacy_responsibilities(None, 16)
-                            .await
-                            .is_ok_and(|p| p.responsibilities.iter().any(|r| r.delete_transaction_id == Some(transaction)))
+                        && !mrf_queue::list_legacy_responsibilities(None, 16).await.is_ok_and(|p| {
+                            p.responsibilities
+                                .iter()
+                                .any(|r| r.delete_transaction_id == Some(transaction))
+                        })
                 })
                 .await,
                 "strictly older superseded null generation on rejoined drive must adopt committed delete and GC cleanly"

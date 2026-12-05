@@ -11521,13 +11521,7 @@ impl PoolMeta {
             && self.pools[0].decommission.is_none()
             && !specified_pools.contains_key(&self.pools[0].cmd_line)
             && pools.first().is_some_and(|p0| {
-                let unique_hosts: HashSet<String> = p0
-                    .endpoints
-                    .endpoints
-                    .as_ref()
-                    .iter()
-                    .map(|ep| ep.host_port())
-                    .collect();
+                let unique_hosts: HashSet<String> = p0.endpoints.endpoints.as_ref().iter().map(|ep| ep.host_port()).collect();
                 if unique_hosts.len() > 1 {
                     return false;
                 }
@@ -11540,13 +11534,7 @@ impl PoolMeta {
                     .into_iter()
                     .flat_map(|pool| pool.iter().flatten().cloned())
                     .collect();
-                let new_paths: Vec<String> = p0
-                    .endpoints
-                    .endpoints
-                    .as_ref()
-                    .iter()
-                    .map(|ep| ep.get_file_path())
-                    .collect();
+                let new_paths: Vec<String> = p0.endpoints.endpoints.as_ref().iter().map(|ep| ep.get_file_path()).collect();
                 !old_paths.is_empty() && old_paths == new_paths
             });
 
@@ -11595,9 +11583,7 @@ impl PoolMeta {
         // On expansion, all existing pools must form an intact prefix before newly appended pools.
         if !self.pools.is_empty() && !added_indices.is_empty() {
             if retained_old_positions.len() != self.pools.len() {
-                return Err(Error::other(
-                    "existing pools must remain intact when expanding storage pools",
-                ));
+                return Err(Error::other("existing pools must remain intact when expanding storage pools"));
             }
             for (old_pos, new_pos, cmd) in &retained_old_positions {
                 if old_pos != new_pos {
@@ -11963,9 +11949,7 @@ fn decommission_fast_capacity_refresh_gate(key: DecommissionFastCapacityGrantKey
     let now = std::time::Instant::now();
     if grants.len() > 64 {
         grants.retain(|k, entry| {
-            *k == key
-                || entry.pending_consumed_physical_bytes > 0
-                || entry.expires_at.is_some_and(|exp| now < exp)
+            *k == key || entry.pending_consumed_physical_bytes > 0 || entry.expires_at.is_some_and(|exp| now < exp)
         });
     }
     Arc::clone(
@@ -11988,10 +11972,7 @@ fn decommission_fast_capacity_ops_rwlock(key: DecommissionFastCapacityGrantKey) 
     )
 }
 
-fn try_consume_decommission_fast_capacity_grant(
-    key: DecommissionFastCapacityGrantKey,
-    required_physical_bytes: usize,
-) -> bool {
+fn try_consume_decommission_fast_capacity_grant(key: DecommissionFastCapacityGrantKey, required_physical_bytes: usize) -> bool {
     let mut grants = decommission_fast_capacity_grants()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -12019,13 +12000,9 @@ fn record_decommission_fast_capacity_consumption(
     let mut grants = decommission_fast_capacity_grants()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = grants
-        .entry(key)
-        .or_insert_with(DecommissionFastCapacityGrantEntry::new);
+    let entry = grants.entry(key).or_insert_with(DecommissionFastCapacityGrantEntry::new);
     entry.pending_committed_data_bytes = entry.pending_committed_data_bytes.saturating_add(committed_data_bytes);
-    entry.pending_consumed_physical_bytes = entry
-        .pending_consumed_physical_bytes
-        .saturating_add(consumed_physical_bytes);
+    entry.pending_consumed_physical_bytes = entry.pending_consumed_physical_bytes.saturating_add(consumed_physical_bytes);
 }
 
 fn peek_decommission_fast_capacity_pending(key: DecommissionFastCapacityGrantKey) -> (usize, usize) {
@@ -12048,9 +12025,7 @@ fn acknowledge_decommission_fast_capacity_pending(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(entry) = grants.get_mut(&key) {
         entry.pending_committed_data_bytes = entry.pending_committed_data_bytes.saturating_sub(flushed_data_bytes);
-        entry.pending_consumed_physical_bytes = entry
-            .pending_consumed_physical_bytes
-            .saturating_sub(flushed_physical_bytes);
+        entry.pending_consumed_physical_bytes = entry.pending_consumed_physical_bytes.saturating_sub(flushed_physical_bytes);
     }
 }
 
@@ -12081,8 +12056,8 @@ fn refresh_decommission_fast_capacity_grant(
         {
             for target in &res.targets {
                 if target.pool_index == key.target_pool_index {
-                    total_required_on_target = total_required_on_target
-                        .saturating_add(target.remaining_reserved_physical_bytes(res.temporary_copies));
+                    total_required_on_target =
+                        total_required_on_target.saturating_add(target.remaining_reserved_physical_bytes(res.temporary_copies));
                 }
             }
         }
@@ -12124,9 +12099,7 @@ fn refresh_decommission_fast_capacity_grant(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(grant_bytes) = owner_grant {
-        let entry = grants
-            .entry(key)
-            .or_insert_with(DecommissionFastCapacityGrantEntry::new);
+        let entry = grants.entry(key).or_insert_with(DecommissionFastCapacityGrantEntry::new);
         entry.remaining_physical_bytes = grant_bytes;
         entry.expires_at = Some(std::time::Instant::now() + DECOMMISSION_CAPACITY_FAST_GRANT_TTL);
     } else if let Some(entry) = grants.get_mut(&key) {
@@ -15059,7 +15032,11 @@ impl ECStore {
             && data_bytes <= DECOMMISSION_CAPACITY_FAST_MAX_SINGLE_OBJECT_BYTES
             && decommission_capacity_target_permit_index(self.id, owner).is_none()
         {
-            Some((DecommissionFastCapacityGrantKey::new(self.id, target_pool_index, owner), owner, data_bytes))
+            Some((
+                DecommissionFastCapacityGrantKey::new(self.id, target_pool_index, owner),
+                owner,
+                data_bytes,
+            ))
         } else {
             None
         };
@@ -15457,19 +15434,15 @@ impl ECStore {
                             .and_then(|pool| pool.decommission.as_ref())
                             .and_then(|info| info.capacity_reservation.as_ref())
                             .and_then(|res| {
-                                res.targets
-                                    .iter()
-                                    .find(|t| t.pool_index == target_pool_index)
-                                    .map(|t| {
-                                        !t.exceeds_temporary_copy_budget(res.temporary_copies)
-                                            && t.inflight_physical_bytes.saturating_add(observed_physical_bytes)
-                                                > t.temporary_copy_budget(res.temporary_copies)
-                                    })
+                                res.targets.iter().find(|t| t.pool_index == target_pool_index).map(|t| {
+                                    !t.exceeds_temporary_copy_budget(res.temporary_copies)
+                                        && t.inflight_physical_bytes.saturating_add(observed_physical_bytes)
+                                            > t.temporary_copy_budget(res.temporary_copies)
+                                })
                             })
                             .unwrap_or(false);
                         if needs_observed_growth {
-                            let observed_data_equiv =
-                                capacity_source_data_equivalent(observed_physical_bytes, target_layout)?;
+                            let observed_data_equiv = capacity_source_data_equivalent(observed_physical_bytes, target_layout)?;
                             let _ = grow_decommission_target_reservation(
                                 &mut snapshot,
                                 &capacity_infos,

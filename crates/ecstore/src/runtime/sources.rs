@@ -715,16 +715,12 @@ pub(crate) async fn prepare_staged_local_disks_for_reload(
                 continue;
             }
             let ep_key = ep.to_string();
-            let existing = existing_by_endpoint
-                .get(&ep_key)
-                .cloned()
-                .flatten()
-                .or_else(|| {
-                    existing_by_path
-                        .get(&canonical_local_disk_path(ep))
-                        .filter(|d| d.endpoint().to_string() == ep_key)
-                        .cloned()
-                });
+            let existing = existing_by_endpoint.get(&ep_key).cloned().flatten().or_else(|| {
+                existing_by_path
+                    .get(&canonical_local_disk_path(ep))
+                    .filter(|d| d.endpoint().to_string() == ep_key)
+                    .cloned()
+            });
             let disk = if let Some(live_disk) = existing {
                 retained_ptrs.insert(Arc::as_ptr(&live_disk) as usize);
                 if live_disk.endpoint().pool_idx != ep.pool_idx {

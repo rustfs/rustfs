@@ -35,7 +35,6 @@ use crate::runtime_sources::{
     AppContext, ServerContextSlot, current_app_context, current_endpoints_handle, current_notification_system,
     replace_global_app_context,
 };
-use crate::storage_api::startup::storage::InstanceContext;
 use crate::storage_api::pool_reload::{
     CandidateDiskFormatState, CandidateDiskProbeReport, ECStore, EndpointServerPools, NotificationSys, PeerRestClient,
     PoolGeometrySummary, SetupType, StorageError, TopologyDiff, TopologyReloadMode, TopologyTransitionKind,
@@ -43,6 +42,7 @@ use crate::storage_api::pool_reload::{
     has_decommission_target_fence_fleet_proof, read_config, save_config, storageclass, summarize_endpoint_pools,
     trigger_fleet_capability_probe_refresh,
 };
+use crate::storage_api::startup::storage::InstanceContext;
 use futures_util::stream::{self, StreamExt};
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use rustfs_protos::proto_gen::node_service::SignalServiceResponse;
@@ -902,9 +902,7 @@ fn set_cutover_write_fence(runtime: &PoolReloadRuntime, active: bool) {
 /// - Partial commit / coordinator crash (`pending_commit` unresolved past
 ///   `CUTOVER_WRITE_FENCE_WAIT`): rejects writes fail-closed with 503 until retry
 ///   converges all peers to the unique committed topology.
-pub(crate) async fn wait_or_fence_s3_write_during_cutover(
-    slot: Option<&Arc<ServerContextSlot>>,
-) -> Result<(), String> {
+pub(crate) async fn wait_or_fence_s3_write_during_cutover(slot: Option<&Arc<ServerContextSlot>>) -> Result<(), String> {
     let Ok(runtime) = resolve_runtime(slot) else {
         return Ok(());
     };
@@ -1589,11 +1587,7 @@ fn atomic_write_config_file_bytes_sync(path: &Path, new_bytes: &[u8]) -> Result<
             .map_err(|err| format!("configuration file `{}` is not writable: {err}", path.display()))?;
     }
 
-    let tmp_name = format!(
-        ".{file_name}.rustfs-stage.{}.{}.tmp",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    );
+    let tmp_name = format!(".{file_name}.rustfs-stage.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4().simple());
     let tmp_path = parent.join(tmp_name);
 
     #[cfg(unix)]
@@ -1637,10 +1631,7 @@ fn atomic_write_config_file_bytes_sync(path: &Path, new_bytes: &[u8]) -> Result<
 
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to atomically replace configuration file `{}`: {err}",
-            path.display()
-        ));
+        return Err(format!("failed to atomically replace configuration file `{}`: {err}", path.display()));
     }
 
     if let Ok(dir) = std::fs::File::open(parent) {
@@ -2083,8 +2074,9 @@ async fn local_probe_response(runtime: &PoolReloadRuntime) -> PeerProbeResponse 
         )
         .await
         {
-            Ok((eps, _)) => build_pool_topology_fingerprints(&eps, proc_sc_std.as_deref(), proc_sc_rrs.as_deref())
-                .unwrap_or_default(),
+            Ok((eps, _)) => {
+                build_pool_topology_fingerprints(&eps, proc_sc_std.as_deref(), proc_sc_rrs.as_deref()).unwrap_or_default()
+            }
             Err(_) => Vec::new(),
         }
     } else {
@@ -2264,8 +2256,7 @@ pub(crate) async fn get_maintenance_status(
             .map(|(idx, (host, _grid_host, client))| {
                 let probe_req = probe_req.clone();
                 async move {
-                    let status = match send_pool_reload_signal(&client, PEER_OP_PROBE, &probe_req, true, PEER_RPC_TIMEOUT).await
-                    {
+                    let status = match send_pool_reload_signal(&client, PEER_OP_PROBE, &probe_req, true, PEER_RPC_TIMEOUT).await {
                         Ok(Ok(Some(raw))) => match serde_json::from_str::<PeerProbeResponse>(&raw) {
                             Ok(resp) => PeerMaintenanceStatus {
                                 endpoint: host,
@@ -3418,14 +3409,8 @@ async fn preflight_pool_reload_inner(
             .is_some_and(|c| c.source.starts_with("config_file"));
         let expected_topologies = build_pool_topology_fingerprints(
             target_eps,
-            evaluated
-                .candidate
-                .as_ref()
-                .and_then(|c| c.storage_class_standard.as_deref()),
-            evaluated
-                .candidate
-                .as_ref()
-                .and_then(|c| c.storage_class_rrs.as_deref()),
+            evaluated.candidate.as_ref().and_then(|c| c.storage_class_standard.as_deref()),
+            evaluated.candidate.as_ref().and_then(|c| c.storage_class_rrs.as_deref()),
         )
         .unwrap_or_default();
         let expected_width = expected_topologies.first().map(|p| p.drives_per_set);
@@ -3483,7 +3468,9 @@ async fn preflight_pool_reload_inner(
                     title: "Startup Configuration Persistence".to_string(),
                     status: CheckSeverity::Fail,
                     summary: msg,
-                    remediation: Some("Verify RUSTFS_CONFIG_FILE matches the exact target topology, stripe width, and EC parity.".to_string()),
+                    remediation: Some(
+                        "Verify RUSTFS_CONFIG_FILE matches the exact target topology, stripe width, and EC parity.".to_string(),
+                    ),
                     details: Vec::new(),
                 });
             }
@@ -4124,13 +4111,11 @@ async fn prepare_and_verify_local_config_file(
         )
         .await
         .map_err(|err| format!("persisted startup configuration failed endpoint validation: {err}"))?;
-        let actual_topologies =
-            build_pool_topology_fingerprints(&eps, effective_std.as_deref(), effective_rrs.as_deref())?;
+        let actual_topologies = build_pool_topology_fingerprints(&eps, effective_std.as_deref(), effective_rrs.as_deref())?;
         if actual_topologies != expected_topologies {
             rollback_local_config_file(runtime).await;
             return Err(
-                "persisted startup configuration topology/set-members/width/EC does not match committed topology"
-                    .to_string(),
+                "persisted startup configuration topology/set-members/width/EC does not match committed topology".to_string(),
             );
         }
     }
@@ -4161,8 +4146,7 @@ async fn send_peer_prepare_config(
     client: PeerRestClient,
     prepare_payload: String,
 ) -> Result<(String, Option<String>), (String, String)> {
-    match send_pool_reload_signal(&client, PEER_OP_PREPARE_CONFIG, &prepare_payload, false, PEER_RPC_TIMEOUT).await
-    {
+    match send_pool_reload_signal(&client, PEER_OP_PREPARE_CONFIG, &prepare_payload, false, PEER_RPC_TIMEOUT).await {
         Ok(Ok(Some(raw))) => match serde_json::from_str::<PeerPrepareConfigResponse>(&raw) {
             Ok(resp) if resp.verified => Ok((host, resp.config_sha256)),
             Ok(_) => Err((host, "peer did not confirm startup config persistence verification".to_string())),
@@ -4179,8 +4163,7 @@ async fn rollback_peers_config_files(peers: Vec<(String, PeerRestClient)>) {
         return;
     }
     let futs = peers.into_iter().map(|(host, client)| async move {
-        if let Err(err) = send_pool_reload_signal(&client, PEER_OP_ROLLBACK_CONFIG, "{}", false, PEER_RPC_TIMEOUT).await
-        {
+        if let Err(err) = send_pool_reload_signal(&client, PEER_OP_ROLLBACK_CONFIG, "{}", false, PEER_RPC_TIMEOUT).await {
             warn!(
                 event = EVENT_POOL_HOT_RELOAD,
                 component = LOG_COMPONENT_POOL_RELOAD,
@@ -4191,7 +4174,10 @@ async fn rollback_peers_config_files(peers: Vec<(String, PeerRestClient)>) {
             );
         }
     });
-    stream::iter(futs).buffer_unordered(PEER_FANOUT_CONCURRENCY).collect::<Vec<_>>().await;
+    stream::iter(futs)
+        .buffer_unordered(PEER_FANOUT_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
 }
 
 async fn send_peer_commit(
@@ -4277,14 +4263,9 @@ async fn resume_pending_reload_commit(
     };
 
     // Ensure local startup config file is persisted & verified before resuming cutover.
-    prepare_and_verify_local_config_file(
-        runtime,
-        &pending.target_volumes,
-        pending.persist_config,
-        &expected_topologies,
-    )
-    .await
-    .map_err(|err| PoolReloadError::Internal(format!("failed to verify local startup configuration during resume: {err}")))?;
+    prepare_and_verify_local_config_file(runtime, &pending.target_volumes, pending.persist_config, &expected_topologies)
+        .await
+        .map_err(|err| PoolReloadError::Internal(format!("failed to verify local startup configuration during resume: {err}")))?;
 
     let target_cmds: Vec<String> = target_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
     let current_endpoints = resolve_active_endpoints(initial_store);
@@ -5477,13 +5458,7 @@ pub(crate) async fn handle_peer_pool_reload_signal(
             if let Err(cap_err) = estimate_volume_expansion_count(&req.volumes) {
                 return err_resp(cap_err);
             }
-            match prepare_and_verify_local_config_file(
-                &runtime,
-                &req.volumes,
-                req.persist_config,
-                &req.expected_topologies,
-            )
-            .await
+            match prepare_and_verify_local_config_file(&runtime, &req.volumes, req.persist_config, &req.expected_topologies).await
             {
                 Ok(sha) => {
                     let json = serde_json::to_string(&PeerPrepareConfigResponse {
@@ -5515,13 +5490,8 @@ pub(crate) async fn handle_peer_pool_reload_signal(
 
             // Guarantee startup config file persistence & verification on this peer
             // even during retry/resume of a peer that was temporarily unreachable during Phase 1.
-            if let Err(err) = prepare_and_verify_local_config_file(
-                &runtime,
-                &req.volumes,
-                req.persist_config,
-                &req.expected_topologies,
-            )
-            .await
+            if let Err(err) =
+                prepare_and_verify_local_config_file(&runtime, &req.volumes, req.persist_config, &req.expected_topologies).await
             {
                 return err_resp(format!("peer startup configuration persistence/verification failed: {err}"));
             }
@@ -5693,10 +5663,7 @@ pub(crate) async fn handle_peer_pool_reload_signal(
     }
 }
 
-fn is_bare_local_promotion_pool_match(
-    peer_pool: &PeerPoolTopologyFingerprint,
-    local_pool: &PeerPoolTopologyFingerprint,
-) -> bool {
+fn is_bare_local_promotion_pool_match(peer_pool: &PeerPoolTopologyFingerprint, local_pool: &PeerPoolTopologyFingerprint) -> bool {
     if peer_pool.pool_index != 0
         || local_pool.pool_index != 0
         || peer_pool.set_count != local_pool.set_count
@@ -5790,12 +5757,9 @@ fn compare_startup_peer_topology(
         let is_valid_hot_expand_prefix = peer_maintenance_active
             && peer_topologies.len() < local_topologies.len()
             && (local_topologies.starts_with(peer_topologies)
-                || (peer_topologies.len() == 1
-                    && is_bare_local_promotion_pool_match(&peer_topologies[0], &local_topologies[0])));
+                || (peer_topologies.len() == 1 && is_bare_local_promotion_pool_match(&peer_topologies[0], &local_topologies[0])));
         if !is_valid_hot_expand_prefix {
-            drift_errors.push(format!(
-                "peer `{peer_host}` pool order/set-members/width/EC differs from local topology"
-            ));
+            drift_errors.push(format!("peer `{peer_host}` pool order/set-members/width/EC differs from local topology"));
         }
     }
     drift_errors
@@ -5887,15 +5851,11 @@ pub(crate) async fn verify_startup_peer_topology_agreement_pre_store(
             let futs = pending_peers.into_iter().map(|(host, _grid_host, client)| {
                 let probe_req = probe_req.clone();
                 async move {
-                    let res =
-                        send_pool_reload_signal(&client, PEER_OP_PROBE, &probe_req, true, STARTUP_PEER_PROBE_TIMEOUT).await;
+                    let res = send_pool_reload_signal(&client, PEER_OP_PROBE, &probe_req, true, STARTUP_PEER_PROBE_TIMEOUT).await;
                     (host, res)
                 }
             });
-            let results: Vec<_> = stream::iter(futs)
-                .buffer_unordered(PEER_FANOUT_CONCURRENCY)
-                .collect()
-                .await;
+            let results: Vec<_> = stream::iter(futs).buffer_unordered(PEER_FANOUT_CONCURRENCY).collect().await;
             for (host, res) in results {
                 if let Ok(Ok(Some(raw))) = res
                     && let Ok(resp) = serde_json::from_str::<PeerProbeResponse>(&raw)
@@ -5944,15 +5904,11 @@ pub(crate) async fn verify_startup_peer_topology_agreement_pre_store(
                 resp.erasure_set_drive_count,
                 peer_maint_effective,
             ));
-            if !local_is_strictly_new_pool
-                && let Some(ref peer_drift) = resp.startup_drift_detected
-            {
+            if !local_is_strictly_new_pool && let Some(ref peer_drift) = resp.startup_drift_detected {
                 drift_errors.push(format!("peer `{host}` reported startup drift: {peer_drift}"));
             }
         }
-        if !local_is_strictly_new_pool
-            && let Some(ref inbound_drift) = *runtime.startup_peer_drift_error.read()
-        {
+        if !local_is_strictly_new_pool && let Some(ref inbound_drift) = *runtime.startup_peer_drift_error.read() {
             drift_errors.push(inbound_drift.clone());
         }
 
@@ -6000,14 +5956,8 @@ pub(crate) async fn verify_startup_peer_topology_agreement_pre_store(
                     let futs = remaining.into_iter().map(|(_host, _grid_host, client)| {
                         let probe_req = probe_req.clone();
                         async move {
-                            let _ = send_pool_reload_signal(
-                                &client,
-                                PEER_OP_PROBE,
-                                &probe_req,
-                                true,
-                                Duration::from_secs(1),
-                            )
-                            .await;
+                            let _ =
+                                send_pool_reload_signal(&client, PEER_OP_PROBE, &probe_req, true, Duration::from_secs(1)).await;
                         }
                     });
                     let _: Vec<_> = stream::iter(futs).buffer_unordered(PEER_FANOUT_CONCURRENCY).collect().await;
@@ -6016,9 +5966,7 @@ pub(crate) async fn verify_startup_peer_topology_agreement_pre_store(
                     _ = shutdown_token.cancelled() => {}
                     _ = tokio::time::sleep(STARTUP_DRIFT_GOSSIP_HOLD) => {}
                 }
-                return Err(std::io::Error::other(format!(
-                    "startup peer configuration drift detected: {summary}"
-                )));
+                return Err(std::io::Error::other(format!("startup peer configuration drift detected: {summary}")));
             }
             if reached_responses.len() == remote_peers.len() || tokio::time::Instant::now() >= deadline {
                 return Ok(());

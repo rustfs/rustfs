@@ -496,10 +496,7 @@ where
             let response_headers = challenge.filter(|_| signature_verified.is_verified()).and_then(|challenge| {
                 signature_verified
                     .verified_audience()
-                    .or_else(|| {
-                        storage::try_current_local_node_name()
-                            .and_then(|node| normalize_tonic_rpc_audience(&node).ok())
-                    })
+                    .or_else(|| storage::try_current_local_node_name().and_then(|node| normalize_tonic_rpc_audience(&node).ok()))
                     .and_then(|audience| {
                         storage::tonic_boot_epoch_response_headers_with_msgpack_capability(
                             &audience,
@@ -3619,7 +3616,11 @@ fn parse_wildcard_bind_port(local_node_name: &str) -> Option<u16> {
 }
 
 #[allow(clippy::result_large_err)]
-fn resolve_incoming_rpc_audience(local_node_name: &str, req: &Request<()>, target: &RpcRequestTarget) -> std::result::Result<String, Status> {
+fn resolve_incoming_rpc_audience(
+    local_node_name: &str,
+    req: &Request<()>,
+    target: &RpcRequestTarget,
+) -> std::result::Result<String, Status> {
     if let Some(local_port) = parse_wildcard_bind_port(local_node_name) {
         let incoming = req
             .extensions()
@@ -8420,10 +8421,8 @@ mod tests {
         let mut stream = TcpStream::connect(addr).await.expect("client connect");
         stream
             .write_all(
-                format!(
-                    "PUT /bucket/empty HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n"
-                )
-                .as_bytes(),
+                format!("PUT /bucket/empty HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n")
+                    .as_bytes(),
             )
             .await
             .expect("send 0-byte expect-continue request");
@@ -8468,10 +8467,8 @@ mod tests {
         let mut stream = TcpStream::connect(addr).await.expect("client connect");
         stream
             .write_all(
-                format!(
-                    "PUT /bucket/obj1 HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n"
-                )
-                .as_bytes(),
+                format!("PUT /bucket/obj1 HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n")
+                    .as_bytes(),
             )
             .await
             .expect("send req 1 headers");
@@ -8479,7 +8476,10 @@ mod tests {
         let mut buf = Vec::new();
         let mut chunk = [0_u8; 512];
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !String::from_utf8_lossy(&buf).to_ascii_lowercase().contains("100 continue\r\n\r\n") {
+            while !String::from_utf8_lossy(&buf)
+                .to_ascii_lowercase()
+                .contains("100 continue\r\n\r\n")
+            {
                 let n = stream.read(&mut chunk).await.expect("read 100-continue");
                 assert!(n > 0, "unexpected EOF waiting for 100 Continue");
                 buf.extend_from_slice(&chunk[..n]);
@@ -8518,7 +8518,10 @@ mod tests {
             .expect("send req 2 headers");
         buf.clear();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !String::from_utf8_lossy(&buf).to_ascii_lowercase().contains("100 continue\r\n\r\n") {
+            while !String::from_utf8_lossy(&buf)
+                .to_ascii_lowercase()
+                .contains("100 continue\r\n\r\n")
+            {
                 let n = stream.read(&mut chunk).await.expect("read req 2 100-continue");
                 assert!(n > 0, "unexpected EOF waiting for req 2 100 Continue");
                 buf.extend_from_slice(&chunk[..n]);

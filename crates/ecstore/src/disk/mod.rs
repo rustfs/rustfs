@@ -2963,10 +2963,7 @@ pub struct DeleteRecoveryJournal {
 }
 
 impl DeleteRecoveryJournal {
-    fn is_superseded_null_generation(
-        local: &DeleteRecoveryVersionIdentity,
-        original: &DeleteRecoveryVersionIdentity,
-    ) -> bool {
+    fn is_superseded_null_generation(local: &DeleteRecoveryVersionIdentity, original: &DeleteRecoveryVersionIdentity) -> bool {
         local.version_id.is_none_or(|id| id.is_nil())
             && original.version_id.is_none_or(|id| id.is_nil())
             && !local.deleted

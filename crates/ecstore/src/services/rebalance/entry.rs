@@ -56,8 +56,7 @@ fn rebalance_entry_concurrency_limit(set_count: usize) -> usize {
     let default_limit = num_cpus::get()
         .clamp(4, REBALANCE_ENTRY_CONCURRENCY_DEFAULT_CAP)
         .max(min_workers);
-    rustfs_utils::get_env_usize(REBALANCE_ENTRY_CONCURRENCY_ENV, default_limit)
-        .clamp(1, REBALANCE_ENTRY_CONCURRENCY_HARD_CAP)
+    rustfs_utils::get_env_usize(REBALANCE_ENTRY_CONCURRENCY_ENV, default_limit).clamp(1, REBALANCE_ENTRY_CONCURRENCY_HARD_CAP)
 }
 
 fn ensure_rebalance_entry_active(cancel: &CancellationToken) -> Result<()> {

@@ -386,8 +386,8 @@ impl GatewayStack {
         // `Connection` is an HTTP/1 header; HTTP/2 and HTTP/3 forbid it and end only the stream.
         let http1 = request.version() < http::Version::HTTP_2;
         let is_head = request.method() == http::Method::HEAD;
-        let is_s3_write = !self.control_plane
-            && matches!(*request.method(), http::Method::PUT | http::Method::POST | http::Method::DELETE);
+        let is_s3_write =
+            !self.control_plane && matches!(*request.method(), http::Method::PUT | http::Method::POST | http::Method::DELETE);
         let write_fence_request_id = if is_s3_write {
             request
                 .extensions()
@@ -417,9 +417,7 @@ impl GatewayStack {
                 let request_id = refusal_request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
                 return missing_content_length_response(&request_id, is_head, http1);
             }
-            if is_s3_write
-                && let Err(message) = crate::pool_reload::wait_or_fence_s3_write_during_cutover(None).await
-            {
+            if is_s3_write && let Err(message) = crate::pool_reload::wait_or_fence_s3_write_during_cutover(None).await {
                 let request_id = write_fence_request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
                 return topology_cutover_write_fence_response(&message, &request_id, http1);
             }
@@ -538,11 +536,7 @@ fn unsigned_extension_header_response(
 
 /// Renders an S3 `503 ServiceUnavailable` response when writes are fenced during an
 /// unresolved distributed pool topology cutover.
-fn topology_cutover_write_fence_response(
-    message: &str,
-    request_id: &str,
-    http1: bool,
-) -> Response<rustfs_gateway::Body> {
+fn topology_cutover_write_fence_response(message: &str, request_id: &str, http1: bool) -> Response<rustfs_gateway::Body> {
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>ServiceUnavailable</Code><Message>{message}</Message><RequestId>{request_id}</RequestId></Error>"
     );

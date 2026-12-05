@@ -385,9 +385,7 @@ async fn scanner_leader_rebinds_immediately_on_topology_hot_reload() {
         // while holding `leader.lock` on `first`.
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if let Ok((Some(_), _)) =
-                    read_config_with_revision(first.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str()).await
-                {
+                if let Ok((Some(_), _)) = read_config_with_revision(first.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str()).await {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -416,9 +414,7 @@ async fn scanner_leader_rebinds_immediately_on_topology_hot_reload() {
         // on `first`, and run a cycle on `second` within seconds (not 3600s).
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if let Ok((Some(_), _)) =
-                    read_config_with_revision(second.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str()).await
-                {
+                if let Ok((Some(_), _)) = read_config_with_revision(second.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str()).await {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;

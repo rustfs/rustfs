@@ -3416,11 +3416,7 @@ where
             let generation_ctx = ctx.child_token();
             let cancel = generation_ctx.clone();
             let handle = tokio::spawn(async move {
-                if watcher
-                    .wait_for(|&generation| generation > expected_generation)
-                    .await
-                    .is_ok()
-                {
+                if watcher.wait_for(|&generation| generation > expected_generation).await.is_ok() {
                     let observed_generation = *watcher.borrow();
                     info!(
                         target: "rustfs::scanner",
