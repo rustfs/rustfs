@@ -35,6 +35,7 @@ jobs:
           test "$(git rev-parse HEAD)" = 3898c3dbac1398b15a3b04f4fcde0586d4a54a8c
           test -z "$(git status --porcelain)"
           python3 scripts/e2e_binary.py build --bins --features e2e-test-hooks
+          mkdir -p "$RUNNER_TEMP/heal-multipool"
           sha256sum target/debug/rustfs | tee "$RUNNER_TEMP/heal-multipool/server.sha256"
       - name: Replay the exact cluster nightly case
         env:
