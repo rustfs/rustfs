@@ -1084,6 +1084,7 @@ struct HttpLeafTestControl {
     deadline: parking_lot::Mutex<Option<tokio::time::Instant>>,
     panic_task: parking_lot::Mutex<Option<tokio::task::Id>>,
     connection_task: parking_lot::Mutex<Option<tokio::task::Id>>,
+    peer_refresh_task: parking_lot::Mutex<Option<tokio::task::Id>>,
     tasks: parking_lot::Mutex<std::sync::Weak<HttpTasks>>,
 }
 
@@ -2660,7 +2661,7 @@ async fn start_http_server_inner(
             let peer_ips = Arc::clone(&cluster_peer_ips);
             let peer_ctx = Arc::clone(&server_ctx);
             let stop = peer_refresh_stop.clone();
-            tasks.spawn(async move {
+            let peer_refresh_task = tasks.spawn(async move {
                 tokio::select! {
                     biased;
                     () = stop.cancelled() => {}
@@ -2671,7 +2672,14 @@ async fn start_http_server_inner(
                     ) => {}
                 }
             });
+            #[cfg(test)]
+            if let Some(control) = tasks.test_control() {
+                *control.peer_refresh_task.lock() = Some(peer_refresh_task);
+            }
+            #[cfg(not(test))]
+            let _ = peer_refresh_task;
             // The first bounded DNS refresh must publish before the first connection
+
             // chooses its lifetime HTTP/2 settings.
             tokio::select! {
                 biased;
@@ -6877,14 +6885,14 @@ mod tests {
             let idle_reaped = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let connection_id = *control.connection_task.lock();
+                    let peer_refresh_id = *control.peer_refresh_task.lock();
                     let only_original_connection = control.tasks.lock().upgrade().is_some_and(|tasks| {
                         let joins = tasks.joins.lock();
-                        joins.handles.len() == 1
-                            && joins
-                                .handles
-                                .iter()
-                                .next()
-                                .is_some_and(|handle| Some(handle.id()) == connection_id && !handle.is_finished())
+                        let mut connection_handles = joins.handles.iter().filter(|handle| Some(handle.id()) != peer_refresh_id);
+                        connection_handles
+                            .next()
+                            .is_some_and(|handle| Some(handle.id()) == connection_id && !handle.is_finished())
+                            && connection_handles.next().is_none()
                     });
                     if only_original_connection {
                         break;

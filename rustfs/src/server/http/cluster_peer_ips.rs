@@ -16,8 +16,9 @@ mod snapshot;
 
 use crate::storage_api::cluster::EndpointServerPools;
 use arc_swap::ArcSwap;
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use snapshot::PeerIpSnapshot;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -34,21 +35,21 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 struct DnsPeer {
     addresses: Vec<IpAddr>,
     expires_at: Instant,
-    refresh_at: Instant,
+    refresh_at: Option<Instant>,
 }
 
 #[derive(Default)]
 struct PeerTopology {
     endpoints: Option<Arc<EndpointServerPools>>,
     literals: Vec<IpAddr>,
-    dns: HashMap<String, DnsPeer>,
+    dns: HashMap<Arc<str>, DnsPeer>,
 }
 
 impl PeerTopology {
-    fn update(&mut self, endpoints: Option<Arc<EndpointServerPools>>, now: Instant) {
+    fn update(&mut self, endpoints: Option<Arc<EndpointServerPools>>, now: Instant) -> bool {
         // A held Arc prevents address reuse, so pointer identity also identifies the published layout.
         if self.endpoints.as_ref().map(Arc::as_ptr) == endpoints.as_ref().map(Arc::as_ptr) {
-            return;
+            return false;
         }
         let hosts: HashSet<_> = endpoints
             .as_deref()
@@ -59,7 +60,7 @@ impl PeerTopology {
             .filter_map(|endpoint| endpoint.url.host())
             .collect();
 
-        self.dns.retain(|name, _| hosts.contains(&Host::Domain(name.as_str())));
+        self.dns.retain(|name, _| hosts.contains(&Host::Domain(name.as_ref())));
         self.literals.clear();
         for host in hosts {
             match host {
@@ -67,11 +68,11 @@ impl PeerTopology {
                 Host::Ipv6(ip) => self.literals.push(ip.into()),
                 Host::Domain(name) if !self.dns.contains_key(name) => {
                     self.dns.insert(
-                        name.to_owned(),
+                        Arc::from(name),
                         DnsPeer {
                             addresses: Vec::new(),
                             expires_at: now,
-                            refresh_at: now,
+                            refresh_at: Some(now),
                         },
                     );
                 }
@@ -79,6 +80,42 @@ impl PeerTopology {
             }
         }
         self.endpoints = endpoints;
+        true
+    }
+
+    fn finish_lookup(&mut self, host: Arc<str>, addresses: Option<Vec<IpAddr>>, finished_at: Instant) -> bool {
+        // Removing and re-adding a hostname creates a different key allocation.
+        let identity = Arc::as_ptr(&host);
+        let Entry::Occupied(mut entry) = self.dns.entry(host) else {
+            return false;
+        };
+        if !std::ptr::eq(Arc::as_ptr(entry.key()), identity) {
+            return false;
+        }
+        let peer = entry.get_mut();
+        if let Some(addresses) = addresses.filter(|addresses| !addresses.is_empty()) {
+            peer.addresses = addresses;
+            peer.expires_at = finished_at + DNS_TTL;
+            peer.refresh_at = Some(finished_at + REFRESH_INTERVAL);
+            true
+        } else {
+            // A failure leaves the original address expiry in place.
+            peer.refresh_at = Some(finished_at + RETRY_INTERVAL);
+            false
+        }
+    }
+
+    fn snapshot(&self, now: Instant) -> PeerIpSnapshot {
+        let mut snapshot = PeerIpSnapshot::default();
+        for ip in &self.literals {
+            snapshot.insert_literal(*ip);
+        }
+        for peer in self.dns.values().filter(|peer| now < peer.expires_at) {
+            for ip in &peer.addresses {
+                snapshot.insert_dns(*ip, peer.expires_at.into_std());
+            }
+        }
+        snapshot
     }
 }
 
@@ -102,7 +139,7 @@ impl ClusterPeerIps {
         topology_changes: Option<watch::Receiver<u64>>,
     ) {
         self.run_with(initial_refresh, endpoints, topology_changes, |host| async move {
-            tokio::net::lookup_host((host, 0))
+            tokio::net::lookup_host((host.as_ref(), 0))
                 .await
                 .ok()
                 .map(|addrs| addrs.map(|addr| addr.ip()).collect())
@@ -115,65 +152,69 @@ impl ClusterPeerIps {
         initial_refresh: oneshot::Sender<()>,
         endpoints: impl Fn() -> Option<Arc<EndpointServerPools>>,
         mut topology_changes: Option<watch::Receiver<u64>>,
-        resolve: impl Fn(String) -> Resolve,
+        resolve: impl Fn(Arc<str>) -> Resolve,
     ) where
         Resolve: Future<Output = Option<Vec<IpAddr>>>,
     {
         let mut topology = PeerTopology::default();
+        let mut pending = FuturesUnordered::new();
         let mut initial_refresh = Some(initial_refresh);
+        let warmup_deadline = Instant::now() + DNS_TIMEOUT;
+        let mut changed_addresses = false;
+
         loop {
             let now = Instant::now();
-            topology.update(endpoints(), now);
-            let lookups = topology
-                .dns
-                .iter_mut()
-                .filter(|(_, peer)| peer.refresh_at <= now)
-                .map(|(host, peer)| {
-                    let lookup = resolve(host.clone());
-                    async move {
-                        let resolved = tokio::time::timeout(DNS_TIMEOUT, lookup).await.ok().flatten();
-                        let finished_at = Instant::now();
-                        if let Some(addresses) = resolved.filter(|addresses| !addresses.is_empty()) {
-                            peer.addresses = addresses;
-                            peer.expires_at = finished_at + DNS_TTL;
-                            peer.refresh_at = finished_at + REFRESH_INTERVAL;
-                        } else {
-                            // A failure leaves the original address expiry in place.
-                            peer.refresh_at = finished_at + RETRY_INTERVAL;
-                        }
-                    }
-                });
-            futures::future::join_all(lookups).await;
-
-            let now = Instant::now();
-            // Publish against the latest layout if it changed while DNS was in flight.
-            topology.update(endpoints(), now);
-            let mut snapshot = PeerIpSnapshot::default();
-            for ip in &topology.literals {
-                snapshot.insert_literal(*ip);
+            let changed_layout = topology.update(endpoints(), now);
+            if changed_layout || changed_addresses {
+                self.snapshot.store(topology.snapshot(now).into());
+                changed_addresses = false;
             }
+
             let mut next_refresh = now + REFRESH_INTERVAL;
-            for peer in topology.dns.values() {
-                if now < peer.expires_at {
-                    for ip in &peer.addresses {
-                        snapshot.insert_dns(*ip, peer.expires_at.into_std());
-                    }
+            for (host, peer) in &mut topology.dns {
+                let Some(refresh_at) = peer.refresh_at else {
+                    continue;
+                };
+                if now < refresh_at {
+                    next_refresh = next_refresh.min(refresh_at);
+                    continue;
                 }
-                next_refresh = next_refresh.min(peer.refresh_at);
-            }
-            self.snapshot.store(snapshot.into());
-            if let Some(initial_refresh) = initial_refresh.take() {
-                let _ = initial_refresh.send(());
+                peer.refresh_at = None;
+                let host = Arc::clone(host);
+                let lookup = resolve(Arc::clone(&host));
+                pending.push(async move {
+                    let addresses = tokio::time::timeout(DNS_TIMEOUT, lookup).await.ok().flatten();
+                    (host, addresses, Instant::now())
+                });
             }
 
-            let Some(changes) = &mut topology_changes else {
-                tokio::time::sleep_until(next_refresh).await;
-                continue;
-            };
+            if initial_refresh.is_some() {
+                if pending.is_empty() || now >= warmup_deadline {
+                    if let Some(initial_refresh) = initial_refresh.take() {
+                        let _ = initial_refresh.send(());
+                    }
+                } else {
+                    next_refresh = next_refresh.min(warmup_deadline);
+                }
+            }
+
             tokio::select! {
                 () = tokio::time::sleep_until(next_refresh) => {}
-                result = changes.changed() => {
-                    if result.is_err() {
+                result = pending.next(), if !pending.is_empty() => {
+                    // Fold ready answers into the next publication together.
+                    let mut completed = result;
+                    while let Some((host, addresses, finished_at)) = completed {
+                        changed_addresses |= topology.finish_lookup(host, addresses, finished_at);
+                        completed = pending.next().now_or_never().flatten();
+                    }
+                }
+                closed = async {
+                    match &mut topology_changes {
+                        Some(changes) => changes.changed().await.is_err(),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if closed {
                         topology_changes = None;
                     }
                 }
@@ -224,7 +265,7 @@ mod tests {
             || Some(Arc::clone(&topology)),
             None,
             |host| {
-                assert_eq!(host, "peer.test");
+                assert_eq!(host.as_ref(), "peer.test");
                 async {
                     entered.notify_one();
                     release.notified().await;
@@ -314,13 +355,13 @@ mod tests {
             None,
             |host| {
                 let stage = state.get();
-                if host == "b.test" {
+                if host.as_ref() == "b.test" {
                     healthy_lookups.set(healthy_lookups.get() + 1);
                 }
-                if host == "a.test" || stage == 3 {
+                if host.as_ref() == "a.test" || stage == 3 {
                     status_tx.send(()).unwrap();
                 }
-                std::future::ready(match (host.as_str(), stage) {
+                std::future::ready(match (host.as_ref(), stage) {
                     ("a.test", 0) => Some(vec![initial]),
                     ("a.test", 2) => Some(vec![moved]),
                     ("b.test", _) => Some(vec![other]),
@@ -359,13 +400,16 @@ mod tests {
         }
     }
     #[tokio::test(start_paused = true)]
-    async fn topology_notification_retires_in_flight_dns_answers_before_publication() {
+    async fn topology_changes_apply_while_dns_is_in_flight() {
         let peers = ClusterPeerIps::default();
         let (initial_refresh, warmed) = oneshot::channel();
         let (changed, changes) = watch::channel(0);
         let checking_retired_peer = Notify::new();
         let finish_retired_lookup = Notify::new();
+        let retired_lookup_finished = Notify::new();
         let checking_replacement = Notify::new();
+        let checking_readded_peer = Notify::new();
+        let attempts = std::cell::Cell::new(0);
         let start = Instant::now();
         let original = IpAddr::from([192, 0, 2, 10]);
         let retired = IpAddr::from([192, 0, 2, 11]);
@@ -377,18 +421,29 @@ mod tests {
             || Some(Arc::clone(&topology.borrow())),
             Some(changes),
             |host| {
+                let attempts = &attempts;
                 let checking_retired_peer = &checking_retired_peer;
                 let finish_retired_lookup = &finish_retired_lookup;
+                let retired_lookup_finished = &retired_lookup_finished;
                 let checking_replacement = &checking_replacement;
+                let checking_readded_peer = &checking_readded_peer;
                 async move {
-                    if host == "retiring.test" {
-                        checking_retired_peer.notify_one();
-                        finish_retired_lookup.notified().await;
-                        Some(vec![retired])
-                    } else {
-                        assert_eq!(host, "replacement.test");
-                        checking_replacement.notify_one();
-                        std::future::pending().await
+                    match host.as_ref() {
+                        "retiring.test" if attempts.replace(attempts.get() + 1) == 0 => {
+                            checking_retired_peer.notify_one();
+                            finish_retired_lookup.notified().await;
+                            retired_lookup_finished.notify_one();
+                            Some(vec![retired])
+                        }
+                        "retiring.test" => {
+                            checking_readded_peer.notify_one();
+                            std::future::pending().await
+                        }
+                        "replacement.test" => {
+                            checking_replacement.notify_one();
+                            std::future::pending().await
+                        }
+                        _ => panic!("unexpected DNS lookup for {host}"),
                     }
                 }
             },
@@ -396,21 +451,38 @@ mod tests {
         let observe = async {
             warmed.await.expect("initial topology was published");
             assert!(peers.contains(original));
-            topology.replace(endpoint_snapshot(&["http://retiring.test:9000/drive"]));
+            topology.replace(endpoint_snapshot(&["http://192.0.2.10:9000/drive", "http://retiring.test:9000/drive"]));
             changed.send_replace(1);
             checking_retired_peer.notified().await;
-            assert_eq!(start.elapsed(), Duration::ZERO, "topology notification should wake an idle worker");
+            assert!(peers.contains(original));
             topology.replace(endpoint_snapshot(&["http://replacement.test:9000/drive", "http://192.0.2.12:9000/drive"]));
             changed.send_replace(2);
-            finish_retired_lookup.notify_one();
-            checking_replacement.notified().await;
+            tokio::time::timeout(DNS_TIMEOUT / 2, checking_replacement.notified())
+                .await
+                .expect("topology publication and its new DNS lookup must not wait for the old lookup");
+            assert_eq!(start.elapsed(), Duration::ZERO);
             assert!(!peers.contains(original));
-            assert!(!peers.contains(retired));
             assert!(peers.contains(replacement_literal));
+
+            topology.replace(endpoint_snapshot(&[
+                "http://replacement.test:9000/drive",
+                "http://retiring.test:9000/drive",
+                "http://192.0.2.12:9000/drive",
+            ]));
+            changed.send_replace(3);
+            checking_readded_peer.notified().await;
+            finish_retired_lookup.notify_one();
+            retired_lookup_finished.notified().await;
+            assert!(
+                !peers.contains(retired),
+                "a lookup from a retired hostname must not be applied to its replacement"
+            );
         };
         tokio::select! {
             _ = resolve => panic!("DNS worker exited while applying topology"),
-            () = observe => {}
+            result = tokio::time::timeout(REFRESH_INTERVAL, observe) => {
+                result.expect("topology regression must complete within one refresh interval");
+            }
         }
     }
 }
