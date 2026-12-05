@@ -152,6 +152,16 @@ pub const DEFAULT_SHARD_INTEGRITY_WRITE: bool = false;
 pub const ENV_SHARD_INTEGRITY_FLEET_CONFIRMED: &str = "RUSTFS_SHARD_INTEGRITY_FLEET_CONFIRMED";
 pub const DEFAULT_SHARD_INTEGRITY_FLEET_CONFIRMED: bool = false;
 
+/// Sustainable logical MiB/s per encode stream at the expected write load.
+pub const ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC: &str = "RUSTFS_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC";
+/// Short producer stalls the automatic encode queue should absorb, in milliseconds.
+pub const ENV_ERASURE_ENCODE_AUTO_BUFFER_MS: &str = "RUSTFS_ERASURE_ENCODE_AUTO_BUFFER_MS";
+/// Peak simultaneous encode streams across the local process.
+pub const ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS: &str = "RUSTFS_ERASURE_ENCODE_AUTO_PEAK_STREAMS";
+/// Refresh an automatic encode queue budget while writes are active.
+pub const ENV_ERASURE_ENCODE_AUTO_ADAPTIVE: &str = "RUSTFS_ERASURE_ENCODE_AUTO_ADAPTIVE";
+pub const DEFAULT_ERASURE_ENCODE_AUTO_ADAPTIVE: bool = false;
+
 /// Request parsing switch for the per-object erasure-code block-size hint.
 /// The default keeps the feature inert during rolling upgrades.
 pub const ENV_EC_BLOCK_SIZE_HINT_ENABLE: &str = "RUSTFS_EC_BLOCK_SIZE_HINT_ENABLE";

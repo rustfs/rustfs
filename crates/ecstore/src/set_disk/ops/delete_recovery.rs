@@ -2225,11 +2225,12 @@ mod tests {
         use crate::storage_api_contracts::object::ObjectToDelete;
         let bucket = "recover-bounded-request";
         let (dirs, store, _) = fixture(bucket).await;
+        let children: Vec<_> = (0..64).map(|_| Uuid::new_v4().to_string()).collect();
         for dir in &dirs {
             let prefix = dir.path().join(bucket).join("prefix");
             std::fs::create_dir_all(&prefix).expect("physical prefix");
-            for _ in 0..64 {
-                std::fs::create_dir(prefix.join(Uuid::new_v4().to_string())).expect("legitimate child");
+            for child in &children {
+                std::fs::create_dir_all(prefix.join(child).join(Uuid::new_v4().to_string())).expect("legitimate child");
             }
         }
         let error = store
@@ -2268,10 +2269,15 @@ mod tests {
             );
         }
         for distinct_versions in [false, true] {
-            let budget = Arc::new(DeleteRecoveryWorkBudget::new(32_768));
+            let budget = Arc::new(DeleteRecoveryWorkBudget::new(128));
             let objects = (0..1000)
-                .map(|_| ObjectToDelete {
-                    object_name: "prefix".to_owned(),
+                .map(|index| ObjectToDelete {
+                    // The store correctly coalesces duplicate key/version pairs.
+                    object_name: if distinct_versions {
+                        "prefix".to_owned()
+                    } else {
+                        format!("prefix/{}", children[index % children.len()])
+                    },
                     version_id: distinct_versions.then(Uuid::new_v4),
                     ..Default::default()
                 })
@@ -2290,8 +2296,9 @@ mod tests {
                 errors
                     .iter()
                     .any(|error| matches!(error, Some(StorageError::DeleteRecoveryWorkLimit))),
-                "repeated actions must not each obtain a new allowance: {distinct_versions}"
+                "distinct actions must share one allowance: {distinct_versions}"
             );
+            assert_eq!(budget.remaining(), 0, "the shared credit must be exhausted");
             assert!(dirs.iter().all(|dir| {
                 std::fs::read_dir(dir.path().join(bucket).join("prefix"))
                     .map(|entries| entries.count() == 64)
@@ -4557,13 +4564,16 @@ mod tests {
 
     #[tokio::test]
     async fn delete_recovery_partial_batch_receipt_handles_missing_versions() {
-        use crate::disk::RUSTFS_META_TMP_BUCKET;
+        use crate::disk::{
+            Disk,
+            local::{DELETE_QUORUM_COMMITTED_FILE, set_owned_file_before_open},
+        };
         use crate::set_disk::ops::object::DeleteCleanupBarrier;
         use crate::storage_api_contracts::object::ObjectToDelete;
 
         for include_missing in [false, true] {
             let bucket = "recover-prepared-batch-missing-versions";
-            let (dirs, store, disks) = fixture(bucket).await;
+            let (_dirs, store, disks) = fixture(bucket).await;
             metadata_sys::update_in(
                 &store.ctx,
                 bucket,
@@ -4620,20 +4630,34 @@ mod tests {
                 assert!(journal.original_digest.is_some());
                 assert!(journal.original_versions.iter().all(|v| v.version_id != Some(missing)));
             }
-            // Fail durable receipt staging on two participants after metadata quorum.
-            for dir in dirs.iter().skip(2) {
-                tokio::fs::rename(dir.path().join(RUSTFS_META_TMP_BUCKET), dir.path().join("saved-receipt-staging"))
-                    .await
-                    .expect("save receipt staging directory");
-                tokio::fs::write(dir.path().join(RUSTFS_META_TMP_BUCKET), b"receipt staging I/O failure")
-                    .await
-                    .expect("inject receipt staging failure");
+            // Fault the receipt destination after inspection, independent of how
+            // the receipt is staged.
+            let mut blocked_receipts = Vec::new();
+            for disk in disks.iter().skip(2) {
+                let Disk::Local(local) = disk.as_ref() else {
+                    panic!("expected a local test disk");
+                };
+                let relative = format!("object/{transaction}/{DELETE_QUORUM_COMMITTED_FILE}");
+                #[cfg(unix)]
+                let receipt = local.get_object_path_for_io(bucket, &relative).expect("receipt path");
+                #[cfg(not(unix))]
+                let receipt = local.get_object_path_if_local(bucket, &relative).expect("receipt path");
+                let blocked = receipt.clone();
+                set_owned_file_before_open(&receipt, move || {
+                    std::fs::create_dir(&blocked).expect("block receipt publication");
+                });
+                blocked_receipts.push(receipt);
             }
             barrier.release();
             let (_, errors) = task.await.expect("batch deletion must join");
             drop(barrier);
             assert_eq!(errors.len(), if include_missing { 2 } else { 1 });
             assert!(errors.iter().all(Option::is_some), "partial receipts are indeterminate: {errors:?}");
+            for receipt in blocked_receipts {
+                tokio::fs::remove_dir(receipt)
+                    .await
+                    .expect("remove injected receipt obstruction");
+            }
             let mut receipts = 0;
             let mut prepared = 0;
             for disk in &disks {
@@ -4649,14 +4673,6 @@ mod tests {
                 }
             }
             assert_eq!((receipts, prepared), (2, 2));
-            for dir in dirs.iter().skip(2) {
-                tokio::fs::remove_file(dir.path().join(RUSTFS_META_TMP_BUCKET))
-                    .await
-                    .expect("remove injected staging failure");
-                tokio::fs::rename(dir.path().join("saved-receipt-staging"), dir.path().join(RUSTFS_META_TMP_BUCKET))
-                    .await
-                    .expect("restore receipt staging");
-            }
             store
                 .delete_object(
                     bucket,

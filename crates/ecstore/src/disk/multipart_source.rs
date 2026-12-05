@@ -14,6 +14,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub const MULTIPART_SOURCE_PROTOCOL_VERSION: u16 = 1;
+pub const MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION: u16 = 2;
 pub const MULTIPART_SOURCE_MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 pub const MULTIPART_SOURCE_CONDITION_SUFFIX: &str = "multipart-source-condition";
 const PUBLICATION_SUFFIX: &str = "multipart-source-publication";
@@ -209,6 +210,14 @@ pub struct SourceGeometry {
     pub distribution: Vec<usize>,
 }
 impl SourceGeometry {
+    pub fn from_erasure(erasure: &rustfs_filemeta::ErasureInfo) -> Self {
+        Self {
+            data_blocks: erasure.data_blocks,
+            parity_blocks: erasure.parity_blocks,
+            block_size: erasure.block_size,
+            distribution: erasure.distribution.clone(),
+        }
+    }
     pub fn disks(&self) -> usize {
         self.data_blocks + self.parity_blocks
     }
@@ -217,6 +226,11 @@ impl SourceGeometry {
     }
     pub fn negative_quorum(&self) -> usize {
         self.disks() - self.write_quorum() + 1
+    }
+    /// True when surviving initialized source roots are strictly below `data_blocks`
+    /// and verified absent cohort roots reach `write_quorum`.
+    pub fn is_quorum_retired(&self, surviving_snapshots: usize, verified_missing_roots: usize) -> bool {
+        self.data_blocks > 0 && surviving_snapshots < self.data_blocks && verified_missing_roots >= self.write_quorum()
     }
     pub fn validate(&self) -> Result<()> {
         let n = self
@@ -233,6 +247,24 @@ impl SourceGeometry {
             }
         }
         Ok(())
+    }
+}
+
+/// Directory discovery floor for set-wide multipart staging scans.
+pub fn multipart_metadata_discovery_quorum(drives_per_set: usize, default_parity_count: usize) -> usize {
+    if default_parity_count == 0 {
+        drives_per_set
+    } else {
+        (drives_per_set / 2).max(1)
+    }
+}
+
+/// Authoritative zero-size upload metadata read quorum (`ceil(N / 2)` when parity > 0).
+pub fn multipart_metadata_read_quorum(drives_per_set: usize, default_parity_count: usize) -> usize {
+    if default_parity_count == 0 {
+        drives_per_set
+    } else {
+        drives_per_set.saturating_sub(multipart_metadata_discovery_quorum(drives_per_set, default_parity_count))
     }
 }
 
@@ -699,9 +731,6 @@ pub enum MultipartSourceOperation {
         expected: MultipartSourceSnapshot,
         round: MultipartAbortRound,
     },
-    PrepareMissingAbort {
-        round: MultipartAbortRound,
-    },
     CommitAbort {
         expected: MultipartSourceSnapshot,
         certificate: MultipartAbortCertificate,
@@ -795,9 +824,6 @@ impl MultipartSourceRequest {
                     return Err(DiskError::ConditionalDeleteConflict);
                 }
             }
-            MultipartSourceOperation::PrepareMissingAbort { round } => {
-                round.validate()?;
-            }
             MultipartSourceOperation::CommitAbort { expected, certificate }
             | MultipartSourceOperation::DeleteAborted { expected, certificate } => {
                 certificate.validate_shape()?;
@@ -832,7 +858,6 @@ impl MultipartSourceRequest {
             | MultipartSourceOperation::Activate { expected, .. }
             | MultipartSourceOperation::SealConsumedTerminal { expected, .. } => Some(&expected.lineage),
             MultipartSourceOperation::UndoAndClaim { expected, .. } => Some(&expected.lineage),
-            MultipartSourceOperation::PrepareMissingAbort { round } => Some(&round.lineage),
             MultipartSourceOperation::ConfirmTerminal { publication, .. } => Some(&publication.lineage),
         };
         if let Some(lineage) = lineage {
@@ -947,13 +972,6 @@ impl MultipartSourceResponse {
             {
                 proof.verify_with_authority(authority)
             }
-            (Self::AbortPrepared(proof), MultipartSourceOperation::PrepareMissingAbort { round })
-                if proof.kind == MultipartAbortProofKind::RootMissing
-                    && proof.round == *round
-                    && proof.challenge == round.round =>
-            {
-                proof.verify_with_authority(authority)
-            }
             (Self::AbortCommitted(proof), MultipartSourceOperation::CommitAbort { certificate, expected })
             | (Self::AbortDeleted(proof), MultipartSourceOperation::DeleteAborted { certificate, expected })
                 if proof.round == certificate.round
@@ -1030,6 +1048,297 @@ impl MultipartSourceResponse {
                 && proof.snapshot.publication.as_ref() == Some(publication) =>
             {
                 proof.verify_with_authority(authority)
+            }
+            _ => Err(DiskError::FileCorrupt),
+        }
+    }
+}
+
+/// Non-exhaustive v2 source inspection carrying both v1 and v2 abort certificates.
+#[non_exhaustive]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultipartSourceV2Inspection {
+    pub disk_id: Uuid,
+    pub snapshot: Option<MultipartSourceSnapshot>,
+    pub original: Option<Bytes>,
+    pub recovery: Option<MultipartRecoveryRound>,
+    pub negative_certificate: Option<MultipartCertificate>,
+    pub ready_certificate: Option<MultipartCertificate>,
+    pub terminal_certificate: Vec<MultipartSourceProof>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root_missing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_round: Option<MultipartAbortRound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_v1_certificate: Option<MultipartAbortCertificate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_v2_certificate: Option<MultipartAbortV2Certificate>,
+}
+
+/// Non-exhaustive v2 operations negotiated over `RecoverMultipartSource` with `protocol_version = 2`.
+#[non_exhaustive]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MultipartSourceV2Operation {
+    Inspect {
+        lineage: Option<SourceLineage>,
+    },
+    PrepareAbort {
+        expected: MultipartSourceSnapshot,
+        round: MultipartAbortRound,
+    },
+    PrepareMissingAbort {
+        round: MultipartAbortRound,
+    },
+    CommitAbort {
+        expected: MultipartSourceSnapshot,
+        certificate: MultipartAbortV2Certificate,
+    },
+    DeleteAborted {
+        expected: MultipartSourceSnapshot,
+        certificate: MultipartAbortV2Certificate,
+    },
+    ConfirmCleanupTarget {
+        expected: MultipartSourceSnapshot,
+        publication: PublicationIdentity,
+        challenge: Uuid,
+    },
+}
+impl MultipartSourceV2Operation {
+    /// Read-only inspection, absent-root fencing, and historical target confirmation
+    /// do not mutate on-disk namespace metadata.
+    pub fn is_mutation(&self) -> bool {
+        !matches!(
+            self,
+            Self::Inspect { .. } | Self::PrepareMissingAbort { .. } | Self::ConfirmCleanupTarget { .. }
+        )
+    }
+    pub fn max_wire_payload_bytes() -> usize {
+        MULTIPART_SOURCE_MAX_PAYLOAD_BYTES
+    }
+}
+
+#[non_exhaustive]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultipartSourceV2Request {
+    pub protocol_version: u16,
+    pub path: String,
+    pub operation: MultipartSourceV2Operation,
+}
+impl MultipartSourceV2Request {
+    pub fn new(path: impl Into<String>, operation: MultipartSourceV2Operation) -> Self {
+        Self {
+            protocol_version: MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION,
+            path: path.into(),
+            operation,
+        }
+    }
+    pub fn prepare_wire(&mut self) -> Result<()> {
+        self.validate()?;
+        match &mut self.operation {
+            MultipartSourceV2Operation::CommitAbort { certificate, .. }
+            | MultipartSourceV2Operation::DeleteAborted { certificate, .. } => certificate.prepare_wire(),
+            _ => Ok(()),
+        }
+    }
+    pub fn validate_wire(&self) -> Result<()> {
+        self.validate()?;
+        match &self.operation {
+            MultipartSourceV2Operation::CommitAbort { certificate, .. }
+            | MultipartSourceV2Operation::DeleteAborted { certificate, .. } => certificate.validate_wire(),
+            _ => Ok(()),
+        }
+    }
+    pub fn validate(&self) -> Result<()> {
+        if self.protocol_version != MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION {
+            return Err(DiskError::UnsupportedDisk);
+        }
+        validate_path(&self.path)?;
+        match &self.operation {
+            MultipartSourceV2Operation::Inspect { .. } => {}
+            MultipartSourceV2Operation::PrepareAbort { expected, round } => {
+                round.validate()?;
+                if expected.lineage != round.lineage {
+                    return Err(DiskError::ConditionalDeleteConflict);
+                }
+            }
+            MultipartSourceV2Operation::PrepareMissingAbort { round } => {
+                round.validate()?;
+            }
+            MultipartSourceV2Operation::CommitAbort { expected, certificate }
+            | MultipartSourceV2Operation::DeleteAborted { expected, certificate } => {
+                certificate.validate_shape()?;
+                if expected.lineage != certificate.round.lineage || expected.phase != MultipartSourcePhase::Aborting {
+                    return Err(DiskError::ConditionalDeleteConflict);
+                }
+            }
+            MultipartSourceV2Operation::ConfirmCleanupTarget {
+                expected,
+                publication,
+                challenge,
+            } => {
+                publication.lineage.validate()?;
+                if expected.lineage != publication.lineage
+                    || expected.phase != MultipartSourcePhase::Aborting
+                    || challenge.is_nil()
+                {
+                    return Err(DiskError::ConditionalDeleteConflict);
+                }
+            }
+        }
+        let lineage = match &self.operation {
+            MultipartSourceV2Operation::Inspect { lineage } => lineage.as_ref(),
+            MultipartSourceV2Operation::PrepareAbort { expected, .. }
+            | MultipartSourceV2Operation::CommitAbort { expected, .. }
+            | MultipartSourceV2Operation::DeleteAborted { expected, .. }
+            | MultipartSourceV2Operation::ConfirmCleanupTarget { expected, .. } => Some(&expected.lineage),
+            MultipartSourceV2Operation::PrepareMissingAbort { round } => Some(&round.lineage),
+        };
+        if let Some(lineage) = lineage {
+            lineage.validate()?;
+            if lineage.path != self.path {
+                return Err(DiskError::ConditionalDeleteConflict);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[non_exhaustive]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "result", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MultipartSourceV2Response {
+    Inspected(Box<MultipartSourceV2Inspection>),
+    AbortPrepared(MultipartAbortV2Proof),
+    AbortCommitted(MultipartAbortV2Proof),
+    AbortDeleted(MultipartAbortV2Proof),
+    CleanupTargetConfirmed(MultipartAbortV2Proof),
+}
+impl MultipartSourceV2Response {
+    pub fn prepare_wire(&mut self) -> Result<()> {
+        match self {
+            Self::Inspected(inspection) => {
+                if let Some(certificate) = &mut inspection.negative_certificate {
+                    certificate.prepare_wire()?;
+                }
+                if let Some(certificate) = &mut inspection.ready_certificate {
+                    certificate.prepare_wire()?;
+                }
+                if let Some(certificate) = &mut inspection.abort_v1_certificate {
+                    certificate.prepare_wire()?;
+                }
+                if let Some(certificate) = &mut inspection.abort_v2_certificate {
+                    certificate.prepare_wire()?;
+                }
+                if inspection.terminal_certificate.len() > 16 {
+                    return Err(DiskError::FileCorrupt);
+                }
+                for proof in &mut inspection.terminal_certificate {
+                    proof.prepare_wire()?;
+                }
+                Ok(())
+            }
+            Self::AbortPrepared(proof)
+            | Self::AbortCommitted(proof)
+            | Self::AbortDeleted(proof)
+            | Self::CleanupTargetConfirmed(proof) => proof.prepare_wire(),
+        }
+    }
+    pub fn validate_wire(&self) -> Result<()> {
+        match self {
+            Self::Inspected(inspection) => {
+                if let Some(certificate) = &inspection.negative_certificate {
+                    certificate.validate_wire()?;
+                }
+                if let Some(certificate) = &inspection.ready_certificate {
+                    certificate.validate_wire()?;
+                }
+                if let Some(certificate) = &inspection.abort_v1_certificate {
+                    certificate.validate_wire()?;
+                }
+                if let Some(certificate) = &inspection.abort_v2_certificate {
+                    certificate.validate_wire()?;
+                }
+                if inspection.terminal_certificate.len() > 16 {
+                    return Err(DiskError::FileCorrupt);
+                }
+                for proof in &inspection.terminal_certificate {
+                    proof.verify()?;
+                }
+                Ok(())
+            }
+            Self::AbortPrepared(proof)
+            | Self::AbortCommitted(proof)
+            | Self::AbortDeleted(proof)
+            | Self::CleanupTargetConfirmed(proof) => proof.verify(),
+        }
+    }
+    pub fn validate_for(&self, request: &MultipartSourceV2Request) -> Result<()> {
+        self.validate_for_with_authority(request, &ProofVerificationContext::RpcOnly)
+    }
+    pub fn validate_for_with_authority(
+        &self,
+        request: &MultipartSourceV2Request,
+        authority: &ProofVerificationContext,
+    ) -> Result<()> {
+        request.validate()?;
+        match (self, &request.operation) {
+            (Self::AbortPrepared(proof), MultipartSourceV2Operation::PrepareAbort { round, expected })
+                if proof.kind == MultipartAbortV2ProofKind::Prepared
+                    && proof.round == *round
+                    && proof.challenge == round.round
+                    && proof.snapshot.disk_id == expected.disk_id
+                    && proof.snapshot.physical_slot == expected.physical_slot =>
+            {
+                proof.verify_with_authority(authority)
+            }
+            (Self::AbortPrepared(proof), MultipartSourceV2Operation::PrepareMissingAbort { round })
+                if proof.kind == MultipartAbortV2ProofKind::RootMissing
+                    && proof.round == *round
+                    && proof.challenge == round.round =>
+            {
+                proof.verify_with_authority(authority)
+            }
+            (Self::AbortCommitted(proof), MultipartSourceV2Operation::CommitAbort { certificate, expected })
+            | (Self::AbortDeleted(proof), MultipartSourceV2Operation::DeleteAborted { certificate, expected })
+                if proof.round == certificate.round
+                    && proof.challenge == certificate.round.round
+                    && proof.snapshot.disk_id == expected.disk_id
+                    && proof.snapshot.physical_slot == expected.physical_slot
+                    && proof.certificate_sha256 == Some(certificate.digest()?)
+                    && matches!(
+                        (self, proof.kind),
+                        (Self::AbortCommitted(_), MultipartAbortV2ProofKind::Committed)
+                            | (Self::AbortDeleted(_), MultipartAbortV2ProofKind::Deleted)
+                    ) =>
+            {
+                proof.verify_with_authority(authority)
+            }
+            (
+                Self::CleanupTargetConfirmed(proof),
+                MultipartSourceV2Operation::ConfirmCleanupTarget {
+                    expected,
+                    publication,
+                    challenge,
+                },
+            ) if proof.kind == MultipartAbortV2ProofKind::CleanupTarget
+                && proof.challenge == *challenge
+                && proof.publication.as_ref() == Some(publication)
+                && proof.snapshot == *expected =>
+            {
+                proof.verify_with_authority(authority)
+            }
+            (Self::Inspected(inspection), MultipartSourceV2Operation::Inspect { .. }) if !inspection.disk_id.is_nil() => {
+                if inspection
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.lineage.path != request.path || snapshot.disk_id != inspection.disk_id)
+                {
+                    return Err(DiskError::FileCorrupt);
+                }
+                Ok(())
             }
             _ => Err(DiskError::FileCorrupt),
         }

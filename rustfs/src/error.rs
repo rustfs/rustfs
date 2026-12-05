@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use crate::storage_api::error::contract::{StorageErrorCode, range::HTTPRangeError};
-use crate::storage_api::error::{PoolMetadataError, QuotaError, StorageError, unreadable_config_refusal};
+use crate::storage_api::error::{
+    ForegroundWriteRejectionReason, PoolMetadataError, QuotaError, StorageError, unreadable_config_refusal,
+};
 use http::StatusCode;
 use rustfs_io_metrics::internode_metrics::{INTERNODE_OPERATION_PUT_FILE_CAPABILITY, INTERNODE_OPERATION_PUT_FILE_STREAM};
 use rustfs_kms::KmsUnavailableError;
@@ -241,12 +243,12 @@ pub(crate) enum ForegroundWriteAdmissionOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ForegroundWriteAdmissionError {
     pub op: ForegroundWriteAdmissionOp,
-    pub reason: crate::storage::concurrency::ForegroundWriteRejectionReason,
+    pub reason: ForegroundWriteRejectionReason,
 }
 
 impl ForegroundWriteAdmissionError {
     pub(crate) const fn subcause(self) -> &'static str {
-        use crate::storage::concurrency::ForegroundWriteRejectionReason::{QueueFull, WaitTimeout};
+        use ForegroundWriteRejectionReason::{QueueFull, WaitTimeout};
         match (self.op, self.reason) {
             (ForegroundWriteAdmissionOp::LargePut, QueueFull) => "foreground_write_large_put_queue_full",
             (ForegroundWriteAdmissionOp::LargePut, WaitTimeout) => "foreground_write_large_put_wait_timeout",
@@ -268,7 +270,7 @@ impl std::error::Error for ForegroundWriteAdmissionError {}
 
 pub(crate) fn foreground_write_slowdown_error(
     op: ForegroundWriteAdmissionOp,
-    reason: crate::storage::concurrency::ForegroundWriteRejectionReason,
+    reason: ForegroundWriteRejectionReason,
 ) -> rustfs_s3_types::S3Error {
     let mut err = rustfs_s3_types::S3Error::with_message(
         S3ErrorCode::SlowDown,
@@ -782,6 +784,32 @@ pub(crate) fn classify_s3_503_subcause(
         return "server_not_ready";
     }
     "service_unavailable_other"
+}
+
+/// Classify a 503-equivalent `ApiError` into `(code_label, subcause)` for
+/// multi-object responses (such as `DeleteObjects`) that embed per-key errors
+/// in an HTTP 200 body and therefore bypass the HTTP 503 middleware counter.
+pub(crate) fn classify_api_error_503(api_error: &ApiError) -> Option<(&'static str, &'static str)> {
+    let code_label = match &api_error.code {
+        S3ErrorCode::ServiceUnavailable => "ServiceUnavailable",
+        S3ErrorCode::SlowDown => "SlowDown",
+        S3ErrorCode::Busy => "Busy",
+        S3ErrorCode::Custom(name) if &**name == SLOW_DOWN_READ_CODE => "SlowDownRead",
+        _ => return None,
+    };
+    let source = api_error
+        .source
+        .as_deref()
+        .map(|err| err as &(dyn std::error::Error + 'static));
+    // Mirror `From<ApiError> for S3Error`, which attaches `x-rustfs-error-cause`
+    // via `service_unavailable_cause` before gateway 503 classification runs.
+    let subcause = if api_error.code == S3ErrorCode::ServiceUnavailable {
+        source.and_then(service_unavailable_cause)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| classify_s3_503_subcause(&api_error.code, Some(api_error.message.as_str()), None, source));
+    Some((code_label, subcause))
 }
 
 fn classify_503_source_chain(source: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
@@ -3281,7 +3309,7 @@ mod tests {
 
     #[test]
     fn test_classify_s3_503_subcause_splits_foreground_write_ops_and_reasons() {
-        use crate::storage::concurrency::ForegroundWriteRejectionReason::{QueueFull, WaitTimeout};
+        use ForegroundWriteRejectionReason::{QueueFull, WaitTimeout};
 
         for (op, reason, expected) in [
             (ForegroundWriteAdmissionOp::LargePut, QueueFull, "foreground_write_large_put_queue_full"),
@@ -3340,6 +3368,49 @@ mod tests {
             ),
             "namespace_lock_timeout"
         );
+    }
+
+    #[test]
+    fn test_classify_api_error_503_preserves_namespace_lock_subcauses() {
+        let lock_timeout = ApiError::from(StorageError::Lock(LockError::Timeout {
+            resource: "bucket/hot-key".to_owned(),
+            timeout: std::time::Duration::from_secs(5),
+        }));
+        assert_eq!(
+            classify_api_error_503(&lock_timeout),
+            Some(("ServiceUnavailable", "namespace_lock_timeout"))
+        );
+
+        let lock_quorum = ApiError::from(StorageError::NamespaceLockQuorumUnavailable {
+            mode: "delete_objects_commit",
+            bucket: "bucket".to_owned(),
+            object: "hot-key".to_owned(),
+            required: 3,
+            achieved: 1,
+        });
+        assert_eq!(
+            classify_api_error_503(&lock_quorum),
+            Some(("ServiceUnavailable", "namespace_lock_unavailable"))
+        );
+
+        let lock_unavailable = ApiError::from(StorageError::Lock(LockError::QuorumNotReached {
+            required: 3,
+            achieved: 1,
+        }));
+        assert_eq!(
+            classify_api_error_503(&lock_unavailable),
+            Some(("ServiceUnavailable", "namespace_lock_unavailable"))
+        );
+
+        assert_eq!(
+            classify_api_error_503(&ApiError::from(StorageError::ErasureWriteQuorum)),
+            Some(("ServiceUnavailable", "storage_write_quorum"))
+        );
+        assert_eq!(
+            classify_api_error_503(&ApiError::from(StorageError::ErasureReadQuorum)),
+            Some(("ServiceUnavailable", "storage_read_quorum"))
+        );
+        assert_eq!(classify_api_error_503(&ApiError::from(StorageError::PreconditionFailed)), None);
     }
 
     #[test]

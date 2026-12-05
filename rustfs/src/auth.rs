@@ -1075,7 +1075,11 @@ pub(crate) fn reject_unsigned_extension_headers_on_signed_request(header: &Heade
     reject_unsigned_headers_matching(header, query, is_extension_header)
 }
 
-fn reject_unsigned_headers_matching(header: &HeaderMap, query: Option<&str>, check_header: fn(&str) -> bool) -> OwnedResult<()> {
+pub(crate) fn reject_unsigned_headers_matching(
+    header: &HeaderMap,
+    query: Option<&str>,
+    check_header: fn(&str) -> bool,
+) -> OwnedResult<()> {
     reject_unsigned_presigned_headers_matching(header, query, check_header)?;
 
     for value in header.get_all(http::header::AUTHORIZATION) {

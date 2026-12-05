@@ -69,12 +69,26 @@ iostat -xz 5 > telemetry/iostat.txt &
 | Knob | Default | Controls | Validating stage | Risk if widened |
 | --- | --- | --- | --- | --- |
 | `RUSTFS_ERASURE_SHARD_BYTES` | `0` | `erasure_block_size_for` in `crates/filemeta/src/fileinfo.rs` derives a new user-object block from data-shard count times this byte value. Zero selects the historical 1 MiB block. Validation limits live in `crates/config/src/constants/object.rs`. Cached at first use. | Stripe count, `erasure_encode_cpu`, GET path, range bytes, TTFB and RSS | Changes geometry across pools and storage classes, direct-write eligibility and bitrot frame size |
-| `RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES` | 32MiB (`crates/ecstore/src/erasure/coding/encode.rs`) | EC encode producer/consumer memory budget (blocks queued between encode and shard write) | `set_disk_encode` P95 + `rustfs_ec_encode_inflight_bytes_current` | RSS growth under high concurrency |
+| `RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES` | 32 MiB without an automatic profile | Fixed per-stream encode queue capacity input in integer bytes. An explicit valid value overrides the automatic profile. | `set_disk_encode` P95 + `rustfs_ec_encode_inflight_bytes_current` | RSS growth under high concurrency |
 | `RUSTFS_ERASURE_ENCODE_BYTESMUT_INGEST` | `true` | Streaming encode reads into an owned, EC-sized buffer, avoiding the input-to-encoder block copy. Set `false` to select the previous streaming Vec ingest path; batched encode always uses owned buffers. Cached at first use. | `erasure_encode_cpu`, PUT throughput and RSS | No disk-format change; queue budget does not bound total process memory |
 | `RUSTFS_OBJECT_IO_BUFFER_SIZE` | 128KiB (`crates/config/src/constants/object.rs`) | Streaming read-in / write-out block size | `ingress_prepare`, `set_disk_encode` | Larger buffers = fewer polls, more resident memory |
 | `RUSTFS_OBJECT_DUPLEX_BUFFER_SIZE` | 4MiB (`crates/config/src/constants/object.rs`) | Duplex pipe capacity (shared; PUT uses it less than GET) | `set_disk_encode` feed smoothness | Memory per in-flight request |
 | `RUSTFS_DURABILITY_MODE` / `RUSTFS_DRIVE_SYNC_ENABLE` | mode-dependent | Per-shard fsync/sync discipline on commit | `set_disk_rename` P99 | Weakening it changes the durability contract — a deliberate tradeoff, never a free win |
 | `RUSTFS_RUNTIME_WORKER_THREADS` / `RUSTFS_RUNTIME_MAX_BLOCKING_THREADS` | Tokio defaults | Async workers + `spawn_blocking` pool feeding per-block encode | `set_disk_encode` P95 + mpstat | Oversubscription |
+
+#### Automatic encode queue sizing
+
+Leave `RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES` unset and set all three profile inputs to positive integers before starting RustFS. For example, set `RUSTFS_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC=70`, `RUSTFS_ERASURE_ENCODE_AUTO_BUFFER_MS=80`, and `RUSTFS_ERASURE_ENCODE_AUTO_PEAK_STREAMS=24`. Measure sustainable logical MiB/s per stream with the intended CPU quota, disks, peer network, EC layout, and write concurrency. Use a short producer stall you intend to buffer for the window, and count peak simultaneous EC encode streams across the process, including all pools, PUTs, and multipart parts.
+
+Storage startup snapshots the profile and effective host or cgroup memory. The per-stream allowance is the smaller of 5% of effective total memory and half of available memory, divided by peak streams. Each streaming or batched pipeline converts the target window into blocks using its actual logical block size, then limits the selected tier using the encoded shard size and space for the queue, producer, writer, and ingest buffer. Automatic sizing keeps at least one slot even when the estimate cannot fit. Overall process memory also includes codec workspace, transport buffers, allocators, and other workloads.
+
+An incomplete, zero, or invalid profile or unavailable memory detection uses the historical 32 MiB input. A malformed explicit byte override likewise falls back to 32 MiB. An explicit zero keeps the historical one-slot behavior. Restart to apply changes and check the `ec_encode_queue_budget` startup event for the selected automatic allowance. To return to fixed sizing, set the byte override or remove the automatic profile.
+
+Set `RUSTFS_ERASURE_ENCODE_AUTO_ADAPTIVE=true` alongside a complete automatic profile to refresh the budget for new encode streams. When writes arrive, the first stream after a two-second sampling interval schedules a refreshed host or cgroup memory observation off the async executor. Each new stream divides the budget by the larger of configured peak streams and the current active count. The startup node allowance remains the ceiling.
+
+At 10% memory headroom or below, with an unavailable sample, or while the last observation is six seconds old, new streams use one slot. Two sends that each waited at least 50 ms on a full queue in a sampling window halve the logical buffering target. Three consecutive observations with at least 20% memory headroom and lower pressure restore the corresponding tier. Existing streams keep the capacity selected when they opened. The estimate leaves admission and total process memory to their respective controls. An explicit byte override also takes precedence over adaptive mode.
+
+The `ec_encode_queue_pressure` event records pressure changes. Enable debug logging for `rustfs_ecstore::erasure::coding::encode` to see `ec_encode_queue_capacity` with the selected blocks for each new adaptive stream.
 
 #### Per-disk fsync worker concurrency experiment
 

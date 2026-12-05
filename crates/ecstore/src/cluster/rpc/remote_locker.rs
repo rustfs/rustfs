@@ -1247,15 +1247,18 @@ impl RemoteClient {
         Fut: Future<Output = std::result::Result<T, tonic::Status>> + Send + 'static,
         T: Send + 'static,
     {
-        self.execute_rpc_until(op, resource_summary, Instant::now() + deadline, future, cleanup)
+        self.execute_rpc_until(op, resource_summary, deadline, Instant::now() + deadline, false, future, cleanup)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_rpc_until<T, Fut>(
         &self,
         op: &'static str,
         resource_summary: &str,
+        rpc_timeout: Duration,
         rpc_deadline: Instant,
+        caller_budget_truncated: bool,
         future: Fut,
         cleanup: RpcCleanup<'_, T>,
     ) -> std::result::Result<T, LockError>
@@ -1333,9 +1336,23 @@ impl RemoteClient {
             Some(Ok(Err(err))) => {
                 let reason = err.to_string();
                 if err.code() == tonic::Code::DeadlineExceeded {
+                    if caller_budget_truncated {
+                        debug!(
+                            addr = %self.addr,
+                            op,
+                            caller_budget_ms = deadline.as_millis(),
+                            rpc_timeout_ms = rpc_timeout.as_millis(),
+                            resource_summary,
+                            "Remote lock RPC hit truncated caller budget deadline exceeded; skipping peer breaker and eviction"
+                        );
+                        if let Some(late_failure) = late_failure.take() {
+                            drop(tokio::spawn(late_failure(()).in_current_span()));
+                        }
+                        return Err(LockError::timeout(format!("remote lock RPC {op} on {}", self.addr), deadline));
+                    }
                     rustfs_io_metrics::lock_metrics::record_remote_lock_rpc_timeout(&self.addr, op);
-                    self.record_request_timeout(op, deadline, token);
-                    let (log_timeout, suppressed_timeouts) = self.timeout_log_decision(op, deadline);
+                    self.record_request_timeout(op, rpc_timeout, token);
+                    let (log_timeout, suppressed_timeouts) = self.timeout_log_decision(op, rpc_timeout);
                     if Self::is_scanner_leader_lock(resource_summary) {
                         debug!(
                             addr = %self.addr,
@@ -1371,7 +1388,7 @@ impl RemoteClient {
                         &reason,
                         resource_summary,
                         EvictionTrigger::Timeout,
-                        deadline,
+                        rpc_timeout,
                         batch_deadline.is_some(),
                     )
                     .await;
@@ -1384,7 +1401,7 @@ impl RemoteClient {
                 // the offline threshold for no benefit. See issue #4567.
                 let transport_failure = Self::is_transport_failure(&err);
                 if transport_failure {
-                    self.record_request_timeout(op, deadline, token);
+                    self.record_request_timeout(op, rpc_timeout, token);
                 }
                 if Self::is_scanner_leader_lock(resource_summary) {
                     debug!(
@@ -1398,7 +1415,7 @@ impl RemoteClient {
                         "Remote lock RPC returned tonic error for scanner leader lock"
                     );
                 } else if transport_failure {
-                    let (log_failure, suppressed_failures) = self.timeout_log_decision(op, deadline);
+                    let (log_failure, suppressed_failures) = self.timeout_log_decision(op, rpc_timeout);
                     if log_failure {
                         warn!(
                             addr = %self.addr,
@@ -1446,7 +1463,7 @@ impl RemoteClient {
                         &reason,
                         resource_summary,
                         EvictionTrigger::Transport,
-                        deadline,
+                        rpc_timeout,
                         batch_deadline.is_some(),
                     )
                     .await;
@@ -1470,10 +1487,23 @@ impl RemoteClient {
                 Err(LockError::internal(format!("{op} RPC future panicked")))
             }
             None => {
+                if caller_budget_truncated {
+                    debug!(
+                        addr = %self.addr,
+                        op,
+                        caller_budget_ms = deadline.as_millis(),
+                        rpc_timeout_ms = rpc_timeout.as_millis(),
+                        resource_summary,
+                        "Remote lock RPC expired on truncated caller budget; detaching without peer breaker or eviction"
+                    );
+                    // Continue draining the abandoned stream for late cleanup without poisoning peer health.
+                    drop(rpc);
+                    return Err(LockError::timeout(format!("remote lock RPC {op} on {}", self.addr), deadline));
+                }
                 let reason = format!("RPC timed out after {deadline:?}");
                 rustfs_io_metrics::lock_metrics::record_remote_lock_rpc_timeout(&self.addr, op);
-                self.record_request_timeout(op, deadline, token);
-                let (log_timeout, suppressed_timeouts) = self.timeout_log_decision(op, deadline);
+                self.record_request_timeout(op, rpc_timeout, token);
+                let (log_timeout, suppressed_timeouts) = self.timeout_log_decision(op, rpc_timeout);
                 if Self::is_scanner_leader_lock(resource_summary) {
                     debug!(
                         addr = %self.addr,
@@ -1508,7 +1538,7 @@ impl RemoteClient {
                     &reason,
                     resource_summary,
                     EvictionTrigger::Timeout,
-                    deadline,
+                    rpc_timeout,
                     batch_deadline.is_some(),
                 )
                 .await;
@@ -1586,115 +1616,26 @@ impl RemoteClient {
             wait_start_time: None,
         }
     }
-}
 
-#[async_trait]
-impl LockClient for RemoteClient {
-    async fn acquire_lock(&self, request: &LockRequest) -> Result<LockResponse> {
-        let admission = match self.admit_lock_request_guard("lock") {
-            Some(admission) => admission,
-            None => return Ok(Self::rpc_backoff_failure_response(request)),
-        };
-
-        let rpc_timeout = Self::rpc_timeout();
-        let bounded_request = Self::bounded_acquire_request(request, rpc_timeout);
-        let mut client = match self.get_client().await {
-            Ok(client) => client,
-            Err(err) => {
-                self.record_request_timeout("lock", rpc_timeout, admission.admission);
-                return Err(err);
-            }
-        };
-        let resource_summary = request.resource.to_string();
-        let args = match serde_json::to_string(&bounded_request) {
-            Ok(args) => args,
-            Err(err) => {
-                return Err(LockError::internal(format!("Failed to serialize request: {err}")));
-            }
-        };
-        let mut req = Request::new(GenerallyLockRequest { args });
-        req.set_timeout(rpc_timeout);
-        if let Err(err) = attach_lock_mutation_body_digest(&mut req) {
-            return Err(err.into());
-        }
-        let late = self.late_release_hook(request.lock_id.clone());
-        let late_failure = self.late_release_failure_hook(vec![request.lock_id.clone()]);
-
-        let resp = match self
-            .execute_rpc(
-                "lock",
-                &resource_summary,
-                rpc_timeout,
-                async move { client.lock(req).await },
-                RpcCleanup::new(late, late_failure, Some(admission)),
-            )
-            .await
-        {
-            Ok(resp) => resp.into_inner(),
-            Err(err @ LockError::Timeout { .. }) => {
-                return Ok(Self::rpc_timeout_failure_response(request, &err));
-            }
-            Err(err) => return Ok(Self::rpc_failure_response(request, &err)),
-        };
-
-        // Check if the lock acquisition was successful
-        if resp.success {
-            let lock_info = Self::build_lock_info(request, resp.lock_info);
-            match decode_cache_fence_stamp(resp.cache_fence_stamp.as_ref()) {
-                Some(stamp) => Ok(LockResponse::success_with_cache_fence_stamp(lock_info, std::time::Duration::ZERO, stamp)),
-                None => Ok(LockResponse::success(lock_info, std::time::Duration::ZERO)),
-            }
-        } else {
-            // Lock acquisition failed
-            Ok(LockResponse::failure(
-                resp.error_info
-                    .unwrap_or_else(|| "Lock acquisition failed on remote server".to_string()),
-                std::time::Duration::ZERO,
-            ))
-        }
+    /// Treat a batch lock call as caller-truncated only when the caller's
+    /// remaining deadline at entry is strictly less than half of `rpc_timeout`.
+    /// Callers passing `Instant::now() + rpc_timeout` with a few milliseconds
+    /// of pre-call setup (for example `client.is_local().await`) retain full
+    /// timeout accounting, breaker escalation, and connection eviction on
+    /// genuine hangs, while short retry-tail deadlines cannot poison healthy
+    /// peer channels.
+    fn is_caller_budget_truncated(remaining: Duration, rpc_timeout: Duration) -> bool {
+        remaining < rpc_timeout / 2
     }
 
-    async fn acquire_locks_batch(&self, requests: &[LockRequest]) -> Result<Vec<LockResponse>> {
-        let deadline = Instant::now() + Self::rpc_timeout();
-        let outcomes = self.acquire_locks_batch_until(requests, deadline).await;
-        Ok(requests
-            .iter()
-            .zip(outcomes)
-            .map(|(request, outcome)| match outcome {
-                BatchAcquireOutcome::Granted {
-                    lock_info,
-                    wait_time,
-                    cache_fence_stamp,
-                } => {
-                    let lock_info = lock_info
-                        .map(|info| *info)
-                        .unwrap_or_else(|| Self::build_lock_info(request, None));
-                    match cache_fence_stamp {
-                        Some(stamp) => LockResponse::success_with_cache_fence_stamp(lock_info, wait_time, stamp),
-                        None => LockResponse::success(lock_info, wait_time),
-                    }
-                }
-                BatchAcquireOutcome::Ambiguous {
-                    error: error @ LockError::Timeout { .. },
-                    ..
-                } => Self::rpc_timeout_failure_response(request, &error),
-                BatchAcquireOutcome::Ambiguous { error, .. } => Self::rpc_failure_response(request, &error),
-                BatchAcquireOutcome::RetryableNoGrant { error } | BatchAcquireOutcome::TerminalNoGrant { error } => {
-                    // An explicit contention result is a normal backend failure, not a transport failure.
-                    match error {
-                        error @ LockError::Timeout { .. } => Self::rpc_timeout_failure_response(request, &error),
-                        LockError::Internal { message } => LockResponse::failure(message, Duration::ZERO),
-                        error => LockResponse::failure(error.to_string(), Duration::ZERO),
-                    }
-                }
-            })
-            .collect())
-    }
-
-    async fn acquire_locks_batch_until(&self, requests: &[LockRequest], total_deadline: Instant) -> Vec<BatchAcquireOutcome> {
+    async fn acquire_locks_batch_with_budget(
+        &self,
+        requests: &[LockRequest],
+        rpc_timeout: Duration,
+        rpc_deadline: Instant,
+        caller_budget_truncated: bool,
+    ) -> Vec<BatchAcquireOutcome> {
         let entered = Instant::now();
-        let rpc_timeout = Self::rpc_timeout();
-        let rpc_deadline = entered.checked_add(rpc_timeout).unwrap_or(total_deadline).min(total_deadline);
         let no_grant = |error: LockError| {
             requests
                 .iter()
@@ -1779,7 +1720,9 @@ impl LockClient for RemoteClient {
             .execute_rpc_until(
                 "lock_batch",
                 &resource_summary,
+                rpc_timeout,
                 rpc_deadline,
+                caller_budget_truncated,
                 async move { client.lock_batch(req).await },
                 RpcCleanup::new(late, late_failure, Some(admission)).with_batch_deadline(dispatch.clone()),
             )
@@ -1842,6 +1785,123 @@ impl LockClient for RemoteClient {
             }
         }
         outcomes
+    }
+}
+
+#[async_trait]
+impl LockClient for RemoteClient {
+    async fn acquire_lock(&self, request: &LockRequest) -> Result<LockResponse> {
+        let admission = match self.admit_lock_request_guard("lock") {
+            Some(admission) => admission,
+            None => return Ok(Self::rpc_backoff_failure_response(request)),
+        };
+
+        let rpc_timeout = Self::rpc_timeout();
+        let bounded_request = Self::bounded_acquire_request(request, rpc_timeout);
+        let mut client = match self.get_client().await {
+            Ok(client) => client,
+            Err(err) => {
+                self.record_request_timeout("lock", rpc_timeout, admission.admission);
+                return Err(err);
+            }
+        };
+        let resource_summary = request.resource.to_string();
+        let args = match serde_json::to_string(&bounded_request) {
+            Ok(args) => args,
+            Err(err) => {
+                return Err(LockError::internal(format!("Failed to serialize request: {err}")));
+            }
+        };
+        let mut req = Request::new(GenerallyLockRequest { args });
+        req.set_timeout(rpc_timeout);
+        if let Err(err) = attach_lock_mutation_body_digest(&mut req) {
+            return Err(err.into());
+        }
+        let late = self.late_release_hook(request.lock_id.clone());
+        let late_failure = self.late_release_failure_hook(vec![request.lock_id.clone()]);
+
+        let resp = match self
+            .execute_rpc(
+                "lock",
+                &resource_summary,
+                rpc_timeout,
+                async move { client.lock(req).await },
+                RpcCleanup::new(late, late_failure, Some(admission)),
+            )
+            .await
+        {
+            Ok(resp) => resp.into_inner(),
+            Err(err @ LockError::Timeout { .. }) => {
+                return Ok(Self::rpc_timeout_failure_response(request, &err));
+            }
+            Err(err) => return Ok(Self::rpc_failure_response(request, &err)),
+        };
+
+        // Check if the lock acquisition was successful
+        if resp.success {
+            let lock_info = Self::build_lock_info(request, resp.lock_info);
+            match decode_cache_fence_stamp(resp.cache_fence_stamp.as_ref()) {
+                Some(stamp) => Ok(LockResponse::success_with_cache_fence_stamp(lock_info, std::time::Duration::ZERO, stamp)),
+                None => Ok(LockResponse::success(lock_info, std::time::Duration::ZERO)),
+            }
+        } else {
+            // Lock acquisition failed
+            Ok(LockResponse::failure(
+                resp.error_info
+                    .unwrap_or_else(|| "Lock acquisition failed on remote server".to_string()),
+                std::time::Duration::ZERO,
+            ))
+        }
+    }
+
+    async fn acquire_locks_batch(&self, requests: &[LockRequest]) -> Result<Vec<LockResponse>> {
+        let rpc_timeout = Self::rpc_timeout();
+        let outcomes = self
+            .acquire_locks_batch_with_budget(requests, rpc_timeout, Instant::now() + rpc_timeout, false)
+            .await;
+        Ok(requests
+            .iter()
+            .zip(outcomes)
+            .map(|(request, outcome)| match outcome {
+                BatchAcquireOutcome::Granted {
+                    lock_info,
+                    wait_time,
+                    cache_fence_stamp,
+                } => {
+                    let lock_info = lock_info
+                        .map(|info| *info)
+                        .unwrap_or_else(|| Self::build_lock_info(request, None));
+                    match cache_fence_stamp {
+                        Some(stamp) => LockResponse::success_with_cache_fence_stamp(lock_info, wait_time, stamp),
+                        None => LockResponse::success(lock_info, wait_time),
+                    }
+                }
+                BatchAcquireOutcome::Ambiguous {
+                    error: error @ LockError::Timeout { .. },
+                    ..
+                } => Self::rpc_timeout_failure_response(request, &error),
+                BatchAcquireOutcome::Ambiguous { error, .. } => Self::rpc_failure_response(request, &error),
+                BatchAcquireOutcome::RetryableNoGrant { error } | BatchAcquireOutcome::TerminalNoGrant { error } => {
+                    // An explicit contention result is a normal backend failure, not a transport failure.
+                    match error {
+                        error @ LockError::Timeout { .. } => Self::rpc_timeout_failure_response(request, &error),
+                        LockError::Internal { message } => LockResponse::failure(message, Duration::ZERO),
+                        error => LockResponse::failure(error.to_string(), Duration::ZERO),
+                    }
+                }
+            })
+            .collect())
+    }
+
+    async fn acquire_locks_batch_until(&self, requests: &[LockRequest], total_deadline: Instant) -> Vec<BatchAcquireOutcome> {
+        let entered = Instant::now();
+        let rpc_timeout = Self::rpc_timeout();
+        let full_rpc_deadline = entered.checked_add(rpc_timeout).unwrap_or(total_deadline);
+        let remaining = total_deadline.saturating_duration_since(entered);
+        let caller_budget_truncated = Self::is_caller_budget_truncated(remaining, rpc_timeout);
+        let rpc_deadline = full_rpc_deadline.min(total_deadline);
+        self.acquire_locks_batch_with_budget(requests, rpc_timeout, rpc_deadline, caller_budget_truncated)
+            .await
     }
 
     async fn release(&self, lock_id: &LockId) -> Result<bool> {
@@ -2569,7 +2629,9 @@ mod tests {
             .execute_rpc_until(
                 "lock_batch",
                 "bucket/object",
+                Duration::from_millis(20),
                 deadline,
+                false,
                 async move {
                     // The paused clock guarantees the select's timer is not ready.
                     // Resume only inside this poll, then finish past its deadline.
@@ -2613,7 +2675,9 @@ mod tests {
             .execute_rpc_until(
                 "lock_batch",
                 "bucket/object",
+                Duration::from_millis(20),
                 deadline,
+                false,
                 async move {
                     let _alive = future_alive;
                     std::future::pending::<()>().await;
@@ -2649,7 +2713,9 @@ mod tests {
                 .execute_rpc_until(
                     "lock_batch",
                     "bucket/object",
+                    Duration::from_secs(30),
                     deadline,
+                    false,
                     async move {
                         started_tx.send(()).expect("ready observer");
                         std::future::pending::<()>().await;
@@ -2751,7 +2817,9 @@ mod tests {
                 .execute_rpc_until(
                     "lock_batch",
                     "bucket/object",
+                    Duration::from_secs(1),
                     deadline,
+                    false,
                     async { Err::<(), _>(tonic::Status::internal("backend returned no per-item result",)) },
                     RpcCleanup::new(None, late_failure, None).with_batch_deadline(dispatch),
                 )
@@ -2768,6 +2836,161 @@ mod tests {
             "application error is not a transport timeout"
         );
         reset_lock_peer_health_for_test(addr);
+    }
+
+    #[tokio::test]
+    async fn caller_truncated_batch_deadline_does_not_evict_or_open_breaker() {
+        use crate::cluster::rpc::client::NoOpInterceptor;
+        use tonic::service::Interceptor;
+        use tonic::transport::Endpoint as TonicEndpoint;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dummy peer");
+        let addr = format!("http://{}", listener.local_addr().expect("peer addr"));
+        reset_lock_peer_health_for_test(&addr);
+        let channel = TonicEndpoint::from_shared(addr.clone()).expect("endpoint").connect_lazy();
+        runtime_sources::cache_test_node_channel(addr.clone(), channel).await;
+        assert!(runtime_sources::test_node_channel_is_cached(&addr).await);
+
+        let client = RemoteClient::new(addr.clone());
+        let truncated_deadline = Instant::now() + Duration::from_millis(10);
+        let dispatch = BatchLockRpcDeadline::new(truncated_deadline, Duration::ZERO);
+        let mut request = Request::new(());
+        request.extensions_mut().insert(dispatch.clone());
+        TonicInterceptor::NoOp(NoOpInterceptor)
+            .call(request)
+            .expect("prepare request");
+        dispatch.dispatch_payload_for_test().await.expect("payload dispatched");
+
+        let (complete_tx, complete_rx) = tokio::sync::oneshot::channel::<bool>();
+        let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel();
+        let late: LateCompletion<bool> = Some(Box::new(move |granted| {
+            Box::pin(async move {
+                cleanup_tx.send(granted).expect("cleanup observer");
+            })
+        }));
+
+        let result = client
+            .execute_rpc_until(
+                "lock_batch",
+                "bucket/object",
+                Duration::from_secs(3),
+                truncated_deadline,
+                true,
+                async move {
+                    complete_rx
+                        .await
+                        .map_err(|_| tonic::Status::cancelled("test completion dropped"))
+                },
+                RpcCleanup::new(late, None, client.admit_lock_request_guard("lock_batch")).with_batch_deadline(dispatch),
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(LockError::Timeout { .. })),
+            "truncated caller budget must still return Timeout"
+        );
+        // Complete the detached RPC and verify late cleanup still runs.
+        complete_tx.send(true).expect("complete detached rpc");
+        assert!(
+            timeout(Duration::from_secs(1), cleanup_rx)
+                .await
+                .expect("late cleanup runs")
+                .expect("granted response")
+        );
+
+        let health = lock_peer_health_for_test(&addr);
+        assert_eq!(
+            health.consecutive_timeouts, 0,
+            "truncated caller budget must not increment eviction consecutive_timeouts"
+        );
+        assert_eq!(
+            health.request_consecutive_timeouts, 0,
+            "truncated caller budget must not increment breaker request_consecutive_timeouts"
+        );
+        assert!(
+            health.request_backoff_until.is_none(),
+            "truncated caller budget must not open peer request breaker"
+        );
+        assert!(
+            runtime_sources::test_node_channel_is_cached(&addr).await,
+            "truncated caller budget must not evict healthy cached peer channel"
+        );
+
+        evict_failed_connection_with_reason(&addr, ChannelRebuildReason::LockTimeout, ConnectionEvictionLogLevel::Debug).await;
+        reset_lock_peer_health_for_test(&addr);
+    }
+
+    #[tokio::test]
+    async fn full_rpc_timeout_batch_caller_after_setup_delay_still_records_timeout_and_evicts() {
+        use crate::cluster::rpc::client::NoOpInterceptor;
+        use tonic::service::Interceptor;
+        use tonic::transport::Endpoint as TonicEndpoint;
+
+        // Boundary contract: minor setup overhead on `Instant::now() + rpc_timeout`
+        // must not classify as truncated, whereas genuinely short retry tails must.
+        let rpc_timeout = Duration::from_secs(3);
+        assert!(!RemoteClient::is_caller_budget_truncated(rpc_timeout, rpc_timeout));
+        assert!(!RemoteClient::is_caller_budget_truncated(Duration::from_millis(2_990), rpc_timeout));
+        assert!(!RemoteClient::is_caller_budget_truncated(Duration::from_millis(1_500), rpc_timeout));
+        assert!(RemoteClient::is_caller_budget_truncated(Duration::from_millis(1_499), rpc_timeout));
+        assert!(RemoteClient::is_caller_budget_truncated(Duration::from_micros(142), rpc_timeout));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dummy peer");
+        let addr = format!("http://{}", listener.local_addr().expect("peer addr"));
+        reset_lock_peer_health_for_test(&addr);
+        let channel = TonicEndpoint::from_shared(addr.clone()).expect("endpoint").connect_lazy();
+        runtime_sources::cache_test_node_channel(addr.clone(), channel).await;
+        assert!(runtime_sources::test_node_channel_is_cached(&addr).await);
+
+        // Simulate a caller passing `Instant::now() + rpc_timeout` that spent a few ms
+        // in pre-call setup (e.g. `client.is_local().await`) before entering
+        // `acquire_locks_batch_until`.
+        let configured_timeout = Duration::from_millis(40);
+        let remaining_after_setup = Duration::from_millis(35);
+        assert!(
+            !RemoteClient::is_caller_budget_truncated(remaining_after_setup, configured_timeout),
+            "minor setup overhead must preserve full RPC timeout accounting"
+        );
+        let deadline = Instant::now() + remaining_after_setup;
+        let dispatch = BatchLockRpcDeadline::new(deadline, Duration::ZERO);
+        let mut request = Request::new(());
+        request.extensions_mut().insert(dispatch.clone());
+        TonicInterceptor::NoOp(NoOpInterceptor)
+            .call(request)
+            .expect("prepare request");
+        dispatch.dispatch_payload_for_test().await.expect("payload dispatched");
+
+        let client = RemoteClient::new(addr.clone());
+        let result = client
+            .execute_rpc_until(
+                "lock_batch",
+                "bucket/object",
+                configured_timeout,
+                deadline,
+                RemoteClient::is_caller_budget_truncated(remaining_after_setup, configured_timeout),
+                async move {
+                    std::future::pending::<()>().await;
+                    Ok::<(), tonic::Status>(())
+                },
+                RpcCleanup::new(None, None, client.admit_lock_request_guard("lock_batch")).with_batch_deadline(dispatch),
+            )
+            .await;
+
+        assert!(matches!(result, Err(LockError::Timeout { .. })));
+        let health = lock_peer_health_for_test(&addr);
+        assert_eq!(
+            health.request_consecutive_timeouts, 1,
+            "full-length batch RPC hang must still record breaker timeout"
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while runtime_sources::test_node_channel_is_cached(&addr).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("full-length batch RPC hang must still evict cached channel");
+
+        reset_lock_peer_health_for_test(&addr);
     }
 
     #[tokio::test]

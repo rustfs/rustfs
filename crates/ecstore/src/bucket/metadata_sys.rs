@@ -57,6 +57,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 use uuid::Uuid;
 
+mod hourly_lifecycle;
+
+pub(crate) use hourly_lifecycle::{HOURLY_LIFECYCLE_CONFIG_PREFIX, get_hourly_lifecycle_config_in};
+pub use hourly_lifecycle::{
+    MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, get_hourly_lifecycle_config, read_hourly_lifecycle_config, replace_hourly_lifecycle_config,
+};
+
 /// Opaque bucket configuration notifications for application-owned services.
 /// `None` withdraws a configuration; consumers validate nonempty bytes.
 pub type BucketConfigPublishHook = Box<dyn Fn(&str, &str, Option<(&[u8], OffsetDateTime, Uuid)>) + Send + Sync>;
@@ -1783,7 +1790,7 @@ pub async fn get_bucket_policy_raw(bucket: &str) -> Result<(String, OffsetDateTi
 
 #[allow(
     dead_code,
-    reason = "free-function facade over the live BucketMetadataSys::get_bucket_acl_config; no caller in this port (backlog#1823)"
+    reason = "global wrapper for BucketMetadataSys::get_bucket_acl_config (backlog#1823)"
 )]
 pub async fn get_bucket_acl_config(bucket: &str) -> Result<(String, OffsetDateTime)> {
     let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
@@ -2012,13 +2019,24 @@ async fn get_delete_and_quota_config_from_disk_in(
             if metadata.bucket_incarnation_sidecar && !metadata.bucket_incarnation_id.is_nil() =>
         {
             if let Some(expected) = expiry_policy {
-                let raw = &metadata.lifecycle_config_xml;
-                let current = (!raw.is_empty())
-                    .then(|| super::utils::deserialize::<PersistedLifecycleConfiguration>(raw))
-                    .transpose()
-                    .map_err(|_| unreadable_config_error(bucket, BUCKET_LIFECYCLE_CONFIG, raw.len()))?;
-                if !expected.matches_configuration(current.as_ref()) {
-                    return Err(Error::PreconditionFailed);
+                // Validate the policy that authorized this event. The scanner
+                // skips unrelated standard policies when it walks an hourly prefix.
+                if let Some(revision) = expected.hourly_revision() {
+                    let current =
+                        hourly_lifecycle::read_config(bucket_meta_sys.object_store(), bucket, metadata.bucket_incarnation_id)
+                            .await?;
+                    if current.revision != revision {
+                        return Err(Error::PreconditionFailed);
+                    }
+                } else {
+                    let raw = &metadata.lifecycle_config_xml;
+                    let current = (!raw.is_empty())
+                        .then(|| super::utils::deserialize::<PersistedLifecycleConfiguration>(raw))
+                        .transpose()
+                        .map_err(|_| unreadable_config_error(bucket, BUCKET_LIFECYCLE_CONFIG, raw.len()))?;
+                    if !expected.matches_configuration(current.as_ref()) {
+                        return Err(Error::PreconditionFailed);
+                    }
                 }
             }
             let object_lock_config_updated_at = metadata.object_lock_config_updated_at;
@@ -2380,7 +2398,7 @@ pub async fn get_config_from_disk(bucket: &str) -> Result<BucketMetadata> {
 
 #[allow(
     dead_code,
-    reason = "ambient-facade variant of the live created_at_in; no caller in this port (backlog#1823)"
+    reason = "global wrapper for the instance-scoped created_at_in lookup (backlog#1823)"
 )]
 pub async fn created_at(bucket: &str) -> Result<OffsetDateTime> {
     let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
@@ -2585,6 +2603,7 @@ pub struct BucketMetadataSys {
     /// Physically missing names are TTL-bounded to limit memory under bogus
     /// name floods while avoiding repeated namespace and erasure reads.
     missing_buckets: moka::future::Cache<String, ()>,
+    hourly_lifecycle_cache: hourly_lifecycle::HourlyLifecycleCache,
     api: Arc<std::sync::RwLock<Weak<ECStore>>>,
 }
 
@@ -2620,6 +2639,10 @@ impl BucketMetadataSys {
             missing_buckets: moka::future::Cache::builder()
                 .max_capacity(MISSING_BUCKET_MAX_ENTRIES)
                 .time_to_live(MISSING_BUCKET_TTL)
+                .build(),
+            hourly_lifecycle_cache: moka::future::Cache::builder()
+                .max_capacity(1024)
+                .time_to_live(Duration::from_secs(30))
                 .build(),
             api: Arc::new(std::sync::RwLock::new(Arc::downgrade(&api))),
         }
@@ -3357,10 +3380,14 @@ impl BucketMetadataSys {
             if !persisted {
                 return Err(Error::other(PEER_METADATA_NOT_PERSISTED));
             }
+            let incarnation = metadata.bucket_incarnation_id;
             if self
                 .publish_if_unchanged(bucket, expected.as_ref(), metadata, true, namespace_guard)
                 .await?
             {
+                self.hourly_lifecycle_cache
+                    .invalidate(&(bucket.to_owned(), incarnation))
+                    .await;
                 return Ok(());
             }
         }

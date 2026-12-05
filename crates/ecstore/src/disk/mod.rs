@@ -1185,6 +1185,18 @@ impl DiskAPI for Disk {
         }
     }
 
+    async fn recover_multipart_source_v2(
+        &self,
+        request: multipart_source::MultipartSourceV2Request,
+    ) -> Result<multipart_source::MultipartSourceV2Response> {
+        match self {
+            Disk::Local(disk) => disk.recover_multipart_source_v2(request).await,
+            Disk::Remote(disk) => disk.recover_multipart_source_v2(request).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(disk) => disk.recover_multipart_source_v2(request).await,
+        }
+    }
+
     async fn pool_meta_native_recovery(&self, request: PoolMetaNativeRecoveryRequest) -> Result<PoolMetaNativeRecoveryResponse> {
         match self {
             Disk::Local(disk) => disk.pool_meta_native_recovery(request).await,
@@ -2149,6 +2161,13 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
         Err(DiskError::UnsupportedDisk)
     }
 
+    async fn recover_multipart_source_v2(
+        &self,
+        _request: multipart_source::MultipartSourceV2Request,
+    ) -> Result<multipart_source::MultipartSourceV2Response> {
+        Err(DiskError::UnsupportedDisk)
+    }
+
     async fn pool_meta_native_recovery(&self, _request: PoolMetaNativeRecoveryRequest) -> Result<PoolMetaNativeRecoveryResponse> {
         Err(DiskError::UnsupportedDisk)
     }
@@ -2484,10 +2503,7 @@ pub struct DiskInfo {
 }
 
 #[derive(Clone, Debug, Default)]
-#[allow(
-    dead_code,
-    reason = "MinIO-parity disk info shape with no constructor in this port (backlog#1823)"
-)]
+#[allow(dead_code, reason = "disk capacity and filesystem information structure (backlog#1823)")]
 pub struct Info {
     pub total: u64,
     pub free: u64,

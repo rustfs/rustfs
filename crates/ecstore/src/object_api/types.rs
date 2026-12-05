@@ -340,6 +340,49 @@ pub struct QuotaAdmission {
     quota_limit: u64,
 }
 
+/// The object identity and filter inputs observed by an hourly rule.
+/// Never serialized or logged. The worker compares these under the write lock.
+#[doc(hidden)]
+pub struct HourlyExpiryTarget {
+    version_id: Option<Uuid>,
+    data_dir: Option<Uuid>,
+    mod_time: Option<OffsetDateTime>,
+    etag: Option<String>,
+    user_tags: Arc<String>,
+    logical_size: Option<i64>,
+    tier: TransitionedObject,
+}
+
+impl From<&ObjectInfo> for HourlyExpiryTarget {
+    fn from(object: &ObjectInfo) -> Self {
+        Self {
+            version_id: object.version_id.filter(|id| !id.is_nil()),
+            data_dir: object.data_dir,
+            mod_time: object.mod_time,
+            etag: object.etag.clone(),
+            user_tags: Arc::clone(&object.user_tags),
+            logical_size: object.get_actual_size().ok(),
+            tier: object.transitioned_object.clone(),
+        }
+    }
+}
+
+impl HourlyExpiryTarget {
+    pub(crate) fn matches(&self, current: &ObjectInfo) -> bool {
+        !current.delete_marker
+            && current.version_id.filter(|id| !id.is_nil()) == self.version_id
+            && current.data_dir == self.data_dir
+            && current.mod_time == self.mod_time
+            && current.etag == self.etag
+            && current.user_tags == self.user_tags
+            && current.get_actual_size().ok() == self.logical_size
+            && current.transitioned_object.status == self.tier.status
+            && current.transitioned_object.tier == self.tier.tier
+            && current.transitioned_object.name == self.tier.name
+            && current.transitioned_object.version_id == self.tier.version_id
+    }
+}
+
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LifecycleDeleteAllRequest {
@@ -1270,6 +1313,9 @@ pub struct ObjectOptions {
     /// transaction lock before logical deletion. Not persisted or sent over RPC.
     #[doc(hidden)]
     pub lifecycle_expiry_policy: Option<rustfs_lifecycle::ExpiryPolicySnapshot>,
+    /// Object and matching attributes observed when hourly expiry was scheduled.
+    #[doc(hidden)]
+    pub hourly_expiry_target: Option<Arc<HourlyExpiryTarget>>,
     #[doc(hidden)]
     pub lifecycle_delete_all_journal: Option<Arc<parking_lot::Mutex<LifecycleDeleteAllJournalState>>>,
     /// Whole-operation authorization created only by consuming a validated
@@ -2871,6 +2917,20 @@ mod tests {
     mod m_compatible;
     #[cfg(not(feature = "m-compatible"))]
     mod native;
+
+    #[test]
+    fn hourly_expiry_recognizes_both_null_version_representations() {
+        let mut current = ObjectInfo {
+            mod_time: Some(OffsetDateTime::now_utc()),
+            version_id: Some(Uuid::nil()),
+            ..Default::default()
+        };
+        let expected = HourlyExpiryTarget::from(&current);
+        current.version_id = None;
+        assert!(expected.matches(&current));
+        current.version_id = Some(Uuid::new_v4());
+        assert!(!expected.matches(&current));
+    }
 
     #[test]
     fn replication_status_writeback_condition_remains_indirected() {

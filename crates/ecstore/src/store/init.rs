@@ -17,6 +17,7 @@ use crate::core::pools::{
     PoolMetaReplicaState, PoolMetaWriteState, local_decommission_queue_prefix, persist_pool_meta_identity_for_attested_pools,
     persist_pool_meta_identity_for_startup, pool_meta_has_active_decommission,
 };
+use crate::erasure::coding::encode::init_encode_queue_budget;
 use crate::runtime::instance::InstanceContext;
 use crate::runtime::sources as runtime_sources;
 use crate::storage_api_contracts::{namespace::NamespaceLocking as _, object::EcstoreObjectIO};
@@ -678,6 +679,7 @@ impl ECStore {
 
         preflight_startup_rpc_secret(&endpoint_pools)?;
         instance_ctx.bind_multipart_proof_topology(&endpoint_pools)?;
+        init_encode_queue_budget().await;
 
         let mut deployment_id = None;
         let mut expected_on_disk_stripe_width: Option<usize> = None;

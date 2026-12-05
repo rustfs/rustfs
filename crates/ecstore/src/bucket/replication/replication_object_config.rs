@@ -240,7 +240,7 @@ pub(crate) async fn load_delete_replication_config(
 
 #[allow(
     dead_code,
-    reason = "MinIO-parity replication surface with no caller in this port (backlog#1823)"
+    reason = "instance-scoped delete replication configuration lookup (backlog#1823)"
 )]
 pub(crate) async fn load_delete_replication_config_in(
     ctx: &ReplicationInstanceContext,

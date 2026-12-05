@@ -1062,19 +1062,23 @@ impl PeerRestClient {
 
     pub async fn get_client(&self) -> Result<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>> {
         if self.offline.load(Ordering::Acquire) {
-            self.mark_offline_and_spawn_recovery();
+            let _ = self.mark_offline_and_spawn_recovery();
             return Err(Error::RemoteClientUnavailable(format!("peer {} is temporarily offline", self.grid_host)));
         }
 
-        node_service_time_out_client(&self.grid_host, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
-            .await
-            .map_err(|err| {
-                let storage_err = Error::RemoteClientUnavailable(format!("can not get client, err: {err}"));
-                if Self::is_network_like_error(&storage_err) {
-                    self.mark_offline_and_spawn_recovery();
+        let dial_result =
+            node_service_time_out_client(&self.grid_host, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
+                .await
+                .map_err(|err| Error::RemoteClientUnavailable(format!("can not get client, err: {err}")));
+        match dial_result {
+            Ok(client) => Ok(client),
+            Err(storage_err) => {
+                if Self::is_network_like_error(&storage_err) && self.mark_offline_and_spawn_recovery() {
+                    self.evict_connection().await;
                 }
-                storage_err
-            })
+                Err(storage_err)
+            }
+        }
     }
 
     async fn get_heal_control_client(
@@ -1085,38 +1089,48 @@ impl PeerRestClient {
         >,
     > {
         if self.offline.load(Ordering::Acquire) {
-            self.mark_offline_and_spawn_recovery();
+            let _ = self.mark_offline_and_spawn_recovery();
             return Err(Error::RemoteClientUnavailable(format!("peer {} is temporarily offline", self.grid_host)));
         }
 
-        heal_control_time_out_client(&self.grid_host, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
-            .await
-            .map_err(|err| {
-                let storage_err = Error::RemoteClientUnavailable(format!("can not get heal control client, err: {err}"));
-                if Self::is_network_like_error(&storage_err) {
-                    self.mark_offline_and_spawn_recovery();
+        let dial_result =
+            heal_control_time_out_client(&self.grid_host, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
+                .await
+                .map_err(|err| Error::RemoteClientUnavailable(format!("can not get heal control client, err: {err}")));
+        match dial_result {
+            Ok(client) => Ok(client),
+            Err(storage_err) => {
+                if Self::is_network_like_error(&storage_err) && self.mark_offline_and_spawn_recovery() {
+                    self.evict_connection().await;
                 }
-                storage_err
-            })
+                Err(storage_err)
+            }
+        }
     }
 
     async fn get_tier_mutation_control_client(
         &self,
     ) -> Result<TierMutationControlServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>> {
         if self.offline.load(Ordering::Acquire) {
-            self.mark_offline_and_spawn_recovery();
+            let _ = self.mark_offline_and_spawn_recovery();
             return Err(Error::RemoteClientUnavailable(format!("peer {} is temporarily offline", self.grid_host)));
         }
 
-        tier_mutation_control_time_out_client(&self.grid_host, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
-            .await
-            .map_err(|err| {
-                let storage_err = Error::RemoteClientUnavailable(format!("can not get tier mutation control client, err: {err}"));
-                if Self::is_network_like_error(&storage_err) {
-                    self.mark_offline_and_spawn_recovery();
+        let dial_result = tier_mutation_control_time_out_client(
+            &self.grid_host,
+            TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
+        )
+        .await
+        .map_err(|err| Error::RemoteClientUnavailable(format!("can not get tier mutation control client, err: {err}")));
+        match dial_result {
+            Ok(client) => Ok(client),
+            Err(storage_err) => {
+                if Self::is_network_like_error(&storage_err) && self.mark_offline_and_spawn_recovery() {
+                    self.evict_connection().await;
                 }
-                storage_err
-            })
+                Err(storage_err)
+            }
+        }
     }
 
     /// Evict the connection to this peer from the global cache.
@@ -1166,29 +1180,33 @@ impl PeerRestClient {
         message_has_network_needle(&err.to_string())
     }
 
-    fn mark_offline_and_spawn_recovery(&self) {
-        self.offline.store(true, Ordering::Release);
+    /// Mark the peer offline and ensure a background recovery monitor is running.
+    /// Returns `true` only on the `online -> offline` transition so callers evict
+    /// the cached connection once instead of repeating evictions on every
+    /// already-offline fast-fail.
+    fn mark_offline_and_spawn_recovery(&self) -> bool {
+        let transitioned_offline = !self.offline.swap(true, Ordering::AcqRel);
 
         if self
             .recovery_running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
+            .is_ok()
         {
-            return;
+            let grid_host = self.grid_host.clone();
+            let offline = Arc::downgrade(&self.offline);
+            let recovery_running = Arc::downgrade(&self.recovery_running);
+            // The offline flag and its recovery are the silent half of
+            // rustfs/backlog#888: log the monitor's start and its success so an
+            // "offline then back" episode leaves a trace on the observing node.
+            warn!(
+                event = "peer_connection_marked_offline",
+                grid_host = %self.grid_host,
+                "peer RPC connection marked offline after a network-like failure; starting background recovery monitor"
+            );
+            drop(Self::spawn_recovery_monitor(grid_host, offline, recovery_running));
         }
 
-        let grid_host = self.grid_host.clone();
-        let offline = Arc::downgrade(&self.offline);
-        let recovery_running = Arc::downgrade(&self.recovery_running);
-        // The offline flag and its recovery are the silent half of
-        // rustfs/backlog#888: log the monitor's start and its success so an
-        // "offline then back" episode leaves a trace on the observing node.
-        warn!(
-            event = "peer_connection_marked_offline",
-            grid_host = %self.grid_host,
-            "peer RPC connection marked offline after a network-like failure; starting background recovery monitor"
-        );
-        drop(Self::spawn_recovery_monitor(grid_host, offline, recovery_running));
+        transitioned_offline
     }
 
     fn spawn_recovery_monitor(
@@ -1272,8 +1290,8 @@ impl PeerRestClient {
     async fn finalize_result<T>(&self, result: Result<T>) -> Result<T> {
         if let Err(err) = &result
             && Self::is_network_like_error(err)
+            && self.mark_offline_and_spawn_recovery()
         {
-            self.mark_offline_and_spawn_recovery();
             self.evict_connection().await;
         }
 
@@ -2106,6 +2124,20 @@ impl PeerRestClient {
             .await?;
         let (maximum_format_version, epoch) = decode_mrf_lifecycle_reader_capability(&self.topology_member, &result)?;
         Ok((self.topology_member.clone(), maximum_format_version, epoch))
+    }
+
+    /// Verifies this peer can interpret hourly lifecycle rules on the given topology.
+    ///
+    /// # Errors
+    /// Returns an error for an unreachable peer, unsupported protocol, mismatched
+    /// topology/member identity, or unverified response.
+    pub async fn probe_hourly_lifecycle(&self, topology_fingerprint: String) -> Result<()> {
+        let probe = rustfs_protos::hourly_lifecycle_capability_probe(Uuid::new_v4().as_bytes());
+        let result = self
+            .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
+            .await?;
+        decode_remote_version_state_capability(&self.topology_member, &result)?;
+        Ok(())
     }
 
     pub async fn probe_ilm_recovery_export(&self, topology_fingerprint: String) -> Result<(String, Uuid)> {
@@ -5270,6 +5302,50 @@ mod tests {
 
         assert!(err.to_string().contains("transport error"));
         assert!(client.offline.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn peer_rest_client_finalize_result_skips_redundant_eviction_when_already_offline() {
+        use tonic::transport::Endpoint as TonicEndpoint;
+
+        let port = 50_000 + ((Uuid::new_v4().as_u128() % 10_000) as u16);
+        let addr = format!("http://127.0.0.1:{port}");
+        let client = PeerRestClient::new(
+            XHost {
+                name: "127.0.0.1".to_string(),
+                port,
+                is_port_set: true,
+            },
+            addr.clone(),
+        );
+        let channel = TonicEndpoint::from_shared(addr.clone()).expect("endpoint").connect_lazy();
+        runtime_sources::cache_test_node_channel(addr.clone(), channel.clone()).await;
+        assert!(runtime_sources::test_node_channel_is_cached(&addr).await);
+
+        // First network failure transitions online -> offline and evicts once.
+        let _ = client
+            .finalize_result::<()>(Err(Error::other("transport error")))
+            .await
+            .expect_err("network error should be returned");
+        assert!(client.offline.load(Ordering::Acquire));
+        assert!(
+            !runtime_sources::test_node_channel_is_cached(&addr).await,
+            "online -> offline transition must evict the cached channel"
+        );
+
+        // Re-insert a sentinel channel while already offline; already-offline fast-fails
+        // must not repeatedly evict the connection cache.
+        runtime_sources::cache_test_node_channel(addr.clone(), channel).await;
+        let _ = client
+            .finalize_result::<()>(Err(Error::RemoteClientUnavailable(format!("peer {addr} is temporarily offline"))))
+            .await
+            .expect_err("offline fast-fail error should be returned");
+        assert!(
+            runtime_sources::test_node_channel_is_cached(&addr).await,
+            "already-offline fast-fail must not re-evict the connection cache"
+        );
+
+        evict_failed_connection(&addr).await;
     }
 
     #[tokio::test]

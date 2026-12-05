@@ -1012,22 +1012,8 @@ fn restore_part_transaction_file(current: &Path, backup: &Path, absent: &Path, r
     }
 }
 
-#[cfg(all(test, not(windows)))]
-async fn write_metadata_rollback_backup(object_dir: &Path, rollback_dir: Uuid, data: &[u8]) -> Result<()> {
-    write_delete_rollback_file(
-        object_dir.parent().unwrap_or(object_dir),
-        "test-backup",
-        object_dir,
-        rollback_dir,
-        STORAGE_FORMAT_FILE_BACKUP,
-        data,
-        None,
-    )
-    .await
-}
-
 async fn write_delete_rollback_file(
-    io_root: &Path,
+    publication_root: &os::PublicationRoot,
     volume: &str,
     object_dir: &Path,
     rollback_dir: Uuid,
@@ -1035,14 +1021,56 @@ async fn write_delete_rollback_file(
     data: &[u8],
     namespace_owner: Option<Arc<dyn Send + Sync>>,
 ) -> Result<()> {
-    write_delete_rollback_files(io_root, volume, object_dir, rollback_dir, &[], &[(name, data)], None, namespace_owner)
-        .await
-        .map(|_| ())
+    write_delete_rollback_files(
+        publication_root,
+        volume,
+        object_dir,
+        rollback_dir,
+        &[],
+        &[(name, data)],
+        None,
+        namespace_owner,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn try_publish_unnamed_delete_receipt(directory: &std::fs::File, data: &[u8], sync: bool) -> std::io::Result<bool> {
+    use rustix::{
+        fs::{AtFlags, CWD, Mode, OFlags, linkat, openat},
+        io::Errno,
+    };
+    use std::os::fd::AsRawFd as _;
+
+    let mut file = match openat(
+        directory,
+        ".",
+        OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(Errno::NOTSUP | Errno::NOSYS | Errno::ISDIR | Errno::INVAL | Errno::NOENT | Errno::ACCESS | Errno::PERM) => {
+            return Ok(false);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    std::io::Write::write_all(&mut file, data)?;
+    if sync {
+        file.sync_data()?;
+    }
+    // Linking via procfs also works when the service user lacks CAP_DAC_READ_SEARCH.
+    let source = format!("/proc/self/fd/{}", file.as_raw_fd());
+    match linkat(CWD, source.as_str(), directory, DELETE_QUORUM_COMMITTED_FILE, AtFlags::SYMLINK_FOLLOW) {
+        Ok(()) => Ok(true),
+        Err(Errno::EXIST | Errno::NOSYS | Errno::NOTSUP | Errno::ACCESS | Errno::PERM | Errno::NOENT | Errno::XDEV) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn write_delete_rollback_files(
-    io_root: &Path,
+    publication_root: &os::PublicationRoot,
     volume: &str,
     object_dir: &Path,
     rollback_dir: Uuid,
@@ -1057,7 +1085,7 @@ async fn write_delete_rollback_files(
     for &name in remove_before_publish {
         let path = backup_dir.join(name);
         let lease = os::acquire_namespace_mutation_lease_with_owner(&path, namespace_owner.clone()).await;
-        removed_entries.push((path, lease));
+        removed_entries.push((name, path, lease));
     }
     let mut entries = Vec::with_capacity(files.len());
     // Publication and cleanup both acquire FINISHED before the quorum receipt.
@@ -1074,11 +1102,17 @@ async fn write_delete_rollback_files(
     let Some(first_lease) = entries
         .first()
         .map(|(_, _, _, lease)| Arc::clone(lease))
-        .or_else(|| removed_entries.first().map(|(_, lease)| Arc::clone(lease)))
+        .or_else(|| removed_entries.first().map(|(_, _, lease)| Arc::clone(lease)))
     else {
         return Ok(None);
     };
     let sync = effective_durability(volume).syncs_recovery_protocol_state();
+    #[cfg(target_os = "linux")]
+    let io_root = publication_root.io_path();
+    #[cfg(not(target_os = "linux"))]
+    let io_root = publication_root.path();
+    #[cfg(target_os = "linux")]
+    let publication_root = publication_root.clone();
     let staging_root = io_root.join(RUSTFS_META_TMP_BUCKET);
     let io_root = io_root.to_path_buf();
     let object_dir_buf = object_dir.to_path_buf();
@@ -1086,68 +1120,111 @@ async fn write_delete_rollback_files(
     let inspect_object = inspect_object.map(str::to_owned);
     let recovery_scope = delete_recovery::recovery_operation_scope();
     os::run_blocking_namespace_operation_with_sync(first_lease, sync, move || {
-        for (path, _) in &removed_entries {
-            reject_local_disk_symlink_components(&io_root, path).map_err(std::io::Error::from)?;
-        }
-        for (_, path, _, _) in &entries {
-            reject_local_disk_symlink_components(&io_root, path).map_err(std::io::Error::from)?;
-        }
-        reject_local_disk_symlink_components(&io_root, &staging_root).map_err(std::io::Error::from)?;
-        for (path, _) in &removed_entries {
-            #[cfg(all(any(test, feature = "test-util"), not(windows)))]
-            os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, path);
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
+        #[cfg(target_os = "linux")]
+        let backup_fd = match publication_root.open_directory(&backup_dir) {
+            Ok(dir) => Some(dir),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let backup_fd: Option<std::fs::File> = None;
+        #[cfg(target_os = "linux")]
+        let mut receipt_missing = false;
+        for (name, path) in removed_entries
+            .iter()
+            .map(|(name, path, _)| (*name, path))
+            .chain(entries.iter().map(|(name, path, _, _)| (*name, path)))
+        {
+            #[cfg(target_os = "linux")]
+            if let Some(fd) = &backup_fd {
+                use rustix::fs::{AtFlags, FileType, statat};
+                match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                        return Err(DiskError::InvalidPath.into());
+                    }
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::NOENT) => receipt_missing |= name == DELETE_QUORUM_COMMITTED_FILE,
+                    Err(err) => return Err(err.into()),
+                }
+                continue;
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = name;
+            reject_local_disk_symlink_components(&io_root, path).map_err(std::io::Error::from)?;
         }
-        let backup_dir_existed = backup_dir.is_dir();
-        std::fs::create_dir_all(&backup_dir)?;
-        std::fs::create_dir_all(&staging_root)?;
-        // tempfile's Windows `persist` hands both the staged and the final path
-        // straight to `MoveFileExW`, bypassing std's long-path handling, so a
-        // deep object key failed every delete at MAX_PATH (rustfs#8545).
-        let staging_root = rustfs_utils::extended_length_path(&staging_root)?;
-        // Private directory staging is reclaimed by existing tmp cleanup after
-        // a crash and cannot leave a regular artifact in the user's bucket.
-        let staging_dir = tempfile::Builder::new()
-            .prefix(".delete-rollback-")
-            .tempdir_in(&staging_root)?;
-        for (name, path, data, _) in &entries {
+        let backup_dir_existed = backup_fd.is_some() || backup_dir.is_dir();
+        #[cfg(target_os = "linux")]
+        let published = if receipt_missing
+            && removed_entries.is_empty()
+            && let (Some(fd), [(DELETE_QUORUM_COMMITTED_FILE, path, data, _)]) = (&backup_fd, entries.as_slice())
+        {
             #[cfg(test)]
             run_owned_file_before_open(path);
-            let destination = rustfs_utils::extended_length_path(path)?;
-            let staged_path = staging_dir.path().join(name);
-            let mut staged_options = std::fs::OpenOptions::new();
-            staged_options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                staged_options.mode(0o600);
+            #[cfg(not(test))]
+            let _ = path;
+            try_publish_unnamed_delete_receipt(fd, data, sync)?
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let published = false;
+        let staging_dir = if published {
+            None
+        } else {
+            reject_local_disk_symlink_components(&io_root, &staging_root).map_err(std::io::Error::from)?;
+            for (name, path, _) in &removed_entries {
+                #[cfg(all(any(test, feature = "test-util"), not(windows)))]
+                os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, path);
+                match delete_recovery::unlink_child_file(backup_fd.as_ref(), name, path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
             }
-            let mut staged = staged_options.open(&staged_path)?;
-            std::io::Write::write_all(&mut staged, data)?;
-            if sync && !data.is_empty() {
-                staged.sync_data()?;
+            if backup_fd.is_none() {
+                std::fs::create_dir_all(&backup_dir)?;
             }
-            // Close the writer before publishing via std::fs::rename, which applies
-            // verbatim long-path normalization and POSIX-semantics replacement on Windows.
-            drop(staged);
-            std::fs::rename(&staged_path, &destination)?;
-        }
+            std::fs::create_dir_all(&staging_root)?;
+            // tempfile's Windows `persist` hands both the staged and the final path
+            // straight to `MoveFileExW`, bypassing std's long-path handling, so a
+            // deep object key failed every delete at MAX_PATH (rustfs#8545).
+            let staging_root = rustfs_utils::extended_length_path(&staging_root)?;
+            // Private directory staging is reclaimed by existing tmp cleanup after
+            // a crash and cannot leave a regular artifact in the user's bucket.
+            let staging_dir = tempfile::Builder::new()
+                .prefix(".delete-rollback-")
+                .tempdir_in(&staging_root)?;
+            for (name, path, data, _) in &entries {
+                #[cfg(test)]
+                run_owned_file_before_open(path);
+                let destination = rustfs_utils::extended_length_path(path)?;
+                let staged_path = staging_dir.path().join(name);
+                let mut staged_options = std::fs::OpenOptions::new();
+                staged_options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    staged_options.mode(0o600);
+                }
+                let mut staged = staged_options.open(&staged_path)?;
+                std::io::Write::write_all(&mut staged, data)?;
+                if sync && !data.is_empty() {
+                    staged.sync_data()?;
+                }
+                // Close the writer before publishing via std::fs::rename, which applies
+                // verbatim long-path normalization and POSIX-semantics replacement on Windows.
+                drop(staged);
+                delete_recovery::rename_into_dir_fd(&staged_path, backup_fd.as_ref(), name, &destination)?;
+            }
+            Some(staging_dir)
+        };
         if sync {
-            os::fsync_dir_std(&backup_dir)?;
+            os::fsync_directory_handle_std(&backup_dir, backup_fd.as_ref())?;
             if !backup_dir_existed && let Some(parent) = backup_dir.parent() {
                 os::fsync_dir_std(parent)?;
             }
         }
         drop(staging_dir);
-        if entries.iter().any(|(name, _, _, _)| *name == DELETE_QUORUM_COMMITTED_FILE)
-            && let Some(scope) = recovery_scope.as_ref()
-        {
-            scope.receipt_published();
-        }
         let inspected = inspect_object
             .map(|object| {
                 delete_recovery::inspection_with_markers_bounded(
@@ -1160,6 +1237,18 @@ async fn write_delete_rollback_files(
                 .map(|(state, _)| state)
             })
             .transpose();
+        // Rebind before a durable publication can vote in the coordinator.
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = &backup_fd
+            && !os::same_inode(fd, &publication_root.open_directory(&backup_dir)?)?
+        {
+            return Err(DiskError::OutdatedXLMeta.into());
+        }
+        if entries.iter().any(|(name, _, _, _)| *name == DELETE_QUORUM_COMMITTED_FILE)
+            && let Some(scope) = recovery_scope.as_ref()
+        {
+            scope.receipt_published();
+        }
         drop((removed_entries, entries, inspect_lease));
         Ok(inspected)
     })
@@ -3451,7 +3540,7 @@ fn set_rename_data_after_first_publication(root: &Path, dst_volume: &str, dst_pa
 }
 
 #[cfg(test)]
-fn set_owned_file_before_open(path: &Path, hook: impl FnOnce() + Send + 'static) {
+pub(crate) fn set_owned_file_before_open(path: &Path, hook: impl FnOnce() + Send + 'static) {
     OWNED_FILE_BEFORE_OPEN
         .lock()
         .expect("test file open hook lock should not be poisoned")
@@ -8388,6 +8477,7 @@ pub struct LocalDisk {
     publication_history: Option<os::NativePublicationRegistration>,
     delete_reserve: Arc<delete_reserve::DeleteReserve>,
     multipart_proof_authority: parking_lot::RwLock<Option<crate::disk::multipart_source::ProofVerificationContext>>,
+    missing_abort_fences: Arc<multipart_source_state::MissingAbortFenceSet>,
     pub(crate) usage_watch_binding: Arc<super::usage_watch::DiskUsageWatchBinding>,
     multipart_index: Arc<multipart_index::IndexOwner>,
     /// I/O root pinned to the mount instance that was opened while the disk
@@ -9019,6 +9109,7 @@ impl LocalDisk {
             publication_root,
             publication_history,
             multipart_proof_authority: parking_lot::RwLock::new(None),
+            missing_abort_fences: Arc::new(multipart_source_state::MissingAbortFenceSet::default()),
             usage_watch_binding: Arc::new(super::usage_watch::DiskUsageWatchBinding::default()),
             io_root: io_root.clone(),
             #[cfg(target_os = "linux")]
@@ -9780,7 +9871,7 @@ impl LocalDisk {
 
     #[allow(
         dead_code,
-        reason = "method wrapper over the live free function reject_local_disk_symlink_components; no caller in this port (backlog#1823)"
+        reason = "method wrapper for reject_local_disk_symlink_components (backlog#1823)"
     )]
     fn reject_symlink_components(&self, path: &Path) -> Result<()> {
         #[cfg(target_os = "linux")]
@@ -10391,7 +10482,7 @@ impl LocalDisk {
                     .await?;
             } else {
                 write_delete_rollback_file(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     file_path.as_path(),
                     rollback_dir,
@@ -11759,7 +11850,7 @@ impl LocalDisk {
     ) -> Result<T> {
         let root = self.publication_root.clone();
         self.blocking_queue
-            .run_cancellable(move |is_cancelled| {
+            .run_metadata_read_cancellable(move |is_cancelled| {
                 if is_cancelled() {
                     return Err(std::io::Error::other("metadata read worker cancelled"));
                 }
@@ -12031,7 +12122,7 @@ impl LocalDisk {
                     .await?;
             } else {
                 write_delete_rollback_file(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     object_dir,
                     rollback_dir,
@@ -12239,7 +12330,7 @@ impl LocalDisk {
                     .await?;
             } else {
                 write_delete_rollback_file(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     object_dir,
                     rollback_dir,
@@ -12752,6 +12843,9 @@ impl LocalDisk {
             if fuse_with_admission {
                 self.multipart_index.prepare_record_head(path, &buf).await
             } else {
+                if let Some(ref admission) = admission {
+                    admission.validate().map_err(to_file_error)?;
+                }
                 index_pin = self.multipart_index.record_head(path, &buf).await?;
                 None
             }
@@ -12782,6 +12876,9 @@ impl LocalDisk {
             let root = self.publication_root.clone();
             let lease = os::acquire_namespace_mutation_lease_with_owner(&file_path, namespace_owner).await;
             let precomputed_stamp = os::run_blocking_namespace_operation_with_sync(lease, uses_sync_lane, move || {
+                if let Some(check) = precondition.as_deref() {
+                    check()?;
+                }
                 let _index_pin = prepared_index.map(|record| record.run_std()).transpose()?;
                 #[cfg(test)]
                 if let Some(pin) = &_index_pin {
@@ -13091,7 +13188,7 @@ impl LocalDisk {
         let length = u64::try_from(length).map_err(|_| DiskError::FileCorrupt)?;
         let end_offset = offset.checked_add(length).ok_or(DiskError::FileCorrupt)?;
         self.blocking_queue
-            .run_cancellable(move |is_cancelled| {
+            .run_metadata_read_cancellable(move |is_cancelled| {
                 if is_cancelled() {
                     return Err(IoError::new(ErrorKind::Interrupted, "format bootstrap read cancelled"));
                 }
@@ -13140,7 +13237,7 @@ impl LocalDisk {
             .map_err(DiskError::from)
     }
 
-    #[allow(dead_code, reason = "MinIO-parity surface with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "local disk metrics accessor (backlog#1823)")]
     fn get_metrics(&self) -> DiskMetrics {
         DiskMetrics::default()
     }
@@ -18268,6 +18365,13 @@ impl DiskAPI for LocalDisk {
         request: crate::disk::multipart_source::MultipartSourceRequest,
     ) -> Result<crate::disk::multipart_source::MultipartSourceResponse> {
         self.recover_multipart_source_native(request).await
+    }
+
+    async fn recover_multipart_source_v2(
+        &self,
+        request: crate::disk::multipart_source::MultipartSourceV2Request,
+    ) -> Result<crate::disk::multipart_source::MultipartSourceV2Response> {
+        self.recover_multipart_source_v2_native(request).await
     }
 
     async fn write_metadata(&self, _org_volume: &str, volume: &str, path: &str, fi: FileInfo) -> Result<()> {
@@ -24671,9 +24775,17 @@ mod test {
             let stage = match case {
                 "backup" => {
                     fs::write(&xl_path, test_meta(new.clone())).await.expect("current metadata");
-                    write_metadata_rollback_backup(&object_dir, rollback_dir, &old_meta)
-                        .await
-                        .expect("rollback backup");
+                    write_delete_rollback_file(
+                        &disk.publication_root,
+                        bucket,
+                        &object_dir,
+                        rollback_dir,
+                        STORAGE_FORMAT_FILE_BACKUP,
+                        &old_meta,
+                        None,
+                    )
+                    .await
+                    .expect("rollback backup");
                     opts.old_data_dir = Some(rollback_dir);
                     hooks::Stage::Rename
                 }
@@ -34773,34 +34885,38 @@ mod test {
         let max_active = Arc::new(AtomicUsize::new(0));
         let executed_cancelled = Arc::new(AtomicBool::new(false));
         let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let release_rx = Arc::new(ParkingLotMutex::new(release_rx));
+        let (release_tx, _) = tokio::sync::broadcast::channel::<()>(1);
 
-        let active_worker = Arc::clone(&active);
-        let max_active_worker = Arc::clone(&max_active);
-        let first_job = tokio::spawn({
+        let mut blocker_handles = Vec::with_capacity(os::MAX_METADATA_READ_WORKERS_PER_DISK);
+        for _ in 0..os::MAX_METADATA_READ_WORKERS_PER_DISK {
             let queue = Arc::clone(&disk.blocking_queue);
-            async move {
+            let active_worker = Arc::clone(&active);
+            let max_active_worker = Arc::clone(&max_active);
+            let entered_tx = entered_tx.clone();
+            let mut release_rx = release_tx.subscribe();
+            blocker_handles.push(tokio::spawn(async move {
                 queue
-                    .run_cancellable(move |_| {
+                    .run_metadata_read_cancellable(move |_| {
                         let cur = active_worker.fetch_add(1, Ordering::AcqRel) + 1;
                         max_active_worker.fetch_max(cur, Ordering::AcqRel);
                         let _ = entered_tx.send(());
-                        let _ = release_rx.lock().recv();
+                        let _ = release_rx.blocking_recv();
                         active_worker.fetch_sub(1, Ordering::AcqRel);
                         Ok(())
                     })
                     .await
-            }
-        });
+            }));
+        }
 
-        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
-            .await
-            .expect("initial worker should enter")
-            .expect("channel should stay open");
+        for _ in 0..os::MAX_METADATA_READ_WORKERS_PER_DISK {
+            tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+                .await
+                .expect("metadata read worker should enter")
+                .expect("channel should stay open");
+        }
 
-        // Poll both cancelled futures once inside an inner scope while the worker is
-        // blocked so they are enqueued and their receivers are dropped before release.
+        // Poll both cancelled futures once inside an inner scope while every metadata-read
+        // worker is blocked so they are enqueued and their receivers are dropped before release.
         let saw_cancelled = Arc::new(AtomicBool::new(false));
         {
             let mut cancelled_read =
@@ -34809,7 +34925,7 @@ mod test {
 
             let saw_cancelled_clone = Arc::clone(&saw_cancelled);
             let executed_cancelled_clone = Arc::clone(&executed_cancelled);
-            let mut cancelled_custom = std::pin::pin!(disk.blocking_queue.run_cancellable(move |is_cancelled| {
+            let mut cancelled_custom = std::pin::pin!(disk.blocking_queue.run_metadata_read_cancellable(move |is_cancelled| {
                 if is_cancelled() {
                     saw_cancelled_clone.store(true, Ordering::Release);
                 } else {
@@ -34822,13 +34938,13 @@ mod test {
 
         let mut panic_job = std::pin::pin!(
             disk.blocking_queue
-                .run_cancellable::<()>(|_| panic!("synthetic worker panic"))
+                .run_metadata_read_cancellable::<()>(|_| panic!("synthetic worker panic"))
         );
         assert!(futures::FutureExt::now_or_never(&mut panic_job).is_none());
 
         let active_trailing = Arc::clone(&active);
         let max_active_trailing = Arc::clone(&max_active);
-        let mut trailing_job = std::pin::pin!(disk.blocking_queue.run_cancellable(move |_| {
+        let mut trailing_job = std::pin::pin!(disk.blocking_queue.run_metadata_read_cancellable(move |_| {
             let cur = active_trailing.fetch_add(1, Ordering::AcqRel) + 1;
             max_active_trailing.fetch_max(cur, Ordering::AcqRel);
             active_trailing.fetch_sub(1, Ordering::AcqRel);
@@ -34836,8 +34952,10 @@ mod test {
         }));
         assert!(futures::FutureExt::now_or_never(&mut trailing_job).is_none());
 
-        release_tx.send(()).expect("release blocked worker");
-        first_job.await.expect("first job join").expect("first job ok");
+        let _ = release_tx.send(());
+        for handle in blocker_handles {
+            handle.await.expect("blocker job join").expect("blocker job ok");
+        }
         assert!(panic_job.await.is_err());
         tokio::time::timeout(Duration::from_secs(5), trailing_job)
             .await
@@ -34845,7 +34963,7 @@ mod test {
             .expect("trailing job ok");
         assert!(saw_cancelled.load(Ordering::Acquire), "queued job must observe cancellation");
         assert!(!executed_cancelled.load(Ordering::Acquire), "cancelled job must be skipped");
-        assert_eq!(max_active.load(Ordering::Acquire), 1);
+        assert_eq!(max_active.load(Ordering::Acquire), os::MAX_METADATA_READ_WORKERS_PER_DISK);
     }
 
     #[tokio::test]
