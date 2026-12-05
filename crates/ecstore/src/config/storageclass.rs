@@ -98,7 +98,7 @@ pub const MIN_PARITY_DRIVES: usize = 0;
 
 // Default RRS parity is always minimum parity.
 pub const DEFAULT_RRS_PARITY: usize = 1;
-const DEFAULT_RRS_STORAGE_CLASS: &str = "EC:1";
+pub const DEFAULT_RRS_STORAGE_CLASS: &str = "EC:1";
 const ZERO_SET_DRIVE_COUNT_ERROR: &str = "set drive count must be greater than zero";
 
 /// Persisted on-disk cluster erasure policy lock under `.rustfs.sys`.
@@ -444,6 +444,36 @@ fn rrs_policy(kvs: &KVS, value: Option<String>) -> Result<ParityPolicy> {
             }
         }
     }
+}
+
+/// Resolves the persisted `storage_class.standard` KVS value without process
+/// environment overrides, using the same fallback rules as [`standard_policy`].
+pub fn resolve_persisted_standard_parity(raw_value: &str, drives_per_set: usize) -> Result<usize> {
+    if drives_per_set == 0 {
+        return Err(Error::other(ZERO_SET_DRIVE_COUNT_ERROR));
+    }
+    let trimmed = raw_value.trim();
+    let policy = if trimmed.is_empty() {
+        ParityPolicy::AutomaticStandard
+    } else {
+        ParityPolicy::Explicit(parse_storage_class(trimmed)?.parity)
+    };
+    Ok(policy.resolve(drives_per_set))
+}
+
+/// Resolves the persisted `storage_class.rrs` KVS value without process
+/// environment overrides, using the same fallback rules as [`rrs_policy`].
+pub fn resolve_persisted_rrs_parity(raw_value: &str, drives_per_set: usize) -> Result<usize> {
+    if drives_per_set == 0 {
+        return Err(Error::other(ZERO_SET_DRIVE_COUNT_ERROR));
+    }
+    let trimmed = raw_value.trim();
+    let policy = if trimmed.is_empty() || trimmed == DEFAULT_RRS_STORAGE_CLASS {
+        ParityPolicy::LegacyRrs
+    } else {
+        ParityPolicy::Explicit(parse_storage_class(trimmed)?.parity)
+    };
+    Ok(policy.resolve(drives_per_set))
 }
 
 pub fn lookup_config_for_pools(kvs: &KVS, set_drive_counts: &[usize]) -> Result<Config> {

@@ -688,8 +688,10 @@ impl ECStore {
             Ok(existing)
         };
 
-        // Fast read path avoids write-lock contention on normal restarts.
-        match crate::config::com::read_config(self.clone(), storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE).await {
+        // Fast read path avoids write-lock contention on normal restarts while
+        // preserving zero-byte payloads so a corrupt empty lock fails closed
+        // instead of being treated as absent and overwritten.
+        match crate::config::com::read_config_preserve_empty(self.clone(), storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE).await {
             Ok(bytes) => {
                 let existing = parse_and_validate(&bytes)?;
                 self.ctx.set_locked_erasure_policy(existing);
@@ -706,13 +708,13 @@ impl ECStore {
             self.clone(),
             storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE.to_owned(),
             move |write_guard| async move {
-                match crate::config::com::read_config_no_lock(
+                match crate::config::com::read_config_no_lock_preserve_empty_with_metadata(
                     store_for_write.clone(),
                     storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE,
                 )
                 .await
                 {
-                    Ok(bytes) => {
+                    Ok((bytes, _)) => {
                         let existing: storageclass::ClusterErasurePolicyLock = serde_json::from_slice(&bytes).map_err(|err| {
                             Error::InvalidArgument(
                                 "storage_class".to_owned(),
@@ -22257,6 +22259,43 @@ mod tests {
             .await
             .expect_err("drifting W=8 EC:2 -> EC:4 must fail closed");
         assert!(matches!(err, crate::error::Error::InvalidArgument(..)), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(storage_class_env)]
+    async fn erasure_policy_lock_rejects_zero_byte_corrupt_lock_without_overwriting() {
+        let temp_dir = tempfile::tempdir().expect("create zero-byte lock test dir");
+        let (_, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "policy-lock-empty", &[8])).await;
+        let _guard = shutdown.drop_guard();
+
+        // Write an existing zero-byte corrupt policy-lock object into `.rustfs.sys`.
+        crate::config::com::save_config(store.clone(), crate::config::storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE, Vec::new())
+            .await
+            .expect("persist zero-byte corrupt lock object");
+
+        let sc = without_storage_class_env(async {
+            crate::config::storageclass::lookup_config_for_pools(&KVS::new(), &[8]).expect("resolve W=8 EC:4")
+        })
+        .await;
+        let err = store
+            .enforce_and_persist_erasure_policy_lock(&sc)
+            .await
+            .expect_err("zero-byte corrupt policy lock must fail closed instead of being treated as absent");
+        assert!(matches!(err, crate::error::Error::InvalidArgument(..)), "unexpected error: {err}");
+        assert!(
+            err.to_string().contains("corrupt cluster erasure policy lock"),
+            "unexpected error message: {err}"
+        );
+
+        // Verify the corrupt zero-byte object was NOT overwritten during startup rejection.
+        let bytes = crate::config::com::read_config_preserve_empty(
+            store.clone(),
+            crate::config::storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE,
+        )
+        .await
+        .expect("read preserved zero-byte lock object");
+        assert!(bytes.is_empty(), "corrupt zero-byte lock must not be overwritten");
     }
 
     // backlog#1052 S3: two stores in one process each initialize their own

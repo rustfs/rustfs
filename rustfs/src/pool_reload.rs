@@ -1453,6 +1453,54 @@ fn format_env_volumes_assignment(volumes: &[String]) -> String {
 
 /// Rewrite `RUSTFS_VOLUMES` in an existing systemd environment file content,
 /// preserving comments, ordering, and all other environment variables.
+/// Advance `idx` through any backslash-continued or multi-line quoted physical
+/// lines belonging to the logical systemd env assignment starting at `lines[*idx]`.
+fn consume_logical_env_assignment_lines(lines: &[&str], iter_len: usize, idx: &mut usize) {
+    let mut active_quote: Option<char> = None;
+    loop {
+        let cur = lines[*idx].strip_suffix('\r').unwrap_or(lines[*idx]);
+        let mut chars = cur.chars().peekable();
+        let mut continued = false;
+        while let Some(ch) = chars.next() {
+            match active_quote {
+                Some('\'') => {
+                    if ch == '\'' {
+                        active_quote = None;
+                    }
+                }
+                Some('"') => {
+                    if ch == '\\' {
+                        if chars.peek().is_none() {
+                            continued = true;
+                            break;
+                        }
+                        let _ = chars.next();
+                    } else if ch == '"' {
+                        active_quote = None;
+                    }
+                }
+                None | Some(_) => {
+                    if ch == '\\' && chars.peek().is_none() {
+                        continued = true;
+                        break;
+                    } else if ch == '\'' || ch == '"' {
+                        active_quote = Some(ch);
+                    } else if ch == '#' {
+                        break;
+                    }
+                }
+            }
+        }
+        if !continued && active_quote.is_none() {
+            break;
+        }
+        if *idx + 1 >= iter_len {
+            break;
+        }
+        *idx += 1;
+    }
+}
+
 fn rewrite_volumes_in_env_content(content: &str, volumes: &[String]) -> String {
     let has_bom = content.starts_with('\u{feff}');
     let body = content.strip_prefix('\u{feff}').unwrap_or(content);
@@ -1478,50 +1526,7 @@ fn rewrite_volumes_in_env_content(content: &str, volumes: &[String]) -> String {
             .is_some_and(|(k, _)| matches!(k.trim(), "RUSTFS_VOLUMES" | "MINIO_VOLUMES"));
 
         if is_volumes_key {
-            // Consume any backslash-continued physical lines belonging to this key.
-            let mut active_quote: Option<char> = None;
-            loop {
-                let cur = lines[idx].strip_suffix('\r').unwrap_or(lines[idx]);
-                let mut chars = cur.chars().peekable();
-                let mut continued = false;
-                while let Some(ch) = chars.next() {
-                    match active_quote {
-                        Some('\'') => {
-                            if ch == '\'' {
-                                active_quote = None;
-                            }
-                        }
-                        Some('"') => {
-                            if ch == '\\' {
-                                if chars.peek().is_none() {
-                                    continued = true;
-                                    break;
-                                }
-                                let _ = chars.next();
-                            } else if ch == '"' {
-                                active_quote = None;
-                            }
-                        }
-                        None | Some(_) => {
-                            if ch == '\\' && chars.peek().is_none() {
-                                continued = true;
-                                break;
-                            } else if ch == '\'' || ch == '"' {
-                                active_quote = Some(ch);
-                            } else if ch == '#' {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if !continued && active_quote.is_none() {
-                    break;
-                }
-                if idx + 1 >= iter_len {
-                    break;
-                }
-                idx += 1;
-            }
+            consume_logical_env_assignment_lines(&lines, iter_len, &mut idx);
             if !replaced {
                 let prefix = if line.trim_start().starts_with("export ") || line.trim_start().starts_with("export\t") {
                     "export "
@@ -1567,14 +1572,17 @@ fn rewrite_erasure_set_drive_count_in_env_content(content: &str, stripe_width: u
         lines.len()
     };
 
+    let mut idx = 0usize;
     let mut replaced = false;
-    for raw_line in lines.iter().take(iter_len) {
+    while idx < iter_len {
+        let raw_line = lines[idx];
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = strip_export_prefix(line);
         let is_width_key = trimmed
             .split_once('=')
             .is_some_and(|(k, _)| k.trim() == "RUSTFS_ERASURE_SET_DRIVE_COUNT");
         if is_width_key {
+            consume_logical_env_assignment_lines(&lines, iter_len, &mut idx);
             if !replaced {
                 let prefix = if line.trim_start().starts_with("export ") || line.trim_start().starts_with("export\t") {
                     "export "
@@ -1587,6 +1595,7 @@ fn rewrite_erasure_set_drive_count_in_env_content(content: &str, stripe_width: u
         } else {
             out_lines.push(line.to_string());
         }
+        idx += 1;
     }
 
     if !replaced {
@@ -1744,7 +1753,13 @@ fn persist_volumes_to_config_file_sync(
     }
     atomic_write_config_file_bytes_sync(path, updated_str.as_bytes())?;
 
-    let reparsed = read_and_parse_config_file_sync(path)?;
+    let reparsed = match read_and_parse_config_file_sync(path) {
+        Ok(reparsed) => reparsed,
+        Err(err) => {
+            let _ = atomic_write_config_file_bytes_sync(path, &original_bytes);
+            return Err(err);
+        }
+    };
     if reparsed.volumes != volumes
         || persisted_width.is_some_and(|expected_w| reparsed.erasure_set_drive_count != Some(expected_w))
     {
@@ -6720,5 +6735,36 @@ RUSTFS_REGION="us-west-2"
             persist_volumes_to_config_file_sync(&cfg_w1, &w1_vols, Some(1)).expect("persist W=1 expansion config");
         assert_eq!(reparsed_w1.volumes, w1_vols);
         assert_eq!(reparsed_w1.erasure_set_drive_count, None);
+
+        // Backslash-continued and multi-line quoted RUSTFS_ERASURE_SET_DRIVE_COUNT assignments
+        // must be consumed completely without leaving orphan continuation lines.
+        let cfg_continued = dir.path().join("rustfs-continued.env");
+        std::fs::write(
+            &cfg_continued,
+            "RUSTFS_ADDRESS=\":9000\"\nRUSTFS_ERASURE_SET_DRIVE_COUNT=\\\n8\nRUSTFS_VOLUMES=\"http://n{1...4}:9000/data/d{1...2}\"\n",
+        )
+        .expect("write continued width env");
+        let (_orig_cont, reparsed_cont) = persist_volumes_to_config_file_sync(&cfg_continued, &expanded, Some(8))
+            .expect("persist over backslash-continued width assignment");
+        assert_eq!(reparsed_cont.volumes, expanded);
+        assert_eq!(reparsed_cont.erasure_set_drive_count, Some(8));
+        let raw_cont = std::fs::read_to_string(&cfg_continued).expect("read persisted continued env");
+        assert!(
+            !raw_cont.lines().any(|line| line.trim() == "8"),
+            "orphan continuation line must not remain in persisted env:\n{raw_cont}"
+        );
+
+        // If the persisted file fails read-back reparse, original bytes must be restored.
+        let cfg_broken = dir.path().join("rustfs-broken.env");
+        let original_broken = "RUSTFS_VOLUMES=\"http://n{1...4}:9000/data/d{1...2}\"\nUNCLOSED_QUOTE=\"never-closed\n";
+        std::fs::write(&cfg_broken, original_broken).expect("write broken env");
+        let err = persist_volumes_to_config_file_sync(&cfg_broken, &expanded, Some(8))
+            .expect_err("read-back parse error must fail and roll back");
+        assert!(!err.is_empty(), "expected non-empty parse error");
+        let restored = std::fs::read_to_string(&cfg_broken).expect("read rolled-back env");
+        assert_eq!(
+            restored, original_broken,
+            "original env bytes must be restored when read-back verification fails to parse"
+        );
     }
 }
