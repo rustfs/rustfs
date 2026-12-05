@@ -20,12 +20,12 @@ jobs:
       - name: Checkout exact release source
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: ada9b15444076be12113b7c3ccdae45c0f58191b
+          ref: 7984a41079ee62e7b1e24c9d3aac06387ad2e678
           persist-credentials: false
       - name: Verify network fault capability
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = ada9b15444076be12113b7c3ccdae45c0f58191b
+          test "$(git rev-parse HEAD)" = 7984a41079ee62e7b1e24c9d3aac06387ad2e678
           sudo -n iptables -w 5 -S OUTPUT >/dev/null
       - name: Setup Rust environment
         uses: ./.github/actions/setup
