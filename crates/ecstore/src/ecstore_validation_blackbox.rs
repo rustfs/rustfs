@@ -365,7 +365,8 @@ async fn blackbox_get_restores_body_after_one_shard_file_is_removed() {
 #[serial_test::serial]
 async fn blackbox_heal_requests_preserve_repair_scope() {
     use rustfs_heal_contracts::heal_channel::{
-        HealAdmissionResult, HealChannelCommand, HealChannelPriority, HealChannelReceiver, HealChannelRequest, HealRequestSource,
+        BestEffortHealCommand, BestEffortHealReceiver, HealAdmissionResult, HealChannelCommand, HealChannelPriority,
+        HealChannelReceiver, HealChannelRequest, HealRequestSource,
     };
 
     async fn receive_matching_heal(rx: &mut HealChannelReceiver, bucket: &str, object: &str) -> HealChannelRequest {
@@ -386,16 +387,29 @@ async fn blackbox_heal_requests_preserve_repair_scope() {
         .expect("matching heal request should be submitted")
     }
 
+    async fn receive_matching_background_heal(rx: &mut BestEffortHealReceiver, bucket: &str, object: &str) -> HealChannelRequest {
+        loop {
+            let BestEffortHealCommand { request, response_tx } = rx.recv().await.expect("background heal queue stays open");
+            if let Some(response_tx) = response_tx {
+                let _ = response_tx.send(Ok(HealAdmissionResult::Accepted));
+            }
+            if request.bucket == bucket && request.object_prefix.as_deref() == Some(object) {
+                return request;
+            }
+        }
+    }
+
     // Own the process-global heal channel so the read path's repair submission
-    // becomes observable. init_heal_channel() succeeds exactly once per test
+    // becomes observable. init_heal_channels_with_best_effort() succeeds exactly once per test
     // binary: this must stay the only ecstore unit test that takes the receiver.
     // Submissions from other (non-serial) tests queue in the unbounded channel
     // while this test is setting up, get drained and dropped by the loop below
     // (failing their submitter, which releases their dedup reservation), and
     // fail fast once the receiver drops at test end. Tests that must observe a
     // deterministic channel state serialize under the same serial key.
-    let mut heal_rx = rustfs_heal_contracts::heal_channel::init_heal_channel()
-        .expect("this must be the only ecstore test that owns the heal channel receiver");
+    let (mut heal_rx, _canonical_rx, mut background_rx) =
+        rustfs_heal_contracts::heal_channel::init_heal_channels_with_best_effort()
+            .expect("this must be the only ecstore test that owns the heal channel receiver");
 
     // Without a durable MRF consumer, partial PUTs fall back to the heal
     // admission channel and wait for its receipt before acknowledging the write.
@@ -438,7 +452,7 @@ async fn blackbox_heal_requests_preserve_repair_scope() {
                     .await
                     .expect("partial ordinary PUT should succeed at write quorum")
             },
-            receive_matching_heal(&mut heal_rx, put_bucket, put_object),
+            receive_matching_background_heal(&mut background_rx, put_bucket, put_object),
         )
     })
     .await
@@ -454,25 +468,12 @@ async fn blackbox_heal_requests_preserve_repair_scope() {
     assert_eq!(request.source, HealRequestSource::Mrf);
     assert_eq!(request.expected_bucket_incarnation_id, Some(put_incarnation));
 
-    let duplicate_request = tokio::time::timeout(std::time::Duration::from_millis(100), async {
-        loop {
-            match heal_rx.recv().await.expect("heal channel should stay open") {
-                HealChannelCommand::Start { request, response_tx }
-                    if request.bucket == put_bucket && request.object_prefix.as_deref() == Some(put_object) =>
-                {
-                    let _ = response_tx.send(Ok(HealAdmissionResult::Accepted));
-                    break Some(request);
-                }
-                HealChannelCommand::Start { response_tx, .. } => {
-                    let _ = response_tx.send(Ok(HealAdmissionResult::Accepted));
-                }
-                _ => {}
-            }
-        }
-    })
+    let duplicate_request = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        receive_matching_background_heal(&mut background_rx, put_bucket, put_object),
+    )
     .await
-    .ok()
-    .flatten();
+    .ok();
     assert!(duplicate_request.is_none(), "partial ordinary PUT must enqueue exactly one heal request");
 
     {
@@ -498,25 +499,12 @@ async fn blackbox_heal_requests_preserve_repair_scope() {
         )
         .await
         .expect("healthy ordinary PUT should succeed");
-    let healthy_request = tokio::time::timeout(std::time::Duration::from_millis(100), async {
-        loop {
-            match heal_rx.recv().await.expect("heal channel should stay open") {
-                HealChannelCommand::Start { request, response_tx }
-                    if request.bucket == healthy_bucket && request.object_prefix.as_deref() == Some(put_object) =>
-                {
-                    let _ = response_tx.send(Ok(HealAdmissionResult::Accepted));
-                    break Some(request);
-                }
-                HealChannelCommand::Start { response_tx, .. } => {
-                    let _ = response_tx.send(Ok(HealAdmissionResult::Accepted));
-                }
-                _ => {}
-            }
-        }
-    })
+    let healthy_request = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        receive_matching_background_heal(&mut background_rx, healthy_bucket, put_object),
+    )
     .await
-    .ok()
-    .flatten();
+    .ok();
     assert!(healthy_request.is_none(), "fully converged ordinary PUT must not enqueue heal");
 
     // Keep data-blocks-first reader setup explicit for this deterministic

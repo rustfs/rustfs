@@ -15,7 +15,9 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::{self, Display},
+    io,
     sync::OnceLock,
+    time::Duration,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
@@ -447,7 +449,23 @@ pub struct HealReceiptCommand {
 /// Canonical-receipt command receiver.
 pub type HealReceiptReceiver = mpsc::UnboundedReceiver<HealReceiptCommand>;
 
+/// Background repair work with an optional admission reply.
+#[derive(Debug)]
+pub struct BestEffortHealCommand {
+    /// Repair request to admit.
+    pub request: HealChannelRequest,
+    /// Admission result for callers that wait for a reply.
+    pub response_tx: Option<oneshot::Sender<io::Result<HealAdmissionResult>>>,
+}
+
+/// Receiver for the bounded background repair queue.
+pub type BestEffortHealReceiver = mpsc::Receiver<BestEffortHealCommand>;
+
+// The processor handles one admission at a time outside this buffer.
+const BEST_EFFORT_HEAL_QUEUE_CAPACITY: usize = 127;
+
 struct HealChannelSenders {
+    best_effort: Option<mpsc::Sender<BestEffortHealCommand>>,
     command: HealChannelSender,
     receipt: mpsc::UnboundedSender<HealReceiptCommand>,
 }
@@ -469,10 +487,31 @@ pub fn init_heal_channel() -> Result<HealChannelReceiver, &'static str> {
 
 /// Initialize the legacy command and canonical-receipt channels atomically.
 pub fn init_heal_channels() -> Result<(HealChannelReceiver, HealReceiptReceiver), &'static str> {
+    init_heal_channels_with_sender(None)
+}
+
+/// Initialize all heal queues for the runtime processor.
+///
+/// # Errors
+/// Returns an error if the process-wide heal channels were already initialized.
+pub fn init_heal_channels_with_best_effort()
+-> Result<(HealChannelReceiver, HealReceiptReceiver, BestEffortHealReceiver), &'static str> {
+    let (sender, receiver) = mpsc::channel(BEST_EFFORT_HEAL_QUEUE_CAPACITY);
+    let (commands, receipts) = init_heal_channels_with_sender(Some(sender))?;
+    Ok((commands, receipts, receiver))
+}
+
+fn init_heal_channels_with_sender(
+    best_effort: Option<mpsc::Sender<BestEffortHealCommand>>,
+) -> Result<(HealChannelReceiver, HealReceiptReceiver), &'static str> {
     let (command, command_receiver) = mpsc::unbounded_channel();
     let (receipt, receipt_receiver) = mpsc::unbounded_channel();
     GLOBAL_HEAL_CHANNEL_SENDERS
-        .set(HealChannelSenders { command, receipt })
+        .set(HealChannelSenders {
+            command,
+            receipt,
+            best_effort,
+        })
         .map_err(|_| "Heal channel sender already initialized")?;
     Ok((command_receiver, receipt_receiver))
 }
@@ -544,6 +583,52 @@ pub async fn send_heal_request(request: HealChannelRequest) -> Result<(), String
         HealAdmissionResult::Full => Err("Heal request queue is full".to_string()),
         HealAdmissionResult::Dropped(reason) => Err(format!("Heal request dropped: {}", reason.as_str())),
     }
+}
+
+/// Enqueue best-effort repair without waiting for an admission result.
+///
+/// # Errors
+/// Returns `WouldBlock` when the queue is full or a channel error when its
+/// receiver is unavailable.
+pub fn enqueue_best_effort_heal_request(request: HealChannelRequest) -> io::Result<()> {
+    reserve_best_effort_heal()?.send(BestEffortHealCommand {
+        request,
+        response_tx: None,
+    });
+    Ok(())
+}
+
+/// Enqueue best-effort repair and wait up to one second for its admission.
+///
+/// Cancelling the wait leaves the queued request with the heal processor.
+///
+/// # Errors
+/// Returns a queue, channel, manager or timeout error.
+///
+/// # Panics
+/// The admission deadline requires a Tokio runtime with time enabled.
+pub async fn send_best_effort_heal_request(request: HealChannelRequest) -> io::Result<HealAdmissionResult> {
+    let slot = reserve_best_effort_heal()?;
+    let (response_tx, response_rx) = oneshot::channel();
+    slot.send(BestEffortHealCommand {
+        request,
+        response_tx: Some(response_tx),
+    });
+    tokio::time::timeout(Duration::from_secs(1), response_rx)
+        .await
+        .map_err(|err| io::Error::new(io::ErrorKind::TimedOut, err))?
+        .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))?
+}
+
+fn reserve_best_effort_heal() -> io::Result<mpsc::Permit<'static, BestEffortHealCommand>> {
+    let sender = GLOBAL_HEAL_CHANNEL_SENDERS
+        .get()
+        .and_then(|senders| senders.best_effort.as_ref())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "best-effort heal channel is not initialized"))?;
+    sender.try_reserve().map_err(|err| match err {
+        mpsc::error::TrySendError::Full(_) => io::Error::new(io::ErrorKind::WouldBlock, "best-effort heal queue is full"),
+        mpsc::error::TrySendError::Closed(_) => io::Error::new(io::ErrorKind::BrokenPipe, "best-effort heal channel closed"),
+    })
 }
 
 async fn receive_heal_channel_response(
@@ -774,6 +859,42 @@ mod auto_heal_disk_request_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn best_effort_heal_queue_bounds_work_even_after_cancellation() {
+        use std::{
+            future::{Future, poll_fn},
+            task::Poll,
+        };
+        let (_legacy, _canonical, mut receiver) = init_heal_channels_with_best_effort().expect("own the heal queues");
+        let mut admission = std::pin::pin!(send_best_effort_heal_request(HealChannelRequest::default()));
+        assert!(poll_fn(|cx| Poll::Ready(admission.as_mut().poll(cx).is_pending())).await);
+
+        for _ in 1..BEST_EFFORT_HEAL_QUEUE_CAPACITY {
+            enqueue_best_effort_heal_request(HealChannelRequest::default()).expect("queue repair without a receipt");
+        }
+        let error = enqueue_best_effort_heal_request(HealChannelRequest::default()).expect_err("reject at capacity");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let first = receiver.try_recv().expect("receive the first repair");
+        first
+            .response_tx
+            .expect("first repair has a receipt")
+            .send(Ok(HealAdmissionResult::Accepted))
+            .expect("admit repair");
+        assert_eq!(admission.await.expect("receive admission"), HealAdmissionResult::Accepted);
+
+        // Abandon a waiter after it enqueues a repair. The queued work still
+        // occupies its slot until the processor takes it.
+        {
+            let mut abandoned = std::pin::pin!(send_best_effort_heal_request(HealChannelRequest::default()));
+            assert!(poll_fn(|cx| Poll::Ready(abandoned.as_mut().poll(cx).is_pending())).await);
+        }
+        let error =
+            enqueue_best_effort_heal_request(HealChannelRequest::default()).expect_err("cancelled caller leaves a queued repair");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(receiver.try_recv().expect("receive a cleanup repair").response_tx.is_none());
+        enqueue_best_effort_heal_request(HealChannelRequest::default()).expect("consuming work frees a slot");
+    }
 
     #[test]
     fn heal_request_source_labels_are_stable() {

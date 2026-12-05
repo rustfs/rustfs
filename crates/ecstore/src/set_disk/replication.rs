@@ -372,8 +372,7 @@ impl SetDisks {
                     self.default_write_quorum(),
                 )
                 .await;
-            self.report_old_data_dir_cleanup(bucket, object, &data_dir.to_string(), &cleanup)
-                .await;
+            self.report_old_data_dir_cleanup(bucket, object, &data_dir.to_string(), &cleanup);
         }
         Ok(())
     }
