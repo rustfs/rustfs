@@ -33,6 +33,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 
 ## Targets
 
+- `admission_permit`
+  - Exercises admission accounting when requests and native disk jobs release their permit references in different orders.
 - `bucket_validation`
   - Exercises RustFS bucket-name and bucket/object argument validation.
 - `archive_extract`
@@ -113,7 +115,7 @@ The GitHub Actions workflow (`.github/workflows/fuzz.yml`) exposes `workflow_cal
 1. **`select-targets`** uses `scripts/fuzz/select_targets.py` to select checks from changed paths. Documentation-only and unrelated PRs record `N/A`. Unknown diffs and merge groups select every target. A PR that changes the selector or target manifest runs the full matrix and rejection checks without executing the changed selector.
 2. **`fuzz-build`** — compiles the selected fuzz targets once under a cache key isolated by toolchain, target, lockfile, and harness digest, then uploads prebuilt binaries.
 3. **`pr-fuzz-smoke`** — matrix job running each selected target in parallel (60s execution budget per target) plus **`rejection-mutants`** verifying the fixed rejection-branch mutations.
-4. **`nightly-fuzz-corpus`** — matrix job running all 13 targets in parallel (300s each) on the daily schedule with failure alerting.
+4. **`nightly-fuzz-corpus`** — matrix job running the registered targets in parallel (300s each) on the daily schedule with failure alerting.
 5. **`security-input-gate-verdict`** — fail-closed summary gate over all selected `workflow_call` sub-jobs.
 
 Note: PR smoke and fixed rejection-branch mutations do not substitute for full-application sanitizers, long-running stress tests, or RSS/fd exhaustion gates.

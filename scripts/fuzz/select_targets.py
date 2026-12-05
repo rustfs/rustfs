@@ -42,6 +42,7 @@ MAX_BUDGET_SECONDS = 3600
 
 # Canonical registered fuzz targets (must match fuzz/Cargo.toml [[bin]] names).
 ALL_TARGETS = (
+    "admission_permit",
     "archive_extract",
     "bucket_validation",
     "fuzz_bitrot_framing",
@@ -72,6 +73,7 @@ FULL_TRIGGER_PATTERNS = (
 # Per-crate / per-surface path triggers. Every direct `../crates/*` dependency
 # of `fuzz/Cargo.toml` must remain represented here.
 TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
+    "admission_permit": ("crates/concurrency/**",),
     "archive_extract": ("crates/utils/**",),
     "bucket_validation": ("crates/ecstore/**", "crates/utils/**", "rustfs/src/vector/**"),
     "fuzz_bitrot_framing": ("crates/ecstore/**", "crates/utils/**"),
@@ -464,7 +466,7 @@ class SelectTargetsTests(unittest.TestCase):
 
     def test_manifest_matches_selector_and_direct_deps_are_covered(self) -> None:
         registered = load_manifest_targets(ROOT)
-        self.assertEqual(len(registered), 13)
+        self.assertEqual(len(registered), 14)
         manifest = tomllib.loads((ROOT / "fuzz/Cargo.toml").read_text(encoding="utf-8"))
         all_rule_paths = {p for rules in TARGET_PATH_RULES.values() for p in rules}
         for dep in manifest.get("dependencies", {}).values():
