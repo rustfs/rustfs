@@ -54,8 +54,9 @@ fn ssec_deployment_policy_and_key_handoff() {
         temp_env::with_var(ENV_SSE_C_REQUIRE_TLS, setting, || {
             tokio::runtime::Runtime::new().expect("test runtime").block_on(async {
                 let probe = Arc::new(KeyProbe(AtomicUsize::new(0)));
+                let a = assembly();
                 let builder = GatewayStack::configured_builder(
-                    &assembly(),
+                    &a,
                     Arc::new(ScriptedIam { ready: true }),
                     root().source(),
                     rustfs_gateway::allow_when(|request| request.operation == "GetObject" && request.identity.is_some()),
@@ -63,6 +64,7 @@ fn ssec_deployment_policy_and_key_handoff() {
                 )
                 .expect("the production builder assembles");
                 let stack = GatewayStack {
+                    server_ctx: a.server_ctx,
                     keystone_auth: None,
                     control_plane: false,
                     object_lambda_fallback: None,

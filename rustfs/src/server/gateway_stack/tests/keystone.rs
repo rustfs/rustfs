@@ -376,6 +376,7 @@ fn probe_stack<H: rustfs_gateway::Handler<rustfs_gateway::dto::ListBuckets>>(
             .register::<rustfs_gateway::dto::ListBuckets, _>(probe)
             .build()
             .unwrap(),
+        server_ctx: a.server_ctx,
         keystone_auth: a.keystone_auth,
         control_plane: false,
         object_lambda_fallback: None,

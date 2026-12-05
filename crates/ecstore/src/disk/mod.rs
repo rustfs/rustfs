@@ -1803,6 +1803,15 @@ impl Disk {
         }
     }
 
+    pub fn online_recovery_epoch(&self) -> u64 {
+        match self {
+            Disk::Local(local_disk) => local_disk.online_recovery_epoch(),
+            Disk::Remote(remote_disk) => remote_disk.online_recovery_epoch(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => 0,
+        }
+    }
+
     pub fn is_faulty(&self) -> bool {
         match self {
             Disk::Local(local_disk) => local_disk.is_faulty(),

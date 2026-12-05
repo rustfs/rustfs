@@ -2400,6 +2400,10 @@ impl RemoteDisk {
         self.health.runtime_state()
     }
 
+    pub fn online_recovery_epoch(&self) -> u64 {
+        self.health.online_recovery_epoch()
+    }
+
     pub(crate) fn is_faulty(&self) -> bool {
         self.health.is_faulty()
     }

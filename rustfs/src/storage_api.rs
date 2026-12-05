@@ -619,6 +619,7 @@ pub(crate) mod pool_reload {
         NotificationSys, has_decommission_target_fence_fleet_proof, trigger_fleet_capability_probe_refresh,
     };
     pub(crate) use crate::storage::storage_api::ecstore_rpc::PeerRestClient;
+    pub(crate) use crate::storage::storage_api::ecstore_runtime::current_ctx;
     pub(crate) use crate::storage::storage_api::ecstore_storage::{
         CandidateDiskFormatState, CandidateDiskProbeReport, ECStore, PoolGeometrySummary, TopologyDiff, TopologyReloadMode,
         TopologyTransitionKind, analyze_topology_transition, summarize_endpoint_pools,

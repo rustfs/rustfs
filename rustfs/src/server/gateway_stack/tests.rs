@@ -808,6 +808,7 @@ async fn delete_objects_fails_auth_before_body_read_and_verifies_digests_post_au
             .register::<dto::DeleteObjects, _>(Arc::new(DeleteProbe(Arc::clone(&calls))))
             .build()
             .expect("delete probe stack"),
+        server_ctx: assembly.server_ctx,
         keystone_auth: None,
         control_plane: false,
         object_lambda_fallback: None,
@@ -1021,6 +1022,7 @@ async fn upload_ceilings_admit_5_gib_framed_upload_and_refuse_above_5_gib_before
             .register::<dto::PutObject, _>(Arc::new(PutProbe(Arc::clone(&calls))))
             .build()
             .expect("put probe stack"),
+        server_ctx: assembly.server_ctx,
         keystone_auth: None,
         control_plane: false,
         object_lambda_fallback: None,
@@ -1250,6 +1252,7 @@ async fn gateway_handler_503_is_attributed_at_external_response() {
             .register::<ListBuckets, _>(Arc::new(UnavailableBucketListing))
             .build()
             .expect("register the failing handler"),
+        server_ctx: a.server_ctx,
         keystone_auth: None,
         control_plane: false,
         object_lambda_fallback: None,
@@ -1324,6 +1327,7 @@ async fn sigv4a_requests_verify_and_enforce_signed_extension_headers() {
             .register::<rustfs_gateway::dto::ListBuckets, _>(Arc::clone(&probe))
             .build()
             .expect("probe registration"),
+        server_ctx: a.server_ctx,
         keystone_auth: None,
         control_plane: false,
         object_lambda_fallback: None,
@@ -1596,4 +1600,108 @@ async fn live_root_caches_arc_and_invalidates_on_credential_rotation() {
         "credential rotation must invalidate cached Arc<RootCredentials>"
     );
     assert_eq!(rotated.access_key(), "cachedroottwo");
+}
+
+#[tokio::test(start_paused = true)]
+#[serial_test::serial]
+async fn cutover_write_fence_is_isolated_per_gateway_server_context_slot() {
+    use rustfs_gateway::{Handler, HandlerError, HandlerResult, Req, dto};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PutProbe(Arc<AtomicUsize>);
+    impl Handler<dto::PutObject> for PutProbe {
+        async fn call(&self, _request: Req<dto::PutObject>) -> HandlerResult<dto::PutObject> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(HandlerError::not_implemented("put-admitted"))
+        }
+    }
+
+    let slot_a = ServerContextSlot::new();
+    let slot_b = ServerContextSlot::new();
+    let slot_unregistered = ServerContextSlot::new();
+    crate::pool_reload::register_test_runtime_for_cutover_fence(Arc::clone(&slot_a));
+    crate::pool_reload::register_test_runtime_for_cutover_fence(Arc::clone(&slot_b));
+
+    let make_stack = |slot: &Arc<ServerContextSlot>, calls: &Arc<AtomicUsize>| {
+        let mut a = assembly();
+        a.server_ctx = Arc::clone(slot);
+        let builder = GatewayStack::configured_builder(
+            &a,
+            Arc::new(ScriptedIam { ready: true }),
+            root().source(),
+            decide_with(|_| Decision::Allow),
+            std::convert::identity,
+        )
+        .expect("configured builder");
+        GatewayStack {
+            service: builder
+                .register::<dto::PutObject, _>(Arc::new(PutProbe(Arc::clone(calls))))
+                .build()
+                .expect("gateway service"),
+            server_ctx: a.server_ctx,
+            keystone_auth: None,
+            control_plane: false,
+            object_lambda_fallback: None,
+        }
+    };
+
+    let calls_a = Arc::new(AtomicUsize::new(0));
+    let calls_b = Arc::new(AtomicUsize::new(0));
+    let calls_u = Arc::new(AtomicUsize::new(0));
+    let stack_a = make_stack(&slot_a, &calls_a);
+    let stack_b = make_stack(&slot_b, &calls_b);
+    let stack_unregistered = make_stack(&slot_unregistered, &calls_u);
+
+    let make_put = || signed_request(Signed::Header, Method::PUT, "/bucket/key", "", ROOT_ACCESS_KEY, ROOT_SECRET_KEY);
+
+    // Fencing slot_a MUST fence writes on stack_a with 503 while leaving stack_b
+    // (registered most recently) and stack_unregistered completely unfenced!
+    crate::pool_reload::set_cutover_write_fence_for_test(&slot_a, true);
+    let (status_a, _, body_a) = answer_request(&stack_a, make_put()).await;
+    assert_eq!(status_a, StatusCode::SERVICE_UNAVAILABLE, "fenced slot_a must return 503: {body_a}");
+    assert!(body_a.contains("ServiceUnavailable"), "expected ServiceUnavailable XML: {body_a}");
+    assert_eq!(calls_a.load(Ordering::SeqCst), 0, "fenced slot_a must not invoke handler");
+
+    let (status_b, _, body_b) = answer_request(&stack_b, make_put()).await;
+    assert_ne!(
+        status_b,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unfenced slot_b must not be fenced by slot_a: {body_b}"
+    );
+    assert_eq!(calls_b.load(Ordering::SeqCst), 1, "unfenced slot_b must invoke handler");
+
+    let (status_u, _, body_u) = answer_request(&stack_unregistered, make_put()).await;
+    assert_ne!(
+        status_u,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unregistered slot must not fall back to another instance's fence: {body_u}"
+    );
+    assert_eq!(calls_u.load(Ordering::SeqCst), 1, "unregistered slot must invoke handler");
+
+    // Conversely, fencing slot_b MUST fence stack_b while leaving unfenced slot_a
+    // and unregistered slot unaffected!
+    crate::pool_reload::set_cutover_write_fence_for_test(&slot_a, false);
+    crate::pool_reload::set_cutover_write_fence_for_test(&slot_b, true);
+    let (status_a2, _, body_a2) = answer_request(&stack_a, make_put()).await;
+    assert_ne!(
+        status_a2,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unfenced slot_a must not be fenced by slot_b: {body_a2}"
+    );
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1, "unfenced slot_a must invoke handler");
+
+    let (status_b2, _, body_b2) = answer_request(&stack_b, make_put()).await;
+    assert_eq!(status_b2, StatusCode::SERVICE_UNAVAILABLE, "fenced slot_b must return 503: {body_b2}");
+    assert_eq!(calls_b.load(Ordering::SeqCst), 1, "fenced slot_b must not invoke handler");
+
+    let (status_u2, _, body_u2) = answer_request(&stack_unregistered, make_put()).await;
+    assert_ne!(
+        status_u2,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unregistered slot must not inherit slot_b's fence: {body_u2}"
+    );
+    assert_eq!(calls_u.load(Ordering::SeqCst), 2, "unregistered slot must remain unfenced");
+
+    crate::pool_reload::unregister_runtime(&slot_a);
+    crate::pool_reload::unregister_runtime(&slot_b);
 }

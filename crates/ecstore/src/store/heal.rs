@@ -335,6 +335,16 @@ impl ECStore {
                 if matches!(self.is_bucket_incarnation_retired(bucket, expected).await, Ok(true)) {
                     return Err(StorageError::BucketNotFound(bucket.to_owned()));
                 }
+                if matches!(
+                    self.get_bucket_info_from_sets(
+                        bucket,
+                        &crate::storage_api_contracts::bucket::BucketOptions::default(),
+                    )
+                    .await,
+                    Err(ref info_err) if crate::error::is_err_strict_volume_not_found(info_err)
+                ) {
+                    return Err(StorageError::BucketNotFound(bucket.to_owned()));
+                }
                 return Err(err);
             }
         };

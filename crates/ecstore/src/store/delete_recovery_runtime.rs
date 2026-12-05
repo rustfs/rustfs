@@ -944,6 +944,7 @@ async fn recover_hint(
         set: Some(key.set),
         ..Default::default()
     };
+    let before_disks = snapshot_set_disk_presence(store, key.pool, key.set).await;
     // The admission budget never truncates an admitted rollback. Canonical
     // recovery retains its configured deadline and disk/namespace ownership.
     let outcome = tokio::select! {
@@ -970,7 +971,19 @@ async fn recover_hint(
         Some(Err(crate::error::StorageError::DeleteRecoveryGenerationConflict { .. })) => failures.blocked = 1,
         Some(Err(error)) => {
             let (count, reason) = match error {
-                crate::error::StorageError::ErasureReadQuorum => (&mut failures.pending, FailureReason::MissingQuorum),
+                crate::error::StorageError::ErasureReadQuorum => {
+                    // If any disk in this set returned online, recovered through a sub-tick
+                    // blip, or was replaced while this attempt was in flight, bump the set's
+                    // drive-return marker before requeuing so `requeue` schedules immediate retry.
+                    let after_disks = snapshot_set_disk_presence(store, key.pool, key.set).await;
+                    if any_disk_returned(&before_disks, &after_disks) {
+                        store
+                            .ctx
+                            .delete_recovery_hints()
+                            .wake_quorum_waiters(&HashSet::from([(key.pool, key.set)]));
+                    }
+                    (&mut failures.pending, FailureReason::MissingQuorum)
+                }
                 crate::error::StorageError::SlowDown => (&mut failures.blocked, FailureReason::Blocked),
                 crate::error::StorageError::FileCorrupt => (&mut failures.corrupt, FailureReason::Corrupt),
                 _ => {
@@ -997,43 +1010,82 @@ async fn recover_hint(
     (key, failures)
 }
 
-fn disk_online_for_delete_recovery(disk: &DiskStore) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DiskPresenceSnapshot {
+    online: bool,
+    recovery_epoch: u64,
+    disk_ptr: usize,
+}
+
+fn disk_presence_for_delete_recovery(slot: &Option<DiskStore>) -> DiskPresenceSnapshot {
     use crate::disk::health_state::RuntimeDriveHealthState;
-    match disk.as_ref() {
+    let Some(disk) = slot else {
+        return DiskPresenceSnapshot {
+            online: false,
+            recovery_epoch: 0,
+            disk_ptr: 0,
+        };
+    };
+    let online = match disk.as_ref() {
         Disk::Local(wrapper) => {
             wrapper.runtime_state() == RuntimeDriveHealthState::Online && wrapper.check_scanner_handle().is_ok()
         }
         Disk::Remote(remote) => remote.runtime_state() == RuntimeDriveHealthState::Online,
         #[cfg(feature = "dst")]
         Disk::Sim(sim) => !sim.sim().is_offline(),
+    };
+    DiskPresenceSnapshot {
+        online,
+        recovery_epoch: disk.online_recovery_epoch(),
+        disk_ptr: Arc::as_ptr(disk) as usize,
     }
+}
+
+async fn snapshot_set_disk_presence(store: &Arc<ECStore>, pool_idx: usize, set_idx: usize) -> Vec<DiskPresenceSnapshot> {
+    let Some(set) = store.pools.get(pool_idx).and_then(|pool| pool.disk_set.get(set_idx)) else {
+        return Vec::new();
+    };
+    set.disk_inventory()
+        .await
+        .iter()
+        .map(disk_presence_for_delete_recovery)
+        .collect()
+}
+
+fn any_disk_returned(previous: &[DiskPresenceSnapshot], current: &[DiskPresenceSnapshot]) -> bool {
+    current.iter().enumerate().any(|(idx, cur)| {
+        if !cur.online {
+            return false;
+        }
+        match previous.get(idx) {
+            None => true,
+            Some(prev) => !prev.online || cur.recovery_epoch != prev.recovery_epoch || cur.disk_ptr != prev.disk_ptr,
+        }
+    })
 }
 
 /// Observe local and remote drive health transitions across every set without
 /// network RPCs, waking `MissingQuorum` delete-recovery waiters as soon as any
-/// peer drive returns online.
+/// peer drive returns online (including sub-tick blips tracked by
+/// `online_recovery_epoch` and handle replacements).
 async fn poll_returning_sets_for_quorum_waiters(
     store: &Arc<ECStore>,
-    previous_set_online: &mut HashMap<(usize, usize), Vec<bool>>,
+    previous_set_online: &mut HashMap<(usize, usize), Vec<DiskPresenceSnapshot>>,
 ) {
     let mut returning_sets = HashSet::new();
     for pool in &store.pools {
         for set in &pool.disk_set {
             let set_key = (set.pool_index, set.set_index);
-            let current: Vec<bool> = set
+            let current: Vec<DiskPresenceSnapshot> = set
                 .disk_inventory()
                 .await
-                .into_iter()
-                .map(|slot| slot.as_ref().is_some_and(disk_online_for_delete_recovery))
+                .iter()
+                .map(disk_presence_for_delete_recovery)
                 .collect();
-            if let Some(previous) = previous_set_online.get(&set_key) {
-                let any_returned = current
-                    .iter()
-                    .enumerate()
-                    .any(|(idx, &now_online)| now_online && !previous.get(idx).copied().unwrap_or(false));
-                if any_returned {
-                    returning_sets.insert(set_key);
-                }
+            if let Some(previous) = previous_set_online.get(&set_key)
+                && any_disk_returned(previous, &current)
+            {
+                returning_sets.insert(set_key);
             }
             previous_set_online.insert(set_key, current);
         }
@@ -1093,7 +1145,15 @@ async fn run_recovery(store: &Arc<ECStore>, cancel: &CancellationToken) {
                 }
                 failures = RecoveryFailures::default();
             }
-            Some(result) = work.next(), if !work.tasks.is_empty() => failures.add(result),
+            Some(result) = work.next(), if !work.tasks.is_empty() => {
+                let had_pending = result.pending > 0;
+                failures.add(result);
+                if had_pending {
+                    // Re-check immediately so a key that finished an in-flight attempt
+                    // right after a drive came online wakes without waiting for the next tick.
+                    poll_returning_sets_for_quorum_waiters(store, &mut previous_set_online).await;
+                }
+            }
         }
         work.admit();
     }
@@ -2483,7 +2543,13 @@ mod tests {
 
         let mut previous_set_online = HashMap::new();
         poll_returning_sets_for_quorum_waiters(&store, &mut previous_set_online).await;
-        assert_eq!(previous_set_online.get(&(0, 0)).and_then(|slots| slots.first()), Some(&false));
+        assert_eq!(
+            previous_set_online
+                .get(&(0, 0))
+                .and_then(|slots| slots.first())
+                .map(|s| s.online),
+            Some(false)
+        );
 
         let hints = store.ctx.delete_recovery_hints();
         assert!(hints.register_discovered(key("waiting-remote-return")));
@@ -2497,6 +2563,61 @@ mod tests {
             hints.take(1).first().map(|attempt| attempt.key.object.as_str()),
             Some("waiting-remote-return"),
             "returning drive must immediately wake MissingQuorum waiters without waiting for 30s local inventory refresh"
+        );
+
+        // Sub-tick Offline -> Online blip between two polls while key is in MissingQuorum
+        // backoff must still wake via `online_recovery_epoch`!
+        assert!(hints.register_discovered(key("waiting-subtick-blip")));
+        let attempt = hints.take(1).pop().expect("subtick attempt");
+        hints.requeue(attempt, Some(FailureReason::MissingQuorum));
+        assert!(hints.take(1).is_empty(), "subtick attempt starts in backoff");
+        disk.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+        disk.force_runtime_state_for_test(RuntimeDriveHealthState::Online);
+        poll_returning_sets_for_quorum_waiters(&store, &mut previous_set_online).await;
+        assert_eq!(
+            hints.take(1).first().map(|attempt| attempt.key.object.as_str()),
+            Some("waiting-subtick-blip"),
+            "sub-tick Offline -> Online blip must wake MissingQuorum waiters via recovery epoch"
+        );
+
+        // In-flight attempt admitted while drive is offline, drive returns BEFORE requeue,
+        // then post-completion `poll_returning_sets_for_quorum_waiters` wakes it immediately.
+        disk.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+        poll_returning_sets_for_quorum_waiters(&store, &mut previous_set_online).await;
+        assert!(hints.register_discovered(key("waiting-inflight-return")));
+        let inflight = hints.take(1).pop().expect("inflight attempt");
+        disk.force_runtime_state_for_test(RuntimeDriveHealthState::Online);
+        hints.requeue(inflight, Some(FailureReason::MissingQuorum));
+        poll_returning_sets_for_quorum_waiters(&store, &mut previous_set_online).await;
+        assert_eq!(
+            hints.take(1).first().map(|attempt| attempt.key.object.as_str()),
+            Some("waiting-inflight-return"),
+            "in-flight MissingQuorum finishing right after drive return must wake immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_drops_stale_hint_with_unretired_incarnation_for_deleted_bucket() {
+        let (_dirs, store, _disks) = fixture("runtime-deleted-incarnation-hint").await;
+        let hints = store.ctx.delete_recovery_hints();
+        // Register a normal hint carrying `Some(incarnation)` for a bucket that does not
+        // exist on disk and has NO retirement record (e.g., force-deleted or pre-retirement).
+        let stale_key = DeleteRecoveryKey {
+            pool: 0,
+            set: 0,
+            bucket: "gone-unretired-bucket".to_owned(),
+            object: "stale-object".to_owned(),
+            incarnation: Some(Uuid::new_v4()),
+        };
+        assert!(hints.register_discovered(stale_key));
+        let failures = recover_hints(&store, &CancellationToken::new()).await;
+        assert_eq!(failures.failed, 0, "deleted unretired bucket hint must not count as failed");
+        assert_eq!(failures.pending, 0, "deleted unretired bucket hint must not stay pending");
+        assert_eq!(failures.blocked, 0, "deleted unretired bucket hint must not block");
+        assert_eq!(
+            hints.pending_len(),
+            0,
+            "deleted unretired bucket hint carrying Some(incarnation) must be dropped instead of requeued forever"
         );
     }
 

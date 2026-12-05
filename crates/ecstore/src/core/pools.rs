@@ -11513,30 +11513,18 @@ impl PoolMeta {
         let mut update = !self.pool_ids_are_indexed();
 
         // Allow single-pool canonical cmd_line promotion (e.g. `/data/rustfs1` ->
-        // `/data/rustfs{1...1}` or `http://node1:9000/data/rustfs{1...1}`, or
-        // `/data/rustfs{1...4}` -> `http://node1:9000/data/rustfs{1...4}`) when
-        // pool 0 stays on a single host with identical expanded file paths in exact order.
+        // `/data/rustfs{1...1}` or `http://node1:9000/data/rustfs{1...1}`,
+        // `/data/rustfs{1...4}` -> `http://node1:9000/data/rustfs{1...4}`, or
+        // legacy space-joined `/data1 /data2` -> `http://node1:9000/data{1...2}`)
+        // when pool 0 stays on a single host with identical expanded file paths
+        // in exact order.
         let single_pool_path_promotion = self.pools.len() == 1
             && !self.pools[0].cmd_line.contains("://")
             && self.pools[0].decommission.is_none()
             && !specified_pools.contains_key(&self.pools[0].cmd_line)
-            && pools.first().is_some_and(|p0| {
-                let unique_hosts: HashSet<String> = p0.endpoints.endpoints.as_ref().iter().map(|ep| ep.host_port()).collect();
-                if unique_hosts.len() > 1 {
-                    return false;
-                }
-                let Ok(old_layout) = crate::layout::disks_layout::DisksLayout::from_volumes(&[&self.pools[0].cmd_line]) else {
-                    return false;
-                };
-                let old_paths: Vec<String> = old_layout
-                    .pools
-                    .first()
-                    .into_iter()
-                    .flat_map(|pool| pool.iter().flatten().cloned())
-                    .collect();
-                let new_paths: Vec<String> = p0.endpoints.endpoints.as_ref().iter().map(|ep| ep.get_file_path()).collect();
-                !old_paths.is_empty() && old_paths == new_paths
-            });
+            && pools
+                .first()
+                .is_some_and(|p0| matches_single_pool_path_promotion(&self.pools[0].cmd_line, &p0.endpoints));
 
         let mut added_indices = Vec::new();
         let mut retained_old_positions = Vec::new();
@@ -11566,10 +11554,14 @@ impl PoolMeta {
         // Enforce strict relative ordering of retained pools (matches hot-reload rules).
         for pair in retained_old_positions.windows(2) {
             if pair[0].0 >= pair[1].0 {
-                return Err(Error::other(format!(
-                    "pool order drift detected on startup: surviving pool `{}` (was index {}) cannot precede `{}` (was index {})",
-                    pair[1].2, pair[1].0, pair[0].2, pair[0].0
-                )));
+                return Err(Error::InvalidArgument(
+                    "pool".to_owned(),
+                    "topology".to_owned(),
+                    format!(
+                        "pool order drift detected on startup: surviving pool `{}` (was index {}) cannot precede `{}` (was index {})",
+                        pair[1].2, pair[1].0, pair[0].2, pair[0].0
+                    ),
+                ));
             }
         }
 
@@ -11587,9 +11579,13 @@ impl PoolMeta {
             }
             for (old_pos, new_pos, cmd) in &retained_old_positions {
                 if old_pos != new_pos {
-                    return Err(Error::other(format!(
-                        "existing pool `{cmd}` moved from index {old_pos} to {new_pos}; new pools must be appended after existing pools"
-                    )));
+                    return Err(Error::InvalidArgument(
+                        "pool".to_owned(),
+                        "topology".to_owned(),
+                        format!(
+                            "existing pool `{cmd}` moved from index {old_pos} to {new_pos}; new pools must be appended after existing pools"
+                        ),
+                    ));
                 }
             }
         }
@@ -11598,15 +11594,21 @@ impl PoolMeta {
         for (old_pos, cmd) in &removed_remembered {
             let pi = remembered_pools.get(*cmd).expect("remembered pool entry exists");
             if !pi.completed {
-                return Err(Error::other(format!(
-                    "pool({old_pos}) = `{cmd}` was removed from configuration before decommission completed"
-                )));
+                return Err(Error::InvalidArgument(
+                    "pool".to_owned(),
+                    "topology".to_owned(),
+                    format!("pool({old_pos}) = `{cmd}` was removed from configuration before decommission completed"),
+                ));
             }
             if pi.unresolved > 0 {
-                return Err(Error::other(format!(
-                    "pool({old_pos}) = `{cmd}` still has {} unresolved decommission entries and cannot be removed",
-                    pi.unresolved
-                )));
+                return Err(Error::InvalidArgument(
+                    "pool".to_owned(),
+                    "topology".to_owned(),
+                    format!(
+                        "pool({old_pos}) = `{cmd}` still has {} unresolved decommission entries and cannot be removed",
+                        pi.unresolved
+                    ),
+                ));
             }
         }
 
@@ -11906,7 +11908,6 @@ impl DecommissionFastCapacityGrantKey {
 
 struct DecommissionFastCapacityGrantEntry {
     refresh_gate: Arc<tokio::sync::Mutex<()>>,
-    ops_rwlock: Arc<tokio::sync::RwLock<()>>,
     remaining_physical_bytes: usize,
     expires_at: Option<std::time::Instant>,
     pending_committed_data_bytes: usize,
@@ -11917,7 +11918,6 @@ impl DecommissionFastCapacityGrantEntry {
     fn new() -> Self {
         Self {
             refresh_gate: Arc::new(tokio::sync::Mutex::new(())),
-            ops_rwlock: Arc::new(tokio::sync::RwLock::new(())),
             remaining_physical_bytes: 0,
             expires_at: None,
             pending_committed_data_bytes: 0,
@@ -11942,6 +11942,13 @@ fn decommission_fast_capacity_grants()
     GRANTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+fn decommission_fast_capacity_target_ops_locks()
+-> &'static std::sync::Mutex<HashMap<(uuid::Uuid, usize), Arc<tokio::sync::RwLock<()>>>> {
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<(uuid::Uuid, usize), Arc<tokio::sync::RwLock<()>>>>> =
+        std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
 fn decommission_fast_capacity_refresh_gate(key: DecommissionFastCapacityGrantKey) -> Arc<tokio::sync::Mutex<()>> {
     let mut grants = decommission_fast_capacity_grants()
         .lock()
@@ -11960,16 +11967,26 @@ fn decommission_fast_capacity_refresh_gate(key: DecommissionFastCapacityGrantKey
     )
 }
 
-fn decommission_fast_capacity_ops_rwlock(key: DecommissionFastCapacityGrantKey) -> Arc<tokio::sync::RwLock<()>> {
-    let mut grants = decommission_fast_capacity_grants()
+fn decommission_fast_capacity_target_ops_rwlock(store_id: uuid::Uuid, target_pool_index: usize) -> Arc<tokio::sync::RwLock<()>> {
+    let mut locks = decommission_fast_capacity_target_ops_locks()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     Arc::clone(
-        &grants
-            .entry(key)
-            .or_insert_with(DecommissionFastCapacityGrantEntry::new)
-            .ops_rwlock,
+        locks
+            .entry((store_id, target_pool_index))
+            .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(()))),
     )
+}
+
+fn has_decommission_fast_capacity_grant(key: DecommissionFastCapacityGrantKey, required_physical_bytes: usize) -> bool {
+    let grants = decommission_fast_capacity_grants()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(entry) = grants.get(&key) else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    entry.expires_at.is_some_and(|exp| now < exp) && entry.remaining_physical_bytes >= required_physical_bytes
 }
 
 fn try_consume_decommission_fast_capacity_grant(key: DecommissionFastCapacityGrantKey, required_physical_bytes: usize) -> bool {
@@ -12037,6 +12054,64 @@ fn invalidate_decommission_fast_capacity_grant(key: DecommissionFastCapacityGran
         entry.remaining_physical_bytes = 0;
         entry.expires_at = None;
     }
+}
+
+fn invalidate_decommission_fast_capacity_grants_for_target(store_id: uuid::Uuid, target_pool_index: usize) {
+    let mut grants = decommission_fast_capacity_grants()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (k, entry) in grants.iter_mut() {
+        if k.store_id == store_id && k.target_pool_index == target_pool_index {
+            entry.remaining_physical_bytes = 0;
+            entry.expires_at = None;
+        }
+    }
+}
+
+fn matches_single_pool_path_promotion(old_cmd: &str, p0: &crate::layout::endpoints::PoolEndpoints) -> bool {
+    if old_cmd.contains("://") || old_cmd.is_empty() {
+        return false;
+    }
+    let unique_hosts: HashSet<String> = p0.endpoints.as_ref().iter().map(|ep| ep.host_port()).collect();
+    if unique_hosts.len() > 1 {
+        return false;
+    }
+    let new_paths: Vec<String> = p0.endpoints.as_ref().iter().map(|ep| ep.get_file_path()).collect();
+    if new_paths.is_empty() {
+        return false;
+    }
+    // Single-argument cmd_line: bare single path (including spaces) or ellipses expression.
+    if let Ok(old_layout) = crate::layout::disks_layout::DisksLayout::from_volumes(&[old_cmd]) {
+        let old_paths: Vec<String> = old_layout
+            .pools
+            .first()
+            .into_iter()
+            .flat_map(|pool| pool.iter().flatten().cloned())
+            .collect();
+        if !old_paths.is_empty() && old_paths == new_paths {
+            return true;
+        }
+    }
+    // Legacy multi-drive pools persist their arguments joined with spaces (`disks_layout.rs:146`).
+    // Reconstruct against `new_paths` directly so paths containing spaces match unambiguously.
+    if new_paths.len() > 1 && !rustfs_utils::string::has_ellipses(&[old_cmd]) {
+        let exact_join_matches = new_paths.join(" ") == old_cmd
+            || (old_cmd.split(' ').count() == new_paths.len()
+                && old_cmd
+                    .split(' ')
+                    .zip(&new_paths)
+                    .all(|(raw, target)| raw.trim_end_matches('/') == target.trim_end_matches('/')));
+        if exact_join_matches && let Ok(old_layout) = crate::layout::disks_layout::DisksLayout::from_volumes(&new_paths) {
+            let old_paths: Vec<String> = old_layout
+                .pools
+                .first()
+                .into_iter()
+                .flat_map(|pool| pool.iter().flatten().cloned())
+                .collect();
+            return !old_paths.is_empty() && old_paths == new_paths;
+        }
+    }
+    false
 }
 
 fn refresh_decommission_fast_capacity_grant(
@@ -15066,53 +15141,122 @@ impl ECStore {
             };
             if let Some(local_layout) = local_target_layout {
                 let req_phys = capacity_target_physical_bytes(data_bytes.max(1), local_layout)?;
-                let ops_rwlock = decommission_fast_capacity_ops_rwlock(fast_key);
-                if let Ok(_fast_op_guard) = ops_rwlock.clone().try_read_owned()
-                    && try_consume_decommission_fast_capacity_grant(fast_key, req_phys)
-                {
-                    let result = operation.take().expect("capacity-admitted operation should run once")(None).await;
-                    if result.is_ok() {
-                        record_decommission_fast_capacity_consumption(fast_key, data_bytes.max(1), req_phys);
-                    } else {
-                        invalidate_decommission_fast_capacity_grant(fast_key);
+                let target_ops_rwlock = decommission_fast_capacity_target_ops_rwlock(self.id, target_pool_index);
+                if has_decommission_fast_capacity_grant(fast_key, req_phys) {
+                    let target_guard = self
+                        .acquire_decommission_capacity_target_guard_retried(target_pool_index)
+                        .await?;
+                    let still_valid_under_target = {
+                        let now = OffsetDateTime::now_utc();
+                        let pool_meta = self.pool_meta.read().await;
+                        pool_meta
+                            .pools
+                            .get(owner.source_pool_index)
+                            .and_then(|pool| pool.decommission.as_ref())
+                            .filter(|info| !info.complete && !info.failed && !info.canceled)
+                            .and_then(|info| info.capacity_reservation.as_ref())
+                            .is_some_and(|res| {
+                                res.admits_owner(owner, now)
+                                    && res.model_version == DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION
+                                    && res.expires_at > now + DECOMMISSION_CAPACITY_FAST_MIN_LEASE_REMAINING
+                                    && res.targets.iter().any(|target| {
+                                        target.pool_index == target_pool_index && target.inflight_physical_bytes == 0
+                                    })
+                            })
+                    };
+                    if still_valid_under_target
+                        && let Ok(_fast_op_guard) = target_ops_rwlock.clone().try_read_owned()
+                        && try_consume_decommission_fast_capacity_grant(fast_key, req_phys)
+                    {
+                        ensure_decommission_capacity_target_fence(
+                            &target_guard,
+                            target_pool_index,
+                            "fast-grant capacity prepare",
+                        )?;
+                        let capacity_lease = target_guard.lock_lost_signal();
+                        let result = operation.take().expect("capacity-admitted operation should run once")(capacity_lease).await;
+                        if let Err(fence_err) = ensure_decommission_capacity_target_fence(
+                            &target_guard,
+                            target_pool_index,
+                            "fast-grant target mutation",
+                        ) {
+                            invalidate_decommission_fast_capacity_grant(fast_key);
+                            return Err(fence_err);
+                        }
+                        if result.is_ok() {
+                            record_decommission_fast_capacity_consumption(fast_key, data_bytes.max(1), req_phys);
+                            ensure_decommission_capacity_target_fence(
+                                &target_guard,
+                                target_pool_index,
+                                "fast-grant capacity accounting",
+                            )?;
+                        } else {
+                            invalidate_decommission_fast_capacity_grant(fast_key);
+                        }
+                        return result;
                     }
-                    return result;
+                    drop(target_guard);
                 }
                 let gate = decommission_fast_capacity_refresh_gate(fast_key);
                 let refresh_guard = gate.lock_owned().await;
-                let still_valid = {
-                    let now = OffsetDateTime::now_utc();
-                    let pool_meta = self.pool_meta.read().await;
-                    pool_meta
-                        .pools
-                        .get(owner.source_pool_index)
-                        .and_then(|pool| pool.decommission.as_ref())
-                        .filter(|info| !info.complete && !info.failed && !info.canceled)
-                        .and_then(|info| info.capacity_reservation.as_ref())
-                        .is_some_and(|res| {
-                            res.admits_owner(owner, now)
-                                && res.model_version == DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION
-                                && res.expires_at > now + DECOMMISSION_CAPACITY_FAST_MIN_LEASE_REMAINING
-                                && res
-                                    .targets
-                                    .iter()
-                                    .any(|target| target.pool_index == target_pool_index && target.inflight_physical_bytes == 0)
-                        })
-                };
-                if still_valid
-                    && let Ok(_fast_op_guard) = ops_rwlock.try_read_owned()
-                    && try_consume_decommission_fast_capacity_grant(fast_key, req_phys)
-                {
+                if has_decommission_fast_capacity_grant(fast_key, req_phys) {
                     drop(refresh_guard);
-                    let result = operation.take().expect("capacity-admitted operation should run once")(None).await;
-                    if result.is_ok() {
-                        record_decommission_fast_capacity_consumption(fast_key, data_bytes.max(1), req_phys);
-                    } else {
-                        invalidate_decommission_fast_capacity_grant(fast_key);
+                    let target_guard = self
+                        .acquire_decommission_capacity_target_guard_retried(target_pool_index)
+                        .await?;
+                    let still_valid = {
+                        let now = OffsetDateTime::now_utc();
+                        let pool_meta = self.pool_meta.read().await;
+                        pool_meta
+                            .pools
+                            .get(owner.source_pool_index)
+                            .and_then(|pool| pool.decommission.as_ref())
+                            .filter(|info| !info.complete && !info.failed && !info.canceled)
+                            .and_then(|info| info.capacity_reservation.as_ref())
+                            .is_some_and(|res| {
+                                res.admits_owner(owner, now)
+                                    && res.model_version == DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION
+                                    && res.expires_at > now + DECOMMISSION_CAPACITY_FAST_MIN_LEASE_REMAINING
+                                    && res.targets.iter().any(|target| {
+                                        target.pool_index == target_pool_index && target.inflight_physical_bytes == 0
+                                    })
+                            })
+                    };
+                    if still_valid
+                        && let Ok(_fast_op_guard) = target_ops_rwlock.try_read_owned()
+                        && try_consume_decommission_fast_capacity_grant(fast_key, req_phys)
+                    {
+                        ensure_decommission_capacity_target_fence(
+                            &target_guard,
+                            target_pool_index,
+                            "fast-grant capacity prepare",
+                        )?;
+                        let capacity_lease = target_guard.lock_lost_signal();
+                        let result = operation.take().expect("capacity-admitted operation should run once")(capacity_lease).await;
+                        if let Err(fence_err) = ensure_decommission_capacity_target_fence(
+                            &target_guard,
+                            target_pool_index,
+                            "fast-grant target mutation",
+                        ) {
+                            invalidate_decommission_fast_capacity_grant(fast_key);
+                            return Err(fence_err);
+                        }
+                        if result.is_ok() {
+                            record_decommission_fast_capacity_consumption(fast_key, data_bytes.max(1), req_phys);
+                            ensure_decommission_capacity_target_fence(
+                                &target_guard,
+                                target_pool_index,
+                                "fast-grant capacity accounting",
+                            )?;
+                        } else {
+                            invalidate_decommission_fast_capacity_grant(fast_key);
+                        }
+                        return result;
                     }
-                    return result;
+                    drop(target_guard);
+                } else {
+                    _fast_refresh_guard = Some(refresh_guard);
                 }
-                _fast_refresh_guard = Some(refresh_guard);
             }
         }
 
@@ -15327,13 +15471,17 @@ impl ECStore {
         };
 
         // While a temporary (multipart) write measures target disk free-space deltas,
-        // fence out concurrent fast-grant durable writes on the same target so their
-        // disk consumption cannot inflate `before_free - after_free` into this
-        // mutation's temporary inflight budget.
+        // fence out concurrent fast-grant durable writes across EVERY source/owner
+        // targeting this pool so their disk consumption cannot inflate
+        // `before_free - after_free` into this mutation's temporary inflight budget.
+        // Cross-node exclusion is enforced by the distributed `target_guard` held above.
         let _temp_fast_fence = if temporary || temporary_release {
-            let key = DecommissionFastCapacityGrantKey::new(self.id, target_pool_index, owner);
-            invalidate_decommission_fast_capacity_grant(key);
-            Some(decommission_fast_capacity_ops_rwlock(key).write_owned().await)
+            invalidate_decommission_fast_capacity_grants_for_target(self.id, target_pool_index);
+            Some(
+                decommission_fast_capacity_target_ops_rwlock(self.id, target_pool_index)
+                    .write_owned()
+                    .await,
+            )
         } else {
             None
         };
@@ -44531,6 +44679,123 @@ mod pools_tests {
         assert!(super::is_transient_decommission_infra_error(&Error::Io(std::io::Error::from(
             std::io::ErrorKind::TimedOut
         ))));
+    }
+
+    #[test]
+    fn test_single_pool_path_promotion_supports_legacy_multi_drive_and_spaces() {
+        use crate::disk::endpoint::Endpoint;
+        use crate::layout::endpoints::{Endpoints, PoolEndpoints};
+
+        let make_url_pool = |urls: &[&str], cmd_line: &str| -> PoolEndpoints {
+            let eps: Vec<Endpoint> = urls
+                .iter()
+                .map(|raw| Endpoint::try_from(*raw).expect("valid endpoint"))
+                .collect();
+            PoolEndpoints {
+                legacy: false,
+                set_count: 1,
+                drives_per_set: eps.len(),
+                endpoints: Endpoints::from(eps),
+                cmd_line: cmd_line.to_owned(),
+                platform: String::new(),
+            }
+        };
+
+        // Legacy multi-drive space-joined cmd_line (`/data1 /data2`) promoted to URL pool.
+        let url_pool = make_url_pool(&["http://node1:9000/data1", "http://node1:9000/data2"], "http://node1:9000/data{1...2}");
+        assert!(
+            super::matches_single_pool_path_promotion("/data1 /data2", &url_pool),
+            "legacy space-joined bare-path pool must match identical URL pool"
+        );
+        assert!(
+            super::matches_single_pool_path_promotion("/data{1...2}", &url_pool),
+            "ellipses bare-path pool must match identical URL pool"
+        );
+        assert!(
+            !super::matches_single_pool_path_promotion("/data2 /data1", &url_pool),
+            "reordered legacy drives must not match promotion"
+        );
+        assert!(
+            !super::matches_single_pool_path_promotion("/data1 /data3", &url_pool),
+            "mismatched legacy drive path must not match promotion"
+        );
+
+        // Legacy multi-drive bare paths whose own paths contain spaces.
+        let spaced_url_pool = make_url_pool(
+            &["http://node1:9000/data/my%20disk%201", "http://node1:9000/data/my%20disk%202"],
+            "http://node1:9000/data/my disk {1...2}",
+        );
+        let spaced_paths: Vec<String> = spaced_url_pool
+            .endpoints
+            .as_ref()
+            .iter()
+            .map(|ep| ep.get_file_path())
+            .collect();
+        let legacy_spaced_cmd = spaced_paths.join(" ");
+        assert!(
+            super::matches_single_pool_path_promotion(&legacy_spaced_cmd, &spaced_url_pool),
+            "legacy multi-drive paths containing spaces must promote unambiguously"
+        );
+
+        // Multi-host pool must NOT match single-host path promotion.
+        let multi_host_pool = make_url_pool(
+            &["http://node1:9000/data1", "http://node2:9000/data2"],
+            "http://node{1...2}:9000/data{1...2}",
+        );
+        assert!(
+            !super::matches_single_pool_path_promotion("/data1 /data2", &multi_host_pool),
+            "multi-host URL pool must not match single-host path promotion"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fast_capacity_target_fence_covers_all_source_owners() {
+        let store_id = uuid::Uuid::new_v4();
+        let target_pool = 2;
+        let owner_a = super::DecommissionCapacityOwner {
+            source_pool_index: 0,
+            operation_id: uuid::Uuid::new_v4(),
+            generation: 1,
+            owner_nonce: uuid::Uuid::new_v4(),
+            mutation_id: None,
+        };
+        let owner_b = super::DecommissionCapacityOwner {
+            source_pool_index: 1,
+            operation_id: uuid::Uuid::new_v4(),
+            generation: 1,
+            owner_nonce: uuid::Uuid::new_v4(),
+            mutation_id: None,
+        };
+        let key_a = super::DecommissionFastCapacityGrantKey::new(store_id, target_pool, owner_a);
+        let key_b = super::DecommissionFastCapacityGrantKey::new(store_id, target_pool, owner_b);
+
+        {
+            let mut grants = super::decommission_fast_capacity_grants().lock().unwrap();
+            let future = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            for key in [key_a, key_b] {
+                let entry = grants
+                    .entry(key)
+                    .or_insert_with(super::DecommissionFastCapacityGrantEntry::new);
+                entry.remaining_physical_bytes = 1024 * 1024;
+                entry.expires_at = Some(future);
+            }
+        }
+        assert!(super::has_decommission_fast_capacity_grant(key_a, 1024));
+        assert!(super::has_decommission_fast_capacity_grant(key_b, 1024));
+
+        // A temporary write on `target_pool` invalidates EVERY source owner's fast grant
+        // and blocks shared target ops across ALL owners via the target-scoped RwLock.
+        let target_lock = super::decommission_fast_capacity_target_ops_rwlock(store_id, target_pool);
+        let _write_fence = target_lock.clone().write_owned().await;
+        super::invalidate_decommission_fast_capacity_grants_for_target(store_id, target_pool);
+        assert!(!super::has_decommission_fast_capacity_grant(key_a, 1024));
+        assert!(!super::has_decommission_fast_capacity_grant(key_b, 1024));
+        assert!(
+            target_lock.clone().try_read_owned().is_err(),
+            "target-scoped write fence must exclude fast-grant readers from every source owner"
+        );
+        drop(_write_fence);
+        assert!(target_lock.try_read_owned().is_ok());
     }
 
     #[test]

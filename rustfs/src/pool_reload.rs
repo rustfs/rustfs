@@ -38,7 +38,7 @@ use crate::runtime_sources::{
 use crate::storage_api::pool_reload::{
     CandidateDiskFormatState, CandidateDiskProbeReport, ECStore, EndpointServerPools, NotificationSys, PeerRestClient,
     PoolGeometrySummary, SetupType, StorageError, TopologyDiff, TopologyReloadMode, TopologyTransitionKind,
-    analyze_topology_transition, compute_heal_topology_fingerprint, get_global_notification_sys,
+    analyze_topology_transition, compute_heal_topology_fingerprint, current_ctx, get_global_notification_sys,
     has_decommission_target_fence_fleet_proof, read_config, save_config, storageclass, summarize_endpoint_pools,
     trigger_fleet_capability_probe_refresh,
 };
@@ -893,6 +893,25 @@ fn set_cutover_write_fence(runtime: &PoolReloadRuntime, active: bool) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn set_cutover_write_fence_for_test(slot: &Arc<ServerContextSlot>, active: bool) {
+    if let Ok(runtime) = resolve_runtime(Some(slot)) {
+        set_cutover_write_fence(&runtime, active);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_runtime_for_cutover_fence(slot: Arc<ServerContextSlot>) {
+    register_runtime(
+        slot,
+        "127.0.0.1:9000".parse().expect("valid test addr"),
+        ":9000".to_string(),
+        Vec::new(),
+        CancellationToken::new(),
+        PoolReloadHooks::default(),
+    );
+}
+
 /// Gate S3 write mutations during a distributed topology cutover so conflicting
 /// topology generations can never concurrently accept writes.
 ///
@@ -1402,19 +1421,34 @@ fn build_pool_topology_fingerprints(
 }
 
 fn format_env_volumes_assignment(volumes: &[String]) -> String {
-    let joined = volumes
+    let inner = volumes
         .iter()
         .map(|v| {
-            let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
-            if escaped.chars().any(char::is_whitespace) {
-                format!("'{v}'")
+            // Stage 1: encode each volume token for `split_volumes_spec` so whitespace,
+            // quotes, backslashes, or `#` never split or truncate the token.
+            let needs_inner_quotes = v.is_empty() || v.chars().any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '#'));
+            if needs_inner_quotes {
+                let inner_escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{inner_escaped}\"")
             } else {
-                escaped
+                v.clone()
             }
         })
         .collect::<Vec<_>>()
         .join(" ");
-    format!("RUSTFS_VOLUMES=\"{joined}\"")
+    // Stage 2: escape for the outer double-quoted `RUSTFS_VOLUMES="..."` assignment
+    // (compatible with systemd `EnvironmentFile`, POSIX shells, and `unquote_env_value`).
+    let mut outer_escaped = String::with_capacity(inner.len());
+    for ch in inner.chars() {
+        match ch {
+            '\\' | '"' | '$' | '`' => {
+                outer_escaped.push('\\');
+                outer_escaped.push(ch);
+            }
+            _ => outer_escaped.push(ch),
+        }
+    }
+    format!("RUSTFS_VOLUMES=\"{outer_escaped}\"")
 }
 
 /// Rewrite `RUSTFS_VOLUMES` in an existing systemd environment file content,
@@ -1831,6 +1865,43 @@ pub(crate) fn bootstrap_local_node_name() -> Option<String> {
     }
 }
 
+/// Check whether `(host, port)` is a receiver-verified local RPC authority alias
+/// for this node, consulting bootstrap endpoints, active/staged `InstanceContext`
+/// local endpoints (including explicitly staged Path->URL promotion identities),
+/// and—only when no explicit local URL endpoints exist—receiver-verified local
+/// interface IPs / OS hostname.
+pub(crate) fn is_verified_local_rpc_authority(host: &str, port: u16, local_port: u16) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let canonical = if lower.contains(':') {
+        format!("[{lower}]:{port}")
+    } else {
+        format!("{lower}:{port}")
+    };
+
+    let reg = RUNTIME_REGISTRY.read();
+    for rt in reg.by_slot.values() {
+        if let Some(boot_eps) = rt.bootstrap_endpoints.read().as_ref() {
+            for pool in boot_eps.as_ref() {
+                for ep in pool.endpoints.as_ref() {
+                    if ep.is_local {
+                        let hp = ep.host_port();
+                        if !hp.is_empty() && hp.eq_ignore_ascii_case(&canonical) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop(reg);
+
+    current_ctx().matches_verified_local_authority(host, port, local_port)
+}
+
 /// Remove a server runtime on shutdown.
 pub(crate) fn unregister_runtime(server_ctx: &Arc<ServerContextSlot>) {
     let slot_key = Arc::as_ptr(server_ctx) as usize;
@@ -1845,9 +1916,9 @@ fn resolve_runtime(slot: Option<&Arc<ServerContextSlot>>) -> Result<Arc<PoolRelo
     let reg = RUNTIME_REGISTRY.read();
     if let Some(slot) = slot {
         let key = Arc::as_ptr(slot) as usize;
-        if let Some(rt) = reg.by_slot.get(&key) {
-            return Ok(rt.clone());
-        }
+        return reg.by_slot.get(&key).cloned().ok_or_else(|| {
+            PoolReloadError::NotInitialized("pool hot-reload runtime is not initialized for server slot".to_string())
+        });
     }
     if let Some(latest_key) = reg.latest_slot_key
         && let Some(rt) = reg.by_slot.get(&latest_key)
@@ -4880,6 +4951,16 @@ async fn execute_hot_reload_orchestrated(
         ));
     }
 
+    let staged_local_identities: Vec<String> = target_endpoints
+        .as_ref()
+        .iter()
+        .flat_map(|pool| pool.endpoints.as_ref().iter())
+        .filter(|ep| ep.is_local)
+        .map(|ep| ep.host_port())
+        .filter(|hp| !hp.is_empty())
+        .collect();
+    let _staged_local_identities_guard = current_ctx().register_staged_local_identities(staged_local_identities);
+
     let expected_topologies = build_pool_topology_fingerprints(&target_endpoints, None, None)
         .map_err(|err| PoolReloadError::PreconditionFailed(format!("target topology fingerprint failed: {err}")))?;
 
@@ -6498,5 +6579,36 @@ RUSTFS_REGION="us-west-2"
         assert!(final_status.pending_commit.is_none());
 
         unregister_runtime(&slot);
+    }
+
+    #[test]
+    fn format_env_volumes_assignment_roundtrips_whitespace_quotes_dollar_backtick_and_backslash() {
+        let volumes = vec![
+            "http://node1:9000/data/pool{1...4}".to_string(),
+            "/data/my disk 1".to_string(),
+            r#"/data/a "quoted" $HOME `id` 'single' \tail"#.to_string(),
+            "/data/$plain_var".to_string(),
+            "/data/hash#path".to_string(),
+        ];
+
+        let assignment = format_env_volumes_assignment(&volumes);
+        assert!(assignment.starts_with("RUSTFS_VOLUMES=\""), "assignment: {assignment}");
+        assert!(assignment.ends_with('"'), "assignment: {assignment}");
+        assert!(
+            !assignment.contains("'/data/my disk 1'"),
+            "must not emit raw single-quoted token inside double-quoted assignment: {assignment}"
+        );
+        assert!(
+            assignment.contains("\\$HOME") && assignment.contains("\\$plain_var") && assignment.contains("\\`id\\`"),
+            "dollar signs and backticks must be escaped inside double-quoted assignment: {assignment}"
+        );
+
+        let env_content =
+            rewrite_volumes_in_env_content("# header\nRUSTFS_ADDRESS=\":9000\"\nRUSTFS_VOLUMES=\"/old\"\n", &volumes);
+        let parsed = parse_env_config_content(&env_content, None).expect("re-parse written env config");
+        assert_eq!(
+            parsed.volumes, volumes,
+            "written RUSTFS_VOLUMES must round-trip losslessly through parse_env_config_content"
+        );
     }
 }

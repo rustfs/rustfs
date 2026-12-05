@@ -146,13 +146,14 @@ pub(super) fn assemble(
             handler: &GetExtensionCatalogHandler {},
         }))
         .register::<GetV3ModuleSwitches, _>(Arc::new(AdminBridge {
-            server_ctx: assembly.server_ctx,
+            server_ctx: assembly.server_ctx.clone(),
             handler: &GetModuleSwitchesHandler {},
         }))
         .build()
         .map_err(GatewayAssemblyError::Service)?;
     Ok(GatewayStack {
         service,
+        server_ctx: assembly.server_ctx,
         keystone_auth: assembly.keystone_auth,
         control_plane: false,
         object_lambda_fallback: None,

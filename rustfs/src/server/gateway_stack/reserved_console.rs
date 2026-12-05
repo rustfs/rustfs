@@ -315,6 +315,7 @@ fn assemble_with_dialect(
         .map_err(GatewayAssemblyError::Service)?;
     Ok(GatewayStack {
         service,
+        server_ctx: assembly.server_ctx,
         keystone_auth: None,
         control_plane: true,
         object_lambda_fallback: None,

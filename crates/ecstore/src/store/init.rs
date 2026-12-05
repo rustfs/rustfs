@@ -504,17 +504,25 @@ fn validate_uniform_pool_stripe_and_parity_raw(pools: &[(&str, usize)], config: 
 
     for (pool_idx, &(cmd_line, drives_per_set)) in pools.iter().enumerate().skip(1) {
         if drives_per_set != expected_width {
-            return Err(Error::other(format!(
-                "erasure stripe width mismatch across storage pools: pool {pool_idx} (`{cmd_line}`) has {drives_per_set} drive(s) per erasure set, expected {expected_width} matching pool 0 (`{first_cmd_line}`)"
-            )));
+            return Err(Error::InvalidArgument(
+                "pool".to_owned(),
+                "topology".to_owned(),
+                format!(
+                    "erasure stripe width mismatch across storage pools: pool {pool_idx} (`{cmd_line}`) has {drives_per_set} drive(s) per erasure set, expected {expected_width} matching pool 0 (`{first_cmd_line}`)"
+                ),
+            ));
         }
         let standard = config
             .parity_for_pool(storageclass::STANDARD, pool_idx, drives_per_set)
             .unwrap_or_else(|| storageclass::default_parity_count(drives_per_set));
         if standard != expected_standard {
-            return Err(Error::other(format!(
-                "storage class parity mismatch across storage pools: pool {pool_idx} (`{cmd_line}`) resolves STANDARD EC:{standard}, expected EC:{expected_standard} matching pool 0"
-            )));
+            return Err(Error::InvalidArgument(
+                "pool".to_owned(),
+                "topology".to_owned(),
+                format!(
+                    "storage class parity mismatch across storage pools: pool {pool_idx} (`{cmd_line}`) resolves STANDARD EC:{standard}, expected EC:{expected_standard} matching pool 0"
+                ),
+            ));
         }
         let rrs = config
             .parity_for_pool(storageclass::RRS, pool_idx, drives_per_set)
@@ -524,9 +532,13 @@ fn validate_uniform_pool_stripe_and_parity_raw(pools: &[(&str, usize)], config: 
                 storageclass::DEFAULT_RRS_PARITY
             });
         if rrs != expected_rrs {
-            return Err(Error::other(format!(
-                "storage class parity mismatch across storage pools: pool {pool_idx} (`{cmd_line}`) resolves RRS EC:{rrs}, expected EC:{expected_rrs} matching pool 0"
-            )));
+            return Err(Error::InvalidArgument(
+                "pool".to_owned(),
+                "topology".to_owned(),
+                format!(
+                    "storage class parity mismatch across storage pools: pool {pool_idx} (`{cmd_line}`) resolves RRS EC:{rrs}, expected EC:{expected_rrs} matching pool 0"
+                ),
+            ));
         }
     }
     Ok(())
@@ -814,9 +826,13 @@ impl ECStore {
             let on_disk_stripe_width = fm.erasure.sets.first().map_or(0, Vec::len);
             if let Some(expected_width) = expected_on_disk_stripe_width {
                 if on_disk_stripe_width != expected_width {
-                    return Err(Error::other(format!(
-                        "store init failed: erasure stripe width mismatch across pools (pool {i} on-disk format has {on_disk_stripe_width} drives/set, expected {expected_width} matching pool 0)"
-                    )));
+                    return Err(Error::InvalidArgument(
+                        "pool".to_owned(),
+                        "topology".to_owned(),
+                        format!(
+                            "store init failed: erasure stripe width mismatch across pools (pool {i} on-disk format has {on_disk_stripe_width} drives/set, expected {expected_width} matching pool 0)"
+                        ),
+                    ));
                 }
             } else {
                 expected_on_disk_stripe_width = Some(on_disk_stripe_width);
@@ -4117,9 +4133,13 @@ mod tests {
                     .expect("explicit standard parity must resolve the runtime candidate");
                 assert_eq!(runtime.parities_for_sc(crate::config::storageclass::STANDARD), Some(vec![1, 1]));
 
-                let defaults = super::resolve_startup_pool_defaults(&endpoint_pools_with_drive_counts(&[6, 4]))
-                    .expect("explicit standard parity must validate for every pool");
-                assert_eq!(defaults, vec![3, 2]);
+                let defaults = super::resolve_startup_pool_defaults(&endpoint_pools_with_drive_counts(&[6, 6]))
+                    .expect("explicit standard parity must validate for uniform pools without changing metadata fallback");
+                assert_eq!(defaults, vec![3, 3]);
+
+                let mismatch = super::resolve_startup_pool_defaults(&endpoint_pools_with_drive_counts(&[6, 4]))
+                    .expect_err("mixed-width multi-pool startup must be rejected under uniform W/M contract");
+                assert!(mismatch.to_string().contains("erasure stripe width mismatch"));
             },
         );
     }
@@ -8560,7 +8580,7 @@ mod tests {
                     let (_ctx, store, shutdown) = Box::pin(without_storage_class_env(build_isolated_test_store(
                         temp_dir.path(),
                         "decommission-inline-listing",
-                        &[3, 9],
+                        &[4, 4],
                     )))
                     .await;
                     let _shutdown_guard = shutdown.drop_guard();
@@ -8581,7 +8601,7 @@ mod tests {
                             (OPTIMIZE_ENV, None),
                             (INLINE_BLOCK_ENV, Some("0")),
                         ],
-                        || lookup_config_for_pools(&KVS::new(), &[3, 9]),
+                        || lookup_config_for_pools(&KVS::new(), &[4, 4]),
                     )
                     .expect("external storage policy");
                     for set in &store.pools[1].disk_set {
@@ -21888,13 +21908,19 @@ mod tests {
     async fn new_with_instance_ctx_applies_default_parity_to_each_real_pool() {
         let temp_dir = tempfile::tempdir().expect("create multi-pool store dir");
         let (_, store, _shutdown) =
-            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "pool-parity-regression", &[4, 2])).await;
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "pool-parity-regression", &[4, 4])).await;
 
         assert_eq!(store.pools.len(), 2);
         assert_eq!(store.pools[0].default_parity_count, 2);
         assert_eq!(store.pools[0].disk_set[0].default_parity_count, 2);
-        assert_eq!(store.pools[1].default_parity_count, 1);
-        assert_eq!(store.pools[1].disk_set[0].default_parity_count, 1);
+        assert_eq!(store.pools[1].default_parity_count, 2);
+        assert_eq!(store.pools[1].disk_set[0].default_parity_count, 2);
+
+        let temp_two = tempfile::tempdir().expect("create 2-drive store dir");
+        let (_, two_drive_store, _shutdown_two) =
+            without_storage_class_env(build_isolated_test_store(temp_two.path(), "pool-parity-two", &[2])).await;
+        assert_eq!(two_drive_store.pools[0].default_parity_count, 1);
+        assert_eq!(two_drive_store.pools[0].disk_set[0].default_parity_count, 1);
     }
 
     // backlog#1052 S3: two stores in one process each initialize their own

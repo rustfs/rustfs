@@ -3633,8 +3633,19 @@ fn resolve_incoming_rpc_audience(
             let parsed = normalized
                 .parse::<http::uri::Authority>()
                 .map_err(|_| Status::unauthenticated("Invalid RPC request authority"))?;
-            if parsed.port_u16().is_some_and(|port| port != local_port) {
+            let authority_port = match parsed.port_u16() {
+                Some(port) => port,
+                None => match target.uri.scheme_str() {
+                    Some(scheme) if scheme.eq_ignore_ascii_case("http") => 80,
+                    Some(scheme) if scheme.eq_ignore_ascii_case("https") => 443,
+                    _ => return Err(Status::unauthenticated("Missing RPC request authority port")),
+                },
+            };
+            if authority_port != local_port {
                 return Err(Status::unauthenticated("Mismatched RPC request authority port"));
+            }
+            if !crate::pool_reload::is_verified_local_rpc_authority(parsed.host(), authority_port, local_port) {
+                return Err(Status::unauthenticated("Untrusted RPC request authority"));
             }
             return Ok(normalized);
         }
@@ -11297,5 +11308,73 @@ mod tests {
                 "accepted connection must receive 3 TCP keepalive retries"
             );
         }
+    }
+
+    #[test]
+    fn resolve_incoming_rpc_audience_rejects_missing_port_and_foreign_hosts_on_wildcard_bind() {
+        let make_req = |authority: Option<&str>, uri_str: &str| {
+            let mut req = Request::new(());
+            if let Some(auth) = authority {
+                req.extensions_mut().insert(RpcRequestAuthority(Some(auth.to_owned())));
+            }
+            let target = RpcRequestTarget {
+                method: Method::POST,
+                uri: uri_str.parse().expect("valid uri"),
+            };
+            (req, target)
+        };
+
+        // 1. Missing port on non-default local port 9000 must be rejected.
+        let (req, target) = make_req(Some("127.0.0.1"), "/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience(":::9000", &req, &target).is_err(),
+            "missing port without matching default scheme port must be rejected"
+        );
+        let (req, target) = make_req(Some("127.0.0.1"), "http://127.0.0.1/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience(":::9000", &req, &target).is_err(),
+            "http default port 80 must not match local port 9000"
+        );
+        let (req, target) = make_req(Some("127.0.0.1"), "http://127.0.0.1/node_service.NodeService/Ping");
+        assert_eq!(
+            resolve_incoming_rpc_audience(":::80", &req, &target).expect("http default port 80 matches local port 80"),
+            "127.0.0.1"
+        );
+
+        // 2. Arbitrary foreign peer host or non-local IP must be rejected on wildcard bind
+        // (blocks cross-node v2 HMAC replay).
+        let (req, target) = make_req(Some("peer-a.example:9000"), "/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target).is_err(),
+            "foreign peer hostname must be rejected on wildcard bind"
+        );
+        let (req, target) = make_req(Some("198.51.100.7:9000"), "/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target).is_err(),
+            "foreign non-local IP must be rejected on wildcard bind"
+        );
+
+        // 3. Verified local loopback alias is accepted on wildcard bind.
+        let (req, target) = make_req(Some("127.0.0.1:9000"), "/node_service.NodeService/Ping");
+        assert_eq!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target).expect("loopback local IP must be accepted"),
+            "127.0.0.1:9000"
+        );
+
+        // 4. Explicitly staged promotion identity is accepted while staged and rejected once dropped.
+        let staged_ctx = crate::storage_api::pool_reload::current_ctx();
+        let staged_guard = staged_ctx.register_staged_local_identities(["promoted-node1.internal:9000".to_owned()]);
+        let (req, target) = make_req(Some("promoted-node1.internal:9000"), "/node_service.NodeService/Ping");
+        assert_eq!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target)
+                .expect("staged local promotion identity must be accepted"),
+            "promoted-node1.internal:9000"
+        );
+        drop(staged_guard);
+        let (req, target) = make_req(Some("promoted-node1.internal:9000"), "/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target).is_err(),
+            "revoked staged promotion identity must be rejected again"
+        );
     }
 }

@@ -2475,119 +2475,207 @@ impl ECStore {
     /// before failing ordinary `DeleteBucket` on unsettled transaction journals or stale
     /// copies left on returning partitioned peers. Raw metadata-less residue with no valid
     /// delete-recovery transaction is never removed.
+    ///
+    /// Runs inside a detached task guarded by the caller's bucket lifecycle and namespace
+    /// locks so cancellation or lock loss never drops active settlement ownership mid-commit,
+    /// and propagates recovery, conflict, corruption, and lock-loss errors instead of
+    /// swallowing them.
     async fn settle_pending_delete_recovery_for_bucket_delete(
         &self,
         bucket: &str,
         sample_object: Option<&str>,
         lifecycle_guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>,
         ns_guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>,
-    ) -> bool {
+    ) -> Result<bool> {
         if is_meta_bucketname(bucket) || self.ctx.lock_manager().is_disabled() {
-            return false;
+            return Ok(false);
         }
         let Some(lifecycle_guard) = lifecycle_guard else {
-            return false;
+            return Ok(false);
         };
+        if lifecycle_guard.is_lock_lost() {
+            return Err(bucket_recovery_lock_unavailable(bucket, BUCKET_LIFECYCLE_LOCK_OBJECT));
+        }
+        if ns_guard.is_some_and(|guard| guard.is_lock_lost()) {
+            return Err(bucket_recovery_lock_unavailable(bucket, bucket));
+        }
         let movement_gate = self.ctx.data_movement_operation_gate();
-        let Ok(_movement_guard) = movement_gate.try_read() else {
-            return false;
+        let Ok(movement_guard) = movement_gate.try_read_owned() else {
+            return Ok(false);
         };
         let Some(store) = metadata_sys::object_store_if_initialized_in(&self.ctx).await else {
-            return false;
+            return Ok(false);
         };
-        let Ok(Some(incarnation)) = crate::bucket::metadata::load_bucket_incarnation(store, bucket).await else {
-            return false;
+        let Some(incarnation) = await_bucket_lifecycle_operation(
+            Some(lifecycle_guard.as_ref()),
+            ns_guard.map(Arc::as_ref),
+            bucket,
+            "bucket delete recovery incarnation lookup",
+            crate::bucket::metadata::load_bucket_incarnation(store, bucket),
+        )
+        .await?
+        else {
+            return Ok(false);
         };
-        let made_progress = |summary: &crate::set_disk::DeleteRecoverySummary| {
-            summary.committed > 0 || summary.rolled_back > 0 || summary.reclaimed > 0 || summary.discarded_write_backups > 0
-        };
+
+        let mut eligible_pools = Vec::with_capacity(self.pools.len());
+        for pool in &self.pools {
+            if !self.is_suspended(pool.pool_idx).await && !self.is_pool_rebalancing(pool.pool_idx).await {
+                eligible_pools.push(Arc::clone(pool));
+            }
+        }
+        if eligible_pools.is_empty() {
+            return Ok(false);
+        }
 
         // Probe read-only first so genuinely non-empty buckets and raw metadata-less residue
         // never trigger `begin_namespace_commit_for_bucket` or advance scanner mutation fences.
-        let mut any_pending = false;
-        if let Some(object) = sample_object {
-            for pool in &self.pools {
-                if self.is_suspended(pool.pool_idx).await || self.is_pool_rebalancing(pool.pool_idx).await {
-                    continue;
-                }
-                let set = pool.get_disks_by_key(object);
-                if set.has_pending_delete_recovery_transactions(bucket, Some(object)).await {
-                    any_pending = true;
-                    break;
-                }
-            }
-        } else {
-            'probe: for pool in &self.pools {
-                if self.is_suspended(pool.pool_idx).await || self.is_pool_rebalancing(pool.pool_idx).await {
-                    continue;
-                }
-                for set in &pool.disk_set {
-                    if set.has_pending_delete_recovery_transactions(bucket, None).await {
-                        any_pending = true;
-                        break 'probe;
+        let any_pending = await_bucket_lifecycle_operation(
+            Some(lifecycle_guard.as_ref()),
+            ns_guard.map(Arc::as_ref),
+            bucket,
+            "bucket delete recovery pre-probe",
+            async {
+                if let Some(object) = sample_object {
+                    for pool in &eligible_pools {
+                        let set = pool.get_disks_by_key(object);
+                        if set.has_pending_delete_recovery_transactions(bucket, Some(object)).await {
+                            return Ok(true);
+                        }
                     }
+                    Ok(false)
+                } else {
+                    for pool in &eligible_pools {
+                        for set in &pool.disk_set {
+                            if set.has_pending_delete_recovery_transactions(bucket, None).await {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Ok(false)
                 }
-            }
-        }
+            },
+        )
+        .await?;
         if !any_pending {
-            return false;
+            return Ok(false);
         }
 
-        let can_commit = || !lifecycle_guard.is_lock_lost() && ns_guard.is_none_or(|guard| !guard.is_lock_lost());
-        let namespace_owner: Arc<dyn Send + Sync> = Arc::new((
-            Arc::clone(lifecycle_guard),
-            ns_guard.cloned(),
-            self.ctx.begin_namespace_commit_for_bucket(bucket),
-        ));
-        let recovery_context = crate::set_disk::DeleteRecoveryContext {
-            dry_run: false,
-            explicit_delete: false,
-            classify_generation_conflicts: true,
-            namespace_owner: Some(namespace_owner),
-            ..crate::set_disk::DeleteRecoveryContext::new(Some(incarnation), &can_commit)
-        };
+        let ctx = Arc::clone(&self.ctx);
+        let bucket_owned = bucket.to_owned();
+        let sample_object_owned = sample_object.map(str::to_owned);
+        let lifecycle_owned = Arc::clone(lifecycle_guard);
+        let ns_owned = ns_guard.cloned();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
 
-        let mut settled_any = false;
-        if let Some(object) = sample_object {
-            for pool in &self.pools {
-                if self.is_suspended(pool.pool_idx).await || self.is_pool_rebalancing(pool.pool_idx).await {
-                    continue;
-                }
-                let set = pool.get_disks_by_key(object);
-                if let Ok(summary) = set
-                    .recover_delete_object_with_bucket_ns_lock(bucket, object, ns_guard, recovery_context.clone())
-                    .await
-                    && made_progress(&summary)
-                {
-                    settled_any = true;
-                }
-            }
-            if !settled_any {
-                return false;
-            }
-        }
+        // Execute recovery on the instance's detached mutation tracker so dropping or
+        // cancelling this future never drops lock/namespace ownership while a set commit
+        // is still running, while `await_bucket_lifecycle_operation` fences lock loss.
+        await_bucket_lifecycle_operation(
+            Some(lifecycle_guard.as_ref()),
+            ns_guard.map(Arc::as_ref),
+            bucket,
+            "bucket delete recovery settlement",
+            async {
+                self.run_detached_mutation(async move {
+                    let _movement_guard = movement_guard;
+                    let made_progress = |summary: &crate::set_disk::DeleteRecoverySummary| {
+                        summary.committed > 0
+                            || summary.rolled_back > 0
+                            || summary.reclaimed > 0
+                            || summary.discarded_write_backups > 0
+                    };
+                    let check_locks = || -> Result<()> {
+                        if lifecycle_owned.is_lock_lost() {
+                            return Err(bucket_recovery_lock_unavailable(&bucket_owned, BUCKET_LIFECYCLE_LOCK_OBJECT));
+                        }
+                        if ns_owned.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
+                            return Err(bucket_recovery_lock_unavailable(&bucket_owned, &bucket_owned));
+                        }
+                        Ok(())
+                    };
+                    let check_summary = |summary: &crate::set_disk::DeleteRecoverySummary, object_hint: &str| -> Result<()> {
+                        check_locks()?;
+                        if summary.blocked > 0
+                            && let Some(conflict) = summary.generation_conflict_error(&bucket_owned, object_hint)
+                        {
+                            return Err(conflict);
+                        }
+                        if summary.failed > 0 {
+                            return Err(StorageError::FileCorrupt);
+                        }
+                        Ok(())
+                    };
 
-        let settle_all = async {
-            let mut progressed = settled_any;
-            for pool in &self.pools {
-                if self.is_suspended(pool.pool_idx).await || self.is_pool_rebalancing(pool.pool_idx).await {
-                    continue;
-                }
-                for set in &pool.disk_set {
-                    if let Ok(summary) = set
-                        .recover_delete_bucket_with_bucket_ns_lock(bucket, ns_guard, recovery_context.clone())
-                        .await
-                        && made_progress(&summary)
-                    {
-                        progressed = true;
+                    check_locks()?;
+                    let can_commit =
+                        || !lifecycle_owned.is_lock_lost() && ns_owned.as_ref().is_none_or(|guard| !guard.is_lock_lost());
+                    let namespace_owner: Arc<dyn Send + Sync> = Arc::new((
+                        Arc::clone(&lifecycle_owned),
+                        ns_owned.clone(),
+                        ctx.begin_namespace_commit_for_bucket(&bucket_owned),
+                    ));
+                    let recovery_context = crate::set_disk::DeleteRecoveryContext {
+                        dry_run: false,
+                        explicit_delete: false,
+                        classify_generation_conflicts: true,
+                        namespace_owner: Some(namespace_owner),
+                        ..crate::set_disk::DeleteRecoveryContext::new(Some(incarnation), &can_commit)
+                    };
+
+                    let mut settled_any = false;
+                    if let Some(ref object) = sample_object_owned {
+                        for pool in &eligible_pools {
+                            check_locks()?;
+                            let set = pool.get_disks_by_key(object);
+                            let summary = set
+                                .recover_delete_object_with_bucket_ns_lock(
+                                    &bucket_owned,
+                                    object,
+                                    ns_owned.as_ref(),
+                                    recovery_context.clone(),
+                                )
+                                .await
+                                .map_err(|err| to_object_err(err.into(), vec![bucket_owned.as_str(), object.as_str()]))?;
+                            check_summary(&summary, object)?;
+                            if made_progress(&summary) {
+                                settled_any = true;
+                            }
+                        }
+                        if !settled_any {
+                            check_locks()?;
+                            return Ok(false);
+                        }
                     }
-                }
-            }
-            progressed
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(10), settle_all)
-            .await
-            .unwrap_or(settled_any)
+
+                    let mut progressed = settled_any;
+                    'pools: for pool in &eligible_pools {
+                        for set in &pool.disk_set {
+                            check_locks()?;
+                            if tokio::time::Instant::now() >= deadline {
+                                break 'pools;
+                            }
+                            let summary = set
+                                .recover_delete_bucket_with_bucket_ns_lock(
+                                    &bucket_owned,
+                                    ns_owned.as_ref(),
+                                    recovery_context.clone(),
+                                )
+                                .await
+                                .map_err(|err| to_object_err(err.into(), vec![bucket_owned.as_str()]))?;
+                            check_summary(&summary, "")?;
+                            if made_progress(&summary) {
+                                progressed = true;
+                            }
+                        }
+                    }
+                    check_locks()?;
+                    Ok(progressed)
+                })
+                .await?
+            },
+        )
+        .await
     }
 
     async fn handle_delete_bucket_under_publication_lock(
@@ -2670,14 +2758,26 @@ impl ECStore {
             if !opts.force {
                 let mut blocker = inspect_bucket_delete_local_blocker(&self.ctx, bucket, &mut diagnostic_budget).await?;
                 let retry_settlement_sample = match &blocker {
-                    Some((BucketDeleteBlockerKind::OrphanDirectory, _, _)) => Some(None),
-                    Some((BucketDeleteBlockerKind::VisibleVersion, residue, _)) => residue
-                        .sample
-                        .as_deref()
-                        .and_then(|sample| sample.strip_suffix(&format!("/{}", crate::disk::STORAGE_FORMAT_FILE)))
-                        .filter(|object| !object.is_empty())
-                        .map(Some),
-                    _ => None,
+                    Some((
+                        BucketDeleteBlockerKind::VisibleVersion
+                        | BucketDeleteBlockerKind::TierFreeVersion
+                        | BucketDeleteBlockerKind::UnknownXlMeta,
+                        residue,
+                        _,
+                    )) => {
+                        let sample = residue
+                            .sample
+                            .as_deref()
+                            .and_then(|sample| sample.strip_suffix(&format!("/{}", crate::disk::STORAGE_FORMAT_FILE)))
+                            .filter(|object| !object.is_empty());
+                        Some(sample)
+                    }
+                    Some((
+                        BucketDeleteBlockerKind::OrphanDirectory | BucketDeleteBlockerKind::DiagnosticBudgetExceeded,
+                        _,
+                        _,
+                    )) => Some(None),
+                    None => None,
                 };
                 if let Some(sample_object) = retry_settlement_sample
                     && self
@@ -2687,7 +2787,7 @@ impl ECStore {
                             bucket_lifecycle_guard.as_ref(),
                             ns_guard.as_ref(),
                         )
-                        .await
+                        .await?
                 {
                     let mut retry_budget = BucketDeleteDiagnosticBudget::new();
                     blocker = inspect_bucket_delete_local_blocker(&self.ctx, bucket, &mut retry_budget).await?;
@@ -2806,7 +2906,7 @@ impl ECStore {
                     bucket_lifecycle_guard.as_ref(),
                     ns_guard.as_ref(),
                 )
-                .await
+                .await?
         {
             delete_result = await_bucket_namespace_operation(
                 bucket_lifecycle_guard.as_deref(),
@@ -8346,5 +8446,134 @@ mod tests {
             .delete_bucket(&bucket, &DeleteBucketOptions::default())
             .await
             .expect("ordinary DeleteBucket must settle pending delete-recovery residue cleanly");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial]
+    async fn bucket_delete_recovery_settlement_propagates_conflict_and_locks_non_zero_sets() {
+        use crate::disk::{DeleteOptions, DeleteRecoveryAction};
+
+        // 1. A conflicting live null generation on a returning disk must propagate
+        // `DeleteRecoveryGenerationConflict` instead of being swallowed as `Ok(false)`.
+        let (_disk_paths, ecstore) = setup_bucket_delete_test_env().await;
+        let bucket = format!("bucket-del-conflict-{}", Uuid::new_v4().simple());
+        ecstore
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let conflict_key = "conflict-key";
+        ecstore
+            .put_object(
+                &bucket,
+                conflict_key,
+                &mut PutObjReader::from_vec(b"v1-before-delete".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("put v1 on pool 0");
+        let pool0_set0 = Arc::clone(&ecstore.pools[0].disk_set[0]);
+        let disks = pool0_set0.disks.read().await.clone();
+        assert!(disks.len() >= 4, "test env should provide 4 disks");
+        let incarnation = ecstore.bucket_incarnation_id(&bucket).await.expect("bucket incarnation");
+        let tx = Uuid::new_v4();
+        // Prepare + publish commit on disks 0..3 while leaving disk 3 with a strictly NEWER
+        // live null generation written after the delete so adoption conflicts!
+        for disk in disks.iter().take(3).flatten() {
+            disk.delete_version_recoverable(
+                &bucket,
+                conflict_key,
+                rustfs_filemeta::FileInfo {
+                    name: conflict_key.to_owned(),
+                    ..Default::default()
+                },
+                false,
+                DeleteOptions {
+                    old_data_dir: Some(tx),
+                    delete_recovery_bucket_incarnation: Some(incarnation),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("prepare delete");
+            let prepared = disk
+                .inspect_delete_transaction(&bucket, conflict_key, tx)
+                .await
+                .expect("inspect prepared");
+            disk.settle_delete_transaction(&bucket, conflict_key, tx, prepared.fingerprint, DeleteRecoveryAction::PublishCommit)
+                .await
+                .expect("publish commit");
+        }
+        // Advance disk 3's live null generation to a newer timestamp so it conflicts with `tx`.
+        let disk3 = disks[3].as_ref().expect("disk 3");
+        let mut live_fi = disk3
+            .read_version(&bucket, &bucket, conflict_key, "", &crate::disk::ReadOptions::default())
+            .await
+            .expect("read live xl.meta on disk 3");
+        live_fi.mod_time = Some(live_fi.mod_time.unwrap_or_else(time::OffsetDateTime::now_utc) + time::Duration::seconds(60));
+        live_fi.data_dir = Some(Uuid::new_v4());
+        disk3
+            .write_metadata(&bucket, &bucket, conflict_key, live_fi)
+            .await
+            .expect("write newer conflicting null generation on disk 3");
+
+        let err = ecstore
+            .delete_bucket(&bucket, &DeleteBucketOptions::default())
+            .await
+            .expect_err("DeleteBucket must propagate generation conflict rather than swallowing settlement error");
+        assert!(
+            matches!(err, StorageError::DeleteRecoveryGenerationConflict { .. }),
+            "expected DeleteRecoveryGenerationConflict, got: {err:?}"
+        );
+
+        // 2. `bucket_ns_guard` covers only `(pool 0, set 0)`. On `(pool 1, set 0)` with
+        // `object == bucket`, `recover_delete_object_with_bucket_ns_lock` must still acquire
+        // pool 1's own write lock rather than bypassing locking.
+        let (_temp_dirs, store, _other) = crate::services::rebalance::test_two_pool_stores(None).await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let lock_bucket = format!("bucket-del-lock-domain-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&lock_bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create two-pool bucket");
+        let ns_lock = store.new_ns_lock(&lock_bucket, &lock_bucket).await.expect("bucket ns lock");
+        let ns_guard = Arc::new(
+            ns_lock
+                .get_write_lock(get_lock_acquire_timeout())
+                .await
+                .expect("acquire bucket ns lock"),
+        );
+        let pool1_set0 = Arc::clone(&store.pools[1].disk_set[0]);
+        assert_eq!(pool1_set0.pool_index, 1);
+        let competing_lock = pool1_set0
+            .new_ns_lock(&lock_bucket, &lock_bucket)
+            .await
+            .expect("pool 1 namespace lock");
+        let competing_guard = competing_lock
+            .get_write_lock(get_lock_acquire_timeout())
+            .await
+            .expect("hold competing write lock on pool 1");
+
+        let set_for_task = Arc::clone(&pool1_set0);
+        let bucket_for_task = lock_bucket.clone();
+        let ns_for_task = Arc::clone(&ns_guard);
+        let recover_task = tokio::spawn(async move {
+            let can_commit = || true;
+            let ctx = crate::set_disk::DeleteRecoveryContext::new(None, &can_commit);
+            set_for_task
+                .recover_delete_object_with_bucket_ns_lock(&bucket_for_task, &bucket_for_task, Some(&ns_for_task), ctx)
+                .await
+        });
+        // While pool 1's write lock is held by a competing writer, recovery on pool 1 MUST wait.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(
+            !recover_task.is_finished(),
+            "non-(0,0) set must acquire its own write lock for object == bucket instead of bypassing it"
+        );
+        drop(competing_guard);
+        tokio::time::timeout(std::time::Duration::from_secs(5), recover_task)
+            .await
+            .expect("recovery should finish once pool 1 lock is released")
+            .expect("recovery task should not panic")
+            .expect("recovery on empty pool 1 key should succeed");
     }
 }

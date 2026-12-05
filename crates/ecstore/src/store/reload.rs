@@ -1844,6 +1844,15 @@ impl ECStore {
 
         // Stage local disks, lock clients, and local peer identity WITHOUT mutating
         // any live registry until atomic cutover.
+        let staged_local_identities: Vec<String> = target_endpoints
+            .as_ref()
+            .iter()
+            .flat_map(|pool| pool.endpoints.as_ref().iter())
+            .filter(|ep| ep.is_local)
+            .map(|ep| ep.host_port())
+            .filter(|hp| !hp.is_empty())
+            .collect();
+        let _staged_local_identities_guard = self.ctx.register_staged_local_identities(staged_local_identities);
         let mut staged_locals =
             runtime_sources::prepare_staged_local_disks_for_reload(&self.ctx, target_endpoints.clone()).await?;
         let staged_lock_clients = build_staged_lock_clients_map(&target_endpoints);
@@ -1943,9 +1952,13 @@ impl ECStore {
                 let on_disk_width = fm.erasure.sets.first().map_or(0, Vec::len);
                 if let Some(expected_w) = expected_on_disk_width {
                     if on_disk_width != expected_w {
-                        return Err(Error::other(format!(
-                            "topology reload rejected: pool {i} on-disk format stripe width {on_disk_width} does not match pool 0 stripe width {expected_w}"
-                        )));
+                        return Err(Error::InvalidArgument(
+                            "pool".to_owned(),
+                            "topology".to_owned(),
+                            format!(
+                                "topology reload rejected: pool {i} on-disk format stripe width {on_disk_width} does not match pool 0 stripe width {expected_w}"
+                            ),
+                        ));
                     }
                 } else {
                     expected_on_disk_width = Some(on_disk_width);

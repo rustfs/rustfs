@@ -163,6 +163,7 @@ pub(crate) enum GatewayAssemblyError {
 #[derive(Clone)]
 pub(crate) struct GatewayStack {
     service: rustfs_gateway::S3Service,
+    server_ctx: Arc<ServerContextSlot>,
     keystone_auth: Option<Arc<rustfs_keystone::KeystoneAuthProvider>>,
     /// Whether this is the control-plane host, which reads each request's head before the gateway.
     control_plane: bool,
@@ -236,6 +237,7 @@ impl GatewayStack {
         let service = register(builder).build().map_err(GatewayAssemblyError::Service)?;
         Ok(Self {
             service,
+            server_ctx: assembly.server_ctx,
             keystone_auth: assembly.keystone_auth,
             control_plane: false,
             object_lambda_fallback: None,
@@ -257,6 +259,7 @@ impl GatewayStack {
         let service = builder.build().map_err(GatewayAssemblyError::Service)?;
         Ok(Self {
             service,
+            server_ctx: assembly.server_ctx,
             keystone_auth: assembly.keystone_auth,
             control_plane: false,
             object_lambda_fallback: None,
@@ -397,6 +400,7 @@ impl GatewayStack {
         } else {
             None
         };
+        let server_ctx = Arc::clone(&self.server_ctx);
         let service = match self.object_lambda_fallback.as_ref() {
             Some(fallback) if crate::admin::router::object_lambda_target(request.method(), request.uri()).is_some() => {
                 fallback.clone()
@@ -417,7 +421,9 @@ impl GatewayStack {
                 let request_id = refusal_request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
                 return missing_content_length_response(&request_id, is_head, http1);
             }
-            if is_s3_write && let Err(message) = crate::pool_reload::wait_or_fence_s3_write_during_cutover(None).await {
+            if is_s3_write
+                && let Err(message) = crate::pool_reload::wait_or_fence_s3_write_during_cutover(Some(&server_ctx)).await
+            {
                 let request_id = write_fence_request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
                 return topology_cutover_write_fence_response(&message, &request_id, http1);
             }

@@ -531,6 +531,7 @@ fn select_adoption_authority<'a>(
 }
 
 fn has_conflicting_null_generation(copies: &[DeleteRecoveryInspection], authority: &DeleteRecoveryJournal) -> bool {
+    let has_receipt = copies.iter().any(|peer| receipt(peer.state));
     let null_generation = |version: &&DeleteRecoveryVersionIdentity| version.version_id.is_none_or(|id| id.is_nil());
     let deletes_null = authority.deleted_versions.contains(&Uuid::nil())
         || copies.iter().filter(|peer| receipt(peer.state)).any(|peer| {
@@ -538,15 +539,25 @@ fn has_conflicting_null_generation(copies: &[DeleteRecoveryInspection], authorit
                 .as_ref()
                 .is_some_and(|journal| journal.deleted_versions.contains(&Uuid::nil()))
         });
-    let witness_only = copies
-        .iter()
-        .filter(|peer| receipt(peer.state))
-        .all(|peer| peer.journal.as_ref().is_some_and(|journal| journal.requests.is_empty()));
+    let witness_only = has_receipt
+        && copies
+            .iter()
+            .filter(|peer| receipt(peer.state))
+            .all(|peer| peer.journal.as_ref().is_some_and(|journal| journal.requests.is_empty()));
     if !deletes_null && !witness_only {
         return false;
     }
     let source = authority.original_versions.iter().find(null_generation);
     copies.iter().any(|copy| {
+        let adoption_matches = if has_receipt {
+            copies.iter().filter(|peer| receipt(peer.state)).any(|peer| {
+                peer.journal
+                    .as_ref()
+                    .is_some_and(|journal| journal.matches_adoption_source(&copy.current_versions))
+            })
+        } else {
+            authority.matches_adoption_source(&copy.current_versions)
+        };
         copy.state == DeleteRecoveryState::Absent
             && copy.current_digest.is_some()
             && copy
@@ -554,11 +565,7 @@ fn has_conflicting_null_generation(copies: &[DeleteRecoveryInspection], authorit
                 .iter()
                 .find(null_generation)
                 .is_some_and(|live| witness_only || source.is_none_or(|source| live != source))
-            && copies.iter().filter(|peer| receipt(peer.state)).all(|peer| {
-                peer.journal
-                    .as_ref()
-                    .is_some_and(|journal| !journal.matches_adoption_source(&copy.current_versions))
-            })
+            && !adoption_matches
     })
 }
 
@@ -1262,10 +1269,14 @@ impl SetDisks {
         bucket_ns_guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>,
         mut context: DeleteRecoveryContext<'_>,
     ) -> Result<DeleteRecoverySummary> {
-        // DeleteBucket already holds the namespace write lock on `(bucket, bucket)`.
-        // Reuse that guard when recovering an object whose key equals `bucket` so we
-        // never self-deadlock on the same namespace key.
+        // DeleteBucket acquires `ECStore::new_ns_lock(bucket, bucket)`, which delegates
+        // strictly to `pools[0].disk_set[0]`'s lock domain. Reuse that guard ONLY on
+        // `(pool_index == 0, set_index == 0)` when `object == bucket`; every other set
+        // owns a distinct `set_lock_namespace` / locker set and must acquire its own
+        // write lock cleanly without bypassing locking.
         if object == bucket
+            && self.pool_index == 0
+            && self.set_index == 0
             && let Some(guard) = bucket_ns_guard
         {
             if !context.dry_run {
@@ -6368,6 +6379,60 @@ mod tests {
         assert!(
             has_conflicting_null_generation(&copies, &witness_journal),
             "witness-only receipt against live null copy must classify as generation conflict instead of looping on OutdatedXLMeta"
+        );
+    }
+
+    #[test]
+    fn has_conflicting_null_generation_ignores_live_null_on_non_null_delete_with_zero_receipts() {
+        let tx = Uuid::new_v4();
+        let non_null_vid = Uuid::new_v4();
+        let t1 = time::OffsetDateTime::from_unix_timestamp(1_700_000_010).expect("t1");
+        let live_null = DeleteRecoveryVersionIdentity {
+            version_id: None,
+            mod_time: Some(t1),
+            data_dir: Some(Uuid::new_v4()),
+            deleted: false,
+            metadata_digest: [7u8; 32],
+        };
+        let non_null_journal = DeleteRecoveryJournal {
+            protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+            volume: "bucket".to_owned(),
+            object: "obj".to_owned(),
+            transaction: tx,
+            bucket_incarnation: None,
+            original_digest: None,
+            target_digest: None,
+            data_dirs: vec![],
+            deleted_versions: vec![non_null_vid],
+            requests: vec![],
+            original_versions: vec![],
+            predecessors: vec![],
+        };
+        let make_inspection = |state, journal, current_digest, current_versions| DeleteRecoveryInspection {
+            protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+            id: DeleteTransactionId {
+                object: "obj".to_owned(),
+                transaction: tx,
+            },
+            state,
+            journal,
+            current_digest,
+            current_versions,
+            backup_digest: None,
+            rollback_data_complete: true,
+            commit_data_safe: true,
+            explicit_delete_safe: false,
+            fingerprint: [0u8; 32],
+        };
+        // Zero receipt peers (only Prepared + Absent with live null version): must NOT
+        // vacuously treat `witness_only` as true and misclassify the non-null delete.
+        let copies = vec![
+            make_inspection(DeleteRecoveryState::NewPrepared, Some(non_null_journal.clone()), None, vec![]),
+            make_inspection(DeleteRecoveryState::Absent, None, Some([8u8; 32]), vec![live_null]),
+        ];
+        assert!(
+            !has_conflicting_null_generation(&copies, &non_null_journal),
+            "zero receipt peers on a non-null delete must not vacuously classify a live null version as conflicting"
         );
     }
 }
