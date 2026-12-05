@@ -4302,6 +4302,9 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
         rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_FINALIZE,
         finalize_started,
     );
+    // Preserve commit order for an unversioned key. The finish step can
+    // wait for admission after the tail releases the rename guards.
+    let heal_receipt = needs_heal.then(|| submit(request));
     if tail_complete {
         let cleanup_submit_started = rustfs_io_metrics::put_stage_timer();
         if rename_tail_cleanup_counterfactual_skip_enabled() {
@@ -4367,9 +4370,9 @@ pub(in crate::set_disk) async fn finish_rename_tail_heal<
         // that in-flight task with eager cleanup.
         drop(guards);
     }
-    if needs_heal {
+    if let Some(receipt) = heal_receipt {
         let heal_submit_started = rustfs_io_metrics::put_stage_timer();
-        submit(request).await;
+        receipt.await;
         rustfs_io_metrics::record_put_object_stage_duration_from(
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_HEAL_SUBMIT,
             heal_submit_started,
@@ -6367,7 +6370,7 @@ impl SetDisks {
     /// - the heal is enqueued strictly on `has_residue()`, not on
     ///   `below_quorum` alone (a pure parity lens that can flag offline/`None`
     ///   slots which leak nothing).
-    pub(in crate::set_disk) async fn report_old_data_dir_cleanup(
+    pub(in crate::set_disk) fn report_old_data_dir_cleanup(
         &self,
         bucket: &str,
         object: &str,
@@ -6408,12 +6411,9 @@ impl SetDisks {
         }
 
         if actions.enqueue_heal {
-            // Disk-health signal (replacing MinIO's 503) + convergence hook: the
-            // leaked local data dir is physically reclaimed by heal_object ->
-            // reclaim_orphan_data_dirs. Reuses the existing heal channel, which
-            // deduplicates and back-pressures via admission; failures only drop
-            // the return value (same shape as multipart's existing heal enqueue).
-            let _ = rustfs_heal_contracts::heal_channel::send_heal_request(
+            // Heal can reclaim local residue through reclaim_orphan_data_dirs.
+            // The cleanup receipt remains available if admission is unavailable.
+            let _ = rustfs_heal_contracts::heal_channel::enqueue_best_effort_heal_request(
                 rustfs_heal_contracts::heal_channel::create_heal_request_with_options(
                     bucket.to_string(),
                     Some(object.to_string()),
@@ -6422,8 +6422,7 @@ impl SetDisks {
                     Some(self.pool_index),
                     Some(self.set_index),
                 ),
-            )
-            .await;
+            );
         }
     }
 

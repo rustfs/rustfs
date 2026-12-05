@@ -15,9 +15,11 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::{self, Display},
+    io,
     sync::OnceLock,
+    time::Duration,
 };
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
 pub const HEAL_DELETE_DANGLING: bool = true;
@@ -546,6 +548,55 @@ pub async fn send_heal_request(request: HealChannelRequest) -> Result<(), String
     }
 }
 
+const BEST_EFFORT_HEAL_CAPACITY: usize = 128;
+
+/// Receipt for best-effort healing. The queue slot belongs to the reply
+/// waiter until the manager responds or closes the command channel.
+pub struct BestEffortHealReceipt {
+    reply: tokio::task::JoinHandle<io::Result<HealAdmissionResult>>,
+}
+
+impl BestEffortHealReceipt {
+    /// Wait up to one second for a heal admission result.
+    ///
+    /// # Errors
+    /// Returns the manager error, channel failure, or a receipt timeout.
+    pub async fn wait(self) -> io::Result<HealAdmissionResult> {
+        tokio::time::timeout(Duration::from_secs(1), self.reply)
+            .await
+            .map_err(|err| io::Error::new(io::ErrorKind::TimedOut, err))?
+            .map_err(io::Error::other)?
+    }
+}
+
+/// Submit best-effort healing after a storage write has committed. Dropping
+/// the receipt allows the manager to handle the command without a caller wait.
+///
+/// # Errors
+/// Returns `WouldBlock` when the best-effort queue is full, or a channel error
+/// when the heal manager or the Tokio runtime is unavailable.
+pub fn enqueue_best_effort_heal_request(request: HealChannelRequest) -> io::Result<BestEffortHealReceipt> {
+    static SLOTS: Semaphore = Semaphore::const_new(BEST_EFFORT_HEAL_CAPACITY);
+    let sender = get_heal_channel_sender()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "heal channel is not initialized"))?;
+    let slot = SLOTS
+        .try_acquire()
+        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "best-effort heal queue is full"))?;
+    let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+    let (response_tx, response_rx) = oneshot::channel();
+    sender
+        .send(HealChannelCommand::Start { request, response_tx })
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "heal command channel closed"))?;
+    let reply = runtime.spawn(async move {
+        let result = response_rx.await;
+        drop(slot);
+        result
+            .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))?
+            .map_err(io::Error::other)
+    });
+    Ok(BestEffortHealReceipt { reply })
+}
+
 async fn receive_heal_channel_response(
     response_rx: oneshot::Receiver<Result<HealChannelResponse, String>>,
 ) -> Result<HealChannelResponse, String> {
@@ -774,6 +825,35 @@ mod auto_heal_disk_request_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn best_effort_heal_keeps_queue_slots_after_caller_cancellation() {
+        fn enqueue() -> io::Result<BestEffortHealReceipt> {
+            enqueue_best_effort_heal_request(HealChannelRequest::default())
+        }
+
+        let mut receiver = init_heal_channel().expect("own the heal channel");
+        std::thread::spawn(|| assert!(enqueue().is_err(), "enqueue requires a Tokio runtime"))
+            .join()
+            .expect("an invalid caller must receive an error");
+        assert!(receiver.try_recv().is_err(), "an invalid caller must leave no queued command");
+        let receipt = enqueue().expect("submit first repair");
+        for _ in 1..BEST_EFFORT_HEAL_CAPACITY {
+            drop(enqueue().expect("submit repair and abandon its receipt"));
+        }
+        assert_eq!(enqueue().err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock));
+
+        let command = receiver.try_recv().expect("receive the first repair");
+        let HealChannelCommand::Start { response_tx, .. } = command else {
+            panic!("expected start command");
+        };
+        assert_eq!(enqueue().err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock));
+        response_tx
+            .send(Ok(HealAdmissionResult::Accepted))
+            .expect("admit first repair");
+        assert_eq!(receipt.wait().await.expect("receive admission"), HealAdmissionResult::Accepted);
+        assert!(enqueue().is_ok(), "a completed command frees its slot");
+    }
 
     #[test]
     fn heal_request_source_labels_are_stable() {

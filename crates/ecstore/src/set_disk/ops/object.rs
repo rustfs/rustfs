@@ -4556,8 +4556,7 @@ impl SetDisks {
             commit_capacity_started,
         );
         let report_started = rustfs_io_metrics::put_stage_timer();
-        self.report_old_data_dir_cleanup(bucket, object, &target.old_data_dir.to_string(), &cleanup)
-            .await;
+        self.report_old_data_dir_cleanup(bucket, object, &target.old_data_dir.to_string(), &cleanup);
         rustfs_io_metrics::record_put_object_stage_duration_from(
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_TARGET_REPORT,
             report_started,
@@ -4931,7 +4930,8 @@ impl SetDisks {
 
         let mut shuffle_disks = Self::shuffle_disks_owned(disks, &fi.erasure.distribution);
 
-        let tmp_dir = Uuid::new_v4().to_string();
+        let tmp_id = Uuid::new_v4();
+        let tmp_dir = tmp_id.to_string();
 
         let (operation_cancellation, mut commit_cancellation_handoff_tx, cancellation_wait) =
             if let Some(cancellation) = opts.put_object_cancellation.clone() {
@@ -6699,8 +6699,11 @@ impl SetDisks {
                                     );
                                 })
                             },
-                            move |request| async move {
-                                let _ = heal_set.submit_rename_tail_heal(request, commit_write_completion).await;
+                            move |request| {
+                                let receipt = heal_set.enqueue_rename_tail_repair(request, commit_write_completion, tmp_id);
+                                async move {
+                                    let _ = receipt.await;
+                                }
                             },
                         ));
                     }
@@ -6802,7 +6805,7 @@ impl SetDisks {
                     );
                 }
 
-                let repair_result = if needs_immediate_heal {
+                let repair_receipt = if needs_immediate_heal {
                     rustfs_io_metrics::record_put_object_stage_duration(
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_HEAL_SUBMIT_TRIGGERED,
                         1.0,
@@ -6820,18 +6823,18 @@ impl SetDisks {
                         .or_else(|| commit_version_suspended.then(Uuid::nil))
                         .map(|version_id| version_id.to_string());
                     request.expected_bucket_incarnation_id = source_bucket_incarnation_id;
-                    let result = commit_set.submit_rename_tail_heal(request, commit_write_completion).await;
+                    let receipt = commit_set.enqueue_rename_tail_repair(request, commit_write_completion, tmp_id);
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_HEAL_SUBMIT,
                         heal_submit_started,
                     );
-                    result
+                    Some(receipt)
                 } else {
                     rustfs_io_metrics::record_put_object_stage_duration(
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_HEAL_SUBMIT_SKIPPED,
                         1.0,
                     );
-                    Ok(())
+                    None
                 };
 
                 let rename_stage_elapsed = rename_stage_start.elapsed();
@@ -6950,9 +6953,7 @@ impl SetDisks {
                                 write_quorum,
                             )
                             .await;
-                        commit_set
-                            .report_old_data_dir_cleanup(&commit_bucket, &commit_object, &old_dir.to_string(), &cleanup)
-                            .await;
+                        commit_set.report_old_data_dir_cleanup(&commit_bucket, &commit_object, &old_dir.to_string(), &cleanup);
                     } else {
                         let cleanup_set = commit_set.clone();
                         let cleanup_bucket = commit_bucket.clone();
@@ -6968,9 +6969,12 @@ impl SetDisks {
                                     write_quorum,
                                 )
                                 .await;
-                            cleanup_set
-                                .report_old_data_dir_cleanup(&cleanup_bucket, &cleanup_object, &old_dir.to_string(), &cleanup)
-                                .await;
+                            cleanup_set.report_old_data_dir_cleanup(
+                                &cleanup_bucket,
+                                &cleanup_object,
+                                &old_dir.to_string(),
+                                &cleanup,
+                            );
                         })
                         .await;
                     }
@@ -7019,6 +7023,16 @@ impl SetDisks {
                         "issue3031_put_object_commit_succeeded"
                     );
                 }
+
+                let repair_result = match repair_receipt {
+                    Some(receipt) => {
+                        // Physical write locks also cover old-data reclamation in multipool writes.
+                        drop(_decommission_object_lock_guard);
+                        drop(_object_lock_config_snapshot.take());
+                        receipt.await
+                    }
+                    None => Ok(()),
+                };
 
                 let total_commit_tail_ms = rename_stage_start.elapsed().as_millis();
                 if total_commit_tail_ms >= SET_DISK_COMMIT_TAIL_WARN_THRESHOLD_MS {
@@ -25953,7 +25967,7 @@ mod put_object_tmp_cleanup_tests {
                 );
                 request.expected_bucket_incarnation_id = expected;
                 let error = set
-                    .submit_rename_tail_heal(request, WriteCompletion::TailDrainedWithOwnerRepair)
+                    .enqueue_rename_tail_repair(request, WriteCompletion::TailDrainedWithOwnerRepair, Uuid::new_v4())
                     .await
                     .expect_err("system repair must remain with its writer");
                 assert!(
@@ -25974,7 +25988,7 @@ mod put_object_tmp_cleanup_tests {
             Some(0),
         );
         request.expected_bucket_incarnation_id = Some(incarnation);
-        set.submit_rename_tail_heal(request, WriteCompletion::Quorum)
+        set.enqueue_rename_tail_repair(request, WriteCompletion::Quorum, Uuid::new_v4())
             .await
             .expect("ordinary incarnation-bound fallback must remain available");
         let admitted = heals
