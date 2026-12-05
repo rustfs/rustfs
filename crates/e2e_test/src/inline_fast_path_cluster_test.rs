@@ -794,10 +794,10 @@ fn metric_attribute(key: &str, value: &str) -> KeyValue {
 fn boundary_cases(state: VersionState) -> Vec<BoundaryCase> {
     let storage_limit = match state {
         VersionState::Enabled => 32 * KIB,
-        VersionState::Unversioned => 256 * KIB,
+        VersionState::Unversioned => 128 * KIB,
         // A suspended bucket stores its null version using the unversioned
-        // shard threshold, while ObjectInfo keeps version-aware GET semantics.
-        VersionState::Suspended => 256 * KIB,
+        // default whole-object threshold, while ObjectInfo keeps version-aware GET semantics.
+        VersionState::Suspended => 128 * KIB,
     };
     let mut sizes = vec![0, 16 * KIB - 1, 16 * KIB, 16 * KIB + 1, 32 * KIB - 1, 32 * KIB, 32 * KIB + 1];
     if !matches!(state, VersionState::Enabled) {

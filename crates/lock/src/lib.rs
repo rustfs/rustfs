@@ -40,9 +40,12 @@ pub use crate::{
     // Client interfaces
     client::{
         BatchAcquireOutcome, LockCleanupOutcome, LockClient,
-        local::{LocalClient, reclaim_all_local_guards_for_owner_incarnation, retire_local_owner_incarnation},
+        local::{
+            LocalClient, reclaim_all_local_guards_for_owner_incarnation, reclaim_all_local_guards_for_owner_without_incarnation,
+            retire_local_owner_incarnation,
+        },
     },
-    distributed_lock::DistributedLockGuard,
+    distributed_lock::{DistributedLockGuard, wait_for_pending_lock_releases},
     // Error types
     error::{LockError, Result},
     // Fast Lock System exports

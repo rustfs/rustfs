@@ -572,7 +572,7 @@ impl ShardWritePolicy {
 /// Once quorum exists, waiting out that whole budget pins the caller for as
 /// long as the client request timeout, so the client gives up on a write the
 /// remaining disks have already accepted.
-const WRITE_QUORUM_STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+const WRITE_QUORUM_STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn post_quorum_straggler_grace(stall_timeout: Option<std::time::Duration>) -> Option<std::time::Duration> {
     stall_timeout.map(|stall| stall.min(WRITE_QUORUM_STRAGGLER_GRACE))

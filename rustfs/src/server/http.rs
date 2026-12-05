@@ -1443,6 +1443,15 @@ where
     }
 }
 
+fn has_expect_100_continue(headers: &HeaderMap) -> bool {
+    headers.get_all(http::header::EXPECT).iter().any(|value| {
+        value
+            .as_bytes()
+            .split(|&b| b == b',')
+            .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"100-continue"))
+    })
+}
+
 impl<S, B, ResBody, ServiceError> Service<HttpRequest<B>> for EarlyResponseBodyService<S>
 where
     S: Service<HttpRequest<ObservedBody<EarlyResponseBody<B>>>, Response = Response<ResBody>, Error = ServiceError>
@@ -1466,7 +1475,16 @@ where
     fn call(&mut self, req: HttpRequest<B>) -> Self::Future {
         let task_owner = self.task_owner.clone();
         let version = req.version();
-        let preserve_on_drop = matches!(version, Version::HTTP_10 | Version::HTTP_11) && !req.body().is_end_stream();
+        let is_http1 = matches!(version, Version::HTTP_10 | Version::HTTP_11);
+        let body_is_empty = req.body().is_end_stream();
+        let preserve_on_drop = is_http1 && !body_is_empty;
+        // hyper skips sending `100 Continue` on empty HTTP/1.x requests (`DecodedLength::ZERO`).
+        // Older botocore clients (<= 1.42, boto/botocore#3755) still send `Expect: 100-continue`
+        // on 0-byte PUTs and leave pooled keep-alive sockets poisoned if the response stays open,
+        // deadlocking the next non-empty PUT until client read_timeout. Close the HTTP/1.x
+        // connection cleanly on this non-compliant combination without affecting HTTP/2, HTTP/3,
+        // or RFC-compliant HTTP/1.1 clients.
+        let close_empty_expect_continue = is_http1 && body_is_empty && has_expect_100_continue(req.headers());
         let mut inner = self.inner.clone();
         let mut req = req;
         let control = BodyReadControl::default();
@@ -1481,22 +1499,27 @@ where
 
         Box::pin(async move {
             let result = inner.call(guarded_req).await;
-            let Some(abandoned) = state.take_abandoned() else {
-                return result;
-            };
-            if !preserve_on_drop {
-                return result;
-            }
-
-            match result {
-                Ok(mut response) => {
-                    response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
-                    drain_context.status_code = response.status().as_u16();
-                    spawn_early_response_body_drain(abandoned, drain_context, task_owner);
-                    Ok(response)
+            if let Some(abandoned) = state.take_abandoned() {
+                if !preserve_on_drop {
+                    return result;
                 }
-                Err(err) => Err(err),
+                return match result {
+                    Ok(mut response) => {
+                        response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+                        drain_context.status_code = response.status().as_u16();
+                        spawn_early_response_body_drain(abandoned, drain_context, task_owner);
+                        Ok(response)
+                    }
+                    Err(err) => Err(err),
+                };
             }
+            if close_empty_expect_continue {
+                return result.map(|mut response| {
+                    response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+                    response
+                });
+            }
+            result
         })
     }
 }
@@ -3649,8 +3672,30 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
         );
         let rejection = rpc_auth_failure_status(&e);
         if rejection.code() == tonic::Code::ResourceExhausted {
-            // Existing scoped counters describe overload without producing an
-            // authentication error log for every otherwise valid request.
+            // Rate-limit overload logs (max 1 per 10s process-wide) so operators can
+            // diagnose replay-cache admission pressure without flooding peer journals.
+            static LAST_REPLAY_EXHAUSTED_LOG_SECS: AtomicU64 = AtomicU64::new(0);
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let prev = LAST_REPLAY_EXHAUSTED_LOG_SECS.load(Ordering::Relaxed);
+            if now_secs.saturating_sub(prev) >= 10
+                && LAST_REPLAY_EXHAUSTED_LOG_SECS
+                    .compare_exchange(prev, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                warn!(
+                    event = EVENT_RPC_SIGNATURE_VERIFICATION_FAILED,
+                    component = LOG_COMPONENT_SERVER,
+                    subsystem = LOG_SUBSYSTEM_HTTP,
+                    result = "replay_admission_exhausted",
+                    failure_reason,
+                    rpc_path,
+                    rpc_service,
+                    rpc_method,
+                    "Internode RPC rejected by replay-cache admission control"
+                );
+            }
             return rejection;
         }
         if failure_reason == "stale_boot_epoch" {
@@ -7549,6 +7594,56 @@ mod tests {
         assert!(dropped.load(Ordering::Acquire));
         assert!(sender.send(Bytes::from_static(b"payload")).is_err());
         assert_eq!(bytes_polled.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn early_response_body_service_closes_http1_empty_expect_continue_request() {
+        for expect_header in ["100-continue", "100-CONTINUE", " foo , 100-continue "] {
+            let request = HttpRequest::builder()
+                .method(Method::PUT)
+                .uri("/bucket/empty")
+                .version(Version::HTTP_11)
+                .header(http::header::EXPECT, expect_header)
+                .body(http_body_util::Empty::<Bytes>::new())
+                .expect("request");
+            let mut service = EarlyResponseBodyService::new(RejectWithoutReadingBodyService, Duration::from_secs(1));
+
+            let response = service.call(request).await.expect("response");
+            assert_eq!(
+                response.headers().get(CONNECTION),
+                Some(&HeaderValue::from_static("close")),
+                "HTTP/1.1 empty-body Expect: 100-continue ({expect_header}) must close connection"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn early_response_body_service_keeps_http1_empty_request_without_expect_reusable() {
+        let request = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/bucket/empty")
+            .version(Version::HTTP_11)
+            .body(http_body_util::Empty::<Bytes>::new())
+            .expect("request");
+        let mut service = EarlyResponseBodyService::new(RejectWithoutReadingBodyService, Duration::from_secs(1));
+
+        let response = service.call(request).await.expect("response");
+        assert!(response.headers().get(CONNECTION).is_none());
+    }
+
+    #[tokio::test]
+    async fn early_response_body_service_keeps_http2_empty_expect_continue_without_connection_close() {
+        let request = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/bucket/empty")
+            .version(Version::HTTP_2)
+            .header(http::header::EXPECT, "100-continue")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .expect("request");
+        let mut service = EarlyResponseBodyService::new(RejectWithoutReadingBodyService, Duration::from_secs(1));
+
+        let response = service.call(request).await.expect("response");
+        assert!(response.headers().get(CONNECTION).is_none());
     }
 
     mod conditional_object_http {

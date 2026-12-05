@@ -269,6 +269,12 @@ impl FolderScanner {
                     error = %error,
                     "Scanner child folder scan failed"
                 );
+                if matches!(accounting, ChildAccounting::Linked) {
+                    // Clean up partially inserted entries under `h` so they cannot linger
+                    // as unreachable orphans that break `checked_flatten_complete_scope`
+                    // and trigger an `incomplete_cache_scope` checkpoint reset next cycle.
+                    self.discard_linked_child_subtree(this_hash, into, h, &child.entry);
+                }
                 // A skipped namespace is a coverage gap even when no
                 // checkpointed forward sweep is active.
                 self.coverage_gap = true;
@@ -329,5 +335,273 @@ impl FolderScanner {
             self.send_update().await;
         }
         Ok(true)
+    }
+
+    fn discard_linked_child_subtree(
+        &mut self,
+        parent_hash: &DataUsageHash,
+        parent_entry: &mut DataUsageEntry,
+        child_hash: &DataUsageHash,
+        child_entry: &DataUsageEntry,
+    ) {
+        self.new_cache.delete_recursive(child_hash);
+        for grandchild in &child_entry.children {
+            self.new_cache.delete_recursive(&DataUsageHash(clone_cache_value(grandchild)));
+        }
+        if let Some(cached_parent) = self.new_cache.cache.get_mut(&parent_hash.0) {
+            cached_parent.children.remove(&child_hash.0);
+        }
+        if let Some(updates) = &mut self.usage_updates {
+            updates.cache.delete_recursive(child_hash);
+            for grandchild in &child_entry.children {
+                updates.cache.delete_recursive(&DataUsageHash(clone_cache_value(grandchild)));
+            }
+            if let Some(cached_parent) = updates.cache.cache.get_mut(&parent_hash.0) {
+                cached_parent.children.remove(&child_hash.0);
+            }
+        }
+        parent_entry.children.remove(&child_hash.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_usage_define::{DataUsageCachePrepareOutcome, DataUsageScanIdentity, DataUsageScanPlanDigest};
+    use crate::{DiskOption, Endpoint, SCANNER_SLEEPER, new_disk};
+    use std::sync::atomic::AtomicBool;
+
+    #[tokio::test]
+    async fn linked_child_scan_failure_cleans_partial_subtree_preventing_incomplete_cache_scope() {
+        let temp_dir = tempfile::tempdir().expect("create temp scanner dir");
+        std::fs::create_dir_all(temp_dir.path().join("bucket")).expect("create bucket dir");
+        let mut endpoint = Endpoint::try_from(temp_dir.path().to_string_lossy().as_ref()).expect("parse local endpoint");
+        endpoint.set_pool_index(0);
+        endpoint.set_set_index(0);
+        endpoint.set_disk_index(0);
+        let disk = new_disk(
+            &endpoint,
+            &DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("create local disk");
+
+        let source = DataUsageCacheSource::new(0, 0);
+        let plan_digest = DataUsageScanPlanDigest([7; 32]);
+        let identity = DataUsageScanIdentity {
+            version: 1,
+            bucket_incarnation: uuid::Uuid::from_u128(1),
+            set_layout: DataUsageScanPlanDigest([9; 32]),
+            publication_epoch: 1,
+            tier_registry_generation: 0,
+            scan_mode: HealScanMode::Normal,
+        };
+        let mut new_cache = DataUsageCache::default();
+        new_cache.prepare_bucket_checkpoint("bucket", 1, 1, source, plan_digest, identity);
+        let old_cache = new_cache.clone();
+
+        let (update_tx, _update_rx) = mpsc::channel(4);
+        let update_current_path: UpdateCurrentPathFn = Arc::new(|_: &str| Box::pin(async {}));
+        let mut scanner = FolderScanner {
+            root: temp_dir.path().to_string_lossy().to_string(),
+            old_cache,
+            new_cache,
+            data_usage_scanner_debug: false,
+            heal_object_select: 0,
+            scan_mode: HealScanMode::Normal,
+            is_erasure_mode: false,
+            prefix_scan_scope: None,
+            failed_object_ttl_secs: u64::MAX,
+            failed_objects_max: usize::MAX,
+            failed_object_paths_seen: HashSet::new(),
+            resolved_failed_object_paths: HashSet::new(),
+            sleeper: SCANNER_SLEEPER.clone(),
+            pacing_debt: PacingDebt::default(),
+            node_admission: None,
+            disks: Vec::new(),
+            disks_quorum: 0,
+            usage_updates: Some(ScannerUsageUpdates::new(update_tx, "bucket".to_string())),
+            checkpoint_tx: None,
+            checkpoint_ancestors: Vec::new(),
+            checkpoint_depth: 0,
+            checkpoint_objects: 0,
+            object_metadata_visits: metrics::Counter::noop(),
+            #[cfg(feature = "diagnostic-prefix-attribution")]
+            prefix_attribution: None,
+            last_checkpoint_objects: 0,
+            last_checkpoint_at: Instant::now(),
+            last_checkpoint_build_time: Duration::ZERO,
+            update_current_path,
+            budget: ScannerCycleBudget::new(&CancellationToken::new(), Default::default()),
+            skip_heal: Arc::new(AtomicBool::new(false)),
+            local_disk: disk,
+            notification_bucket_incarnation: None,
+            local_stop: None,
+            tier_registry: TierRegistrySnapshot {
+                generation: 0,
+                names: Arc::new([]),
+                refresh_failed: false,
+            },
+            pending_heals_changed: false,
+            coverage_frontier: None,
+            resume_frontier: None,
+            resume_failed_paths: Vec::new(),
+            coverage_gap: false,
+            raw_enumeration_progress: Vec::new(),
+            directory_checkpoints: HashMap::new(),
+            pending_size_reconciliation_keys: HashSet::new(),
+            pending_size_reconciliation_scopes: HashSet::new(),
+            pending_size_reconciliation_truncated: false,
+            list_path_raw_options_observer: None,
+            defer_abandoned_entries_until_finished: false,
+            partial_heal_candidate_limit: None,
+            partial_heal_discovery_observer: None,
+        };
+
+        let bucket_hash = hash_path("bucket");
+        let healthy_hash = hash_path("bucket/healthy");
+        let failed_hash = hash_path("bucket/failed");
+        let partial_sub_hash = hash_path("bucket/failed/sub");
+
+        // Record a completed healthy sibling under `bucket`.
+        let healthy_entry = DataUsageEntry {
+            objects: 2,
+            size: 200,
+            ..Default::default()
+        };
+        scanner
+            .new_cache
+            .replace_hashed(&healthy_hash, &Some(bucket_hash.clone()), &healthy_entry);
+        if let Some(updates) = &mut scanner.usage_updates {
+            updates
+                .cache
+                .replace_hashed(&healthy_hash, &Some(bucket_hash.clone()), &healthy_entry);
+        }
+
+        // Simulate partial subtree insertions under `bucket/failed` before it fails mid-traversal.
+        let partial_sub_entry = DataUsageEntry {
+            objects: 1,
+            size: 50,
+            ..Default::default()
+        };
+        scanner
+            .new_cache
+            .replace_hashed(&partial_sub_hash, &Some(failed_hash.clone()), &partial_sub_entry);
+        if let Some(updates) = &mut scanner.usage_updates {
+            updates
+                .cache
+                .replace_hashed(&failed_hash, &Some(bucket_hash.clone()), &DataUsageEntry::default());
+            updates
+                .cache
+                .replace_hashed(&partial_sub_hash, &Some(failed_hash.clone()), &partial_sub_entry);
+        }
+
+        let mut parent_entry = DataUsageEntry::default();
+        parent_entry.add_child(&healthy_hash);
+        parent_entry.add_child(&failed_hash);
+        let mut parent_frame = FolderFrame {
+            folder: CachedFolder {
+                name: "bucket".to_string(),
+                parent: None,
+                object_heal_prob_div: 1,
+            },
+            mode: FolderScanMode::Namespace,
+            hash: bucket_hash.clone(),
+            entry: parent_entry,
+            was_compacted: false,
+            started: Instant::now(),
+            trace_started_at: None,
+        };
+        let mut child_entry = DataUsageEntry::default();
+        child_entry.add_child(&partial_sub_hash);
+        let child_frame = FolderFrame {
+            folder: CachedFolder {
+                name: "bucket/failed".to_string(),
+                parent: Some(bucket_hash),
+                object_heal_prob_div: 1,
+            },
+            mode: FolderScanMode::Namespace,
+            hash: failed_hash.clone(),
+            entry: child_entry,
+            was_compacted: false,
+            started: Instant::now(),
+            trace_started_at: None,
+        };
+        let mut listing = FolderListing {
+            dir_reader: None,
+            queued_folders: Vec::new().into_iter(),
+            acknowledge_previous: None,
+            force_compact: false,
+            isolate_compacted_children: false,
+            found_object_metadata: false,
+            forward_sweep: true,
+            active_life_cycle: None,
+            abandoned_children: DataUsageHashMap::new(),
+            healing: None,
+        };
+
+        let accepted = scanner
+            .accept_queued_child(
+                &CancellationToken::new(),
+                &mut parent_frame,
+                &mut listing,
+                &child_frame,
+                ChildAccounting::Linked,
+                Err(ScannerError::Other("scanner directory changed during traversal".to_string())),
+            )
+            .await
+            .expect("non-cancelled linked child error should be isolated");
+        assert!(accepted);
+        assert!(scanner.coverage_gap, "failed child must still mark coverage_gap");
+        assert!(
+            !parent_frame.entry.children.contains(&failed_hash.0),
+            "failed child link must be removed from parent entry"
+        );
+        assert!(
+            scanner.new_cache.find("bucket/failed").is_none(),
+            "partially inserted failed child root must be removed from new_cache"
+        );
+        assert!(
+            scanner.new_cache.find("bucket/failed/sub").is_none(),
+            "partially inserted failed child descendant must be removed from new_cache"
+        );
+        assert!(scanner.new_cache.find("bucket/healthy").is_some());
+
+        // Publish parent entry and verify complete scope & next-cycle checkpoint adoption.
+        scanner
+            .new_cache
+            .replace_hashed(&parent_frame.hash, &parent_frame.folder.parent, &parent_frame.entry);
+        let flat = scanner
+            .new_cache
+            .checked_flatten_complete_scope("bucket")
+            .expect("cleaned partial subtree must not leave orphans breaking checked_flatten_complete_scope");
+        assert_eq!((flat.objects, flat.size), (2, 200));
+
+        let updates = scanner.usage_updates.as_ref().expect("usage_updates configured");
+        assert!(updates.cache.find("bucket/failed").is_none());
+        assert!(updates.cache.find("bucket/failed/sub").is_none());
+        let progress_flat = updates
+            .cache
+            .checked_flatten_complete_scope("bucket")
+            .expect("usage_updates cache must remain a complete scope after failed child cleanup");
+        assert_eq!((progress_flat.objects, progress_flat.size), (2, 200));
+
+        scanner
+            .new_cache
+            .seal_scan_frontier(Some("bucket/healthy"))
+            .expect("seal valid checkpoint frontier");
+        let outcome =
+            scanner
+                .new_cache
+                .prepare_bucket_checkpoint_with_coverage("bucket", 2, 1, source, plan_digest, plan_digest, identity);
+        assert_eq!(
+            outcome,
+            DataUsageCachePrepareOutcome::Reused,
+            "next cycle must adopt checkpoint cleanly instead of resetting with incomplete_cache_scope"
+        );
+        assert!(scanner.new_cache.find("bucket/healthy").is_some());
     }
 }

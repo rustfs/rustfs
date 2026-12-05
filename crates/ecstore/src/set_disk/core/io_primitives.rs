@@ -751,7 +751,7 @@ pub(in crate::set_disk) struct BitrotReaderSetupAttribution {
     pub(in crate::set_disk) size_bucket: &'static str,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::set_disk) enum BitrotReaderSetupMode {
     ReadQuorum,
     VerifyReconstruction,
@@ -1063,6 +1063,44 @@ pub(in crate::set_disk) fn next_unscheduled_reader_index(
         .find(|idx| !setup.scheduled[*idx])
 }
 
+fn disk_deprioritized_for_read_setup(disk: Option<&DiskStore>) -> bool {
+    disk.is_some_and(|disk| {
+        matches!(
+            disk.as_ref(),
+            crate::disk::Disk::Remote(remote) if remote.is_deprioritized_for_read_setup()
+        )
+    })
+}
+
+fn record_abandoned_read_setup_straggler(disk: Option<&DiskStore>) {
+    if let Some(disk) = disk
+        && let crate::disk::Disk::Remote(remote) = disk.as_ref()
+    {
+        remote.record_read_setup_straggler();
+    }
+}
+
+fn next_unscheduled_reader_index_prioritized(
+    setup: &BitrotReaderSetup,
+    total_shards: usize,
+    data_shards: usize,
+    deprioritized: &[bool],
+    allow_deprioritized: bool,
+) -> Option<usize> {
+    if !deprioritized.iter().any(|flag| *flag) {
+        return next_unscheduled_reader_index(setup, total_shards, data_shards);
+    }
+    let data_end = data_shards.min(total_shards);
+    (data_shards..total_shards)
+        .chain(0..data_end)
+        .find(|&idx| !setup.scheduled[idx] && !deprioritized.get(idx).copied().unwrap_or(false))
+        .or_else(|| {
+            allow_deprioritized
+                .then(|| next_unscheduled_reader_index(setup, total_shards, data_shards))
+                .flatten()
+        })
+}
+
 /// Build a cloneable opener for an unopened deferred shard. The returned
 /// reader is aligned to the requested stripe before its first poll, while the
 /// source reader created during setup remains untouched as a reserve.
@@ -1187,7 +1225,53 @@ pub(in crate::set_disk) fn fill_deferred_bitrot_readers_with_frame_size(
     parity_shards: usize,
     mode: BitrotReaderSetupMode,
 ) {
-    if !setup.has_setup_quorum(data_shards, parity_shards, mode) {
+    fill_deferred_bitrot_readers_with_frame_size_and_skip(
+        setup,
+        files,
+        disks,
+        bucket,
+        object,
+        part_number,
+        read_offset,
+        read_length,
+        shard_size,
+        frame_size,
+        checksum_algo,
+        skip_verify_bitrot,
+        use_mmap_read,
+        data_shards,
+        parity_shards,
+        mode,
+        &[],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_deferred_bitrot_readers_with_frame_size_and_skip(
+    setup: &mut BitrotReaderSetup,
+    files: &[FileInfo],
+    disks: &[Option<DiskStore>],
+    bucket: &str,
+    object: &str,
+    part_number: usize,
+    read_offset: usize,
+    read_length: usize,
+    shard_size: usize,
+    frame_size: usize,
+    checksum_algo: HashAlgorithm,
+    skip_verify_bitrot: bool,
+    use_mmap_read: bool,
+    data_shards: usize,
+    parity_shards: usize,
+    mode: BitrotReaderSetupMode,
+    skip_eager_deferred: &[bool],
+) {
+    let has_quorum = if skip_eager_deferred.iter().any(|flag| *flag) {
+        setup.available_shards() >= data_shards
+    } else {
+        setup.has_setup_quorum(data_shards, parity_shards, mode)
+    };
+    if !has_quorum {
         return;
     }
 
@@ -1206,11 +1290,12 @@ pub(in crate::set_disk) fn fill_deferred_bitrot_readers_with_frame_size(
             continue;
         }
 
+        let skip_eager = !setup.attempted[idx] && skip_eager_deferred.get(idx).copied().unwrap_or(false);
         let inline_data = files[idx].data.clone();
         let disk = disks[idx].clone();
         let data_dir = files[idx].data_dir.unwrap_or_default();
         let path = format!("{object}/{data_dir}/part.{part_number}");
-        let reopener = (demand_bound_lockstep || preserve_hedged_readers).then(|| {
+        let reopener = (demand_bound_lockstep || preserve_hedged_readers || skip_eager).then(|| {
             deferred_reader_reopener_with_frame_size(
                 inline_data.clone(),
                 disk.clone(),
@@ -1227,6 +1312,15 @@ pub(in crate::set_disk) fn fill_deferred_bitrot_readers_with_frame_size(
         });
         setup.deferred_reopeners[idx] = reopener;
         if setup.attempted[idx] {
+            continue;
+        }
+        if skip_eager {
+            // Keep deprioritized/hedged slow shards out of `setup.readers` so
+            // `ParallelReader::read_lockstep` does not eagerly reopen them on
+            // Stripe 0 while `data_shards` healthy readers are already ready.
+            // `deferred_reopeners[idx]` remains available if a healthy shard
+            // fails mid-stream and decode quorum drops below `data_shards`.
+            setup.errors[idx] = None;
             continue;
         }
         let (reader, stripe_handle) = create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
@@ -1649,56 +1743,127 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards_w
 ) -> BitrotReaderSetup {
     let strategy = BitrotReaderSetupStrategy::AllShards;
     let mut setup = BitrotReaderSetup::new(disks.len());
-    let mut reader_tasks = FuturesUnordered::new();
+    let mut reader_tasks: FuturesUnordered<BitrotReaderTask<'_>> = FuturesUnordered::new();
     let stage_metrics = stage_metrics.filter(|_| rustfs_io_metrics::get_stage_metrics_enabled());
 
     record_bitrot_reader_setup_strategy(strategy, mode, attribution);
 
-    let schedule_stage_start = stage_metrics.map(|_| Instant::now());
-    for (idx, disk_op) in disks.iter().enumerate() {
-        setup.mark_scheduled(idx);
-        let inline_data = files[idx].data.clone();
-        let data_dir = files[idx].data_dir.unwrap_or_default();
-        let disk = disk_op.as_ref();
-        let path = format!("{object}/{data_dir}/part.{part_number}");
-        let checksum_algo = checksum_algo.clone();
+    let deprioritized: Vec<bool> = disks
+        .iter()
+        .enumerate()
+        .map(|(idx, disk)| {
+            files.get(idx).is_none_or(|file| file.data.is_none()) && disk_deprioritized_for_read_setup(disk.as_ref())
+        })
+        .collect();
+    let non_deprioritized_candidates = disks
+        .iter()
+        .enumerate()
+        .filter(|(idx, disk)| !deprioritized[*idx] && (files.get(*idx).is_some_and(|file| file.data.is_some()) || disk.is_some()))
+        .count();
+    let defer_deprioritized = non_deprioritized_candidates >= data_shards && deprioritized.iter().any(|flag| *flag);
 
-        reader_tasks.push(async move {
-            let result = create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
-                inline_data,
-                disk,
-                bucket,
-                &path,
-                read_offset,
-                read_length,
-                shard_size,
-                frame_size,
-                checksum_algo,
-                skip_verify_bitrot,
-                use_mmap_read,
-                stage_metrics,
-            )
-            .await;
-            (idx, result)
-        });
+    let schedule_stage_start = stage_metrics.map(|_| Instant::now());
+    for (idx, &is_deprioritized) in deprioritized.iter().enumerate() {
+        if defer_deprioritized && is_deprioritized {
+            continue;
+        }
+        schedule_bitrot_reader_task_with_frame_size(
+            &mut reader_tasks,
+            &mut setup,
+            idx,
+            files,
+            disks,
+            bucket,
+            object,
+            part_number,
+            read_offset,
+            read_length,
+            shard_size,
+            frame_size,
+            checksum_algo.clone(),
+            skip_verify_bitrot,
+            use_mmap_read,
+            stage_metrics,
+        );
     }
     if let Some(stage_metrics) = stage_metrics {
         record_get_stage_duration_if_enabled(stage_metrics.path, GET_STAGE_READER_SETUP_SCHEDULE, schedule_stage_start);
     }
 
+    const VERIFY_RECONSTRUCTION_SETUP_GRACE: Duration = Duration::from_millis(350);
     let wait_quorum_stage_start = stage_metrics.map(|_| Instant::now());
-    while let Some((idx, result)) = reader_tasks.next().await {
+    let mut verification_grace_deadline: Option<tokio::time::Instant> = None;
+    let mut verification_grace_expired = false;
+    loop {
+        if reader_tasks.is_empty() {
+            break;
+        }
+        let next = if let Some(deadline) = verification_grace_deadline {
+            tokio::select! {
+                biased;
+                item = reader_tasks.next() => item,
+                _ = tokio::time::sleep_until(deadline) => {
+                    verification_grace_expired = true;
+                    break;
+                }
+            }
+        } else {
+            reader_tasks.next().await
+        };
+        let Some((idx, result)) = next else {
+            break;
+        };
         setup.apply_reader_result(idx, result);
 
         if setup.has_setup_quorum(data_shards, parity_shards, mode) {
             break;
+        }
+        if defer_deprioritized && setup.available_shards().saturating_add(setup.pending_scheduled_shards()) < data_shards {
+            for dep_idx in 0..disks.len() {
+                if !setup.scheduled[dep_idx] {
+                    schedule_bitrot_reader_task_with_frame_size(
+                        &mut reader_tasks,
+                        &mut setup,
+                        dep_idx,
+                        files,
+                        disks,
+                        bucket,
+                        object,
+                        part_number,
+                        read_offset,
+                        read_length,
+                        shard_size,
+                        frame_size,
+                        checksum_algo.clone(),
+                        skip_verify_bitrot,
+                        use_mmap_read,
+                        stage_metrics,
+                    );
+                }
+            }
+        }
+        if verification_grace_deadline.is_none()
+            && mode == BitrotReaderSetupMode::VerifyReconstruction
+            && setup.available_shards() >= data_shards
+            && !reader_tasks.is_empty()
+        {
+            verification_grace_deadline = Some(tokio::time::Instant::now() + VERIFY_RECONSTRUCTION_SETUP_GRACE);
         }
     }
     if let Some(stage_metrics) = stage_metrics {
         record_get_stage_duration_if_enabled(stage_metrics.path, GET_STAGE_READER_SETUP_WAIT_QUORUM, wait_quorum_stage_start);
     }
 
-    fill_deferred_bitrot_readers_with_frame_size(
+    let mut skip_eager_deferred = deprioritized;
+    if verification_grace_expired {
+        for (idx, disk) in disks.iter().enumerate() {
+            if setup.scheduled[idx] && !setup.attempted[idx] {
+                skip_eager_deferred[idx] = true;
+                record_abandoned_read_setup_straggler(disk.as_ref());
+            }
+        }
+    }
+    fill_deferred_bitrot_readers_with_frame_size_and_skip(
         &mut setup,
         files,
         disks,
@@ -1715,6 +1880,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards_w
         data_shards,
         parity_shards,
         mode,
+        &skip_eager_deferred,
     );
     let drop_pending_stage_start = stage_metrics.map(|_| Instant::now());
     drop(reader_tasks);
@@ -1941,8 +2107,27 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
     record_bitrot_reader_setup_strategy(strategy, mode, attribution);
 
     let schedule_stage_start = stage_metrics.map(|_| Instant::now());
+    let deprioritized: Vec<bool> = disks
+        .iter()
+        .enumerate()
+        .map(|(idx, disk)| {
+            files.get(idx).is_none_or(|file| file.data.is_none()) && disk_deprioritized_for_read_setup(disk.as_ref())
+        })
+        .collect();
     let initial_target = setup.setup_target(data_shards, parity_shards, mode);
-    for idx in 0..initial_target.min(data_shards).min(total_shards) {
+    let data_end = data_shards.min(total_shards);
+    let initial_indices: Vec<usize> = if deprioritized.iter().any(|flag| *flag) {
+        (0..data_end)
+            .filter(|&idx| !deprioritized[idx])
+            .chain((data_shards..total_shards).filter(|&idx| !deprioritized[idx]))
+            .chain((0..data_end).filter(|&idx| deprioritized[idx]))
+            .chain((data_shards..total_shards).filter(|&idx| deprioritized[idx]))
+            .take(initial_target.min(total_shards))
+            .collect()
+    } else {
+        (0..initial_target.min(data_end)).collect()
+    };
+    for idx in initial_indices {
         schedule_bitrot_reader_task_with_frame_size(
             &mut reader_tasks,
             &mut setup,
@@ -1967,16 +2152,108 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
     }
 
     let wait_quorum_stage_start = stage_metrics.map(|_| Instant::now());
-    while let Some((idx, result)) = reader_tasks.next().await {
+    const READ_SETUP_HEDGE_DELAY: Duration = Duration::from_millis(200);
+    const VERIFY_RECONSTRUCTION_SETUP_GRACE: Duration = Duration::from_millis(350);
+    let mut hedged_parity = false;
+    let hedge_deadline = tokio::time::Instant::now() + READ_SETUP_HEDGE_DELAY;
+    let mut verification_grace_deadline: Option<tokio::time::Instant> = None;
+    let mut verification_grace_expired = false;
+    loop {
+        if reader_tasks.is_empty() {
+            break;
+        }
+        let allow_deprioritized_hedge = setup.available_shards() < data_shards;
+        let next = if !hedged_parity
+            && next_unscheduled_reader_index_prioritized(
+                &setup,
+                total_shards,
+                data_shards,
+                &deprioritized,
+                allow_deprioritized_hedge,
+            )
+            .is_some()
+        {
+            tokio::select! {
+                biased;
+                item = reader_tasks.next() => item,
+                _ = tokio::time::sleep_until(hedge_deadline) => {
+                    hedged_parity = true;
+                    // Speculatively open remaining shards when pending opens stall
+                    // on a slow peer so quorum completes once `data_shards` healthy readers are ready.
+                    while let Some(next_idx) = next_unscheduled_reader_index_prioritized(
+                        &setup,
+                        total_shards,
+                        data_shards,
+                        &deprioritized,
+                        allow_deprioritized_hedge,
+                    ) {
+                        schedule_bitrot_reader_task_with_frame_size(
+                            &mut reader_tasks,
+                            &mut setup,
+                            next_idx,
+                            files,
+                            disks,
+                            bucket,
+                            object,
+                            part_number,
+                            read_offset,
+                            read_length,
+                            shard_size,
+                            frame_size,
+                            checksum_algo.clone(),
+                            skip_verify_bitrot,
+                            use_mmap_read,
+                            stage_metrics,
+                        );
+                    }
+                    if verification_grace_deadline.is_none()
+                        && mode == BitrotReaderSetupMode::VerifyReconstruction
+                        && setup.available_shards() >= data_shards
+                        && !reader_tasks.is_empty()
+                    {
+                        verification_grace_deadline = Some(tokio::time::Instant::now() + VERIFY_RECONSTRUCTION_SETUP_GRACE);
+                    }
+                    continue;
+                }
+            }
+        } else if let Some(deadline) = verification_grace_deadline {
+            tokio::select! {
+                biased;
+                item = reader_tasks.next() => item,
+                _ = tokio::time::sleep_until(deadline) => {
+                    verification_grace_expired = true;
+                    break;
+                }
+            }
+        } else {
+            reader_tasks.next().await
+        };
+        let Some((idx, result)) = next else {
+            break;
+        };
         setup.apply_reader_result(idx, result);
 
         if setup.has_setup_quorum(data_shards, parity_shards, mode) {
             break;
         }
+        if verification_grace_deadline.is_none()
+            && mode == BitrotReaderSetupMode::VerifyReconstruction
+            && setup.available_shards() >= data_shards
+            && !reader_tasks.is_empty()
+        {
+            verification_grace_deadline = Some(tokio::time::Instant::now() + VERIFY_RECONSTRUCTION_SETUP_GRACE);
+        }
 
         let target = setup.scheduling_target(data_shards, parity_shards, mode);
+        let allow_deprioritized_refill = setup.available_shards() < data_shards;
         while setup.available_shards().saturating_add(setup.pending_scheduled_shards()) < target {
-            let Some(next_idx) = next_unscheduled_reader_index(&setup, total_shards, data_shards) else {
+            let Some(next_idx) = next_unscheduled_reader_index_prioritized(
+                &setup,
+                total_shards,
+                data_shards,
+                &deprioritized,
+                allow_deprioritized_refill,
+            ) else {
                 break;
             };
             schedule_bitrot_reader_task_with_frame_size(
@@ -2003,7 +2280,16 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
         record_get_stage_duration_if_enabled(stage_metrics.path, GET_STAGE_READER_SETUP_WAIT_QUORUM, wait_quorum_stage_start);
     }
 
-    fill_deferred_bitrot_readers_with_frame_size(
+    let mut skip_eager_deferred = deprioritized;
+    if hedged_parity || verification_grace_expired {
+        for (idx, disk) in disks.iter().enumerate() {
+            if setup.scheduled[idx] && !setup.attempted[idx] {
+                skip_eager_deferred[idx] = true;
+                record_abandoned_read_setup_straggler(disk.as_ref());
+            }
+        }
+    }
+    fill_deferred_bitrot_readers_with_frame_size_and_skip(
         &mut setup,
         files,
         disks,
@@ -2020,6 +2306,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
         data_shards,
         parity_shards,
         mode,
+        &skip_eager_deferred,
     );
     let drop_pending_stage_start = stage_metrics.map(|_| Instant::now());
     drop(reader_tasks);
@@ -2084,14 +2371,27 @@ pub(in crate::set_disk) async fn create_data_block_bitrot_readers_with_frame_siz
     let strategy = BitrotReaderSetupStrategy::DataBlocksOnly;
     let total_shards = disks.len().min(files.len());
     let mut setup = BitrotReaderSetup::new(total_shards);
+    let data_end = data_shards.min(total_shards);
+    if disks[..data_end]
+        .iter()
+        .enumerate()
+        .any(|(idx, disk)| files[idx].data.is_none() && disk_deprioritized_for_read_setup(disk.as_ref()))
+    {
+        record_bitrot_reader_setup_fanout(strategy, BitrotReaderSetupMode::ReadQuorum, &setup, None);
+        return setup;
+    }
+
     let mut reader_tasks: FuturesUnordered<BitrotReaderTask<'_>> = FuturesUnordered::new();
     let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
     let reader_stage_metrics = stage_metrics_enabled.then_some(DIRECT_MEMORY_BITROT_READER_STAGE_METRICS);
+    let has_remote_data_shard = disks[..data_end]
+        .iter()
+        .any(|disk| disk.as_ref().is_some_and(|disk| !disk.is_local()));
 
     rustfs_io_metrics::record_get_object_reader_setup_strategy(strategy.as_str(), BitrotReaderSetupMode::ReadQuorum.as_str());
 
     let schedule_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-    for idx in 0..data_shards.min(total_shards) {
+    for idx in 0..data_end {
         schedule_bitrot_reader_task_with_frame_size(
             &mut reader_tasks,
             &mut setup,
@@ -2113,11 +2413,36 @@ pub(in crate::set_disk) async fn create_data_block_bitrot_readers_with_frame_siz
     }
     record_get_stage_duration_if_enabled(GET_OBJECT_PATH_DIRECT_MEMORY, GET_STAGE_READER_SETUP_SCHEDULE, schedule_stage_start);
 
+    const DIRECT_DATA_BLOCKS_REMOTE_SETUP_TIMEOUT: Duration = Duration::from_millis(500);
     let wait_quorum_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-    while let Some((idx, result)) = reader_tasks.next().await {
+    let remote_deadline = has_remote_data_shard.then(|| tokio::time::Instant::now() + DIRECT_DATA_BLOCKS_REMOTE_SETUP_TIMEOUT);
+    let mut remote_timed_out = false;
+    loop {
+        let next = if let Some(deadline) = remote_deadline {
+            tokio::select! {
+                biased;
+                item = reader_tasks.next() => item,
+                _ = tokio::time::sleep_until(deadline) => {
+                    remote_timed_out = true;
+                    break;
+                }
+            }
+        } else {
+            reader_tasks.next().await
+        };
+        let Some((idx, result)) = next else {
+            break;
+        };
         setup.apply_reader_result(idx, result);
         if setup.available_data_shards(data_shards) >= data_shards {
             break;
+        }
+    }
+    if remote_timed_out {
+        for (idx, disk) in disks[..data_end].iter().enumerate() {
+            if setup.scheduled[idx] && !setup.attempted[idx] {
+                record_abandoned_read_setup_straggler(disk.as_ref());
+            }
         }
     }
     record_get_stage_duration_if_enabled(
@@ -2524,34 +2849,60 @@ impl SetDisks {
         object: &str,
         read_data: bool,
     ) -> (Vec<Option<RawFileInfo>>, Vec<Option<DiskError>>) {
-        let mut ress = Vec::with_capacity(disks.len());
-        let mut errors = Vec::with_capacity(disks.len());
+        const RAW_FILE_INFO_POST_QUORUM_GRACE: Duration = Duration::from_millis(500);
 
-        let mut futures = Vec::with_capacity(disks.len());
+        let disk_count = disks.len();
+        let mut ress: Vec<Option<RawFileInfo>> = (0..disk_count).map(|_| None).collect();
+        let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
+        if disk_count == 0 {
+            return (ress, errors);
+        }
 
-        for disk in disks.iter() {
-            futures.push(async move {
-                if let Some(disk) = disk {
+        let quorum = (disk_count / 2) + 1;
+        let mut pending: FuturesUnordered<_> = disks
+            .iter()
+            .enumerate()
+            .map(|(idx, disk)| async move {
+                let outcome = if let Some(disk) = disk {
                     disk.read_xl(bucket, object, read_data).await
                 } else {
                     Err(DiskError::DiskNotFound)
-                }
-            });
-        }
+                };
+                (idx, outcome)
+            })
+            .collect();
 
-        let results = join_all(futures).await;
-        for result in results {
-            match result {
+        let mut completed = 0usize;
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let next = if let Some(deadline) = grace_deadline {
+                tokio::select! {
+                    biased;
+                    item = pending.next() => item,
+                    _ = tokio::time::sleep_until(deadline) => None,
+                }
+            } else {
+                pending.next().await
+            };
+            let Some((idx, outcome)) = next else {
+                break;
+            };
+            completed += 1;
+            match outcome {
                 Ok(res) => {
-                    ress.push(Some(res));
-                    errors.push(None);
+                    ress[idx] = Some(res);
+                    errors[idx] = None;
                 }
                 Err(e) => {
-                    ress.push(None);
-                    errors.push(Some(e));
+                    ress[idx] = None;
+                    errors[idx] = Some(e);
                 }
             }
+            if grace_deadline.is_none() && completed >= quorum && !pending.is_empty() {
+                grace_deadline = Some(tokio::time::Instant::now() + RAW_FILE_INFO_POST_QUORUM_GRACE);
+            }
         }
+        drop(pending);
 
         (ress, errors)
     }
@@ -3770,76 +4121,105 @@ impl MultipartLogicalGuards {
     }
 }
 
+struct PublishingMultipartRecoveryContext {
+    disks: Vec<Option<DiskStore>>,
+    fallback_geometry: Option<crate::disk::multipart_source::SourceGeometry>,
+    source: String,
+    target: (String, String),
+    namespace_commit_guard: Option<Arc<crate::runtime::instance::NamespaceCommitGuard>>,
+}
+
 /// The only owner of the original native publication capabilities. The full
 /// non-early-ACK fanout has no producer after `join_all`; consuming this owner
 /// makes the success decision irreversible even if a later quota/tail step fails.
+///
+/// If dropped with unspent capabilities before either `succeeded()` or
+/// `failed_owned()` consumes them, `Drop` dispatches detached `recover_source`
+/// recovery on the current tokio runtime so cancelled/dropped requests never
+/// silently leak live undo capabilities.
 struct PublishingMultipartCapabilities {
     publications: Vec<Option<crate::disk::multipart_source::MultipartPublicationResult>>,
     authority: crate::disk::multipart_source::ProofVerificationContext,
     commit_owner: Option<Arc<dyn Send + Sync>>,
     logical_guards: Option<Arc<MultipartLogicalGuards>>,
+    recovery_context: Option<PublishingMultipartRecoveryContext>,
 }
 
 impl PublishingMultipartCapabilities {
+    #[allow(clippy::too_many_arguments)]
     fn new(
-        slots: usize,
-        authority: crate::disk::multipart_source::ProofVerificationContext,
-        commit_owner: Option<Arc<dyn Send + Sync>>,
-        logical_guards: Option<Arc<MultipartLogicalGuards>>,
-    ) -> Self {
-        Self {
-            publications: (0..slots).map(|_| None).collect(),
-            authority,
-            commit_owner,
-            logical_guards,
-        }
-    }
-
-    fn succeeded(self) {
-        // This consumes the only failed-owner capability collection before
-        // logical locks can become available to a subsequent operation.
-        drop(self.publications);
-        if let Some(logical_guards) = self.logical_guards {
-            logical_guards.release_after_native_quorum();
-        }
-    }
-
-    async fn failed_owned(
-        self,
         disks: &[Option<DiskStore>],
         file_infos: &[FileInfo],
         source: &str,
         target: (&str, &str),
+        authority: crate::disk::multipart_source::ProofVerificationContext,
+        commit_owner: Option<Arc<dyn Send + Sync>>,
+        logical_guards: Option<Arc<MultipartLogicalGuards>>,
         namespace_commit_guard: Option<Arc<crate::runtime::instance::NamespaceCommitGuard>>,
-    ) {
-        let Some(info) = disks.iter().zip(file_infos).find_map(|(disk, info)| {
-            (disk.is_some() && info.has_valid_erasure_geometry() && info.erasure.distribution.len() == disks.len())
-                .then_some(info)
-        }) else {
-            return;
-        };
+    ) -> Self {
+        let fallback_geometry = disks.iter().zip(file_infos).find_map(|(disk, info)| {
+            (disk.is_some() && info.has_valid_erasure_geometry() && info.erasure.distribution.len() == disks.len()).then(|| {
+                crate::disk::multipart_source::SourceGeometry {
+                    data_blocks: info.erasure.data_blocks,
+                    parity_blocks: info.erasure.parity_blocks,
+                    block_size: info.erasure.block_size,
+                    distribution: info.erasure.distribution.clone(),
+                }
+            })
+        });
+        Self {
+            publications: (0..disks.len()).map(|_| None).collect(),
+            authority,
+            commit_owner,
+            logical_guards,
+            recovery_context: Some(PublishingMultipartRecoveryContext {
+                disks: disks.to_vec(),
+                fallback_geometry,
+                source: source.to_owned(),
+                target: (target.0.to_owned(), target.1.to_owned()),
+                namespace_commit_guard,
+            }),
+        }
+    }
+
+    fn succeeded(mut self) {
+        // This consumes the only failed-owner capability collection before
+        // logical locks can become available to a subsequent operation.
+        self.publications.clear();
+        self.recovery_context = None;
+        self.commit_owner = None;
+        if let Some(logical_guards) = self.logical_guards.take() {
+            logical_guards.release_after_native_quorum();
+        }
+    }
+
+    fn take_recovery_task(&mut self, require_capability: bool) -> Option<(bool, tokio::task::JoinHandle<()>)> {
         let has_capability = self.publications.iter().any(Option::is_some);
-        let mut capabilities = self.publications;
-        let mut physical_disks = vec![None; disks.len()];
-        let mut physical_capabilities = (0..disks.len()).map(|_| None).collect::<Vec<_>>();
-        for (physical, logical) in info.erasure.distribution.iter().copied().enumerate() {
-            let Some(logical) = logical.checked_sub(1).filter(|slot| *slot < disks.len()) else { return };
-            physical_disks[physical] = disks[logical].clone();
+        if require_capability && !has_capability {
+            return None;
+        }
+        let context = self.recovery_context.take()?;
+        let fallback_geometry = context.fallback_geometry?;
+        let mut capabilities = std::mem::take(&mut self.publications);
+        if fallback_geometry.distribution.len() != context.disks.len() || capabilities.len() != context.disks.len() {
+            return None;
+        }
+        let mut physical_disks = vec![None; context.disks.len()];
+        let mut physical_capabilities = (0..context.disks.len()).map(|_| None).collect::<Vec<_>>();
+        for (physical, logical) in fallback_geometry.distribution.iter().copied().enumerate() {
+            let logical = logical.checked_sub(1).filter(|slot| *slot < context.disks.len())?;
+            physical_disks[physical] = context.disks[logical].clone();
             physical_capabilities[physical] = capabilities[logical].take();
         }
-        let fallback_geometry = crate::disk::multipart_source::SourceGeometry {
-            data_blocks: info.erasure.data_blocks,
-            parity_blocks: info.erasure.parity_blocks,
-            block_size: info.erasure.block_size,
-            distribution: info.erasure.distribution.clone(),
-        };
-        let source = source.to_owned();
-        let target = (target.0.to_owned(), target.1.to_owned());
-        let authority = self.authority;
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let source = context.source;
+        let target = context.target;
+        let authority = self.authority.clone();
         let namespace_owner = self
             .commit_owner
-            .or_else(|| namespace_commit_guard.map(|owner| owner as Arc<dyn Send + Sync>));
-        let recovery = tokio::spawn(crate::disk::with_optional_resource_unit(
+            .take()
+            .or_else(|| context.namespace_commit_guard.map(|owner| owner as Arc<dyn Send + Sync>));
+        let recovery = handle.spawn(crate::disk::with_optional_resource_unit(
             crate::disk::current_resource_unit(),
             async move {
                 // Own the capabilities, accounting and physical recovery tails
@@ -3856,6 +4236,13 @@ impl PublishingMultipartCapabilities {
                 .await;
             },
         ));
+        Some((has_capability, recovery))
+    }
+
+    async fn failed_owned(mut self) {
+        let Some((has_capability, recovery)) = self.take_recovery_task(false) else {
+            return;
+        };
         if has_capability {
             let timeout = crate::disk::disk_store::get_max_timeout_duration();
             if timeout.is_zero() {
@@ -3869,6 +4256,14 @@ impl PublishingMultipartCapabilities {
         // to the original publication timeout. Dropping the JoinHandle only
         // detaches its owner; a later retry can confirm a completed target.
         // The original write-quorum error remains the API result in every case.
+    }
+}
+
+impl Drop for PublishingMultipartCapabilities {
+    fn drop(&mut self) {
+        if let Some((_, recovery)) = self.take_recovery_task(true) {
+            drop(recovery);
+        }
     }
 }
 
@@ -5251,7 +5646,25 @@ impl SetDisks {
                 let mut cleanup_at_snapshot = vec![false; disk_count];
 
                 let mut tail_after_quorum_started = None;
-                while let Some(outcome) = outcome_rx.recv().await {
+                let mut post_quorum_tail_deadline: Option<tokio::time::Instant> = None;
+                let mut post_quorum_detached = false;
+                const PUT_RENAME_EARLY_ACK_POST_QUORUM_GRACE: Duration = Duration::from_millis(250);
+                loop {
+                    let next = if let Some(deadline) = post_quorum_tail_deadline {
+                        tokio::select! {
+                            biased;
+                            item = outcome_rx.recv() => item,
+                            _ = tokio::time::sleep_until(deadline) => {
+                                post_quorum_detached = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        outcome_rx.recv().await
+                    };
+                    let Some(outcome) = next else {
+                        break;
+                    };
                     match outcome {
                         outcome if outcome.slot < disk_count && !seen_slots[outcome.slot] => {
                             let idx = outcome.slot;
@@ -5319,11 +5732,29 @@ impl SetDisks {
                         }
                         sent_commit = true;
                         tail_after_quorum_started = rustfs_io_metrics::put_stage_timer();
+                        if results_seen < disk_count {
+                            post_quorum_tail_deadline =
+                                Some(tokio::time::Instant::now() + PUT_RENAME_EARLY_ACK_POST_QUORUM_GRACE);
+                        }
                     }
                 }
-                while let Some(joined) = tasks.join_next().await {
-                    if joined.is_err() {
-                        fanout_panic += 1;
+                if post_quorum_detached {
+                    for (idx, seen) in seen_slots.iter().enumerate() {
+                        if !*seen {
+                            errs[idx] = Some(DiskError::Timeout);
+                        }
+                    }
+                    let detached_namespace_guard = namespace_commit_guard.clone();
+                    tokio::spawn(async move {
+                        let _detached_namespace_guard = detached_namespace_guard;
+                        while outcome_rx.recv().await.is_some() {}
+                        while tasks.join_next().await.is_some() {}
+                    });
+                } else {
+                    while let Some(joined) = tasks.join_next().await {
+                        if joined.is_err() {
+                            fanout_panic += 1;
+                        }
                     }
                 }
                 rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -5396,7 +5827,9 @@ impl SetDisks {
                     let Some(rollback_dir) = data_dirs[idx] else {
                         continue;
                     };
-                    if cleanup_data_dirs[idx] == Some(rollback_dir) {
+                    if cleanup_data_dirs[idx] == Some(rollback_dir)
+                        && (cleanup_at_snapshot[idx] || final_data_dir == Some(rollback_dir))
+                    {
                         continue;
                     }
                     let Some(disk) = disk.clone() else {
@@ -5508,6 +5941,23 @@ impl SetDisks {
         .await
     }
 
+    fn is_periodic_usage_snapshot_rename_target(dst_object: &str) -> bool {
+        dst_object.ends_with(".usage.v2.json") || dst_object.ends_with(".usage.observed.json")
+    }
+
+    fn allow_rename_post_quorum_completion_grace(
+        is_meta_bucket: bool,
+        is_periodic_usage_snapshot: bool,
+        dispatch_deadline_active: bool,
+        allow_batch: bool,
+        protected_multipart: bool,
+        has_straggler_margin: bool,
+    ) -> bool {
+        dispatch_deadline_active
+            || (!is_meta_bucket && allow_batch && has_straggler_margin)
+            || (is_periodic_usage_snapshot && !protected_multipart && has_straggler_margin)
+    }
+
     #[tracing::instrument(level = "debug", skip(disks, file_infos, fence_options))]
     pub(in crate::set_disk) async fn rename_data_owned_with_fence(
         disks: &[Option<DiskStore>],
@@ -5605,6 +6055,8 @@ impl SetDisks {
             .clone()
             .or_else(|| namespace_commit_guard.clone().map(|owner| owner as Arc<dyn Send + Sync>));
         let fanout_namespace_commit_guard = namespace_commit_guard.clone();
+        let is_meta_bucket = crate::bucket::utils::is_meta_bucketname(dst_bucket);
+        let is_periodic_usage_snapshot = is_meta_bucket && Self::is_periodic_usage_snapshot_rename_target(dst_object);
         // Keep one coordinator task so a cancelled caller cannot drop partially
         // completed disk mutations. Producers may complete out of order, while
         // their stable slot indexes preserve quorum and convergence accounting.
@@ -5614,15 +6066,21 @@ impl SetDisks {
             let _fanout_publication_scope = fanout_publication_scope;
             let _namespace_commit_guard = fanout_namespace_commit_guard.clone();
             let allow_batch = !protected_multipart && scanner_publication_commit_scope.is_none();
-            let (dispatch_deadline_tx, dispatch_deadline) = if bound_dispatch_after_quorum
-                && fanout_disks.iter().flatten().count() > write_quorum
-                && fanout_disks.iter().flatten().any(|disk| !disk.is_local())
-            {
+            let has_straggler_margin = fanout_disks.iter().flatten().count() > write_quorum;
+            let (dispatch_deadline_tx, dispatch_deadline) = if bound_dispatch_after_quorum && has_straggler_margin {
                 let (tx, rx) = watch::channel(None);
                 (Some(tx), Some(rx))
             } else {
                 (None, None)
             };
+            let allow_post_quorum_completion_grace = Self::allow_rename_post_quorum_completion_grace(
+                is_meta_bucket,
+                is_periodic_usage_snapshot,
+                dispatch_deadline_tx.is_some(),
+                allow_batch,
+                protected_multipart,
+                has_straggler_margin,
+            );
             let producers = RenameOutcomeProducerArgs {
                 disks: fanout_disks,
                 file_infos: fanout_file_infos.clone(),
@@ -5639,16 +6097,18 @@ impl SetDisks {
             let mut successful = 0;
             let mut post_quorum_completion_deadline: Option<tokio::time::Instant> = None;
             let mut post_quorum_detached = false;
-            const PUT_RENAME_POST_QUORUM_COMPLETION_GRACE: Duration = Duration::from_millis(500);
+            const PUT_RENAME_POST_QUORUM_COMPLETION_GRACE: Duration = Duration::from_millis(250);
             let mut accept = |outcome: SlotRenameOutcome| -> Option<tokio::time::Instant> {
                 let mut armed_deadline = None;
                 if matches!(&outcome.completion, Ok(Ok(_))) {
                     successful += 1;
-                    if let Some(tx) = dispatch_deadline_tx.as_ref()
-                        && successful == write_quorum
-                    {
-                        tx.send_replace(Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_DISPATCH_GRACE));
-                        armed_deadline = Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_COMPLETION_GRACE);
+                    if successful == write_quorum {
+                        if let Some(tx) = dispatch_deadline_tx.as_ref() {
+                            tx.send_replace(Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_DISPATCH_GRACE));
+                        }
+                        if allow_post_quorum_completion_grace {
+                            armed_deadline = Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_COMPLETION_GRACE);
+                        }
                     }
                 }
                 results.push(outcome);
@@ -5804,8 +6264,18 @@ impl SetDisks {
             );
         }
 
-        let mut multipart_capabilities = multipart_proof_authority
-            .map(|authority| PublishingMultipartCapabilities::new(disk_count, authority, multipart_commit_owner, logical_guards));
+        let mut multipart_capabilities = multipart_proof_authority.map(|authority| {
+            PublishingMultipartCapabilities::new(
+                disks,
+                &file_infos,
+                src_object,
+                (dst_bucket, dst_object),
+                authority,
+                multipart_commit_owner,
+                logical_guards,
+                namespace_commit_guard.clone(),
+            )
+        });
         let mut dispatch_states = vec![RenameDispatchState::MayHavePublished; disk_count];
         let mut seen_slots = vec![false; disk_count];
         for outcome in results {
@@ -5919,9 +6389,7 @@ impl SetDisks {
             if let Some(owner) = multipart_capabilities {
                 // Destination-only Undo cannot restore a consumed MPU head.
                 // Only this failed owner can spend the original native caps.
-                owner
-                    .failed_owned(disks, &file_infos, src_object, (dst_bucket, dst_object), namespace_commit_guard)
-                    .await;
+                owner.failed_owned().await;
             } else {
                 rollback_failed_rename(
                     disks,
@@ -5945,13 +6413,15 @@ impl SetDisks {
 
         // The write is authoritatively committed, so the per-disk rollback
         // backup (`object/<rollback_dir>/xl.meta.bkp`) is dead weight now.
-        // When the rollback dir doubles as the real dereferenced data dir it
-        // is reclaimed wholesale by `commit_rename_data_dir`; a rollback dir
-        // reported separately (an overwrite of an inline version, whose dir is
-        // synthetic) is excluded from that recursive reclamation for safety
-        // (#5703) and must be reclaimed here instead — otherwise every inline
-        // overwrite strands a backup file that keeps the object dir non-empty
-        // and makes a later DeleteBucket fail with BucketNotEmpty forever.
+        // When the rollback dir doubles as the real dereferenced data dir
+        // selected for wholesale reclamation by `commit_rename_data_dir`, it is
+        // removed along with that directory; any rollback dir NOT covered by
+        // that wholesale cleanup (an overwrite of an inline version, whose dir
+        // is synthetic, or a disk with a divergent old data dir excluded from
+        // `cleanup_disks`) must have its backup file reclaimed here instead —
+        // otherwise every inline or divergent overwrite strands a backup file
+        // that keeps the object dir non-empty and makes a later DeleteBucket
+        // fail with BucketNotEmpty forever.
         // Delete exactly the backup file, never the directory tree: the
         // synthetic UUID is a fixed, publicly-known constant for unversioned
         // objects, so `object/<rollback_dir>` can simultaneously be a
@@ -5961,6 +6431,7 @@ impl SetDisks {
         // content. Best-effort space reclamation — like
         // `commit_rename_data_dir`, this must never negate the already-durable
         // ACK.
+        let data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
         let mut backup_reclaims = Vec::new();
         for (idx, disk) in disks.iter().enumerate() {
             if errs[idx].is_some() {
@@ -5969,7 +6440,7 @@ impl SetDisks {
             let Some(rollback_dir) = data_dirs[idx] else {
                 continue;
             };
-            if cleanup_data_dirs[idx] == Some(rollback_dir) {
+            if cleanup_data_dirs[idx] == Some(rollback_dir) && data_dir == Some(rollback_dir) {
                 continue;
             }
             let Some(disk) = disk.clone() else {
@@ -6004,7 +6475,6 @@ impl SetDisks {
             }
         }
 
-        let data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
         let convergence = Self::classify_rename_convergence(&disk_versions, &errs);
         let old_current_size = Self::reduce_common_old_current_size(&old_current_sizes, write_quorum);
         let old_current_source_quorum_checked =
@@ -6020,7 +6490,9 @@ impl SetDisks {
             None
         };
         #[cfg(test)]
-        assert_eq!(Arc::strong_count(&disk_snapshot), 1, "joined producers must release the reuse snapshot");
+        if !post_quorum_detached {
+            assert_eq!(Arc::strong_count(&disk_snapshot), 1, "joined producers must release the reuse snapshot");
+        }
         let online_disks = Self::reuse_completed_rename_disks(disk_snapshot, &errs);
         let committed_slot = online_disks.iter().position(Option::is_some).ok_or(DiskError::Unexpected)?;
         let mut committed_file_info = std::mem::take(&mut file_infos[committed_slot]);
@@ -17094,5 +17566,473 @@ mod tests {
             "all disks must be flagged corrupt"
         );
         assert!(infos.iter().all(|fi| !fi.is_valid()), "no half-corrupt FileInfo may be returned");
+    }
+
+    #[tokio::test]
+    async fn deprioritized_slow_remote_peer_is_skipped_by_reader_setup_and_direct_data_path() {
+        let bucket = "slow-peer-reader-setup";
+        let object = "object";
+        let (_dirs, local_disks) = call_counter_local_disks(bucket, 2).await;
+        let data_dir = Uuid::new_v4();
+        let shard_bytes = Bytes::from_static(b"abcd");
+        for disk in &local_disks {
+            disk.as_ref()
+                .expect("local disk")
+                .write_all(bucket, &format!("{object}/{data_dir}/part.1"), shard_bytes.clone())
+                .await
+                .expect("write local shard fixture");
+        }
+
+        let make_slow_remote = |disk_idx: usize| async move {
+            let endpoint_url = format!("http://slow-peer-reader-setup.invalid:9000/data{disk_idx}");
+            let mut endpoint = Endpoint::try_from(endpoint_url.as_str()).expect("remote endpoint should parse");
+            endpoint.set_pool_index(0);
+            endpoint.set_set_index(0);
+            endpoint.set_disk_index(disk_idx);
+            let remote = crate::cluster::rpc::RemoteDisk::new(
+                &endpoint,
+                &DiskOption {
+                    cleanup: false,
+                    health_check: false,
+                },
+                Arc::new(crate::cluster::rpc::TcpHttpInternodeDataTransport),
+            )
+            .await
+            .expect("remote disk should construct");
+            remote.record_read_setup_straggler();
+            assert!(remote.is_deprioritized_for_read_setup());
+            Arc::new(crate::disk::Disk::Remote(Box::new(remote)))
+        };
+
+        // 2 data + 2 parity where 1 data shard (slot 0) and 1 parity shard (slot 3)
+        // live on a known-slow peer; slots 1 and 2 are healthy local disks.
+        let disks: Vec<Option<DiskStore>> = vec![
+            Some(make_slow_remote(0).await),
+            local_disks[0].clone(),
+            local_disks[1].clone(),
+            Some(make_slow_remote(3).await),
+        ];
+        let mut files = vec![FileInfo::new(object, 2, 2); 4];
+        for file in &mut files {
+            file.data_dir = Some(data_dir);
+        }
+
+        // Direct data-blocks fast path must bail immediately instead of stalling on slot 0.
+        let direct = tokio::time::timeout(
+            Duration::from_millis(250),
+            create_data_block_bitrot_readers(
+                &files,
+                &disks,
+                bucket,
+                object,
+                1,
+                0,
+                shard_bytes.len(),
+                shard_bytes.len(),
+                HashAlgorithm::None,
+                false,
+                false,
+                2,
+            ),
+        )
+        .await
+        .expect("direct data-blocks setup must bail immediately when a data shard is deprioritized");
+        assert_eq!(direct.available_data_shards(2), 0);
+
+        // Both ReadQuorum and VerifyReconstruction (DataBlocksFirst and AllShards)
+        // must satisfy decode quorum from the 2 healthy shards without opening
+        // the deprioritized remote peer, keeping reopeners as emergency fallback.
+        for mode in [BitrotReaderSetupMode::ReadQuorum, BitrotReaderSetupMode::VerifyReconstruction] {
+            let setup = tokio::time::timeout(
+                Duration::from_millis(500),
+                create_bitrot_readers_until_quorum_with_preference(
+                    &files,
+                    &disks,
+                    bucket,
+                    object,
+                    1,
+                    0,
+                    shard_bytes.len(),
+                    shard_bytes.len(),
+                    HashAlgorithm::None,
+                    false,
+                    false,
+                    2,
+                    2,
+                    mode,
+                    true,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .expect("DataBlocksFirst reader setup must skip deprioritized slow peer");
+            assert_eq!(setup.available_shards(), 2);
+            assert!(!setup.scheduled[0] && !setup.scheduled[3]);
+            assert!(setup.readers[0].is_none() && setup.readers[3].is_none());
+            assert!(setup.readers[1].is_some() && setup.readers[2].is_some());
+            assert!(setup.errors[0].is_none() && setup.errors[3].is_none());
+            assert!(setup.deferred_reopeners[0].is_some() && setup.deferred_reopeners[3].is_some());
+        }
+
+        let all_shards = tokio::time::timeout(
+            Duration::from_millis(500),
+            create_bitrot_readers_until_quorum_all_shards(
+                &files,
+                &disks,
+                bucket,
+                object,
+                1,
+                0,
+                shard_bytes.len(),
+                shard_bytes.len(),
+                HashAlgorithm::None,
+                false,
+                false,
+                2,
+                2,
+                BitrotReaderSetupMode::VerifyReconstruction,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("AllShards reader setup must skip deprioritized slow peer when healthy quorum exists");
+        assert_eq!(all_shards.available_shards(), 2);
+        assert!(!all_shards.scheduled[0] && !all_shards.scheduled[3]);
+        assert!(all_shards.readers[0].is_none() && all_shards.readers[3].is_none());
+        assert!(all_shards.readers[1].is_some() && all_shards.readers[2].is_some());
+        assert!(all_shards.deferred_reopeners[0].is_some() && all_shards.deferred_reopeners[3].is_some());
+    }
+
+    #[test]
+    fn post_quorum_rename_completion_grace_allows_periodic_usage_snapshots_only_in_meta_bucket() {
+        for usage_path in [
+            "buckets/.usage.v2.json",
+            "buckets/.usage.observed.json",
+            "buckets/tenant-a/.usage.v2.json",
+        ] {
+            let is_usage = SetDisks::is_periodic_usage_snapshot_rename_target(usage_path);
+            assert!(is_usage, "{usage_path} must match periodic usage snapshot");
+            assert!(
+                SetDisks::allow_rename_post_quorum_completion_grace(true, is_usage, false, false, false, true),
+                "{usage_path} must allow post-quorum grace even when scanner publication scope disables batching"
+            );
+            assert!(
+                !SetDisks::allow_rename_post_quorum_completion_grace(true, is_usage, false, false, false, false),
+                "grace requires straggler margin above write quorum"
+            );
+        }
+
+        for critical_meta_path in [
+            "config/config.json",
+            "config/iam/users/alice/identity.json",
+            "format.json",
+            "buckets/.usage-cache.bin",
+            "buckets/.usage.v2.json.bkp",
+            "scanner/lease.json",
+        ] {
+            let is_usage = SetDisks::is_periodic_usage_snapshot_rename_target(critical_meta_path);
+            assert!(!is_usage, "{critical_meta_path} must retain full-wait semantics");
+            assert!(
+                !SetDisks::allow_rename_post_quorum_completion_grace(true, is_usage, false, true, false, true),
+                "critical meta path {critical_meta_path} must not detach post-quorum"
+            );
+        }
+
+        assert!(SetDisks::allow_rename_post_quorum_completion_grace(
+            false, false, false, true, false, true
+        ));
+    }
+
+    fn dir_contains_file_named(root: &std::path::Path, target_name: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_name().to_str() == Some(target_name) {
+                return true;
+            }
+            if path.is_dir() && dir_contains_file_named(&path, target_name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn publishing_multipart_capabilities_drop_dispatches_undo_recovery_for_unspent_capabilities() {
+        use crate::{
+            object_api::PutObjReader,
+            storage_api_contracts::{multipart::MultipartOperations, object::ObjectIO},
+        };
+
+        let (dirs, disks, set) = crate::set_disk::hermetic_set_disks_isolated(4).await;
+        let bucket = "mpu-capabilities-drop";
+        let object = "mp-drop-object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket volume");
+        }
+        let opts = ObjectOptions {
+            no_lock: true,
+            ..Default::default()
+        };
+
+        // Commit a non-inline V1 object across all 4 drives (256 KiB/shard > 128 KiB inline threshold on 4-disk EC:2).
+        let v1_body = vec![0x11u8; 512 * 1024];
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(v1_body), &opts)
+            .await
+            .expect("commit V1");
+        let object_dir0 = dirs[0].path().join(bucket).join(object);
+        let v1_xl_meta = std::fs::read(object_dir0.join(STORAGE_FORMAT_FILE)).expect("read V1 xl.meta");
+        let v1_fi0 = disks[0]
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("read V1 FileInfo on disk 0");
+        assert!(!v1_fi0.inline_data(), "V1 must be stored non-inline on a 4-disk EC:2 set");
+        let v1_data_dir = v1_fi0.data_dir.expect("V1 must be non-inline");
+        assert!(
+            object_dir0.join(v1_data_dir.to_string()).is_dir(),
+            "V1 physical data_dir must exist on disk"
+        );
+
+        // Stage a real native multipart upload V2 and publish ONLY on disk 0.
+        let upload = set
+            .new_multipart_upload(bucket, object, &opts)
+            .await
+            .expect("initiate V2 multipart upload");
+        let upload_path = SetDisks::get_upload_id_dir(bucket, object, &upload.upload_id);
+        let v2_body = vec![0x22u8; 512 * 1024];
+        set.put_object_part(bucket, object, &upload.upload_id, 1, &mut PutObjReader::from_vec(v2_body), &opts)
+            .await
+            .expect("upload V2 part 1");
+
+        let source_fi = disks[0]
+            .read_version("", RUSTFS_META_MULTIPART_BUCKET, &upload_path, "", &ReadOptions::default())
+            .await
+            .expect("read multipart source head on disk 0");
+        let original_data_dir = source_fi.data_dir.expect("source data dir");
+        let part_meta_raw = disks[0]
+            .read_all(RUSTFS_META_MULTIPART_BUCKET, &format!("{upload_path}/{original_data_dir}/part.1.meta"))
+            .await
+            .expect("read part.1.meta on disk 0");
+        let part_info = ObjectPartInfo::unmarshal(&part_meta_raw).expect("unmarshal part.1.meta");
+
+        let v2_data_dir = Uuid::new_v4();
+        let modified = OffsetDateTime::now_utc();
+        let condition =
+            crate::disk::multipart_source::capture_source_condition(bucket, object, &upload_path, &source_fi, v2_data_dir)
+                .expect("capture native source condition");
+        let mut completed = source_fi.clone();
+        completed.volume = bucket.to_string();
+        completed.name = object.to_string();
+        completed.version_id = None;
+        completed.data = None;
+        completed.data_dir = Some(v2_data_dir);
+        completed.size = part_info.actual_size;
+        completed.mod_time = Some(modified);
+        completed.parts = vec![part_info];
+        crate::disk::multipart_source::strip_native_controls(&mut completed.metadata);
+        completed.metadata.remove(crate::set_disk::RUSTFS_MULTIPART_BUCKET_KEY);
+        completed.metadata.remove(crate::set_disk::RUSTFS_MULTIPART_OBJECT_KEY);
+        condition.attach(&mut completed).expect("attach native publication");
+
+        let resp = disks[0]
+            .rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload_path, completed.clone(), bucket, object)
+            .await
+            .expect("publish V2 on disk 0");
+        assert_eq!(resp.rollback_data_dir, Some(v1_data_dir));
+        let backup_path = object_dir0.join(v1_data_dir.to_string()).join(STORAGE_FORMAT_FILE_BACKUP);
+        assert_eq!(
+            std::fs::read(&backup_path).expect("disk 0 must hold V1 xl.meta.bkp after partial V2 publish"),
+            v1_xl_meta
+        );
+        let pub_res = *resp.multipart_source.expect("live undo capability on disk 0");
+
+        let distribution = completed.erasure.distribution.clone();
+        let physical_disks = disks.iter().cloned().map(Some).collect::<Vec<_>>();
+        let logical_disks = SetDisks::shuffle_disks(&physical_disks, &distribution);
+        let logical_slot0 = distribution[0] - 1;
+        let mut file_infos = vec![FileInfo::default(); 4];
+        file_infos[logical_slot0] = completed;
+
+        let mut owner = PublishingMultipartCapabilities::new(
+            &logical_disks,
+            &file_infos,
+            &upload_path,
+            (bucket, object),
+            set.multipart_proof_verification_context(),
+            None,
+            None,
+            None,
+        );
+        owner.publications[logical_slot0] = Some(pub_res);
+
+        // Drop without calling succeeded() or failed_owned(): Drop must spawn detached recover_source.
+        drop(owner);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = std::fs::read(object_dir0.join(STORAGE_FORMAT_FILE)).ok();
+            let bkp_gone = !backup_path.exists();
+            let v2_dir_gone = !object_dir0.join(v2_data_dir.to_string()).exists();
+            if current.as_deref() == Some(v1_xl_meta.as_slice()) && bkp_gone && v2_dir_gone {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Drop fallback must restore V1 metadata, clean xl.meta.bkp (gone={bkp_gone}), and reclaim V2 data dir (gone={v2_dir_gone})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Dropping outside any tokio runtime must never panic even when unspent capabilities remain.
+        let upload2 = set
+            .new_multipart_upload(bucket, object, &opts)
+            .await
+            .expect("initiate second multipart upload");
+        let upload2_path = SetDisks::get_upload_id_dir(bucket, object, &upload2.upload_id);
+        set.put_object_part(
+            bucket,
+            object,
+            &upload2.upload_id,
+            1,
+            &mut PutObjReader::from_vec(vec![0x33u8; 256 * 1024]),
+            &opts,
+        )
+        .await
+        .expect("upload second part 1");
+        let source2_fi = disks[0]
+            .read_version("", RUSTFS_META_MULTIPART_BUCKET, &upload2_path, "", &ReadOptions::default())
+            .await
+            .expect("read second source head");
+        let orig2_dir = source2_fi.data_dir.expect("second source data dir");
+        let part2_raw = disks[0]
+            .read_all(RUSTFS_META_MULTIPART_BUCKET, &format!("{upload2_path}/{orig2_dir}/part.1.meta"))
+            .await
+            .expect("read second part.1.meta");
+        let part2_info = ObjectPartInfo::unmarshal(&part2_raw).expect("unmarshal second part.1.meta");
+        let v3_data_dir = Uuid::new_v4();
+        let cond2 =
+            crate::disk::multipart_source::capture_source_condition(bucket, object, &upload2_path, &source2_fi, v3_data_dir)
+                .expect("capture second condition");
+        let mut completed2 = source2_fi;
+        completed2.volume = bucket.to_string();
+        completed2.name = object.to_string();
+        completed2.version_id = None;
+        completed2.data = None;
+        completed2.data_dir = Some(v3_data_dir);
+        completed2.size = part2_info.actual_size;
+        completed2.mod_time = Some(OffsetDateTime::now_utc());
+        completed2.parts = vec![part2_info];
+        crate::disk::multipart_source::strip_native_controls(&mut completed2.metadata);
+        completed2.metadata.remove(crate::set_disk::RUSTFS_MULTIPART_BUCKET_KEY);
+        completed2.metadata.remove(crate::set_disk::RUSTFS_MULTIPART_OBJECT_KEY);
+        cond2.attach(&mut completed2).expect("attach second condition");
+        let resp2 = disks[0]
+            .rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload2_path, completed2.clone(), bucket, object)
+            .await
+            .expect("publish second upload on disk 0");
+        let pub_res2 = *resp2.multipart_source.expect("second undo capability");
+        let dist2 = completed2.erasure.distribution.clone();
+        let logical_disks2 = SetDisks::shuffle_disks(&physical_disks, &dist2);
+        let logical_slot2 = dist2[0] - 1;
+        let mut file_infos2 = vec![FileInfo::default(); 4];
+        file_infos2[logical_slot2] = completed2;
+        let mut outside_owner = PublishingMultipartCapabilities::new(
+            &logical_disks2,
+            &file_infos2,
+            &upload2_path,
+            (bucket, object),
+            set.multipart_proof_verification_context(),
+            None,
+            None,
+            None,
+        );
+        outside_owner.publications[logical_slot2] = Some(pub_res2);
+        std::thread::spawn(move || drop(outside_owner))
+            .join()
+            .expect("dropping PublishingMultipartCapabilities outside a tokio runtime must not panic");
+    }
+
+    #[tokio::test]
+    async fn native_multipart_overwrite_commit_leaves_zero_rollback_backup_residue() {
+        use crate::{
+            object_api::PutObjReader,
+            storage_api_contracts::{
+                multipart::{CompletePart, MultipartOperations},
+                object::ObjectIO,
+            },
+        };
+
+        let (dirs, disks, set) = crate::set_disk::hermetic_set_disks_isolated(4).await;
+        let bucket = "mpu-overwrite-no-bkp-residue";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket volume");
+        }
+        let opts = ObjectOptions {
+            no_lock: true,
+            ..Default::default()
+        };
+
+        // Both a non-inline V1 (256 KiB) and an inline V1 (64 B) overwritten by native multipart must leave zero xl.meta.bkp residue.
+        for (object, v1_body) in [
+            ("noninline-v1-overwritten", vec![0x11u8; 256 * 1024]),
+            ("inline-v1-overwritten", vec![0x22u8; 64]),
+        ] {
+            set.put_object(bucket, object, &mut PutObjReader::from_vec(v1_body), &opts)
+                .await
+                .expect("commit V1");
+            let v1_data_dir = disks[0]
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("read V1 fi")
+                .data_dir;
+
+            let upload = set
+                .new_multipart_upload(bucket, object, &opts)
+                .await
+                .expect("initiate V2 multipart");
+            let part = set
+                .put_object_part(
+                    bucket,
+                    object,
+                    &upload.upload_id,
+                    1,
+                    &mut PutObjReader::from_vec(vec![0x44u8; 256 * 1024]),
+                    &opts,
+                )
+                .await
+                .expect("upload V2 part 1");
+            Arc::clone(&set)
+                .complete_multipart_upload(
+                    bucket,
+                    object,
+                    &upload.upload_id,
+                    vec![CompletePart {
+                        part_num: 1,
+                        etag: part.etag,
+                        ..Default::default()
+                    }],
+                    &opts,
+                )
+                .await
+                .expect("complete native multipart overwrite");
+
+            for (slot, dir) in dirs.iter().enumerate() {
+                let obj_dir = dir.path().join(bucket).join(object);
+                assert!(
+                    !dir_contains_file_named(&obj_dir, STORAGE_FORMAT_FILE_BACKUP),
+                    "disk {slot} for {object} must leave zero xl.meta.bkp residue after successful native multipart overwrite"
+                );
+                if let Some(old_dir) = v1_data_dir {
+                    assert!(
+                        !obj_dir.join(old_dir.to_string()).exists(),
+                        "disk {slot} for {object} must reclaim old non-inline data dir {old_dir}"
+                    );
+                }
+            }
+        }
     }
 }

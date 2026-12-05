@@ -209,6 +209,7 @@ impl<'de> Deserialize<'de> for HealScanMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct HealOpts {
     pub recursive: bool,
     #[serde(rename = "dryRun")]
@@ -947,6 +948,38 @@ mod tests {
 
         body["nolock"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<HealOpts>(body).is_err());
+    }
+
+    #[test]
+    fn heal_opts_rejects_unknown_json_fields() {
+        let err = serde_json::from_str::<HealOpts>(
+            r#"{
+                "recursive": true,
+                "unknownField": true
+            }"#,
+        )
+        .expect_err("unknown JSON fields in HealOpts must fail to decode");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "unexpected error for unknown HealOpts field: {err}"
+        );
+
+        let envelope_like = serde_json::from_str::<HealOpts>(
+            r#"{
+                "options": {"recursive": true},
+                "fencedPools": [0]
+            }"#,
+        )
+        .expect_err("envelope payloads must not silently decode as default HealOpts");
+        assert!(
+            envelope_like.to_string().contains("unknown field"),
+            "unexpected error for envelope-like payload: {envelope_like}"
+        );
+
+        let empty: HealOpts = serde_json::from_str("{}").expect("empty object must still decode using defaults");
+        assert!(!empty.recursive);
+        assert!(!empty.dry_run);
+        assert_eq!(empty.scan_mode, HealScanMode::Normal);
     }
 
     #[test]

@@ -393,6 +393,120 @@ fn scanner_recovery_intent_executor_id(result: &rustfs_scanner::ScannerRecoveryI
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CachedDurableUsageCycle {
+    scanner_epoch: Option<u64>,
+    scanner_cycle: Option<u64>,
+    last_update_unix_secs: u64,
+}
+
+fn system_time_unix_secs(ts: Option<std::time::SystemTime>) -> u64 {
+    ts.and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |dur| dur.as_secs())
+}
+
+fn summarize_durable_usage_cycle(
+    authoritative: Option<&rustfs_data_usage::DataUsageInfo>,
+    observed: Option<&rustfs_data_usage::DataUsageInfo>,
+    cycle_completed_unix_secs: Option<u64>,
+) -> Option<CachedDurableUsageCycle> {
+    if authoritative.is_none() && observed.is_none() && cycle_completed_unix_secs.is_none() {
+        return None;
+    }
+    let authoritative_last_update = system_time_unix_secs(authoritative.and_then(|info| info.last_update));
+    let observed_last_update = system_time_unix_secs(observed.and_then(|info| info.last_update));
+    let cycle_last_update = cycle_completed_unix_secs.unwrap_or(0);
+    Some(CachedDurableUsageCycle {
+        scanner_epoch: authoritative.and_then(|info| info.scanner_epoch),
+        scanner_cycle: authoritative.and_then(|info| info.scanner_cycle),
+        last_update_unix_secs: authoritative_last_update.max(observed_last_update).max(cycle_last_update),
+    })
+}
+
+fn durable_usage_position_is_newer(
+    current_epoch: Option<u64>,
+    current_cycle: Option<u64>,
+    durable_epoch: Option<u64>,
+    durable_cycle: u64,
+) -> bool {
+    let Some(current_cycle) = current_cycle else {
+        return true;
+    };
+    match (durable_epoch, current_epoch) {
+        (Some(durable_epoch), Some(current_epoch)) => (durable_epoch, durable_cycle) > (current_epoch, current_cycle),
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => durable_cycle > current_cycle,
+    }
+}
+
+fn merge_durable_usage_cycle_into_metrics(metrics: &mut ScannerMetricsReport, durable: CachedDurableUsageCycle) {
+    if let Some(cycle) = durable.scanner_cycle {
+        metrics.cycles_completed = metrics.cycles_completed.max(cycle.saturating_add(1));
+        if !metrics.leader_lock_held_by_this_process
+            && durable_usage_position_is_newer(
+                metrics.usage_publication.scanner_epoch,
+                metrics.usage_publication.cycle,
+                durable.scanner_epoch,
+                cycle,
+            )
+        {
+            metrics.usage_publication.scanner_epoch = durable.scanner_epoch;
+            metrics.usage_publication.cycle = Some(cycle);
+        }
+    }
+    metrics.last_cycle_end_unix_secs = metrics.last_cycle_end_unix_secs.max(durable.last_update_unix_secs);
+}
+
+async fn load_cluster_durable_usage_cycle(
+    store: &std::sync::Arc<crate::storage::storage_api::ECStore>,
+) -> Option<CachedDurableUsageCycle> {
+    use std::time::{Duration, Instant};
+
+    const FOLLOWER_STATUS_CACHE_TTL: Duration = Duration::from_millis(800);
+    static CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<(Instant, CachedDurableUsageCycle)>>> =
+        std::sync::OnceLock::new();
+
+    let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    {
+        let guard = cache.lock().await;
+        if let Some((loaded_at, summary)) = *guard
+            && loaded_at.elapsed() < FOLLOWER_STATUS_CACHE_TTL
+        {
+            return Some(summary);
+        }
+    }
+
+    let timeout_window = Duration::from_secs(2);
+    let (authoritative, observed, fence) = tokio::join!(
+        tokio::time::timeout(
+            timeout_window,
+            crate::admin::storage_api::data_usage::load_data_usage_from_backend(std::sync::Arc::clone(store)),
+        ),
+        tokio::time::timeout(
+            timeout_window,
+            rustfs_scanner::scanner::read_scanner_observed_data_usage(std::sync::Arc::clone(store)),
+        ),
+        tokio::time::timeout(
+            timeout_window,
+            rustfs_scanner::scanner::read_scanner_status_fence(std::sync::Arc::clone(store)),
+        ),
+    );
+
+    let authoritative = authoritative.ok().and_then(Result::ok);
+    let observed = observed.ok().and_then(Result::ok).flatten();
+    let cycle_completed_unix_secs = fence
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|(_, cycle)| cycle.last_success_at())
+        .and_then(|ts| u64::try_from(ts.as_second()).ok())
+        .filter(|secs| *secs > 0);
+
+    let summary = summarize_durable_usage_cycle(authoritative.as_ref(), observed.as_ref(), cycle_completed_unix_secs)?;
+    *cache.lock().await = Some((Instant::now(), summary));
+    Some(summary)
+}
+
 pub struct ScannerStatusHandler {}
 
 #[async_trait::async_trait]
@@ -400,21 +514,36 @@ impl Operation for ScannerStatusHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let _cred = validate_scanner_status_request(&req).await?;
         let enabled = scanner_enabled_from_env();
-        let metrics = current_scanner_metrics_report().await;
+        let mut metrics = current_scanner_metrics_report().await;
         let runtime_config = rustfs_scanner::scanner_runtime_config_status();
         let cycle_schedule = rustfs_scanner::scanner_cycle_schedule_status();
         let store = app_context_from_envelope(req.envelope())
             .and_then(|context| current_object_store_handle_for_context(Some(context.as_ref())));
+        let has_store = store.is_some();
         let (data_movement_pause, pause_backlog) = match store {
-            Some(store) => (
-                store.scanner_data_movement_pause_status().await,
-                rustfs_scanner::scanner_pause_backlog_status(store).await,
-            ),
+            Some(store) => {
+                if let Some(durable) = load_cluster_durable_usage_cycle(&store).await {
+                    merge_durable_usage_cycle_into_metrics(&mut metrics, durable);
+                }
+                (
+                    store.scanner_data_movement_pause_status().await,
+                    rustfs_scanner::scanner_pause_backlog_status(store).await,
+                )
+            }
             None => (
                 ScannerDataMovementPauseStatus::default(),
                 unavailable_pause_backlog("storage layer not initialized"),
             ),
         };
+        if enabled && has_store && !data_movement_pause.paused {
+            let count_budget_serial =
+                runtime_config.cycle_max_objects.value.is_some() || runtime_config.cycle_max_directories.value.is_some();
+            if !count_budget_serial {
+                let parallel_budget = (runtime_config.max_concurrent_set_scans.value as u64)
+                    .max(runtime_config.max_concurrent_disk_scans.value as u64);
+                metrics.current_set_scan_concurrency_limit = metrics.current_set_scan_concurrency_limit.max(parallel_budget);
+            }
+        }
         let response =
             scanner_status_response(enabled, metrics, runtime_config, cycle_schedule, data_movement_pause, pause_backlog);
         let body = serde_json::to_vec(&response).map_err(|err| {
@@ -1056,5 +1185,161 @@ mod tests {
         assert_eq!(encoded["catch_up_estimate"]["discovered_expiry_items"].as_u64(), Some(9));
         assert_eq!(encoded["catch_up_estimate"]["discovered_transition_items"].as_u64(), Some(17));
         assert_eq!(encoded["catch_up_estimate"]["undiscovered_ilm_items_known"], false);
+    }
+
+    #[test]
+    fn durable_usage_merge_advances_ex_leader_last_cycle_end_monotonically() {
+        use rustfs_scanner_metrics::metrics::ScannerUsagePublicationStatus;
+
+        let mut metrics = ScannerMetricsReport {
+            leader_lock_held_by_this_process: false,
+            cycles_completed: 5,
+            last_cycle_end_unix_secs: 1_000,
+            usage_publication: ScannerUsagePublicationStatus {
+                scanner_epoch: Some(1),
+                cycle: Some(4),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        merge_durable_usage_cycle_into_metrics(
+            &mut metrics,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(2),
+                scanner_cycle: Some(6),
+                last_update_unix_secs: 1_120,
+            },
+        );
+        assert_eq!(metrics.last_cycle_end_unix_secs, 1_120);
+        assert_eq!(metrics.cycles_completed, 7);
+        assert_eq!(metrics.usage_publication.scanner_epoch, Some(2));
+        assert_eq!(metrics.usage_publication.cycle, Some(6));
+
+        merge_durable_usage_cycle_into_metrics(
+            &mut metrics,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(3),
+                last_update_unix_secs: 900,
+            },
+        );
+        assert_eq!(metrics.last_cycle_end_unix_secs, 1_120);
+        assert_eq!(metrics.cycles_completed, 7);
+        assert_eq!(metrics.usage_publication.scanner_epoch, Some(2));
+        assert_eq!(metrics.usage_publication.cycle, Some(6));
+    }
+
+    #[test]
+    fn durable_usage_merge_updates_follower_publication_only_when_strictly_newer() {
+        use rustfs_scanner_metrics::metrics::ScannerUsagePublicationStatus;
+
+        let mut follower = ScannerMetricsReport {
+            leader_lock_held_by_this_process: false,
+            ..Default::default()
+        };
+        merge_durable_usage_cycle_into_metrics(
+            &mut follower,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(2),
+                last_update_unix_secs: 500,
+            },
+        );
+        assert_eq!(follower.usage_publication.scanner_epoch, Some(1));
+        assert_eq!(follower.usage_publication.cycle, Some(2));
+
+        merge_durable_usage_cycle_into_metrics(
+            &mut follower,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(3),
+                last_update_unix_secs: 510,
+            },
+        );
+        assert_eq!(follower.usage_publication.scanner_epoch, Some(1));
+        assert_eq!(follower.usage_publication.cycle, Some(3));
+
+        merge_durable_usage_cycle_into_metrics(
+            &mut follower,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(2),
+                scanner_cycle: Some(0),
+                last_update_unix_secs: 520,
+            },
+        );
+        assert_eq!(follower.usage_publication.scanner_epoch, Some(2));
+        assert_eq!(follower.usage_publication.cycle, Some(0));
+
+        merge_durable_usage_cycle_into_metrics(
+            &mut follower,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(99),
+                last_update_unix_secs: 515,
+            },
+        );
+        assert_eq!(follower.usage_publication.scanner_epoch, Some(2));
+        assert_eq!(follower.usage_publication.cycle, Some(0));
+        assert_eq!(follower.last_cycle_end_unix_secs, 520);
+
+        let mut active_leader = ScannerMetricsReport {
+            leader_lock_held_by_this_process: true,
+            last_cycle_end_unix_secs: 500,
+            usage_publication: ScannerUsagePublicationStatus {
+                scanner_epoch: Some(2),
+                cycle: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        merge_durable_usage_cycle_into_metrics(
+            &mut active_leader,
+            CachedDurableUsageCycle {
+                scanner_epoch: Some(2),
+                scanner_cycle: Some(5),
+                last_update_unix_secs: 600,
+            },
+        );
+        assert_eq!(active_leader.usage_publication.scanner_epoch, Some(2));
+        assert_eq!(active_leader.usage_publication.cycle, Some(1));
+        assert_eq!(active_leader.last_cycle_end_unix_secs, 600);
+    }
+
+    #[test]
+    fn durable_usage_summary_takes_max_timestamp_across_sources_and_keeps_authoritative_publication() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let authoritative = rustfs_data_usage::DataUsageInfo {
+            scanner_epoch: Some(1),
+            scanner_cycle: Some(5),
+            last_update: Some(UNIX_EPOCH + Duration::from_secs(1_000)),
+            ..Default::default()
+        };
+        let observed = rustfs_data_usage::DataUsageInfo {
+            scanner_epoch: Some(2),
+            scanner_cycle: Some(7),
+            last_update: Some(UNIX_EPOCH + Duration::from_secs(1_080)),
+            ..Default::default()
+        };
+
+        let from_observed =
+            summarize_durable_usage_cycle(Some(&authoritative), Some(&observed), Some(1_050)).expect("summary should exist");
+        assert_eq!(from_observed.scanner_epoch, Some(1));
+        assert_eq!(from_observed.scanner_cycle, Some(5));
+        assert_eq!(from_observed.last_update_unix_secs, 1_080);
+
+        let from_cycle_state =
+            summarize_durable_usage_cycle(Some(&authoritative), Some(&observed), Some(1_150)).expect("summary should exist");
+        assert_eq!(from_cycle_state.scanner_epoch, Some(1));
+        assert_eq!(from_cycle_state.scanner_cycle, Some(5));
+        assert_eq!(from_cycle_state.last_update_unix_secs, 1_150);
+
+        let observed_only = summarize_durable_usage_cycle(None, Some(&observed), None).expect("observed-only summary");
+        assert_eq!(observed_only.scanner_epoch, None);
+        assert_eq!(observed_only.scanner_cycle, None);
+        assert_eq!(observed_only.last_update_unix_secs, 1_080);
+
+        assert_eq!(summarize_durable_usage_cycle(None, None, None), None);
     }
 }

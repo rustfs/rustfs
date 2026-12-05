@@ -534,6 +534,7 @@ async fn degraded_put_releases_same_key_while_repair_admission_is_stalled() {
     use rustfs_heal_contracts::heal_channel::{
         BestEffortHealCommand, HealAdmissionResult, HealRequestSource, init_heal_channels_with_best_effort,
     };
+    use storage_api::integration::{NamespaceLocking, WriteCommitGuard, WriteCompletion};
     use tokio::time::timeout;
 
     temp_env::async_with_vars(
@@ -642,8 +643,6 @@ async fn degraded_put_releases_same_key_while_repair_admission_is_stalled() {
                 "the timed-out caller drops its receipt while leaving the command for the manager"
             );
             assert_payload(env, bucket, object, None, b"second PUT").await;
-
-            use storage_api::integration::{WriteCommitGuard, WriteCompletion};
 
             let borrowed_key = "cancelled-borrowed-put";
             let writer = Arc::clone(&set);
