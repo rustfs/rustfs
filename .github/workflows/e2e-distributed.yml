@@ -14,7 +14,6 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
       NO_PROXY: 127.0.0.1,localhost,::1
-      no_proxy: 127.0.0.1,localhost,::1
       HTTP_PROXY: ''
       HTTPS_PROXY: ''
       ALL_PROXY: ''
