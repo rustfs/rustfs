@@ -986,6 +986,16 @@ impl ECStore {
 
     #[tracing::instrument(skip(self))]
     pub async fn rebalance_pool_disk_stats(&self, buckets: &[String]) -> Vec<DiskStat> {
+        let storage = StorageAdminApi::storage_info(self).await;
+        self.rebalance_pool_disk_stats_from_storage(buckets, &storage, false).await
+    }
+
+    async fn rebalance_pool_disk_stats_from_storage(
+        &self,
+        buckets: &[String],
+        storage: &rustfs_madmin::StorageInfo,
+        verify_cached_empty: bool,
+    ) -> Vec<DiskStat> {
         const MAX_SAMPLED_ENTRIES_PER_SET: usize = 50_000;
 
         fn median_u64(values: &mut [u64]) -> Option<u64> {
@@ -996,10 +1006,9 @@ impl ECStore {
             Some(values[values.len() / 2])
         }
 
-        let si = StorageAdminApi::storage_info(self).await;
         let mut disk_stats = vec![DiskStat::default(); self.pools.len()];
 
-        let mut cluster_non_root = si
+        let mut cluster_non_root = storage
             .disks
             .iter()
             .filter(|disk| !disk.root_disk && disk.total_space > 0)
@@ -1017,7 +1026,7 @@ impl ECStore {
             let Ok(pool_idx_i32) = i32::try_from(pool_idx) else {
                 continue;
             };
-            let pool_disks = si
+            let pool_disks = storage
                 .disks
                 .iter()
                 .filter(|disk| disk.pool_index == pool_idx_i32)
@@ -1077,8 +1086,12 @@ impl ECStore {
                             .saturating_mul(width)
                             .div_ceil(data)
                             .saturating_add(meta_overhead);
-                        owned_physical_bytes = owned_physical_bytes.saturating_add(ec_bytes);
-                        continue;
+                        // A complete scan may predate writes. Confirm empty sets
+                        // before deciding that a rebalance has no work to do.
+                        if ec_bytes > 0 || !verify_cached_empty || user_buckets.is_empty() {
+                            owned_physical_bytes = owned_physical_bytes.saturating_add(ec_bytes);
+                            continue;
+                        }
                     }
                 }
 
@@ -1194,8 +1207,9 @@ impl ECStore {
             bucket_count = bucktes.len(),
             "Initializing rebalance metadata"
         );
+        let storage = StorageAdminApi::storage_info(self).await;
         #[cfg_attr(not(test), allow(unused_mut))]
-        let mut disk_stats = self.rebalance_pool_disk_stats(&bucktes).await;
+        let mut disk_stats = self.rebalance_pool_disk_stats_from_storage(&bucktes, &storage, true).await;
 
         #[cfg(test)]
         if let Some(overridden) = take_rebalance_disk_stats_override_for_test(self.id) {
@@ -2143,6 +2157,98 @@ mod tests {
         let meta = meta.as_ref().expect("durable stopped metadata");
         assert!(meta.stopped_at.is_some(), "a successful stop must retain its durable timestamp");
         assert_eq!(meta.pool_stats[0].info.status, RebalStatus::Stopped);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rebalance_planning_checks_empty_usage_snapshots_for_new_objects() {
+        use crate::data_usage::{DATA_USAGE_CACHE_NAME, DATA_USAGE_ROOT};
+        use crate::disk::{BUCKET_META_PREFIX, RUSTFS_META_BUCKET};
+        use crate::object_api::{ObjectOptions, PutObjReader};
+        use crate::storage_api_contracts::bucket::{BucketOperations, MakeBucketOptions};
+        use crate::storage_api_contracts::object::ObjectIO;
+        use rustfs_data_usage::{DataUsageCache, DataUsageEntry};
+
+        let (_dirs, store, _) = crate::services::rebalance::test_two_pool_stores(None).await;
+        let bucket = format!("rebalance-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let buckets = [bucket.clone()];
+        let empty_entry = DataUsageEntry::default();
+        let root_entry = DataUsageEntry {
+            children: [bucket.clone()].into_iter().collect(),
+            ..Default::default()
+        };
+        let encoded = rmp_serde::to_vec_named(&serde_json::json!({
+            "info": {
+                "name": DATA_USAGE_ROOT,
+                "next_cycle": 1,
+                "last_update": std::time::SystemTime::now(),
+                "skip_healing": false,
+                "snapshot_complete": true,
+            },
+            "cache": {
+                (DATA_USAGE_ROOT): root_entry,
+                (bucket.as_str()): empty_entry,
+            },
+        }))
+        .expect("encode complete empty scanner cache");
+        let cache = DataUsageCache::unmarshal(&encoded).expect("decode scanner cache");
+        let initial_usage = cache.dui(DATA_USAGE_ROOT, &buckets);
+        assert!(initial_usage.is_complete_bucket_usage_snapshot());
+        assert_eq!(initial_usage.objects_total_count, 0);
+        for pool in &store.pools {
+            for set in &pool.disk_set {
+                set.put_object(
+                    RUSTFS_META_BUCKET,
+                    &format!("{BUCKET_META_PREFIX}/{DATA_USAGE_CACHE_NAME}"),
+                    &mut PutObjReader::from_vec(encoded.clone()),
+                    &ObjectOptions::default(),
+                )
+                .await
+                .expect("persist empty cache");
+            }
+        }
+
+        let storage = StorageAdminApi::local_storage_info_with_metrics(store.as_ref(), false).await;
+        let stats = store.rebalance_pool_disk_stats_from_storage(&buckets, &storage, true).await;
+        validate_rebalance_disk_stats_coverage(&stats).expect("both empty pools should report capacity");
+        assert!(stats.iter().all(|pool| pool.total_space == pool.available_space));
+
+        let body = vec![0x37; 256 * 1024];
+        store.pools[0]
+            .put_object(
+                &bucket,
+                "written-after-scan",
+                &mut PutObjReader::from_vec(body),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("write object to the original pool after the scan");
+        let stats = store.rebalance_pool_disk_stats_from_storage(&buckets, &storage, true).await;
+        let [source, target] = stats.as_slice() else {
+            panic!("expected exactly two pools");
+        };
+        assert!(source.available_space < source.total_space, "the source must include the post-scan write");
+        assert_eq!(target.available_space, target.total_space, "the target is still empty");
+
+        let pool_meta = store.pool_meta.read().await;
+        let mut rebalance = RebalanceMeta {
+            pool_stats: stats
+                .iter()
+                .map(|pool| RebalanceStats {
+                    init_free_space: pool.available_space,
+                    init_capacity: pool.total_space,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        select_rebalance_sources(&mut rebalance, &pool_meta, OffsetDateTime::now_utc());
+        assert_eq!(rebalance.pool_stats[0].info.status, RebalStatus::Started);
+        assert_eq!(rebalance.pool_stats[1].info.status, RebalStatus::None);
     }
 
     #[tokio::test]
