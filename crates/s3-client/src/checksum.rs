@@ -20,7 +20,7 @@ use crate::{api_put_object::PutObjectOptions, api_s3_datatypes::ObjectPart};
 
 use enumset::EnumSetType;
 
-/// The MinIO-port client's checksum vocabulary: the standard S3 algorithm set
+/// The S3 client's checksum vocabulary: the standard S3 algorithm set
 /// plus the `None`/`FullObject` markers this client's option plumbing needs
 /// (the RustFS extension algorithms do not exist on this client path). All
 /// per-algorithm dispatch — header names, wire names, digest lengths,

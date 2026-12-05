@@ -2536,10 +2536,7 @@ pub struct DiskInfo {
 }
 
 #[derive(Clone, Debug, Default)]
-#[allow(
-    dead_code,
-    reason = "MinIO-parity disk info shape with no constructor in this port (backlog#1823)"
-)]
+#[allow(dead_code, reason = "disk capacity and filesystem information structure (backlog#1823)")]
 pub struct Info {
     pub total: u64,
     pub free: u64,

@@ -1121,6 +1121,60 @@ mod native_abort_closure_tests {
     }
 
     #[tokio::test]
+    async fn complete_replay_after_clean_abort_tolerates_loss_of_a_marker_disk_and_an_empty_root() {
+        let (dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "clean-abort-replay";
+        let object = "object";
+        make_bucket_on_all(&disks, bucket).await;
+        let opts = ObjectOptions::default();
+        let (upload, parts) = stage_upload_with_create_opts(&set, bucket, object, &[0x41; 4096], &opts).await;
+        let path = SetDisks::get_upload_id_dir(bucket, object, &upload);
+        let handles = set.get_disks_internal().await;
+        SetDisks::write_aborted_marker_and_sweep_parts(&handles, &path, 3)
+            .await
+            .expect("commit the abort and sweep all four reachable roots");
+        for dir in &dirs {
+            assert!(!dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
+        }
+
+        let offline = set.disks.write().await[0].take().expect("marker-bearing disk");
+        let error = set.clone().complete_multipart_upload(bucket, object, &upload, parts.clone(), &opts)
+            .await.expect_err("abort stays terminal when a prepared disk goes offline");
+        assert!(crate::error::is_err_invalid_upload_id(&error), "{error:?}");
+
+        set.disks.write().await[0] = Some(offline);
+        tokio::fs::create_dir_all(dirs[2].path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path))
+            .await.expect("leave an empty directory without a source snapshot");
+        let error = set.clone().complete_multipart_upload(bucket, object, &upload, parts, &opts)
+            .await.expect_err("an empty root cannot reopen the aborted upload");
+        assert!(crate::error::is_err_invalid_upload_id(&error), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn complete_replay_after_a_committed_abort_participant_rejoins_before_cleanup() {
+        let (_dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "committed-abort-replay";
+        let object = "object";
+        make_bucket_on_all(&disks, bucket).await;
+        let opts = ObjectOptions::default();
+        let (upload, parts) = stage_upload_with_create_opts(&set, bucket, object, &[0x42; 4096], &opts).await;
+        let path = SetDisks::get_upload_id_dir(bucket, object, &upload);
+        let certificate = prepare_certificate(&disks, &set, &path).await;
+        for index in [0, 3] {
+            let response = operation(&disks[index], &path, MultipartSourceOperation::CommitAbort {
+                expected: certificate.proofs[index].snapshot.clone(), certificate: certificate.clone(),
+            }).await;
+            assert!(matches!(response, MultipartSourceResponse::AbortCommitted(_)));
+        }
+        let offline = set.disks.write().await[3].take().expect("committed disk awaiting cleanup");
+        set.abort_multipart_upload(bucket, object, &upload, &opts).await.expect("close the abort on three disks");
+        set.disks.write().await[3] = Some(offline);
+        let error = set.clone().complete_multipart_upload(bucket, object, &upload, parts, &opts)
+            .await.expect_err("the committed participant cannot reopen the upload");
+        assert!(crate::error::is_err_invalid_upload_id(&error), "{error:?}");
+    }
+
+    #[tokio::test]
     async fn native_abort_succeeds_at_write_quorum_and_fences_rejoined_straggler_across_all_apis() {
         let (dirs, disks, set) = hermetic_set_disks(4).await;
         let bucket = "native-abort-quorum-rejoin";

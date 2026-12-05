@@ -28,12 +28,11 @@ use std::sync::LazyLock;
 /// Default KVS for audit webhook settings.
 ///
 /// `WEBHOOK_BATCH_SIZE`/`WEBHOOK_MAX_RETRY`/`WEBHOOK_RETRY_INTERVAL`/`WEBHOOK_HTTP_TIMEOUT`
-/// exist here but not in [`crate::config::notify::DEFAULT_NOTIFY_WEBHOOK_KVS`]. This mirrors
-/// MinIO upstream: `internal/logger/config.go`'s `DefaultAuditWebhookKVS` carries the same
-/// four keys with the same defaults (`"1"`/`"0"`/`"3s"`/`"5s"`), while
-/// `internal/config/notify/parse.go`'s `DefaultWebhookKVS` (bucket event notifications) does
-/// not — the notify webhook delivery path never supported them. Not a copy/paste gap
-/// (backlog#2054).
+/// are audit webhook settings. Bucket event webhooks use
+/// [`crate::config::notify::DEFAULT_NOTIFY_WEBHOOK_KVS`], which omits these keys.
+/// MinIO makes the same distinction between `DefaultAuditWebhookKVS` in
+/// `internal/logger/config.go` and `DefaultWebhookKVS` in `internal/config/notify/parse.go`.
+/// Its audit defaults are also `"1"`/`"0"`/`"3s"`/`"5s"` (backlog#2054).
 pub static DEFAULT_AUDIT_WEBHOOK_KVS: LazyLock<KVS> = LazyLock::new(|| {
     KVS(vec![
         KV {

@@ -3973,10 +3973,7 @@ fn same_tier_delete_authorization_identity(expected: &Jentry, candidate: &Jentry
     same_tier_delete_journal_identity(expected, &candidate)
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "abort path for a pending tier delete (backlog#1823)")]
 pub async fn abort_tier_delete_journal_entry<S>(api: Arc<S>, je: &Jentry) -> std::io::Result<()>
 where
     S: ObjectOperations<

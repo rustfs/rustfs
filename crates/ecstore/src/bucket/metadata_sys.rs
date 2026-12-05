@@ -1778,7 +1778,7 @@ pub async fn get_bucket_policy_raw(bucket: &str) -> Result<(String, OffsetDateTi
 
 #[allow(
     dead_code,
-    reason = "free-function facade over the live BucketMetadataSys::get_bucket_acl_config; no caller in this port (backlog#1823)"
+    reason = "global wrapper for BucketMetadataSys::get_bucket_acl_config (backlog#1823)"
 )]
 pub async fn get_bucket_acl_config(bucket: &str) -> Result<(String, OffsetDateTime)> {
     let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
@@ -2386,7 +2386,7 @@ pub async fn get_config_from_disk(bucket: &str) -> Result<BucketMetadata> {
 
 #[allow(
     dead_code,
-    reason = "ambient-facade variant of the live created_at_in; no caller in this port (backlog#1823)"
+    reason = "global wrapper for the instance-scoped created_at_in lookup (backlog#1823)"
 )]
 pub async fn created_at(bucket: &str) -> Result<OffsetDateTime> {
     let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
