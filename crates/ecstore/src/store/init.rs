@@ -801,12 +801,14 @@ impl ECStore {
         // payload writes use the runtime storage-class snapshot published later
         // from config before the store is marked ready.
         let default_pool_parities = resolve_startup_pool_defaults(&endpoint_pools)?;
-        let startup_storage_class = Self::validate_storage_class_with_kvs(&endpoint_pools, None)?;
-        if let Some(first_pool) = endpoint_pools.as_ref().first()
-            && let Some(policy) =
-                storageclass::ClusterErasurePolicyLock::from_config(first_pool.drives_per_set, &startup_storage_class)
         {
-            instance_ctx.set_locked_erasure_policy(policy);
+            let startup_storage_class = Self::validate_storage_class_with_kvs(&endpoint_pools, None)?;
+            if let Some(first_pool) = endpoint_pools.as_ref().first()
+                && let Some(policy) =
+                    storageclass::ClusterErasurePolicyLock::from_config(first_pool.drives_per_set, &startup_storage_class)
+            {
+                instance_ctx.set_locked_erasure_policy(policy);
+            }
         }
 
         preflight_startup_rpc_secret(&endpoint_pools)?;

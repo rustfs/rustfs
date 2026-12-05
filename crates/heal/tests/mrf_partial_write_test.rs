@@ -378,7 +378,7 @@ async fn committed_delete_generation_conflict_parks_partial_write_until_recheck(
             ("RUSTFS_STORAGE_CLASS_STANDARD", Some("EC:3")),
             ("RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE", Some("false")),
         ],
-        async {
+        Box::pin(async {
             let root = tempfile::tempdir().expect("fixture root");
             let stop = tokio_util::sync::CancellationToken::new();
             stop.cancel(); // The test owns recovery of the seeded receipts.
@@ -523,7 +523,7 @@ async fn committed_delete_generation_conflict_parks_partial_write_until_recheck(
             );
             assert!(!live.join("xl.meta").exists());
             manager.stop().await.expect("stop scheduler");
-        },
+        }),
     )
     .await;
 }
@@ -540,7 +540,7 @@ async fn committed_delete_adopts_strictly_older_superseded_null_generation_after
             ("RUSTFS_STORAGE_CLASS_STANDARD", Some("EC:3")),
             ("RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE", Some("false")),
         ],
-        async {
+        Box::pin(async {
             let root = tempfile::tempdir().expect("fixture root");
             let stop = tokio_util::sync::CancellationToken::new();
             stop.cancel();
@@ -656,7 +656,7 @@ async fn committed_delete_adopts_strictly_older_superseded_null_generation_after
                 .await
                 .expect("delete_bucket must succeed with zero orphan residue");
             manager.stop().await.expect("stop scheduler");
-        },
+        }),
     )
     .await;
 }
