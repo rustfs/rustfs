@@ -1628,7 +1628,7 @@ type S3Gateway = GatewayEdgeService;
 /// The S3 service mounted under the middleware: the gateway stack with its claimed-route hosts
 /// (`server/stack.rs`).
 type GatewayS3Service = S3StackService<S3Gateway, NativeConsoleEdgeService, NativeWebsiteEdgeService>;
-type S3EdgeService = super::vector::VectorDispatch<GatewayS3Service>;
+type S3EdgeService = TopologyCutoverWriteFenceService<super::vector::VectorDispatch<GatewayS3Service>>;
 
 /// The gateway stack under the middleware, answering in the middleware's body and error types.
 #[derive(Clone)]
@@ -1810,6 +1810,98 @@ where
         }
         Box::pin(self.inner.call(request))
     }
+}
+
+/// Gates S3 data-plane write requests (`PUT`, `POST`, `DELETE`) against the exact per-instance
+/// [`ServerContextSlot`] while a distributed pool topology cutover write fence is active.
+/// Read requests and control-plane/admin/console/STS routes are never fenced.
+#[derive(Clone)]
+struct TopologyCutoverWriteFenceService<S> {
+    inner: S,
+    server_ctx: Arc<ServerContextSlot>,
+}
+
+impl<S> TopologyCutoverWriteFenceService<S> {
+    fn new(inner: S, server_ctx: Arc<ServerContextSlot>) -> Self {
+        Self { inner, server_ctx }
+    }
+}
+
+impl<S, B> Service<HttpRequest<B>> for TopologyCutoverWriteFenceService<S>
+where
+    S: Service<HttpRequest<B>, Response = Response<EdgeBody>, Error = EdgeError> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    B: Send + 'static,
+{
+    type Response = Response<EdgeBody>;
+    type Error = EdgeError;
+    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: HttpRequest<B>) -> Self::Future {
+        let is_s3_write = matches!(*request.method(), http::Method::PUT | http::Method::POST | http::Method::DELETE)
+            && !admin::router::claims_route(request.method(), request.uri(), request.headers())
+            && !admin::router::claims_native_console_route(request.method(), request.uri());
+        if !is_s3_write {
+            return Box::pin(self.inner.call(request));
+        }
+        let server_ctx = Arc::clone(&self.server_ctx);
+        let http1 = request.version() < http::Version::HTTP_2;
+        let request_id = request
+            .extensions()
+            .get::<crate::storage_api::server::http::request_context::RequestContext>()
+            .and_then(rustfs_gateway_adapter::host_request_id)
+            .map(|id| id.request_id().as_str().to_owned());
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        Box::pin(async move {
+            if let Err(message) = crate::pool_reload::wait_or_fence_s3_write_during_cutover(Some(&server_ctx)).await {
+                let request_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+                return Ok(topology_cutover_write_fence_response(&message, &request_id, http1));
+            }
+            inner.call(request).await
+        })
+    }
+}
+
+fn escape_cutover_xml_text(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+/// Renders an S3 `503 ServiceUnavailable` response when data-plane writes are fenced during an
+/// unresolved distributed pool topology cutover.
+fn topology_cutover_write_fence_response(message: &str, request_id: &str, http1: bool) -> Response<EdgeBody> {
+    let message = escape_cutover_xml_text(message);
+    let request_id_xml = escape_cutover_xml_text(request_id);
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>ServiceUnavailable</Code><Message>{message}</Message><RequestId>{request_id_xml}</RequestId></Error>"
+    );
+    let content_length = xml.len();
+    let mut response = Response::new(EdgeBody::from(Bytes::from(xml)));
+    *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
+    let headers = response.headers_mut();
+    headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/xml"));
+    headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(content_length));
+    headers.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("1"));
+    if let Ok(value) = http::HeaderValue::from_str(request_id) {
+        headers.insert(http::header::HeaderName::from_static("x-amz-request-id"), value);
+    }
+    if http1 {
+        headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+    }
+    response
 }
 
 fn trace_on_response<ResBody>(response: &Response<ResBody>, latency: Duration, span: &Span) {
@@ -2378,6 +2470,7 @@ async fn start_http_server_inner(
         std::num::NonZeroUsize::new(3).expect("positive Vector write attempt limit"),
     );
     let s3_service = super::vector::VectorDispatch::new(s3_service, vector_service);
+    let s3_service = TopologyCutoverWriteFenceService::new(s3_service, Arc::clone(&server_ctx));
     #[cfg(feature = "http3")]
     let http3_server = if let Some(server_config) = http3_server_config {
         let h3_s3_service = s3_service.clone();
@@ -11376,5 +11469,137 @@ mod tests {
             resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target).is_err(),
             "revoked staged promotion identity must be rejected again"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn cutover_write_fence_is_isolated_per_server_context_slot_and_skips_control_plane() {
+        use http_body_util::BodyExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt as _;
+
+        let make_inner = |calls: Arc<AtomicUsize>| {
+            tower::service_fn(move |_req: HttpRequest<Empty<Bytes>>| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let mut resp = Response::new(EdgeBody::default());
+                    *resp.status_mut() = StatusCode::OK;
+                    Ok::<_, EdgeError>(resp)
+                }
+            })
+        };
+
+        let slot_a = ServerContextSlot::new();
+        let slot_b = ServerContextSlot::new();
+        let slot_unregistered = ServerContextSlot::new();
+        crate::pool_reload::register_test_runtime_for_cutover_fence(Arc::clone(&slot_a));
+        crate::pool_reload::register_test_runtime_for_cutover_fence(Arc::clone(&slot_b));
+
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let calls_u = Arc::new(AtomicUsize::new(0));
+        let svc_a = TopologyCutoverWriteFenceService::new(make_inner(Arc::clone(&calls_a)), Arc::clone(&slot_a));
+        let svc_b = TopologyCutoverWriteFenceService::new(make_inner(Arc::clone(&calls_b)), Arc::clone(&slot_b));
+        let svc_u = TopologyCutoverWriteFenceService::new(make_inner(Arc::clone(&calls_u)), Arc::clone(&slot_unregistered));
+
+        let make_req = |method: Method, uri: &str| {
+            HttpRequest::builder()
+                .method(method)
+                .uri(uri)
+                .body(Empty::<Bytes>::new())
+                .expect("request")
+        };
+
+        // Fencing slot_a must fence S3 PUT on svc_a with 503 while leaving:
+        // - GET reads on svc_a unfenced (zero-downtime reads)
+        // - Admin control-plane POST on svc_a unfenced
+        // - S3 PUT on svc_b (registered most recently) unfenced
+        // - S3 PUT on svc_u (unregistered slot) unfenced
+        crate::pool_reload::set_cutover_write_fence_for_test(&slot_a, true);
+
+        let resp_a = svc_a
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_a put");
+        assert_eq!(resp_a.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp_a.headers().get(http::header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"));
+        assert_eq!(
+            resp_a.headers().get(http::header::CONNECTION).and_then(|v| v.to_str().ok()),
+            Some("close")
+        );
+        let body_a = resp_a.into_body().collect().await.expect("collect body").to_bytes();
+        let body_a = String::from_utf8_lossy(&body_a);
+        assert!(body_a.contains("ServiceUnavailable"), "expected ServiceUnavailable XML: {body_a}");
+        assert_eq!(calls_a.load(Ordering::SeqCst), 0, "fenced slot_a must not call inner S3 PUT");
+
+        let resp_a_get = svc_a
+            .clone()
+            .oneshot(make_req(Method::GET, "/bucket/key"))
+            .await
+            .expect("svc_a get");
+        assert_eq!(resp_a_get.status(), StatusCode::OK);
+        assert_eq!(calls_a.load(Ordering::SeqCst), 1, "GET must never be fenced");
+
+        let resp_a_admin = svc_a
+            .clone()
+            .oneshot(make_req(Method::POST, "/rustfs/admin/v3/pools/maintenance/exit"))
+            .await
+            .expect("svc_a admin post");
+        assert_eq!(resp_a_admin.status(), StatusCode::OK);
+        assert_eq!(calls_a.load(Ordering::SeqCst), 2, "control-plane admin POST must never be fenced");
+
+        let resp_b = svc_b
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_b put");
+        assert_eq!(resp_b.status(), StatusCode::OK, "unfenced slot_b must not be fenced by slot_a");
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+
+        let resp_u = svc_u
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_u put");
+        assert_eq!(
+            resp_u.status(),
+            StatusCode::OK,
+            "unregistered slot must not fall back to another instance's fence"
+        );
+        assert_eq!(calls_u.load(Ordering::SeqCst), 1);
+
+        // Conversely, fencing slot_b must fence svc_b while leaving unfenced slot_a
+        // and unregistered slot unaffected.
+        crate::pool_reload::set_cutover_write_fence_for_test(&slot_a, false);
+        crate::pool_reload::set_cutover_write_fence_for_test(&slot_b, true);
+
+        let resp_a2 = svc_a
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_a2 put");
+        assert_eq!(resp_a2.status(), StatusCode::OK, "unfenced slot_a must not be fenced by slot_b");
+        assert_eq!(calls_a.load(Ordering::SeqCst), 3);
+
+        let resp_b2 = svc_b
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_b2 put");
+        assert_eq!(resp_b2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1, "fenced slot_b must not invoke inner S3 PUT");
+
+        let resp_u2 = svc_u
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_u2 put");
+        assert_eq!(resp_u2.status(), StatusCode::OK);
+        assert_eq!(calls_u.load(Ordering::SeqCst), 2);
+
+        crate::pool_reload::unregister_runtime(&slot_a);
+        crate::pool_reload::unregister_runtime(&slot_b);
     }
 }

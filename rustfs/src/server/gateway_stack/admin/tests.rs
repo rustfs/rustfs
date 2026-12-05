@@ -124,9 +124,8 @@ impl<O: Operation<Output = WireResponse>> Handler<O> for Capture {
 
 /// The native admin host as production configures it, with a [`Capture`] on every registered operation.
 fn capturing_stack(captured: &Arc<Mutex<Vec<serde_json::Value>>>) -> GatewayStack {
-    let a = assembly();
     let builder = GatewayStack::configured_builder(
-        &a,
+        &assembly(),
         Arc::new(ScriptedIam { ready: true }),
         root().source(),
         decide_with(|_| Decision::Allow),
@@ -134,7 +133,6 @@ fn capturing_stack(captured: &Arc<Mutex<Vec<serde_json::Value>>>) -> GatewayStac
     )
     .unwrap();
     GatewayStack {
-        server_ctx: a.server_ctx,
         keystone_auth: None,
         control_plane: false,
         object_lambda_fallback: None,
@@ -307,9 +305,8 @@ async fn native_admin_verifies_double_encoded_paths_under_table_catalog_prefixes
         } else {
             std::convert::identity
         };
-        let a = assembly();
         let builder = GatewayStack::configured_builder(
-            &a,
+            &assembly(),
             Arc::new(ScriptedIam { ready: true }),
             root().source(),
             decide_with(|_| Decision::Allow),
@@ -317,7 +314,6 @@ async fn native_admin_verifies_double_encoded_paths_under_table_catalog_prefixes
         )
         .unwrap();
         GatewayStack {
-            server_ctx: a.server_ctx,
             keystone_auth: None,
             control_plane: false,
             object_lambda_fallback: None,

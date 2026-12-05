@@ -139,7 +139,6 @@ pub(super) fn probe_stack_for(probe: &Arc<Probe>, assembly: GatewayAssembly) -> 
         .expect("probe registration");
     GatewayStack {
         service,
-        server_ctx: assembly.server_ctx,
         keystone_auth: None,
         control_plane: false,
         object_lambda_fallback: None,

@@ -418,7 +418,6 @@ pub(super) fn assemble(
     let object_lambda_fallback = assemble_object_lambda_fallback(&assembly, iam, root, router, host)?;
     Ok(GatewayStack {
         service,
-        server_ctx: assembly.server_ctx,
         keystone_auth: assembly.keystone_auth,
         control_plane: true,
         object_lambda_fallback: Some(object_lambda_fallback),
