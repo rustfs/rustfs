@@ -505,10 +505,15 @@ SCANNER_HEAL_RELEASE_PRESSURE_METRICS = (
     "heal_lock_wait_p99_ms",
     "attempt_cost_samples",
 )
+SCHEDULED_VALIDATION_WORKFLOWS = json.loads((ROOT / ".github/scheduled-validations.json").read_text())["workflows"]
 SCHEDULED_ALERT_WORKFLOWS = tuple(
-    item["workflow"]
-    for item in json.loads((ROOT / ".github/scheduled-validations.json").read_text())["workflows"]
+    item["workflow"] for item in SCHEDULED_VALIDATION_WORKFLOWS
     if item.get("alert_contract") == "scheduled-validation"
+)
+SCHEDULED_WATCHDOG_REUSABLE_WORKFLOWS = tuple(
+    item["workflow"] for item in SCHEDULED_VALIDATION_WORKFLOWS
+    if item.get("failure_owner") == "watchdog" and item["monitor"] == "workflow"
+    and {"workflow_call", "schedule"} <= set(item["events"])
 )
 # Each migrated scheduled-alert workflow requires the new pin; this is not a list of pins that
 # every workflow may choose between during the staged checkout update.
@@ -520,7 +525,6 @@ SCHEDULED_ALERT_CHECKOUT_OVERRIDES = {
     ".github/workflows/e2e-s3tests.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
     ".github/workflows/mint.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
     ".github/workflows/minio-interop.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
-    ".github/workflows/build.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
     ".github/workflows/ci.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
     ".github/workflows/fuzz.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
     ".github/workflows/nightly-gnu.yml": "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a",
@@ -1398,7 +1402,7 @@ def schedule_utc_slots(hour: int, minute: int, timezone_name: str | None) -> set
 def check_scheduled_alerts(root: Path) -> list[str]:
     errors: list[str] = []
     schedule_slots: dict[tuple[int, int], list[str]] = {}
-    for relative in SCHEDULED_ALERT_WORKFLOWS:
+    for relative in SCHEDULED_ALERT_WORKFLOWS + SCHEDULED_WATCHDOG_REUSABLE_WORKFLOWS:
         path = root / relative
         try:
             lines = path.read_text().splitlines()
@@ -1442,6 +1446,10 @@ def check_scheduled_alerts(root: Path) -> list[str]:
                     schedule_slots.setdefault(slot, []).append(relative)
 
         job_lines = yaml_block(lines, "alert-on-failure", 2)
+        if relative in SCHEDULED_WATCHDOG_REUSABLE_WORKFLOWS:
+            if job_lines is not None or workflow_step_block(lines, "./.github/actions/schedule-failure-issue"):
+                errors.append(f"{relative}: watchdog-owned workflow must delegate its failure alert")
+            continue
         if job_lines is None:
             errors.append(f"{relative}: missing alert-on-failure job")
             continue
@@ -6642,7 +6650,6 @@ class SelfTests(unittest.TestCase):
             ".github/workflows/e2e-s3tests.yml",
             ".github/workflows/mint.yml",
             ".github/workflows/minio-interop.yml",
-            ".github/workflows/build.yml",
             ".github/workflows/ci.yml",
             ".github/workflows/fuzz.yml",
             ".github/workflows/nightly-gnu.yml",
@@ -6674,6 +6681,12 @@ class SelfTests(unittest.TestCase):
                     f'name: "{path.stem}"\n'
                     f'on:\n  schedule:\n    - cron: "{index} {index} * * *"\n'
                     f'jobs:\n{workflow_alert}'
+                )
+            for index, relative in enumerate(SCHEDULED_WATCHDOG_REUSABLE_WORKFLOWS, start=len(names) + 1):
+                (root / relative).write_text(
+                    'on:\n  workflow_call:\n  schedule:\n'
+                    f'    - cron: "{index} {index} * * *"\n'
+                    'jobs:\n  build:\n    runs-on: ubuntu-latest\n'
                 )
             watchdog_checkout = new_checkout
             freshness_checkout = new_checkout
@@ -6721,6 +6734,18 @@ class SelfTests(unittest.TestCase):
             checker.parent.mkdir()
             checker.write_text("")
             self.assertEqual(check_scheduled_alerts(root), [])
+
+            build = root / ".github/workflows/build.yml"
+            original = build.read_text()
+            build.write_text(original + alert.replace("alert-on-failure:", "duplicate-alert:"))
+            self.assertEqual(check_scheduled_alerts(root), [
+                ".github/workflows/build.yml: watchdog-owned workflow must delegate its failure alert",
+            ])
+            build.write_text(re.sub(r'- cron: "\d+ \d+', '- cron: "0 0', original, count=1))
+            self.assertEqual(check_scheduled_alerts(root), [
+                ".github/workflows/build.yml: scheduled validation must avoid minute zero",
+            ])
+            build.write_text(original)
 
             reusable = root / ".github/workflows/fuzz.yml"
             original = reusable.read_text()

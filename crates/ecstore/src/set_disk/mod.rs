@@ -13523,7 +13523,7 @@ mod tests {
         targets[2] = None;
         targets[3] = None;
         let err = set
-            .update_object_meta(bucket, object, update, &targets)
+            .update_object_meta(bucket, object, &update, &targets)
             .await
             .expect_err("two of four disks cannot reach write quorum");
 

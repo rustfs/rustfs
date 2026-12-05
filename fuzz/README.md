@@ -33,6 +33,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 
 ## Targets
 
+- `admission_permit`
+  - Exercises admission accounting when requests and native disk jobs release their permit references in different orders.
 - `bucket_validation`
   - Exercises RustFS bucket-name and bucket/object argument validation.
 - `archive_extract`

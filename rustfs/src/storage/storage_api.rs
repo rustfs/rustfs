@@ -614,12 +614,11 @@ pub(crate) mod ecstore_disk {
         ReadMultipleReq, ReadMultipleResp, ReadOptions, RemoteBackgroundIo, RenameDataResp, SnapshotLeaseToken,
         UpdateMetadataOpts, VolumeInfo, WalkDirOptions, get_object_disk_read_timeout, is_quota_mutation_fence_path,
         require_source_condition, validate_batch_read_version_item_count, validate_format_control_path,
-        with_remote_background_io,
+        with_background_resource_unit, with_remote_background_io,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::disk::{
         CurrentDeleteGeneration, DiskOption, capture_source_condition, new_disk, strip_native_controls,
-        with_background_resource_unit,
     };
     pub(crate) use rustfs_ecstore::api::disk::{
         MULTIPART_INDEX_RPC_MAX_BYTES, MULTIPART_INDEX_RPC_MAX_REQUEST_BYTES, MultipartIndexPage, MultipartIndexRpcReply,

@@ -42,6 +42,7 @@ MAX_BUDGET_SECONDS = 3600
 
 # Canonical registered fuzz targets (must match fuzz/Cargo.toml [[bin]] names).
 ALL_TARGETS = (
+    "admission_permit",
     "archive_extract",
     "bucket_validation",
     "fuzz_bitrot_framing",
@@ -73,6 +74,7 @@ FULL_TRIGGER_PATTERNS = (
 # Per-crate / per-surface path triggers. Every direct `../crates/*` dependency
 # of `fuzz/Cargo.toml` must remain represented here.
 TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
+    "admission_permit": ("crates/concurrency/**",),
     "archive_extract": ("crates/utils/**",),
     "bucket_validation": ("crates/ecstore/**", "crates/utils/**", "rustfs/src/vector/**"),
     "fuzz_bitrot_framing": ("crates/ecstore/**", "crates/utils/**"),

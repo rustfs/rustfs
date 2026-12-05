@@ -36,9 +36,18 @@ use super::interfaces::{
 use crate::app::object_data_cache::ObjectDataCacheAdapter;
 use crate::app::object_traffic_health::ObjectTrafficHealth;
 use arc_swap::ArcSwapOption;
+use rustfs_concurrency::adaptive::AdaptiveAdmission;
 use rustfs_iam::{federation::FederatedIdentityService, oidc::OidcConfigQuery, store::object::ObjectStore, sys::IamSys};
 use rustfs_kms::KmsServiceManager;
+use std::num::NonZeroU16;
 use std::sync::Arc;
+
+fn object_retention_admission_from_env() -> Option<Arc<AdaptiveAdmission>> {
+    let default = rustfs_config::DEFAULT_OBJECT_RETENTION_MAX_IN_FLIGHT;
+    let configured = rustfs_utils::get_env_usize(rustfs_config::ENV_OBJECT_RETENTION_MAX_IN_FLIGHT, usize::from(default));
+    NonZeroU16::new(u16::try_from(configured).unwrap_or(default))
+        .map(|limit| AdaptiveAdmission::new(limit, u32::from(limit.get())))
+}
 
 /// Application-layer context with explicit dependencies.
 #[derive(Clone)]
@@ -76,6 +85,7 @@ pub struct AppContext {
     buffer_config: Arc<dyn BufferConfigInterface>,
     object_data_cache: Arc<ObjectDataCacheAdapter>,
     object_traffic_health: Arc<ObjectTrafficHealth>,
+    object_retention_admission: Option<Arc<AdaptiveAdmission>>,
     table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache,
     vector_numeric_proof_cache: Arc<crate::vector::lance::LanceNumericProofCache>,
 }
@@ -128,6 +138,7 @@ impl AppContext {
             buffer_config: default_buffer_config_interface(),
             object_data_cache,
             object_traffic_health: Arc::new(ObjectTrafficHealth::from_env()),
+            object_retention_admission: object_retention_admission_from_env(),
             table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache::default(),
             vector_numeric_proof_cache: Arc::default(),
         }
@@ -161,6 +172,10 @@ impl AppContext {
 
     pub(crate) fn object_traffic_health(&self) -> Arc<ObjectTrafficHealth> {
         Arc::clone(&self.object_traffic_health)
+    }
+
+    pub(crate) fn object_retention_admission(&self) -> Option<&Arc<AdaptiveAdmission>> {
+        self.object_retention_admission.as_ref()
     }
 
     pub(crate) fn vector_numeric_proof_cache(&self) -> Arc<crate::vector::lance::LanceNumericProofCache> {
@@ -379,6 +394,7 @@ impl AppContext {
             buffer_config: interfaces.buffer_config,
             object_data_cache: ObjectDataCacheAdapter::disabled_arc(),
             object_traffic_health: Arc::new(ObjectTrafficHealth::from_env()),
+            object_retention_admission: object_retention_admission_from_env(),
             table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache::default(),
             vector_numeric_proof_cache: Arc::default(),
         }
@@ -386,6 +402,11 @@ impl AppContext {
 
     pub(crate) fn with_test_object_traffic_health(mut self, object_traffic_health: Arc<ObjectTrafficHealth>) -> Self {
         self.object_traffic_health = object_traffic_health;
+        self
+    }
+
+    pub(crate) fn with_test_object_retention_admission(mut self, admission: Arc<AdaptiveAdmission>) -> Self {
+        self.object_retention_admission = Some(admission);
         self
     }
 
