@@ -192,6 +192,10 @@ pub const ENV_BUCKET_CONFIG_PARSE_MODE: &str = "RUSTFS_BUCKET_CONFIG_PARSE_MODE"
 /// Default bucket config parse mode.
 pub const DEFAULT_BUCKET_CONFIG_PARSE_MODE: &str = "permissive";
 
+/// Maximum concurrent S3 retention updates per server. Zero disables the limit.
+pub const ENV_OBJECT_RETENTION_MAX_IN_FLIGHT: &str = "RUSTFS_OBJECT_RETENTION_MAX_IN_FLIGHT";
+pub const DEFAULT_OBJECT_RETENTION_MAX_IN_FLIGHT: u16 = 0;
+
 /// Request writing the complete remote-tier version state into object metadata.
 ///
 /// This remains ineffective until
