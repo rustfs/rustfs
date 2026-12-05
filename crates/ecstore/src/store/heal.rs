@@ -414,7 +414,22 @@ impl ECStore {
         }
         let expected = match expected {
             Some(expected) => expected,
-            None => self.bucket_incarnation_id_from_disk(bucket).await?,
+            None => match self.bucket_incarnation_id_from_disk(bucket).await {
+                Ok(expected) => expected,
+                Err(err) => {
+                    if matches!(
+                        self.get_bucket_info_from_sets(
+                            bucket,
+                            &crate::storage_api_contracts::bucket::BucketOptions::default(),
+                        )
+                        .await,
+                        Err(ref info_err) if crate::error::is_err_strict_volume_not_found(info_err)
+                    ) {
+                        return Err(StorageError::BucketNotFound(bucket.to_owned()));
+                    }
+                    return Err(err);
+                }
+            },
         };
         let object = object.map(encode_dir_object);
         let prefix = prefix.map(str::to_owned);
