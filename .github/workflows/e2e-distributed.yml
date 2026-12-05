@@ -1,30 +1,31 @@
-# One-off legacy multipart fixture verification on the verification branch only.
+# One-off Heal fixture verification on the verification branch only.
 name: e2e-distributed
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  multipart-fixtures:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3420-multipart-fixtures'
-    name: Legacy multipart fixtures
+  heal-fixture:
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3436-heal-fixture-stack'
+    name: Heal version enumeration fixture
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     env:
       NO_PROXY: 127.0.0.1,localhost
       HTTP_PROXY: ''
       HTTPS_PROXY: ''
+      CARGO_BUILD_JOBS: '2'
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
     steps:
       - name: Checkout exact fixture fix
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: 0d1a0c1860fccec42f27fe486f4702a4e1e89683
+          ref: df8c53c10841f8fbadbd0ca301b0edeeab7cf9be
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 0d1a0c1860fccec42f27fe486f4702a4e1e89683
+          test "$(git rev-parse HEAD)" = df8c53c10841f8fbadbd0ca301b0edeeab7cf9be
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -32,23 +33,17 @@ jobs:
           cache-shared-key: ci-e2e-distributed-hosted
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
-      - name: Build exact-source test binary
-        run: python3 scripts/e2e_binary.py build --bins --features e2e-test-hooks
-      - name: Run three multipart fixture cases
-        env:
-          RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/rustfs-multipart-fixtures
+      - name: Run the two fixture cases
         run: |
           set -euo pipefail
-          python3 scripts/e2e_binary.py run --features e2e-test-hooks -- \
-            cargo nextest run --locked --profile e2e-full -p e2e_test \
-            -E 'test(=rpc_fault_proxy::tests::native_abort_scope_matches_only_delete_aborted_at_the_exact_upload_root) | test(=rpc_fault_proxy::tests::native_abort_scope_rejects_unknown_protocol_and_malformed_operation_packets) | test(=rpc_fault_proxy::tests::native_abort_scoped_pause_preserves_opaque_payload_and_grpc_trailers)' \
+          cargo nextest run --locked --profile ci -p rustfs-heal \
+            --test heal_b5_versioned_regression_test \
+            -E 'test(=serial_tests::test_enumeration_includes_all_versions_and_delete_marker_real_fixture) | test(=serial_tests::test_heal_old_nonlatest_version_after_disk_wipe)' \
             --no-tests fail --retries 0 --success-output final
       - name: Upload test evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: multipart-fixtures-evidence
-          path: |
-            target/nextest/e2e-full/junit.xml
-            ${{ runner.temp }}/rustfs-multipart-fixtures/
+          name: heal-fixture-stack-evidence
+          path: target/nextest/ci/junit.xml
           if-no-files-found: warn
