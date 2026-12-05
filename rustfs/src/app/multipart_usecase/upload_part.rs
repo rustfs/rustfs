@@ -512,7 +512,20 @@ impl DefaultMultipartUsecase {
                 .await;
             rustfs_io_metrics::record_put_object_stage_duration_from("multipart_store_write", store_write_started);
             drop(_upload_part_admission);
-            let info = result.map_err(ApiError::from)?;
+            let info = result.map_err(|error| {
+                let checksum_mismatch =
+                    crate::error::error_chain_find(&error, |cause| cause.is::<rustfs_rio::ChecksumMismatch>().then_some(()))
+                        .is_some();
+                let mut api_error = ApiError::from(error);
+                if let Some(checksum) = opts.want_checksum.as_ref()
+                    && checksum_mismatch
+                    && api_error.code == S3ErrorCode::BadDigest
+                {
+                    api_error.message =
+                        format!("The {} you specified did not match the calculated checksum.", checksum.checksum_type);
+                }
+                api_error
+            })?;
             completed_part_bytes = u64::try_from(actual_size.max(0)).unwrap_or(info.size as u64);
 
             let mut checksum_crc32 = input.checksum_crc32;

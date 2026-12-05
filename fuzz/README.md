@@ -56,7 +56,7 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 - `fuzz_kms_envelope`
   - Exercises KMS `DataKeyEnvelope` AAD and bindings, SSE metadata case conflicts, and `rio` `EncryptReader`/`DecryptReader` v1/v2/multipart `0x03` AEAD round-trip and tamper detection.
 - `fuzz_s3_sigv4_and_xml`
-  - Exercises SigV4 sign/presign and key-domain separation, S3 XML DOCTYPE/XXE/depth bounds, and lifecycle negative retention.
+  - Exercises SigV4 sign/presign and key-domain separation, S3 XML DOCTYPE/XXE/depth bounds, lifecycle negative retention, and SHA256/CRC32 UploadPart reader acceptance and rejection.
 - `fuzz_s3_select_sql`
   - Exercises `DefaultParser` versus `ExtParser`, the 256 KiB / 1024-column DoS guards, CSV normalization, and DataFusion execution.
 
