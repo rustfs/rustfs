@@ -1,4 +1,4 @@
-# One-off Heal B920 baseline verification on the verification branch only.
+# One-off Heal B920 test stack verification on the verification branch only.
 name: e2e-distributed
 on:
   workflow_dispatch:
@@ -6,8 +6,8 @@ permissions:
   contents: read
 jobs:
   heal-fixture:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3438-heal-b920-baseline'
-    name: Heal B920 main baseline
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3438-heal-b920-fix'
+    name: Heal B920 stack fix
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -17,15 +17,15 @@ jobs:
       CARGO_BUILD_JOBS: '2'
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
     steps:
-      - name: Checkout exact main source
+      - name: Checkout exact fixture fix
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: 001c2e81628c53dd358ad2cffe7bd4969baedb2d
+          ref: 49cd2380ca17e1e2412cdc2b827f344081a7207f
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 001c2e81628c53dd358ad2cffe7bd4969baedb2d
+          test "$(git rev-parse HEAD)" = 49cd2380ca17e1e2412cdc2b827f344081a7207f
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -44,6 +44,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: heal-b920-baseline-evidence
+          name: heal-b920-stack-evidence
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
