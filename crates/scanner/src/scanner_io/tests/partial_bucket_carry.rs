@@ -195,6 +195,7 @@ async fn partial_bucket_with_a_certified_value_completes_the_cycle_as_pending() 
     // is mixed coverage and returns Partial without exhausting any budget.
     // The set stands in with the last certified value and the cycle
     // completes with the bucket pending instead of being incomplete.
+    record_dirty_usage_bucket("hot-bucket");
     let (result, fourth) = run_cycle(&store, 4, complete_cycle(true, Some(&third))).await;
     let fourth = fourth.expect("a complete cycle publishes");
     assert_eq!(
@@ -289,6 +290,7 @@ async fn partial_bucket_without_a_certified_value_keeps_the_cycle_incomplete() {
     // Cycle 2: the checkpoint resumes under another plan and returns
     // Partial. The bucket has no certified value, so the cycle stays
     // incomplete and publishes no authoritative snapshot.
+    record_dirty_usage_bucket("fresh-bucket");
     let (result, second) = run_cycle(&store, 2, complete_cycle(false, None)).await;
     assert_eq!(
         result.status,

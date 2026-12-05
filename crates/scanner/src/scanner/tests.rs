@@ -11099,7 +11099,6 @@ fn scanner_activity_coverage_digest_survives_restart_and_maintenance_but_fences_
     let local_generations: Vec<Mutation> = vec![
         ("namespace_generation", Box::new(|activity| activity.namespace_generation += 1)),
         ("dirty_usage_generation", Box::new(|activity| activity.dirty_usage_generation += 1)),
-        ("dirty_usage_pending", Box::new(|activity| activity.dirty_usage_pending = true)),
     ];
     for (field, mutate) in &local_generations {
         let mut changed = baseline.clone();
@@ -11120,6 +11119,19 @@ fn scanner_activity_coverage_digest_survives_restart_and_maintenance_but_fences_
             "remote {field} must change the coverage identity"
         );
     }
+    let mut pending = baseline.clone();
+    pending.get_mut("node-2").expect("peer activity").dirty_usage_pending = true;
+    assert_eq!(
+        scanner_activity_coverage_digest(&baseline, LOCAL_SCANNER_ACTIVITY_NODE),
+        scanner_activity_coverage_digest(&pending, LOCAL_SCANNER_ACTIVITY_NODE),
+        "changing pending work does not replace the coverage plan"
+    );
+    assert_eq!(
+        scanner_peer_dirty_usage_moved(&baseline, &pending).map(|veto| veto.field),
+        Some("dirty_usage_pending"),
+        "a pending-state change is still visible to the cycle guard"
+    );
+
     let heap: Vec<Mutation> = vec![
         ("protocol_version", Box::new(|activity| activity.protocol_version += 1)),
         ("topology_digest", Box::new(|activity| activity.topology_digest = [4; 32])),

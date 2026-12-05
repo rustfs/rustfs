@@ -1315,10 +1315,10 @@ mod tests {
             generation,
             round: Uuid::new_v4(),
         };
+        // The legacy native deletion packet requires a proof for each disk.
         let proofs = disk_ids
             .iter()
             .enumerate()
-            .take(round.lineage.geometry.write_quorum())
             .map(|(slot, disk_id)| {
                 let mut snapshot = expected.clone();
                 snapshot.disk_id = *disk_id;
