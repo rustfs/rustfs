@@ -1,4 +1,4 @@
-# One-off Heal fixture verification on the verification branch only.
+# One-off Heal B920 baseline verification on the verification branch only.
 name: e2e-distributed
 on:
   workflow_dispatch:
@@ -6,8 +6,8 @@ permissions:
   contents: read
 jobs:
   heal-fixture:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3436-heal-fixture-stack'
-    name: Heal version enumeration fixture
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3438-heal-b920-baseline'
+    name: Heal B920 main baseline
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -17,15 +17,15 @@ jobs:
       CARGO_BUILD_JOBS: '2'
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
     steps:
-      - name: Checkout exact fixture fix
+      - name: Checkout exact main source
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: df8c53c10841f8fbadbd0ca301b0edeeab7cf9be
+          ref: 001c2e81628c53dd358ad2cffe7bd4969baedb2d
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = df8c53c10841f8fbadbd0ca301b0edeeab7cf9be
+          test "$(git rev-parse HEAD)" = 001c2e81628c53dd358ad2cffe7bd4969baedb2d
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -33,17 +33,17 @@ jobs:
           cache-shared-key: ci-e2e-distributed-hosted
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
-      - name: Run the two fixture cases
+      - name: Run the B920 fixture
         run: |
           set -euo pipefail
           cargo nextest run --locked --profile ci -p rustfs-heal \
-            --test heal_b5_versioned_regression_test \
-            -E 'test(=serial_tests::test_enumeration_includes_all_versions_and_delete_marker_real_fixture) | test(=serial_tests::test_heal_old_nonlatest_version_after_disk_wipe)' \
+            --test heal_b920_subquorum_union_test \
+            -E 'test(=serial_tests::union_meta_lost_data_present_is_repaired_not_destroyed)' \
             --no-tests fail --retries 0 --success-output final
       - name: Upload test evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: heal-fixture-stack-evidence
+          name: heal-b920-baseline-evidence
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
