@@ -176,6 +176,16 @@ NO_PROXY='*' no_proxy='*' cargo nextest run -p rustfs --lib --no-tests fail \
 
 [^latched]: Both switches are startup-latched `OnceLock` booleans in `rustfs/src/app/object/get.rs` (`ENV_RUSTFS_GET_SEEK_BUFFER_ENABLE` / `is_get_seek_buffer_enabled`, `ENV_RUSTFS_GET_OUTPUT_HANDOFF_ATTRIBUTION_ENABLE` / `is_get_output_handoff_attribution_enabled`), read once via `get_env_bool(.., false)`; changing a value requires a process restart. They exist to support A/B runs, are referenced only by the harness scripts named above, and are kept deliberately — do not remove either switch or the seek-buffer path as dead code. Leave both unset in production. The codec-streaming switches above are startup-latched as well.
 
+#### Runtime workers for small-object GETs
+
+RustFS sizes its default Tokio worker pool from the effective CPU count, capped at 16. On a four-node cluster with four effective CPUs per node, try `RUSTFS_RUNTIME_WORKER_THREADS=3` as a deployment override for a workload dominated by 32 KiB GETs. The [four-node worker-count experiment](https://github.com/rustfs/backlog/issues/3418#issuecomment-7439441894) used a diagnostic build at 1,500 GET/s across the cluster, balanced across all four ingress nodes, with 64 clients reading 64 fixed objects and ReadVersion coalescing disabled.
+
+1. Keep the binary, topology, workload, coalescing mode, and all other settings fixed. Restart each test instance to apply its worker setting. Check `rustfs_runtime_worker_threads` on every node before and after each run.
+2. Run four independent deployments with four workers per node. For the reference workload, warm each deployment with 180,224 GETs, then measure 196,608 GETs with the same clients and reused connections. Require achieved rates within 1% of the target and of each other, and p50 and p99 within 10% of the first run. Once that baseline passes, repeat with four, three, three, and four workers per node. Check the two four-worker anchors against the same latency drift limit.
+3. Compare achieved throughput, GET p50 and p99, process CPU time, and peak RSS. Use the same CPU accounting window in every run and record whether it includes warm-up. Verify response bytes and keep the results with the experiment issue.
+
+Before rolling out the override, repeat the comparison with the production build, including PUTs, mixed GET/PUT traffic, and peak load. To roll back, restore the previous worker setting or remove the override to use automatic sizing, then restart and verify the worker gauge.
+
 ## 6. A/B matrix
 
 Run each row as an independent cell. Baseline is the shipped default; candidate is one knob moved. Everything else (topology, sizes, concurrency, rounds, durability) stays fixed.
