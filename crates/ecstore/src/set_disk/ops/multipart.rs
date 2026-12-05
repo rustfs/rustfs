@@ -4287,11 +4287,21 @@ impl SetDisks {
             let (candidates, unreadable) = self
                 .read_completed_multipart_candidates(&disks, bucket, object, upload_id, version)
                 .await?;
-            uncertain |= unreadable.0 > 0
-                || candidates.iter().flatten().any(|fi| {
-                    rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID)
-                        == Some(upload_id)
-                });
+            let matching_target = candidates.iter().flatten().any(|fi| {
+                rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID)
+                    == Some(upload_id)
+            });
+            if matching_target {
+                uncertain = true;
+            } else if unreadable.0 > 0 && !uncertain {
+                // The S3 binding lookup runs before completion. Use the same abort
+                // evidence here so a covered offline slot does not stop a terminal retry.
+                uncertain = !box_set_disk_multipart_future(|| {
+                    self.has_terminal_multipart_abort(&disks, (bucket, object, upload_id), &unreadable, false)
+                })
+                .await
+                .unwrap_or(false);
+            }
             for (fi, count) in self.completed_multipart_physical_groups(candidates, None, opts) {
                 if rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_utils::http::SUFFIX_MULTIPART_UPLOAD_ID)
                     != Some(upload_id)
@@ -4387,6 +4397,31 @@ impl SetDisks {
         Ok((candidates, unreadable_copies))
     }
 
+    async fn has_terminal_multipart_abort(
+        &self,
+        disks: &[Option<DiskStore>],
+        upload: (&str, &str, &str),
+        unreadable: &(usize, Vec<usize>),
+        matching_minority: bool,
+    ) -> Result<bool> {
+        let (bucket, object, upload_id) = upload;
+        let (unreadable_total, offline_slots) = unreadable;
+        let quorum = min_multipart_write_quorum(disks.len());
+        // An unreachable disk that acknowledged the abort is covered by the surviving
+        // marker. A corrupt or unaccounted-for target still needs a retry.
+        if *unreadable_total > 0 && (*unreadable_total != offline_slots.len() || *unreadable_total >= quorum || matching_minority)
+        {
+            return Ok(false);
+        }
+        let path = Self::validated_multipart_upload_path(bucket, object, upload_id, false)?;
+        if !Self::has_multipart_aborted_marker_covering(disks, &path, quorum, offline_slots).await {
+            return Ok(false);
+        }
+        let authority = self.multipart_proof_verification_context();
+        verify_aborted_replay_sources(disks, (bucket, object, &path), &authority, *unreadable_total == 0).await?;
+        Ok(true)
+    }
+
     /// Prove an earlier completion before acknowledging or reclaiming an
     /// upload. Retained or absent staging never turns a read-quorum minority
     /// into proof that the completion reached its required write quorum.
@@ -4441,22 +4476,13 @@ impl SetDisks {
                     .map(Some);
             }
         }
-        if source.is_none() {
-            let path = Self::validated_multipart_upload_path(bucket, object, upload_id, false)?;
-            let quorum = min_multipart_write_quorum(disks.len());
-            let (unreadable_total, ref offline_slots) = unreadable_copies;
-            // A missing or unreachable peer that acknowledged the abort is different
-            // from a disk that missed it. Only the former can be covered by surviving evidence.
-            let covered_target = unreadable_total == 0
-                || (unreadable_total == offline_slots.len() && unreadable_total < quorum && !matching_minority);
-            if covered_target && Self::has_multipart_aborted_marker_covering(&disks, &path, quorum, offline_slots).await {
-                let authority = self.multipart_proof_verification_context();
-                box_set_disk_multipart_future(|| {
-                    verify_aborted_replay_sources(&disks, (bucket, object, &path), &authority, unreadable_total == 0)
-                })
-                .await?;
-                return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
-            }
+        if source.is_none()
+            && box_set_disk_multipart_future(|| {
+                self.has_terminal_multipart_abort(&disks, (bucket, object, upload_id), &unreadable_copies, matching_minority)
+            })
+            .await?
+        {
+            return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
         }
         if source.is_none() && unreadable_copies.0 > 0 {
             return Err(DiskError::ErasureWriteQuorum.into());

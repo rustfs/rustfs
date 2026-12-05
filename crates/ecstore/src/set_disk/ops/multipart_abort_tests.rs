@@ -2594,6 +2594,11 @@ mod native_abort_closure_tests {
                     dirs[3].path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists(),
                     "the offline uncommitted participant keeps its Aborting root until it rejoins"
                 );
+                let unseen = set
+                    .lookup_recorded_multipart_completion(&bucket, object, &upload, &opts)
+                    .await
+                    .expect_err("S3 preflight cannot rule out a target on a disk outside the abort cohort");
+                assert!(matches!(unseen, StorageError::ErasureWriteQuorum | StorageError::InsufficientWriteQuorum(..)), "{unseen:?}");
             } else {
                 let err = aborted.expect_err("fewer than write_quorum v2-capable participants must keep the all-N v1 barrier");
                 assert!(
@@ -2624,6 +2629,12 @@ mod native_abort_closure_tests {
                 assert!(dirs[3].path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
 
                 let offline0 = set.disks.write().await[0].take().expect("take a marker-bearing disk offline");
+                assert!(
+                    set.lookup_recorded_multipart_completion(&bucket, object, &upload, &opts)
+                        .await
+                        .expect("S3 preflight recognizes the committed abort with a marker-bearing disk offline")
+                        .is_none()
+                );
                 let degraded = set
                     .clone()
                     .complete_multipart_upload(&bucket, object, &upload, parts.clone(), &opts)
