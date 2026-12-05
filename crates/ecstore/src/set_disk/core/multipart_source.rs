@@ -211,42 +211,61 @@ async fn inspect_slots(
     .await
 }
 
-/// A stale active root can survive on a disk that missed the abort. A root
-/// already participating in a native transition still belongs to recovery.
-pub(in crate::set_disk) async fn has_active_aborted_residue(
+/// Only a live source transition needs recovery. Empty roots and detached abort
+/// controls can survive cleanup after the target and marker establish the result.
+pub(in crate::set_disk) async fn ensure_aborted_replay_source_is_idle(
     disks: &[Option<DiskStore>],
     scope: (&str, &str, &str),
     authority: &ProofVerificationContext,
-) -> Result<bool> {
+    all_targets_readable: bool,
+) -> Result<()> {
     let (bucket, object, path) = scope;
     bind_multipart_proof_snapshot(disks, authority)?;
-    let mut active = false;
-    for (disk, inspected) in disks.iter().zip(inspect_slots(disks, path, None).await) {
+    let inspections = inspect_slots(disks, path, None).await;
+    let mut cohort_ids = None;
+    for (index, (disk, inspected)) in disks.iter().zip(&inspections).enumerate() {
         if disk.is_none() {
             continue;
         }
         let slot = match inspected {
             Ok(slot) => slot,
+            Err(DiskError::UnsupportedDisk) if all_targets_readable => continue,
             Err(DiskError::FileCorrupt) => return Err(DiskError::FileCorrupt),
             Err(_) => return Err(DiskError::ErasureWriteQuorum),
         };
-        if slot.abort_round.is_some() || slot.has_any_abort_certificate() {
+        let Some(snapshot) = slot.snapshot.as_ref() else {
+            if slot.original.is_some() || slot.recovery.is_some() {
+                return Err(DiskError::ErasureWriteQuorum);
+            }
+            continue;
+        };
+        if snapshot.lineage.bucket != bucket || snapshot.lineage.object != object || snapshot.lineage.path != path {
             return Err(DiskError::ErasureWriteQuorum);
         }
-        match slot.snapshot {
-            None if slot.root_missing => {}
-            Some(snapshot)
-                if snapshot.phase == MultipartSourcePhase::Active
-                    && snapshot.lineage.bucket == bucket
-                    && snapshot.lineage.object == object
-                    && snapshot.lineage.path == path =>
-            {
-                active = true
-            }
-            _ => return Err(DiskError::ErasureWriteQuorum),
+        if snapshot.phase == MultipartSourcePhase::Active {
+            continue;
+        }
+        if !all_targets_readable || snapshot.phase != MultipartSourcePhase::Aborting || !slot.has_any_abort_certificate() {
+            return Err(DiskError::ErasureWriteQuorum);
+        }
+        // A rejoined prepared participant still needs recovery. A participant
+        // that already persisted its verified commit only has cleanup pending.
+        let ids = match &cohort_ids {
+            Some(ids) => ids,
+            None => cohort_ids.insert(disk_ids(disks).await),
+        };
+        let certificate =
+            existing_abort_certificate(std::slice::from_ref(inspected), ids, authority)?.ok_or(DiskError::ErasureWriteQuorum)?;
+        if certificate.round().lineage != snapshot.lineage
+            || !matches!(
+                classify_slot_for_abort_certificate(&certificate, index, slot, snapshot),
+                SlotAbortClosureStatus::ClosedInRound
+            )
+        {
+            return Err(DiskError::ErasureWriteQuorum);
         }
     }
-    Ok(active)
+    Ok(())
 }
 
 async fn disk_ids(disks: &[Option<DiskStore>]) -> Vec<Option<Uuid>> {
