@@ -1082,7 +1082,7 @@ impl ECStore {
                 let parity = u64::try_from(set.default_parity_count.min(set.set_drive_count.saturating_sub(1))).unwrap_or(0);
                 let data = width.saturating_sub(parity).max(1);
 
-                let mut verify_empty = false;
+                let mut cached_zero_snapshot = false;
                 if let Ok(cache) =
                     crate::data_usage::load_data_usage_cache(set.as_ref(), crate::data_usage::DATA_USAGE_CACHE_NAME).await
                 {
@@ -1100,13 +1100,14 @@ impl ECStore {
                             owned_physical_bytes = owned_physical_bytes.saturating_add(ec_bytes);
                             continue;
                         }
-                        verify_empty = true;
+                        cached_zero_snapshot = true;
                     }
                 }
+                let verify_walk = verify_cached_empty && !user_buckets.is_empty();
 
                 let (online_disks, _) = set.get_online_disks_with_healing(false).await;
                 let listing_quorum = set.set_drive_count.div_ceil(2).max(1);
-                if verify_empty && online_disks.len() < listing_quorum {
+                if verify_walk && online_disks.len() < listing_quorum {
                     return Err(Error::ErasureReadQuorum);
                 }
                 if online_disks.is_empty() {
@@ -1169,7 +1170,7 @@ impl ECStore {
                     let partial_count = Arc::clone(&sampled_entries);
                     let partial_cancel = walk_rx.clone();
 
-                    let unresolved = verify_empty.then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+                    let unresolved = verify_walk.then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
                     let unresolved_entry = unresolved.clone();
                     let listing = crate::cache_value::metacache_set::list_path_raw_with_outcome(
                         walk_rx,
@@ -1210,7 +1211,11 @@ impl ECStore {
                         }
                         match outcome {
                             Ok(outcome) if !outcome.limit_reached => {}
-                            Ok(_) => return Err(Error::ErasureReadQuorum),
+                            Ok(_) => {
+                                if cached_zero_snapshot || sampled_bytes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                                    return Err(Error::ErasureReadQuorum);
+                                }
+                            }
                             Err(DiskError::VolumeNotFound | DiskError::FileNotFound) => {
                                 // A missing aggregate result can precede entries on
                                 // other readers. Independently exclude a read quorum
@@ -2363,6 +2368,144 @@ mod tests {
             .await
             .expect("status keeps the cached estimate without a verification walk");
         assert_eq!(status[1].available_space, status[1].total_space);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rebalance_planning_fails_closed_when_usage_cache_is_missing_and_online_disks_below_quorum() {
+        use crate::storage_api_contracts::bucket::{BucketOperations, MakeBucketOptions};
+
+        let (_dirs, store, _) = crate::services::rebalance::test_two_pool_stores_with_three_drive_sets().await;
+        let bucket = format!("rebalance-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let buckets = [bucket];
+        let storage = StorageAdminApi::local_storage_info_with_metrics(store.as_ref(), false).await;
+
+        // With no usage cache persisted yet, losing read quorum on a set must
+        // fail closed rather than reporting zero owned bytes.
+        {
+            let mut disks = store.pools[1].disk_set[0].disks.write().await;
+            disks[1] = None;
+            disks[2] = None;
+        }
+        assert!(
+            matches!(
+                store.rebalance_pool_disk_stats_from_storage(&buckets, &storage, true).await,
+                Err(Error::ErasureReadQuorum)
+            ),
+            "sub-quorum online drives without a usage cache must fail closed"
+        );
+
+        // Zero online drives must also fail closed when verifying activation stats.
+        store.pools[1].disk_set[0].disks.write().await[0] = None;
+        assert!(
+            matches!(
+                store.rebalance_pool_disk_stats_from_storage(&buckets, &storage, true).await,
+                Err(Error::ErasureReadQuorum)
+            ),
+            "zero online drives without a usage cache must fail closed"
+        );
+
+        // Status sampling stays best-effort without failing activation.
+        let status = store
+            .rebalance_pool_disk_stats_from_storage(&buckets, &storage, false)
+            .await
+            .expect("status sampling stays best-effort");
+        assert_eq!(status[1].available_space, status[1].total_space);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rebalance_planning_fails_closed_when_usage_cache_is_missing_or_incomplete_and_volume_presence_is_inconclusive() {
+        use crate::data_usage::{DATA_USAGE_CACHE_NAME, DATA_USAGE_ROOT};
+        use crate::disk::{BUCKET_META_PREFIX, RUSTFS_META_BUCKET};
+        use crate::object_api::{ObjectOptions, PutObjReader};
+        use crate::storage_api_contracts::bucket::{BucketOperations, MakeBucketOptions};
+        use crate::storage_api_contracts::object::ObjectIO;
+        use rustfs_data_usage::{DataUsageCache, DataUsageEntry};
+
+        let (_dirs, store, _) = crate::services::rebalance::test_two_pool_stores_with_three_drive_sets().await;
+        let bucket = format!("rebalance-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let buckets = [bucket.clone()];
+        let storage = StorageAdminApi::local_storage_info_with_metrics(store.as_ref(), false).await;
+
+        let target_disks = store.pools[1].disk_set[0].disk_inventory().await;
+        for disk in target_disks.iter().skip(1).flatten() {
+            disk.delete_volume(&bucket, false)
+                .await
+                .expect("remove volume on two of three target drives");
+        }
+
+        // Missing cache + VolumeNotFound from listing while one drive still holds the volume.
+        assert!(
+            matches!(
+                store.rebalance_pool_disk_stats_from_storage(&buckets, &storage, true).await,
+                Err(Error::ErasureReadQuorum)
+            ),
+            "missing cache with inconclusive volume presence must fail closed"
+        );
+
+        // Persist an incomplete usage snapshot and verify it still fails closed.
+        let empty_entry = DataUsageEntry::default();
+        let root_entry = DataUsageEntry {
+            children: [bucket.clone()].into_iter().collect(),
+            ..Default::default()
+        };
+        let encoded = rmp_serde::to_vec_named(&serde_json::json!({
+            "info": {
+                "name": DATA_USAGE_ROOT,
+                "next_cycle": 1,
+                "last_update": std::time::SystemTime::now(),
+                "skip_healing": false,
+                "snapshot_complete": false,
+            },
+            "cache": {
+                (DATA_USAGE_ROOT): root_entry,
+                (bucket.as_str()): empty_entry,
+            },
+        }))
+        .expect("encode incomplete scanner cache");
+        let cache = DataUsageCache::unmarshal(&encoded).expect("decode incomplete scanner cache");
+        assert!(!cache.dui(DATA_USAGE_ROOT, &buckets).is_complete_bucket_usage_snapshot());
+        for pool in &store.pools {
+            for set in &pool.disk_set {
+                set.put_object(
+                    RUSTFS_META_BUCKET,
+                    &format!("{BUCKET_META_PREFIX}/{DATA_USAGE_CACHE_NAME}"),
+                    &mut PutObjReader::from_vec(encoded.clone()),
+                    &ObjectOptions::default(),
+                )
+                .await
+                .expect("persist incomplete cache");
+            }
+        }
+        assert!(
+            matches!(
+                store.rebalance_pool_disk_stats_from_storage(&buckets, &storage, true).await,
+                Err(Error::ErasureReadQuorum)
+            ),
+            "incomplete cache with inconclusive volume presence must fail closed"
+        );
+
+        // Once the volume is absent on all target drives, activation verification succeeds.
+        target_disks[0]
+            .as_ref()
+            .expect("remaining target disk")
+            .delete_volume(&bucket, false)
+            .await
+            .expect("remove remaining target volume");
+        let stats = store
+            .rebalance_pool_disk_stats_from_storage(&buckets, &storage, true)
+            .await
+            .expect("absent volume across all target drives confirms zero usage");
+        assert!(stats.iter().all(|pool| pool.total_space == pool.available_space));
     }
 
     #[tokio::test]
