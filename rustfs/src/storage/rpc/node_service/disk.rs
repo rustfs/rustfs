@@ -2562,10 +2562,19 @@ impl NodeService {
             DeleteRecoveryRpcOperation::Discover { limit, .. } if *limit == 0 || *limit > 256 => {
                 return Err(Status::invalid_argument("delete recovery page limit must be between 1 and 256"));
             }
-            DeleteRecoveryRpcOperation::Inspect { transaction, .. } | DeleteRecoveryRpcOperation::Settle { transaction, .. }
+            DeleteRecoveryRpcOperation::Inspect { transaction, .. }
+            | DeleteRecoveryRpcOperation::Settle { transaction, .. }
+            | DeleteRecoveryRpcOperation::TryPublishPrepared { transaction, .. }
+            | DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared { transaction, .. }
                 if transaction.is_nil() =>
             {
                 return Err(Status::invalid_argument("delete transaction must be a non-nil UUID"));
+            }
+            DeleteRecoveryRpcOperation::TryPublishPrepared { object, .. }
+            | DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared { object, .. }
+                if object.starts_with('/') =>
+            {
+                return Err(Status::invalid_argument("prepared delete recovery requires a relative object key"));
             }
             DeleteRecoveryRpcOperation::ApplyVersion { opts, .. } | DeleteRecoveryRpcOperation::ApplyVersions { opts, .. }
                 if opts.old_data_dir.is_none_or(|transaction| transaction.is_nil())
@@ -2651,6 +2660,22 @@ impl NodeService {
                     .settle_delete_transaction(&request.volume, &object, transaction, expected_fingerprint, action)
                     .await
                     .map(DeleteRecoveryRpcReply::Settled),
+                DeleteRecoveryRpcOperation::TryPublishPrepared { object, transaction } => disk
+                    .try_publish_prepared_delete_for_rpc(&request.volume, &object, transaction)
+                    .await
+                    .map(|opt| {
+                        DeleteRecoveryRpcReply::TryPublishedPrepared(
+                            opt.map(|(journal, sole, satisfied)| (Box::new(journal), sole, satisfied)),
+                        )
+                    }),
+                DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared {
+                    object,
+                    transaction,
+                    journal,
+                } => disk
+                    .try_finish_and_finalize_prepared_delete_for_rpc(&request.volume, &object, transaction, &journal)
+                    .await
+                    .map(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPrepared),
             }
         } else {
             Err(DiskError::DiskNotFound)

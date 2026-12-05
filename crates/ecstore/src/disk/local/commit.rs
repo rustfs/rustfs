@@ -1483,6 +1483,7 @@ impl LocalDisk {
             let has_data_dir_path_owned = has_data_dir_path.clone();
             let sync_data_shards = durability.syncs_data_shards();
             let sync_commit_directories = durability.syncs_commit_directories();
+            let sync_recovery_protocol = durability.syncs_recovery_protocol_state();
             let staging_cleanup = multipart_staging.as_ref().map(|s| s.cleanup_handle());
             let dst_volume_str = dst_volume.to_string();
             let dst_path_str = dst_path.to_string();
@@ -1494,7 +1495,7 @@ impl LocalDisk {
                 mutation_lease.clone(),
                 true,
                 move || -> std::io::Result<MultipartFusedCommitOutcome> {
-                    let (directory_guard_owned, has_dst_buf_owned) = match prepare_rename_commit_and_destination_metadata_std(
+                    let (directory_guard_owned, old_destination_file) = match prepare_rename_commit_and_destination_metadata_std(
                         SourcePreparationMode::ExistingParent {
                             defer_dst_preflight: false,
                         },
@@ -1504,32 +1505,33 @@ impl LocalDisk {
                         &dst_volume_dir_owned,
                         &publication_root_owned,
                     ) {
-                        Ok((guard, old_file)) => (guard, old_file.map(|read| read.bytes)),
+                        Ok((guard, old_file)) => (guard, old_file),
                         Err(
                             PrepareCommitAndDestinationError::PreflightAccess(err) | PrepareCommitAndDestinationError::Io(err),
                         ) => {
                             return Ok(MultipartFusedCommitOutcome::AbortBeforeDataRename(to_file_error(err).into()));
                         }
                     };
+                    let destination_was_absent = old_destination_file.is_none();
                     let mut xlmeta = FileMeta::new();
                     let mut dst_meta_unparsable = false;
-                    if let Some(dst_buf) = has_dst_buf_owned.as_ref() {
-                        if FileMeta::is_xl2_v1_format(dst_buf)
-                            && let Ok(nmeta) = FileMeta::load(dst_buf)
+                    if let Some(old_file) = old_destination_file.as_ref() {
+                        if FileMeta::is_xl2_v1_format(&old_file.bytes)
+                            && let Ok(nmeta) = FileMeta::load(&old_file.bytes)
                         {
                             xlmeta = nmeta;
                         } else {
                             dst_meta_unparsable = true;
                         }
                     }
-                    let skip_parent_owned = if has_dst_buf_owned.is_some() {
-                        dst_parent_owned.clone()
-                    } else {
+                    let skip_parent_owned = if destination_was_absent {
                         dst_volume_dir_owned.clone()
+                    } else {
+                        dst_parent_owned.clone()
                     };
                     let version_id = fi_moved.version_id.unwrap_or_default();
                     let (old_current_size, old_current_source_checked, old_current_source) = observe_old_current(
-                        has_dst_buf_owned.is_some(),
+                        !destination_was_absent,
                         dst_meta_unparsable,
                         &xlmeta,
                         &dst_volume_str,
@@ -1537,6 +1539,13 @@ impl LocalDisk {
                         version_id,
                     );
                     let has_old_data_dir = xlmeta.find_unshared_data_dir_for_version(Some(version_id));
+                    let rollback_data_dir = has_old_data_dir.or_else(|| {
+                        if !destination_was_absent && xlmeta.find_version(Some(version_id)).is_ok() {
+                            Some(inline_metadata_rollback_dir(version_id, &xlmeta))
+                        } else {
+                            None
+                        }
+                    });
                     if let Some(old_data_dir) = has_old_data_dir.as_ref() {
                         let _ = xlmeta.data.remove_two(version_id, *old_data_dir);
                     }
@@ -1551,7 +1560,7 @@ impl LocalDisk {
 
                     let prepared_metadata_source = match publication_owned.prepare_and_install_head_on_thread(
                         &new_dst_buf_owned,
-                        has_dst_buf_owned.as_deref(),
+                        old_destination_file.as_ref().map(|read| read.bytes.as_ref()),
                         &dst_file_path_owned,
                         &directory_guard_owned,
                     ) {
@@ -1614,9 +1623,34 @@ impl LocalDisk {
                                 DiskError::Unexpected,
                             ));
                         }
-                        if crash_inject::should_crash_at(CrashPoint::RenameAfterBackupBeforeMetaCommit, &dst_path_str) {
-                            return Ok(MultipartFusedCommitOutcome::AbortBeforeDataRename(DiskError::Unexpected));
+                    }
+                    if let (Some(old_data_dir), Some(old_file)) = (rollback_data_dir, old_destination_file.as_ref()) {
+                        let backup_parent = dst_parent_owned.join(old_data_dir.to_string());
+                        let backup_path = backup_parent.join(STORAGE_FORMAT_FILE_BACKUP);
+                        if let Err(err) = check_path_length(backup_path.to_string_lossy().as_ref()) {
+                            return Ok(MultipartFusedCommitOutcome::RestoreDataSource(directory_guard_owned, err));
                         }
+                        #[cfg(test)]
+                        run_owned_file_before_open(&backup_path);
+                        if let Err(err) = os::stage_inline_rollback_backup_in_dir_with_commit_guard_std(
+                            &dst_file_path_owned,
+                            &backup_parent,
+                            &backup_path,
+                            old_file,
+                            sync_recovery_protocol,
+                            !should_fail_local_inline_rollback_hardlink(&dst_file_path_owned),
+                            has_old_data_dir.is_some(),
+                            &directory_guard_owned,
+                        ) {
+                            return Ok(MultipartFusedCommitOutcome::RestoreDataSource(
+                                directory_guard_owned,
+                                to_file_error(err).into(),
+                            ));
+                        }
+                    }
+                    drop(old_destination_file);
+                    if crash_inject::should_crash_at(CrashPoint::RenameAfterBackupBeforeMetaCommit, &dst_path_str) {
+                        return Ok(MultipartFusedCommitOutcome::AbortBeforeDataRename(DiskError::Unexpected));
                     }
                     let rename_res = if should_fail_commit_rename(&dst_path_str) {
                         drop(prepared_metadata_source);
@@ -1632,6 +1666,9 @@ impl LocalDisk {
                         )
                     };
                     if let Err(err) = rename_res {
+                        if let Some(old_data_dir) = rollback_data_dir {
+                            discard_staged_inline_rollback_backup_std(old_data_dir, has_old_data_dir, &directory_guard_owned);
+                        }
                         return Ok(MultipartFusedCommitOutcome::RestoreDataSource(directory_guard_owned, err));
                     }
                     if should_fail_after_metadata_commit(&dst_path_str) {
@@ -1640,36 +1677,32 @@ impl LocalDisk {
                     if crash_inject::should_crash_at(CrashPoint::RenameAfterMetaCommit, &dst_path_str) {
                         return Ok(MultipartFusedCommitOutcome::AbortBeforeDataRename(DiskError::Unexpected));
                     }
-                    if sync_commit_directories {
-                        if let Some(parent) = dst_file_path_owned.parent()
-                            && let Err(err) = os::fsync_commit_directory_limited_std(parent, &directory_guard_owned)
-                        {
-                            return Ok(MultipartFusedCommitOutcome::RestoreTargetAfterError(to_file_error(err).into(), true));
-                        }
-                        if has_dst_buf_owned.is_none() {
-                            let mut ancestor = dst_file_path_owned.parent().and_then(|object_dir| object_dir.parent());
-                            let mut ancestor_step = 0usize;
-                            while let Some(dir) = ancestor {
-                                if !dir.starts_with(&dst_volume_dir_owned) {
-                                    break;
-                                }
-                                if let Err(err) = os::fsync_commit_ancestor_directory_limited_std(
-                                    dir,
-                                    &dst_volume_dir_owned,
-                                    ancestor_step,
-                                    &directory_guard_owned,
-                                ) {
-                                    return Ok(MultipartFusedCommitOutcome::RestoreTargetAfterError(
-                                        to_file_error(err).into(),
-                                        true,
-                                    ));
-                                }
-                                if dir == dst_volume_dir_owned.as_path() {
-                                    break;
-                                }
-                                ancestor = dir.parent();
-                                ancestor_step += 1;
+                    if durability.syncs_metadata_commit_directory(rollback_data_dir.is_some())
+                        && let Some(parent) = dst_file_path_owned.parent()
+                        && let Err(err) = os::fsync_commit_directory_limited_std(parent, &directory_guard_owned)
+                    {
+                        return Ok(MultipartFusedCommitOutcome::RestoreTargetAfterError(to_file_error(err).into(), true));
+                    }
+                    if sync_commit_directories && destination_was_absent {
+                        let mut ancestor = dst_file_path_owned.parent().and_then(|object_dir| object_dir.parent());
+                        let mut ancestor_step = 0usize;
+                        while let Some(dir) = ancestor {
+                            if !dir.starts_with(&dst_volume_dir_owned) {
+                                break;
                             }
+                            if let Err(err) = os::fsync_commit_ancestor_directory_limited_std(
+                                dir,
+                                &dst_volume_dir_owned,
+                                ancestor_step,
+                                &directory_guard_owned,
+                            ) {
+                                return Ok(MultipartFusedCommitOutcome::RestoreTargetAfterError(to_file_error(err).into(), true));
+                            }
+                            if dir == dst_volume_dir_owned.as_path() {
+                                break;
+                            }
+                            ancestor = dir.parent();
+                            ancestor_step += 1;
                         }
                     }
                     match publication_owned.finish_on_thread(
@@ -1681,7 +1714,7 @@ impl LocalDisk {
                         Ok(result) => Ok(MultipartFusedCommitOutcome::Committed(Box::new(RenameDataResp {
                             multipart_source: Some(Box::new(result)),
                             old_data_dir: has_old_data_dir,
-                            rollback_data_dir: None,
+                            rollback_data_dir,
                             cleanup_data_dir: has_old_data_dir,
                             sign: version_signature,
                             old_current_size,
@@ -2047,9 +2080,7 @@ impl LocalDisk {
             // durable. It is part of the metadata commit machinery, so relaxed
             // tiers leave it to the page cache like the xl.meta it mirrors.
             let backup_sync = durability.recovery_sync_mode();
-            let recovery_backup = rollback_data_dir
-                .zip(has_dst_buf.as_ref())
-                .filter(|_| multipart_publication.as_ref().is_none_or(|publication| publication.legacy));
+            let recovery_backup = rollback_data_dir.zip(has_dst_buf.as_ref());
             if let Some((old_data_dir, dst_buf)) = recovery_backup {
                 let backup_parent = dst_file_parent.join(old_data_dir.to_string());
                 #[cfg(not(windows))]
@@ -2140,6 +2171,19 @@ impl LocalDisk {
                     error = ?err,
                     "Disk local rename flow failed"
                 );
+                if let Some((old_data_dir, _)) = recovery_backup {
+                    #[cfg(target_os = "linux")]
+                    discard_staged_inline_rollback_backup_std(old_data_dir, has_old_data_dir, &commit.directory_guard);
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let backup_parent = dst_file_parent.join(old_data_dir.to_string());
+                        let backup_path = backup_parent.join(STORAGE_FORMAT_FILE_BACKUP);
+                        let _ = remove_file_if_exists(&backup_path);
+                        if has_old_data_dir.is_none() {
+                            let _ = std::fs::remove_dir(&backup_parent);
+                        }
+                    }
+                }
                 commit.restore_published_data_source().await?;
                 return Err(err);
             }
@@ -2299,11 +2343,7 @@ impl LocalDisk {
             Ok(RenameDataResp {
                 multipart_source,
                 old_data_dir: has_old_data_dir,
-                rollback_data_dir: if multipart_publication.as_ref().is_some_and(|publication| !publication.legacy) {
-                    None
-                } else {
-                    rollback_data_dir
-                },
+                rollback_data_dir,
                 cleanup_data_dir: has_old_data_dir,
                 sign: version_signature,
                 old_current_size,
@@ -2964,6 +3004,285 @@ impl LocalDisk {
         super::super::RenameDataObservation {
             result,
             rejected_before_publication: state.preflight_rejection.is_some(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_multipart_rollback_tests {
+    use super::*;
+    use crate::{
+        disk::{
+            DiskAPI, FORMAT_CONFIG_FILE, RUSTFS_META_BUCKET, RUSTFS_META_MULTIPART_BUCKET, RUSTFS_META_TMP_BUCKET,
+            multipart_source::{
+                MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartRecoveryRound, MultipartSourceOperation, MultipartSourceRequest,
+                MultipartSourceResponse, ProofVerificationContext, SourceGeneration, capture_source_condition,
+                mark_native_source, strip_native_controls,
+            },
+        },
+        layout::{
+            endpoint::Endpoint,
+            endpoints::{EndpointServerPools, PoolEndpoints},
+            format::FormatV3,
+        },
+        set_disk::{RUSTFS_MULTIPART_BUCKET_KEY, RUSTFS_MULTIPART_OBJECT_KEY},
+    };
+    use rustfs_filemeta::{FileInfoOpts, get_file_info};
+    use sha2::{Digest, Sha256};
+
+    async fn setup_native_disk_and_upload(root: &Path, bucket: &str, object: &str) -> (LocalDisk, String, FileInfo, Uuid) {
+        let format = FormatV3::new(1, 4);
+        let original_data_dir = Uuid::new_v4();
+        let created = time::OffsetDateTime::now_utc();
+        let object_hash =
+            hex_simd::encode_to_string(Sha256::digest(format!("{bucket}/{object}").as_bytes()), hex_simd::AsciiCase::Lower);
+        let upload_path = format!("{object_hash}/{}x{}", Uuid::new_v4(), created.unix_timestamp_nanos());
+        let mut endpoints = Vec::with_capacity(4);
+        for slot in 0..4 {
+            let disk_root = root.join(slot.to_string());
+            std::fs::create_dir_all(disk_root.join(RUSTFS_META_BUCKET)).expect("format dir");
+            let mut local_format = format.clone();
+            local_format.erasure.this = format.erasure.sets[0][slot];
+            std::fs::write(
+                disk_root.join(RUSTFS_META_BUCKET).join(FORMAT_CONFIG_FILE),
+                local_format.to_json().expect("format json"),
+            )
+            .expect("write format json");
+            let mut endpoint = Endpoint::try_from(disk_root.to_str().expect("utf8 disk root")).expect("endpoint");
+            endpoint.set_pool_index(0);
+            endpoint.set_set_index(0);
+            endpoint.set_disk_index(slot);
+            endpoints.push(endpoint);
+        }
+
+        let topology = EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: true,
+            set_count: 1,
+            drives_per_set: 4,
+            endpoints: endpoints.clone().into(),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]);
+        let (_, authority) = ProofVerificationContext::for_topology(&topology).expect("proof authority");
+        let disk = LocalDisk::new(&endpoints[0], false).await.expect("local disk");
+        disk.bind_multipart_proof_authority(&authority).expect("bind authority");
+        for volume in [bucket, RUSTFS_META_TMP_BUCKET, RUSTFS_META_MULTIPART_BUCKET] {
+            match disk.make_volume(volume).await {
+                Ok(()) | Err(DiskError::VolumeExists) => {}
+                Err(err) => panic!("make volume {volume}: {err}"),
+            }
+        }
+
+        let mut source = FileInfo::new(object, 2, 2);
+        source.erasure.distribution = vec![1, 2, 3, 4];
+        source.erasure.index = 1;
+        source.data_dir = Some(original_data_dir);
+        source.mod_time = Some(created);
+        source
+            .metadata
+            .insert(RUSTFS_MULTIPART_BUCKET_KEY.to_owned(), bucket.to_owned());
+        source
+            .metadata
+            .insert(RUSTFS_MULTIPART_OBJECT_KEY.to_owned(), object.to_owned());
+        mark_native_source(&mut source);
+        let mut source_meta = FileMeta::new();
+        source_meta.add_version(source).expect("add source version");
+        let upload_root = disk.root.join(RUSTFS_META_MULTIPART_BUCKET).join(&upload_path);
+        let source_data = upload_root.join(original_data_dir.to_string());
+        std::fs::create_dir_all(&source_data).expect("source data dir");
+        let source_raw = source_meta.marshal_msg().expect("marshal source meta");
+        std::fs::write(upload_root.join(STORAGE_FORMAT_FILE), &source_raw).expect("write source head");
+
+        let parsed_source = get_file_info(
+            &source_raw,
+            RUSTFS_META_MULTIPART_BUCKET,
+            &upload_path,
+            "",
+            FileInfoOpts {
+                data: false,
+                include_free_versions: false,
+                include_part_checksums: true,
+            },
+        )
+        .expect("parse source fi");
+        let final_data_dir = Uuid::new_v4();
+        let modified = created + time::Duration::seconds(1);
+        let condition = capture_source_condition(bucket, object, &upload_path, &parsed_source, final_data_dir)
+            .expect("capture source condition");
+        let mut completed = parsed_source;
+        completed.size = 0;
+        completed.data = None;
+        completed.data_dir = Some(final_data_dir);
+        completed.mod_time = Some(modified);
+        completed.parts.clear();
+        completed.add_object_part(1, "zero-part".to_owned(), 0, Some(modified), 0, None, None);
+        std::fs::write(source_data.join("part.1"), b"").expect("write part.1");
+        std::fs::write(
+            source_data.join("part.1.meta"),
+            completed.parts[0].marshal_msg().expect("marshal part.1.meta"),
+        )
+        .expect("write part.1.meta");
+        strip_native_controls(&mut completed.metadata);
+        completed.metadata.remove(RUSTFS_MULTIPART_BUCKET_KEY);
+        completed.metadata.remove(RUSTFS_MULTIPART_OBJECT_KEY);
+        condition.attach(&mut completed).expect("attach condition");
+
+        (disk, upload_path, completed, final_data_dir)
+    }
+
+    #[tokio::test]
+    async fn native_multipart_unversioned_overwrite_stages_and_cleans_rollback_backup() {
+        let bucket = "bucket";
+        let object = "mp-overwrite-object";
+
+        // Case 1: Native multipart overwrites an existing non-inline null version.
+        {
+            let root = tempfile::tempdir().expect("tempdir");
+            let (disk, upload_path, completed, v2_data_dir) = setup_native_disk_and_upload(root.path(), bucket, object).await;
+            let v1_data_dir = Uuid::new_v4();
+            let v1_stage = format!("v1-noninline-{}", Uuid::new_v4());
+            let v1_stage_data = disk
+                .root
+                .join(RUSTFS_META_TMP_BUCKET)
+                .join(&v1_stage)
+                .join(v1_data_dir.to_string());
+            std::fs::create_dir_all(&v1_stage_data).expect("stage v1 data dir");
+            std::fs::write(v1_stage_data.join("part.1"), b"v1-shard").expect("write v1 part");
+
+            let mut v1 = super::super::test::test_file_info(object, Uuid::nil(), Some(v1_data_dir), None);
+            v1.volume = bucket.to_owned();
+            v1.size = 8;
+            v1.parts[0].size = 8;
+            v1.parts[0].actual_size = 8;
+            v1.erasure.data_blocks = 2;
+            v1.erasure.parity_blocks = 2;
+            v1.erasure.distribution = vec![1, 2, 3, 4];
+            v1.erasure.index = 1;
+            disk.rename_data(RUSTFS_META_TMP_BUCKET, &v1_stage, v1, bucket, object)
+                .await
+                .expect("commit non-inline V1");
+
+            let object_dir = disk.root.join(bucket).join(object);
+            let v1_xl_meta = std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("read V1 xl.meta");
+
+            let resp = disk
+                .rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload_path, completed, bucket, object)
+                .await
+                .expect("native multipart overwrite commits");
+            assert_eq!(resp.old_data_dir, Some(v1_data_dir));
+            assert_eq!(resp.rollback_data_dir, Some(v1_data_dir));
+            assert_eq!(resp.cleanup_data_dir, Some(v1_data_dir));
+
+            let backup_path = object_dir.join(v1_data_dir.to_string()).join(STORAGE_FORMAT_FILE_BACKUP);
+            assert_eq!(
+                std::fs::read(&backup_path).expect("native multipart overwrite must write xl.meta.bkp"),
+                v1_xl_meta
+            );
+
+            let pub_res = *resp.multipart_source.expect("multipart publication result");
+            let round = MultipartRecoveryRound {
+                lineage: pub_res.publication.lineage.clone(),
+                from_generation: pub_res.publication.source_generation,
+                old_attempt: pub_res.publication.attempt,
+                generation: SourceGeneration {
+                    epoch: pub_res.publication.source_generation.epoch + 1,
+                    nonce: Uuid::new_v4(),
+                },
+                round: Uuid::new_v4(),
+            };
+            let undo_resp = disk
+                .recover_multipart_source(MultipartSourceRequest {
+                    protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
+                    path: upload_path,
+                    operation: MultipartSourceOperation::UndoAndClaim {
+                        expected: Box::new(pub_res.proof.snapshot),
+                        publication: pub_res.publication,
+                        capability: pub_res.undo_capability,
+                        round,
+                    },
+                })
+                .await
+                .expect("owned undo succeeds");
+            assert!(matches!(undo_resp, MultipartSourceResponse::Claimed(_)));
+            assert_eq!(
+                std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("restored V1 xl.meta"),
+                v1_xl_meta
+            );
+            assert!(!backup_path.exists(), "owned undo must clean <old_data_dir>/xl.meta.bkp");
+            assert_eq!(
+                std::fs::read(object_dir.join(v1_data_dir.to_string()).join("part.1")).expect("preserved V1 shard"),
+                b"v1-shard"
+            );
+            assert!(!object_dir.join(v2_data_dir.to_string()).exists(), "owned undo must reclaim V2 data dir");
+        }
+
+        // Case 2: Native multipart overwrites an existing inline null version.
+        {
+            let root = tempfile::tempdir().expect("tempdir");
+            let (disk, upload_path, completed, v2_data_dir) = setup_native_disk_and_upload(root.path(), bucket, object).await;
+            let v1_stage = format!("v1-inline-{}", Uuid::new_v4());
+            let mut v1 = super::super::test::test_file_info(object, Uuid::nil(), None, Some(Bytes::from_static(b"v1-inline")));
+            v1.volume = bucket.to_owned();
+            v1.erasure.data_blocks = 2;
+            v1.erasure.parity_blocks = 2;
+            v1.erasure.distribution = vec![1, 2, 3, 4];
+            v1.erasure.index = 1;
+            disk.rename_data(RUSTFS_META_TMP_BUCKET, &v1_stage, v1, bucket, object)
+                .await
+                .expect("commit inline V1");
+
+            let object_dir = disk.root.join(bucket).join(object);
+            let v1_xl_meta = std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("read inline V1 xl.meta");
+            let v1_fm = FileMeta::load(&v1_xl_meta).expect("parse inline V1 xl.meta");
+            let expected_synthetic_dir = inline_metadata_rollback_dir(Uuid::nil(), &v1_fm);
+
+            let resp = disk
+                .rename_data(RUSTFS_META_MULTIPART_BUCKET, &upload_path, completed, bucket, object)
+                .await
+                .expect("native multipart overwrite of inline V1 commits");
+            assert_eq!(resp.old_data_dir, None);
+            assert_eq!(resp.rollback_data_dir, Some(expected_synthetic_dir));
+            assert_eq!(resp.cleanup_data_dir, None);
+
+            let synthetic_dir_path = object_dir.join(expected_synthetic_dir.to_string());
+            let backup_path = synthetic_dir_path.join(STORAGE_FORMAT_FILE_BACKUP);
+            assert_eq!(
+                std::fs::read(&backup_path).expect("native multipart overwrite of inline V1 must write xl.meta.bkp"),
+                v1_xl_meta
+            );
+
+            let pub_res = *resp.multipart_source.expect("multipart publication result");
+            let round = MultipartRecoveryRound {
+                lineage: pub_res.publication.lineage.clone(),
+                from_generation: pub_res.publication.source_generation,
+                old_attempt: pub_res.publication.attempt,
+                generation: SourceGeneration {
+                    epoch: pub_res.publication.source_generation.epoch + 1,
+                    nonce: Uuid::new_v4(),
+                },
+                round: Uuid::new_v4(),
+            };
+            let undo_resp = disk
+                .recover_multipart_source(MultipartSourceRequest {
+                    protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
+                    path: upload_path,
+                    operation: MultipartSourceOperation::UndoAndClaim {
+                        expected: Box::new(pub_res.proof.snapshot),
+                        publication: pub_res.publication,
+                        capability: pub_res.undo_capability,
+                        round,
+                    },
+                })
+                .await
+                .expect("owned undo of inline V1 overwrite succeeds");
+            assert!(matches!(undo_resp, MultipartSourceResponse::Claimed(_)));
+            assert_eq!(
+                std::fs::read(object_dir.join(STORAGE_FORMAT_FILE)).expect("restored inline V1 xl.meta"),
+                v1_xl_meta
+            );
+            assert!(!backup_path.exists(), "owned undo must clean synthetic xl.meta.bkp");
+            assert!(!synthetic_dir_path.exists(), "owned undo must prune empty synthetic rollback dir");
+            assert!(!object_dir.join(v2_data_dir.to_string()).exists(), "owned undo must reclaim V2 data dir");
         }
     }
 }

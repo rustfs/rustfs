@@ -274,18 +274,34 @@ pub(crate) async fn init_startup_http_servers(
 ) -> Result<StartupHttpServers> {
     let state_manager = Arc::new(ServiceStateManager::new());
     state_manager.update(ServiceState::Starting);
+    readiness.arm_startup_hold(rustfs_common::default_startup_readiness_hold_duration());
 
     let s3_config = s3_http_server_config(config);
-    let (s3_shutdown_tx, _) = start_http_server(&s3_config, readiness.clone(), server_ctx.clone()).await?;
+    let (s3_shutdown_tx, _) = match start_http_server(&s3_config, readiness.clone(), server_ctx.clone()).await {
+        Ok(started) => started,
+        Err(err) => {
+            readiness.disarm_startup_hold();
+            return Err(err);
+        }
+    };
 
     let console_shutdown_tx = match console_http_server_config(config) {
         // The console shares the S3 server's context slot: it is the same
         // logical server on a second listener.
-        Some(console_config) => Some(start_http_server(&console_config, readiness, server_ctx).await?.0),
+        Some(console_config) => match start_http_server(&console_config, readiness.clone(), server_ctx).await {
+            Ok((handle, _)) => Some(handle),
+            Err(err) => {
+                readiness.disarm_startup_hold();
+                return Err(err);
+            }
+        },
         None => None,
     };
 
-    init_cuobject_servers().await?;
+    if let Err(err) = init_cuobject_servers().await {
+        readiness.disarm_startup_hold();
+        return Err(err);
+    }
 
     Ok(StartupHttpServers {
         state_manager,

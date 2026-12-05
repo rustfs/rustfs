@@ -6495,8 +6495,10 @@ dependencies = [
  "jiff 1.1.0",
  "libfuzzer-sys",
  "quick-xml 0.42.0",
+ "rustfs-concurrency",
  "rustfs-ecstore",
  "rustfs-filemeta",
+ "rustfs-heal-contracts",
  "rustfs-kms",
  "rustfs-lifecycle",
  "rustfs-notify",
@@ -6519,7 +6521,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-stream"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=8df43687abd89a6777b52d32445f40229504db08#8df43687abd89a6777b52d32445f40229504db08"
+source = "git+https://github.com/rustfs/gateway.git?rev=7429762d8e5543d6a1891b69d969e96e6b913629#7429762d8e5543d6a1891b69d969e96e6b913629"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -6530,7 +6532,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-types"
 version = "0.44.0+aws.2026-10-02"
-source = "git+https://github.com/rustfs/gateway.git?rev=8df43687abd89a6777b52d32445f40229504db08#8df43687abd89a6777b52d32445f40229504db08"
+source = "git+https://github.com/rustfs/gateway.git?rev=7429762d8e5543d6a1891b69d969e96e6b913629#7429762d8e5543d6a1891b69d969e96e6b913629"
 dependencies = [
  "bytes",
  "crc-fast",
@@ -6552,7 +6554,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-xml"
 version = "0.4.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=8df43687abd89a6777b52d32445f40229504db08#8df43687abd89a6777b52d32445f40229504db08"
+source = "git+https://github.com/rustfs/gateway.git?rev=7429762d8e5543d6a1891b69d969e96e6b913629#7429762d8e5543d6a1891b69d969e96e6b913629"
 dependencies = [
  "quick-xml 0.41.0",
 ]

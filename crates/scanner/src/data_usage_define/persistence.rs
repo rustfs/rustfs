@@ -21,6 +21,17 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
 
+// Keep the cache persistence state machine off caller polling frames in debug builds.
+#[inline(never)]
+fn box_save_future<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
+where
+    F: std::future::Future + Send + 'a,
+{
+    Box::pin(make_future())
+}
+
 /// Compare the stored body exactly without allocating a second copy of the cache.
 pub(super) async fn cache_body_matches(reader: &mut (impl AsyncRead + Unpin), mut expected: &[u8]) -> std::io::Result<bool> {
     let mut buffer = vec![0; expected.len().clamp(1, 16 * 1024)];
@@ -747,6 +758,10 @@ impl DataUsageCache {
         self.save_inner(store, name, Some(revisions), None).await.map(drop)
     }
 
+    fn cache_save_rpc_background_request() -> bool {
+        crate::workload_admission::scanner_node_admission().is_some()
+    }
+
     /// All epoch-fenced cache writes use background disk admission. Incremental
     /// checkpoints pass their scan token; finalization uses a fresh token so a
     /// spent scan budget can still persist progress within the save timeout.
@@ -762,7 +777,10 @@ impl DataUsageCache {
     ) -> StorageResult<Option<DataUsageCacheRevisions>> {
         crate::storage_api::ecstore_with_background_disk_io(
             cancellation,
-            self.save_inner(store, name, Some(revisions), Some(expected_epoch)),
+            crate::storage_api::ecstore_with_rpc_background_request(
+                Self::cache_save_rpc_background_request(),
+                box_save_future(move || self.save_inner(store, name, Some(revisions), Some(expected_epoch))),
+            ),
         )
         .await
     }
@@ -945,6 +963,47 @@ mod tests {
         assert!(
             !DataUsageCache::should_retry_save_error(&error),
             "a cancelled background admission must stop before retry backoff"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_save_rpc_background_flag_tracks_node_admission() {
+        let _ = rustfs_credentials::set_global_rpc_secret("scanner-cache-save-rpc-bg-test-secret".to_string());
+
+        assert!(!DataUsageCache::cache_save_rpc_background_request());
+        let disabled_headers = crate::storage_api::ecstore_with_background_disk_io(
+            CancellationToken::new(),
+            crate::storage_api::ecstore_with_rpc_background_request(DataUsageCache::cache_save_rpc_background_request(), async {
+                crate::storage_api::ecstore_gen_signature_headers("/rustfs/rpc/write?disk=a", &http::Method::PUT)
+                    .expect("HTTP signature")
+            }),
+        )
+        .await;
+        assert!(
+            !crate::storage_api::ecstore_rpc_background_admission(&disabled_headers).expect("parse disabled admission"),
+            "cache saves must not emit x-rustfs-rpc-background when scanner_node_admission() is None"
+        );
+
+        let owner = rustfs_concurrency::adaptive::NodeAdmission::new(std::num::NonZeroU16::MIN);
+        let enabled_headers = crate::workload_admission::TEST_SCANNER_NODE_ADMISSION
+            .scope(owner, async {
+                assert!(DataUsageCache::cache_save_rpc_background_request());
+                crate::storage_api::ecstore_with_background_disk_io(
+                    CancellationToken::new(),
+                    crate::storage_api::ecstore_with_rpc_background_request(
+                        DataUsageCache::cache_save_rpc_background_request(),
+                        async {
+                            crate::storage_api::ecstore_gen_signature_headers("/rustfs/rpc/write?disk=a", &http::Method::PUT)
+                                .expect("HTTP signature")
+                        },
+                    ),
+                )
+                .await
+            })
+            .await;
+        assert!(
+            crate::storage_api::ecstore_rpc_background_admission(&enabled_headers).expect("parse enabled admission"),
+            "cache saves should emit x-rustfs-rpc-background when scanner_node_admission() is Some"
         );
     }
 }

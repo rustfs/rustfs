@@ -1277,6 +1277,11 @@ impl ECStore {
             );
         }
 
+        let (online_disks, offline_disks, _unknown_disks) =
+            crate::diagnostics::admin_server_info::get_online_offline_disks_stats(&info.disks);
+        info.backend.online_disks = online_disks;
+        info.backend.offline_disks = offline_disks;
+
         info
     }
 

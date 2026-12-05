@@ -883,13 +883,13 @@ async fn classify_remote_usage_watch_outcome(
 ) -> (DataUsageCache, Option<RemoteScannerFrameResult>) {
     match outcome {
         ScannerDiskScanOutcome::Complete(mut cache) => {
-            if resumed_sweep
-                && usage_watch.is_some()
-                && match cache.info.scan_usage_watch.as_ref() {
-                    Some(proof) => !proof.verify_with_store(store).await,
-                    None => true,
-                }
-            {
+            let watch_invalidated = resumed_sweep
+                && match (cache.info.scan_usage_watch.as_ref(), usage_watch) {
+                    (Some(proof), _) => !proof.verify_with_store(store).await,
+                    (None, Some(_)) => true,
+                    (None, None) => false,
+                };
+            if watch_invalidated {
                 crate::scanner_io::invalidate_completed_usage_watch_cache(
                     &mut cache,
                     checkpoint_plan_digest.unwrap_or(scan_plan_digest),
@@ -1155,14 +1155,19 @@ async fn scan_and_persist_local_bucket_with_store(
         },
     }
     cache.info.skip_healing = skip_healing;
-    crate::scanner_io::bind_usage_watch_to_checkpoint(
-        &mut cache,
-        usage_watch.as_deref(),
-        checkpoint_plan_digest.unwrap_or(scan_plan_digest),
-    );
+    let resumed_sweep = cache.has_scan_position();
+    // Preserve the starting usage-watch proof on a resumed sweep so a later
+    // watch installed after a mutation or peer restart cannot mask the
+    // original proof checked at EOF certification.
+    if !resumed_sweep {
+        crate::scanner_io::bind_usage_watch_to_checkpoint(
+            &mut cache,
+            usage_watch.as_deref(),
+            checkpoint_plan_digest.unwrap_or(scan_plan_digest),
+        );
+    }
     let scan_position_before =
         (supports_durable_progress && checkpoint_plan_digest.is_some()).then(|| cache.durable_scan_progress());
-    let resumed_sweep = cache.has_scan_position();
 
     let set_disks = scanner_set_disk_inventory(set.as_ref()).await;
     let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel::<DataUsageCache>(1);

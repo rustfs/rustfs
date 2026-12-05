@@ -423,6 +423,28 @@ fn persisted_checkpoint_keeps_the_starting_watch_across_mixed_requests() {
 }
 
 #[test]
+fn resumed_checkpoint_keeps_starting_watch_when_replacement_shares_structure_plan() {
+    let (first, _) = fixture();
+    let structure_plan = first.structure;
+    let mut cache = DataUsageCache::default();
+    cache.info.scan_progress = Some(crate::DataUsageScanProgress {
+        started_plan: structure_plan,
+        requested_plan: structure_plan,
+    });
+    bind_usage_watch_to_checkpoint(&mut cache, Some(&first), structure_plan);
+    cache.info.scan_resume_after = Some("bucket/prefix-01".to_owned());
+    assert!(cache.has_scan_position());
+
+    let mut replacement = first.clone();
+    replacement.peers.values_mut().next().unwrap().revision += 1;
+    assert_eq!(replacement.structure, first.structure);
+    assert_ne!(replacement.digest(), first.digest());
+
+    bind_usage_watch_to_checkpoint(&mut cache, Some(&replacement), structure_plan);
+    assert_eq!(cache.info.scan_usage_watch, Some(first));
+}
+
+#[test]
 fn watched_coverage_survives_local_epoch_and_dirty_generation_changes() {
     use crate::scanner_io::{ScannerBucketPlanDigests, scanner_single_bucket_coverage_digest};
     use crate::{DataUsageCacheSource, DataUsageScanIdentity};
