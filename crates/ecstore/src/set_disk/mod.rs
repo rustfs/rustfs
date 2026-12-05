@@ -5776,10 +5776,7 @@ impl SetDisks {
                 return Ok(());
             }
 
-            let admission = match rustfs_heal_contracts::heal_channel::enqueue_best_effort_heal_request(request) {
-                Ok(receipt) => receipt.wait().await,
-                Err(error) => Err(error),
-            };
+            let admission = rustfs_heal_contracts::heal_channel::send_best_effort_heal_request(request).await;
             let error = match admission {
                 Ok(admission) if admission.is_admitted() => return Ok(()),
                 Ok(admission) => format!("{} ({})", admission.result_label(), admission.reason_label()),

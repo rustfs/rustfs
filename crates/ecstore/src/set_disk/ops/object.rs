@@ -6553,6 +6553,22 @@ impl SetDisks {
                 if rename_result.is_ok() {
                     pause_put_object_commit(&commit_bucket, &commit_object, PutObjectCommitPause::AfterRenameQuorum).await;
                 }
+                let repair_scope = (commit_set.pool_index, commit_set.set_index);
+                let repair_request = move |(bucket, object)| {
+                    let mut request = rustfs_heal_contracts::heal_channel::create_heal_request_with_options(
+                        bucket,
+                        Some(object),
+                        false,
+                        Some(HealChannelPriority::Normal),
+                        Some(repair_scope.0),
+                        Some(repair_scope.1),
+                    );
+                    request.object_version_id = committed_version_id
+                        .or_else(|| commit_version_suspended.then(Uuid::nil))
+                        .map(|version_id| version_id.to_string());
+                    request.expected_bucket_incarnation_id = source_bucket_incarnation_id;
+                    request
+                };
                 let mut rename_guard_release = None;
                 let mut needs_immediate_heal = false;
                 let mut tail_owns_tmp_cleanup = false;
@@ -6573,26 +6589,12 @@ impl SetDisks {
                     needs_immediate_heal = rename_commit.needs_immediate_heal();
                     if let Some(rename_tail_drain) = rename_commit.tail_drain.take() {
                         tail_owns_tmp_cleanup = true;
-                        let mut request = rustfs_heal_contracts::heal_channel::create_heal_request_with_options(
-                            commit_bucket.clone(),
-                            Some(commit_object.clone()),
-                            false,
-                            Some(HealChannelPriority::Normal),
-                            Some(commit_set.pool_index),
-                            Some(commit_set.set_index),
-                        );
-                        request.object_version_id = committed_version_id
-                            .or_else(|| commit_version_suspended.then(Uuid::nil))
-                            .map(|version_id| version_id.to_string());
-                        request.expected_bucket_incarnation_id = source_bucket_incarnation_id;
                         let object_lock_guard = _object_lock_guard.take();
                         let publication_guard = _publication_guard.take();
                         let bucket_lifecycle_guard = _bucket_lifecycle_guard.take();
                         let object_lock_config_snapshot = _object_lock_config_snapshot.take();
                         let decommission_object_lock_guard = std::mem::take(&mut _decommission_object_lock_guard);
                         let decommission_capacity_guard = _decommission_capacity_guard.take();
-                        let cleanup_bucket = commit_bucket.clone();
-                        let cleanup_object = commit_object.clone();
                         let heal_set = commit_set.clone();
                         let cleanup_set = commit_set.clone();
                         let cleanup_tmp_dir = commit_tmp_dir.clone();
@@ -6619,7 +6621,7 @@ impl SetDisks {
                                 decommission_object_lock_guard,
                                 decommission_capacity_guard,
                             ),
-                            request,
+                            (commit_bucket.clone(), commit_object.clone()),
                             move || async move {
                                 if let Some((fence_disks, fence_tokens, fence_bucket, fence_object)) = tail_quota_fences {
                                     let _ = SetDisks::release_quota_mutation_fences(
@@ -6641,6 +6643,7 @@ impl SetDisks {
                                 decommission_object_lock_guard,
                                 decommission_capacity_guard,
                             ),
+                                  (cleanup_bucket, cleanup_object),
                                   targets,
                                   old_current_source_all_successful_checked,
                                   all_online_local_succeeded| {
@@ -6706,8 +6709,12 @@ impl SetDisks {
                                     );
                                 })
                             },
-                            move |request| {
-                                let receipt = heal_set.enqueue_rename_tail_repair(request, commit_write_completion, tmp_id);
+                            move |location| {
+                                let receipt = heal_set.enqueue_rename_tail_repair(
+                                    repair_request(location),
+                                    commit_write_completion,
+                                    tmp_id,
+                                );
                                 async move {
                                     let _ = receipt.await;
                                 }
@@ -6818,18 +6825,7 @@ impl SetDisks {
                         1.0,
                     );
                     let heal_submit_started = rustfs_io_metrics::put_stage_timer();
-                    let mut request = rustfs_heal_contracts::heal_channel::create_heal_request_with_options(
-                        commit_bucket.clone(),
-                        Some(commit_object.clone()),
-                        false,
-                        Some(HealChannelPriority::Normal),
-                        Some(commit_set.pool_index),
-                        Some(commit_set.set_index),
-                    );
-                    request.object_version_id = committed_version_id
-                        .or_else(|| commit_version_suspended.then(Uuid::nil))
-                        .map(|version_id| version_id.to_string());
-                    request.expected_bucket_incarnation_id = source_bucket_incarnation_id;
+                    let request = repair_request((commit_bucket.clone(), commit_object.clone()));
                     let receipt = commit_set.enqueue_rename_tail_repair(request, commit_write_completion, tmp_id);
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_HEAL_SUBMIT,

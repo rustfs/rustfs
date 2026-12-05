@@ -531,7 +531,9 @@ async fn committed_delete_generation_conflict_parks_partial_write_until_recheck(
 #[tokio::test]
 async fn degraded_put_releases_same_key_while_repair_admission_is_stalled() {
     use rustfs_common::mrf_channel::init_durable_mrf_channel;
-    use rustfs_heal_contracts::heal_channel::{HealAdmissionResult, HealChannelCommand, HealRequestSource, init_heal_channel};
+    use rustfs_heal_contracts::heal_channel::{
+        BestEffortHealCommand, HealAdmissionResult, HealRequestSource, init_heal_channels_with_best_effort,
+    };
     use tokio::time::timeout;
 
     temp_env::async_with_vars(
@@ -561,7 +563,7 @@ async fn degraded_put_releases_same_key_while_repair_admission_is_stalled() {
             }
             set.disks.write().await[12..].fill(None);
             let mut durable = init_durable_mrf_channel().expect("own the durable admission receiver");
-            let mut heal = init_heal_channel().expect("own the fallback admission receiver");
+            let (_legacy, _canonical, mut heal) = init_heal_channels_with_best_effort().expect("own the fallback admission receiver");
             let env = &env;
             let first = put(env, bucket, object, b"first PUT", false);
             tokio::pin!(first);
@@ -620,14 +622,11 @@ async fn degraded_put_releases_same_key_while_repair_admission_is_stalled() {
                 result = &mut first => panic!("first PUT returned before fallback: {result:?}"),
                 command = timeout(Duration::from_secs(15), async {
                     loop {
-                        let command = heal.recv().await.expect("heal channel remains open");
-                        if let HealChannelCommand::Start { request, response_tx } = command {
-                            if request.source == HealRequestSource::Mrf {
-                                break (request, response_tx);
-                            }
-                            // A same-key overwrite can independently report old-data residue.
-                            let _ = response_tx.send(Ok(HealAdmissionResult::Accepted));
+                        let BestEffortHealCommand { request, response_tx } = heal.recv().await.expect("heal channel remains open");
+                        if request.source == HealRequestSource::Mrf {
+                            break (request, response_tx.expect("fallback waits for an admission reply"));
                         }
+                        assert!(response_tx.is_none(), "old-data cleanup only enqueues");
                     }
                 }) => command.expect("durable timeout attempts fallback"),
             };
@@ -639,8 +638,8 @@ async fn degraded_put_releases_same_key_while_repair_admission_is_stalled() {
                 .await
                 .expect("fallback cannot hold the PUT indefinitely");
             assert!(
-                response_tx.send(Ok(HealAdmissionResult::Accepted)).is_ok(),
-                "queued fallback remains able to reach the manager"
+                response_tx.send(Ok(HealAdmissionResult::Accepted)).is_err(),
+                "the timed-out caller drops its receipt while leaving the command for the manager"
             );
             assert_payload(env, bucket, object, None, b"second PUT").await;
         },
