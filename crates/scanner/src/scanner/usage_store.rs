@@ -779,7 +779,8 @@ where
         disk_io_cancel,
         crate::storage_api::ecstore_with_rpc_background_request(
             scanner_usage_rpc_background_request(),
-            store_data_usage_in_backend_with_outcome_inner(
+            // Keep the persistence loop out of the nested RPC task-local futures.
+            Box::pin(store_data_usage_in_backend_with_outcome_inner(
                 ctx,
                 storeapi,
                 receiver,
@@ -787,7 +788,7 @@ where
                 initial_baseline,
                 publication_fence,
                 route_probe,
-            ),
+            )),
         ),
     )
     .await
