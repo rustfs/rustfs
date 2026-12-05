@@ -203,8 +203,8 @@ class MuslStaticLinkageTests(unittest.TestCase):
         static_pie = (
             "\nDynamic section at offset 0x2d00 contains 6 entries:\n"
             "  Tag        Type                         Name/Value\n"
-            " 0x0000000000000007 (RELA)               0x560\n"
-            " 0x0000000000000008 (RELASZ)             4096 (bytes)\n"
+            " 0x0000000000000019 (INIT_ARRAY)         0x560\n"
+            " 0x000000000000001b (INIT_ARRAYSZ)       16 (bytes)\n"
             " 0x000000006ffffffb (FLAGS_1)            Flags: PIE\n"
             " 0x0000000000000000 (NULL)               0x0\n"
         )
