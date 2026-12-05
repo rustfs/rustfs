@@ -1,53 +1,51 @@
-# One-off feature-lane fixture verification on the verification branch only.
+# One-off resync verification on the verification branch only.
 name: e2e-distributed
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  cold-fill-fixture:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3439-cold-fill-http3'
-    name: Conditional GET replacement fixture
-    # Match the protocol feature lane's native Linux environment and linking capacity.
+  resync-restart:
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3419-resync-001c2e816'
+    name: Bucket and site resync restart
+    # Match the replication lane's native Linux build and dual-server capacity.
     runs-on: sm-standard-4
-    timeout-minutes: 75
+    timeout-minutes: 60
     env:
       NO_PROXY: 127.0.0.1,localhost
       HTTP_PROXY: ''
       HTTPS_PROXY: ''
-      CARGO_BUILD_JOBS: '2'
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
     steps:
-      - name: Checkout exact fixture fix
+      - name: Checkout exact resync fix
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: 17c52fc222e77cf8bb3aabf0b682221882af60ef
+          ref: 6ab7317886159847036e7f207cc76e6fc66412f0
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 17c52fc222e77cf8bb3aabf0b682221882af60ef
+          test "$(git rev-parse HEAD)" = 6ab7317886159847036e7f207cc76e6fc66412f0
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-feat-proto
+          cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
-      - name: Prepare protocol test state
-        run: chmod go-w "$(realpath "$HOME")"
-      - name: Run both replacement fixture cases
+      - name: Build exact-source test binary
+        run: python3 scripts/e2e_binary.py build --bins
+      - name: Run both resync restart cases
         run: |
           set -euo pipefail
-          cargo nextest run --locked --profile ci -p rustfs -p rustfs-protocols --features http3,swift \
-            -E 'test(=app::object::get::tests::conditional_get_rechecks_generation_before_fallback_body) | test(=app::object::get::tests::execute_get_object_generation_change_bypasses_old_cold_fill_plan)' \
+          python3 scripts/e2e_binary.py run -- cargo nextest run --locked \
+            --profile e2e-repl-nightly -p e2e_test \
+            -E 'test(=replication_extension_test::test_bucket_resync_restart_revisits_objects_before_out_of_order_checkpoint) | test(=replication_extension_test::test_site_replication_resync_lifecycle_survives_real_server_restart)' \
             --no-tests fail --retries 0 --success-output final
-      - name: Lint RustFS test targets
-        run: cargo clippy --locked -p rustfs --lib --tests --features http3,swift -- -D warnings
       - name: Upload test evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: cold-fill-http3-evidence
-          path: target/nextest/ci/junit.xml
+          name: resync-restart-evidence
+          path: target/nextest/e2e-repl-nightly/junit.xml
           if-no-files-found: warn
