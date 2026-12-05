@@ -50,6 +50,7 @@ ALL_TARGETS = (
     "fuzz_kms_envelope",
     "fuzz_s3_select_sql",
     "fuzz_s3_sigv4_and_xml",
+    "heal_admission",
     "local_metadata",
     "notify_xml",
     "path_containment",
@@ -87,6 +88,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
         "crates/utils/**",
         "rustfs/src/auth.rs",
     ),
+    "heal_admission": ("crates/heal-contracts/**", "crates/heal/**", "crates/ecstore/src/set_disk/**"),
     "local_metadata": ("crates/filemeta/**", "crates/utils/**"),
     "notify_xml": ("crates/notify/**",),
     "path_containment": ("crates/ecstore/**", "crates/utils/**"),
@@ -390,6 +392,17 @@ class SelectTargetsTests(unittest.TestCase):
                 self.assertEqual(result["targets"], expected_targets)
                 self.assertTrue(result["run_mutants"])
 
+    def test_heal_contracts_changes_select_background_admission(self) -> None:
+        result = select_from_changed_files(
+            event_name="pull_request",
+            mode="smoke",
+            max_total_time=60,
+            registered=list(ALL_TARGETS),
+            changed_files=["crates/heal-contracts/src/heal_channel.rs"],
+        )
+        self.assertEqual(result["targets"], ["heal_admission"])
+        self.assertFalse(result["run_mutants"])
+
     def test_docs_only_and_unrelated_paths_record_explicit_na(self) -> None:
         registered = list(ALL_TARGETS)
         docs = select_from_changed_files(
@@ -464,7 +477,7 @@ class SelectTargetsTests(unittest.TestCase):
 
     def test_manifest_matches_selector_and_direct_deps_are_covered(self) -> None:
         registered = load_manifest_targets(ROOT)
-        self.assertEqual(len(registered), 13)
+        self.assertEqual(tuple(registered), ALL_TARGETS)
         manifest = tomllib.loads((ROOT / "fuzz/Cargo.toml").read_text(encoding="utf-8"))
         all_rule_paths = {p for rules in TARGET_PATH_RULES.values() for p in rules}
         for dep in manifest.get("dependencies", {}).values():
