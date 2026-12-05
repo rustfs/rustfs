@@ -529,7 +529,7 @@ mod tests {
             use crate::app::storage_api::object_usecase::access::RequestedObjectLockRetention;
             use crate::app::storage_api::object_usecase::{StorageObjectOptions, StoragePutObjReader};
             use crate::app::storage_api::test::contract::{bucket::MakeBucketOptions, object::ObjectIO as _};
-            use crate::app::storage_api::test::{LocalPublicationPause, LocalPublicationStage, find_local_disk_by_ref};
+            use crate::app::storage_api::test::{LocalPublicationPause, LocalPublicationStage::Rename, find_local_disk_by_ref};
             use http::{Extensions, Method, Uri};
             use rustfs_concurrency::adaptive::AdaptiveAdmission;
             use std::num::NonZeroU16;
@@ -578,9 +578,8 @@ mod tests {
                 .find(|endpoint| endpoint.is_local)
                 .expect("local endpoint");
             let disk = find_local_disk_by_ref(&endpoint.to_string()).await.expect("local disk");
-            let mut pause =
-                LocalPublicationPause::install(&disk, &bucket, "cancelled/xl.meta", LocalPublicationStage::Rename)
-                    .expect("pause native retention publication");
+            let mut pause = LocalPublicationPause::install(&disk, &bucket, "cancelled/xl.meta", Rename)
+                .expect("pause native retention publication");
 
             let admission = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
             let context = crate::app::runtime_sources::current_app_context().expect("application context");
