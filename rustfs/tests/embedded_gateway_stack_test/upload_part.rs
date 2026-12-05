@@ -213,6 +213,69 @@ fn gateway_upload_part_wire_contract() {
     super::super::with_stack(super::super::GATEWAY, |server| upload_part_contract(server, true));
 }
 
+#[test]
+#[serial_test::serial]
+fn gateway_upload_part_requires_declared_checksum() {
+    super::super::with_stack(super::super::GATEWAY, |server| async move {
+        super::super::create_bucket_in_the_store(BUCKET).await;
+        let endpoint = server.endpoint();
+        let wire = WireClient {
+            endpoint: &endpoint,
+            access_key: server.access_key(),
+            secret_key: server.secret_key(),
+        };
+        let path = format!("{BUCKET}/{KEY}");
+        let start = wire
+            .request(
+                "POST",
+                &format!("/{path}?uploads="),
+                b"",
+                &[("x-amz-checksum-algorithm", "SHA256")],
+                Some(0),
+            )
+            .await;
+        assert_reply(&start, 200, None, None);
+        let id = xml_field(&start, "UploadId").expect("declared-checksum upload ID");
+        let wrong_value = &[("x-amz-checksum-sha256", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")];
+        let missing = upload(&wire, &path, id, 1, b"hello", &[], Some(5)).await;
+        let other = upload(&wire, &path, id, 1, b"hello", &BOTH_CHECKSUMS[..1], Some(5)).await;
+        let wrong = upload(&wire, &path, id, 1, b"hello", wrong_value, Some(5)).await;
+        assert_reply(&missing, 400, Some("InvalidRequest"), None);
+        assert_reply(&other, 400, Some("InvalidRequest"), None);
+        for reply in [&missing, &other] {
+            let message = xml_field(reply, "Message").expect("required checksum header in error");
+            assert!(message.contains("x-amz-checksum-sha256"), "{message}");
+        }
+        assert_reply(
+            &wrong,
+            400,
+            Some("BadDigest"),
+            Some("The SHA256 you specified did not match the calculated checksum."),
+        );
+
+        let store = super::super::get_global_app_context().unwrap().object_store();
+        let options = Default::default();
+        assert!(
+            store
+                .list_object_parts(BUCKET, KEY, id, None, 20, &options)
+                .await
+                .unwrap()
+                .parts
+                .is_empty()
+        );
+        let good = upload(&wire, &path, id, 1, b"hello", &BOTH_CHECKSUMS[1..], Some(5)).await;
+        assert_reply(&good, 200, None, None);
+        assert_eq!(good.headers.get("x-amz-checksum-sha256").map(String::as_str), Some(BOTH_CHECKSUMS[1].1));
+
+        let control = wire.request("POST", &format!("/{path}?uploads="), b"", &[], Some(0)).await;
+        assert_reply(&control, 200, None, None);
+        let control_id = xml_field(&control, "UploadId").expect("unconfigured upload ID");
+        let no_checksum = upload(&wire, &path, control_id, 1, b"hello", &[], Some(5)).await;
+        assert_reply(&no_checksum, 200, None, None);
+        server.shutdown().await;
+    });
+}
+
 async fn scoped_user(server: super::super::RustFSServer) {
     const USER: &str = "uploadpartscoped";
     let endpoint = server.endpoint();
