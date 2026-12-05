@@ -1830,6 +1830,83 @@ fn clear_host_timeout_degradation(addr: &str) {
     peer_health_for_addr(addr).clear_degradation();
 }
 
+/// Tracks peer hosts that recently exhibited slow RPC/stream-open latency or
+/// lost a reader-setup hedge so `DataBlocksFirst` opens healthy fast drives
+/// first without marking the peer offline. Scoped by Tokio runtime ID so
+/// parallel tests (including paused-clock tests) stay isolated.
+const HOST_SLOW_READ_THRESHOLD: Duration = Duration::from_millis(500);
+const HOST_SLOW_READ_RECOVERY_THRESHOLD: Duration = Duration::from_millis(250);
+const HOST_SLOW_READ_TTL: Duration = Duration::from_secs(10);
+
+type HostSlowReadKey = (Option<tokio::runtime::Id>, String);
+
+static HOST_SLOW_READ_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static HOST_SLOW_READ_PEERS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<HostSlowReadKey, tokio::time::Instant>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn current_slow_read_runtime() -> Option<tokio::runtime::Id> {
+    tokio::runtime::Handle::try_current().ok().map(|handle| handle.id())
+}
+
+fn is_slow_read_entry_active(now: tokio::time::Instant, until: tokio::time::Instant) -> bool {
+    until > now && until.saturating_duration_since(now) <= HOST_SLOW_READ_TTL
+}
+
+fn record_host_slow_read(addr: &str) {
+    let runtime_id = current_slow_read_runtime();
+    let now = tokio::time::Instant::now();
+    let until = now + HOST_SLOW_READ_TTL;
+    let Ok(mut map) = HOST_SLOW_READ_PEERS.lock() else {
+        return;
+    };
+    map.retain(|(entry_rt, _), existing| *entry_rt != runtime_id || is_slow_read_entry_active(now, *existing));
+    map.insert((runtime_id, addr.to_owned()), until);
+    HOST_SLOW_READ_COUNT.store(map.len(), Ordering::Release);
+}
+
+fn clear_host_slow_read(addr: &str) {
+    if HOST_SLOW_READ_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let runtime_id = current_slow_read_runtime();
+    let Ok(mut map) = HOST_SLOW_READ_PEERS.lock() else {
+        return;
+    };
+    if map.remove(&(runtime_id, addr.to_owned())).is_some() {
+        HOST_SLOW_READ_COUNT.store(map.len(), Ordering::Release);
+    }
+}
+
+fn is_host_slow_read(addr: &str) -> bool {
+    if HOST_SLOW_READ_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let runtime_id = current_slow_read_runtime();
+    let now = tokio::time::Instant::now();
+    let Ok(mut map) = HOST_SLOW_READ_PEERS.lock() else {
+        return false;
+    };
+    let key = (runtime_id, addr.to_owned());
+    match map.get(&key).copied() {
+        Some(until) if is_slow_read_entry_active(now, until) => true,
+        Some(_) => {
+            map.remove(&key);
+            HOST_SLOW_READ_COUNT.store(map.len(), Ordering::Release);
+            false
+        }
+        None => false,
+    }
+}
+
+fn observe_host_read_latency(addr: &str, elapsed: Duration) {
+    if elapsed >= HOST_SLOW_READ_THRESHOLD {
+        record_host_slow_read(addr);
+    } else if elapsed < HOST_SLOW_READ_RECOVERY_THRESHOLD {
+        clear_host_slow_read(addr);
+    }
+}
+
 fn claim_control_channel_prewarm(addr: &str) -> bool {
     let Ok(mut prewarmed) = PREWARMED_PEERS.lock() else {
         return false;
@@ -1935,6 +2012,68 @@ impl RemoteDisk {
         }
     }
 
+    pub(crate) async fn try_publish_prepared_delete(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+    ) -> Result<Option<(crate::disk::DeleteRecoveryJournal, bool, bool)>> {
+        match self
+            .recover_delete_transaction(
+                volume,
+                DeleteRecoveryRpcOperation::TryPublishPrepared {
+                    object: object.to_owned(),
+                    transaction,
+                },
+            )
+            .await
+        {
+            Ok(DeleteRecoveryRpcReply::TryPublishedPrepared(result)) => {
+                Ok(result.map(|(journal, sole, satisfied)| (*journal, sole, satisfied)))
+            }
+            Ok(_) => Err(Error::FileCorrupt),
+            Err(error)
+                if matches!(error, Error::MethodNotAllowed | Error::UnsupportedDisk)
+                    || matches!(&error, Error::Io(source) if crate::cluster::rpc::client::embedded_tonic_status(source)
+                    .is_some_and(|status| matches!(status.code(), tonic::Code::Unimplemented | tonic::Code::InvalidArgument))) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn try_finish_and_finalize_prepared_delete(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+        journal: &crate::disk::DeleteRecoveryJournal,
+    ) -> Result<bool> {
+        match self
+            .recover_delete_transaction(
+                volume,
+                DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared {
+                    object: object.to_owned(),
+                    transaction,
+                    journal: Box::new(journal.clone()),
+                },
+            )
+            .await
+        {
+            Ok(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPrepared(done)) => Ok(done),
+            Ok(_) => Err(Error::FileCorrupt),
+            Err(error)
+                if matches!(error, Error::MethodNotAllowed | Error::UnsupportedDisk)
+                    || matches!(&error, Error::Io(source) if crate::cluster::rpc::client::embedded_tonic_status(source)
+                    .is_some_and(|status| matches!(status.code(), tonic::Code::Unimplemented | tonic::Code::InvalidArgument))) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn recover_delete_transaction(
         &self,
         volume: &str,
@@ -1958,6 +2097,8 @@ impl RemoteDisk {
             DeleteRecoveryRpcOperation::ApplyVersions { .. }
                 | DeleteRecoveryRpcOperation::Settle { .. }
                 | DeleteRecoveryRpcOperation::SettleBounded(_)
+                | DeleteRecoveryRpcOperation::TryPublishPrepared { .. }
+                | DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared { .. }
         ) {
             Some(crate::disk::get_delete_recovery_timeout()?)
         } else {
@@ -2363,7 +2504,22 @@ impl RemoteDisk {
         if self.external_streams {
             return transport.open_read(request).await;
         }
-        let reader = Self::open_read_with_retry(transport.as_ref(), request.clone()).await?;
+        let open_started = time::Instant::now();
+        let reader = match Self::open_read_with_retry(transport.as_ref(), request.clone()).await {
+            Ok(reader) => {
+                observe_host_read_latency(&self.addr, open_started.elapsed());
+                reader
+            }
+            Err(err) => {
+                if matches!(err, DiskError::Timeout)
+                    || Self::is_retryable_open_read_error(&err)
+                    || is_network_like_disk_error(&err)
+                {
+                    record_host_slow_read(&self.addr);
+                }
+                return Err(err);
+            }
+        };
         Ok(Box::new(RetryingRemoteReader::new_with_timeouts(
             reader,
             transport,
@@ -2739,6 +2895,7 @@ impl RemoteDisk {
             let result = Self::perform_recovery_probe(&addr, &endpoint, &peer_health).await;
             last_probe_completed = Some(time::Instant::now());
             if result.is_ok() {
+                clear_host_slow_read(&addr);
                 rustfs_io_metrics::internode_metrics::record_peer_reachable(&addr);
                 let current_boot_epoch = crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&addr);
                 let peer_restarted = did_peer_restart_since_online(
@@ -2787,8 +2944,24 @@ impl RemoteDisk {
     /// never engages host-level fast-fail while a `SIGSTOP`'d peer holding 4
     /// drives fast-fails immediately on subsequent requests.
     pub(crate) fn record_straggler_timeout_if_stalled(&self, host_completed_before: u64) {
+        record_host_slow_read(&self.addr);
         self.peer_health
             .record_timeout_if_stalled(&self.endpoint.to_string(), host_completed_before);
+    }
+
+    /// Record that this remote disk lost a `DataBlocksFirst` reader-setup hedge
+    /// so subsequent GETs open healthy fast drives first.
+    pub(crate) fn record_read_setup_straggler(&self) {
+        record_host_slow_read(&self.addr);
+    }
+
+    /// Whether this remote disk should be deprioritized behind healthy fast
+    /// drives during `DataBlocksFirst` reader setup.
+    pub(crate) fn is_deprioritized_for_read_setup(&self) -> bool {
+        self.health.is_faulty()
+            || self.runtime_state() != RuntimeDriveHealthState::Online
+            || self.peer_health.is_degraded()
+            || is_host_slow_read(&self.addr)
     }
 
     pub(crate) fn host_completed_ops(&self) -> u64 {
@@ -2824,6 +2997,7 @@ impl RemoteDisk {
         else {
             return false;
         };
+        clear_host_slow_read(&self.addr);
         rustfs_io_metrics::internode_metrics::record_peer_reachable(&self.addr);
         let became_online = self
             .health
@@ -3118,11 +3292,23 @@ impl RemoteDisk {
         self.health.last_started.store(now, std::sync::atomic::Ordering::Relaxed);
         let _waiting_guard = self.health.waiting_guard();
 
+        let op_started = time::Instant::now();
         let drive_completed_before = self.health.completed_ops();
         let host_completed_before = self.peer_health.dispatch_progress();
 
         if timeout_duration == Duration::ZERO {
             let operation_result = operation().await;
+            if operation_result.is_ok() {
+                if op != "walk_dir" {
+                    observe_host_read_latency(&self.addr, op_started.elapsed());
+                }
+            } else if operation_result
+                .as_ref()
+                .err()
+                .is_some_and(|err| !err.is_metacache_output_stream_closed() && is_network_like_disk_error(err))
+            {
+                record_host_slow_read(&self.addr);
+            }
             self.record_operation_outcome_progress(&operation_result);
             self.handle_network_like_error(
                 op,
@@ -3142,6 +3328,17 @@ impl RemoteDisk {
         match result {
             Ok(operation_result) => {
                 // Log success/progress; the waiting guard balances every exit path.
+                if operation_result.is_ok() {
+                    if op != "walk_dir" {
+                        observe_host_read_latency(&self.addr, op_started.elapsed());
+                    }
+                } else if operation_result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|err| !err.is_metacache_output_stream_closed() && is_network_like_disk_error(err))
+                {
+                    record_host_slow_read(&self.addr);
+                }
                 self.record_operation_outcome_progress(&operation_result);
                 self.handle_network_like_error(
                     op,
@@ -3155,6 +3352,7 @@ impl RemoteDisk {
                 operation_result
             }
             Err(_) => {
+                record_host_slow_read(&self.addr);
                 self.record_timeout(op, timeout_duration);
                 if failure_health_action == FailureHealthAction::MarkFailure {
                     self.record_operation_timeout_if_stalled(
@@ -3184,10 +3382,20 @@ impl RemoteDisk {
             self.record_timeout(op, timeout_duration);
             return Err(DiskError::Timeout);
         }
+        let op_started = time::Instant::now();
         let drive_completed_before = self.health.completed_ops();
         let host_completed_before = self.peer_health.dispatch_progress();
         match time::timeout(timeout_duration, operation()).await {
             Ok(operation_result) => {
+                if operation_result.is_ok() {
+                    observe_host_read_latency(&self.addr, op_started.elapsed());
+                } else if operation_result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|err| !err.is_metacache_output_stream_closed() && is_network_like_disk_error(err))
+                {
+                    record_host_slow_read(&self.addr);
+                }
                 // Server-streaming batch headers prove the peer's gRPC server responded, NOT
                 // that the representative drive `self` has executed its individual disk item yet.
                 self.record_host_only_outcome_progress(&operation_result);
@@ -3217,6 +3425,7 @@ impl RemoteDisk {
                 operation_result
             }
             Err(_) => {
+                record_host_slow_read(&self.addr);
                 self.record_timeout(op, timeout_duration);
                 if self.health.completed_ops() == drive_completed_before
                     && !self.peer_health.has_progressed_since(host_completed_before)
@@ -5738,7 +5947,8 @@ impl DiskAPI for RemoteDisk {
                             Ok(reader) => reader,
                             Err(err) => {
                                 if attempt == 1 && Self::is_retryable_walk_dir_error(&err) {
-                                    warn!(
+                                    record_host_slow_read(&self.addr);
+                                    debug!(
                                         endpoint = %self.endpoint,
                                         addr = %self.addr,
                                         disk = %disk_for_log,
@@ -5820,7 +6030,22 @@ impl DiskAPI for RemoteDisk {
         if self.external_streams {
             return self.data_transport.open_read_chunks(request).await;
         }
-        let reader = self.open_read_chunks_with_retry(request.clone()).await?;
+        let open_started = time::Instant::now();
+        let reader = match self.open_read_chunks_with_retry(request.clone()).await {
+            Ok(reader) => {
+                observe_host_read_latency(&self.addr, open_started.elapsed());
+                reader
+            }
+            Err(err) => {
+                if matches!(err, DiskError::Timeout)
+                    || Self::is_retryable_open_read_error(&err)
+                    || is_network_like_disk_error(&err)
+                {
+                    record_host_slow_read(&self.addr);
+                }
+                return Err(err);
+            }
+        };
         Ok(reader.map(|reader| {
             Box::new(RetryingRemoteChunkReader::new_with_timeouts(
                 reader,
@@ -16647,6 +16872,39 @@ mod tests {
         assert!(
             disk.peer_health.dispatch_progress() > host_before,
             "authenticated boot-epoch rotation reply proves host gRPC progress"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn host_slow_read_tracking_deprioritizes_slow_peer_and_recovers_on_fast_reply_or_ttl() {
+        let transport = RecordingInternodeDataTransport::default();
+        let disk = new_remote_disk_with_transport(Arc::new(transport)).await;
+
+        assert!(!disk.is_deprioritized_for_read_setup(), "healthy peer must not start deprioritized");
+
+        disk.record_read_setup_straggler();
+        assert!(
+            disk.is_deprioritized_for_read_setup(),
+            "straggler peer must be deprioritized for read setup"
+        );
+
+        // A fast stream open clears the slow-peer hint immediately.
+        let _reader = disk
+            .read_file_stream("bucket", "object/part.1", 0, 16)
+            .await
+            .expect("fast open should succeed");
+        assert!(
+            !disk.is_deprioritized_for_read_setup(),
+            "fast stream open must clear slow-peer deprioritization"
+        );
+
+        // Slow-peer TTL also auto-expires without traffic.
+        disk.record_read_setup_straggler();
+        assert!(disk.is_deprioritized_for_read_setup());
+        tokio::time::advance(HOST_SLOW_READ_TTL + Duration::from_millis(10)).await;
+        assert!(
+            !disk.is_deprioritized_for_read_setup(),
+            "slow-peer deprioritization must expire after TTL"
         );
     }
 }

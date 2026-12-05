@@ -103,8 +103,9 @@ impl WarmBackendS3 {
                 return Err(std::io::Error::other(err.to_string()));
             }
         };
+        let allow_peer_loopback = crate::bucket::remote_s3_client::url_matches_configured_cluster_peer(&u);
         let dns_resolver = OutboundPolicy::default()
-            .resolver_for_allow_private(&u)
+            .resolver_for_storage_endpoint(&u, true, allow_peer_loopback)
             .map_err(|err| std::io::Error::other(format!("tier endpoint is not allowed: {err}")))?;
 
         let has_web_identity_token_file = !conf.aws_role_web_identity_token_file.is_empty();

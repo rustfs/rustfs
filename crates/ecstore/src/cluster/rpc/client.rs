@@ -1057,6 +1057,7 @@ pub(crate) fn set_peer_authenticated_boot_epoch_for_addr_for_test(addr: &str, bo
         && old_epoch != new_epoch
     {
         super::internode_data_transport::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+        let _ = rustfs_lock::client::local::promote_authenticated_owner_incarnation(&audience, new_epoch);
         super::remote_locker::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
         super::remote_disk::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
     }
@@ -1200,6 +1201,7 @@ fn apply_peer_capabilities_response(
     );
 }
 
+#[cfg(test)]
 fn apply_peer_capabilities_response_for_connection(
     audience: String,
     sent_state: PeerReplayStateSnapshot,
@@ -1207,7 +1209,27 @@ fn apply_peer_capabilities_response_for_connection(
     msgpack_response: Option<std::io::Result<AuthenticatedPeerMsgpackCapabilities>>,
     current_connection: Option<GrpcConnectionSnapshot>,
 ) {
-    let mut changed_boot_epoch: Option<(Uuid, Uuid)> = None;
+    apply_peer_capabilities_response_for_connection_inner(
+        audience,
+        sent_state,
+        replay_response,
+        msgpack_response,
+        current_connection,
+        false,
+    );
+}
+
+fn apply_peer_capabilities_response_for_connection_inner(
+    audience: String,
+    sent_state: PeerReplayStateSnapshot,
+    replay_response: std::io::Result<AuthenticatedPeerReplayCapabilities>,
+    msgpack_response: Option<std::io::Result<AuthenticatedPeerMsgpackCapabilities>>,
+    current_connection: Option<GrpcConnectionSnapshot>,
+    allow_revoked_legacy_rollback: bool,
+) {
+    let mut changed_boot_epoch: Option<(Uuid, Uuid, bool)> = None;
+    let mut first_authenticated_boot: Option<(Uuid, bool)> = None;
+    let new_peer_has_dynamic_replay_cache = replay_response.as_ref().is_ok_and(|response| response.dynamic_replay_cache);
     if let Ok(mut states) = PEER_REPLAY_STATES.lock() {
         let current_snapshot = states.snapshot(&audience, sent_state.connection);
         let current_state = current_snapshot.replay;
@@ -1225,6 +1247,12 @@ fn apply_peer_capabilities_response_for_connection(
             .ok()
             .filter(|response| response.dynamic_replay_cache)
             .map(|response| response.boot_epoch);
+        let authenticated_legacy_rollback = matches!(
+            &replay_response,
+            Ok(response)
+                if !response.dynamic_replay_cache
+                    && Some(response.boot_epoch) != current_state.boot_epoch
+        ) && !internode_rpc_body_digest_strict();
         match (sent_state.replay.cache_capability, current_state.cache_capability, response_capability) {
             (None, None, Some(boot_epoch))
             | (Some(PeerReplayCapability::Revoked), Some(PeerReplayCapability::Revoked), Some(boot_epoch)) => {
@@ -1252,7 +1280,16 @@ fn apply_peer_capabilities_response_for_connection(
                 }),
                 None,
             ) if sent_boot_epoch == current_boot_epoch => {
-                next_state.cache_capability = Some(PeerReplayCapability::Revoked);
+                if authenticated_legacy_rollback {
+                    next_state.cache_capability = None;
+                } else {
+                    next_state.cache_capability = Some(PeerReplayCapability::Revoked);
+                }
+            }
+            (Some(PeerReplayCapability::Revoked), Some(PeerReplayCapability::Revoked), None)
+                if allow_revoked_legacy_rollback && authenticated_legacy_rollback =>
+            {
+                next_state.cache_capability = None;
             }
             _ => {}
         }
@@ -1261,7 +1298,11 @@ fn apply_peer_capabilities_response_for_connection(
             states.msgpack_by_channel.remove(&audience);
             states.rename_batch_rejections.remove(&audience);
             if let (Some(old_epoch), Some(new_epoch)) = (current_state.boot_epoch, next_state.boot_epoch) {
-                changed_boot_epoch = Some((old_epoch, new_epoch));
+                changed_boot_epoch = Some((old_epoch, new_epoch, new_peer_has_dynamic_replay_cache));
+            } else if current_state.boot_epoch.is_none()
+                && let Some(new_epoch) = next_state.boot_epoch
+            {
+                first_authenticated_boot = Some((new_epoch, new_peer_has_dynamic_replay_cache));
             }
         }
         if next_state.cache_capability == Some(PeerReplayCapability::Revoked) {
@@ -1291,10 +1332,28 @@ fn apply_peer_capabilities_response_for_connection(
         }
         states.replay.insert(audience.clone(), next_state);
     }
-    if let Some((old_epoch, new_epoch)) = changed_boot_epoch {
-        super::internode_data_transport::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+    if let Some((old_epoch, new_epoch, capable)) = changed_boot_epoch {
+        super::internode_data_transport::on_authenticated_peer_boot_epoch_changed_with_capability(
+            &audience, old_epoch, new_epoch, capable,
+        );
+        let retired_active = rustfs_lock::client::local::promote_authenticated_owner_incarnation(&audience, new_epoch);
+        let _ = rustfs_lock::client::local::reclaim_stale_local_guards_for_authenticated_incarnation_sync(
+            &audience,
+            new_epoch,
+            retired_active,
+        );
         super::remote_locker::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
         super::remote_disk::on_authenticated_peer_boot_epoch_changed(&audience, old_epoch, new_epoch);
+    } else if let Some((new_epoch, capable)) = first_authenticated_boot {
+        let retired_active = rustfs_lock::client::local::promote_authenticated_owner_incarnation(&audience, new_epoch);
+        let _ = rustfs_lock::client::local::reclaim_stale_local_guards_for_authenticated_incarnation_sync(
+            &audience,
+            new_epoch,
+            retired_active,
+        );
+        if capable {
+            super::internode_data_transport::on_authenticated_peer_capable_first_boot(&audience);
+        }
     }
 }
 
@@ -1469,12 +1528,13 @@ where
                 } else {
                     None
                 };
-                apply_peer_capabilities_response_for_connection(
+                apply_peer_capabilities_response_for_connection_inner(
                     audience,
                     sent_state,
                     response_state,
                     msgpack_response,
                     current_connection,
+                    force_boot_epoch_probe,
                 );
                 if let Some((audience, connection, boot_epoch)) = rejection {
                     remember_rename_batch_rejection(audience, connection, boot_epoch);
@@ -3162,6 +3222,41 @@ mod tests {
         clear_peer_capability(audience);
     }
 
+    #[test]
+    fn authenticated_legacy_rollback_unpins_capability_and_rejects_same_epoch_strip() {
+        ensure_test_rpc_secret();
+        let audience = "legacy-rollback-capability-client-test:9000";
+        let main_epoch = Uuid::new_v4();
+        let v107_epoch = Uuid::new_v4();
+        let capable = PeerReplayState {
+            boot_epoch: Some(main_epoch),
+            cache_capability: Some(PeerReplayCapability::Capable { boot_epoch: main_epoch }),
+            msgpack_capability: None,
+        };
+        set_peer_capability(audience, capable);
+
+        // Stripping capability header under the SAME boot_epoch must fail closed -> Revoked.
+        apply_peer_replay_response(audience.to_string(), capable, Ok(authenticated_peer_response(main_epoch, false)));
+        assert_eq!(peer_replay_state(audience).cache_capability, Some(PeerReplayCapability::Revoked));
+
+        // Reset to Capable and simulate authenticated rolling rollback to v1.0.7 (fresh boot_epoch).
+        set_peer_capability(audience, capable);
+        apply_peer_replay_response(audience.to_string(), capable, Ok(authenticated_peer_response(v107_epoch, false)));
+        assert_eq!(
+            peer_replay_state(audience),
+            PeerReplayState {
+                boot_epoch: Some(v107_epoch),
+                cache_capability: None,
+                msgpack_capability: None,
+            }
+        );
+        let mut interceptor = test_interceptor_for(audience, false);
+        interceptor
+            .call(rolling_mutation_request("Lock"))
+            .expect("authenticated rolling rollback to v1.0.7 must permit lock RPCs");
+        clear_peer_capability(audience);
+    }
+
     #[tokio::test]
     async fn revoked_replay_refresh_backs_off_after_a_failed_probe() {
         let addr = "http://127.0.0.1:1";
@@ -3512,5 +3607,158 @@ mod tests {
                 .expect("traceparent metadata should be injected");
             assert!(traceparent.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
         });
+    }
+
+    #[tokio::test]
+    async fn authenticated_first_boot_proof_promotes_new_epoch_and_reclaims_stale_inbound_guard() {
+        use rustfs_lock::{GlobalLockManager, LocalClient, LockClient, LockRequest, LockType, ObjectKey};
+
+        let audience = format!("auth-first-boot-lock-promote-{}:9000", Uuid::new_v4());
+        let old_epoch = Uuid::new_v4();
+        let new_epoch = Uuid::new_v4();
+        clear_peer_capability(&audience);
+
+        let local_client = LocalClient::with_manager(Arc::new(GlobalLockManager::new()));
+        let key = ObjectKey::new("bucket", "auth-boot-promote-key");
+        let (reclaimed_init, _) =
+            rustfs_lock::client::local::observe_inbound_owner_incarnation_and_reclaim(&audience, old_epoch, Some(1000)).await;
+        assert_eq!(reclaimed_init, 0);
+
+        let old_req = LockRequest::new(key.clone(), LockType::Exclusive, &audience)
+            .with_owner_incarnation(old_epoch)
+            .with_ttl(Duration::from_secs(30));
+        assert!(local_client.acquire_lock(&old_req).await.expect("old grant").success);
+
+        // Unverified inbound observation of new_epoch must not retire old_epoch.
+        let (reclaimed_unverified, retired_unverified) =
+            rustfs_lock::client::local::observe_inbound_owner_incarnation_and_reclaim(&audience, new_epoch, Some(1005)).await;
+        assert_eq!(reclaimed_unverified, 0);
+        assert!(retired_unverified.is_empty());
+        assert!(!rustfs_lock::client::local::is_local_owner_incarnation_retired(&audience, old_epoch));
+
+        // Authenticated boot-epoch proof promotes new_epoch, synchronously retires old_epoch,
+        // and synchronously reclaims old_epoch's orphaned guard before returning.
+        apply_peer_replay_response(
+            audience.clone(),
+            PeerReplayState::default(),
+            Ok(authenticated_peer_response(new_epoch, true)),
+        );
+        assert!(
+            rustfs_lock::client::local::is_local_owner_incarnation_retired(&audience, old_epoch),
+            "authenticated boot proof must synchronously retire previous active incarnation"
+        );
+        assert!(
+            local_client
+                .check_status(&old_req.lock_id)
+                .await
+                .expect("check old status")
+                .is_none(),
+            "authenticated boot proof must synchronously reclaim stale incarnation guard"
+        );
+
+        let new_req = LockRequest::new(key, LockType::Exclusive, &audience)
+            .with_owner_incarnation(new_epoch)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        assert!(local_client.acquire_lock(&new_req).await.expect("new grant").success);
+        assert!(local_client.release(&new_req.lock_id).await.expect("release new grant"));
+        clear_peer_capability(&audience);
+    }
+
+    #[tokio::test]
+    async fn authenticated_boot_proof_reclaims_stale_guards_synchronously_without_tokio_runtime() {
+        use rustfs_lock::{GlobalLockManager, LocalClient, LockClient, LockRequest, LockType, ObjectKey};
+
+        let audience = format!("auth-sync-no-rt-reclaim-{}:9000", Uuid::new_v4());
+        let initial_epoch = Uuid::new_v4();
+        let epoch_one = Uuid::new_v4();
+        let epoch_two = Uuid::new_v4();
+        clear_peer_capability(&audience);
+
+        let local_client = LocalClient::with_manager(Arc::new(GlobalLockManager::new()));
+        let key_first = ObjectKey::new("bucket", "sync-reclaim-first-boot");
+        let (reclaimed_init, _) =
+            rustfs_lock::client::local::observe_inbound_owner_incarnation_and_reclaim(&audience, initial_epoch, Some(1000)).await;
+        assert_eq!(reclaimed_init, 0);
+
+        let initial_req = LockRequest::new(key_first.clone(), LockType::Exclusive, &audience)
+            .with_owner_incarnation(initial_epoch)
+            .with_ttl(Duration::from_secs(30));
+        assert!(local_client.acquire_lock(&initial_req).await.expect("initial grant").success);
+
+        // 1. first_authenticated_boot on a non-Tokio OS thread must synchronously reclaim initial_epoch.
+        let audience_first = audience.clone();
+        std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "helper thread must have no Tokio runtime handle"
+            );
+            apply_peer_replay_response(
+                audience_first,
+                PeerReplayState::default(),
+                Ok(authenticated_peer_response(epoch_one, true)),
+            );
+        })
+        .join()
+        .expect("first boot sync reclaim thread should not panic");
+
+        assert!(rustfs_lock::client::local::is_local_owner_incarnation_retired(&audience, initial_epoch));
+        assert!(
+            local_client
+                .check_status(&initial_req.lock_id)
+                .await
+                .expect("check initial guard status")
+                .is_none(),
+            "first_authenticated_boot must synchronously reclaim stale guard even without Tokio Handle"
+        );
+
+        let epoch_one_req = LockRequest::new(key_first, LockType::Exclusive, &audience)
+            .with_owner_incarnation(epoch_one)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        assert!(
+            local_client
+                .acquire_lock(&epoch_one_req)
+                .await
+                .expect("epoch_one grant")
+                .success
+        );
+
+        // 2. changed_boot_epoch on a non-Tokio OS thread must synchronously reclaim epoch_one.
+        let sent_state = peer_replay_state(&audience);
+        let audience_second = audience.clone();
+        std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "helper thread must have no Tokio runtime handle"
+            );
+            apply_peer_replay_response(audience_second, sent_state, Ok(authenticated_peer_response(epoch_two, true)));
+        })
+        .join()
+        .expect("changed boot sync reclaim thread should not panic");
+
+        assert!(rustfs_lock::client::local::is_local_owner_incarnation_retired(&audience, epoch_one));
+        assert!(
+            local_client
+                .check_status(&epoch_one_req.lock_id)
+                .await
+                .expect("check epoch_one guard status")
+                .is_none(),
+            "changed_boot_epoch must synchronously reclaim stale guard even without Tokio Handle"
+        );
+
+        let epoch_two_req = LockRequest::new(ObjectKey::new("bucket", "sync-reclaim-first-boot"), LockType::Exclusive, &audience)
+            .with_owner_incarnation(epoch_two)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        assert!(
+            local_client
+                .acquire_lock(&epoch_two_req)
+                .await
+                .expect("epoch_two grant")
+                .success
+        );
+        assert!(local_client.release(&epoch_two_req.lock_id).await.expect("release epoch_two"));
+        clear_peer_capability(&audience);
     }
 }

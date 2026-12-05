@@ -97,6 +97,32 @@ impl ListBucketsIamAuthorization {
             )
             .await
     }
+
+    pub(crate) async fn has_bucket_discovery_potential(&self) -> bool {
+        if self.prepared.uses_policy_plugin() {
+            return false;
+        }
+        for action in [S3Action::ListBucketAction, S3Action::GetBucketLocationAction] {
+            if self
+                .prepared
+                .action_potential(&Args {
+                    account: &self.account,
+                    groups: &self.groups,
+                    action: Action::S3Action(action),
+                    bucket: "",
+                    conditions: &self.bucket_conditions,
+                    is_owner: self.is_owner,
+                    object: "",
+                    claims: &self.claims,
+                    deny_only: false,
+                })
+                .await
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// The same IAM-only discovery contract as ListBuckets, including its per-bucket fallback.
@@ -112,6 +138,9 @@ pub(crate) async fn query_list_buckets_permission<R: AuthorizationRequest + ?Siz
     let mut unknown = !all_known;
     let store = request_object_store(req)?;
     let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
+    if buckets.is_empty() && !unknown && authorization.has_bucket_discovery_potential().await {
+        return Ok(());
+    }
     for bucket in buckets {
         for action in [S3Action::ListBucketAction, S3Action::GetBucketLocationAction] {
             if authorization.probe_conditions_known(&bucket.name, action).await {

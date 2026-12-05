@@ -1241,15 +1241,6 @@ impl<B> EarlyResponseBodyState<B> {
     }
 }
 
-fn request_has_expect_100_continue<B>(req: &HttpRequest<B>) -> bool {
-    req.headers().get_all(http::header::EXPECT).iter().any(|value| {
-        value
-            .to_str()
-            .ok()
-            .is_some_and(|raw| raw.split(',').any(|token| token.trim().eq_ignore_ascii_case("100-continue")))
-    })
-}
-
 /// Request body passed into the S3 stack while retaining ownership of the raw transport
 /// body if an operation returns before consuming it.
 ///
@@ -1491,6 +1482,15 @@ where
     }
 }
 
+fn has_expect_100_continue(headers: &HeaderMap) -> bool {
+    headers.get_all(http::header::EXPECT).iter().any(|value| {
+        value
+            .as_bytes()
+            .split(|&b| b == b',')
+            .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"100-continue"))
+    })
+}
+
 impl<S, B, ResBody, ServiceError> Service<HttpRequest<B>> for EarlyResponseBodyService<S>
 where
     S: Service<HttpRequest<ObservedBody<EarlyResponseBody<B>>>, Response = Response<ResBody>, Error = ServiceError>
@@ -1515,15 +1515,15 @@ where
         let task_owner = self.task_owner.clone();
         let version = req.version();
         let is_http1 = matches!(version, Version::HTTP_10 | Version::HTTP_11);
-        let initial_body_empty = req.body().is_end_stream();
-        let preserve_on_drop = is_http1 && !initial_body_empty;
-        // Hyper omits the interim `100 Continue` for HTTP/1.x requests whose body is already empty
-        // (`Content-Length: 0`) or never polled. Some HTTP/1.1 S3 clients (notably `botocore`'s
-        // `AWSConnection`) treat a direct final response to `Expect: 100-continue` as an early
-        // refusal and cache its status tuple on the pooled connection, corrupting response parsing
-        // on the next `Expect: 100-continue` request if the socket stays alive. Closing the
-        // connection prevents keep-alive poisoning while keeping normal non-empty uploads reusable.
-        let expect_continue = is_http1 && request_has_expect_100_continue(&req);
+        let body_is_empty = req.body().is_end_stream();
+        let preserve_on_drop = is_http1 && !body_is_empty;
+        // hyper skips sending `100 Continue` on empty HTTP/1.x requests (`DecodedLength::ZERO`) or
+        // when a handler returns without polling the body. Older botocore clients (<= 1.42,
+        // boto/botocore#3755) still send `Expect: 100-continue` on 0-byte PUTs and leave pooled
+        // keep-alive sockets poisoned if the response stays open, deadlocking the next non-empty
+        // PUT until client read_timeout. Close the HTTP/1.x connection cleanly without affecting
+        // HTTP/2, HTTP/3, or normal non-empty uploads whose body is polled.
+        let expect_continue = is_http1 && has_expect_100_continue(req.headers());
         let mut inner = self.inner.clone();
         let mut req = req;
         let control = BodyReadControl::default();
@@ -1552,17 +1552,12 @@ where
                     Err(err) => Err(err),
                 };
             }
-
-            if expect_continue && (initial_body_empty || !state.was_polled()) {
-                return match result {
-                    Ok(mut response) => {
-                        response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
-                        Ok(response)
-                    }
-                    Err(err) => Err(err),
-                };
+            if expect_continue && (body_is_empty || !state.was_polled()) {
+                return result.map(|mut response| {
+                    response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+                    response
+                });
             }
-
             result
         })
     }
@@ -3750,8 +3745,30 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
         );
         let rejection = rpc_auth_failure_status(&e);
         if rejection.code() == tonic::Code::ResourceExhausted {
-            // Existing scoped counters describe overload without producing an
-            // authentication error log for every otherwise valid request.
+            // Rate-limit overload logs (max 1 per 10s process-wide) so operators can
+            // diagnose replay-cache admission pressure without flooding peer journals.
+            static LAST_REPLAY_EXHAUSTED_LOG_SECS: AtomicU64 = AtomicU64::new(0);
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let prev = LAST_REPLAY_EXHAUSTED_LOG_SECS.load(Ordering::Relaxed);
+            if now_secs.saturating_sub(prev) >= 10
+                && LAST_REPLAY_EXHAUSTED_LOG_SECS
+                    .compare_exchange(prev, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                warn!(
+                    event = EVENT_RPC_SIGNATURE_VERIFICATION_FAILED,
+                    component = LOG_COMPONENT_SERVER,
+                    subsystem = LOG_SUBSYSTEM_HTTP,
+                    result = "replay_admission_exhausted",
+                    failure_reason,
+                    rpc_path,
+                    rpc_service,
+                    rpc_method,
+                    "Internode RPC rejected by replay-cache admission control"
+                );
+            }
             return rejection;
         }
         if failure_reason == "stale_boot_epoch" {
@@ -7650,6 +7667,56 @@ mod tests {
         assert!(dropped.load(Ordering::Acquire));
         assert!(sender.send(Bytes::from_static(b"payload")).is_err());
         assert_eq!(bytes_polled.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn early_response_body_service_closes_http1_empty_expect_continue_request() {
+        for expect_header in ["100-continue", "100-CONTINUE", " foo , 100-continue "] {
+            let request = HttpRequest::builder()
+                .method(Method::PUT)
+                .uri("/bucket/empty")
+                .version(Version::HTTP_11)
+                .header(http::header::EXPECT, expect_header)
+                .body(http_body_util::Empty::<Bytes>::new())
+                .expect("request");
+            let mut service = EarlyResponseBodyService::new(RejectWithoutReadingBodyService, Duration::from_secs(1));
+
+            let response = service.call(request).await.expect("response");
+            assert_eq!(
+                response.headers().get(CONNECTION),
+                Some(&HeaderValue::from_static("close")),
+                "HTTP/1.1 empty-body Expect: 100-continue ({expect_header}) must close connection"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn early_response_body_service_keeps_http1_empty_request_without_expect_reusable() {
+        let request = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/bucket/empty")
+            .version(Version::HTTP_11)
+            .body(http_body_util::Empty::<Bytes>::new())
+            .expect("request");
+        let mut service = EarlyResponseBodyService::new(RejectWithoutReadingBodyService, Duration::from_secs(1));
+
+        let response = service.call(request).await.expect("response");
+        assert!(response.headers().get(CONNECTION).is_none());
+    }
+
+    #[tokio::test]
+    async fn early_response_body_service_keeps_http2_empty_expect_continue_without_connection_close() {
+        let request = HttpRequest::builder()
+            .method(Method::PUT)
+            .uri("/bucket/empty")
+            .version(Version::HTTP_2)
+            .header(http::header::EXPECT, "100-continue")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .expect("request");
+        let mut service = EarlyResponseBodyService::new(RejectWithoutReadingBodyService, Duration::from_secs(1));
+
+        let response = service.call(request).await.expect("response");
+        assert!(response.headers().get(CONNECTION).is_none());
     }
 
     mod conditional_object_http {

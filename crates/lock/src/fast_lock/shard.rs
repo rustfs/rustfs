@@ -1618,4 +1618,148 @@ mod tests {
         assert!(hits >= 1, "subsequent acquire should hit the recycled pool");
         assert!(shard.pool_hit_rate() > 0.0, "pool hit rate should rise after recycling");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_bounded_writer_preference_prevents_reader_starvation() {
+        let shard = Arc::new(LockShard::new(0));
+        let key = ObjectKey::new("bucket", "hot-key-fairness");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Continuous exclusive writers contending on the same hot key.
+        let mut writer_tasks = Vec::new();
+        for idx in 0..4 {
+            let shard = shard.clone();
+            let key = key.clone();
+            let stop = stop.clone();
+            writer_tasks.push(tokio::spawn(async move {
+                let owner: Arc<str> = Arc::from(format!("writer-{idx}"));
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    let req =
+                        ObjectLockRequest::new_write(key.clone(), owner.clone()).with_acquire_timeout(Duration::from_secs(2));
+                    if shard.acquire_lock(&req).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        assert!(shard.release_lock(&key, &owner, LockMode::Exclusive));
+                    }
+                }
+            }));
+        }
+
+        // Allow writers to establish contention.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Readers must complete promptly via bounded reader-turn instead of starving.
+        let mut reader_tasks = Vec::new();
+        for idx in 0..8 {
+            let shard = shard.clone();
+            let key = key.clone();
+            reader_tasks.push(tokio::spawn(async move {
+                let owner: Arc<str> = Arc::from(format!("reader-{idx}"));
+                for _ in 0..5 {
+                    let req =
+                        ObjectLockRequest::new_read(key.clone(), owner.clone()).with_acquire_timeout(Duration::from_millis(500));
+                    shard
+                        .acquire_lock(&req)
+                        .await
+                        .expect("reader must not starve under continuous writer contention");
+                    assert!(shard.release_lock(&key, &owner, LockMode::Shared));
+                }
+            }));
+        }
+
+        for reader in reader_tasks {
+            reader.await.expect("reader task should not panic");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        for writer in writer_tasks {
+            writer.await.expect("writer task should not panic");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_aborted_reader_during_reader_turn_wakes_waiting_writer() {
+        let shard = Arc::new(LockShard::new(0));
+        let key = ObjectKey::new("bucket", "reader-turn-abort");
+        let w1: Arc<str> = Arc::from("writer-1");
+        let w2: Arc<str> = Arc::from("writer-2");
+        let w3: Arc<str> = Arc::from("writer-3");
+        let r1: Arc<str> = Arc::from("reader-1");
+
+        // Writer 1 acquires.
+        let req_w1 = ObjectLockRequest::new_write(key.clone(), w1.clone()).with_acquire_timeout(Duration::from_secs(1));
+        assert!(shard.acquire_lock(&req_w1).await.is_ok());
+
+        // Queue reader 1 and writer 2.
+        let reader_handle = tokio::spawn({
+            let shard = shard.clone();
+            let key = key.clone();
+            let r1 = r1.clone();
+            async move {
+                let req = ObjectLockRequest::new_read(key, r1).with_acquire_timeout(Duration::from_secs(5));
+                shard.acquire_lock(&req).await
+            }
+        });
+        let writer2_handle = tokio::spawn({
+            let shard = shard.clone();
+            let key = key.clone();
+            let w2 = w2.clone();
+            async move {
+                let req = ObjectLockRequest::new_write(key, w2).with_acquire_timeout(Duration::from_secs(5));
+                shard.acquire_lock(&req).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(state) = shard.objects.read().get(&key).cloned()
+                    && state.atomic_state.readers_waiting_count() == 1
+                    && state.atomic_state.writers_waiting_count() == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("reader and writer2 should register");
+
+        // Release writer 1 -> writer 2 gets bounded writer preference (streak 0 -> 1).
+        assert!(shard.release_lock(&key, &w1, LockMode::Exclusive));
+        writer2_handle
+            .await
+            .expect("writer2 join")
+            .expect("writer2 should acquire first");
+
+        // Queue writer 3 while reader 1 is still waiting.
+        let writer3_handle = tokio::spawn({
+            let shard = shard.clone();
+            let key = key.clone();
+            let w3 = w3.clone();
+            async move {
+                let req = ObjectLockRequest::new_write(key, w3).with_acquire_timeout(Duration::from_secs(5));
+                shard.acquire_lock(&req).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(state) = shard.objects.read().get(&key).cloned()
+                    && state.atomic_state.writers_waiting_count() == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("writer3 should register");
+
+        // Abort reader 1 and release writer 2; writer 3 must acquire promptly without stalling on a stale reader turn.
+        reader_handle.abort();
+        let _ = reader_handle.await;
+        assert!(shard.release_lock(&key, &w2, LockMode::Exclusive));
+        tokio::time::timeout(Duration::from_millis(500), writer3_handle)
+            .await
+            .expect("writer3 should not stall")
+            .expect("writer3 join")
+            .expect("writer3 should acquire");
+        assert!(shard.release_lock(&key, &w3, LockMode::Exclusive));
+    }
 }

@@ -600,12 +600,12 @@ async fn inspect(
     .await
 }
 
-async fn discover_bounded(
+async fn discover_bounded_with_visited(
     disk: &DiskStore,
     bucket: &str,
     object: &str,
     budget: &crate::object_api::DeleteRecoveryWorkBudget,
-) -> Result<Vec<DeleteTransactionId>> {
+) -> Result<(Vec<DeleteTransactionId>, u32)> {
     let admitted = budget.admit(crate::disk::DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES)?;
     let page = disk.discover_delete_transactions_bounded(bucket, object, admitted).await?;
     if page.visited > admitted
@@ -622,7 +622,18 @@ async fn discover_bounded(
     if !page.complete {
         return Err(DiskError::DeleteRecoveryWorkLimit);
     }
-    Ok(page.transactions)
+    Ok((page.transactions, page.visited))
+}
+
+async fn discover_bounded(
+    disk: &DiskStore,
+    bucket: &str,
+    object: &str,
+    budget: &crate::object_api::DeleteRecoveryWorkBudget,
+) -> Result<Vec<DeleteTransactionId>> {
+    discover_bounded_with_visited(disk, bucket, object, budget)
+        .await
+        .map(|(transactions, _)| transactions)
 }
 
 async fn discover(disk: &DiskStore, bucket: &str, object: Option<&str>) -> Result<Vec<DeleteTransactionId>> {
@@ -1348,6 +1359,30 @@ impl SetDisks {
     /// Fast-path check used while holding the key's write and transaction locks:
     /// returns `true` only when every drive in the set is online and reports zero
     /// pending delete recovery transactions for `bucket/object`.
+    pub(in crate::set_disk) async fn has_no_pending_delete_recovery_transactions_for_prelock(
+        &self,
+        bucket: &str,
+        object: &str,
+        work_budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+        require_zero_visited: bool,
+    ) -> bool {
+        let disks = self.disk_inventory().await;
+        if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
+            return false;
+        }
+        let pages = join_all(disks.iter().flatten().map(|disk| async {
+            match work_budget {
+                Some(budget) => discover_bounded_with_visited(disk, bucket, object, budget).await,
+                None if require_zero_visited => Err(DiskError::DeleteRecoveryWorkLimit),
+                None => discover(disk, bucket, Some(object)).await.map(|ids| (ids, 0)),
+            }
+        }))
+        .await;
+        pages
+            .into_iter()
+            .all(|page| matches!(page, Ok((ids, visited)) if ids.is_empty() && (!require_zero_visited || visited == 0)))
+    }
+
     pub(in crate::set_disk) async fn has_no_pending_delete_recovery_transactions(
         &self,
         bucket: &str,

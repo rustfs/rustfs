@@ -33,6 +33,11 @@ pub(crate) mod remote_transport_fixture {
     pub(crate) use rustfs_storage_api::{NS_SCANNER_PROTOCOL_VERSION, NsScannerCapabilityResponse};
 }
 
+pub(crate) use rustfs_ecstore::api::rpc::with_rpc_background_request as ecstore_with_rpc_background_request;
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::api::rpc::{
+    gen_signature_headers as ecstore_gen_signature_headers, rpc_background_admission as ecstore_rpc_background_admission,
+};
 pub(crate) use rustfs_ecstore::spawn_blocking_with_resource_ownership as ecstore_spawn_blocking_with_resource_ownership;
 pub(crate) use rustfs_ecstore::with_background_disk_io as ecstore_with_background_disk_io;
 pub(crate) use rustfs_ecstore::with_background_resource_set as ecstore_with_background_resource_set;
@@ -171,7 +176,8 @@ pub(crate) use rustfs_ecstore::api::runtime::InstanceContext as EcstoreInstanceC
 pub(crate) use rustfs_ecstore::api::runtime::set_object_store_resolver as ecstore_set_object_store_resolver;
 pub(crate) use rustfs_ecstore::api::runtime::{
     expiry_state_handle as ecstore_expiry_state_handle, global_tier_config_mgr as ecstore_get_global_tier_config_mgr,
-    object_store_handle as ecstore_resolve_object_store_handle, setup_is_erasure as ecstore_is_erasure,
+    object_store_handle as ecstore_resolve_object_store_handle,
+    register_scanner_recovery_wake_hook as ecstore_register_scanner_recovery_wake_hook, setup_is_erasure as ecstore_is_erasure,
 };
 pub(crate) use rustfs_ecstore::api::set_disk::SetDisks as EcstoreSetDisks;
 #[cfg(test)]
