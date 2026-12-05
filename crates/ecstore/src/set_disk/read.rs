@@ -1268,6 +1268,54 @@ impl SetDisks {
                     return Err(err);
                 }
             };
+        if Self::is_null_version_request(&vid) && metadata_fanout_complete && !crate::bucket::utils::is_meta_bucketname(bucket) {
+            match self
+                .inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, vid.as_str(), &parts_metadata, &errs, &fi)
+                .await
+            {
+                super::metadata::SubWriteQuorumOverwriteEvidence::None => {}
+                super::metadata::SubWriteQuorumOverwriteEvidence::Witnessed => {
+                    if vid.is_empty()
+                        && dangling_read != DanglingRead::KeepQuorumError
+                        && let Some(snapshot) =
+                            Box::pin(self.read_latest_past_dangling_versions(bucket, object, opts, read_data, purpose, &disks))
+                                .await
+                    {
+                        rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "reached");
+                        record_get_stage_duration_if_enabled(
+                            GET_OBJECT_PATH_SET_DISK,
+                            GET_STAGE_METADATA_RESOLVE,
+                            metadata_resolve_stage_start,
+                        );
+                        return Ok(snapshot);
+                    }
+                    let err = StorageError::from(DiskError::ErasureReadQuorum);
+                    rustfs_io_metrics::record_get_object_metadata_quorum_result(
+                        metadata_metrics_path,
+                        metadata_quorum_outcome(&err),
+                    );
+                    record_get_stage_duration_if_enabled(
+                        GET_OBJECT_PATH_SET_DISK,
+                        GET_STAGE_METADATA_RESOLVE,
+                        metadata_resolve_stage_start,
+                    );
+                    return Err(err);
+                }
+                super::metadata::SubWriteQuorumOverwriteEvidence::UnwitnessedBackup => {
+                    let err = StorageError::from(DiskError::ErasureReadQuorum);
+                    rustfs_io_metrics::record_get_object_metadata_quorum_result(
+                        metadata_metrics_path,
+                        metadata_quorum_outcome(&err),
+                    );
+                    record_get_stage_duration_if_enabled(
+                        GET_OBJECT_PATH_SET_DISK,
+                        GET_STAGE_METADATA_RESOLVE,
+                        metadata_resolve_stage_start,
+                    );
+                    return Err(err);
+                }
+            }
+        }
         let include_part_checksums =
             opts.include_part_checksums || opts.part_number.is_some() || opts.data_movement || opts.raw_data_movement_read;
         if include_part_checksums {

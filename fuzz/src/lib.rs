@@ -21,8 +21,8 @@ mod core;
 mod s3_select;
 #[cfg(feature = "core")]
 pub use core::{
-    fuzz_bitrot_framing, fuzz_filemeta_decode, fuzz_iam_policy_eval, fuzz_kms_envelope, fuzz_s3_sigv4_and_xml,
-    validate_xml_envelope_bounds,
+    fuzz_bitrot_framing, fuzz_delete_options_and_bulk_paths, fuzz_filemeta_decode, fuzz_filemeta_version_and_null_marker,
+    fuzz_iam_policy_eval, fuzz_kms_envelope, fuzz_s3_sigv4_and_xml, validate_xml_envelope_bounds,
 };
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
