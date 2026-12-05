@@ -9932,8 +9932,17 @@ impl SetDisks {
         delete_marker_purge: Option<MrfDeleteMarkerPurge>,
         commit_context: DeleteCommitContext<'_>,
     ) -> Result<()> {
-        self.delete_object_versions_with_purge(bucket, object, None, fi, force_del_marker, delete_marker_purge, commit_context)
-            .await
+        // Keep the per-disk delete and rollback futures out of the caller's state.
+        Box::pin(self.delete_object_versions_with_purge(
+            bucket,
+            object,
+            None,
+            fi,
+            force_del_marker,
+            delete_marker_purge,
+            commit_context,
+        ))
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12854,7 +12863,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 &fi,
             )
             .then(|| null_delete_marker_removal_request(object, &find_vid, opts.skip_free_version, 0));
-            self.delete_object_versions_with_purge(
+            Box::pin(self.delete_object_versions_with_purge(
                 bucket,
                 object,
                 pre_mutation.as_ref(),
@@ -12862,7 +12871,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 should_force_delete_marker_for_missing_version(&opts),
                 delete_marker_purge.clone(),
                 DeleteCommitContext::request(&opts, _lock_guard.as_ref()).with_transaction_guard(transaction_guard.as_ref()),
-            )
+            ))
             .await
             .map_err(|e| to_object_err(e, vec![bucket, object]))?;
             if republishes_data_movement_delete_marker(&opts, &goi, version_found)
