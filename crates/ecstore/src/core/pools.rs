@@ -11481,6 +11481,7 @@ impl PoolMeta {
         };
         // A single pool can change to ellipses when it remains pool 0.
         (old_pool.decommission.is_none()
+            && (pools.len() > 1 || !old_pool.cmd_line.contains("://"))
             && pools.iter().all(|pool| pool.endpoints.cmd_line != old_pool.cmd_line)
             && matches_single_pool_cmd_line_promotion(&old_pool.cmd_line, &first.endpoints))
         .then_some(old_pool)
@@ -32614,6 +32615,7 @@ mod pools_tests {
             let old_cmd = persisted_old.pools[0].cmd_line.replace(":9000", unresolved_port);
             assert!(!super::matches_single_pool_cmd_line_promotion(&old_cmd, &first_endpoints));
         }
+        reject_add_remove(&persisted_old, vec![Arc::clone(first)]);
         reject_add_remove(&persisted_old, vec![Arc::clone(second), Arc::clone(first)]);
         let mut decommissioning = persisted_old.clone();
         decommissioning.pools[0].decommission = Some(PoolDecommissionInfo::default());
