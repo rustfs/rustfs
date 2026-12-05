@@ -1315,15 +1315,15 @@ mod tests {
             generation,
             round: Uuid::new_v4(),
         };
+        // The legacy native deletion packet requires a proof for each disk.
         let proofs = disk_ids
             .iter()
             .enumerate()
-            .take(round.lineage.geometry.write_quorum())
             .map(|(slot, disk_id)| {
                 let mut snapshot = expected.clone();
                 snapshot.disk_id = *disk_id;
                 snapshot.physical_slot = slot;
-                // Valid write-quorum structure with opaque dummy authentication;
+                // Valid N-proof structure with opaque dummy authentication;
                 // this fixture grants no native or cluster authority.
                 serde_json::from_value::<MultipartAbortProof>(serde_json::json!({
                     "kind": MultipartAbortProofKind::Prepared,
