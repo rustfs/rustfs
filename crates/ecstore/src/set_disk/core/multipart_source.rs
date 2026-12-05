@@ -218,9 +218,9 @@ pub(in crate::set_disk) fn is_offline_or_unreachable_disk_error(err: &DiskError)
     ) || crate::cluster::rpc::client::is_network_like_disk_error(err)
 }
 
-/// Only a live source transition needs recovery. Empty roots and detached abort
-/// controls can survive cleanup after the target and marker establish the result.
-pub(in crate::set_disk) async fn ensure_aborted_replay_source_is_idle(
+/// Called after a committed abort marker and the target read establish the outcome.
+/// A disk that prepared the abort can still await physical cleanup after rejoin.
+pub(in crate::set_disk) async fn verify_aborted_replay_sources(
     disks: &[Option<DiskStore>],
     scope: (&str, &str, &str),
     authority: &ProofVerificationContext,
@@ -253,15 +253,30 @@ pub(in crate::set_disk) async fn ensure_aborted_replay_source_is_idle(
         if snapshot.phase == MultipartSourcePhase::Active {
             continue;
         }
-        if snapshot.phase != MultipartSourcePhase::Aborting || !slot.has_any_abort_certificate() {
+        if snapshot.phase != MultipartSourcePhase::Aborting {
             return Err(DiskError::ErasureWriteQuorum);
         }
-        // A rejoined prepared participant still needs recovery. A participant
-        // that already persisted its verified commit only has cleanup pending.
         let ids = match &cohort_ids {
             Some(ids) => ids,
             None => cohort_ids.insert(disk_ids(disks).await),
         };
+        if !slot.has_any_abort_certificate() {
+            let round = slot.abort_round.as_ref().ok_or(DiskError::ErasureWriteQuorum)?;
+            round.validate()?;
+            if ids[index] != Some(slot.disk_id)
+                || snapshot.disk_id != slot.disk_id
+                || snapshot.physical_slot != index
+                || round.lineage != snapshot.lineage
+                || round.generation != snapshot.generation
+                || snapshot.head_sha256.is_some()
+                || snapshot.capability_sha256.is_some()
+            {
+                return Err(DiskError::ErasureWriteQuorum);
+            }
+            // PrepareAbort fenced this source. The committed marker proves
+            // that the abort succeeded on the set.
+            continue;
+        }
         let certificate =
             existing_abort_certificate(std::slice::from_ref(inspected), ids, authority)?.ok_or(DiskError::ErasureWriteQuorum)?;
         if certificate.round().lineage != snapshot.lineage

@@ -2536,6 +2536,25 @@ mod native_abort_closure_tests {
     }
 
     #[tokio::test]
+    async fn prepared_abort_without_committed_evidence_keeps_complete_retryable() {
+        let (_dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "prepared-abort-without-commit";
+        let object = "object";
+        make_bucket_on_all(&disks, bucket).await;
+        let opts = ObjectOptions::default();
+        let (upload, parts) = stage_upload_with_create_opts(&set, bucket, object, &[0x45; 4096], &opts).await;
+        let path = SetDisks::get_upload_id_dir(bucket, object, &upload);
+        let _prepared = prepare_certificate(&disks, &set, &path).await;
+        assert!(!SetDisks::has_multipart_aborted_marker(&set.get_disks_internal().await, &path, 3).await);
+        let error = set
+            .clone()
+            .complete_multipart_upload(bucket, object, &upload, parts, &opts)
+            .await
+            .expect_err("preparing the abort alone cannot establish its outcome");
+        assert!(matches!(error, StorageError::ErasureWriteQuorum | StorageError::InsufficientWriteQuorum(..)), "{error:?}");
+    }
+
+    #[tokio::test]
     async fn v1_abort_round_closes_at_write_quorum_after_mid_abort_peer_drop_only_with_v2_capable_quorum() {
         for v1_only_slots in [Vec::new(), vec![0usize, 1]] {
             let (dirs, disks, set) = hermetic_set_disks(4).await;
@@ -2600,14 +2619,18 @@ mod native_abort_closure_tests {
                     .clone()
                     .complete_multipart_upload(&bucket, object, &upload, parts.clone(), &opts)
                     .await
-                    .expect_err("Complete while an uncommitted Aborting straggler remains must fail closed");
-                assert!(
-                    matches!(
-                        complete_before_gc,
-                        StorageError::ErasureWriteQuorum | StorageError::InsufficientWriteQuorum(..)
-                    ),
-                    "unexpected Complete error before straggler GC: {complete_before_gc:?}"
-                );
+                    .expect_err("a successful quorum abort stays terminal after the prepared disk rejoins");
+                assert!(crate::error::is_err_invalid_upload_id(&complete_before_gc), "{complete_before_gc:?}");
+                assert!(dirs[3].path().join(RUSTFS_META_MULTIPART_BUCKET).join(&path).exists());
+
+                let offline0 = set.disks.write().await[0].take().expect("take a marker-bearing disk offline");
+                let degraded = set
+                    .clone()
+                    .complete_multipart_upload(&bucket, object, &upload, parts.clone(), &opts)
+                    .await
+                    .expect_err("a prepared straggler cannot reopen a quorum-aborted upload after marker disk loss");
+                assert!(crate::error::is_err_invalid_upload_id(&degraded), "{degraded:?}");
+                set.disks.write().await[0] = Some(offline0);
                 set.lock_stale_multipart_cleanup(&path)
                     .await
                     .expect("admit the rejoined Aborting straggler")

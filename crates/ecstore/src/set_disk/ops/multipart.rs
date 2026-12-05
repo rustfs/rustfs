@@ -83,8 +83,8 @@ use crate::object_api::ObjectLockConfigSnapshot;
 use crate::set_disk::core::multipart_source::{
     DeleteMultipartSourceOutcome, MultipartListingCandidateDisposition, SourceCleanupAuthority, SourceRecovery,
     classify_multipart_listing_candidate, cleanup_source_metadata, confirm_target, delete_closed_source,
-    ensure_aborted_replay_source_is_idle, is_bucket_absence_candidate_retired, is_offline_or_unreachable_disk_error,
-    prepare_source_cleanup, recover_source, upgrade_legacy_source,
+    is_bucket_absence_candidate_retired, is_offline_or_unreachable_disk_error, prepare_source_cleanup, recover_source,
+    upgrade_legacy_source, verify_aborted_replay_sources,
 };
 use crate::set_disk::mem;
 use crate::set_disk::metadata_sys;
@@ -4452,7 +4452,7 @@ impl SetDisks {
             if covered_target && Self::has_multipart_aborted_marker_covering(&disks, &path, quorum, offline_slots).await {
                 let authority = self.multipart_proof_verification_context();
                 box_set_disk_multipart_future(|| {
-                    ensure_aborted_replay_source_is_idle(&disks, (bucket, object, &path), &authority, unreadable_total == 0)
+                    verify_aborted_replay_sources(&disks, (bucket, object, &path), &authority, unreadable_total == 0)
                 })
                 .await?;
                 return Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()));
