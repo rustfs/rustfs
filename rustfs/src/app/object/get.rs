@@ -8157,6 +8157,7 @@ mod tests {
     }
 
     async fn run_conditional_generation_change(conditional: bool) {
+        use crate::app::storage_api::object_usecase::WriteCompletion;
         use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
 
         let (store, context) = real_cold_fill_test_context().await;
@@ -8217,18 +8218,29 @@ mod tests {
         .await
         .expect("real GET must join the reserved cold-fill session");
 
-        let changed_info = put_real_cold_fill_object(&store, &bucket, object, &changed_body).await;
+        // The conditional case removes the new shards from every fixture disk.
+        // A quorum acknowledgement can arrive before the final disk publishes them.
+        let opts = ObjectOptions {
+            write_completion: if conditional {
+                WriteCompletion::TailDrained
+            } else {
+                WriteCompletion::Quorum
+            },
+            ..Default::default()
+        };
+        let changed_info = store
+            .put_object(&bucket, object, &mut PutObjReader::from_vec(changed_body.clone()), &opts)
+            .await
+            .expect("write replacement cold-fill test object");
         assert_ne!(initial_info.etag, changed_info.etag);
         if conditional {
+            let data_dir = changed_info.data_dir.expect("replacement data directory").to_string();
             let (paths, _) = crate::app::gating_test_env::shared_gating_ecstore_and_disk_paths().await;
-            for path in paths {
-                tokio::fs::remove_dir_all(
-                    path.join(&bucket)
-                        .join(object)
-                        .join(changed_info.data_dir.expect("replacement data directory").to_string()),
-                )
-                .await
-                .expect("remove replacement shards before fallback");
+            for disk in paths {
+                let shard_dir = disk.join(&bucket).join(object).join(&data_dir);
+                tokio::fs::remove_dir_all(&shard_dir)
+                    .await
+                    .unwrap_or_else(|err| panic!("remove replacement shards before fallback at {}: {err}", shard_dir.display()));
             }
         }
         producer.relinquish_or_finish(ColdFillError::Storage(StorageError::Timeout));
