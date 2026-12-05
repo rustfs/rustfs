@@ -22182,7 +22182,16 @@ mod tests {
         // data dir and a rollback backup until its cleanup pass runs.
         let mut reader = PutObjReader::from_vec(vec![7u8; 2 * 1024 * 1024]);
         store
-            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
+            .put_object(
+                bucket,
+                object,
+                &mut reader,
+                &ObjectOptions {
+                    // Per-disk delete setup bypasses the object's namespace lock.
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("put detached delete fixture");
     }
