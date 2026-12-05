@@ -437,15 +437,15 @@
         "push",
         "workflow_dispatch"
       ],
-      "cadence": "hourly",
+      "cadence": "nightly",
       "timezone": "UTC",
       "schedule": [
-        "41 4,10,16,22 * * *"
+        "41 22 * * *"
       ],
       "owner": "@overtrue",
       "policy": "active",
       "monitor": "workflow",
-      "max_age_hours": 12,
+      "max_age_hours": 36,
       "result_owner": "cache-warm.yml",
       "disposition": "retained independent entry",
       "failure_owner": "watchdog",
