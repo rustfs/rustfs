@@ -5386,7 +5386,15 @@ impl SetDisks {
                     let Some(rollback_dir) = data_dirs[idx] else {
                         continue;
                     };
-                    if cleanup_data_dirs[idx] == Some(rollback_dir) {
+                    // Only skip per-file backup reclamation when this disk's rollback dir will
+                    // actually be reclaimed wholesale by `commit_rename_data_dir` (either via the
+                    // early-ack snapshot cleanup or `tail_cleanup` matching `final_data_dir`). A
+                    // partition-lagging disk with a divergent `old_data_dir` is excluded from
+                    // quorum dir cleanup and would otherwise strand `xl.meta.bkp` as a permanent
+                    // `LegacyAmbiguous` residue.
+                    let reclaimed_by_dir_cleanup = cleanup_data_dirs[idx] == Some(rollback_dir)
+                        && (cleanup_at_snapshot[idx] || final_data_dir == Some(rollback_dir));
+                    if reclaimed_by_dir_cleanup {
                         continue;
                     }
                     let Some(disk) = disk.clone() else {
@@ -5951,6 +5959,7 @@ impl SetDisks {
         // content. Best-effort space reclamation — like
         // `commit_rename_data_dir`, this must never negate the already-durable
         // ACK.
+        let data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
         let mut backup_reclaims = Vec::new();
         for (idx, disk) in disks.iter().enumerate() {
             if errs[idx].is_some() {
@@ -5959,7 +5968,11 @@ impl SetDisks {
             let Some(rollback_dir) = data_dirs[idx] else {
                 continue;
             };
-            if cleanup_data_dirs[idx] == Some(rollback_dir) {
+            // Only skip per-file backup reclamation when this disk matches the quorum
+            // `data_dir` that `commit_rename_data_dir` will actually reclaim; disks with a
+            // divergent stale `old_data_dir` (e.g. after partition heal) are excluded from
+            // `cleanup_disks` and must still have their `xl.meta.bkp` removed non-recursively.
+            if data_dir == Some(rollback_dir) && cleanup_data_dirs[idx] == Some(rollback_dir) {
                 continue;
             }
             let Some(disk) = disk.clone() else {
@@ -5994,7 +6007,6 @@ impl SetDisks {
             }
         }
 
-        let data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
         let convergence = Self::classify_rename_convergence(&disk_versions, &errs);
         let old_current_size = Self::reduce_common_old_current_size(&old_current_sizes, write_quorum);
         let old_current_source_quorum_checked =

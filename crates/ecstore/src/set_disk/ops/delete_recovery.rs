@@ -313,6 +313,119 @@ async fn verify_unprotected_successor(
     Ok(false)
 }
 
+/// Prove on disk that a journal-less `LegacyAmbiguous` group consists solely of
+/// pure write rollback backups (`xl.meta.bkp` with no delete markers or receipts)
+/// of unprotected null generations already superseded by (or matching) a
+/// quorum-committed absence-delete `authority` on the same key. Fails closed on
+/// any real legacy delete residue, versioned/locked/tiered backup, or newer
+/// generation.
+async fn verify_write_backup_superseded_by_committed_delete(
+    disks: &[Option<DiskStore>],
+    copies: &[DeleteRecoveryInspection],
+    authorities: &[DecisionEvidence],
+    bucket: &str,
+    object: &str,
+) -> Result<bool> {
+    let deleted_null_originals: Vec<&DeleteRecoveryVersionIdentity> = authorities
+        .iter()
+        .filter(|authority| authority.target_absent && authority.deleted_versions.contains(&Uuid::nil()))
+        .flat_map(|authority| authority.original_null_versions.iter())
+        .collect();
+    if deleted_null_originals.is_empty() {
+        return Ok(false);
+    }
+    if copies.len() != disks.len()
+        || !copies.iter().all(|copy| {
+            copy.current_digest.is_none()
+                && match copy.state {
+                    DeleteRecoveryState::Absent => true,
+                    DeleteRecoveryState::LegacyAmbiguous => copy.journal.is_none() && copy.explicit_delete_safe,
+                    _ => false,
+                }
+        })
+    {
+        return Ok(false);
+    }
+    for (index, copy) in copies.iter().enumerate() {
+        if copy.state != DeleteRecoveryState::LegacyAmbiguous {
+            continue;
+        }
+        let Some(disk) = disks.get(index).and_then(Option::as_ref) else {
+            return Ok(false);
+        };
+        let tx_dir = format!("{object}/{}", copy.id.transaction);
+        let entries = match disk.list_dir("", bucket, &tx_dir, -1).await {
+            Ok(entries) => entries,
+            Err(error)
+                if unavailable(&error)
+                    || matches!(error, DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut has_backup = false;
+        for entry in &entries {
+            if entry.ends_with('/') {
+                return Ok(false);
+            }
+            if entry == crate::disk::STORAGE_FORMAT_FILE_BACKUP {
+                has_backup = true;
+            } else if !crate::disk::local::delete_recovery_part_file(entry) {
+                return Ok(false);
+            }
+        }
+        if !has_backup {
+            return Ok(false);
+        }
+        let backup_path = format!("{tx_dir}/{}", crate::disk::STORAGE_FORMAT_FILE_BACKUP);
+        let raw = match disk.read_all(bucket, &backup_path).await {
+            Ok(raw) => raw,
+            Err(error)
+                if unavailable(&error)
+                    || matches!(error, DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let Ok(backup_meta) = rustfs_filemeta::FileMeta::load(&raw) else {
+            return Ok(false);
+        };
+        if backup_meta.versions.is_empty() {
+            return Ok(false);
+        }
+        for version in &backup_meta.versions {
+            if version.header.version_type != rustfs_filemeta::VersionType::Object {
+                return Ok(false);
+            }
+            let Ok(mut info) = version.into_fileinfo(bucket, object, true) else {
+                return Ok(false);
+            };
+            if !is_unprotected_null_object(&info) {
+                return Ok(false);
+            }
+            let Some(backup_mod_time) = info.mod_time else {
+                return Ok(false);
+            };
+            rustfs_utils::http::metadata_compat::remove_str(
+                &mut info.metadata,
+                rustfs_utils::http::metadata_compat::SUFFIX_HEALING,
+            );
+            let Ok(backup_identity) = DeleteRecoveryVersionIdentity::from_file_info(info) else {
+                return Ok(false);
+            };
+            let covered = deleted_null_originals.iter().any(|orig| {
+                orig.mod_time.is_some_and(|deleted_time| backup_mod_time < deleted_time) || *orig == &backup_identity
+            });
+            if !covered {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub(in crate::set_disk) fn unsupported_recovery(error: &DiskError) -> bool {
     matches!(error, DiskError::UnsupportedDisk)
         || matches!(error, DiskError::Io(source) if source.get_ref()
@@ -630,19 +743,25 @@ fn causal_transaction_order(states: &BTreeMap<Uuid, Vec<DeleteRecoveryInspection
             }
         }
     }
+    let is_journal_less_legacy = |transaction: Uuid| {
+        states.get(&transaction).is_some_and(|copies| {
+            copies.iter().any(|copy| copy.state == DeleteRecoveryState::LegacyAmbiguous)
+                && copies.iter().all(|copy| copy.journal.is_none())
+        })
+    };
     let mut ready: BTreeSet<_> = indegrees
         .iter()
-        .filter_map(|(id, degree)| (*degree == 0).then_some(*id))
+        .filter_map(|(id, degree)| (*degree == 0).then_some((is_journal_less_legacy(*id), *id)))
         .collect();
     let mut order = Vec::with_capacity(states.len());
-    while let Some(transaction) = ready.pop_first() {
+    while let Some((_, transaction)) = ready.pop_first() {
         order.push(transaction);
         if let Some(children) = successors.get(&transaction) {
             for child in children {
                 let degree = indegrees.get_mut(child).ok_or(DiskError::FileCorrupt)?;
                 *degree = degree.checked_sub(1).ok_or(DiskError::FileCorrupt)?;
                 if *degree == 0 {
-                    ready.insert(*child);
+                    ready.insert((is_journal_less_legacy(*child), *child));
                 }
             }
         }
@@ -1366,6 +1485,10 @@ impl SetDisks {
                     } else {
                         (true, false)
                     }
+                } else if !explicit_legacy_removal
+                    && verify_write_backup_superseded_by_committed_delete(&disks, copies, &authorities, bucket, object).await?
+                {
+                    (false, true)
                 } else {
                     (false, false)
                 };
@@ -5711,5 +5834,210 @@ mod tests {
             "the stale snapshot, not a retry under a lost fence, is reported: {}",
             outcome.logs
         );
+    }
+
+    #[tokio::test]
+    async fn divergent_old_data_dir_overwrite_reclaims_lagging_backup_and_allows_delete_bucket() {
+        let bucket = "bug18a-divergent-backup";
+        let object = "overwritten.bin";
+        let (dirs, store, disks) = fixture(bucket).await;
+        let set = &store.pools[0].disk_set[0];
+
+        // 1. Write non-inline gen0 (data_dir = D0) to all 4 drives.
+        let payload0 = vec![0x11_u8; 256 * 1024];
+        store
+            .put_object(bucket, object, &mut PutObjReader::from_vec(payload0), &ObjectOptions::default())
+            .await
+            .expect("put gen0");
+        let gen0_fi = disks[3]
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("read gen0 on disk 3");
+        let d0 = gen0_fi.data_dir.expect("gen0 must be non-inline");
+
+        // 2. Partition disk 3 and overwrite with non-inline gen1 (D1) on quorum drives 0..3.
+        let full_inventory = set.disks.read().await.clone();
+        *set.disks.write().await = vec![
+            Some(disks[0].clone()),
+            Some(disks[1].clone()),
+            Some(disks[2].clone()),
+            None,
+        ];
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let payload1 = vec![0x22_u8; 256 * 1024];
+        store
+            .put_object(bucket, object, &mut PutObjReader::from_vec(payload1), &ObjectOptions::default())
+            .await
+            .expect("put gen1 on quorum");
+
+        // 3. Heal disk 3 (still on D0 while quorum drives 0..3 are on D1) and overwrite with gen2 (D2).
+        *set.disks.write().await = full_inventory;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let payload2 = vec![0x33_u8; 256 * 1024];
+        store
+            .put_object(bucket, object, &mut PutObjReader::from_vec(payload2), &ObjectOptions::default())
+            .await
+            .expect("put gen2 across all drives");
+
+        // Bug #18A: disk 3 had divergent old_data_dir D0 (!= quorum D1); its D0/xl.meta.bkp must be reclaimed.
+        let lagging_bkp = dirs[3]
+            .path()
+            .join(bucket)
+            .join(object)
+            .join(d0.to_string())
+            .join(crate::disk::STORAGE_FORMAT_FILE_BACKUP);
+        assert!(
+            !lagging_bkp.exists(),
+            "divergent lagging drive rollback backup must not be stranded: {}",
+            lagging_bkp.display()
+        );
+
+        // 4. Delete object and verify DeleteBucket succeeds cleanly with zero residual transactions.
+        store
+            .delete_object(bucket, object, ObjectOptions::default())
+            .await
+            .expect("delete gen2");
+        store
+            .delete_bucket(bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("bucket must delete cleanly without BucketNotEmpty");
+    }
+
+    #[tokio::test]
+    async fn committed_absence_delete_discards_stranded_write_backup_and_finalizes() {
+        let bucket = "bug18b-stranded-backup";
+        let object = "deleted-with-backup.bin";
+        let (dirs, store, disks) = fixture(bucket).await;
+        let set = &store.pools[0].disk_set[0];
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+
+        // 1. Write gen0 (T1), snapshot its xl.meta bytes, then overwrite with gen1 (T2 > T1).
+        store
+            .put_object(bucket, object, &mut PutObjReader::from_vec(b"gen0-inline".to_vec()), &ObjectOptions::default())
+            .await
+            .expect("put gen0");
+        let gen0_xl = std::fs::read(dirs[3].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE))
+            .expect("read gen0 xl.meta");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        store
+            .put_object(bucket, object, &mut PutObjReader::from_vec(b"gen1-inline".to_vec()), &ObjectOptions::default())
+            .await
+            .expect("put gen1");
+
+        // 2. Plant a stranded pure write rollback backup (no delete evidence) on disk 3, as left
+        //    when a partition drops backup_reclaims right after rename_data.
+        let backup_tx = Uuid::new_v4();
+        let backup_dir = dirs[3].path().join(bucket).join(object).join(backup_tx.to_string());
+        std::fs::create_dir_all(&backup_dir).expect("create stranded backup dir");
+        std::fs::write(backup_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), &gen0_xl)
+            .expect("write stranded write backup");
+
+        // 3. Partition disk 3 and commit DELETE on quorum drives 0..3 -> T_del commits to absence.
+        let full_inventory = set.disks.read().await.clone();
+        *set.disks.write().await = vec![
+            Some(disks[0].clone()),
+            Some(disks[1].clone()),
+            Some(disks[2].clone()),
+            None,
+        ];
+        store
+            .delete_object(bucket, object, ObjectOptions::default())
+            .await
+            .expect("quorum delete gen1 while disk 3 partitioned");
+
+        // 4. Heal disk 3 and run background delete recovery (explicit_delete = false).
+        *set.disks.write().await = full_inventory;
+        let summary = set
+            .recover_delete_object(
+                bucket,
+                object,
+                DeleteRecoveryContext::new(Some(incarnation), &|| true),
+            )
+            .await
+            .expect("background delete recovery must succeed");
+        assert_eq!(summary.blocked, 0, "stranded write backup must not block recovery: {summary:?}");
+        assert_eq!(summary.legacy_ambiguous, 0, "must not remain legacy ambiguous: {summary:?}");
+        assert_eq!(summary.pending, 0, "must finalize cleanly in one pass: {summary:?}");
+
+        for disk in &disks {
+            let remaining = disk
+                .discover_delete_transactions(bucket, Some(object), None, 128)
+                .await
+                .expect("discover after recovery");
+            assert!(
+                remaining.transactions.is_empty(),
+                "all transactions including T_del and stranded backup must finalize: {:?}",
+                remaining.transactions
+            );
+        }
+
+        // 5. Bucket deletes cleanly without BucketNotEmpty.
+        store
+            .delete_bucket(bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("bucket must delete cleanly after background recovery");
+    }
+
+    #[tokio::test]
+    async fn committed_absence_delete_preserves_legacy_residue_with_delete_marker() {
+        let bucket = "bug18b-fail-closed";
+        let object = "legacy-marker.bin";
+        let (dirs, store, disks) = fixture(bucket).await;
+        let set = &store.pools[0].disk_set[0];
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+
+        store
+            .put_object(bucket, object, &mut PutObjReader::from_vec(b"gen0-inline".to_vec()), &ObjectOptions::default())
+            .await
+            .expect("put gen0");
+        let gen0_xl = std::fs::read(dirs[3].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE))
+            .expect("read gen0 xl.meta");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        store
+            .put_object(bucket, object, &mut PutObjReader::from_vec(b"gen1-inline".to_vec()), &ObjectOptions::default())
+            .await
+            .expect("put gen1");
+
+        // Plant a legacy delete residue WITH a legacy quorum-commit receipt (NOT a pure write rollback backup).
+        let legacy_tx = Uuid::new_v4();
+        let legacy_dir = dirs[3].path().join(bucket).join(object).join(legacy_tx.to_string());
+        std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+        std::fs::write(legacy_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), &gen0_xl)
+            .expect("write legacy backup");
+        std::fs::write(legacy_dir.join(crate::disk::local::DELETE_QUORUM_COMMITTED_FILE), b"")
+            .expect("write legacy empty quorum receipt");
+
+        let full_inventory = set.disks.read().await.clone();
+        *set.disks.write().await = vec![
+            Some(disks[0].clone()),
+            Some(disks[1].clone()),
+            Some(disks[2].clone()),
+            None,
+        ];
+        store
+            .delete_object(bucket, object, ObjectOptions::default())
+            .await
+            .expect("quorum delete gen1");
+
+        *set.disks.write().await = full_inventory;
+        let summary = set
+            .recover_delete_object(
+                bucket,
+                object,
+                DeleteRecoveryContext::new(Some(incarnation), &|| true),
+            )
+            .await
+            .expect("recovery runs");
+        assert_eq!(
+            summary.legacy_ambiguous, 1,
+            "real legacy delete residue with delete marker MUST remain fail-closed: {summary:?}"
+        );
+        assert_eq!(summary.blocked, 1);
     }
 }

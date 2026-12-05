@@ -226,7 +226,7 @@ pub(crate) fn metadata_less_part_file(entry: &str) -> bool {
 
 /// Native multipart sidecars travel with their part during delete recovery.
 /// Callers must additionally require a regular file inside a bound data dir.
-fn delete_recovery_part_file(entry: &str) -> bool {
+pub(crate) fn delete_recovery_part_file(entry: &str) -> bool {
     entry == multipart_source_state::RETIREMENT_ANCHOR
         || metadata_less_part_file(entry)
         || entry.strip_suffix(".meta").is_some_and(metadata_less_part_file)
