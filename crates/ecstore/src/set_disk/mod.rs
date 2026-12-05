@@ -5776,6 +5776,8 @@ impl SetDisks {
                 return Ok(());
             }
 
+            let bucket = request.bucket.clone();
+            let object = object.map(str::to_owned);
             let admission = rustfs_heal_contracts::heal_channel::send_best_effort_heal_request(request).await;
             let error = match admission {
                 Ok(admission) if admission.is_admitted() => return Ok(()),
@@ -5787,6 +5789,8 @@ impl SetDisks {
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_SET_DISK,
                 state = "mrf_fallback_admission_failed",
+                bucket,
+                object,
                 pool_index = scope.0,
                 set_index = scope.1,
                 tmp_dir = %tmp_dir,
