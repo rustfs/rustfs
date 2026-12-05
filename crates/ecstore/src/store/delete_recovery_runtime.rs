@@ -944,6 +944,7 @@ async fn recover_hint(
         set: Some(key.set),
         ..Default::default()
     };
+    let before_disks = snapshot_set_disk_presence(store, key.pool, key.set).await;
     // The admission budget never truncates an admitted rollback. Canonical
     // recovery retains its configured deadline and disk/namespace ownership.
     let outcome = tokio::select! {
@@ -963,15 +964,43 @@ async fn recover_hint(
             );
         }
         Some(Ok(None)) => {}
+        // The bucket was deleted or its expected incarnation retired; drop the stale hint.
+        Some(Err(crate::error::StorageError::BucketNotFound(_))) => {}
         // The receipts remain discoverable by the inventory sweep. A new foreground
         // ticket can also recheck them after the operator changes the evidence.
         Some(Err(crate::error::StorageError::DeleteRecoveryGenerationConflict { .. })) => failures.blocked = 1,
         Some(Err(error)) => {
             let (count, reason) = match error {
-                crate::error::StorageError::ErasureReadQuorum => (&mut failures.pending, FailureReason::MissingQuorum),
+                crate::error::StorageError::ErasureReadQuorum => {
+                    // If any disk in this set returned online, recovered through a sub-tick
+                    // blip, or was replaced while this attempt was in flight, bump the set's
+                    // drive-return marker before requeuing so `requeue` schedules immediate retry.
+                    let after_disks = snapshot_set_disk_presence(store, key.pool, key.set).await;
+                    if any_disk_returned(&before_disks, &after_disks) {
+                        store
+                            .ctx
+                            .delete_recovery_hints()
+                            .wake_quorum_waiters(&HashSet::from([(key.pool, key.set)]));
+                    }
+                    (&mut failures.pending, FailureReason::MissingQuorum)
+                }
                 crate::error::StorageError::SlowDown => (&mut failures.blocked, FailureReason::Blocked),
                 crate::error::StorageError::FileCorrupt => (&mut failures.corrupt, FailureReason::Corrupt),
-                _ => (&mut failures.failed, FailureReason::Failed),
+                _ => {
+                    tracing::warn!(
+                        event = EVENT_DELETE_RECOVERY_STATUS,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_DELETE_RECOVERY,
+                        state = "hint_recovery_failed",
+                        pool = key.pool,
+                        set = key.set,
+                        bucket = %key.bucket,
+                        object = %key.object,
+                        error = %error,
+                        "Delete recovery hint failed with retryable error"
+                    );
+                    (&mut failures.failed, FailureReason::Failed)
+                }
             };
             *count = 1;
             store.ctx.delete_recovery_hints().requeue(ticket, Some(reason));
@@ -979,6 +1008,91 @@ async fn recover_hint(
         None => store.ctx.delete_recovery_hints().requeue(ticket, None),
     }
     (key, failures)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DiskPresenceSnapshot {
+    online: bool,
+    recovery_epoch: u64,
+    disk_ptr: usize,
+}
+
+fn disk_presence_for_delete_recovery(slot: &Option<DiskStore>) -> DiskPresenceSnapshot {
+    use crate::disk::health_state::RuntimeDriveHealthState;
+    let Some(disk) = slot else {
+        return DiskPresenceSnapshot {
+            online: false,
+            recovery_epoch: 0,
+            disk_ptr: 0,
+        };
+    };
+    let online = match disk.as_ref() {
+        Disk::Local(wrapper) => {
+            wrapper.runtime_state() == RuntimeDriveHealthState::Online && wrapper.check_scanner_handle().is_ok()
+        }
+        Disk::Remote(remote) => remote.runtime_state() == RuntimeDriveHealthState::Online,
+        #[cfg(feature = "dst")]
+        Disk::Sim(sim) => !sim.sim().is_offline(),
+    };
+    DiskPresenceSnapshot {
+        online,
+        recovery_epoch: disk.online_recovery_epoch(),
+        disk_ptr: Arc::as_ptr(disk) as usize,
+    }
+}
+
+async fn snapshot_set_disk_presence(store: &Arc<ECStore>, pool_idx: usize, set_idx: usize) -> Vec<DiskPresenceSnapshot> {
+    let Some(set) = store.pools.get(pool_idx).and_then(|pool| pool.disk_set.get(set_idx)) else {
+        return Vec::new();
+    };
+    set.disk_inventory()
+        .await
+        .iter()
+        .map(disk_presence_for_delete_recovery)
+        .collect()
+}
+
+fn any_disk_returned(previous: &[DiskPresenceSnapshot], current: &[DiskPresenceSnapshot]) -> bool {
+    current.iter().enumerate().any(|(idx, cur)| {
+        if !cur.online {
+            return false;
+        }
+        match previous.get(idx) {
+            None => true,
+            Some(prev) => !prev.online || cur.recovery_epoch != prev.recovery_epoch || cur.disk_ptr != prev.disk_ptr,
+        }
+    })
+}
+
+/// Observe local and remote drive health transitions across every set without
+/// network RPCs, waking `MissingQuorum` delete-recovery waiters as soon as any
+/// peer drive returns online (including sub-tick blips tracked by
+/// `online_recovery_epoch` and handle replacements).
+async fn poll_returning_sets_for_quorum_waiters(
+    store: &Arc<ECStore>,
+    previous_set_online: &mut HashMap<(usize, usize), Vec<DiskPresenceSnapshot>>,
+) {
+    let mut returning_sets = HashSet::new();
+    for pool in &store.pools {
+        for set in &pool.disk_set {
+            let set_key = (set.pool_index, set.set_index);
+            let current: Vec<DiskPresenceSnapshot> = set
+                .disk_inventory()
+                .await
+                .iter()
+                .map(disk_presence_for_delete_recovery)
+                .collect();
+            if let Some(previous) = previous_set_online.get(&set_key)
+                && any_disk_returned(previous, &current)
+            {
+                returning_sets.insert(set_key);
+            }
+            previous_set_online.insert(set_key, current);
+        }
+    }
+    if !returning_sets.is_empty() {
+        store.ctx.delete_recovery_hints().wake_quorum_waiters(&returning_sets);
+    }
 }
 
 #[cfg(test)]
@@ -999,6 +1113,8 @@ async fn run_recovery(store: &Arc<ECStore>, cancel: &CancellationToken) {
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut previous = RecoveryFailures::default();
     let mut failures = RecoveryFailures::default();
+    let mut previous_set_online = HashMap::new();
+    poll_returning_sets_for_quorum_waiters(store, &mut previous_set_online).await;
     let mut work = RecoveryWork::new(store, cancel);
     loop {
         tokio::select! {
@@ -1010,6 +1126,7 @@ async fn run_recovery(store: &Arc<ECStore>, cancel: &CancellationToken) {
                 return;
             }
             _ = interval.tick() => {
+                poll_returning_sets_for_quorum_waiters(store, &mut previous_set_online).await;
                 work.begin_pass();
                 if failures != previous {
                     tracing::warn!(
@@ -1028,7 +1145,15 @@ async fn run_recovery(store: &Arc<ECStore>, cancel: &CancellationToken) {
                 }
                 failures = RecoveryFailures::default();
             }
-            Some(result) = work.next(), if !work.tasks.is_empty() => failures.add(result),
+            Some(result) = work.next(), if !work.tasks.is_empty() => {
+                let had_pending = result.pending > 0;
+                failures.add(result);
+                if had_pending {
+                    // Re-check immediately so a key that finished an in-flight attempt
+                    // right after a drive came online wakes without waiting for the next tick.
+                    poll_returning_sets_for_quorum_waiters(store, &mut previous_set_online).await;
+                }
+            }
         }
         work.admit();
     }
@@ -2361,6 +2486,139 @@ mod tests {
         pass.discover(&store, &cancel).await;
         assert_eq!(pass.deferred.len(), 1, "a genuinely stalled source is deferred");
         assert!(pass.scan_generation.is_none(), "the stall cannot pin subsequent sweeps");
+    }
+
+    #[tokio::test]
+    async fn deleted_bucket_hint_is_dropped_without_requeuing() {
+        let bucket = "runtime-deleted-bucket-hint";
+        let (_dirs, store, _disks) = fixture(bucket).await;
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+
+        store
+            .delete_object(bucket, "object", ObjectOptions::default())
+            .await
+            .expect("delete object before bucket deletion");
+        store
+            .delete_bucket(bucket, &crate::storage_api_contracts::bucket::DeleteBucketOptions::default())
+            .await
+            .expect("delete bucket cleanly");
+
+        let hints = store.ctx.delete_recovery_hints();
+        let retired_key = DeleteRecoveryKey {
+            pool: 0,
+            set: 0,
+            bucket: bucket.to_owned(),
+            object: "object".to_owned(),
+            incarnation: Some(incarnation),
+        };
+        let nil_incarnation_key = DeleteRecoveryKey {
+            pool: 0,
+            set: 0,
+            bucket: bucket.to_owned(),
+            object: "other-object".to_owned(),
+            incarnation: None,
+        };
+        assert!(hints.register_discovered(retired_key));
+        assert!(hints.register_discovered(nil_incarnation_key));
+        assert_eq!(hints.pending_len(), 2);
+
+        let cancel = CancellationToken::new();
+        let failures = recover_hints(&store, &cancel).await;
+        assert_eq!(failures.failed, 0, "deleted bucket hints must not count as failed");
+        assert_eq!(failures.pending, 0, "deleted bucket hints must not stay pending");
+        assert_eq!(failures.blocked, 0, "deleted bucket hints must not block");
+        assert_eq!(hints.pending_len(), 0, "deleted bucket hints must be dropped instead of requeued forever");
+    }
+
+    #[tokio::test]
+    async fn poll_returning_sets_wakes_missing_quorum_waiters_on_drive_return() {
+        use crate::disk::health_state::RuntimeDriveHealthState;
+
+        let (_dirs, store, disks) = fixture("runtime-poll-return").await;
+        let disk = &disks[0];
+        disk.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+
+        let mut previous_set_online = HashMap::new();
+        poll_returning_sets_for_quorum_waiters(&store, &mut previous_set_online).await;
+        assert_eq!(
+            previous_set_online
+                .get(&(0, 0))
+                .and_then(|slots| slots.first())
+                .map(|s| s.online),
+            Some(false)
+        );
+
+        let hints = store.ctx.delete_recovery_hints();
+        assert!(hints.register_discovered(key("waiting-remote-return")));
+        let attempt = hints.take(1).pop().expect("initial attempt");
+        hints.requeue(attempt, Some(FailureReason::MissingQuorum));
+        assert!(hints.take(1).is_empty(), "offline drive must not wake retry");
+
+        disk.force_runtime_state_for_test(RuntimeDriveHealthState::Online);
+        poll_returning_sets_for_quorum_waiters(&store, &mut previous_set_online).await;
+        assert_eq!(
+            hints.take(1).first().map(|attempt| attempt.key.object.as_str()),
+            Some("waiting-remote-return"),
+            "returning drive must immediately wake MissingQuorum waiters without waiting for 30s local inventory refresh"
+        );
+
+        // Sub-tick Offline -> Online blip between two polls while key is in MissingQuorum
+        // backoff must still wake via `online_recovery_epoch`!
+        assert!(hints.register_discovered(key("waiting-subtick-blip")));
+        let attempt = hints.take(1).pop().expect("subtick attempt");
+        hints.requeue(attempt, Some(FailureReason::MissingQuorum));
+        assert!(hints.take(1).is_empty(), "subtick attempt starts in backoff");
+        disk.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+        disk.force_runtime_state_for_test(RuntimeDriveHealthState::Online);
+        poll_returning_sets_for_quorum_waiters(&store, &mut previous_set_online).await;
+        assert_eq!(
+            hints.take(1).first().map(|attempt| attempt.key.object.as_str()),
+            Some("waiting-subtick-blip"),
+            "sub-tick Offline -> Online blip must wake MissingQuorum waiters via recovery epoch"
+        );
+
+        // In-flight attempt admitted while drive is offline, drive returns BEFORE requeue,
+        // then post-completion `poll_returning_sets_for_quorum_waiters` wakes it immediately.
+        disk.force_runtime_state_for_test(RuntimeDriveHealthState::Offline);
+        poll_returning_sets_for_quorum_waiters(&store, &mut previous_set_online).await;
+        assert!(hints.register_discovered(key("waiting-inflight-return")));
+        let inflight = hints.take(1).pop().expect("inflight attempt");
+        disk.force_runtime_state_for_test(RuntimeDriveHealthState::Online);
+        hints.requeue(inflight, Some(FailureReason::MissingQuorum));
+        poll_returning_sets_for_quorum_waiters(&store, &mut previous_set_online).await;
+        assert_eq!(
+            hints.take(1).first().map(|attempt| attempt.key.object.as_str()),
+            Some("waiting-inflight-return"),
+            "in-flight MissingQuorum finishing right after drive return must wake immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_drops_stale_hint_with_unretired_incarnation_for_deleted_bucket() {
+        let (_dirs, store, _disks) = fixture("runtime-deleted-incarnation-hint").await;
+        let hints = store.ctx.delete_recovery_hints();
+        // Register a normal hint carrying `Some(incarnation)` for a bucket that does not
+        // exist on disk and has NO retirement record (e.g., force-deleted or pre-retirement).
+        let stale_key = DeleteRecoveryKey {
+            pool: 0,
+            set: 0,
+            bucket: "gone-unretired-bucket".to_owned(),
+            object: "stale-object".to_owned(),
+            incarnation: Some(Uuid::new_v4()),
+        };
+        assert!(hints.register_discovered(stale_key));
+        let failures = recover_hints(&store, &CancellationToken::new()).await;
+        assert_eq!(failures.failed, 0, "deleted unretired bucket hint must not count as failed");
+        assert_eq!(failures.pending, 0, "deleted unretired bucket hint must not stay pending");
+        assert_eq!(failures.blocked, 0, "deleted unretired bucket hint must not block");
+        assert_eq!(
+            hints.pending_len(),
+            0,
+            "deleted unretired bucket hint carrying Some(incarnation) must be dropped instead of requeued forever"
+        );
     }
 
     #[tokio::test(start_paused = true)]

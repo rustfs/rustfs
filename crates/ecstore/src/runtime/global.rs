@@ -202,7 +202,7 @@ pub fn resolve_object_store_handle() -> Option<Arc<ECStore>> {
 /// to the process-level [`bootstrap_ctx`]. Because `ECStore::new` adopts the
 /// bootstrap `Arc`, single-instance callers always observe one and the same
 /// context — behavior is unchanged from the previous process-global bools.
-pub(crate) fn current_ctx() -> Arc<InstanceContext> {
+pub fn current_ctx() -> Arc<InstanceContext> {
     resolve_object_store_handle()
         .map(|store| store.ctx.clone())
         .unwrap_or_else(bootstrap_ctx)

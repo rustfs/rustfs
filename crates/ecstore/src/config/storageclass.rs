@@ -207,7 +207,7 @@ impl Config {
             .map(|pool| pool.parity)
     }
 
-    pub(crate) fn parity_for_pool(&self, sc: &str, pool_index: usize, drives_per_set: usize) -> Option<usize> {
+    pub fn parity_for_pool(&self, sc: &str, pool_index: usize, drives_per_set: usize) -> Option<usize> {
         if !self.initialized {
             return None;
         }
