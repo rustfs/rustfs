@@ -206,6 +206,11 @@ impl DynamicECStoreHandle {
         self.cell.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
+    /// Return the current topology hot-reload generation for this instance.
+    pub fn topology_generation(&self) -> u64 {
+        self.ctx.topology_generation()
+    }
+
     fn require_live(&self) -> Result<Arc<ECStore>> {
         Ok(self.current())
     }
@@ -1236,6 +1241,11 @@ impl ECStore {
     /// Returns the current topology hot-reload generation for this store instance.
     pub fn topology_generation(&self) -> u64 {
         self.ctx.topology_generation()
+    }
+
+    /// Subscribe to monotonic topology hot-reload generation updates for this store instance.
+    pub fn subscribe_topology_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.ctx.subscribe_topology_generation()
     }
 
     /// Advance this instance's topology generation monotonically to at least

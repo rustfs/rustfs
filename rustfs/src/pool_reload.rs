@@ -6127,6 +6127,8 @@ RUSTFS_REGION="us-west-2"
             orchestration_in_progress: AtomicBool::new(false),
             cutover_write_fence: AtomicBool::new(false),
             cutover_fence_notify: tokio::sync::Notify::new(),
+            startup_peer_drift_error: SyncRwLock::new(None),
+            bootstrap_endpoints: SyncRwLock::new(None),
         };
 
         assert!(validate_caller_config_file_path(&runtime, None).is_ok());
@@ -6309,6 +6311,8 @@ RUSTFS_REGION="us-west-2"
             orchestration_in_progress: AtomicBool::new(false),
             cutover_write_fence: AtomicBool::new(false),
             cutover_fence_notify: tokio::sync::Notify::new(),
+            startup_peer_drift_error: SyncRwLock::new(None),
+            bootstrap_endpoints: SyncRwLock::new(None),
         });
         {
             let mut reg = RUNTIME_REGISTRY.write();
@@ -6428,6 +6432,8 @@ RUSTFS_REGION="us-west-2"
             TopologyReloadMode::Expand,
             TopologyTransitionKind::Expand,
             candidate_volumes.clone(),
+            false,
+            Vec::new(),
             active_pools.clone(),
             0,
             1,
@@ -6439,6 +6445,7 @@ RUSTFS_REGION="us-west-2"
                     is_local: true,
                     success: true,
                     generation: Some(1),
+                    config_persisted_verified: true,
                     error: None,
                 },
                 PeerReloadResult {
@@ -6446,6 +6453,7 @@ RUSTFS_REGION="us-west-2"
                     is_local: false,
                     success: false,
                     generation: None,
+                    config_persisted_verified: false,
                     error: Some("peer hot-reload commit timed out".to_string()),
                 },
             ],
@@ -6502,6 +6510,8 @@ RUSTFS_REGION="us-west-2"
             TopologyReloadMode::Expand,
             TopologyTransitionKind::Expand,
             candidate_volumes,
+            false,
+            Vec::new(),
             active_pools,
             1,
             1,
@@ -6513,6 +6523,7 @@ RUSTFS_REGION="us-west-2"
                     is_local: true,
                     success: true,
                     generation: Some(1),
+                    config_persisted_verified: true,
                     error: None,
                 },
                 PeerReloadResult {
@@ -6520,6 +6531,7 @@ RUSTFS_REGION="us-west-2"
                     is_local: false,
                     success: true,
                     generation: Some(1),
+                    config_persisted_verified: true,
                     error: None,
                 },
             ],

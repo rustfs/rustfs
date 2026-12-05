@@ -494,6 +494,12 @@ pub(crate) trait ScannerStorage:
     + storage_contracts::NamespaceLocking<Error = EcstoreErrorType, NamespaceLock = NamespaceLockWrapper>
 {
     fn scanner_topology_digest(&self) -> [u8; 32];
+    fn scanner_topology_retired(&self) -> bool {
+        false
+    }
+    fn scanner_topology_generation_watcher(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
     async fn scanner_bucket_metadata_sys(&self) -> EcstoreResultType<EcstoreBucketMetadataSys>;
     fn scanner_local_node_name(&self) -> Option<String> {
         None
@@ -552,6 +558,14 @@ impl ScannerStorage for EcstoreStore {
 
     fn scanner_topology_digest(&self) -> [u8; 32] {
         crate::scanner::scanner_topology_digest(self)
+    }
+
+    fn scanner_topology_retired(&self) -> bool {
+        EcstoreStore::is_retired(self)
+    }
+
+    fn scanner_topology_generation_watcher(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(EcstoreStore::subscribe_topology_generation(self))
     }
 
     fn scanner_local_node_name(&self) -> Option<String> {

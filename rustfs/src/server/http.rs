@@ -1210,12 +1210,14 @@ impl<S> EarlyResponseBodyService<S> {
 
 struct EarlyResponseBodyState<B> {
     abandoned: parking_lot::Mutex<Option<B>>,
+    body_polled: AtomicBool,
 }
 
 impl<B> Default for EarlyResponseBodyState<B> {
     fn default() -> Self {
         Self {
             abandoned: parking_lot::Mutex::new(None),
+            body_polled: AtomicBool::new(false),
         }
     }
 }
@@ -1229,6 +1231,23 @@ impl<B> EarlyResponseBodyState<B> {
     fn take_abandoned(&self) -> Option<B> {
         self.abandoned.lock().take()
     }
+
+    fn mark_polled(&self) {
+        self.body_polled.store(true, Ordering::Release);
+    }
+
+    fn was_polled(&self) -> bool {
+        self.body_polled.load(Ordering::Acquire)
+    }
+}
+
+fn request_has_expect_100_continue<B>(req: &HttpRequest<B>) -> bool {
+    req.headers().get_all(http::header::EXPECT).iter().any(|value| {
+        value
+            .to_str()
+            .ok()
+            .is_some_and(|raw| raw.split(',').any(|token| token.trim().eq_ignore_ascii_case("100-continue")))
+    })
 }
 
 /// Request body passed into the S3 stack while retaining ownership of the raw transport
@@ -1276,6 +1295,7 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        self.state.mark_polled();
         let Some(body) = self.inner.as_mut() else {
             self.complete = true;
             return Poll::Ready(None);
@@ -1494,7 +1514,16 @@ where
     fn call(&mut self, req: HttpRequest<B>) -> Self::Future {
         let task_owner = self.task_owner.clone();
         let version = req.version();
-        let preserve_on_drop = matches!(version, Version::HTTP_10 | Version::HTTP_11) && !req.body().is_end_stream();
+        let is_http1 = matches!(version, Version::HTTP_10 | Version::HTTP_11);
+        let initial_body_empty = req.body().is_end_stream();
+        let preserve_on_drop = is_http1 && !initial_body_empty;
+        // Hyper omits the interim `100 Continue` for HTTP/1.x requests whose body is already empty
+        // (`Content-Length: 0`) or never polled. Some HTTP/1.1 S3 clients (notably `botocore`'s
+        // `AWSConnection`) treat a direct final response to `Expect: 100-continue` as an early
+        // refusal and cache its status tuple on the pooled connection, corrupting response parsing
+        // on the next `Expect: 100-continue` request if the socket stays alive. Closing the
+        // connection prevents keep-alive poisoning while keeping normal non-empty uploads reusable.
+        let expect_continue = is_http1 && request_has_expect_100_continue(&req);
         let mut inner = self.inner.clone();
         let mut req = req;
         let control = BodyReadControl::default();
@@ -1509,22 +1538,32 @@ where
 
         Box::pin(async move {
             let result = inner.call(guarded_req).await;
-            let Some(abandoned) = state.take_abandoned() else {
-                return result;
-            };
-            if !preserve_on_drop {
-                return result;
+            if let Some(abandoned) = state.take_abandoned() {
+                if !preserve_on_drop {
+                    return result;
+                }
+                return match result {
+                    Ok(mut response) => {
+                        response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+                        drain_context.status_code = response.status().as_u16();
+                        spawn_early_response_body_drain(abandoned, drain_context, task_owner);
+                        Ok(response)
+                    }
+                    Err(err) => Err(err),
+                };
             }
 
-            match result {
-                Ok(mut response) => {
-                    response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
-                    drain_context.status_code = response.status().as_u16();
-                    spawn_early_response_body_drain(abandoned, drain_context, task_owner);
-                    Ok(response)
-                }
-                Err(err) => Err(err),
+            if expect_continue && (initial_body_empty || !state.was_polled()) {
+                return match result {
+                    Ok(mut response) => {
+                        response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+                        Ok(response)
+                    }
+                    Err(err) => Err(err),
+                };
             }
+
+            result
         })
     }
 }
@@ -8293,6 +8332,164 @@ mod tests {
     #[tokio::test]
     async fn early_response_body_http1_transport_handles_expect_continue_upload() {
         assert_http1_early_response_accepts_streaming_body(true).await;
+    }
+
+    #[tokio::test]
+    async fn early_response_body_http1_expect_continue_empty_body_closes_connection() {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("test listener should bind: {err}"),
+        };
+        let addr = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("server accept");
+            let service = EarlyResponseBodyService::new(ConsumeRequestBodyService, Duration::from_secs(5));
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), TowerToHyperService::new(service))
+                .await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.expect("client connect");
+        stream
+            .write_all(
+                format!(
+                    "PUT /bucket/empty HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("send 0-byte expect-continue request");
+
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .expect("empty-body expect-continue response must close connection")
+            .expect("read response");
+        let response_text = String::from_utf8(response).expect("HTTP response is UTF-8");
+        let lower = response_text.to_ascii_lowercase();
+        assert!(lower.contains("http/1.1 200 ok"), "{response_text}");
+        assert!(!lower.contains("100 continue"), "{response_text}");
+        assert!(
+            lower.contains("connection: close"),
+            "0-byte HTTP/1.1 Expect: 100-continue response must set Connection: close to prevent botocore keep-alive poisoning: {response_text}"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server connection must finish cleanly")
+            .expect("server task")
+            .expect("HTTP/1 connection should complete cleanly");
+    }
+
+    #[tokio::test]
+    async fn early_response_body_http1_expect_continue_non_empty_consumed_body_keeps_alive() {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("test listener should bind: {err}"),
+        };
+        let addr = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("server accept");
+            let service = EarlyResponseBodyService::new(ConsumeRequestBodyService, Duration::from_secs(5));
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), TowerToHyperService::new(service))
+                .await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.expect("client connect");
+        stream
+            .write_all(
+                format!(
+                    "PUT /bucket/obj1 HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("send req 1 headers");
+
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 512];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !String::from_utf8_lossy(&buf).to_ascii_lowercase().contains("100 continue\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.expect("read 100-continue");
+                assert!(n > 0, "unexpected EOF waiting for 100 Continue");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("server must send 100 Continue for non-empty upload");
+
+        stream.write_all(b"test").await.expect("send req 1 body");
+        buf.clear();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.expect("read req 1 response");
+                assert!(n > 0, "unexpected EOF waiting for req 1 200 OK");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("req 1 200 OK");
+        let resp1 = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+        assert!(resp1.contains("http/1.1 200 ok"), "{resp1}");
+        assert!(
+            !resp1.contains("connection: close"),
+            "normal consumed non-empty Expect: 100-continue upload must keep HTTP/1.1 keep-alive: {resp1}"
+        );
+
+        // Reuse the exact same keep-alive socket for a second Expect: 100-continue upload.
+        stream
+            .write_all(
+                format!(
+                    "PUT /bucket/obj2 HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("send req 2 headers");
+        buf.clear();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !String::from_utf8_lossy(&buf).to_ascii_lowercase().contains("100 continue\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.expect("read req 2 100-continue");
+                assert!(n > 0, "unexpected EOF waiting for req 2 100 Continue");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("req 2 100 Continue over reused keep-alive socket");
+        stream.write_all(b"hello").await.expect("send req 2 body");
+        let mut resp2 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut resp2))
+            .await
+            .expect("req 2 final response")
+            .expect("read req 2 response");
+        let resp2_text = String::from_utf8_lossy(&resp2).to_ascii_lowercase();
+        assert!(resp2_text.contains("http/1.1 200 ok"), "{resp2_text}");
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server finish")
+            .expect("server task")
+            .expect("HTTP/1 connection");
+    }
+
+    #[tokio::test]
+    async fn early_response_body_service_http2_expect_continue_empty_body_does_not_set_connection_close() {
+        let request = HttpRequest::builder()
+            .version(Version::HTTP_2)
+            .header(http::header::EXPECT, "100-continue")
+            .body(Empty::<Bytes>::new())
+            .expect("request");
+        let mut service = EarlyResponseBodyService::new(ConsumeRequestBodyService, Duration::from_secs(1));
+
+        let response = service.call(request).await.expect("response");
+
+        assert!(
+            response.headers().get(CONNECTION).is_none(),
+            "HTTP/2 responses must never carry hop-by-hop Connection: close"
+        );
     }
 
     fn test_config_with_domains(domains: &[&str]) -> config::Config {
