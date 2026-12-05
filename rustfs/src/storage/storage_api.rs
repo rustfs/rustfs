@@ -667,8 +667,9 @@ pub(crate) mod ecstore_metrics {
 pub(crate) mod ecstore_notification {
     pub(crate) use rustfs_ecstore::api::notification::{
         ClusterTierDailyStats, CrossPoolFenceFleetProofToken, NotificationPeerErr, NotificationSys,
-        acquire_cross_pool_fence_fleet_proof, configured_fleet_topology_fingerprint, cross_pool_fence_fleet_proof_matches,
-        get_global_notification_sys, has_decommission_target_fence_fleet_proof, ilm_recovery_export_local_process_epoch,
+        acquire_cross_pool_fence_fleet_proof, acquire_or_probe_cross_pool_fence_fleet_proof,
+        configured_fleet_topology_fingerprint, cross_pool_fence_fleet_proof_matches, get_global_notification_sys,
+        has_decommission_target_fence_fleet_proof, ilm_recovery_export_local_process_epoch,
         mrf_lifecycle_reader_local_process_epoch, new_global_notification_sys, replace_remote_version_state_probe_topology,
         start_remote_version_state_fleet_probe, trigger_fleet_capability_probe_refresh,
     };

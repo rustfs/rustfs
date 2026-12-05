@@ -312,6 +312,10 @@ struct HealTaskStatus {
     heal_settings: HealStatusSettings,
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BackgroundHealStatus<'a> {
@@ -321,6 +325,12 @@ struct BackgroundHealStatus<'a> {
     heal_queue_length: u64,
     heal_active_tasks: u64,
     heal_operations: rustfs_heal::HealOperationsSnapshot,
+    #[serde(rename = "healed_items", skip_serializing_if = "is_zero_u64")]
+    healed_items: u64,
+    #[serde(rename = "read_repair_count", skip_serializing_if = "is_zero_u64")]
+    read_repair_count: u64,
+    #[serde(rename = "eexist_failures")]
+    eexist_failures: u64,
     cluster_status_complete: bool,
     coverage: &'a BackgroundHealCoverage,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1348,15 +1358,25 @@ fn encode_background_heal_status(
     state: HealRuntimeState,
     heal_operations: rustfs_heal::HealOperationsSnapshot,
     progress: Option<BackgroundHealProgress>,
+    completed_healed_objects: u64,
     cluster_status_complete: bool,
     coverage: &BackgroundHealCoverage,
 ) -> S3Result<Vec<u8>> {
+    let progress_healed = progress.as_ref().map_or(0, |p| p.objects_healed);
+    let healed_items = completed_healed_objects.saturating_add(progress_healed);
+    let read_repair_count = heal_operations
+        .queued_by_source
+        .read_repair
+        .saturating_add(heal_operations.active_by_source.read_repair);
     let status = BackgroundHealStatus {
         info,
         state,
         heal_queue_length: heal_operations.queue_length,
         heal_active_tasks: heal_operations.active_tasks,
         heal_operations,
+        healed_items,
+        read_repair_count,
+        eexist_failures: 0,
         cluster_status_complete,
         coverage,
         progress,
@@ -1794,12 +1814,19 @@ impl Operation for BackgroundHealStatusHandler {
         let notification_system = context.notification_system().handle();
 
         let local_info = read_background_heal_info(store).await;
+        // Sample verified completed heal statistics before active progress so a task
+        // completing mid-poll cannot be counted in both snapshots.
+        let completed_healed_objects = match rustfs_heal::get_heal_manager() {
+            Some(manager) => manager.get_statistics().await.total_objects_healed,
+            None => 0,
+        };
         let cluster_status = read_cluster_heal_status(local_info, notification_system.as_deref(), expected_nodes).await?;
         let body = encode_background_heal_status(
             &cluster_status.info,
             cluster_status.state,
             cluster_status.operations,
             cluster_status.progress,
+            completed_healed_objects,
             cluster_status.complete,
             &cluster_status.coverage,
         )?;
@@ -3275,7 +3302,7 @@ mod tests {
             unknown: 0,
             reasons: Default::default(),
         };
-        let encoded = encode_background_heal_status(&info, HealRuntimeState::Active, operations, None, true, &coverage)
+        let encoded = encode_background_heal_status(&info, HealRuntimeState::Active, operations, None, 0, true, &coverage)
             .expect("background heal info should serialize");
         let json: serde_json::Value = serde_json::from_slice(&encoded).expect("json should deserialize");
 
@@ -3294,6 +3321,7 @@ mod tests {
         assert!(json["healOperations"]["admission"]["duplicate"].is_u64());
         assert!(json["healOperations"]["admission"]["forceStart"].is_u64());
         assert!(json["healOperations"]["admission"]["maxLockPhaseMicros"].is_u64());
+        assert!(json.get("healed_items").is_none());
         assert_eq!(json["state"], "active");
         assert_eq!(json["clusterStatusComplete"], true);
         assert!(json["progress"].is_null());
@@ -3328,6 +3356,7 @@ mod tests {
             HealRuntimeState::Idle,
             rustfs_heal::HealOperationsSnapshot::default(),
             Some(progress),
+            0,
             true,
             &BackgroundHealCoverage {
                 expected: 1,
@@ -3339,6 +3368,7 @@ mod tests {
         .expect("background heal info should serialize");
         let json: serde_json::Value = serde_json::from_slice(&encoded).expect("json should deserialize");
 
+        assert_eq!(json["healed_items"], 3);
         assert_eq!(json["progress"]["objectsScanned"], 7);
         assert_eq!(json["progress"]["objectsHealed"], 3);
         assert_eq!(json["progress"]["objectsFailed"], 1);
@@ -3350,6 +3380,46 @@ mod tests {
         assert_eq!(json["progress"]["baselineGeneration"], 42);
         assert_eq!(json["progress"]["baselineKnown"], true);
         assert_eq!(json["progress"]["counterUnknown"], false);
+    }
+
+    #[test]
+    fn test_encode_background_heal_status_healed_items_excludes_admission_accepted() {
+        let info = BackgroundHealInfo::default();
+        let coverage = BackgroundHealCoverage {
+            expected: 1,
+            responded: 1,
+            unknown: 0,
+            reasons: Default::default(),
+        };
+        let mut operations = rustfs_heal::HealOperationsSnapshot::default();
+        operations.admission.accepted = 9;
+
+        // Admitted tasks that are still queued, failed, or cancelled must never be reported as healed_items.
+        let admitted_only = encode_background_heal_status(&info, HealRuntimeState::Active, operations, None, 0, true, &coverage)
+            .expect("background heal status should serialize");
+        let admitted_json: serde_json::Value = serde_json::from_slice(&admitted_only).expect("valid json");
+        assert_eq!(admitted_json["healOperations"]["admission"]["accepted"], 9);
+        assert!(
+            admitted_json.get("healed_items").is_none(),
+            "admission.accepted must not inflate healed_items when no objects were healed"
+        );
+
+        // Verified completed heal statistics populate healed_items even once active progress clears.
+        let completed_only = encode_background_heal_status(&info, HealRuntimeState::Idle, operations, None, 4, true, &coverage)
+            .expect("background heal status should serialize");
+        let completed_json: serde_json::Value = serde_json::from_slice(&completed_only).expect("valid json");
+        assert_eq!(completed_json["healed_items"], 4);
+
+        // Active progress combines with prior verified completed heals without reading admission.accepted.
+        let active_progress = BackgroundHealProgress {
+            objects_healed: 3,
+            ..Default::default()
+        };
+        let combined =
+            encode_background_heal_status(&info, HealRuntimeState::Active, operations, Some(active_progress), 4, true, &coverage)
+                .expect("background heal status should serialize");
+        let combined_json: serde_json::Value = serde_json::from_slice(&combined).expect("valid json");
+        assert_eq!(combined_json["healed_items"], 7);
     }
 
     #[test]
@@ -3553,6 +3623,7 @@ mod tests {
                 status.state,
                 status.operations,
                 status.progress,
+                0,
                 status.complete,
                 &status.coverage,
             )
@@ -3692,6 +3763,7 @@ mod tests {
             HealRuntimeState::Degraded,
             rustfs_heal::HealOperationsSnapshot::default(),
             None,
+            0,
             false,
             &BackgroundHealCoverage {
                 expected: 2,

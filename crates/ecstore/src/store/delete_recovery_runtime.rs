@@ -49,6 +49,7 @@ const DISCOVERY_BUDGET: Duration = Duration::from_secs(5);
 const ANTI_ENTROPY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PASS_START_BUDGET: Duration = Duration::from_secs(30);
 const RETRY_INITIAL: Duration = Duration::from_secs(8);
+const RETRY_INITIAL_FAILED: Duration = Duration::from_secs(2);
 const RETRY_CAP: Duration = Duration::from_secs(5 * 60);
 const CORRUPT_RECHECK: Duration = Duration::from_secs(15 * 60);
 
@@ -103,13 +104,21 @@ struct RetryBackoff {
 }
 
 impl RetryBackoff {
+    fn initial_ceiling(reason: FailureReason) -> Duration {
+        match reason {
+            FailureReason::Corrupt => CORRUPT_RECHECK,
+            FailureReason::Failed => RETRY_INITIAL_FAILED,
+            FailureReason::MissingQuorum | FailureReason::Blocked => RETRY_INITIAL,
+        }
+    }
+
     fn after(reason: FailureReason, previous: Option<Self>) -> Self {
         let ceiling = if reason == FailureReason::Corrupt {
             CORRUPT_RECHECK
         } else if let Some(previous) = previous.filter(|previous| previous.reason == reason) {
             (previous.ceiling * 2).min(RETRY_CAP)
         } else {
-            RETRY_INITIAL
+            Self::initial_ceiling(reason)
         };
         // Equal jitter keeps a lower bound even when many keys fail together.
         let delay = rand::rng().random_range(ceiling / 2..=ceiling);
@@ -946,7 +955,14 @@ async fn recover_hint(
     };
     let mut failures = RecoveryFailures::default();
     match outcome {
-        Some(Ok(_)) => {}
+        Some(Ok(Some(_))) => {
+            crate::runtime::sources::notify_scanner_dirty_usage_mutation(
+                &key.bucket,
+                &key.object,
+                crate::runtime::sources::ScannerDirtyUsageMutationSource::TierExpiration,
+            );
+        }
+        Some(Ok(None)) => {}
         // The receipts remain discoverable by the inventory sweep. A new foreground
         // ticket can also recheck them after the operator changes the evidence.
         Some(Err(crate::error::StorageError::DeleteRecoveryGenerationConflict { .. })) => failures.blocked = 1,
@@ -2345,5 +2361,61 @@ mod tests {
         pass.discover(&store, &cancel).await;
         assert_eq!(pass.deferred.len(), 1, "a genuinely stalled source is deferred");
         assert!(pass.scan_generation.is_none(), "the stall cannot pin subsequent sweeps");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delete_recovery_failed_reason_starts_with_shorter_backoff() {
+        let hints = DeleteRecoveryHints::with_capacity(2);
+        assert!(hints.register_discovered(key("retry-failed")));
+        for max_seconds in [2_u64, 4, 8] {
+            let attempt = hints.take(1).pop().expect("retry due by upper bound");
+            hints.requeue(attempt, Some(FailureReason::Failed));
+            let lower_bound = Duration::from_secs(max_seconds / 2);
+            let before_due = lower_bound - Duration::from_nanos(1);
+            tokio::time::advance(before_due).await;
+            assert!(hints.take(1).is_empty(), "Failed must wait at least {lower_bound:?}");
+            tokio::time::advance(Duration::from_secs(max_seconds) - before_due).await;
+        }
+        assert_eq!(hints.take(1).pop().expect("failed retry is eligible").key.object, "retry-failed");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(scanner_dirty_usage_mutation_observer)]
+    async fn delete_recovery_settlement_notifies_dirty_usage_observer() {
+        struct RestoreObserver(Option<crate::runtime::sources::ScannerDirtyUsageMutationObserver>);
+        impl Drop for RestoreObserver {
+            fn drop(&mut self) {
+                crate::runtime::sources::set_scanner_dirty_usage_mutation_observer(self.0.take());
+            }
+        }
+
+        let bucket = "runtime-dirty-usage-notify";
+        let (_dirs, store, disks) = fixture(bucket).await;
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_clone = Arc::clone(&observed);
+        let _restore = RestoreObserver(crate::runtime::sources::set_scanner_dirty_usage_mutation_observer(Some(Arc::new(
+            move |observed_bucket, observed_object, source| {
+                observed_clone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((observed_bucket.to_owned(), observed_object.to_owned(), source));
+            },
+        ))));
+
+        let mut pass = hint_only_pass(&store);
+        register(&store, bucket).await;
+        let transaction = prepare(&store, &disks, bucket).await;
+        publish_one(&disks[0], bucket, transaction).await;
+        pass.run(&store, &CancellationToken::new()).await;
+
+        let events = observed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            events.iter().any(|(b, o, source)| {
+                b == bucket
+                    && o == "object"
+                    && *source == crate::runtime::sources::ScannerDirtyUsageMutationSource::TierExpiration
+            }),
+            "settled delete recovery must mark the affected bucket/object dirty for scanner usage convergence: {events:?}"
+        );
     }
 }

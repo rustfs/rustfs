@@ -537,14 +537,17 @@ impl Operation for ImportBucketMetadata {
         .map_err(|e| s3_error!(InternalError, "bucket metadata import decompression task failed: {e}"))??;
 
         let durable_quota_import = imported_quota_requires_fleet_proof(&file_contents)?;
-        let quota_fleet_proof =
-            if durable_quota_import {
-                Some(crate::admin::storage_api::acquire_cross_pool_fence_fleet_proof().ok_or_else(|| {
-                    s3_error!(ServiceUnavailable, "durable quota capability is not confirmed across the cluster")
-                })?)
-            } else {
-                None
-            };
+        let quota_fleet_proof = if durable_quota_import {
+            Some(
+                crate::admin::storage_api::acquire_or_probe_cross_pool_fence_fleet_proof()
+                    .await
+                    .ok_or_else(|| {
+                        s3_error!(ServiceUnavailable, "durable quota capability is not confirmed across the cluster")
+                    })?,
+            )
+        } else {
+            None
+        };
 
         // Extract bucket names
         let mut bucket_names = Vec::new();

@@ -338,6 +338,14 @@ impl NamespaceLock {
         Self::Distributed(DistributedLock::new_shared(namespace, clients.into(), quorum))
     }
 
+    /// Enable or disable canonical-coordinator serialization for distributed exclusive locks.
+    pub fn with_canonical_coordinator(self, enabled: bool) -> Self {
+        match self {
+            Self::Distributed(lock) => Self::Distributed(lock.with_canonical_coordinator(enabled)),
+            Self::Local(lock) => Self::Local(lock),
+        }
+    }
+
     /// Get namespace identifier
     pub fn namespace(&self) -> &str {
         match self {

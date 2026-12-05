@@ -519,14 +519,23 @@ impl RpcNonceCache {
             return Ok(());
         };
         let current_peer_entries = self.peer_entries.get(&peer).copied().unwrap_or(0);
-        // Reserve at least half the cache headroom even when only one peer is active so a
-        // noisy peer cannot starve healthy peers that arrive later.
+        // Reserve at least half the cache headroom unconditionally so no single noisy peer can
+        // consume more than 50% of entries or memory budget. Enforce the stricter 1/active_peers
+        // fair-share cap only once global utilization crosses the 50% high-watermark so an
+        // asymmetric S3 coordinator in a large multi-pool cluster is not starved while most of
+        // the global replay cache is idle.
         let active_peers = self.peer_entries.len() + usize::from(current_peer_entries == 0);
-        let peer_divisor = active_peers.max(2);
-        let peer_capacity_limit = (record.capacity / peer_divisor).max(1);
+        let max_single_peer_entries = (record.capacity / 2).max(1);
         let projected_peer_entries = current_peer_entries
             .checked_add(additional)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock, RpcReplayCacheAdmissionError::PeerQuota))?;
+        let projected_total_entries = self.entries.saturating_add(additional).max(1);
+        let global_entry_pressure = projected_total_entries > max_single_peer_entries;
+        let peer_capacity_limit = if global_entry_pressure {
+            (record.capacity / active_peers.max(2)).max(1)
+        } else {
+            max_single_peer_entries
+        };
         if projected_peer_entries > peer_capacity_limit {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
@@ -538,9 +547,14 @@ impl RpcNonceCache {
             && current_peer_entries > 0
         {
             let usable_budget = budget.saturating_sub(REPLAY_CACHE_METADATA_BYTES);
-            let peer_budget_limit = usable_budget / (peer_divisor as u64);
-            let projected_total_entries = self.entries.saturating_add(additional).max(1);
+            let max_single_peer_budget = usable_budget / 2;
             let projected_total_bytes = self.table_bytes.saturating_add(growth);
+            let global_memory_pressure = projected_total_bytes > max_single_peer_budget;
+            let peer_budget_limit = if global_memory_pressure {
+                usable_budget / (active_peers.max(2) as u64)
+            } else {
+                max_single_peer_budget
+            };
             let projected_peer_bytes = u128::from(projected_total_bytes).saturating_mul(projected_peer_entries as u128)
                 / (projected_total_entries as u128);
             if projected_peer_bytes > u128::from(peer_budget_limit) {
@@ -5209,6 +5223,97 @@ mod tests {
             .check_and_record(honest)
             .0
             .expect("honest peer must succeed when noisy peer hit memory quota");
+    }
+
+    #[test]
+    fn nonce_cache_allows_asymmetric_coordinator_above_one_over_n_while_global_cache_under_watermark() {
+        let now = Instant::now();
+        let coordinator: IpAddr = "10.88.2.100".parse().expect("coordinator");
+        let mut cache = RpcNonceCache::default();
+        // Simulate a 24-node cluster (23 remote peers): 22 quiet peers each send 1 RPC,
+        // while 1 active S3 coordinator drives asymmetric traffic well past 1/23 of capacity
+        // and memory budget while total global usage stays under the 50% watermark.
+        let capacity = 2_300;
+        let usable_budget = 230_000_u64;
+        let budget = REPLAY_CACHE_METADATA_BYTES + usable_budget;
+
+        for idx in 1..=22_u8 {
+            let idle_peer: IpAddr = format!("10.88.2.{idx}").parse().expect("idle peer");
+            let mut rec = test_nonce_record(Uuid::from_u128(idx as u128), 5_000, now, 5_000, now, capacity);
+            rec.memory_budget_bytes = Some(budget);
+            rec.peer = Some(idle_peer);
+            cache.check_and_record(rec).0.expect("idle peer entry must succeed");
+        }
+
+        // 1/23 of capacity is 100 entries and 1/23 of usable_budget is 10_000 bytes.
+        // Coordinator sends 400 entries across 40 timestamps (4x the old 1/23 entry cap and
+        // well above 1/23 of usable_budget) while global usage remains below 50%.
+        for i in 0..400_u128 {
+            let ts = 5_000 + (i / 10) as i64;
+            let mut rec = test_nonce_record(Uuid::from_u128(10_000 + i), ts, now, ts, now, capacity);
+            rec.memory_budget_bytes = Some(budget);
+            rec.peer = Some(coordinator);
+            cache
+                .check_and_record(rec)
+                .0
+                .expect("asymmetric coordinator must not hit PeerQuota while global cache is under 50%");
+        }
+        assert_eq!(cache.peer_entries.get(&coordinator), Some(&400));
+    }
+
+    #[test]
+    fn nonce_cache_isolates_noisy_peers_under_global_pressure() {
+        let now = Instant::now();
+        let noisy_a: IpAddr = "10.88.3.1".parse().expect("noisy a");
+        let noisy_b: IpAddr = "10.88.3.2".parse().expect("noisy b");
+        let honest: IpAddr = "10.88.3.99".parse().expect("honest");
+        let mut cache = RpcNonceCache::default();
+        let capacity = 200;
+
+        // Register 8 quiet peers (total 10 active peers once noisy_a + noisy_b arrive).
+        for idx in 10..18_u8 {
+            let p: IpAddr = format!("10.88.3.{idx}").parse().expect("quiet peer");
+            let mut rec = test_nonce_record(Uuid::from_u128(idx as u128), 6_000, now, 6_000, now, capacity);
+            rec.peer = Some(p);
+            cache.check_and_record(rec).0.expect("quiet peer admitted");
+        }
+
+        // Noisy A fills up to 90 entries (global = 98 <= 100 watermark, under 50% single-peer cap).
+        for i in 0..90_u128 {
+            let mut rec = test_nonce_record(Uuid::from_u128(1_000 + i), 6_000, now, 6_000, now, capacity);
+            rec.peer = Some(noisy_a);
+            cache.check_and_record(rec).0.expect("noisy_a below watermark");
+        }
+
+        // Noisy B pushes global entries past the 50% watermark (100); once above 100,
+        // 1/active_peers (= 200/10 = 20) kicks in so noisy_a and noisy_b are isolated.
+        let mut noisy_b_rejected = false;
+        for i in 0..40_u128 {
+            let mut rec = test_nonce_record(Uuid::from_u128(2_000 + i), 6_000, now, 6_000, now, capacity);
+            rec.peer = Some(noisy_b);
+            if let Err(err) = cache.check_and_record(rec).0 {
+                assert_eq!(tonic_rpc_auth_failure_reason(&err), "replay_cache_peer_quota");
+                noisy_b_rejected = true;
+                break;
+            }
+        }
+        assert!(noisy_b_rejected, "second noisy peer must hit 1/N PeerQuota once global cache crosses 50%");
+
+        let mut noisy_a_over = test_nonce_record(Uuid::from_u128(3_000), 6_000, now, 6_000, now, capacity);
+        noisy_a_over.peer = Some(noisy_a);
+        let err = cache
+            .check_and_record(noisy_a_over)
+            .0
+            .expect_err("noisy_a must be isolated under global pressure");
+        assert_eq!(tonic_rpc_auth_failure_reason(&err), "replay_cache_peer_quota");
+
+        // Honest low-rate peer must still be admitted cleanly under global pressure.
+        let mut honest_rec = test_nonce_record(Uuid::from_u128(4_000), 6_000, now, 6_000, now, capacity);
+        honest_rec.peer = Some(honest);
+        cache
+            .check_and_record(honest_rec)
+            .0
+            .expect("honest peer must remain admitted under global pressure");
     }
 
     #[test]

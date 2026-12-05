@@ -27,6 +27,9 @@ use super::super::{
 use crate::api::bucket::metadata_sys;
 use crate::disk::{DiskAPI, DiskStore, VolumeInfo};
 use futures::{Stream, StreamExt, stream::FuturesUnordered};
+use std::time::Duration;
+
+const MAKE_BUCKET_POST_QUORUM_GRACE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy)]
 pub(crate) enum BucketInfoQuorum {
@@ -66,6 +69,81 @@ async fn collect_bucket_presence(
     Err(reduce_read_quorum_errs(&errors, BUCKET_OP_IGNORED_ERRS, required)
         .unwrap_or(DiskError::ErasureReadQuorum)
         .into())
+}
+
+async fn collect_make_bucket_quorum<F>(
+    mut pending: FuturesUnordered<F>,
+    disk_count: usize,
+    post_quorum_grace: Duration,
+) -> Result<()>
+where
+    F: std::future::Future<Output = crate::disk::error::Result<()>>,
+{
+    let write_quorum = (disk_count / 2) + 1;
+    let mut errs: Vec<Option<DiskError>> = Vec::with_capacity(disk_count);
+    let mut successes = 0usize;
+
+    while let Some(result) = pending.next().await {
+        match result {
+            Ok(()) => {
+                successes += 1;
+                errs.push(None);
+                // Because `write_quorum = (disk_count / 2) + 1` is a strict majority,
+                // once `successes >= write_quorum` no remaining disk outcome can overturn
+                // `reduce_write_quorum_errs`.
+                if successes >= write_quorum {
+                    break;
+                }
+            }
+            Err(err) => errs.push(Some(err)),
+        }
+    }
+
+    if successes >= write_quorum {
+        if !pending.is_empty() {
+            let grace = tokio::time::sleep(post_quorum_grace);
+            tokio::pin!(grace);
+            loop {
+                tokio::select! {
+                    biased;
+                    next = pending.next() => {
+                        if next.is_none() {
+                            break;
+                        }
+                    }
+                    () = &mut grace => {
+                        break;
+                    }
+                }
+            }
+        }
+        // Cancel any remaining straggler `make_volume` futures in-place rather
+        // than detaching them: `LocalDisk::make_volume` pairs this drop-cancel
+        // with a per-volume native mutation fence (cancel flag + delete epoch
+        // checked inside the blocking worker before mkdir) so an already-submitted
+        // native worker cannot recreate a volume after a subsequent `delete_bucket`.
+        // Normal bucket heal/MRF reconciles missing volume directories on slow
+        // drives only while the bucket still exists on quorum.
+        drop(pending);
+        return Ok(());
+    }
+
+    if let Some(err) = reduce_write_quorum_errs(&errs, BUCKET_OP_IGNORED_ERRS, write_quorum) {
+        return Err(err.into());
+    }
+
+    Ok(())
+}
+
+// Keep the make-bucket quorum select loop off SetDisks::make_bucket's polling frame.
+#[inline(never)]
+fn box_make_bucket_quorum<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
+where
+    F: std::future::Future + Send + 'a,
+{
+    Box::pin(make_future())
 }
 
 impl SetDisks {
@@ -303,35 +381,27 @@ impl BucketOperations for SetDisks {
     #[tracing::instrument(level = "trace", skip(self))]
     async fn make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
         let disks = self.disk_inventory().await;
-        let write_quorum = (disks.len() / 2) + 1;
+        let disk_count = disks.len();
         let force_create = opts.force_create;
 
-        let mut futures = Vec::with_capacity(disks.len());
-        for disk in disks {
-            let bucket = bucket.to_string();
-            futures.push(async move {
-                match disk {
-                    Some(disk) => match disk.make_volume(&bucket).await {
-                        Ok(()) => Ok(()),
-                        Err(err) if force_create && matches!(err, DiskError::VolumeExists) => Ok(()),
-                        Err(err) => Err(err),
-                    },
-                    None => Err(DiskError::DiskNotFound),
-                }
-            });
-        }
-
-        let results = join_all(futures).await;
-        let errs = results
+        let pending = disks
             .into_iter()
-            .map(|result| result.err())
-            .collect::<Vec<Option<DiskError>>>();
+            .map(|disk| {
+                let bucket = bucket.to_string();
+                async move {
+                    match disk {
+                        Some(disk) => match disk.make_volume(&bucket).await {
+                            Ok(()) => Ok(()),
+                            Err(err) if force_create && matches!(err, DiskError::VolumeExists) => Ok(()),
+                            Err(err) => Err(err),
+                        },
+                        None => Err(DiskError::DiskNotFound),
+                    }
+                }
+            })
+            .collect::<FuturesUnordered<_>>();
 
-        if let Some(err) = reduce_write_quorum_errs(&errs, BUCKET_OP_IGNORED_ERRS, write_quorum) {
-            return Err(err.into());
-        }
-
-        Ok(())
+        box_make_bucket_quorum(move || collect_make_bucket_quorum(pending, disk_count, MAKE_BUCKET_POST_QUORUM_GRACE)).await
     }
 
     #[tracing::instrument(level = "trace", skip(self))]
@@ -442,5 +512,274 @@ mod tests {
             Err(DiskError::DiskNotFound),
         ]);
         assert!(matches!(collect_bucket_presence(unavailable, 4).await, Err(Error::ErasureReadQuorum)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn make_bucket_returns_after_post_quorum_grace_when_straggler_stalls() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let straggler_finished = Arc::new(AtomicBool::new(false));
+        let straggler_flag = Arc::clone(&straggler_finished);
+
+        let tasks: [Option<tokio::sync::oneshot::Receiver<()>>; 4] = [None, None, None, Some(release_rx)];
+        let pending = tasks
+            .into_iter()
+            .map(|gate| {
+                let flag = Arc::clone(&straggler_flag);
+                async move {
+                    if let Some(rx) = gate {
+                        let _ = rx.await;
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    Ok(())
+                }
+            })
+            .collect::<FuturesUnordered<_>>();
+
+        let start = tokio::time::Instant::now();
+        collect_make_bucket_quorum(pending, 4, MAKE_BUCKET_POST_QUORUM_GRACE)
+            .await
+            .expect("quorum of 3/4 drives must succeed after post-quorum grace");
+        assert!(
+            start.elapsed() >= MAKE_BUCKET_POST_QUORUM_GRACE,
+            "healthy stragglers should get the post-quorum grace window"
+        );
+        assert!(
+            !straggler_finished.load(Ordering::SeqCst),
+            "make_bucket must return without waiting indefinitely for the stalled fourth drive"
+        );
+        assert!(
+            release_tx.send(()).is_err(),
+            "stalled straggler future must be dropped in place rather than detached after grace expiry"
+        );
+        tokio::task::yield_now().await;
+        assert!(!straggler_finished.load(Ordering::SeqCst));
+
+        // A straggler that finishes within the post-quorum grace window still completes.
+        let within_grace_finished = Arc::new(AtomicBool::new(false));
+        let within_grace_flag = Arc::clone(&within_grace_finished);
+        let within_grace_tasks = [false, false, false, true]
+            .into_iter()
+            .map(|slow| {
+                let flag = Arc::clone(&within_grace_flag);
+                async move {
+                    if slow {
+                        tokio::time::sleep(MAKE_BUCKET_POST_QUORUM_GRACE / 2).await;
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    Ok(())
+                }
+            })
+            .collect::<FuturesUnordered<_>>();
+        collect_make_bucket_quorum(within_grace_tasks, 4, MAKE_BUCKET_POST_QUORUM_GRACE)
+            .await
+            .expect("quorum with slightly slow fourth drive must succeed");
+        assert!(
+            within_grace_finished.load(Ordering::SeqCst),
+            "a straggler completing within grace must be allowed to finish"
+        );
+
+        let already_exists = [
+            Ok(()),
+            Err(DiskError::VolumeExists),
+            Err(DiskError::VolumeExists),
+            Err(DiskError::VolumeExists),
+        ]
+        .into_iter()
+        .map(|res| async move { res })
+        .collect::<FuturesUnordered<_>>();
+        assert!(matches!(
+            collect_make_bucket_quorum(already_exists, 4, MAKE_BUCKET_POST_QUORUM_GRACE).await,
+            Err(Error::VolumeExists)
+        ));
+
+        let no_quorum = [Ok(()), Ok(()), Err(DiskError::DiskNotFound), Err(DiskError::DiskNotFound)]
+            .into_iter()
+            .map(|res| async move { res })
+            .collect::<FuturesUnordered<_>>();
+        assert!(matches!(
+            collect_make_bucket_quorum(no_quorum, 4, MAKE_BUCKET_POST_QUORUM_GRACE).await,
+            Err(Error::ErasureWriteQuorum)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn make_bucket_cancelled_straggler_cannot_recreate_bucket_after_delete() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let disk_volumes: Vec<Arc<AtomicBool>> = (0..4).map(|_| Arc::new(AtomicBool::new(false))).collect();
+        let (unblock_slow_tx, unblock_slow_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut slow_rx = Some(unblock_slow_rx);
+
+        let pending = disk_volumes
+            .iter()
+            .enumerate()
+            .map(|(idx, volume_present)| {
+                let volume_present = Arc::clone(volume_present);
+                let gate = if idx == 3 { slow_rx.take() } else { None };
+                async move {
+                    if let Some(rx) = gate {
+                        let _ = rx.await;
+                    }
+                    volume_present.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .collect::<FuturesUnordered<_>>();
+
+        collect_make_bucket_quorum(pending, 4, MAKE_BUCKET_POST_QUORUM_GRACE)
+            .await
+            .expect("make_bucket succeeds on 3/4 quorum after grace expiry");
+
+        assert!(disk_volumes[..3].iter().all(|v| v.load(Ordering::SeqCst)));
+        assert!(!disk_volumes[3].load(Ordering::SeqCst));
+
+        // Subsequent delete_bucket removes the bucket across all disks.
+        for volume_present in &disk_volumes {
+            volume_present.store(false, Ordering::SeqCst);
+        }
+
+        // The stalled fourth disk's make_volume future was cancelled when make_bucket
+        // returned, so unblocking or advancing time can never recreate the deleted bucket.
+        assert!(
+            unblock_slow_tx.send(()).is_err(),
+            "timed-out make_volume future must have been cancelled before delete_bucket"
+        );
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(
+            disk_volumes.iter().all(|v| !v.load(Ordering::SeqCst)),
+            "no disk may recreate a deleted bucket after make_bucket returned"
+        );
+    }
+
+    #[tokio::test]
+    async fn make_bucket_fences_paused_native_make_volume_worker_across_concurrent_delete() {
+        use crate::disk::endpoint::Endpoint;
+        use crate::disk::local::{LocalDisk, make_volume_native_worker_test_hooks};
+        use std::sync::{Arc, Mutex, mpsc};
+
+        let bucket = "quorum-native-fence-bucket";
+        let mut temp_dirs = Vec::with_capacity(4);
+        let mut disks = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let dir = tempfile::tempdir().expect("temporary disk root should be created");
+            let ep = Endpoint::try_from(dir.path().to_string_lossy().as_ref()).expect("endpoint should parse");
+            let disk = Arc::new(LocalDisk::new(&ep, false).await.expect("local disk should initialize"));
+            temp_dirs.push(dir);
+            disks.push(disk);
+        }
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (exited_tx, exited_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let entered_slot = Mutex::new(Some(entered_tx));
+        let release_slot = Mutex::new(Some(release_rx));
+        let before_hook = make_volume_native_worker_test_hooks::install(
+            make_volume_native_worker_test_hooks::Stage::BeforeFence,
+            &disks[3].path(),
+            bucket,
+            move || {
+                if let Some(tx) = entered_slot.lock().expect("entered slot").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_slot.lock().expect("release slot").take() {
+                    let _ = rx.recv();
+                }
+            },
+        );
+        let exited_slot = Mutex::new(Some(exited_tx));
+        let after_hook = make_volume_native_worker_test_hooks::install(
+            make_volume_native_worker_test_hooks::Stage::AfterUnlock,
+            &disks[3].path(),
+            bucket,
+            move || {
+                if let Some(tx) = exited_slot.lock().expect("exited slot").take() {
+                    let _ = tx.send(());
+                }
+            },
+        );
+
+        let mut entered_rx_slot = Some(entered_rx);
+        let pending = disks
+            .iter()
+            .enumerate()
+            .map(|(idx, disk)| {
+                let disk = Arc::clone(disk);
+                let gate = if idx == 2 { entered_rx_slot.take() } else { None };
+                async move {
+                    // Hold the third quorum vote until disk 3 is proven to be paused
+                    // inside its real native blocking worker.
+                    if let Some(rx) = gate {
+                        tokio::time::timeout(Duration::from_secs(5), rx)
+                            .await
+                            .expect("disk 3 native make_volume worker should enter BeforeFence")
+                            .expect("entered channel should succeed");
+                    }
+                    disk.make_volume(bucket).await
+                }
+            })
+            .collect::<FuturesUnordered<_>>();
+
+        collect_make_bucket_quorum(pending, 4, Duration::from_millis(30))
+            .await
+            .expect("3/4 quorum should succeed after post-quorum grace while disk 3 worker is paused");
+
+        for (idx, disk) in disks.iter().enumerate() {
+            if idx < 3 {
+                assert!(disk.stat_volume(bucket).await.is_ok(), "disk {idx} should have created volume");
+            } else {
+                assert!(
+                    matches!(disk.stat_volume(bucket).await, Err(DiskError::VolumeNotFound)),
+                    "paused disk 3 must not have created volume yet"
+                );
+            }
+        }
+
+        // Concurrent delete_volume across all 4 disks completes while disk 3's native
+        // make_volume worker is still paused (disk 3 observes absence and advances its fence).
+        for (idx, disk) in disks.iter().enumerate() {
+            disk.delete_volume(bucket, false)
+                .await
+                .unwrap_or_else(|err| panic!("delete_volume on disk {idx} failed: {err:?}"));
+        }
+        for (idx, disk) in disks.iter().enumerate() {
+            assert!(
+                matches!(disk.stat_volume(bucket).await, Err(DiskError::VolumeNotFound)),
+                "disk {idx} should have volume absent after delete"
+            );
+        }
+
+        // Release disk 3's paused native worker and wait for it to exit.
+        release_tx.send(()).expect("release paused native worker");
+        tokio::time::timeout(Duration::from_secs(5), exited_rx)
+            .await
+            .expect("disk 3 native worker should finish after release")
+            .expect("exited channel should succeed");
+
+        assert!(
+            !disks[3].path().join(bucket).exists(),
+            "released native make_volume worker must not recreate volume after concurrent delete"
+        );
+        assert!(matches!(disks[3].stat_volume(bucket).await, Err(DiskError::VolumeNotFound)));
+
+        drop(before_hook);
+        drop(after_hook);
+
+        // A later legitimate create on disk 3 still works cleanly.
+        disks[3]
+            .make_volume(bucket)
+            .await
+            .expect("subsequent make_volume after fenced delete should succeed");
+        assert!(disks[3].stat_volume(bucket).await.is_ok());
+        drop(temp_dirs);
     }
 }
