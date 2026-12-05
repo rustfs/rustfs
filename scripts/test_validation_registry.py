@@ -75,6 +75,26 @@ class RegistryTests(unittest.TestCase):
         self.assertFalse(registry.watchdog_event(event, disabled))
 
 
+    def test_watchdog_owns_scheduled_build_failures_only(self):
+        item = registry.workflow_entry(".github/workflows/build.yml", self.registry)
+        event = {"repository": {"full_name": "rustfs/rustfs", "default_branch": "main"},
+                 "workflow_run": {"path": item["workflow"], "name": item["name"], "event": "schedule",
+                                  "head_branch": "main", "head_repository": {"full_name": "rustfs/rustfs"},
+                                  "conclusion": "failure"}}
+        self.assertTrue(registry.watchdog_event(event, self.registry))
+        for field, value, selected in (
+            ("conclusion", "cancelled", True),
+            ("conclusion", "success", False),
+            ("event", "workflow_dispatch", False),
+            ("event", "workflow_call", False),
+            ("head_branch", "other", False),
+            ("head_repository", {"full_name": "other/repo"}, False),
+        ):
+            with self.subTest(field=field, value=value):
+                changed = {**event, "workflow_run": {**event["workflow_run"], field: value}}
+                self.assertEqual(registry.watchdog_event(changed, self.registry), selected)
+
+
 class SelectionEvidenceTests(unittest.TestCase):
     def test_nonfirst_single_suite_is_verified_and_extraneous_results_are_rejected(self):
         chain = {"run_id": 1, "attempt": 2}
