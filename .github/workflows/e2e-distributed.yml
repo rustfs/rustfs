@@ -1,15 +1,16 @@
-# One-off Heal B920 test stack verification on the verification branch only.
+# One-off feature-lane fixture verification on the verification branch only.
 name: e2e-distributed
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  heal-fixture:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3438-heal-b920-fix'
-    name: Heal B920 stack fix
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  cold-fill-fixture:
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3439-cold-fill-http3'
+    name: Conditional GET replacement fixture
+    # Match the protocol feature lane's native Linux environment and linking capacity.
+    runs-on: sm-standard-4
+    timeout-minutes: 75
     env:
       NO_PROXY: 127.0.0.1,localhost
       HTTP_PROXY: ''
@@ -20,30 +21,33 @@ jobs:
       - name: Checkout exact fixture fix
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: 49cd2380ca17e1e2412cdc2b827f344081a7207f
+          ref: 17c52fc222e77cf8bb3aabf0b682221882af60ef
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 49cd2380ca17e1e2412cdc2b827f344081a7207f
+          test "$(git rev-parse HEAD)" = 17c52fc222e77cf8bb3aabf0b682221882af60ef
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-e2e-distributed-hosted
+          cache-shared-key: ci-feat-proto
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
-      - name: Run the B920 fixture
+      - name: Prepare protocol test state
+        run: chmod go-w "$(realpath "$HOME")"
+      - name: Run both replacement fixture cases
         run: |
           set -euo pipefail
-          cargo nextest run --locked --profile ci -p rustfs-heal \
-            --test heal_b920_subquorum_union_test \
-            -E 'test(=serial_tests::union_meta_lost_data_present_is_repaired_not_destroyed)' \
+          cargo nextest run --locked --profile ci -p rustfs -p rustfs-protocols --features http3,swift \
+            -E 'test(=app::object::get::tests::conditional_get_rechecks_generation_before_fallback_body) | test(=app::object::get::tests::execute_get_object_generation_change_bypasses_old_cold_fill_plan)' \
             --no-tests fail --retries 0 --success-output final
+      - name: Lint RustFS test targets
+        run: cargo clippy --locked -p rustfs --lib --tests --features http3,swift -- -D warnings
       - name: Upload test evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: heal-b920-stack-evidence
+          name: cold-fill-http3-evidence
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
