@@ -1192,6 +1192,19 @@ impl RemoteClient {
         err.to_string().contains("RPC peer replay capability changed")
     }
 
+    fn is_pre_handler_replay_admission_exhausted(status: &tonic::Status) -> bool {
+        status.code() == tonic::Code::ResourceExhausted
+            && status
+                .metadata()
+                .get("x-rustfs-rpc-admission")
+                .and_then(|value| value.to_str().ok())
+                == Some("replay-cache")
+    }
+
+    fn is_pre_handler_replay_admission_error(err: &LockError) -> bool {
+        err.to_string().contains("RPC replay admission exhausted")
+    }
+
     async fn probe_peer_replay_capability(&self, budget: Duration) {
         let probe_timeout = budget.min(Self::online_check_timeout()).max(Duration::from_millis(50));
         let _ = crate::cluster::rpc::client::probe_authenticated_peer_boot_epoch_for_addr(&self.addr, probe_timeout).await;
@@ -1715,8 +1728,11 @@ impl RemoteClient {
                         "Remote lock RPC returned tonic error"
                     );
                 }
-                if transport_failure || batch_deadline.is_some() {
-                    // A submitted batch's application error cannot prove that no item was granted.
+                let pre_handler_replay_exhausted = Self::is_pre_handler_replay_admission_exhausted(&err);
+                if !pre_handler_replay_exhausted && (transport_failure || batch_deadline.is_some()) {
+                    // A submitted batch's application error cannot prove that no item was granted,
+                    // except when the peer's pre-handler auth interceptor rejected the RPC before
+                    // execution (e.g. replay-cache admission exhaustion).
                     if let Some(rpc_failed) = rpc_failed_without_response.as_ref() {
                         rpc_failed.store(true, Ordering::Release);
                     }
@@ -2091,7 +2107,9 @@ impl RemoteClient {
                     self.probe_peer_replay_capability(probe_budget).await;
                     continue;
                 }
-                Err(error) if !dispatch.was_dispatched() => return no_grant(error),
+                Err(error) if !dispatch.was_dispatched() || Self::is_pre_handler_replay_admission_error(&error) => {
+                    return no_grant(error);
+                }
                 Err(error) => {
                     return requests
                         .iter()
@@ -4709,6 +4727,54 @@ mod tests {
             .expect("cleanup outcome");
         assert!(settled);
         assert_eq!(total_calls, usize::from(UNCERTAIN_ABSENT_CONFIRMATIONS_AFTER_RPC_FAILURE));
+        reset_lock_peer_health_for_test(addr);
+    }
+
+    #[tokio::test]
+    async fn pre_handler_replay_exhaustion_skips_late_failure_cleanup() {
+        let addr = "http://127.0.0.1:49998";
+        reset_lock_peer_health_for_test(addr);
+        let client = RemoteClient::new(addr.to_string());
+        let rpc_failed = Arc::new(AtomicBool::new(false));
+        let late_failure_spawned = Arc::new(AtomicBool::new(false));
+        let late_flag = Arc::clone(&late_failure_spawned);
+        let late_failure: LateFailure = Some(Box::new(move |()| {
+            Box::pin(async move {
+                late_flag.store(true, Ordering::SeqCst);
+            })
+        }));
+
+        let dispatch = BatchLockRpcDeadline::new(Instant::now() + Duration::from_secs(5), Duration::from_millis(50));
+        let mut status = tonic::Status::resource_exhausted("RPC replay admission exhausted");
+        status
+            .metadata_mut()
+            .insert("x-rustfs-rpc-admission", tonic::metadata::MetadataValue::from_static("replay-cache"));
+
+        let result: Result<Response<()>> = client
+            .execute_rpc_until(
+                "lock_batch",
+                "rsi/replay-exhausted-batch",
+                Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(5),
+                false,
+                async move { Err(status) },
+                RpcCleanup::new(None, late_failure, None)
+                    .with_batch_deadline(dispatch)
+                    .with_rpc_failed_without_response(Arc::clone(&rpc_failed)),
+            )
+            .await;
+
+        let err = result.expect_err("replay admission exhaustion must return error");
+        assert!(RemoteClient::is_pre_handler_replay_admission_error(&err));
+        tokio::task::yield_now().await;
+        assert!(
+            !rpc_failed.load(Ordering::Acquire),
+            "pre-handler replay rejection must not mark rpc_failed_without_response"
+        );
+        assert!(
+            !late_failure_spawned.load(Ordering::SeqCst),
+            "pre-handler replay rejection must not spawn speculative late_failure unlock storm"
+        );
         reset_lock_peer_health_for_test(addr);
     }
 }
