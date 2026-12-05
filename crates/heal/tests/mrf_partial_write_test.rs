@@ -642,6 +642,39 @@ async fn degraded_put_releases_same_key_while_repair_admission_is_stalled() {
                 "the timed-out caller drops its receipt while leaving the command for the manager"
             );
             assert_payload(env, bucket, object, None, b"second PUT").await;
+
+            use storage_api::integration::{WriteCommitGuard, WriteCompletion};
+
+            let borrowed_key = "cancelled-borrowed-put";
+            let writer = Arc::clone(&set);
+            let put = tokio::spawn(async move {
+                let lock = writer.new_ns_lock(bucket, borrowed_key).await.expect("borrowed write lock");
+                let owner = WriteCommitGuard::acquire(&lock, Duration::from_secs(5)).await.expect("acquire the caller's guard");
+                let mut opts = ObjectOptions {
+                    write_completion: WriteCompletion::TailDrained,
+                    expected_bucket_incarnation_id: Some(incarnation),
+                    ..Default::default()
+                };
+                opts.add_write_commit_guard(&owner);
+                let mut data = PutObjReader::from_vec(b"borrowed commit".to_vec());
+                writer.put_object(bucket, borrowed_key, &mut data, &opts).await
+            });
+            let submission = timeout(Duration::from_secs(15), durable.recv())
+                .await.expect("borrowed PUT reaches quorum").expect("borrowed repair responsibility is queued");
+            assert_eq!(submission.intent.object.as_ref(), borrowed_key);
+            assert!(!put.is_finished(), "first owner is waiting for the durable receipt");
+
+            // Abort the caller and discard its owned guard. The detached commit
+            // must release its retained namespace owner before waiting on the journal.
+            put.abort();
+            assert!(put.await.expect_err("borrowed PUT caller is cancelled").is_cancelled());
+            let next = set.new_ns_lock(bucket, borrowed_key).await.expect("next namespace lock");
+            let next_owner = timeout(Duration::from_secs(3), WriteCommitGuard::acquire(&next, Duration::from_secs(5)))
+                .await.expect("next writer acquires while the borrowed PUT receipt is held").expect("next writer owns the key");
+            assert!(!submission.response.is_closed(), "lock progress occurred before the durable deadline");
+            submission.response.send(Ok(())).expect("the detached commit still accepts its durable receipt");
+            drop(next_owner);
+            assert_payload(env, bucket, borrowed_key, None, b"borrowed commit").await;
         },
     )
     .await;

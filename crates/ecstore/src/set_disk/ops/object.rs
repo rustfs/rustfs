@@ -6569,6 +6569,7 @@ impl SetDisks {
                     request.expected_bucket_incarnation_id = source_bucket_incarnation_id;
                     request
                 };
+                let mut write_context = Some(write_context);
                 let mut rename_guard_release = None;
                 let mut needs_immediate_heal = false;
                 let mut tail_owns_tmp_cleanup = false;
@@ -6614,7 +6615,7 @@ impl SetDisks {
                             guard_release_rx,
                             (
                                 object_lock_guard,
-                                write_context,
+                                write_context.take(),
                                 publication_guard,
                                 bucket_lifecycle_guard,
                                 object_lock_config_snapshot,
@@ -7032,6 +7033,7 @@ impl SetDisks {
                         // Physical write locks also cover old-data reclamation in multipool writes.
                         drop(_decommission_object_lock_guard);
                         drop(_object_lock_config_snapshot.take());
+                        drop(write_context.take());
                         receipt.await
                     }
                     None => Ok(()),
