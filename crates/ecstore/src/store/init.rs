@@ -4980,8 +4980,7 @@ mod tests {
                     drop(store);
                     drop(ctx);
                     (ctx, store, shutdown) =
-                        without_storage_class_env(build_isolated_test_store(temp_dir.path(), "tier-overwrite-restart", &[4]))
-                            .await;
+                        without_storage_class_env(build_isolated_test_store(temp_dir.path(), "tier-overwrite", &[4])).await;
                     crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
                     {
                         let manager = ctx.tier_config_mgr();
@@ -15900,12 +15899,9 @@ mod tests {
         drop(store);
         drop(ctx);
 
-        let (_restarted_ctx, restarted_store, restarted_shutdown) = without_storage_class_env(build_isolated_test_store(
-            temp_dir.path(),
-            "bounded-detached-dispatch-rollback-restart",
-            &[4],
-        ))
-        .await;
+        let (_restarted_ctx, restarted_store, restarted_shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "bounded-detached-dispatch-rollback", &[4]))
+                .await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(restarted_store.clone(), Vec::new()).await;
         assert!(!restarted_shutdown.is_cancelled(), "the restarted store needs a fresh shutdown token");
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -16021,12 +16017,9 @@ mod tests {
         drop(store);
         drop(ctx);
 
-        let (_restarted_ctx, restarted_store, restarted_shutdown) = without_storage_class_env(build_isolated_test_store(
-            temp_dir.path(),
-            "dispatch-validation-read-shutdown-restart",
-            &[4],
-        ))
-        .await;
+        let (_restarted_ctx, restarted_store, restarted_shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "dispatch-validation-read-shutdown", &[4]))
+                .await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(restarted_store.clone(), Vec::new()).await;
         drive_tier_delete_dispatch_restart_to_convergence(restarted_store.clone()).await;
         restarted_shutdown.cancel();
@@ -16135,12 +16128,9 @@ mod tests {
         drop(store);
         drop(ctx);
 
-        let (restarted_ctx, restarted_store, restarted_shutdown) = without_storage_class_env(build_isolated_test_store(
-            temp_dir.path(),
-            "dispatch-authorized-read-shutdown-restart",
-            &[4],
-        ))
-        .await;
+        let (restarted_ctx, restarted_store, restarted_shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "dispatch-authorized-read-shutdown", &[4]))
+                .await;
         {
             let tier_config_mgr = restarted_ctx.tier_config_mgr();
             let mut manager = tier_config_mgr.write().await;
@@ -16357,12 +16347,8 @@ mod tests {
         drop(store);
         drop(ctx);
 
-        let (_restarted_ctx, restarted_store, restarted_shutdown) = without_storage_class_env(build_isolated_test_store(
-            temp_dir.path(),
-            "dispatch-completed-read-shutdown-restart",
-            &[4],
-        ))
-        .await;
+        let (_restarted_ctx, restarted_store, restarted_shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "dispatch-completed-read-shutdown", &[4])).await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(restarted_store.clone(), Vec::new()).await;
         drive_tier_delete_dispatch_restart_to_convergence(restarted_store.clone()).await;
         restarted_shutdown.cancel();
@@ -16449,12 +16435,8 @@ mod tests {
         drop(store);
         drop(ctx);
 
-        let (_restarted_ctx, restarted_store, restarted_shutdown) = without_storage_class_env(build_isolated_test_store(
-            temp_dir.path(),
-            "dispatch-preparing-cas-shutdown-restart",
-            &[4],
-        ))
-        .await;
+        let (_restarted_ctx, restarted_store, restarted_shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "dispatch-preparing-cas-shutdown", &[4])).await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(restarted_store.clone(), Vec::new()).await;
         tokio::time::timeout(Duration::from_secs(30), async {
             let mut stable_empty_observations = 0;
@@ -16578,8 +16560,7 @@ mod tests {
         drop(ctx);
 
         let (_restarted_ctx, restarted_store, restarted_shutdown) =
-            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "dispatch-delete-batch-shutdown-restart", &[4]))
-                .await;
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "dispatch-delete-batch-shutdown", &[4])).await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(restarted_store.clone(), Vec::new()).await;
         tokio::time::timeout(Duration::from_secs(30), async {
             let mut stable_empty_observations = 0;
@@ -19330,9 +19311,8 @@ mod tests {
             drop(store);
             drop(ctx);
 
-            let restarted_name = format!("chunk-crash-boundary-{case}-restart");
             let (restarted_ctx, restarted_store, restarted_shutdown) =
-                without_storage_class_env(build_isolated_test_store(temp_dir.path(), &restarted_name, &[4])).await;
+                without_storage_class_env(build_isolated_test_store(temp_dir.path(), &initial_name, &[4])).await;
             {
                 let tier_config_mgr = restarted_ctx.tier_config_mgr();
                 let mut manager = tier_config_mgr.write().await;
@@ -21103,7 +21083,7 @@ mod tests {
         drop(store);
         drop(ctx);
         let (restarted_ctx, restarted_store, restarted_shutdown) =
-            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "transitioned-delete-restart-after", &[4]))
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "transitioned-delete-restart-before", &[4]))
                 .await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(restarted_store.clone(), Vec::new()).await;
         {
