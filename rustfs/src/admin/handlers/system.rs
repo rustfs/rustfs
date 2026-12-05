@@ -1319,7 +1319,7 @@ impl Operation for DataUsageInfoHandler {
             }
             let view = load_admin_usage_snapshot(store, &names)
                 .await
-                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Usage snapshot unavailable"))?;
+                .map_err(|err| super::account_info::data_usage_load_error(err, "Usage snapshot unavailable"))?;
             serde_json::to_vec(&view)
         } else {
             authorize_admin_envelope(req.envelope(), data_usage_info_gate_actions()).await?;

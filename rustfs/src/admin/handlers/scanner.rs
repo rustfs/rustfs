@@ -35,9 +35,12 @@ use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_scanner_metrics::metrics::ScannerLifecycleTransitionSnapshot;
 use rustfs_scanner_metrics::metrics::{ScannerLifecycleExpirySnapshot, ScannerMaintenanceControlSnapshot, ScannerMetricsReport};
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const JSON_CONTENT_TYPE: &str = "application/json";
+const PAUSE_BACKLOG_STATUS_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Serialize)]
 struct ScannerStatusResponse {
@@ -161,6 +164,16 @@ fn unavailable_pause_backlog(error: &str) -> rustfs_scanner::ScannerPauseBacklog
         thresholds: rustfs_scanner::ScannerPauseBacklogThresholds::default(),
         error: Some(error.to_string()),
         ..Default::default()
+    }
+}
+
+async fn pause_backlog_status_with_deadline(
+    read: impl Future<Output = rustfs_scanner::ScannerPauseBacklogStatus>,
+) -> rustfs_scanner::ScannerPauseBacklogStatus {
+    // Live status remains useful while one of the durable ledger replicas is slow.
+    match tokio::time::timeout(PAUSE_BACKLOG_STATUS_TIMEOUT, read).await {
+        Ok(status) => status,
+        Err(_) => unavailable_pause_backlog("scanner pause backlog read timed out"),
     }
 }
 
@@ -408,7 +421,7 @@ impl Operation for ScannerStatusHandler {
         let (data_movement_pause, pause_backlog) = match store {
             Some(store) => (
                 store.scanner_data_movement_pause_status().await,
-                rustfs_scanner::scanner_pause_backlog_status(store).await,
+                pause_backlog_status_with_deadline(rustfs_scanner::scanner_pause_backlog_status(store)).await,
             ),
             None => (
                 ScannerDataMovementPauseStatus::default(),
@@ -559,7 +572,7 @@ impl Operation for IlmExpiryStatusHandler {
         let (data_movement_pause, pause_backlog) = match store {
             Some(store) => (
                 store.scanner_data_movement_pause_status().await,
-                rustfs_scanner::scanner_pause_backlog_status(store).await,
+                pause_backlog_status_with_deadline(rustfs_scanner::scanner_pause_backlog_status(store)).await,
             ),
             None => (
                 ScannerDataMovementPauseStatus::default(),
@@ -1056,5 +1069,29 @@ mod tests {
         assert_eq!(encoded["catch_up_estimate"]["discovered_expiry_items"].as_u64(), Some(9));
         assert_eq!(encoded["catch_up_estimate"]["discovered_transition_items"].as_u64(), Some(17));
         assert_eq!(encoded["catch_up_estimate"]["undiscovered_ilm_items_known"], false);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scanner_pause_backlog_status_deadline_preserves_actual_observations() {
+        let observed = pause_backlog_status_with_deadline(std::future::ready(rustfs_scanner::ScannerPauseBacklogStatus {
+            persistence_state: "healthy".to_owned(),
+            durable: true,
+            ..Default::default()
+        }))
+        .await;
+        assert!(observed.durable);
+        assert_eq!(observed.persistence_state, "healthy");
+
+        let started = tokio::time::Instant::now();
+        let unavailable = pause_backlog_status_with_deadline(std::future::pending()).await;
+        assert_eq!(started.elapsed(), PAUSE_BACKLOG_STATUS_TIMEOUT);
+        assert_eq!(unavailable.persistence_state, "unavailable");
+        assert!(!unavailable.durable);
+        assert!(unavailable.alerting);
+        assert_eq!(unavailable.error.as_deref(), Some("scanner pause backlog read timed out"));
+        let estimate =
+            scanner_catch_up_estimate(&ScannerDataMovementPauseStatus::default(), &unavailable, &ScannerMetricsReport::default());
+        assert!(estimate.estimated);
+        assert!(!estimate.undiscovered_ilm_items_known);
     }
 }

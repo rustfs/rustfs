@@ -64,7 +64,8 @@ const DATA_COMPRESSION_TOTAL_NAME: &str = ".compression.json";
 pub const DATA_USAGE_CACHE_NAME: &str = ".usage-cache.bin";
 const DATA_USAGE_CACHE_TTL_SECS: u64 = 30;
 const ADMIN_USAGE_INCARNATION_CONCURRENCY: usize = 4;
-const ADMIN_USAGE_REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
+// Keep the optional companion budget inside the overall refresh deadline.
+const ADMIN_USAGE_REFRESH_TIMEOUT: Duration = Duration::from_millis(2_500);
 const ADMIN_USAGE_COMPANION_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const ADMIN_USAGE_INCARNATION_TIMEOUT: Duration = Duration::from_secs(2);
 // A scanner save invalidates only the saving process's snapshot cache; every

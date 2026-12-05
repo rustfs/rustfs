@@ -26,6 +26,7 @@ use crate::admin::storage_api::data_usage::{
     load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot, load_bucket_scan_progress_for_admin,
     verified_account_bucket_usage,
 };
+use crate::admin::storage_api::error::StorageError;
 use crate::admin::storage_api::metadata_sys;
 use crate::auth::get_condition_values_with_client_info;
 use crate::server::ADMIN_PREFIX;
@@ -47,8 +48,13 @@ use std::sync::Arc;
 
 const DATA_USAGE_LOAD_ERROR_MESSAGE: &str = "failed to load data usage";
 
-fn data_usage_load_error<E>(_: E) -> S3Error {
-    S3Error::with_message(S3ErrorCode::InternalError, DATA_USAGE_LOAD_ERROR_MESSAGE)
+pub(super) fn data_usage_load_error(error: StorageError, message: &'static str) -> S3Error {
+    let code = if error.is_transient_read_failure() {
+        S3ErrorCode::ServiceUnavailable
+    } else {
+        S3ErrorCode::InternalError
+    };
+    S3Error::with_message(code, message)
 }
 
 pub(super) fn requests_usage_snapshot(uri: &http::Uri) -> bool {
@@ -355,12 +361,12 @@ impl Operation for AccountInfoHandler {
         let (converged, measured, mut progress) = if snapshot_view {
             let view = load_admin_usage_snapshot(store, &visible_buckets)
                 .await
-                .map_err(data_usage_load_error)?;
+                .map_err(|err| data_usage_load_error(err, DATA_USAGE_LOAD_ERROR_MESSAGE))?;
             (view.usage.usage_snapshot_converged, view.usage.buckets_usage, view.initial_scan_progress)
         } else {
             let usage = load_admin_data_usage_with_memory_overlay(store.clone())
                 .await
-                .map_err(data_usage_load_error)?;
+                .map_err(|err| data_usage_load_error(err, DATA_USAGE_LOAD_ERROR_MESSAGE))?;
             let progress = load_bucket_scan_progress_for_admin(store.clone(), &visible_buckets, &usage).await;
             let measured = verified_account_bucket_usage(store, usage.buckets_usage, visible_buckets).await;
             (usage.usage_snapshot_converged, measured, progress)
@@ -590,11 +596,20 @@ mod tests {
     }
 
     #[test]
-    fn accountinfo_data_usage_error_message_is_generic() {
-        let err = data_usage_load_error("sensitive disk path");
-
-        assert_eq!(err.code(), &S3ErrorCode::InternalError);
-        assert_eq!(err.message(), Some("failed to load data usage"));
+    fn accountinfo_data_usage_errors_preserve_transient_status_without_disk_details() {
+        let cases = [
+            (StorageError::other("sensitive disk path"), S3ErrorCode::InternalError),
+            (StorageError::Timeout, S3ErrorCode::ServiceUnavailable),
+            (
+                StorageError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "sensitive disk path")),
+                S3ErrorCode::ServiceUnavailable,
+            ),
+        ];
+        for (error, expected) in cases {
+            let err = data_usage_load_error(error, DATA_USAGE_LOAD_ERROR_MESSAGE);
+            assert_eq!(err.code(), &expected);
+            assert_eq!(err.message(), Some("failed to load data usage"));
+        }
     }
 
     #[test]

@@ -60,7 +60,9 @@ fn initial_snapshot_available(raw: &DataUsageInfo, source: UsageSnapshotSource) 
 /// Returns the persisted snapshot's read or decode error when neither copy
 /// supplies a usable baseline.
 pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) -> Result<AdminUsageSnapshot, Error> {
-    let (raw, source) = load_data_usage_snapshot(store.clone()).await?;
+    let (raw, source) = tokio::time::timeout(ADMIN_USAGE_REFRESH_TIMEOUT, load_data_usage_snapshot(store.clone()))
+        .await
+        .map_err(|_| Error::Timeout)??;
     let healthy = source.is_authoritative() && (raw.is_completed_usage_baseline() || raw.has_usage_bootstrap_marker_shape());
     let baseline = raw.snapshot_identity();
     let certified = if healthy {
