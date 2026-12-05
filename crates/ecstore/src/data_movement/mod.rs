@@ -19,7 +19,9 @@ pub(crate) mod backpressure;
 pub(crate) mod e2e_barrier;
 pub(crate) mod scanner_backlog;
 
-use crate::core::pools::{DecommissionCapacityOwner, decommission_capacity_mutation_id};
+use crate::core::pools::{
+    DecommissionCapacityOwner, decommission_capacity_mutation_id, decommission_capacity_target_gate_busy_index,
+};
 use crate::disk::error::DiskError;
 use crate::error::{
     Error, Result, is_err_data_movement_overwrite, is_err_invalid_upload_id, is_err_object_not_found, is_err_version_not_found,
@@ -48,22 +50,28 @@ use rustfs_utils::path::encode_dir_object;
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::{
-    Arc, Mutex,
+    Arc, LazyLock, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::task::{Context, Poll};
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant as StdInstant};
 use time::format_description::well_known::Rfc3339;
 use tokio::io::{AsyncRead, BufReader, ReadBuf};
-use tracing::{error, info};
+use tracing::{debug, error, info, warn};
 
 type SharedDataMovementStream = Arc<Mutex<Box<dyn AsyncRead + Unpin + Send + Sync>>>;
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_DATA_MOVEMENT: &str = "data_movement";
 const EVENT_DATA_MOVEMENT_MULTIPART_ABORT_FAILED: &str = "data_movement_multipart_abort_failed";
 const EVENT_DATA_MOVEMENT_EQUIVALENT_TARGET: &str = "data_movement_equivalent_target";
+const EVENT_DATA_MOVEMENT_CAPACITY_GATE_BUSY: &str = "data_movement_capacity_gate_busy";
 const DATA_MOVEMENT_MULTIPART_ABORT_RETRY_ATTEMPTS: usize = 3;
 const DATA_MOVEMENT_MULTIPART_ABORT_RETRY_DELAY_SECS: u64 = 60;
+const DATA_MOVEMENT_CAPACITY_GATE_BUSY_LOG_WINDOW: StdDuration = StdDuration::from_secs(5);
+const DATA_MOVEMENT_CAPACITY_GATE_BUSY_LOG_MAX_KEYS: usize = 256;
+const DATA_MOVEMENT_CAPACITY_GATE_ABORT_RETRY_BASE_MS: u64 = 250;
+const DATA_MOVEMENT_CAPACITY_GATE_ABORT_RETRY_MAX_MS: u64 = 2_000;
+const DATA_MOVEMENT_CAPACITY_GATE_ABORT_RETRY_JITTER_MS: u64 = 250;
 
 pub struct IndexedDataMovementReader<R> {
     inner: R,
@@ -758,6 +766,183 @@ pub(crate) fn data_movement_source_read_error(bucket: &str, object: &str, err: E
     err
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataMovementStageErrorSeverity {
+    /// Retryable contention on a target pool's capacity mutation gate; the
+    /// caller releases object locks and retries with backoff.
+    RetryableTargetCapacityGateBusy { target_pool_index: usize },
+    /// Non-retryable or hard failure (including capacity-exhausted rejections)
+    /// that must remain visible at `ERROR`.
+    Error,
+}
+
+fn classify_data_movement_stage_error_severity(err: &Error) -> DataMovementStageErrorSeverity {
+    match decommission_capacity_target_gate_busy_index(err) {
+        Some(target_pool_index) => DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { target_pool_index },
+        None => DataMovementStageErrorSeverity::Error,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapacityGateBusyLogDecision {
+    EmitWarn { suppressed: u64 },
+    EmitDebug,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CapacityGateBusyLogState {
+    last_logged_at: StdInstant,
+    suppressed: u64,
+}
+
+struct CapacityGateBusyLogLimiter {
+    window: StdDuration,
+    max_keys: usize,
+    entries: HashMap<(&'static str, usize), CapacityGateBusyLogState>,
+}
+
+impl CapacityGateBusyLogLimiter {
+    fn new(window: StdDuration, max_keys: usize) -> Self {
+        Self {
+            window,
+            max_keys: max_keys.max(1),
+            entries: HashMap::new(),
+        }
+    }
+
+    fn check_at(&mut self, stage: &'static str, target_pool_index: usize, now: StdInstant) -> CapacityGateBusyLogDecision {
+        let key = (stage, target_pool_index);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if now.saturating_duration_since(entry.last_logged_at) >= self.window {
+                let suppressed = std::mem::take(&mut entry.suppressed);
+                entry.last_logged_at = now;
+                return CapacityGateBusyLogDecision::EmitWarn { suppressed };
+            }
+            entry.suppressed = entry.suppressed.saturating_add(1);
+            return CapacityGateBusyLogDecision::EmitDebug;
+        }
+
+        if self.entries.len() >= self.max_keys {
+            self.entries
+                .retain(|_, entry| now.saturating_duration_since(entry.last_logged_at) < self.window);
+            if self.entries.len() >= self.max_keys
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_logged_at)
+                    .map(|(entry_key, _)| *entry_key)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+
+        self.entries.insert(
+            key,
+            CapacityGateBusyLogState {
+                last_logged_at: now,
+                suppressed: 0,
+            },
+        );
+        CapacityGateBusyLogDecision::EmitWarn { suppressed: 0 }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+static CAPACITY_GATE_BUSY_LOG_LIMITER: LazyLock<Mutex<CapacityGateBusyLogLimiter>> = LazyLock::new(|| {
+    Mutex::new(CapacityGateBusyLogLimiter::new(
+        DATA_MOVEMENT_CAPACITY_GATE_BUSY_LOG_WINDOW,
+        DATA_MOVEMENT_CAPACITY_GATE_BUSY_LOG_MAX_KEYS,
+    ))
+});
+
+fn log_data_movement_stage_error_with_limiter(
+    limiter: &Mutex<CapacityGateBusyLogLimiter>,
+    now: StdInstant,
+    op_label: &str,
+    stage: &'static str,
+    bucket: &str,
+    object: &str,
+    err: &Error,
+) {
+    match classify_data_movement_stage_error_severity(err) {
+        DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { target_pool_index } => {
+            let decision =
+                limiter
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .check_at(stage, target_pool_index, now);
+            match decision {
+                CapacityGateBusyLogDecision::EmitWarn { suppressed } => {
+                    warn!(
+                        event = EVENT_DATA_MOVEMENT_CAPACITY_GATE_BUSY,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_DATA_MOVEMENT,
+                        result = "retryable",
+                        operation = op_label,
+                        stage,
+                        target_pool_index,
+                        bucket,
+                        object,
+                        suppressed,
+                        error = %err,
+                        "data movement deferred by busy target capacity mutation gate"
+                    );
+                }
+                CapacityGateBusyLogDecision::EmitDebug => {
+                    debug!(
+                        event = EVENT_DATA_MOVEMENT_CAPACITY_GATE_BUSY,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_DATA_MOVEMENT,
+                        result = "retryable_suppressed",
+                        operation = op_label,
+                        stage,
+                        target_pool_index,
+                        bucket,
+                        object,
+                        error = %err,
+                        "data movement deferred by busy target capacity mutation gate"
+                    );
+                }
+            }
+        }
+        DataMovementStageErrorSeverity::Error => {
+            error!("{op_label}: {stage} err {:?}", err);
+        }
+    }
+}
+
+fn log_data_movement_stage_error(op_label: &str, stage: &'static str, bucket: &str, object: &str, err: &Error) {
+    log_data_movement_stage_error_with_limiter(
+        &CAPACITY_GATE_BUSY_LOG_LIMITER,
+        StdInstant::now(),
+        op_label,
+        stage,
+        bucket,
+        object,
+        err,
+    );
+}
+
+fn data_movement_multipart_abort_retry_delay(attempt: usize, upload_id: &str, gate_busy: bool) -> StdDuration {
+    if !gate_busy {
+        return StdDuration::from_secs(DATA_MOVEMENT_MULTIPART_ABORT_RETRY_DELAY_SECS);
+    }
+    let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(u32::MAX).min(4);
+    let base_ms = DATA_MOVEMENT_CAPACITY_GATE_ABORT_RETRY_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(DATA_MOVEMENT_CAPACITY_GATE_ABORT_RETRY_MAX_MS);
+    let hash = upload_id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |acc, byte| {
+        acc.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(byte)
+    });
+    let jitter_ms = hash.wrapping_add(attempt as u64) % DATA_MOVEMENT_CAPACITY_GATE_ABORT_RETRY_JITTER_MS;
+    StdDuration::from_millis(base_ms.saturating_add(jitter_ms))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn schedule_data_movement_multipart_abort_cleanup(
     store: Arc<ECStore>,
     target_pool_idx: usize,
@@ -766,11 +951,13 @@ fn schedule_data_movement_multipart_abort_cleanup(
     upload_id: String,
     opts: ObjectOptions,
     op_label: &str,
+    initial_gate_busy: bool,
 ) {
     let op_label = op_label.to_string();
     tokio::spawn(async move {
+        let mut last_gate_busy = initial_gate_busy;
         for attempt in 1..=DATA_MOVEMENT_MULTIPART_ABORT_RETRY_ATTEMPTS {
-            tokio::time::sleep(StdDuration::from_secs(DATA_MOVEMENT_MULTIPART_ABORT_RETRY_DELAY_SECS)).await;
+            tokio::time::sleep(data_movement_multipart_abort_retry_delay(attempt, &upload_id, last_gate_busy)).await;
 
             if store.pools.get(target_pool_idx).is_none() {
                 error!(
@@ -787,9 +974,17 @@ fn schedule_data_movement_multipart_abort_cleanup(
                         Some(fence)
                     }
                     Err(err) => {
-                        error!(
-                            "{op_label}: background abort_multipart_upload cleanup could not fence {bucket}/{object} upload {upload_id} on attempt {attempt}: {err:?}"
+                        last_gate_busy = matches!(
+                            classify_data_movement_stage_error_severity(&err),
+                            DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. }
                         );
+                        if last_gate_busy {
+                            log_data_movement_stage_error(&op_label, "background_abort_fence", &bucket, &object, &err);
+                        } else {
+                            error!(
+                                "{op_label}: background abort_multipart_upload cleanup could not fence {bucket}/{object} upload {upload_id} on attempt {attempt}: {err:?}"
+                            );
+                        }
                         continue;
                     }
                 },
@@ -813,9 +1008,17 @@ fn schedule_data_movement_multipart_abort_cleanup(
                     return;
                 }
                 Err(err) => {
-                    error!(
-                        "{op_label}: background abort_multipart_upload cleanup attempt {attempt} failed for {bucket}/{object} upload {upload_id}: {err:?}"
+                    last_gate_busy = matches!(
+                        classify_data_movement_stage_error_severity(&err),
+                        DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. }
                     );
+                    if last_gate_busy {
+                        log_data_movement_stage_error(&op_label, "background_abort_multipart_upload", &bucket, &object, &err);
+                    } else {
+                        error!(
+                            "{op_label}: background abort_multipart_upload cleanup attempt {attempt} failed for {bucket}/{object} upload {upload_id}: {err:?}"
+                        );
+                    }
                 }
             }
         }
@@ -2233,7 +2436,7 @@ async fn migrate_object_inner(
         {
             Ok(res) => res,
             Err(err) => {
-                error!("{op_label}: new_multipart_upload err {:?}", &err);
+                log_data_movement_stage_error(op_label, "new_multipart_upload", bucket.as_str(), object_info.name.as_str(), &err);
                 return Err(data_movement_stage_error(
                     op_label,
                     "new_multipart_upload",
@@ -2301,7 +2504,20 @@ async fn migrate_object_inner(
                 {
                     Ok(pi) => pi,
                     Err(err) => {
-                        error!("{op_label}: put_object_part {i} err {:?}", &err);
+                        match classify_data_movement_stage_error_severity(&err) {
+                            DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. } => {
+                                log_data_movement_stage_error(
+                                    op_label,
+                                    "put_object_part",
+                                    bucket.as_str(),
+                                    object_info.name.as_str(),
+                                    &err,
+                                );
+                            }
+                            DataMovementStageErrorSeverity::Error => {
+                                error!("{op_label}: put_object_part {i} err {:?}", &err);
+                            }
+                        }
                         let stage = data_movement_part_upload_failure_stage(&err);
                         return Err(data_movement_part_stage_error(
                             op_label,
@@ -2397,7 +2613,13 @@ async fn migrate_object_inner(
                     return Ok(copy);
                 }
 
-                error!("{op_label}: complete_multipart_upload err {:?}", &err);
+                log_data_movement_stage_error(
+                    op_label,
+                    "complete_multipart_upload",
+                    bucket.as_str(),
+                    object_info.name.as_str(),
+                    &err,
+                );
                 return Err(data_movement_stage_error(
                     op_label,
                     "complete_multipart_upload",
@@ -2465,15 +2687,29 @@ async fn migrate_object_inner(
                     ));
                 }
                 Err(abort_err) => {
-                    error!(
-                        event = EVENT_DATA_MOVEMENT_MULTIPART_ABORT_FAILED,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_DATA_MOVEMENT,
-                        result = "error",
-                        operation = op_label,
-                        error = ?abort_err,
-                        "data movement multipart abort failed"
+                    let gate_busy = matches!(
+                        classify_data_movement_stage_error_severity(&abort_err),
+                        DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. }
                     );
+                    if gate_busy {
+                        log_data_movement_stage_error(
+                            op_label,
+                            "abort_superseded_multipart",
+                            bucket.as_str(),
+                            object_info.name.as_str(),
+                            &abort_err,
+                        );
+                    } else {
+                        error!(
+                            event = EVENT_DATA_MOVEMENT_MULTIPART_ABORT_FAILED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_DATA_MOVEMENT,
+                            result = "error",
+                            operation = op_label,
+                            error = ?abort_err,
+                            "data movement multipart abort failed"
+                        );
+                    }
                     schedule_data_movement_multipart_abort_cleanup(
                         store.clone(),
                         target_pool_idx,
@@ -2482,6 +2718,7 @@ async fn migrate_object_inner(
                         res.upload_id.clone(),
                         abort_opts,
                         op_label,
+                        gate_busy,
                     );
                     return Err(data_movement_stage_error(
                         op_label,
@@ -2523,7 +2760,17 @@ async fn migrate_object_inner(
                 {
                     Ok(()) => Err(primary_err),
                     Err(abort_err) => {
-                        error!("{op_label}: abort_multipart_upload err {:?}", &abort_err);
+                        let gate_busy = matches!(
+                            classify_data_movement_stage_error_severity(&abort_err),
+                            DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. }
+                        );
+                        log_data_movement_stage_error(
+                            op_label,
+                            "abort_multipart_upload",
+                            bucket.as_str(),
+                            object_info.name.as_str(),
+                            &abort_err,
+                        );
                         schedule_data_movement_multipart_abort_cleanup(
                             store.clone(),
                             target_pool_idx,
@@ -2532,6 +2779,7 @@ async fn migrate_object_inner(
                             res.upload_id.clone(),
                             abort_opts,
                             op_label,
+                            gate_busy,
                         );
                         Err(resolve_data_movement_abort_result(
                             op_label,
@@ -2597,7 +2845,7 @@ async fn migrate_object_inner(
             return Ok(copy);
         }
 
-        error!("{op_label}: put_object err {:?}", &err);
+        log_data_movement_stage_error(op_label, "put_object", bucket.as_str(), object_info.name.as_str(), &err);
         return Err(data_movement_stage_error(
             op_label,
             "put_object",
@@ -5489,5 +5737,154 @@ mod tests {
             ..source.clone()
         };
         assert!(!is_equivalent_data_movement_object(&source, &malformed));
+    }
+
+    #[test]
+    fn capacity_gate_busy_classification_and_rate_limited_logging_preserves_hard_capacity_errors() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use tracing::{Event, Level, Subscriber, field::Visit};
+        use tracing_subscriber::{Layer, Registry, layer::Context as LayerContext, layer::SubscriberExt};
+
+        #[derive(Debug, Default)]
+        struct RecordedEvent {
+            level: Option<Level>,
+            suppressed: Option<u64>,
+            stage: Option<String>,
+        }
+
+        impl Visit for RecordedEvent {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "suppressed" {
+                    self.suppressed = Some(value);
+                }
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "stage" {
+                    self.stage = Some(value.to_owned());
+                }
+            }
+
+            fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+        }
+
+        struct CaptureLayer(Arc<StdMutex<Vec<RecordedEvent>>>);
+
+        impl<S: Subscriber> Layer<S> for CaptureLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+                let mut record = RecordedEvent {
+                    level: Some(*event.metadata().level()),
+                    ..Default::default()
+                };
+                event.record(&mut record);
+                self.0.lock().expect("capture lock").push(record);
+            }
+        }
+
+        let gate_busy = crate::core::pools::decommission_target_gate_busy_error(0);
+        let wrapped_gate_busy = data_movement_stage_error("decommission_object", "put_object", "b", "k", gate_busy.clone());
+        assert_eq!(
+            classify_data_movement_stage_error_severity(&gate_busy),
+            DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { target_pool_index: 0 }
+        );
+        assert_eq!(
+            classify_data_movement_stage_error_severity(&wrapped_gate_busy),
+            DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { target_pool_index: 0 }
+        );
+
+        // Real capacity exhaustion and stale-owner rejections must remain hard ERRORs.
+        let capacity_full = Error::DecommissionCapacityBlocked {
+            message: "target pool 0 has insufficient free space".to_owned(),
+        };
+        let owner_stale = Error::DecommissionCapacityBlocked {
+            message: "decommission capacity owner is stale".to_owned(),
+        };
+        for hard_err in [&capacity_full, &owner_stale, &Error::StorageFull] {
+            assert_eq!(
+                classify_data_movement_stage_error_severity(hard_err),
+                DataMovementStageErrorSeverity::Error
+            );
+        }
+
+        let limiter = StdMutex::new(CapacityGateBusyLogLimiter::new(StdDuration::from_secs(5), 2));
+        let captured = Arc::new(StdMutex::new(Vec::new()));
+        let subscriber = Registry::default().with(CaptureLayer(Arc::clone(&captured)));
+        let t0 = StdInstant::now();
+
+        tracing::subscriber::with_default(subscriber, || {
+            log_data_movement_stage_error_with_limiter(&limiter, t0, "decommission_object", "put_object", "b", "k1", &gate_busy);
+            log_data_movement_stage_error_with_limiter(
+                &limiter,
+                t0 + StdDuration::from_secs(1),
+                "decommission_object",
+                "put_object",
+                "b",
+                "k2",
+                &gate_busy,
+            );
+            log_data_movement_stage_error_with_limiter(
+                &limiter,
+                t0 + StdDuration::from_secs(2),
+                "decommission_object",
+                "put_object",
+                "b",
+                "k3",
+                &gate_busy,
+            );
+            log_data_movement_stage_error_with_limiter(
+                &limiter,
+                t0 + StdDuration::from_secs(5),
+                "decommission_object",
+                "put_object",
+                "b",
+                "k4",
+                &gate_busy,
+            );
+            log_data_movement_stage_error_with_limiter(
+                &limiter,
+                t0 + StdDuration::from_secs(5),
+                "decommission_object",
+                "put_object",
+                "b",
+                "k5",
+                &capacity_full,
+            );
+        });
+
+        let events = captured.lock().expect("capture lock");
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0].level, Some(Level::WARN));
+        assert_eq!(events[0].suppressed, Some(0));
+        assert_eq!(events[0].stage.as_deref(), Some("put_object"));
+        assert_eq!(events[1].level, Some(Level::DEBUG));
+        assert_eq!(events[2].level, Some(Level::DEBUG));
+        assert_eq!(events[3].level, Some(Level::WARN));
+        assert_eq!(events[3].suppressed, Some(2));
+        assert_eq!(events[4].level, Some(Level::ERROR), "hard capacity exhaustion must still log ERROR");
+
+        // Cardinality stays bounded by max_keys.
+        let mut bounded = limiter.lock().expect("limiter lock");
+        let t1 = t0 + StdDuration::from_secs(6);
+        assert_eq!(
+            bounded.check_at("put_object", 1, t1),
+            CapacityGateBusyLogDecision::EmitWarn { suppressed: 0 }
+        );
+        assert_eq!(
+            bounded.check_at("put_object", 2, t1),
+            CapacityGateBusyLogDecision::EmitWarn { suppressed: 0 }
+        );
+        assert_eq!(
+            bounded.check_at("put_object", 3, t1),
+            CapacityGateBusyLogDecision::EmitWarn { suppressed: 0 }
+        );
+        assert!(bounded.len() <= 2);
+
+        // Background multipart abort uses short jittered backoff only for target-gate-busy errors.
+        let non_gate_delay = data_movement_multipart_abort_retry_delay(1, "upload-a", false);
+        assert_eq!(non_gate_delay, StdDuration::from_secs(DATA_MOVEMENT_MULTIPART_ABORT_RETRY_DELAY_SECS));
+        let busy_d1 = data_movement_multipart_abort_retry_delay(1, "upload-a", true);
+        let busy_d2 = data_movement_multipart_abort_retry_delay(2, "upload-a", true);
+        assert!(busy_d1 >= StdDuration::from_millis(250) && busy_d1 < StdDuration::from_millis(500));
+        assert!(busy_d2 >= StdDuration::from_millis(500) && busy_d2 < StdDuration::from_millis(750));
     }
 }
