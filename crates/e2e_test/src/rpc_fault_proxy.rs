@@ -1318,11 +1318,12 @@ mod tests {
         let proofs = disk_ids
             .iter()
             .enumerate()
+            .take(round.lineage.geometry.write_quorum())
             .map(|(slot, disk_id)| {
                 let mut snapshot = expected.clone();
                 snapshot.disk_id = *disk_id;
                 snapshot.physical_slot = slot;
-                // Valid N-proof structure with opaque dummy authentication;
+                // Valid write-quorum structure with opaque dummy authentication;
                 // this fixture grants no native or cluster authority.
                 serde_json::from_value::<MultipartAbortProof>(serde_json::json!({
                     "kind": MultipartAbortProofKind::Prepared,
@@ -1438,7 +1439,7 @@ mod tests {
             Vec::new(),
             vec![0xc1],
             rmp_serde::to_vec_named(&unknown_scope).expect("unknown scope field"),
-            rmp_serde::to_vec_named(&operation).expect("incomplete N-proof certificate"),
+            rmp_serde::to_vec_named(&operation).expect("below-quorum certificate"),
             {
                 let mut trailing = request.operation.to_vec();
                 trailing.push(0xc0);
