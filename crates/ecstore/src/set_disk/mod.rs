@@ -121,6 +121,10 @@ use bytesize::ByteSize;
 use futures::future::join_all;
 use http::HeaderMap;
 use md5::{Digest as Md5Digest, Md5};
+use rustfs_common::mrf_channel::{
+    MrfDurableAdmissionError, MrfDurableAdmissionReceipt, MrfScope, enqueue_partial_write_intent_with_incarnation,
+    mrf_delivery_enabled,
+};
 use rustfs_config::MI_B;
 use rustfs_filemeta::metadata_keys;
 use rustfs_filemeta::{
@@ -5617,37 +5621,40 @@ impl SetDisks {
         }
     }
 
-    pub(in crate::set_disk) async fn persist_partial_write(
+    fn enqueue_partial_write(
         &self,
         bucket: &str,
         object: &str,
         version_id: Option<&str>,
         source_bucket_incarnation_id: Option<Uuid>,
-    ) -> bool {
-        use rustfs_common::mrf_channel::{
-            MrfDurableAdmissionError, MrfScope, mrf_delivery_enabled, persist_partial_write_intent_with_incarnation,
-        };
-
+    ) -> std::result::Result<MrfDurableAdmissionReceipt, MrfDurableAdmissionError> {
         if !mrf_delivery_enabled() {
-            return false;
+            return Err(MrfDurableAdmissionError::Disabled);
         }
-        let identity = (|| {
-            let version = version_id
-                .filter(|value| !value.is_empty())
-                .map(Uuid::parse_str)
-                .transpose()
-                .map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?;
-            let scope = MrfScope {
-                pool_index: u32::try_from(self.pool_index).map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?,
-                set_index: u32::try_from(self.set_index).map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?,
-            };
-            Ok::<_, MrfDurableAdmissionError>((version, scope))
-        })();
-        let result = match identity {
-            Ok((version, scope)) => {
-                persist_partial_write_intent_with_incarnation(bucket, object, version, scope, source_bucket_incarnation_id).await
-            }
-            Err(err) => Err(err),
+        let version = version_id
+            .filter(|value| !value.is_empty())
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?;
+        let scope = MrfScope {
+            pool_index: u32::try_from(self.pool_index).map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?,
+            set_index: u32::try_from(self.set_index).map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?,
+        };
+        enqueue_partial_write_intent_with_incarnation(bucket, object, version, scope, source_bucket_incarnation_id)
+    }
+
+    async fn await_partial_write_admission(
+        admission: std::result::Result<MrfDurableAdmissionReceipt, MrfDurableAdmissionError>,
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        (pool_index, set_index): (usize, usize),
+        tmp_dir: Option<Uuid>,
+    ) -> bool {
+        let result = match admission {
+            Ok(receipt) => receipt.wait().await,
+            Err(MrfDurableAdmissionError::Disabled) => return false,
+            Err(error) => Err(error),
         };
         match result {
             Ok(()) => {
@@ -5659,8 +5666,9 @@ impl SetDisks {
                     bucket,
                     object,
                     version_id,
-                    pool_index = self.pool_index,
-                    set_index = self.set_index,
+                    pool_index,
+                    set_index,
+                    tmp_dir = tmp_dir.map(tracing::field::display),
                     "Partial write repair responsibility persisted"
                 );
                 true
@@ -5671,7 +5679,7 @@ impl SetDisks {
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_SET_DISK,
                     state = "mrf_durable_admission_failed",
-                    bucket, object, version_id, pool_index = self.pool_index, set_index = self.set_index,
+                    bucket, object, version_id, pool_index, set_index, tmp_dir = tmp_dir.map(tracing::field::display),
                     error = %error,
                     "Partial write repair responsibility could not be persisted"
                 );
@@ -5680,62 +5688,117 @@ impl SetDisks {
         }
     }
 
-    pub(in crate::set_disk) async fn submit_rename_tail_heal(
+    pub(in crate::set_disk) async fn persist_partial_write(
+        &self,
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        source_bucket_incarnation_id: Option<Uuid>,
+    ) -> bool {
+        Self::await_partial_write_admission(
+            self.enqueue_partial_write(bucket, object, version_id, source_bucket_incarnation_id),
+            bucket,
+            object,
+            version_id,
+            (self.pool_index, self.set_index),
+            None,
+        )
+        .await
+    }
+
+    // Enqueue under the write fence. The caller can then release its guards
+    // and await the receipt without allowing a later overwrite to enqueue first.
+    pub(in crate::set_disk) fn enqueue_rename_tail_repair(
         &self,
         mut request: rustfs_heal_contracts::heal_channel::HealChannelRequest,
         completion: crate::object_api::WriteCompletion,
-    ) -> Result<()> {
-        // System metadata repair remains with the writer's deployment and
-        // transaction fence; a user-bucket MRF authority cannot authorize it.
-        if crate::bucket::utils::is_meta_bucketname(&request.bucket) {
-            return if completion == crate::object_api::WriteCompletion::TailDrainedWithOwnerRepair {
-                Err(Error::other(SystemMetadataRepairRequired))
-            } else {
-                Ok(())
-            };
-        }
-        if let Some(object) = request.object_prefix.as_deref()
-            && self
-                .persist_partial_write(
+        tmp_dir: Uuid,
+    ) -> impl std::future::Future<Output = Result<()>> + use<> {
+        let system_metadata = crate::bucket::utils::is_meta_bucketname(&request.bucket);
+        let scope = (self.pool_index, self.set_index);
+        let admission = request.object_prefix.as_deref().filter(|_| !system_metadata).map(|object| {
+            self.enqueue_partial_write(
+                &request.bucket,
+                object,
+                request.object_version_id.as_deref(),
+                request.expected_bucket_incarnation_id,
+            )
+        });
+        #[cfg(test)]
+        let capture = self
+            .rename_tail_heal_capture
+            .lock()
+            .expect("rename tail heal capture mutex should not poison")
+            .clone();
+
+        async move {
+            // System metadata repair remains with the writer's deployment and
+            // transaction fence; a user-bucket MRF authority cannot authorize it.
+            if system_metadata {
+                return if completion == crate::object_api::WriteCompletion::TailDrainedWithOwnerRepair {
+                    Err(Error::other(SystemMetadataRepairRequired))
+                } else {
+                    Ok(())
+                };
+            }
+
+            let object = request.object_prefix.as_deref();
+            if let (Some(object), Some(admission)) = (object, admission)
+                && Self::await_partial_write_admission(
+                    admission,
                     &request.bucket,
                     object,
                     request.object_version_id.as_deref(),
-                    request.expected_bucket_incarnation_id,
+                    scope,
+                    Some(tmp_dir),
                 )
                 .await
-        {
-            return Ok(());
-        }
-        if request.expected_bucket_incarnation_id.is_none() {
-            return Ok(());
-        }
-        #[cfg(feature = "e2e-test-hooks")]
-        if let Some(object) = request.object_prefix.as_deref()
-            && skip_e2e_mrf_fallback(&request.bucket, object).await
-        {
-            return Ok(());
-        }
-        request.source = rustfs_heal_contracts::heal_channel::HealRequestSource::Mrf;
-        #[cfg(test)]
-        {
-            let capture = self
-                .rename_tail_heal_capture
-                .lock()
-                .expect("rename tail heal capture mutex should not poison")
-                .clone();
+            {
+                return Ok(());
+            }
+            if request.expected_bucket_incarnation_id.is_none() {
+                return Ok(());
+            }
+            #[cfg(feature = "e2e-test-hooks")]
+            if let Some(object) = object
+                && skip_e2e_mrf_fallback(&request.bucket, object).await
+            {
+                return Ok(());
+            }
+            request.source = rustfs_heal_contracts::heal_channel::HealRequestSource::Mrf;
+            #[cfg(test)]
             if let Some(capture) = capture {
                 let _ = capture.send(request);
                 return Ok(());
             }
-        }
+            #[cfg(feature = "e2e-test-hooks")]
+            if rename_tail_heal_suppressed_for_e2e(&request.bucket, object) {
+                return Ok(());
+            }
 
-        #[cfg(feature = "e2e-test-hooks")]
-        if rename_tail_heal_suppressed_for_e2e(&request.bucket, request.object_prefix.as_deref()) {
-            return Ok(());
+            let bucket = request.bucket.clone();
+            let object = object.map(str::to_owned);
+            let admission = rustfs_heal_contracts::heal_channel::send_best_effort_heal_request(request).await;
+            let error = match admission {
+                Ok(admission) if admission.is_admitted() => return Ok(()),
+                Ok(admission) => format!("{} ({})", admission.result_label(), admission.reason_label()),
+                Err(error) => error.to_string(),
+            };
+            warn!(
+                event = EVENT_SET_DISK_HEAL,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_SET_DISK,
+                state = "mrf_fallback_admission_failed",
+                bucket,
+                object,
+                pool_index = scope.0,
+                set_index = scope.1,
+                tmp_dir = %tmp_dir,
+                error = %error,
+                "Best-effort partial-write repair admission did not complete"
+            );
+            Ok(())
         }
-
-        let _ = rustfs_heal_contracts::heal_channel::send_heal_request(request).await;
-        Ok(())
     }
 
     #[cfg(test)]

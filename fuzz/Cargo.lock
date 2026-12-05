@@ -6498,6 +6498,7 @@ dependencies = [
  "rustfs-concurrency",
  "rustfs-ecstore",
  "rustfs-filemeta",
+ "rustfs-heal-contracts",
  "rustfs-kms",
  "rustfs-lifecycle",
  "rustfs-notify",

@@ -7434,9 +7434,7 @@ impl SetDisks {
                         write_quorum,
                     )
                     .await;
-                commit_set
-                    .report_old_data_dir_cleanup(&commit_bucket, &commit_object, &old_dir.to_string(), &cleanup)
-                    .await;
+                commit_set.report_old_data_dir_cleanup(&commit_bucket, &commit_object, &old_dir.to_string(), &cleanup);
             }
 
             if let Some(stage_start) = complete_tail_stage_start {

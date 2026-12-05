@@ -385,9 +385,13 @@ pub struct HealRequest {
 
 impl HealRequest {
     pub fn new(heal_type: HealType, options: HealOptions, priority: HealPriority) -> Self {
+        Self::with_id(Uuid::new_v4().to_string(), heal_type, options, priority)
+    }
+
+    pub(crate) fn with_id(id: String, heal_type: HealType, options: HealOptions, priority: HealPriority) -> Self {
         let now = SystemTime::now();
         Self {
-            id: Uuid::new_v4().to_string(),
+            id,
             heal_type,
             bucket_incarnation_id: None,
             expected_mrf_bucket_incarnation_id: None,
