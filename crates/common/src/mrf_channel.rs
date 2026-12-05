@@ -456,8 +456,29 @@ pub async fn persist_partial_write_intent_with_incarnation(
     scope: MrfScope,
     source_bucket_incarnation_id: Option<Uuid>,
 ) -> Result<(), MrfDurableAdmissionError> {
+    enqueue_partial_write_intent_with_incarnation(bucket, object, version_id, scope, source_bucket_incarnation_id)?
+        .wait()
+        .await
+}
+
+/// Enqueue in storage commit order while the caller still holds its write fence.
+/// Wait on the returned receipt after releasing the fence. Dropping the receipt
+/// leaves the submission with the MRF consumer.
+///
+/// # Errors
+/// Returns an admission error for an invalid intent or an unavailable, disabled, or full queue.
+pub fn enqueue_partial_write_intent_with_incarnation(
+    bucket: &str,
+    object: &str,
+    version_id: Option<Uuid>,
+    scope: MrfScope,
+    source_bucket_incarnation_id: Option<Uuid>,
+) -> Result<MrfDurableAdmissionReceipt, MrfDurableAdmissionError> {
     if source_bucket_incarnation_id.is_some_and(|incarnation| incarnation.is_nil()) {
         return Err(MrfDurableAdmissionError::InvalidIdentity);
+    }
+    if !mrf_delivery_enabled() {
+        return Err(MrfDurableAdmissionError::Disabled);
     }
     let intent = MrfIntent {
         bucket: Arc::from(bucket),
@@ -470,7 +491,7 @@ pub async fn persist_partial_write_intent_with_incarnation(
         enqueued_at_ms: unix_now_ms(),
         attempts: 0,
     };
-    persist_durable_intent(intent, source_bucket_incarnation_id).await
+    enqueue_durable_intent(intent, source_bucket_incarnation_id)
 }
 
 pub async fn persist_delete_marker_purge_intent(
@@ -495,23 +516,35 @@ pub async fn persist_delete_marker_purge_intent(
         enqueued_at_ms: unix_now_ms(),
         attempts: 0,
     };
-    persist_durable_intent_unconditionally(intent, Some(source_bucket_incarnation_id)).await
+    enqueue_durable_intent(intent, Some(source_bucket_incarnation_id))?
+        .wait()
+        .await
 }
 
-async fn persist_durable_intent(
-    intent: MrfIntent,
-    source_bucket_incarnation_id: Option<Uuid>,
-) -> Result<(), MrfDurableAdmissionError> {
-    if !mrf_delivery_enabled() {
-        return Err(MrfDurableAdmissionError::Disabled);
+/// Receipt for a queued durable MRF submission. The deadline starts at enqueue.
+pub struct MrfDurableAdmissionReceipt {
+    receipt: oneshot::Receiver<Result<(), MrfDurableAdmissionError>>,
+    deadline: tokio::time::Instant,
+}
+
+impl MrfDurableAdmissionReceipt {
+    /// Wait for the consumer's checkpoint result within the admission deadline.
+    ///
+    /// # Errors
+    /// Returns the checkpoint error, or an admission error if the deadline expires
+    /// or the consumer drops the reply.
+    pub async fn wait(self) -> Result<(), MrfDurableAdmissionError> {
+        tokio::time::timeout_at(self.deadline, self.receipt)
+            .await
+            .map_err(|_| MrfDurableAdmissionError::Timeout)?
+            .map_err(|_| MrfDurableAdmissionError::Unavailable)?
     }
-    persist_durable_intent_unconditionally(intent, source_bucket_incarnation_id).await
 }
 
-async fn persist_durable_intent_unconditionally(
+fn enqueue_durable_intent(
     mut intent: MrfIntent,
     source_bucket_incarnation_id: Option<Uuid>,
-) -> Result<(), MrfDurableAdmissionError> {
+) -> Result<MrfDurableAdmissionReceipt, MrfDurableAdmissionError> {
     if intent.bucket.is_empty()
         || intent.object.is_empty()
         || intent.bucket.len() > MRF_MAX_IDENTITY_COMPONENT
@@ -535,10 +568,10 @@ async fn persist_durable_intent_unconditionally(
             mpsc::error::TrySendError::Full(_) => MrfDurableAdmissionError::Full,
             mpsc::error::TrySendError::Closed(_) => MrfDurableAdmissionError::Unavailable,
         })?;
-    tokio::time::timeout(Duration::from_secs(10), receipt)
-        .await
-        .map_err(|_| MrfDurableAdmissionError::Timeout)?
-        .map_err(|_| MrfDurableAdmissionError::Unavailable)?
+    Ok(MrfDurableAdmissionReceipt {
+        receipt,
+        deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -661,6 +661,157 @@ async fn committed_delete_adopts_strictly_older_superseded_null_generation_after
     .await;
 }
 
+#[tokio::test]
+async fn degraded_put_releases_same_key_while_repair_admission_is_stalled() {
+    use rustfs_common::mrf_channel::init_durable_mrf_channel;
+    use rustfs_heal_contracts::heal_channel::{
+        BestEffortHealCommand, HealAdmissionResult, HealRequestSource, init_heal_channels_with_best_effort,
+    };
+    use storage_api::integration::{NamespaceLocking, WriteCommitGuard, WriteCompletion};
+    use tokio::time::timeout;
+
+    temp_env::async_with_vars(
+        [
+            ("RUSTFS_HEAL_MRF_ENABLE", Some("true")),
+            ("RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE", Some("false")),
+        ],
+        async {
+            let env = TestECStoreEnv::builder().disk_count(16).build().await;
+            let set = env.ecstore.pools[0].get_disks(0);
+            assert_eq!(env.ecstore.pools[0].parity_count, 4, "fixture must be EC12+4");
+            let bucket = "degraded-put-admission";
+            let object = "same-key";
+            env.make_bucket(bucket, false).await;
+            let incarnation = env
+                .ecstore
+                .bucket_incarnation_id_from_disk(bucket)
+                .await
+                .expect("persisted bucket incarnation");
+            for path in &env.disk_paths[12..] {
+                tokio::fs::rename(path, path.with_extension("offline"))
+                    .await
+                    .expect("detach four set members");
+                tokio::fs::write(path, b"offline member")
+                    .await
+                    .expect("prevent reconnect from reopening members");
+            }
+            set.disks.write().await[12..].fill(None);
+            let mut durable = init_durable_mrf_channel().expect("own the durable admission receiver");
+            let (_legacy, _canonical, mut heal) = init_heal_channels_with_best_effort().expect("own the fallback admission receiver");
+            let env = &env;
+            let first = put(env, bucket, object, b"first PUT", false);
+            tokio::pin!(first);
+            let first_admission = tokio::select! {
+                result = &mut first => panic!("first PUT returned before admission: {result:?}"),
+                submission = timeout(Duration::from_secs(15), durable.recv()) => {
+                    submission.expect("first PUT reaches write quorum").expect("receive first repair intent")
+                }
+            };
+            assert_eq!(first_admission.intent.object.as_ref(), object);
+            assert_eq!(first_admission.source_bucket_incarnation_id, Some(incarnation));
+            assert!(first_admission.intent.lease.is_some());
+
+            let second = put(env, bucket, object, b"second PUT", false);
+            tokio::pin!(second);
+            let second_admission = tokio::select! {
+                result = &mut first => panic!("first PUT returned before its durable deadline: {result:?}"),
+                result = &mut second => panic!("overwrite returned before admission: {result:?}"),
+                submission = timeout(Duration::from_secs(5), durable.recv()) => {
+                    submission.expect("same-key PUT reaches quorum while the first durable receipt is outstanding")
+                        .expect("receive overwrite repair intent")
+                }
+            };
+            assert_eq!(second_admission.intent.object.as_ref(), object);
+            assert_eq!(second_admission.source_bucket_incarnation_id, Some(incarnation));
+            assert!(second_admission.intent.lease.is_some());
+            assert_ne!(first_admission.intent.lease, second_admission.intent.lease);
+            second_admission
+                .response
+                .send(Ok(()))
+                .expect("acknowledge overwrite checkpoint");
+            timeout(Duration::from_secs(5), &mut second)
+                .await
+                .expect("overwrite completes");
+
+            // Reaching the validation callback proves both PUTs released their
+            // locally acquired transaction guards while the first receipt is pending.
+            let bucket_config_probe =
+                env.ecstore
+                    .update_bucket_metadata_config_validated(bucket, "tagging.xml", Vec::new(), || {
+                        Err(EcstoreStorageError::PreconditionFailed)
+                    });
+            let probe_error = timeout(Duration::from_secs(3), bucket_config_probe)
+                .await
+                .expect("bucket metadata writer progresses while the receipt is outstanding")
+                .expect_err("validation stops the probe before publishing bucket metadata");
+            assert!(matches!(probe_error, EcstoreStorageError::PreconditionFailed), "{probe_error:?}");
+            assert!(
+                !first_admission.response.is_closed(),
+                "metadata writer reached its guard before the durable deadline"
+            );
+
+            // Keep the first receipt open through its real durable timeout,
+            // then keep the fallback receipt open through its own deadline.
+            let (request, response_tx) = tokio::select! {
+                result = &mut first => panic!("first PUT returned before fallback: {result:?}"),
+                command = timeout(Duration::from_secs(15), async {
+                    loop {
+                        let BestEffortHealCommand { request, response_tx } = heal.recv().await.expect("heal channel remains open");
+                        if request.source == HealRequestSource::Mrf {
+                            break (request, response_tx.expect("fallback waits for an admission reply"));
+                        }
+                        assert!(response_tx.is_none(), "old-data cleanup only enqueues");
+                    }
+                }) => command.expect("durable timeout attempts fallback"),
+            };
+            assert!(first_admission.response.is_closed(), "durable receipt wait expired");
+            assert_eq!(request.object_prefix.as_deref(), Some(object));
+            assert_eq!(request.expected_bucket_incarnation_id, Some(incarnation));
+            assert_eq!(request.source, HealRequestSource::Mrf);
+            timeout(Duration::from_secs(5), first)
+                .await
+                .expect("fallback cannot hold the PUT indefinitely");
+            assert!(
+                response_tx.send(Ok(HealAdmissionResult::Accepted)).is_err(),
+                "the timed-out caller drops its receipt while leaving the command for the manager"
+            );
+            assert_payload(env, bucket, object, None, b"second PUT").await;
+
+            let borrowed_key = "cancelled-borrowed-put";
+            let writer = Arc::clone(&set);
+            let put = tokio::spawn(async move {
+                let lock = writer.new_ns_lock(bucket, borrowed_key).await.expect("borrowed write lock");
+                let owner = WriteCommitGuard::acquire(&lock, Duration::from_secs(5)).await.expect("acquire the caller's guard");
+                let mut opts = ObjectOptions {
+                    write_completion: WriteCompletion::TailDrained,
+                    expected_bucket_incarnation_id: Some(incarnation),
+                    ..Default::default()
+                };
+                opts.add_write_commit_guard(&owner);
+                let mut data = PutObjReader::from_vec(b"borrowed commit".to_vec());
+                writer.put_object(bucket, borrowed_key, &mut data, &opts).await
+            });
+            let submission = timeout(Duration::from_secs(15), durable.recv())
+                .await.expect("borrowed PUT reaches quorum").expect("borrowed repair responsibility is queued");
+            assert_eq!(submission.intent.object.as_ref(), borrowed_key);
+            assert!(!put.is_finished(), "first owner is waiting for the durable receipt");
+
+            // Abort the caller and discard its owned guard. The detached commit
+            // must release its retained namespace owner before waiting on the journal.
+            put.abort();
+            assert!(put.await.expect_err("borrowed PUT caller is cancelled").is_cancelled());
+            let next = set.new_ns_lock(bucket, borrowed_key).await.expect("next namespace lock");
+            let next_owner = timeout(Duration::from_secs(3), WriteCommitGuard::acquire(&next, Duration::from_secs(5)))
+                .await.expect("next writer acquires while the borrowed PUT receipt is held").expect("next writer owns the key");
+            assert!(!submission.response.is_closed(), "lock progress occurred before the durable deadline");
+            submission.response.send(Ok(())).expect("the detached commit still accepts its durable receipt");
+            drop(next_owner);
+            assert_payload(env, bucket, borrowed_key, None, b"borrowed commit").await;
+        },
+    )
+    .await;
+}
+
 #[test]
 fn degraded_deleted_partial_write_is_discharged_by_an_absence_proof() {
     const STACK_SIZE: usize = 8 * 1024 * 1024;

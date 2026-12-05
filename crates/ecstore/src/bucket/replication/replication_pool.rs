@@ -2175,16 +2175,22 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
     }
 
     pub async fn get_bucket_resync_status(&self, bucket: &str) -> Result<BucketReplicationResyncStatus, EcstoreError> {
-        if let Some(status) = self.resyncer.status_map.read().await.get(bucket).cloned() {
-            return Ok(status);
+        let mut status = self.read_durable_bucket_resync_status(bucket).await?;
+        let status_map = self.resyncer.status_map.read().await;
+        if let Some(cached) = status_map.get(bucket) {
+            for (arn, current) in &mut status.targets_map {
+                // Only a durable record can report a terminal state or establish the current generation.
+                if should_auto_resume_resync(current.resync_status)
+                    && let Some(local) = cached.targets_map.get(arn)
+                    && local.resync_id == current.resync_id
+                    && should_auto_resume_resync(local.resync_status)
+                    && local.last_update > current.last_update
+                {
+                    current.clone_from(local);
+                    status.last_update = status.last_update.max(local.last_update);
+                }
+            }
         }
-
-        let status = load_bucket_resync_metadata(bucket, self.storage.clone()).await?;
-        self.resyncer
-            .status_map
-            .write()
-            .await
-            .insert(bucket.to_string(), status.clone());
         Ok(status)
     }
 
@@ -2912,7 +2918,7 @@ async fn handle_object_replication_disposition(
     ctx: ObjectRetryDispositionContext<'_>,
 ) {
     match disposition {
-        ReplicationAttemptDisposition::Retry => {
+        ReplicationAttemptDisposition::Retry | ReplicationAttemptDisposition::LockBusy => {
             if let Some(fast_retry) = ctx.fast_retry
                 && let Some((delay, permit)) = fast_retry.try_reserve_retry(&ctx.retry_key)
             {
@@ -5338,7 +5344,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn durable_resync_read_observes_cancellation_after_cached_pending_intent() {
+    async fn resync_status_observes_peer_cancellation_after_cached_pending_intent() {
         let bucket = "startup-cancel-race";
         let shared = empty_resync_shared_state();
         *shared.data.lock().expect("test data lock should not be poisoned") =
@@ -5348,23 +5354,24 @@ mod tests {
         let cached = pool
             .get_bucket_resync_status(bucket)
             .await
-            .expect("the pending intent should populate the node cache");
+            .expect("read the pending intent before peer cancellation");
         assert_eq!(cached.targets_map["arn:test"].resync_status, ResyncStatusType::ResyncPending);
+        pool.resyncer.status_map.write().await.insert(bucket.to_string(), cached);
 
         *shared.data.lock().expect("test data lock should not be poisoned") =
             resync_test_metadata_with_status(bucket, ResyncStatusType::ResyncCanceled);
-        let stale = pool
+        let visible = pool
             .get_bucket_resync_status(bucket)
             .await
-            .expect("the ordinary status read should expose the stale-cache precondition");
-        assert_eq!(stale.targets_map["arn:test"].resync_status, ResyncStatusType::ResyncPending);
+            .expect("status queries should observe a peer's durable cancellation");
+        assert_eq!(visible.targets_map["arn:test"].resync_status, ResyncStatusType::ResyncCanceled);
 
         let durable = pool
             .read_durable_bucket_resync_status(bucket)
             .await
             .expect("the lock-protected status read should bypass the stale cache");
         assert_eq!(durable.targets_map["arn:test"].resync_status, ResyncStatusType::ResyncCanceled);
-        assert_eq!(shared.read_count.load(Ordering::SeqCst), 2);
+        assert_eq!(shared.read_count.load(Ordering::SeqCst), 3);
     }
 
     async fn hold_resync_runtime_lock(
@@ -5761,6 +5768,73 @@ mod tests {
         assert_eq!(
             pool.resyncer.status_map.read().await["canceled-start"].targets_map["arn:test"].resync_id,
             "run-a"
+        );
+    }
+
+    #[tokio::test]
+    async fn resync_recount_old_worker_cas_preserves_newer_cached_progress() {
+        let shared = empty_resync_shared_state();
+        let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node", shared.clone()))).await;
+        let bucket = "late-resync-status";
+        let arn = "arn:test";
+        let old_opts = test_resync_opts(bucket, arn, "old");
+        pool.clone()
+            .admit_bucket_resync(old_opts.clone())
+            .await
+            .expect("admit old run");
+        pool.resyncer
+            .mark_status(ResyncStatusType::ResyncCompleted, old_opts.clone(), pool.storage.clone())
+            .await
+            .expect("complete old run");
+
+        shared.read_count.store(0, Ordering::SeqCst);
+        shared.delay_first_read.store(true, Ordering::SeqCst);
+        shared.hold_first_read.store(true, Ordering::SeqCst);
+        let read_started = shared.first_read_started.notified();
+        tokio::pin!(read_started);
+        read_started.as_mut().enable();
+        let old_pool = pool.clone();
+        let old_writer = tokio::spawn(async move {
+            old_pool
+                .resyncer
+                .mark_status(ResyncStatusType::ResyncCompleted, old_opts, old_pool.storage.clone())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), read_started)
+            .await
+            .expect("old writer should pause before reading durable status");
+
+        let new_opts = test_resync_opts(bucket, arn, "new");
+        pool.clone()
+            .admit_bucket_resync(new_opts.clone())
+            .await
+            .expect("admit new run");
+        let progress = TargetReplicationResyncStatus {
+            replicated_count: 3,
+            replicated_size: 12,
+            ..Default::default()
+        };
+        pool.resyncer.inc_stats(&progress, new_opts).await;
+        shared.allow_first_read.notify_one();
+        old_writer
+            .await
+            .expect("old writer should finish")
+            .expect("stale write should be skipped");
+
+        let persisted = pool
+            .read_durable_bucket_resync_status(bucket)
+            .await
+            .expect("read durable new intent");
+        assert_eq!(persisted.targets_map[arn].resync_id, "new");
+        assert_eq!(persisted.targets_map[arn].replicated_count, 0);
+        let cached = pool
+            .get_bucket_resync_status(bucket)
+            .await
+            .expect("read new run's cached progress");
+        assert_eq!(cached.targets_map[arn].resync_id, "new");
+        assert_eq!(
+            (cached.targets_map[arn].replicated_count, cached.targets_map[arn].replicated_size),
+            (3, 12)
         );
     }
 

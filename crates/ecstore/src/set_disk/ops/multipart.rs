@@ -6769,7 +6769,7 @@ impl SetDisks {
                                 self.update_object_meta_with_opts(
                                     bucket,
                                     object,
-                                    existing_fi.clone(),
+                                    &existing_fi,
                                     &existing_disks,
                                     &crate::disk::UpdateMetadataOpts {
                                         replace_user_metadata: true,
@@ -7434,9 +7434,7 @@ impl SetDisks {
                         write_quorum,
                     )
                     .await;
-                commit_set
-                    .report_old_data_dir_cleanup(&commit_bucket, &commit_object, &old_dir.to_string(), &cleanup)
-                    .await;
+                commit_set.report_old_data_dir_cleanup(&commit_bucket, &commit_object, &old_dir.to_string(), &cleanup);
             }
 
             if let Some(stage_start) = complete_tail_stage_start {

@@ -90,6 +90,8 @@ filter = """
     test(=store::object::tests::service_account_conditional_delete_preserves_replacement_account_and_policy)
     | test(=store::object::tests::service_account_owner_delete_mismatch_emits_no_notification_and_admin_cleans_corrupt_record)
 )) | (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test))
+| (package(rustfs-heal) & binary(=heal_b920_subquorum_union_test)
+    & test(=serial_tests::union_meta_lost_data_present_is_repaired_not_destroyed))
 """
 setup = 'ecstore-base-stack'
 
@@ -469,6 +471,8 @@ filter = """
     test(=store::object::tests::service_account_conditional_delete_preserves_replacement_account_and_policy)
     | test(=store::object::tests::service_account_owner_delete_mismatch_emits_no_notification_and_admin_cleans_corrupt_record)
 )) | (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test))
+| (package(rustfs-heal) & binary(=heal_b920_subquorum_union_test)
+    & test(=serial_tests::union_meta_lost_data_present_is_repaired_not_destroyed))
 """
 setup = 'ecstore-base-stack'
 
