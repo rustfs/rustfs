@@ -1,4 +1,4 @@
-# One-off resync verification on the verification branch only.
+# One-off replication replay diagnostic on the verification branch only.
 name: e2e-distributed
 on:
   workflow_dispatch:
@@ -6,8 +6,8 @@ permissions:
   contents: read
 jobs:
   resync-restart:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3419-resync-001c2e816'
-    name: Bucket and site resync restart
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3440-mrf-duplicate'
+    name: Replica replay version identity
     # Match the replication lane's native Linux build and dual-server capacity.
     runs-on: sm-standard-4
     timeout-minutes: 60
@@ -17,15 +17,15 @@ jobs:
       HTTPS_PROXY: ''
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
     steps:
-      - name: Checkout exact resync fix
+      - name: Checkout exact diagnostic source
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: 6ab7317886159847036e7f207cc76e6fc66412f0
+          ref: a180a4fe754f1e9620ac38e6147b7aa86fcce288
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 6ab7317886159847036e7f207cc76e6fc66412f0
+          test "$(git rev-parse HEAD)" = a180a4fe754f1e9620ac38e6147b7aa86fcce288
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -35,17 +35,21 @@ jobs:
           install-build-packaging-tools: 'false'
       - name: Build exact-source test binary
         run: python3 scripts/e2e_binary.py build --bins
-      - name: Run both resync restart cases
+      - name: Run the isolated replay case
+        env:
+          RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/mrf-version-evidence
         run: |
           set -euo pipefail
           python3 scripts/e2e_binary.py run -- cargo nextest run --locked \
             --profile e2e-repl-nightly -p e2e_test \
-            -E 'test(=replication_extension_test::test_bucket_resync_restart_revisits_objects_before_out_of_order_checkpoint) | test(=replication_extension_test::test_site_replication_resync_lifecycle_survives_real_server_restart)' \
+            -E 'test(=replication_target_matrix_test::matrix_mint_own_version_ids_redrive_does_not_duplicate)' \
             --no-tests fail --retries 0 --success-output final
       - name: Upload test evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: resync-restart-evidence
-          path: target/nextest/e2e-repl-nightly/junit.xml
+          name: mrf-replay-version-evidence
+          path: |
+            target/nextest/e2e-repl-nightly/junit.xml
+            ${{ runner.temp }}/mrf-version-evidence/
           if-no-files-found: warn
