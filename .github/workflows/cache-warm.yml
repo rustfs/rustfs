@@ -48,8 +48,10 @@ name: Cache Warm
 on:
   schedule:
     # Writes a key that no push created, such as one for a new stable
-    # toolchain; with every key present the jobs stop after the restore.
-    - cron: "41 4,10,16,22 * * *"
+    # toolchain or a key evicted under the 10 GB repo cache cap; runs once
+    # nightly right before ci.yml's 00:11 UTC run instead of 4x/day, while
+    # push below still re-warms immediately on lockfile/toolchain changes.
+    - cron: "41 22 * * *"
   push:
     branches: [ main ]
     # A toolchain or lockfile change invalidates most of every key; those
@@ -72,21 +74,13 @@ on:
 permissions:
   contents: read
 
-# Scoped by event. Scheduled, push and dispatch runs do not compete: GitHub keeps
-# one running plus one pending per group, so with a single shared group a
-# manually dispatched run was displaced as pending by the next merge and
-# cancelled — observed three times in a row, which made the --timings gate in
-# rustfs/backlog#1601 effectively impossible to trigger while main was busy.
-#
-# Still no cancel-in-progress: a burst of merges collapses into "current run
-# finishes, newest queued run follows" rather than a pile-up, which is what
-# bounds this workflow to one self-hosted runner per event type.
-#
-# The two paths can now overlap and race to save the same key. That is benign:
-# the loser finds the key already present and skips, and both builds produce the
-# same artifacts from the same commit.
+# Isolate manual workflow_dispatch (e.g. emit_timings for rustfs/backlog#1601)
+# from automatic runs so merges never displace a dispatched run. Push and
+# schedule share the `auto` group with cancel-in-progress: false so a scheduled
+# run queues behind an in-flight push warm-up and hits its freshly saved cache
+# instead of racing it in parallel for 1-2h of duplicate sm-standard-4 builds.
 concurrency:
-  group: cache-warm-${{ github.event_name }}
+  group: cache-warm-${{ github.event_name == 'workflow_dispatch' && 'dispatch' || 'auto' }}
   cancel-in-progress: false
 
 env:
