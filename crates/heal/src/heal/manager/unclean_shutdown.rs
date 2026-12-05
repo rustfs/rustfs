@@ -141,10 +141,11 @@ impl HealManager {
     /// enqueue a full erasure-set heal for every local set. Also (re)writes the
     /// marker for the current run; [`super::super::clear_unclean_shutdown_markers`]
     /// removes it again during graceful shutdown. Best-effort: failures only log.
-    pub(super) async fn process_unclean_shutdown(&self) {
+    pub(super) async fn process_unclean_shutdown(&self, work: &HealWork) {
         let mut unclean = false;
         let mut set_disk_ids = HashSet::new();
-        let mut reserved_replacement_sets = HashSet::new();
+        let mut local_set_disks = HashMap::<String, Vec<(String, uuid::Uuid)>>::new();
+        let mut replacement_reservations = HashMap::<String, Vec<(DiskStore, String)>>::new();
         let mut replacement_intents = HashMap::<String, (String, Vec<String>, Vec<String>, String)>::new();
         let mut replacement_recovery_candidates = HashMap::<String, ReplacementRecoveryCandidate>::new();
         let mut conflicted_replacement_tasks = HashSet::new();
@@ -216,8 +217,17 @@ impl HealManager {
                     set_disk_ids.insert(set_disk_id.clone());
                 }
 
-                if !matches!(disk.get_disk_id().await, Ok(Some(id)) if !id.is_nil()) {
+                let Ok(Some(disk_id)) = disk.get_disk_id().await else {
                     continue;
+                };
+                if disk_id.is_nil() {
+                    continue;
+                }
+                if let Some(set_disk_id) = &disk_set_disk_id {
+                    local_set_disks
+                        .entry(set_disk_id.clone())
+                        .or_default()
+                        .push((endpoint.to_string(), disk_id));
                 }
                 recovery_disks.push(disk.clone());
 
@@ -336,7 +346,10 @@ impl HealManager {
                         continue;
                     }
                     if reserves_targets {
-                        reserved_replacement_sets.insert(state.set_disk_id.clone());
+                        replacement_reservations
+                            .entry(state.set_disk_id.clone())
+                            .or_default()
+                            .push((disk.clone(), task_id.clone()));
                     }
                     if !replacement_targets_belong_to_local_node(&state.replacement_targets, &local_endpoints) {
                         continue;
@@ -529,10 +542,6 @@ impl HealManager {
             }
         }
 
-        if !unclean && replacement_intents.is_empty() {
-            return;
-        }
-
         let mut recovery_by_set = HashMap::<String, Vec<(String, Vec<String>, Vec<String>, String)>>::new();
         for (task_id, (set_disk_id, heal_endpoints, buckets, resume_endpoint)) in replacement_intents {
             recovery_by_set
@@ -625,10 +634,23 @@ impl HealManager {
             }
         }
 
-        if !unclean || set_disk_ids.is_empty() {
-            return;
+        set_disk_ids.retain(|set_disk_id| {
+            !replacement_reservations.contains_key(set_disk_id)
+                && !conflicted_replacement_sets.contains(set_disk_id)
+                && !blocks.set_has_reserving_block(set_disk_id)
+        });
+        // An incomplete startup inventory cannot establish which replacement
+        // generation owns this set. Reinspect it on the next startup.
+        local_set_disks.retain(|set_disk_id, _| !conflicted_replacement_sets.contains(set_disk_id));
+        if unclean && !set_disk_ids.is_empty() {
+            self.enqueue_unclean_set_heals(set_disk_ids).await;
         }
+        // Missing shards survive a clean shutdown. Inspect formatted local
+        // slots on either kind of startup, without queuing another scan.
+        self.start_unclean_pool_metadata_recovery(work, local_set_disks, replacement_reservations);
+    }
 
+    async fn enqueue_unclean_set_heals(&self, set_disk_ids: HashSet<String>) {
         info!(
             target: "rustfs::heal::manager",
             event = EVENT_HEAL_UNCLEAN_SHUTDOWN,
@@ -654,10 +676,7 @@ impl HealManager {
         };
 
         for set_disk_id in set_disk_ids {
-            if reserved_replacement_sets.contains(&set_disk_id)
-                || conflicted_replacement_sets.contains(&set_disk_id)
-                || blocks.set_has_reserving_block(&set_disk_id)
-            {
+            if self.replacement_recovery_blocks.set_has_reserving_block(&set_disk_id) {
                 continue;
             }
             let mut req = HealRequest::new(
@@ -685,12 +704,219 @@ impl HealManager {
             }
         }
     }
+
+    fn start_unclean_pool_metadata_recovery(
+        &self,
+        work: &HealWork,
+        local_set_disks: HashMap<String, Vec<(String, Uuid)>>,
+        mut replacement_reservations: HashMap<String, Vec<(DiskStore, String)>>,
+    ) {
+        if local_set_disks.is_empty() {
+            return;
+        }
+        let mut pending: BTreeMap<_, _> = local_set_disks.into_iter().collect();
+        let storage = self.storage.clone();
+        let active = self.active_heals.clone();
+        let queue = self.heal_queue.clone();
+        let retrying = self.retrying_heals.clone();
+        let queued_pool_metadata = self.queued_pool_metadata.clone();
+        let blocks = self.replacement_recovery_blocks.clone();
+        let config = self.config.clone();
+        let notify = self.notify.clone();
+        let cancelled = self.cancel_token.clone();
+        work.spawn(move |_| async move {
+            let mut ticker = interval(config.read().await.heal_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while !pending.is_empty() {
+                tokio::select! {
+                    _ = cancelled.cancelled() => return,
+                    _ = ticker.tick() => {}
+                }
+                let mut settled = Vec::new();
+                for (set_id, disks) in &pending {
+                    if blocks.set_has_reserving_block(set_id) {
+                        continue;
+                    }
+                    if let Some(owners) = replacement_reservations.get(set_id) {
+                        let reserved = tokio::select! {
+                            _ = cancelled.cancelled() => return,
+                            result = replacement_intent_still_present(owners) => result,
+                        };
+                        if !matches!(reserved, Ok(false)) {
+                            continue;
+                        }
+                        replacement_reservations.remove(set_id);
+                    }
+                    let Ok((pool, set)) = crate::heal::utils::parse_set_disk_id(set_id) else {
+                        settled.push(set_id.clone());
+                        continue;
+                    };
+                    let probe = tokio::select! {
+                        _ = cancelled.cancelled() => return,
+                        probe = storage.unclean_pool_metadata_needs_repair(pool, set, disks) => probe,
+                    };
+                    match probe {
+                        Ok(false) => settled.push(set_id.clone()),
+                        Ok(true) => {
+                            let config = config.read().await;
+                            // Match manager admission's active -> queue -> retrying lock order.
+                            let active = active.lock().await;
+                            let mut queue = queue.lock().await;
+                            let retrying = retrying.lock().await;
+                            if cancelled.is_cancelled() {
+                                return;
+                            }
+                            if !blocks.set_has_reserving_block(set_id)
+                                && let Some(task_id) =
+                                    enqueue_unclean_pool_metadata(&config, &active, &mut queue, &retrying, set_id, (pool, set))
+                            {
+                                let mut disks = disks.clone();
+                                disks.sort_unstable();
+                                queued_pool_metadata.lock().insert(task_id, disks);
+                                // The scheduler now owns this attempt and its retry budget.
+                                settled.push(set_id.clone());
+                                notify.notify_one();
+                            }
+                        }
+                        Err(Error::Storage(crate::heal::StorageError::PreconditionFailed)) => {
+                            debug!(
+                                target: "rustfs::heal::manager",
+                                event = EVENT_HEAL_UNCLEAN_SHUTDOWN,
+                                component = LOG_COMPONENT_HEAL,
+                                subsystem = LOG_SUBSYSTEM_MANAGER,
+                                state = "deferred_stale_identity",
+                                set_disk_id = set_id,
+                                "Pool metadata recovery deferred until the next startup"
+                            );
+                            settled.push(set_id.clone());
+                        }
+                        Err(_) => continue,
+                    }
+                }
+                for set_id in settled {
+                    pending.remove(&set_id);
+                }
+            }
+        });
+    }
+}
+
+/// Startup already verified the intent and its locations. An unreadable
+/// directory cannot prove release, and listing never mutates replacement state.
+async fn replacement_intent_still_present(owners: &[(DiskStore, String)]) -> Result<bool> {
+    for (disk, task_id) in owners {
+        if ResumeUtils::get_replacement_intent_tasks(disk).await?.contains(task_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A queued/active/retrying owner and a full queue both defer the initial
+/// admission. Once admitted, the scheduler owns the attempt and its retries.
+fn enqueue_unclean_pool_metadata(
+    config: &HealConfig,
+    active: &HashMap<String, Arc<HealTask>>,
+    queue: &mut PriorityHealQueue,
+    retrying: &HashMap<String, RetryingHeal>,
+    set_id: &str,
+    scope: (usize, usize),
+) -> Option<String> {
+    if active
+        .values()
+        .any(|task| heal_request_set_key_for_task(task).as_deref() == Some(set_id))
+        || queue
+            .requests()
+            .chain(retrying.values().map(|entry| &entry.request))
+            .any(|request| heal_request_set_key(request).as_deref() == Some(set_id))
+    {
+        return None;
+    }
+
+    let mut request = HealRequest::new(
+        HealType::ErasureSet {
+            buckets: Vec::new(),
+            set_disk_id: set_id.to_owned(),
+        },
+        HealOptions {
+            pool_index: Some(scope.0),
+            set_index: Some(scope.1),
+            ..HealOptions::default()
+        },
+        HealPriority::Low,
+    );
+    request.source = HealRequestSource::AutoHeal;
+    let task_id = request.id.clone();
+    (HealManager::admit_request_to_queue(queue, request, config, "unclean_pool_metadata", false).result
+        == HealAdmissionResult::Accepted)
+        .then_some(task_id)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::replacement_targets_belong_to_local_node;
-    use std::collections::HashSet;
+    use super::*;
+
+    #[test]
+    fn unclean_pool_metadata_waits_for_same_set_admin_and_queue_space() {
+        let config = HealConfig {
+            queue_size: 1,
+            ..HealConfig::default()
+        };
+        let set_id = "pool_0_set_1";
+        let mut queue = PriorityHealQueue::new();
+        let mut retrying = HashMap::new();
+        let admit = |queue: &mut PriorityHealQueue, retrying: &HashMap<String, RetryingHeal>| {
+            enqueue_unclean_pool_metadata(&config, &HashMap::new(), queue, retrying, set_id, (0, 1))
+        };
+        let mut audit = HealRequest::new(
+            HealType::ErasureSet {
+                buckets: vec!["user-bucket".to_string()],
+                set_disk_id: set_id.to_string(),
+            },
+            HealOptions::default(),
+            HealPriority::Normal,
+        );
+        audit.source = HealRequestSource::Admin;
+        assert_eq!(queue.push(audit.clone()), QueuePushOutcome::Accepted);
+        assert!(admit(&mut queue, &retrying).is_none());
+        assert_eq!(queue.pop().expect("queued audit retained").id, audit.id);
+
+        retrying.insert(
+            audit.id.clone(),
+            RetryingHeal {
+                request: audit,
+                error: "temporary storage delay".to_string(),
+                cancel_token: CancellationToken::new(),
+            },
+        );
+        assert!(admit(&mut queue, &retrying).is_none());
+        assert!(queue.is_empty());
+
+        let other = HealRequest::new(
+            HealType::ErasureSet {
+                buckets: vec!["other-bucket".to_string()],
+                set_disk_id: "pool_0_set_2".to_string(),
+            },
+            HealOptions::default(),
+            HealPriority::Normal,
+        );
+        retrying.clear();
+        let other_id = other.id.clone();
+        assert_eq!(queue.push(other), QueuePushOutcome::Accepted);
+        assert!(admit(&mut queue, &retrying).is_none());
+        assert_eq!(queue.pop().expect("other set retained when queue full").id, other_id);
+
+        let repair_id = admit(&mut queue, &retrying).expect("admitted after audit and queue released");
+        assert!(admit(&mut queue, &retrying).is_none());
+        let repair = queue.pop().expect("one metadata-only repair after audit released the set");
+        assert_eq!(repair.id, repair_id);
+        assert_eq!(repair.source, HealRequestSource::AutoHeal);
+        assert!(repair.heal_endpoints.is_empty());
+        assert!(
+            matches!(repair.heal_type, HealType::ErasureSet { buckets, set_disk_id } if buckets.is_empty() && set_disk_id == set_id)
+        );
+        assert!(queue.is_empty());
+    }
 
     #[test]
     fn replacement_replay_requires_every_target_to_be_local() {

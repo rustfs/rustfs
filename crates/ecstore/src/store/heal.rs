@@ -641,6 +641,7 @@ impl ECStore {
 
     async fn acquire_heal_format_fence(
         &self,
+        suppress_rebalance_read_repair: bool,
     ) -> Result<(
         crate::core::pools::PoolMetaSaveGateWriteGuard<'_>,
         NamespaceLockGuard,
@@ -692,6 +693,7 @@ impl ECStore {
                 metadata_pool,
                 ObjectOptions {
                     no_lock: true,
+                    suppress_read_repair: suppress_rebalance_read_repair,
                     ..Default::default()
                 },
             )
@@ -751,6 +753,235 @@ impl ECStore {
             ]),
             None => Ok(self.pools.clone()),
         }
+    }
+
+    async fn verify_unclean_pool_metadata_disk(disk: &disk::DiskStore, admitted_id: Uuid) -> Result<Arc<dyn Send + Sync>> {
+        let disk::Disk::Local(local) = disk.as_ref() else {
+            return Err(Error::PreconditionFailed);
+        };
+        local
+            .get_disk()
+            .pool_meta_repair_format_fence(admitted_id)
+            .await?
+            .ok_or(Error::PreconditionFailed)
+    }
+
+    /// Finds missing pool metadata on the formatted local disks admitted for
+    /// this set. Discovery never repairs the object or publishes metadata.
+    pub async fn unclean_pool_metadata_needs_repair(
+        &self,
+        pool_index: usize,
+        set_index: usize,
+        admitted: &[(String, Uuid)],
+    ) -> Result<bool> {
+        use disk::{PoolMetaNativeObject, PoolMetaNativeRecoveryRequest as Request, PoolMetaNativeRecoveryResponse as Response};
+
+        let movement = self.ctx.movement_start_gate();
+        let _movement_guard = movement.lock().await;
+        self.ensure_not_retired()?;
+        let pool = self.pools.get(pool_index).ok_or(Error::PreconditionFailed)?;
+        let set = pool.disk_set.get(set_index).ok_or(Error::PreconditionFailed)?;
+        if !Arc::ptr_eq(set, &pool.get_disks_by_key(POOL_META_NAME)) {
+            return Ok(false);
+        }
+
+        let disks = set.disks.read().await.clone();
+        let mut missing = false;
+        for (endpoint, admitted_id) in admitted {
+            let slot = set
+                .set_endpoints
+                .iter()
+                .position(|entry| entry.is_local && entry.to_string() == *endpoint)
+                .ok_or(Error::PreconditionFailed)?;
+            let disk = disks.get(slot).and_then(Option::as_ref).ok_or(Error::SlowDown)?;
+            let _format_fence = Self::verify_unclean_pool_metadata_disk(disk, *admitted_id).await?;
+            let Response::Inspected(snapshot) = disk
+                .pool_meta_native_recovery(Request::Inspect {
+                    object: PoolMetaNativeObject::PoolBin,
+                })
+                .await?
+            else {
+                return Err(Error::PreconditionFailed);
+            };
+            if snapshot.disk_id != *admitted_id {
+                return Err(Error::PreconditionFailed);
+            }
+            if snapshot.current.is_none() {
+                if !snapshot.backups.is_empty() {
+                    return Err(Error::SlowDown);
+                }
+                missing = true;
+            }
+        }
+        Ok(missing)
+    }
+
+    /// Repair only absent pool metadata shards after an unclean rejoin.
+    /// Each local endpoint must still have its disk identity from admission.
+    pub async fn repair_unclean_pool_metadata(
+        self: &Arc<Self>,
+        pool_index: usize,
+        set_index: usize,
+        admitted: Vec<(String, Uuid)>,
+    ) -> Result<()> {
+        // Native Apply may retain a disk publication after its caller is
+        // cancelled. Keep the wider metadata fences alive through readback.
+        let store = Arc::clone(self);
+        let (completion, result) = tokio::sync::oneshot::channel();
+        self.ctx.spawn_detached_mutation(async move {
+            let outcome = store
+                .repair_unclean_pool_metadata_owned(pool_index, set_index, &admitted, &completion)
+                .await;
+            let _ = completion.send(outcome);
+        });
+        result.await.map_err(Error::other)?
+    }
+
+    async fn repair_unclean_pool_metadata_owned(
+        &self,
+        pool_index: usize,
+        set_index: usize,
+        admitted: &[(String, Uuid)],
+        completion: &tokio::sync::oneshot::Sender<Result<()>>,
+    ) -> Result<()> {
+        use disk::{PoolMetaNativeObject, PoolMetaNativeRecoveryRequest as Request, PoolMetaNativeRecoveryResponse as Response};
+
+        if admitted.is_empty() || admitted.iter().any(|(_, id)| id.is_nil()) {
+            return Err(Error::PreconditionFailed);
+        }
+        let movement = self.ctx.movement_start_gate();
+        // The movement gate precedes the save gate and pool/rebalance
+        // namespace fences, matching the existing format-heal lock order.
+        let _movement_guard = movement.lock().await;
+        if completion.is_closed() {
+            return Err(Error::OperationCanceled);
+        }
+        self.ensure_not_retired()?;
+        let pool = self.pools.get(pool_index).ok_or(Error::PreconditionFailed)?;
+        let set = pool.disk_set.get(set_index).ok_or(Error::PreconditionFailed)?;
+        let mut local_slots = BTreeSet::new();
+        for (endpoint, _) in admitted {
+            let slot = set
+                .set_endpoints
+                .iter()
+                .position(|entry| entry.is_local && entry.to_string() == *endpoint)
+                .ok_or(Error::PreconditionFailed)?;
+            if !local_slots.insert(slot) {
+                return Err(Error::PreconditionFailed);
+            }
+        }
+        if !Arc::ptr_eq(set, &pool.get_disks_by_key(POOL_META_NAME)) {
+            // The ordinary user-object pass still completes on a non-owning set.
+            return Ok(());
+        }
+
+        let (mut state, pool_guard, rebalance_guard, pool_meta, rebalance_meta) = self.acquire_heal_format_fence(true).await?;
+        if classify_heal_format_pool(pool_index, &pool.endpoints.cmd_line, &pool_meta, rebalance_meta.current()).is_some()
+            || rebalance_meta.current().is_some_and(|meta| !meta.has_terminal_topology())
+            || pool_meta.pools.iter().any(|pool| {
+                pool.decommission
+                    .as_ref()
+                    .is_some_and(|info| info.has_decommission_state() && !info.complete && !info.failed && !info.canceled)
+            })
+        {
+            return Err(Error::SlowDown);
+        }
+        let ensure_fences = || {
+            if pool_guard.is_lock_lost() || rebalance_guard.is_lock_lost() {
+                Err(heal_format_fence_lost_error())
+            } else {
+                Ok(())
+            }
+        };
+
+        let disks = set.disks.read().await.clone();
+        if disks.len() != set.set_endpoints.len() {
+            return Err(Error::PreconditionFailed);
+        }
+        let mut disk_ids = BTreeSet::new();
+        let mut missing = Vec::new();
+        let mut shards = Vec::with_capacity(disks.len());
+        for (slot, endpoint) in set.set_endpoints.iter().enumerate() {
+            ensure_fences()?;
+            let name = endpoint.to_string();
+            let expected = admitted.iter().find(|(admitted, _)| *admitted == name).map(|(_, id)| *id);
+            let disk = disks[slot].as_ref().ok_or(Error::SlowDown)?;
+            let _format_fence = match expected {
+                Some(admitted_id) => Some(Self::verify_unclean_pool_metadata_disk(disk, admitted_id).await?),
+                None => None,
+            };
+            let Response::Inspected(snapshot) = disk
+                .pool_meta_native_recovery(Request::Inspect {
+                    object: PoolMetaNativeObject::PoolBin,
+                })
+                .await?
+            else {
+                return Err(Error::PreconditionFailed);
+            };
+            if snapshot.disk_id.is_nil()
+                || !disk_ids.insert(snapshot.disk_id)
+                || expected.is_some_and(|id| id != snapshot.disk_id)
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            if snapshot.current.is_none() {
+                if !snapshot.backups.is_empty() {
+                    return Err(Error::SlowDown);
+                }
+                if expected.is_some() {
+                    missing.push((slot, snapshot.disk_id, snapshot.inventory_sha256()?));
+                }
+            }
+            shards.push(snapshot.current);
+        }
+        ensure_fences()?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let slots: Vec<usize> = missing.iter().map(|(slot, _, _)| *slot).collect();
+        let replacements = self
+            .rebuild_unclean_pool_metadata_slots(pool, &mut state, &shards, &slots)
+            .await?;
+        for ((slot, disk_id, inventory_sha256), replacement) in missing.into_iter().zip(replacements) {
+            ensure_fences()?;
+            let disk = disks[slot].as_ref().ok_or(Error::PreconditionFailed)?;
+            let _format_fence = Self::verify_unclean_pool_metadata_disk(disk, disk_id).await?;
+            ensure_fences()?;
+            if completion.is_closed() {
+                return Err(Error::OperationCanceled);
+            }
+            let response = disk
+                .pool_meta_native_recovery(Request::Apply {
+                    object: PoolMetaNativeObject::PoolBin,
+                    expected_disk_id: disk_id,
+                    expected_current_sha256: None,
+                    expected_backup_inventory_sha256: inventory_sha256,
+                    replacement: replacement.clone(),
+                })
+                .await?;
+            if response != Response::Applied {
+                return Err(Error::PreconditionFailed);
+            }
+            // Once Apply has started, keep the metadata fences through
+            // readback even if the caller stops waiting.
+            ensure_fences()?;
+            #[cfg(target_os = "linux")]
+            if disk.replacement_mount_lease_root().is_none() {
+                return Err(Error::PreconditionFailed);
+            }
+            let Response::Inspected(verified) = disk
+                .pool_meta_native_recovery(Request::Inspect {
+                    object: PoolMetaNativeObject::PoolBin,
+                })
+                .await?
+            else {
+                return Err(Error::PreconditionFailed);
+            };
+            if verified.disk_id != disk_id || !verified.backups.is_empty() || verified.current.as_ref() != Some(&replacement) {
+                return Err(Error::PreconditionFailed);
+            }
+        }
+        ensure_fences()
     }
 
     /// Whether a replacement set owns this pool's `pool.bin` replica.
@@ -982,7 +1213,7 @@ impl ECStore {
         let mut first_error = None;
         for (pool_idx, pool) in self.pools.iter().enumerate() {
             let (mut write_state, pool_guard, rebalance_guard, pool_meta, rebalance_meta) =
-                self.acquire_heal_format_fence().await?;
+                self.acquire_heal_format_fence(false).await?;
             if pool_guard.is_lock_lost() || rebalance_guard.is_lock_lost() {
                 first_error.get_or_insert(heal_format_fence_lost_error());
                 break;
@@ -1077,7 +1308,7 @@ impl ECStore {
         let Some(set) = pool.disk_set.get(set_index) else {
             return Err(StorageError::PreconditionFailed);
         };
-        let (write_state, pool_guard, rebalance_guard, pool_meta, rebalance_meta) = self.acquire_heal_format_fence().await?;
+        let (write_state, pool_guard, rebalance_guard, pool_meta, rebalance_meta) = self.acquire_heal_format_fence(false).await?;
         if !matches!(rebalance_meta, HealFormatRebalance::Historical)
             || classify_heal_format_pool(pool_index, &pool.endpoints.cmd_line, &pool_meta, None).is_some()
             || targets.is_empty()
@@ -1150,7 +1381,8 @@ impl ECStore {
             )
         })?;
 
-        let (mut write_state, pool_guard, rebalance_guard, pool_meta, rebalance_meta) = self.acquire_heal_format_fence().await?;
+        let (mut write_state, pool_guard, rebalance_guard, pool_meta, rebalance_meta) =
+            self.acquire_heal_format_fence(false).await?;
         if let Some(skip) = classify_heal_format_pool(pool_index, &pool.endpoints.cmd_line, &pool_meta, rebalance_meta.current())
         {
             return Ok((HealResultItem::default(), Some(heal_format_pool_skip_error(skip))));
@@ -3966,6 +4198,26 @@ mod tests {
                 if field == "pool" && reason.contains("invalid heal pool index 2 for 2 pools")),
             "unexpected invalid pool error: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unclean_pool_metadata_repair_cancellation_stops_queued_write() {
+        let (_temp_dirs, store, _other_store) = test_two_pool_stores(None).await;
+        let disk = remove_pool_meta_shard(&store, 0).await;
+        let admitted = [(disk.endpoint().to_string(), disk.get_disk_id().await.unwrap().unwrap())];
+        let movement = store.ctx.movement_start_gate();
+        let guard = movement.lock().await;
+        let (completion, result) = tokio::sync::oneshot::channel();
+
+        let repair = store.repair_unclean_pool_metadata_owned(0, 0, &admitted, &completion);
+        tokio::pin!(repair);
+        assert!(futures::poll!(&mut repair).is_pending());
+        drop(result);
+        drop(guard);
+
+        assert_eq!(repair.await, Err(Error::OperationCanceled));
+        assert!(disk.read_xl(RUSTFS_META_BUCKET, POOL_META_NAME, false).await.is_err());
     }
 
     #[tokio::test]
