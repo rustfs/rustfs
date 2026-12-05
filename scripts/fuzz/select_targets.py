@@ -227,6 +227,21 @@ def select_from_changed_files(
             "changed_files_count": len(changed_files) if changed_files is not None else None,
         }
 
+    if event_name == "pull_request" and ci_mode == "draft":
+        return {
+            "schema_version": 1,
+            "applicable": False,
+            "reason": "na_draft_pull_request",
+            "event_name": event_name,
+            "mode": mode,
+            "max_total_time": max_total_time,
+            "targets": [],
+            "run_mutants": False,
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "changed_files_count": len(changed_files) if changed_files is not None else None,
+        }
+
     if event_name in ("merge_group", "schedule", "workflow_dispatch", "push"):
         return {
             "schema_version": 1,

@@ -929,6 +929,7 @@ class GateTests(unittest.TestCase):
             lambda w: w['jobs']['test-and-lint-protocols']['strategy']['matrix']['features'].pop(),
             lambda w: w['jobs'].update({'unaccounted': {'name': 'New'}}),
             lambda w: w['on']['pull_request'].update({'paths': ['README.md']}),
+            lambda w: w['on']['pull_request'].update({'types': ['opened', 'synchronize', 'reopened', 'closed']}),
             lambda w: w['jobs']['core-contract'].update({'if': 'false'}),
         ):
             changed = copy.deepcopy(workflow)
@@ -936,6 +937,57 @@ class GateTests(unittest.TestCase):
             self.assertTrue(self.check(changed))
         with self.assertRaises(ValueError):
             gate.workflow_document('jobs: { test: {}, test: {} }')
+
+    def test_draft_pull_request_skips_code_lanes_and_fails_closed(self):
+        expected = gate.expected_results('draft', 'pull_request', 'refs/heads/main', connect=False)
+        for job in gate.ALWAYS_JOBS:
+            self.assertEqual(expected[job], 'success')
+        for job in gate.CODE_JOBS + gate.OPTIONAL_JOBS:
+            self.assertEqual(expected[job], 'skipped')
+        with self.assertRaises(ValueError):
+            gate.expected_results('draft', 'push', 'refs/heads/main', connect=False)
+        with self.assertRaises(ValueError):
+            gate.expected_results('draft', 'merge_group', 'refs/heads/main', connect=False)
+
+        head = 'a' * 40
+        base = 'b' * 40
+        tree = 'c' * 40
+        plan = {
+            'schema_version': 1,
+            'event': 'pull_request',
+            'action': 'opened',
+            'ref': 'refs/heads/main',
+            'base': base,
+            'head': head,
+            'tree': tree,
+            'policy': {'revision': base, 'rollout': 'shadow'},
+            'mode': 'draft',
+            'packages': [],
+            'full_validation': False,
+            'connect': False,
+            'configurations': gate.configurations(expected),
+            'jobs': expected,
+            'reasons': ['draft pull request skips paid self-hosted CI lanes; mark ready for review to run full CI'],
+            'not_applicable': {job: 'not required for draft/pull_request' for job, value in expected.items() if value == 'skipped'},
+            'proven_by': None,
+        }
+        self.assertEqual(gate.validate_plan(plan, 'pull_request', 'refs/heads/main', head, tree, base, 'opened', draft=True), expected)
+        with self.assertRaises(ValueError):
+            gate.validate_plan(plan, 'pull_request', 'refs/heads/main', head, tree, base, 'opened', draft=False)
+
+        needs = {job: {'result': result} for job, result in expected.items()}
+        needs['classify-changes'] = {
+            'result': 'success',
+            'outputs': {
+                'mode': 'draft',
+                'connect': 'false',
+                'full_validation': 'false',
+                'packages': '[]',
+                'plan': json.dumps(plan),
+            },
+        }
+        errors = gate.verify_results(needs, 'pull_request', 'refs/heads/main', head, tree, base, 'opened', draft=True)
+        self.assertEqual(errors, ['draft PR skipped paid self-hosted CI lanes; mark Ready for review to run full Test and Lint'])
 
 
 if __name__ == '__main__':
