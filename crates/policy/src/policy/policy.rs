@@ -483,6 +483,8 @@ pub mod default {
                                 Action::S3Action(S3Action::GetBucketLocationAction),
                                 Action::S3Action(S3Action::GetObjectAction),
                                 Action::S3Action(S3Action::GetBucketQuotaAction),
+                                Action::S3Action(S3Action::ListBucketAction),
+                                Action::S3Action(S3Action::ListAllMyBucketsAction),
                             ]),
                             not_actions: ActionSet(Default::default()),
                             resources: ResourceSet(vec![Resource::S3("*".into())]),

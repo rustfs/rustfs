@@ -730,6 +730,24 @@ pub fn mrf_delivery_enabled() -> bool {
     MRF_DELIVERY_ENABLED.load(Ordering::Relaxed)
 }
 
+static MRF_PEER_RECOVERY_WAKER: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+/// Register a callback invoked whenever an authenticated peer rejoins or rotates its boot epoch,
+/// allowing the MRF consumer to immediately wake backed-off repair attempts.
+pub fn register_mrf_peer_recovery_waker(waker: Arc<dyn Fn() + Send + Sync>) {
+    if let Ok(mut slot) = MRF_PEER_RECOVERY_WAKER.lock() {
+        *slot = Some(waker);
+    }
+}
+
+/// Notify any registered MRF consumer that a peer has recovered or rejoined.
+pub fn notify_mrf_peer_recovered() {
+    let waker = MRF_PEER_RECOVERY_WAKER.lock().ok().and_then(|slot| slot.clone());
+    if let Some(waker) = waker {
+        waker();
+    }
+}
+
 /// Create the global MRF channel and return the consumer half. Fails if the
 /// channel is already initialized (the heal runtime is a singleton).
 pub fn init_mrf_channel() -> Result<mpsc::Receiver<MrfIntent>, &'static str> {

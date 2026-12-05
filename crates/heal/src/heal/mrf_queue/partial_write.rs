@@ -824,29 +824,69 @@ impl PartialWrites {
         Ok((entry.intent.clone(), previous))
     }
 
+    fn wake_entry(
+        key: &PartialWriteKey,
+        entry: &mut Responsibility,
+        now: Instant,
+        in_flight: Option<&HashSet<MrfDurableRepairAnchor>>,
+        retry_index: &mut HashSet<PartialWriteKey>,
+        retry_order: &mut VecDeque<PartialWriteKey>,
+    ) -> bool {
+        if entry.is_parked() || !entry.persisted {
+            return false;
+        }
+        let cleared_stale_in_flight = if entry.attempt_in_flight {
+            let still_in_flight =
+                in_flight.is_none_or(|active| entry.anchor.as_ref().is_some_and(|anchor| active.contains(anchor)));
+            if still_in_flight {
+                return false;
+            }
+            entry.attempt_in_flight = false;
+            true
+        } else {
+            false
+        };
+        if cleared_stale_in_flight || entry.next_attempt > now || entry.consecutive_unverified_attempts > 0 {
+            entry.next_attempt = now;
+            entry.consecutive_unverified_attempts = 0;
+            if !entry.retry_queued && retry_index.insert(key.clone()) {
+                retry_order.push_back(key.clone());
+                entry.retry_queued = true;
+            }
+            return true;
+        }
+        false
+    }
+
     /// Reset exponential retry backoff for active obligations in `(pool, set)`
     /// (plus unscoped obligations) whenever an offline drive returns online.
-    pub(super) fn wake_recovered_scopes(&mut self, recovered_scopes: &HashSet<(u32, u32)>) -> bool {
+    pub(super) fn wake_recovered_scopes(
+        &mut self,
+        recovered_scopes: &HashSet<(u32, u32)>,
+        in_flight: Option<&HashSet<MrfDurableRepairAnchor>>,
+    ) -> bool {
         if recovered_scopes.is_empty() {
             return false;
         }
         let now = Instant::now();
         let mut woke = false;
         for (key, entry) in &mut self.entries {
-            if entry.is_parked() || entry.attempt_in_flight || !entry.persisted {
-                continue;
-            }
             let scope_matches = entry
                 .intent
                 .scope
                 .is_none_or(|scope| recovered_scopes.contains(&(scope.pool_index, scope.set_index)));
-            if scope_matches && (entry.next_attempt > now || entry.consecutive_unverified_attempts > 0) {
-                entry.next_attempt = now;
-                entry.consecutive_unverified_attempts = 0;
-                if !entry.retry_queued && self.retry_index.insert(key.clone()) {
-                    self.retry_order.push_back(key.clone());
-                    entry.retry_queued = true;
-                }
+            if scope_matches && Self::wake_entry(key, entry, now, in_flight, &mut self.retry_index, &mut self.retry_order) {
+                woke = true;
+            }
+        }
+        woke
+    }
+
+    pub(super) fn wake_all_active_scopes(&mut self, in_flight: Option<&HashSet<MrfDurableRepairAnchor>>) -> bool {
+        let now = Instant::now();
+        let mut woke = false;
+        for (key, entry) in &mut self.entries {
+            if Self::wake_entry(key, entry, now, in_flight, &mut self.retry_index, &mut self.retry_order) {
                 woke = true;
             }
         }
@@ -2943,5 +2983,99 @@ mod tests {
             "only the replacement's matched proof releases it"
         );
         assert_eq!(writes.bytes(), 0);
+    }
+
+    #[test]
+    fn wake_scopes_clears_stale_attempt_in_flight_and_keeps_active_tasks() {
+        let incarnation = Uuid::new_v4();
+        let mut writes = PartialWrites::default();
+
+        let stale_item = intent("stale-in-flight");
+        let active_item = intent("still-in-flight");
+        let parked_item = intent("parked-legacy");
+        let unpersisted_item = intent("unpersisted");
+
+        for item in [&stale_item, &active_item, &parked_item] {
+            writes
+                .admit_with_source_incarnation(item.clone(), Some(incarnation), 8, 64 * 1024)
+                .expect("retain durable intent");
+        }
+        writes.mark_persisted();
+        writes
+            .admit_with_source_incarnation(unpersisted_item.clone(), Some(incarnation), 8, 64 * 1024)
+            .expect("retain unpersisted durable intent");
+
+        let stale_key = PartialWriteKey::new(&stale_item, Some(incarnation));
+        let active_key = PartialWriteKey::new(&active_item, Some(incarnation));
+        let parked_key = PartialWriteKey::new(&parked_item, Some(incarnation));
+        let unpersisted_key = PartialWriteKey::new(&unpersisted_item, Some(incarnation));
+
+        let stale_anchor = MrfDurableRepairAnchor::from_intent(&stale_item, incarnation).expect("stale anchor");
+        let active_anchor = MrfDurableRepairAnchor::from_intent(&active_item, incarnation).expect("active anchor");
+        let parked_anchor = MrfDurableRepairAnchor::from_intent(&parked_item, incarnation).expect("parked anchor");
+        let future = Instant::now() + Duration::from_secs(20);
+
+        {
+            let entry = writes.entries.get_mut(&stale_key).expect("stale entry");
+            entry.anchor = Some(stale_anchor.clone());
+            entry.attempt_in_flight = true;
+            entry.consecutive_unverified_attempts = 3;
+            entry.next_attempt = future;
+        }
+        {
+            let entry = writes.entries.get_mut(&active_key).expect("active entry");
+            entry.anchor = Some(active_anchor.clone());
+            entry.attempt_in_flight = true;
+            entry.consecutive_unverified_attempts = 2;
+            entry.next_attempt = future;
+        }
+        writes.entries.get_mut(&parked_key).expect("parked entry").anchor = Some(parked_anchor.clone());
+        assert!(writes.park_unverified_legacy(&parked_anchor));
+        {
+            let entry = writes.entries.get_mut(&unpersisted_key).expect("unpersisted entry");
+            entry.attempt_in_flight = true;
+            entry.next_attempt = future;
+        }
+
+        let live_in_flight = HashSet::from([active_anchor.clone()]);
+        let both_in_flight = HashSet::from([stale_anchor, active_anchor]);
+
+        // Lock contention (`None`) or a genuinely active anchor must not clear `attempt_in_flight`.
+        assert!(!writes.wake_all_active_scopes(None));
+        assert!(!writes.wake_all_active_scopes(Some(&both_in_flight)));
+        assert!(writes.entries[&stale_key].attempt_in_flight);
+        assert!(writes.entries[&active_key].attempt_in_flight);
+
+        // Unrelated recovered scope must not wake `(0, 0)`.
+        let unrelated_scope = HashSet::from([(1, 1)]);
+        assert!(!writes.wake_recovered_scopes(&unrelated_scope, Some(&live_in_flight)));
+        assert!(writes.entries[&stale_key].attempt_in_flight);
+
+        // Matching recovered scope clears stale `attempt_in_flight`, resets backoff, and makes it immediately ready.
+        let matching_scope = HashSet::from([(0, 0)]);
+        assert!(writes.wake_recovered_scopes(&matching_scope, Some(&live_in_flight)));
+        let stale_entry = &writes.entries[&stale_key];
+        assert!(!stale_entry.attempt_in_flight, "finished task must clear stale attempt_in_flight");
+        assert_eq!(stale_entry.consecutive_unverified_attempts, 0);
+        assert!(stale_entry.next_attempt <= Instant::now());
+
+        // Still-active, parked, and unpersisted entries remain untouched.
+        assert!(writes.entries[&active_key].attempt_in_flight);
+        assert_eq!(writes.entries[&active_key].consecutive_unverified_attempts, 2);
+        assert!(writes.entries[&parked_key].is_parked());
+        assert!(writes.entries[&unpersisted_key].attempt_in_flight);
+
+        let ready = writes.ready_keys(Instant::now(), 8);
+        assert_eq!(ready, vec![stale_key.clone()]);
+
+        // `wake_all_active_scopes` also clears stale `attempt_in_flight` even if `next_attempt` already elapsed.
+        {
+            let entry = writes.entries.get_mut(&stale_key).expect("stale entry");
+            entry.attempt_in_flight = true;
+            entry.next_attempt = Instant::now();
+        }
+        assert!(writes.wake_all_active_scopes(Some(&live_in_flight)));
+        assert!(!writes.entries[&stale_key].attempt_in_flight);
+        assert!(writes.entries[&active_key].attempt_in_flight);
     }
 }

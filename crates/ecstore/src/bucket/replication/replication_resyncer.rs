@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::replication_bandwidth_boundary;
-use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt as _, legacy_role_target_arn};
+use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt as _, effective_role_target_arn};
 use super::replication_config_store::ReplicationConfigStore;
 use super::replication_error_boundary::{Error, Result, is_err_object_not_found, is_err_version_not_found};
 use super::replication_event_sink::{EventArgs, send_event, send_local_event};
@@ -118,7 +118,24 @@ const ENV_REPL_RESYNC_MAX_JOBS: &str = "RUSTFS_REPL_RESYNC_MAX_JOBS";
 const DEFAULT_REPL_RESYNC_MAX_JOBS: usize = 2;
 const MAX_REPL_RESYNC_MAX_JOBS: usize = 32;
 const TARGET_CLIENT_UNAVAILABLE_ERROR: &str = "replication target client is unavailable";
+const TARGET_OFFLINE_ERROR: &str = "replication target is offline";
 use uuid::Uuid;
+
+fn replication_lock_key(object: &str, version_id: Option<Uuid>) -> String {
+    match version_id.filter(|vid| !vid.is_nil()) {
+        Some(vid) => format!("/[replicate]/{object}/{vid}"),
+        None => format!("/[replicate]/{object}"),
+    }
+}
+
+fn target_failed_offline(target: &ReplicatedTargetInfo) -> bool {
+    !target.is_empty()
+        && target.replication_status == ReplicationStatusType::Failed
+        && target
+            .error
+            .as_deref()
+            .is_some_and(|err| err == TARGET_OFFLINE_ERROR || is_replication_target_offline_error(err))
+}
 
 const EVENT_RESYNC_STATUS_UPDATE_SKIPPED: &str = "replication_resync_status_update_skipped";
 const EVENT_RESYNC_OBJECT_PROCESSED: &str = "replication_resync_object_processed";
@@ -197,6 +214,40 @@ async fn finish_resync_workers(
 
 fn has_raw_status(err: &SdkError<HeadObjectError>, status: u16) -> bool {
     err.raw_response().is_some_and(|r| r.status().as_u16() == status)
+}
+
+fn is_head_405_error(err: &SdkError<HeadObjectError>) -> bool {
+    has_raw_status(err, 405)
+        || err
+            .as_service_error()
+            .and_then(|se| se.code())
+            .is_some_and(|code| code.eq_ignore_ascii_case("MethodNotAllowed") || code == "405")
+}
+
+async fn record_head405_retry_if_applicable(bucket: &str, err: &SdkError<HeadObjectError>) {
+    if is_head_405_error(err)
+        && let Some(stats) = runtime_sources::replication_stats()
+    {
+        stats.inc_head405_retries(bucket).await;
+    }
+}
+
+fn record_replication_scanner_work_outcome_to(
+    metrics: &rustfs_scanner_metrics::metrics::Metrics,
+    is_site_peer: bool,
+    status: &ReplicationStatusType,
+) {
+    let source = if is_site_peer {
+        rustfs_scanner_metrics::metrics::ScannerWorkSource::SiteReplication
+    } else {
+        rustfs_scanner_metrics::metrics::ScannerWorkSource::BucketReplication
+    };
+    match status {
+        ReplicationStatusType::Completed | ReplicationStatusType::CompletedLegacy => {
+            metrics.record_scanner_source_executed(source, 1);
+        }
+        _ => {}
+    }
 }
 
 fn raw_header_value(err: &SdkError<HeadObjectError>, name: &str) -> Option<String> {
@@ -1070,6 +1121,7 @@ async fn audit_ssec_passthrough_replica(
     match head_object_for_worker(tgt_client.as_ref(), &tgt_client.bucket, object, version_id).await {
         Ok(head) => settle_ssec_passthrough_evidence(&head, tgt_client, bucket, object, rinfo),
         Err(e) => {
+            record_head405_retry_if_applicable(bucket, e.as_ref()).await;
             rinfo.replication_status = ReplicationStatusType::Failed;
             rinfo.error = Some(format!("SSE-C passthrough audit HEAD failed: {e}"));
             warn!(
@@ -2288,7 +2340,7 @@ pub async fn get_heal_replicate_object_info(oi: &ObjectInfo, rcfg: &ReplicationC
     let has_stored_delete_decision = stored_delete_decision.is_some();
 
     if let Some(rc) = rcfg.config.as_ref()
-        && let Some(role) = legacy_role_target_arn(&rc.role)
+        && let Some(role) = effective_role_target_arn(rc)
     {
         if oi.version_purge_status_internal.is_none() && !oi.version_purge_status.is_empty() {
             oi.version_purge_status_internal = Some(format!("{role}={};", oi.version_purge_status.as_str()));
@@ -2608,7 +2660,13 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
         return DeleteReplicationAttempt::Completed;
     }
 
-    let replication_lock_key = format!("/[replicate]/{}", dobj.delete_object.object_name);
+    let delete_lock_key = replication_lock_key(
+        &dobj.delete_object.object_name,
+        dobj.delete_object
+            .delete_marker_version_id
+            .filter(|vid| !vid.is_nil())
+            .or(dobj.delete_object.version_id),
+    );
     let mut lock_timeout = ReplicationLockTiming::acquire_timeout();
     let _lock_guard = loop {
         if dobj.delete_object.delete_marker
@@ -2674,7 +2732,7 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
             }
         }
 
-        let acquired = match storage.new_ns_lock(&bucket, &replication_lock_key).await {
+        let acquired = match storage.new_ns_lock(&bucket, &delete_lock_key).await {
             Ok(lock) => lock
                 .get_write_lock_quiet(lock_timeout)
                 .await
@@ -2772,20 +2830,11 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
         let is_site_peer = tgt_client.is_site_replication_peer();
         join_set.spawn(async move {
             let tgt_info = replicate_delete_to_target(&dobj_clone, tgt_client.clone(), purge_source).await;
-            let source = if is_site_peer {
-                rustfs_scanner_metrics::metrics::ScannerWorkSource::SiteReplication
-            } else {
-                rustfs_scanner_metrics::metrics::ScannerWorkSource::BucketReplication
-            };
-            match tgt_info.replication_status {
-                ReplicationStatusType::Completed | ReplicationStatusType::CompletedLegacy => {
-                    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_source_executed(source, 1);
-                }
-                ReplicationStatusType::Failed => {
-                    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_source_failed(source, 1);
-                }
-                _ => {}
-            }
+            record_replication_scanner_work_outcome_to(
+                rustfs_scanner_metrics::metrics::global_metrics(),
+                is_site_peer,
+                &tgt_info.replication_status,
+            );
             tgt_info
         });
     }
@@ -3321,10 +3370,8 @@ async fn replicate_force_delete_to_targets<S: ReplicationStorage>(dobj: &Deleted
         Vec::new()
     };
 
-    let ns_lock = match storage
-        .new_ns_lock(bucket, format!("/[replicate]/{}", object_name).as_str())
-        .await
-    {
+    let force_delete_lock_key = replication_lock_key(object_name, None);
+    let ns_lock = match storage.new_ns_lock(bucket, &force_delete_lock_key).await {
         Ok(ns_lock) => ns_lock,
         Err(e) => {
             warn!(
@@ -3993,6 +4040,7 @@ async fn replicate_delete_to_target(
                         // Only a definitive not-found means the marker is absent
                         // and may be created. Keep transport and ambiguous
                         // failures fail-closed instead of creating blindly.
+                        record_head405_retry_if_applicable(&dobj.bucket, e.as_ref()).await;
                         rinfo.replication_status = ReplicationStatusType::Failed;
                         rinfo.error = Some(e.to_string());
                         mark_replication_target_offline_if_needed(&tgt_client, &e).await;
@@ -4175,6 +4223,7 @@ enum ReplicationStatePersistOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReplicationAttemptDisposition {
     Persisted,
+    PersistedTargetOffline,
     Superseded,
     Retry,
     LockBusy,
@@ -4331,9 +4380,10 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
 
     let tgt_arns = roi.admitted_target_arns();
 
-    // Acquire a per-object namespace lock so that at most one worker (across all cluster
-    // nodes and MRF retry goroutines) replicates this object version at a time.
-    let obj_lock_key = format!("/[replicate]/{}", object);
+    // Acquire a per-object-version namespace lock so that at most one worker (across all
+    // cluster nodes and MRF retry goroutines) replicates this object version at a time
+    // without serializing distinct versions of the same key.
+    let obj_lock_key = replication_lock_key(&object, roi.version_id);
     let obj_ns_lock = match storage.new_ns_lock(&bucket, &obj_lock_key).await {
         Ok(l) => l,
         Err(e) => {
@@ -4427,20 +4477,11 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
             } else {
                 roi_clone.replicate_all(storage_clone, tgt_client).await
             };
-            let source = if is_site_peer {
-                rustfs_scanner_metrics::metrics::ScannerWorkSource::SiteReplication
-            } else {
-                rustfs_scanner_metrics::metrics::ScannerWorkSource::BucketReplication
-            };
-            match tgt_info.replication_status {
-                ReplicationStatusType::Completed | ReplicationStatusType::CompletedLegacy => {
-                    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_source_executed(source, 1);
-                }
-                ReplicationStatusType::Failed => {
-                    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_source_failed(source, 1);
-                }
-                _ => {}
-            }
+            record_replication_scanner_work_outcome_to(
+                rustfs_scanner_metrics::metrics::global_metrics(),
+                is_site_peer,
+                &tgt_info.replication_status,
+            );
             tgt_info
         });
     }
@@ -4480,6 +4521,7 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
     let mut replication_status = merged_state.composite_replication_status();
     let new_replication_internal = merged_state.replication_status_internal.clone();
     let mut object_info = roi.to_object_info();
+    let any_target_offline = rinfos.targets.iter().any(target_failed_offline);
     let mut disposition = ReplicationAttemptDisposition::Persisted;
     let mut suppress_terminal_publication = false;
     let target_version_ledger: Vec<(String, String)> = rinfos
@@ -4513,7 +4555,11 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
     )
     .await
     {
-        Ok(ReplicationStatePersistOutcome::Updated) => {}
+        Ok(ReplicationStatePersistOutcome::Updated) => {
+            if any_target_offline {
+                disposition = ReplicationAttemptDisposition::PersistedTargetOffline;
+            }
+        }
         Ok(ReplicationStatePersistOutcome::Superseded) => {
             // A tag/retention/legal-hold mutation committed while this
             // worker was in flight. Its PENDING state is authoritative and
@@ -4736,6 +4782,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         };
 
         if ReplicationTargetStore::target_is_offline(&tgt_client).await {
+            rinfo.error = Some(TARGET_OFFLINE_ERROR.to_string());
             // The object is reported FAILED here, so this must be as loud as a
             // per-object put_object failure or the key never reaches the logs.
             warn!(
@@ -4939,6 +4986,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                         }
                         Ok(_) => {}
                         Err(e2) => {
+                            record_head405_retry_if_applicable(&bucket, e2.as_ref()).await;
                             rinfo.error = Some(e2.to_string());
                             warn!(
                                 event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
@@ -4957,6 +5005,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 } else if head_object_not_found(&e) {
                     // Object not on target yet → fall through to PUT.
                 } else {
+                    record_head405_retry_if_applicable(&bucket, e.as_ref()).await;
                     rinfo.error = Some(e.to_string());
                     warn!(
                         event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
@@ -5118,6 +5167,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         let mut rinfo = replicate_all_target_info(self, &tgt_client);
 
         if ReplicationTargetStore::target_is_offline(&tgt_client).await {
+            rinfo.error = Some(TARGET_OFFLINE_ERROR.to_string());
             note_replicate_all_target_offline(self, &bucket, &tgt_client);
             return rinfo;
         }
@@ -5651,6 +5701,7 @@ async fn resolve_replicate_all_action(
                         replication_action = ReplicationAction::All;
                     }
                     Err(e2) => {
+                        record_head405_retry_if_applicable(bucket, e2.as_ref()).await;
                         rinfo.error = Some(e2.to_string());
                         debug!(
                             event = EVENT_RESYNC_RUNTIME_SKIPPED,
@@ -5683,6 +5734,7 @@ async fn resolve_replicate_all_action(
                 }
                 replication_action = ReplicationAction::All;
             } else {
+                record_head405_retry_if_applicable(bucket, e.as_ref()).await;
                 rinfo.error = Some(e.to_string());
                 debug!(
                     event = EVENT_RESYNC_RUNTIME_SKIPPED,
@@ -6498,6 +6550,7 @@ mod tests {
     #[test]
     fn superseded_attempt_has_no_terminal_publication_side_effects() {
         assert!(ReplicationAttemptDisposition::Persisted.consumes_mrf_entry());
+        assert!(!ReplicationAttemptDisposition::PersistedTargetOffline.consumes_mrf_entry());
         assert!(ReplicationAttemptDisposition::Superseded.consumes_mrf_entry());
         assert!(!ReplicationAttemptDisposition::Retry.consumes_mrf_entry());
         assert!(!ReplicationAttemptDisposition::LockBusy.consumes_mrf_entry());
@@ -6520,6 +6573,59 @@ mod tests {
             replication_terminal_publication(true, true, ReplicationStatusType::Failed, false),
             ReplicationTerminalPublication::default(),
             "a retryable status-persistence failure must not publish a terminal result"
+        );
+    }
+
+    #[test]
+    fn persisted_target_offline_disposition_retains_mrf_entry_and_classifies_offline_targets() {
+        assert!(!ReplicationAttemptDisposition::PersistedTargetOffline.consumes_mrf_entry());
+
+        let base_failed = ReplicatedTargetInfo {
+            arn: "arn:target".to_string(),
+            replication_status: ReplicationStatusType::Failed,
+            ..Default::default()
+        };
+        let mut offline_skipped = base_failed.clone();
+        offline_skipped.error = Some(TARGET_OFFLINE_ERROR.to_string());
+        assert!(target_failed_offline(&offline_skipped));
+
+        let mut transport_failed = base_failed.clone();
+        transport_failed.error = Some("dispatch failure: tcp connect error: connection refused".to_string());
+        assert!(target_failed_offline(&transport_failed));
+
+        let mut access_denied = base_failed.clone();
+        access_denied.error = Some("AccessDenied: forbidden".to_string());
+        assert!(!target_failed_offline(&access_denied));
+
+        let mut client_missing = base_failed;
+        client_missing.error = Some(TARGET_CLIENT_UNAVAILABLE_ERROR.to_string());
+        assert!(!target_failed_offline(&client_missing));
+
+        let completed = ReplicatedTargetInfo {
+            arn: "arn:target".to_string(),
+            replication_status: ReplicationStatusType::Completed,
+            error: Some(TARGET_OFFLINE_ERROR.to_string()),
+            ..Default::default()
+        };
+        assert!(!target_failed_offline(&completed));
+        assert!(!target_failed_offline(&ReplicatedTargetInfo::default()));
+    }
+
+    #[test]
+    fn versioned_replication_lock_keys_are_distinct_per_version_id() {
+        let v1 = Uuid::new_v4();
+        let v2 = Uuid::new_v4();
+        assert_ne!(v1, v2);
+
+        let key_v1 = replication_lock_key("prefix/object.bin", Some(v1));
+        let key_v2 = replication_lock_key("prefix/object.bin", Some(v2));
+        assert_ne!(key_v1, key_v2, "distinct object versions must not share a replication lock key");
+        assert_eq!(key_v1, format!("/[replicate]/prefix/object.bin/{v1}"));
+        assert_eq!(key_v2, format!("/[replicate]/prefix/object.bin/{v2}"));
+        assert_eq!(replication_lock_key("prefix/object.bin", None), "/[replicate]/prefix/object.bin");
+        assert_eq!(
+            replication_lock_key("prefix/object.bin", Some(Uuid::nil())),
+            "/[replicate]/prefix/object.bin"
         );
     }
 
@@ -10413,5 +10519,69 @@ mod tests {
             }
             assert_eq!(*source.ranges.lock().expect("range journal lock"), expected_ranges);
         }
+    }
+
+    #[tokio::test]
+    async fn scanner_work_outcome_does_not_count_transient_replication_failures_as_failed() {
+        let metrics = rustfs_scanner_metrics::metrics::Metrics::new();
+        let _start = metrics.start_scan_cycle_work();
+
+        record_replication_scanner_work_outcome_to(&metrics, false, &ReplicationStatusType::Failed);
+        record_replication_scanner_work_outcome_to(&metrics, true, &ReplicationStatusType::Failed);
+        record_replication_scanner_work_outcome_to(&metrics, false, &ReplicationStatusType::Pending);
+        record_replication_scanner_work_outcome_to(&metrics, false, &ReplicationStatusType::Completed);
+        record_replication_scanner_work_outcome_to(&metrics, false, &ReplicationStatusType::CompletedLegacy);
+        record_replication_scanner_work_outcome_to(&metrics, true, &ReplicationStatusType::Completed);
+
+        let report = metrics.report().await;
+        let bucket_repl = report
+            .current_cycle_source_work
+            .iter()
+            .find(|work| work.source == rustfs_scanner_metrics::metrics::ScannerWorkSource::BucketReplication.as_str())
+            .expect("bucket replication source work should be present");
+        assert_eq!(bucket_repl.executed, 2);
+        assert_eq!(bucket_repl.failed, 0);
+
+        let site_repl = report
+            .current_cycle_source_work
+            .iter()
+            .find(|work| work.source == rustfs_scanner_metrics::metrics::ScannerWorkSource::SiteReplication.as_str())
+            .expect("site replication source work should be present");
+        assert_eq!(site_repl.executed, 1);
+        assert_eq!(site_repl.failed, 0);
+    }
+
+    #[test]
+    fn head_405_detection_matches_raw_405_and_method_not_allowed() {
+        let raw_405 = SdkError::service_error(
+            HeadObjectError::generic(aws_smithy_types::error::ErrorMetadata::builder().build()),
+            aws_smithy_runtime_api::http::Response::new(
+                aws_smithy_runtime_api::http::StatusCode::try_from(405_u16).expect("405 status"),
+                SdkBody::empty(),
+            ),
+        );
+        let raw_503 = SdkError::service_error(
+            HeadObjectError::generic(aws_smithy_types::error::ErrorMetadata::builder().build()),
+            aws_smithy_runtime_api::http::Response::new(
+                aws_smithy_runtime_api::http::StatusCode::try_from(503_u16).expect("503 status"),
+                SdkBody::empty(),
+            ),
+        );
+        let code_405 = SdkError::service_error(
+            HeadObjectError::generic(
+                aws_smithy_types::error::ErrorMetadata::builder()
+                    .code("MethodNotAllowed")
+                    .build(),
+            ),
+            aws_smithy_runtime_api::http::Response::new(
+                aws_smithy_runtime_api::http::StatusCode::try_from(400_u16).expect("400 status"),
+                SdkBody::empty(),
+            ),
+        );
+
+        assert!(is_head_405_error(&raw_405));
+        assert_eq!(classify_delete_marker_head_error(&raw_405), DeleteMarkerHeadOutcome::Exists);
+        assert!(is_head_405_error(&code_405));
+        assert!(!is_head_405_error(&raw_503));
     }
 }

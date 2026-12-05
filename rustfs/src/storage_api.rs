@@ -310,6 +310,10 @@ pub(crate) mod server {
         }
 
         pub(crate) use crate::storage::storage_api::ecstore_disk::DiskStore;
+        pub(crate) use crate::storage::storage_api::ecstore_notification::{
+            acquire_cross_pool_fence_fleet_proof, acquire_or_probe_cross_pool_fence_fleet_proof,
+            trigger_fleet_capability_probe_refresh,
+        };
         pub(crate) use crate::storage::storage_api::{
             Endpoint, EndpointServerPools, PeerRestClient, get_global_notification_sys, is_dist_erasure,
         };
