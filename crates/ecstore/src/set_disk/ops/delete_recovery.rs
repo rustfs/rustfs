@@ -6312,7 +6312,7 @@ mod tests {
             fingerprint: [0u8; 32],
         };
 
-        let peer_gen1 = make_inspection(DeleteRecoveryState::QuorumCommitted, Some(make_journal(gen1.clone())), None, vec![]);
+        let peer_gen1 = make_inspection(DeleteRecoveryState::QuorumCommitted, Some(make_journal(gen1)), None, vec![]);
         let peer_gen2 = make_inspection(DeleteRecoveryState::QuorumCommitted, Some(make_journal(gen2.clone())), None, vec![]);
         let adopting_gen2 = make_inspection(DeleteRecoveryState::Absent, None, Some([9u8; 32]), vec![gen2.clone()]);
         let copies = vec![peer_gen1, peer_gen2, adopting_gen2];

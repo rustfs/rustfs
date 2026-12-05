@@ -3542,7 +3542,7 @@ mod tests {
         // Persist an active decommission on disk without updating in-memory `store.pool_meta`
         // while `lease_guard` is still held: reconcile must defer cleanly rather than deadlock.
         let mut persisted = store.pool_meta.read().await.clone();
-        persisted.pools[0].last_update = persisted.pools[0].last_update + time::Duration::minutes(1);
+        persisted.pools[0].last_update += time::Duration::minutes(1);
         persisted.pools[0].decommission = Some(crate::core::pools::PoolDecommissionInfo {
             start_time: Some(time::OffsetDateTime::now_utc()),
             ..Default::default()

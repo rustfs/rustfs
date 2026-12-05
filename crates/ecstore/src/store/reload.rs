@@ -1666,19 +1666,18 @@ impl ECStore {
 
         // Cross-check every added pool's stripe width `W` against retained pool 0's
         // actual on-disk `format.json` width (never trusting in-memory config alone).
-        if diff.kind == TopologyTransitionKind::Expand {
-            if let Some(observed_on_disk_width) = disks
+        if diff.kind == TopologyTransitionKind::Expand
+            && let Some(observed_on_disk_width) = disks
                 .iter()
                 .find(|p| p.pool_index == 0 && p.format_state == CandidateDiskFormatState::MatchingCluster)
                 .and_then(|p| p.on_disk_drives_per_set)
-            {
-                for added in &diff.added_pools {
-                    if added.drives_per_set != observed_on_disk_width {
-                        errors.push(format!(
-                            "added pool {} (`{}`) stripe width {} does not match active pool 0 on-disk format stripe width {}",
-                            added.pool_index, added.cmd_line, added.drives_per_set, observed_on_disk_width
-                        ));
-                    }
+        {
+            for added in &diff.added_pools {
+                if added.drives_per_set != observed_on_disk_width {
+                    errors.push(format!(
+                        "added pool {} (`{}`) stripe width {} does not match active pool 0 on-disk format stripe width {}",
+                        added.pool_index, added.cmd_line, added.drives_per_set, observed_on_disk_width
+                    ));
                 }
             }
         }
@@ -2102,17 +2101,18 @@ impl ECStore {
                     evict_unretained_peer_connection(&grid_host, &host_port, &active_remote_hosts).await;
                 }
                 runtime_sources::abort_staged_local_disks_for_reload(staged_locals).await;
-                if pool_meta_persisted_by_writer && !err.to_string().contains("already activated") {
-                    if let Err(rb_err) = self.rollback_pool_meta_after_failed_reload(&current_pool_meta).await {
-                        warn!(
-                            event = EVENT_TOPOLOGY_RELOAD_STAGE,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_TOPOLOGY_RELOAD,
-                            stage = "rollback_pool_meta",
-                            error = %rb_err,
-                            "Failed to roll back pool.bin after aborted staged hot-reload"
-                        );
-                    }
+                if pool_meta_persisted_by_writer
+                    && !err.to_string().contains("already activated")
+                    && let Err(rb_err) = self.rollback_pool_meta_after_failed_reload(&current_pool_meta).await
+                {
+                    warn!(
+                        event = EVENT_TOPOLOGY_RELOAD_STAGE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_TOPOLOGY_RELOAD,
+                        stage = "rollback_pool_meta",
+                        error = %rb_err,
+                        "Failed to roll back pool.bin after aborted staged hot-reload"
+                    );
                 }
                 return Err(err);
             }

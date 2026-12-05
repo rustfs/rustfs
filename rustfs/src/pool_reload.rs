@@ -4816,13 +4816,13 @@ async fn execute_hot_reload_orchestrated(
         let current_endpoints = resolve_active_endpoints(&store);
         let current_cmds: Vec<String> = current_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
         if cand.volumes == current_cmds && cand.volumes != maintenance_state.locked_volumes {
-            let inferred_mode = mode_override.or(maintenance_state.mode).unwrap_or_else(|| {
+            let inferred_mode = mode_override.or(maintenance_state.mode).unwrap_or(
                 if cand.volumes.len() < maintenance_state.locked_volumes.len() {
                     TopologyReloadMode::Decommission
                 } else {
                     TopologyReloadMode::Expand
-                }
-            });
+                },
+            );
             let expected_topologies = build_pool_topology_fingerprints(&current_endpoints, None, None).unwrap_or_default();
             let synthetic_pending = PendingReloadCommit {
                 target_generation: store.topology_generation().max(1),
@@ -5001,7 +5001,8 @@ async fn execute_hot_reload_orchestrated(
             let payload = prepare_payload.clone();
             async move { send_peer_prepare_config(host, client, payload).await }
         });
-        let prepare_results: Vec<Result<(String, Option<String>), (String, String)>> = stream::iter(prepare_futs)
+        type PeerPrepareResult = Result<(String, Option<String>), (String, String)>;
+        let prepare_results: Vec<PeerPrepareResult> = stream::iter(prepare_futs)
             .buffer_unordered(PEER_FANOUT_CONCURRENCY)
             .collect()
             .await;

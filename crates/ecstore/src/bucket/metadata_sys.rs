@@ -285,7 +285,7 @@ pub async fn init_bucket_metadata_sys(api: Arc<ECStore>, buckets: Vec<String>) {
 
     let sys = Arc::new(RwLock::new(sys));
 
-    instance_ctx.init_bucket_metadata_sys_with_store_cell(sys.clone(), store_cell);
+    instance_ctx.init_bucket_metadata_sys_with_store_cell(sys, store_cell);
 
     if is_dist_erasure {
         ensure_refresh_buckets_metadata_loop_started(&instance_ctx);

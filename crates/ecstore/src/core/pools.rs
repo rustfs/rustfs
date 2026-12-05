@@ -11942,10 +11942,10 @@ fn decommission_fast_capacity_grants()
     GRANTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-fn decommission_fast_capacity_target_ops_locks()
--> &'static std::sync::Mutex<HashMap<(uuid::Uuid, usize), Arc<tokio::sync::RwLock<()>>>> {
-    static LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<(uuid::Uuid, usize), Arc<tokio::sync::RwLock<()>>>>> =
-        std::sync::OnceLock::new();
+type DecommissionFastCapacityTargetOpsLocks = std::sync::Mutex<HashMap<(uuid::Uuid, usize), Arc<tokio::sync::RwLock<()>>>>;
+
+fn decommission_fast_capacity_target_ops_locks() -> &'static DecommissionFastCapacityTargetOpsLocks {
+    static LOCKS: std::sync::OnceLock<DecommissionFastCapacityTargetOpsLocks> = std::sync::OnceLock::new();
     LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
