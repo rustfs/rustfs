@@ -15,6 +15,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from ci_gate import workflow_document
 from test_security_workflow import named_steps, shell_body, yaml_block
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +46,24 @@ def archive(path, members, binary):
 
 
 class ReleaseBuildTests(unittest.TestCase):
+    def test_candidate_callers_and_all_nested_build_jobs_stay_read_only(self):
+        read_only = {"actions": "read", "contents": "read"}
+        build = workflow_document(SOURCE)
+        self.assertEqual(build["permissions"], read_only)
+        for name, job in build["jobs"].items():
+            with self.subTest(build_job=name):
+                permissions = job.get("permissions", build["permissions"])
+                self.assertIsInstance(permissions, dict)
+                self.assertLessEqual(permissions.items(), read_only.items())
+
+        for workflow, name in (("release-candidate.yml", "linux"), ("release-complete.yml", "desktop")):
+            with self.subTest(workflow=workflow):
+                caller = workflow_document((ROOT / ".github/workflows" / workflow).read_text())
+                self.assertEqual(caller["permissions"], read_only)
+                job = caller["jobs"][name]
+                self.assertEqual(job["uses"], "./.github/workflows/build.yml")
+                self.assertEqual(job.get("permissions", caller["permissions"]), read_only)
+
     def test_every_matrix_target_builds_only_server(self):
         mock_cargo = r'''
 cargo() {
