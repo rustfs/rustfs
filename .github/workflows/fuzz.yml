@@ -246,9 +246,8 @@ jobs:
           binary_root="fuzz/prebuilt/${CARGO_BUILD_TARGET}/release"
           mkdir -p "${binary_root}"
           # Keep this list in sync with fuzz/Cargo.toml, scripts/fuzz/run.sh,
-          # scripts/fuzz/select_targets.py, and the nightly matrix below (all 13
-          # buildable bins). The *_storage_api.rs files are `mod` submodules.
-          for target in archive_extract bucket_validation fuzz_bitrot_framing fuzz_filemeta_decode fuzz_iam_policy_eval fuzz_kms_envelope fuzz_s3_select_sql fuzz_s3_sigv4_and_xml local_metadata notify_xml path_containment policy_ingress sigv4_request; do
+          # scripts/fuzz/select_targets.py, and the nightly matrix below.
+          for target in archive_extract bucket_validation fuzz_bitrot_framing fuzz_compression_stream fuzz_erasure_range_decode fuzz_filemeta_decode fuzz_filemeta_version_history fuzz_iam_policy_eval fuzz_kms_envelope fuzz_lifecycle_version_selection fuzz_multipart_checksum fuzz_multipart_read_ranges fuzz_s3_select_sql fuzz_s3_sigv4_and_xml local_metadata notify_xml path_containment policy_ingress sigv4_request; do
             case ",${SELECTED_TARGETS_CSV}," in
               *",${target},"*)
                 install -Dm755 "fuzz/target/${CARGO_BUILD_TARGET}/release/${target}" "${binary_root}/${target}"
@@ -379,7 +378,7 @@ jobs:
           retention-days: 7
 
   # ──────────────────────────────────────────────────────────────
-  # Phase 2 (Nightly): Run all 13 targets in parallel via matrix.
+  # Phase 2 (Nightly): Run all registered targets in parallel via matrix.
   # ──────────────────────────────────────────────────────────────
   nightly-fuzz-corpus:
     name: "Nightly / ${{ matrix.target }}"
@@ -395,7 +394,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [archive_extract, bucket_validation, fuzz_bitrot_framing, fuzz_filemeta_decode, fuzz_iam_policy_eval, fuzz_kms_envelope, fuzz_s3_select_sql, fuzz_s3_sigv4_and_xml, local_metadata, notify_xml, path_containment, policy_ingress, sigv4_request]
+        target:
+          - archive_extract
+          - bucket_validation
+          - fuzz_bitrot_framing
+          - fuzz_compression_stream
+          - fuzz_erasure_range_decode
+          - fuzz_filemeta_decode
+          - fuzz_filemeta_version_history
+          - fuzz_iam_policy_eval
+          - fuzz_kms_envelope
+          - fuzz_lifecycle_version_selection
+          - fuzz_multipart_checksum
+          - fuzz_multipart_read_ranges
+          - fuzz_s3_select_sql
+          - fuzz_s3_sigv4_and_xml
+          - local_metadata
+          - notify_xml
+          - path_containment
+          - policy_ingress
+          - sigv4_request
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu

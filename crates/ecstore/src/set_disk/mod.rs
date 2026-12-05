@@ -1229,6 +1229,8 @@ pub(crate) use ops::heal::ReadRepairPauseScope;
 pub(crate) use ops::hermetic_set_disks_isolated;
 #[cfg(test)]
 pub(crate) use ops::multipart::NewMultipartUploadCommitObservation;
+#[cfg(feature = "fuzzing")]
+pub use ops::multipart::multipart_object_checksum_record;
 #[cfg(any(test, feature = "test-util"))]
 pub use ops::multipart::{MultipartCommitBarrier, MultipartCommitPause};
 #[cfg(feature = "test-util")]

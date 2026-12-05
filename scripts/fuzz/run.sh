@@ -79,7 +79,7 @@ mkdir -p "$ARTIFACT_ROOT"
 # All buildable fuzz bins registered in fuzz/Cargo.toml. Keep in sync with the
 # smoke/nightly matrices in .github/workflows/fuzz.yml. The *_storage_api.rs
 # files are `mod` submodules of their parent targets, not standalone bins.
-targets="archive_extract bucket_validation fuzz_bitrot_framing fuzz_filemeta_decode fuzz_iam_policy_eval fuzz_kms_envelope fuzz_s3_select_sql fuzz_s3_sigv4_and_xml local_metadata notify_xml path_containment policy_ingress sigv4_request"
+targets="archive_extract bucket_validation fuzz_bitrot_framing fuzz_compression_stream fuzz_erasure_range_decode fuzz_filemeta_decode fuzz_filemeta_version_history fuzz_iam_policy_eval fuzz_kms_envelope fuzz_lifecycle_version_selection fuzz_multipart_checksum fuzz_multipart_read_ranges fuzz_s3_select_sql fuzz_s3_sigv4_and_xml local_metadata notify_xml path_containment policy_ingress sigv4_request"
 registered_targets="$targets"
 core_targets=$(printf '%s\n' "$registered_targets" | sed 's/ fuzz_s3_select_sql / /')
 if [ -n "$FUZZ_TARGET" ]; then

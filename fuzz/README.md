@@ -59,6 +59,18 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Exercises SigV4 sign/presign and key-domain separation, S3 XML DOCTYPE/XXE/depth bounds, and lifecycle negative retention.
 - `fuzz_s3_select_sql`
   - Exercises `DefaultParser` versus `ExtParser`, the 256 KiB / 1024-column DoS guards, CSV normalization, and DataFusion execution.
+- `fuzz_compression_stream`
+  - Exercises concatenated compressed multipart streams, short reads, backpressure, and a persistent read error after the last frame is truncated.
+- `fuzz_erasure_range_decode`
+  - Exercises erasure-coded range reads, fail-closed quorum loss, and the verified prefix emitted before a late bitrot error.
+- `fuzz_filemeta_version_history`
+  - Exercises `xl.meta` version identity, order, delete markers, and reclaim of a shared data directory after the last owner is deleted.
+- `fuzz_lifecycle_version_selection`
+  - Exercises count-based noncurrent expiration against retention, replication, legal hold, and a changed or removed rule.
+- `fuzz_multipart_checksum`
+  - Exercises the multipart completion checksum record for FULL_OBJECT and COMPOSITE digests and per-part checksums.
+- `fuzz_multipart_read_ranges`
+  - Exercises closed, open-ended, suffix, and numbered-part ranges, including clamping past the object end.
 
 ## Usage
 
@@ -113,7 +125,7 @@ The GitHub Actions workflow (`.github/workflows/fuzz.yml`) exposes `workflow_cal
 1. **`select-targets`** uses `scripts/fuzz/select_targets.py` to select checks from changed paths. Documentation-only and unrelated PRs record `N/A`. Unknown diffs and merge groups select every target. A PR that changes the selector or target manifest runs the full matrix and rejection checks without executing the changed selector.
 2. **`fuzz-build`** — compiles the selected fuzz targets once under a cache key isolated by toolchain, target, lockfile, and harness digest, then uploads prebuilt binaries.
 3. **`pr-fuzz-smoke`** — matrix job running each selected target in parallel (60s execution budget per target) plus **`rejection-mutants`** verifying the fixed rejection-branch mutations.
-4. **`nightly-fuzz-corpus`** — matrix job running all 13 targets in parallel (300s each) on the daily schedule with failure alerting.
+4. **`nightly-fuzz-corpus`** — matrix job running all 19 targets in parallel (300s each) on the daily schedule with failure alerting.
 5. **`security-input-gate-verdict`** — fail-closed summary gate over all selected `workflow_call` sub-jobs.
 
 Note: PR smoke and fixed rejection-branch mutations do not substitute for full-application sanitizers, long-running stress tests, or RSS/fd exhaustion gates.
@@ -127,3 +139,16 @@ Initial seed directories live under `fuzz/corpus/`.
 - Use `cargo fuzz cmin` / `cargo fuzz tmin` to shrink corpora and crashes before committing them.
 
 The helper scripts also invoke `cargo +nightly fuzz ...` explicitly so local execution does not depend on the default toolchain.
+
+## Storage reliability targets
+
+The `corpus_smoke` integration test replays each of these targets' checked-in seeds through the same function as libFuzzer.
+
+| Target | Observable result |
+| --- | --- |
+| `fuzz_erasure_range_decode` | Reads return the requested bytes under the configured reconstruction policy. A late bitrot failure after parity loss can emit only the verified prefix. |
+| `fuzz_multipart_read_ranges` | Closed, open-ended and suffix ranges select the expected bytes and map their endpoints to the correct parts. |
+| `fuzz_multipart_checksum` | The record written by multipart completion returns the expected FULL_OBJECT or COMPOSITE digest and the checksum of each numbered part. |
+| `fuzz_compression_stream` | Short reads and backpressure preserve all bytes across compressed multipart streams. Truncating the last frame yields a persistent read error. |
+| `fuzz_filemeta_version_history` | Writes, markers and exact-version deletes preserve version identity and ordering after reload. A shared data directory can be reclaimed only after the last owner is deleted. |
+| `fuzz_lifecycle_version_selection` | Noncurrent expiry respects retention, filters, replication, and legal hold. Changing or removing the rule invalidates its previously issued expiry decision. |
