@@ -803,8 +803,8 @@ def check_workflow(root: Path) -> list[str]:
         if any(key in triggers["pull_request"] for key in ("paths", "paths-ignore")):
             errors.append("all pull requests must enter the single CI workflow")
         pr_types = triggers["pull_request"].get("types")
-        if isinstance(pr_types, list) and "ready_for_review" not in pr_types:
-            errors.append("pull_request trigger types must include ready_for_review so draft PRs run full CI when promoted")
+        if not isinstance(pr_types, list) or "ready_for_review" not in pr_types:
+            errors.append("pull_request trigger types must be a list that includes ready_for_review so draft PRs run full CI when promoted")
     if (root / ".github/workflows/ci-docs-only.yml").exists():
         errors.append("the duplicate required-status companion must be removed")
     # Truth tables protect behavior while allowing equivalent expression and YAML formatting.

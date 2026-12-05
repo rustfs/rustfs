@@ -487,6 +487,21 @@ class SelectTargetsTests(unittest.TestCase):
             ["bucket_validation", "fuzz_iam_policy_eval", "policy_ingress"],
         )
 
+    def test_draft_pull_request_short_circuits_selected_targets(self) -> None:
+        registered = list(ALL_TARGETS)
+        selection = select_from_changed_files(
+            event_name="pull_request",
+            mode="smoke",
+            max_total_time=60,
+            registered=registered,
+            changed_files=["rustfs/src/vector/access_core.rs"],
+            ci_mode="draft",
+        )
+        self.assertFalse(selection["applicable"])
+        self.assertEqual(selection["reason"], "na_draft_pull_request")
+        self.assertEqual(selection["targets"], [])
+        self.assertFalse(selection["run_mutants"])
+
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
