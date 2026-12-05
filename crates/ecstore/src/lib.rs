@@ -96,7 +96,9 @@ pub fn mark_get_metadata_read_version_coalescing_service_ready() {
 #[cfg(feature = "fuzzing")]
 pub mod fuzz_exports {
     pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
-    pub use rustfs_gateway_types::{cors_tagging, persistence};
+    pub use rustfs_gateway_core::{CodecError, DocumentReading, MetaView, OperationCodec, RequestBody, TargetKind};
+    pub use rustfs_gateway_http::{Limits, WireRequest};
+    pub use rustfs_gateway_types::{cors_tagging, dto, persistence};
 }
 
 #[cfg(test)]

@@ -12007,6 +12007,8 @@ dependencies = [
  "rustfs-dst-runtime",
  "rustfs-erasure-codec",
  "rustfs-filemeta",
+ "rustfs-gateway-core",
+ "rustfs-gateway-http",
  "rustfs-gateway-types",
  "rustfs-heal-contracts",
  "rustfs-io-metrics",

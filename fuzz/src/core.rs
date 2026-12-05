@@ -16,14 +16,17 @@ use super::{clamp_utf8, shared_runtime};
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 use arbitrary::{Arbitrary, Unstructured};
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use quick_xml::events::Event as XmlEvent;
 use rustfs_ecstore::fuzz_exports::{
-    BitrotReader, BitrotWriter, bitrot_verify,
+    BitrotReader, BitrotWriter, CodecError, DocumentReading, Limits, MetaView, OperationCodec, RequestBody, TargetKind,
+    WireRequest, bitrot_verify,
     cors_tagging::{parse_cors, parse_tagging},
+    dto,
     persistence::{
         PersistedLifecycleExpiration, PersistedObjectLockConfiguration, parse_bucket_encryption, parse_lifecycle_legacy_dates,
         parse_object_lock, parse_public_access_block, parse_replication, parse_versioning, serialize_lifecycle_legacy_dates,
@@ -49,7 +52,6 @@ use rustfs_signer::{
 };
 use rustfs_sse::normalize_encryption_metadata_case;
 use rustfs_utils::HashAlgorithm;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{Duration as TimeDuration, macros::datetime};
 use tokio::io::AsyncReadExt;
@@ -888,43 +890,70 @@ pub fn fuzz_kms_envelope(data: &[u8]) {
 
 // ============================================================================
 // Target 5: `fuzz_s3_sigv4_and_xml`
-//   - XML security gate (DOCTYPE / XXE entity rejection, max depth, event budget)
-//   - Production `rustfs_gateway_types` XML codecs + `DeleteObjects` &
-//     `CompleteMultipartUpload` control-plane XML decoders + `Lifecycle::validate`
+//   - Production `rustfs_gateway_types` XML codecs + production `rustfs_gateway_core`
+//     `OperationCodec` decoders for `DeleteObjects` & `CompleteMultipartUpload`
+//     (called directly on raw untrusted bytes without any pre-filter gate)
+//   - Independent XML envelope scanner (`validate_xml_envelope_bounds`) + `Lifecycle::validate`
 //   - SigV4 header & presigned URL signing + cryptographic tamper sensitivity
 // ============================================================================
 
 const MAX_XML_DEPTH: usize = 16;
 const MAX_XML_EVENTS: usize = 4096;
 
-#[derive(Debug, Deserialize)]
-struct DeleteObjectsXml {
-    #[serde(rename = "Quiet", default)]
-    quiet: bool,
-    #[serde(rename = "Object", default)]
-    objects: Vec<DeleteObjectIdentifierXml>,
+fn delete_objects_wire_request() -> &'static WireRequest<()> {
+    static WIRE: OnceLock<WireRequest<()>> = OnceLock::new();
+    WIRE.get_or_init(|| {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/fuzz-bucket?delete")
+            .header(http::header::HOST, "localhost")
+            .body(())
+            .expect("static DeleteObjects HTTP request");
+        WireRequest::accept(req, &Limits::default()).expect("static DeleteObjects wire request")
+    })
 }
 
-#[derive(Debug, Deserialize)]
-struct DeleteObjectIdentifierXml {
-    #[serde(rename = "Key")]
-    key: String,
-    #[serde(rename = "VersionId", default)]
-    version_id: Option<String>,
+fn complete_multipart_wire_request() -> &'static WireRequest<()> {
+    static WIRE: OnceLock<WireRequest<()>> = OnceLock::new();
+    WIRE.get_or_init(|| {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/fuzz-bucket/fuzz-object?uploadId=fuzz-upload-id")
+            .header(http::header::HOST, "localhost")
+            .body(())
+            .expect("static CompleteMultipartUpload HTTP request");
+        WireRequest::accept(req, &Limits::default()).expect("static CompleteMultipartUpload wire request")
+    })
 }
 
-#[derive(Debug, Deserialize)]
-struct CompleteMultipartUploadXml {
-    #[serde(rename = "Part", default)]
-    parts: Vec<CompletedPartXml>,
+/// Decodes raw XML request bytes through the production `rustfs_gateway_core` `DeleteObjects`
+/// `OperationCodec` under the selected [`DocumentReading`] mode.
+///
+/// # Errors
+///
+/// Returns [`CodecError`] when the gateway XML reader or `DeleteObjects` codec rejects the body.
+pub fn decode_delete_objects_xml(data: &[u8], reading: DocumentReading) -> Result<dto::DeleteObjectsInput, CodecError> {
+    let view = MetaView::of(delete_objects_wire_request(), TargetKind::Bucket)
+        .expect("static DeleteObjects MetaView")
+        .with_integrity_optional()
+        .with_document_reading(reading);
+    dto::DeleteObjects::decode(&view, RequestBody::Buffered(Bytes::copy_from_slice(data)))
 }
 
-#[derive(Debug, Deserialize)]
-struct CompletedPartXml {
-    #[serde(rename = "PartNumber")]
-    part_number: u32,
-    #[serde(rename = "ETag")]
-    etag: String,
+/// Decodes raw XML request bytes through the production `rustfs_gateway_core`
+/// `CompleteMultipartUpload` `OperationCodec` under the selected [`DocumentReading`] mode.
+///
+/// # Errors
+///
+/// Returns [`CodecError`] when the gateway XML reader or `CompleteMultipartUpload` codec rejects the body.
+pub fn decode_complete_multipart_upload_xml(
+    data: &[u8],
+    reading: DocumentReading,
+) -> Result<dto::CompleteMultipartUploadInput, CodecError> {
+    let view = MetaView::of(complete_multipart_wire_request(), TargetKind::Object)
+        .expect("static CompleteMultipartUpload MetaView")
+        .with_document_reading(reading);
+    dto::CompleteMultipartUpload::decode(&view, RequestBody::Buffered(Bytes::copy_from_slice(data)))
 }
 
 /// Fail-closed XML security scanner enforcing entity/DOCTYPE rejection (XXE /
@@ -996,35 +1025,25 @@ pub fn fuzz_s3_sigv4_and_xml(data: &[u8]) {
     }
 
     shared_runtime().block_on(async {
-        // 1. Untrusted XML security gate + production S3 control-plane XML decoders
-        if validate_xml_envelope_bounds(data).is_ok() {
-            let _ = parse_lifecycle_legacy_dates(data);
-            let _ = parse_cors(data);
-            let _ = parse_tagging(data);
-            let _ = parse_versioning(data);
-            let _ = parse_bucket_encryption(data);
-            let _ = parse_public_access_block(data);
-            let _ = parse_object_lock(data);
-            let _ = parse_replication(data);
+        // 1. Feed raw untrusted bytes directly to every production S3 XML decoder.
+        // `validate_xml_envelope_bounds` runs independently without gating the decoders so
+        // malformed, deeply nested, DOCTYPE/entity-injected, and invalid-UTF-8 inputs always reach them.
+        let _ = validate_xml_envelope_bounds(data);
+        let _ = parse_lifecycle_legacy_dates(data);
+        let _ = parse_cors(data);
+        let _ = parse_tagging(data);
+        let _ = parse_versioning(data);
+        let _ = parse_bucket_encryption(data);
+        let _ = parse_public_access_block(data);
+        let _ = parse_object_lock(data);
+        let _ = parse_replication(data);
 
-            if let Ok(xml_str) = std::str::from_utf8(data) {
-                if let Ok(del) = quick_xml::de::from_str::<DeleteObjectsXml>(xml_str) {
-                    let valid_batch = !del.objects.is_empty()
-                        && del.objects.len() <= 1000
-                        && del.objects.iter().all(|o| {
-                            !o.key.is_empty()
-                                && o.key.len() <= 1024
-                                && o.version_id.as_deref().is_none_or(|v| v.len() <= 256)
-                        });
-                    let _ = (del.quiet, valid_batch);
-                }
-                if let Ok(cmu) = quick_xml::de::from_str::<CompleteMultipartUploadXml>(xml_str) {
-                    let strictly_ascending = !cmu.parts.is_empty()
-                        && cmu.parts.len() <= 10_000
-                        && cmu.parts.iter().all(|p| (1..=10_000).contains(&p.part_number) && !p.etag.is_empty())
-                        && cmu.parts.windows(2).all(|w| w[0].part_number < w[1].part_number);
-                    let _ = strictly_ascending;
-                }
+        for reading in [DocumentReading::RustFs, DocumentReading::Tree] {
+            if let Ok(decoded) = decode_delete_objects_xml(data, reading) {
+                let _ = (decoded.delete.quiet, decoded.delete.objects.len());
+            }
+            if let Ok(decoded) = decode_complete_multipart_upload_xml(data, reading) {
+                let _ = decoded.multipart_upload.parts.len();
             }
         }
 
@@ -1066,26 +1085,36 @@ pub fn fuzz_s3_sigv4_and_xml(data: &[u8]) {
             assert_eq!(reparsed.rules.len(), 1);
         }
 
-        // Structured CompleteMultipartUpload XML ordering oracle
+        // Structured CompleteMultipartUpload XML ordering oracle via production gateway codec
         if !spec.parts.is_empty() {
             let mut xml = String::from("<CompleteMultipartUpload>");
-            let mut prev = 0u16;
+            let mut prev = 0i32;
             let mut expected_sorted = true;
+            let mut expected_count = 0usize;
             for (idx, &(pnum_raw, etag_num)) in spec.parts.iter().take(8).enumerate() {
-                let pnum = (pnum_raw % 20).max(1);
+                let pnum = i32::from((pnum_raw % 20).max(1));
                 if idx > 0 && pnum <= prev {
                     expected_sorted = false;
                 }
                 prev = pnum;
+                expected_count += 1;
                 xml.push_str(&format!(
                     "<Part><PartNumber>{pnum}</PartNumber><ETag>\"etag-{etag_num:08x}\"</ETag></Part>"
                 ));
             }
             xml.push_str("</CompleteMultipartUpload>");
             assert!(validate_xml_envelope_bounds(xml.as_bytes()).is_ok());
-            let decoded: CompleteMultipartUploadXml = quick_xml::de::from_str(&xml).expect("valid CMU XML");
-            let actual_sorted = decoded.parts.windows(2).all(|w| w[0].part_number < w[1].part_number);
-            assert_eq!(actual_sorted, expected_sorted);
+            for reading in [DocumentReading::RustFs, DocumentReading::Tree] {
+                let decoded = decode_complete_multipart_upload_xml(xml.as_bytes(), reading)
+                    .expect("valid CompleteMultipartUpload XML must decode");
+                assert_eq!(decoded.multipart_upload.parts.len(), expected_count);
+                let actual_sorted = decoded
+                    .multipart_upload
+                    .parts
+                    .windows(2)
+                    .all(|w| w[0].part_number < w[1].part_number);
+                assert_eq!(actual_sorted, expected_sorted);
+            }
         }
 
         // SigV4 signing & cryptographic domain-separation checks
@@ -1095,6 +1124,20 @@ pub fn fuzz_s3_sigv4_and_xml(data: &[u8]) {
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             .take(24)
             .collect();
+
+        // Structured DeleteObjects XML oracle via production gateway codec
+        {
+            let quiet = spec.region_idx.is_multiple_of(2);
+            let key = format!("obj-{clean_seg}");
+            let xml = format!("<Delete><Quiet>{quiet}</Quiet><Object><Key>{key}</Key></Object></Delete>");
+            assert!(validate_xml_envelope_bounds(xml.as_bytes()).is_ok());
+            for reading in [DocumentReading::RustFs, DocumentReading::Tree] {
+                let decoded = decode_delete_objects_xml(xml.as_bytes(), reading).expect("valid DeleteObjects XML must decode");
+                assert_eq!(decoded.delete.quiet, Some(quiet));
+                assert_eq!(decoded.delete.objects.len(), 1);
+                assert_eq!(decoded.delete.objects[0].key.as_str(), key);
+            }
+        }
         let clean_qk: String = spec
             .query_k
             .chars()
