@@ -5439,10 +5439,8 @@ impl SetDisks {
             // Lock order: lifecycle, metadata transaction, then object namespace.
             // No body reads occur below this point. The snapshot must describe the
             // configuration at commit, not the pre-body advisory object lookup.
-            let mut deferred_commit_opts;
-            let pre_lock_commit_opts;
-            let mut opts = if opts.defer_put_object_lock_snapshot {
-                deferred_commit_opts = opts.clone();
+            let mut commit_opts = if opts.defer_put_object_lock_snapshot {
+                let mut deferred_commit_opts = opts.clone();
                 let expected = source_bucket_incarnation_id
                     .ok_or_else(|| Error::other("destructive PUT is missing its bucket incarnation"))?;
                 let initialized_store;
@@ -5463,25 +5461,27 @@ impl SetDisks {
                 snapshot.add_lock_fences(&mut deferred_commit_opts);
                 deferred_commit_opts.object_lock_config_snapshot = Some(snapshot);
                 deferred_commit_opts.defer_put_object_lock_snapshot = false;
-                &deferred_commit_opts
+                Cow::Owned(deferred_commit_opts)
             } else if capacity_store.is_some()
                 && write_context.acquires_namespace()
                 && metadata_sys::needs_commit_metadata_snapshot(&self.ctx, bucket, opts)
             {
                 // Multi-pool commit guards acquire the object write lock right below,
                 // so pre-capture the metadata snapshot before taking it.
-                deferred_commit_opts = metadata_sys::capture_commit_metadata_snapshot_for_options_in(
-                    &self.ctx,
-                    bucket,
-                    source_bucket_incarnation_id,
-                    opts,
+                Cow::Owned(
+                    metadata_sys::capture_commit_metadata_snapshot_for_options_in(
+                        &self.ctx,
+                        bucket,
+                        source_bucket_incarnation_id,
+                        opts,
+                    )
+                    .await?,
                 )
-                .await?;
-                &deferred_commit_opts
             } else {
-                opts
+                Cow::Borrowed(opts)
             };
 
+            let opts = commit_opts.as_ref();
             let multipool_locks = multipool_store.filter(|_| !self.ctx.lock_manager().is_disabled());
             #[cfg(test)]
             if let Some(store) = capacity_store {
@@ -5520,14 +5520,15 @@ impl SetDisks {
                     if let Some(guard) = bucket_lifecycle_guard.as_ref() {
                         guard.attach_to_object_options(&mut pre_snapshot_opts);
                     }
-                    pre_lock_commit_opts = metadata_sys::capture_commit_metadata_snapshot_for_options_in(
-                        &self.ctx,
-                        bucket,
-                        source_bucket_incarnation_id,
-                        &pre_snapshot_opts,
-                    )
-                    .await?;
-                    opts = &pre_lock_commit_opts;
+                    commit_opts = Cow::Owned(
+                        metadata_sys::capture_commit_metadata_snapshot_for_options_in(
+                            &self.ctx,
+                            bucket,
+                            source_bucket_incarnation_id,
+                            &pre_snapshot_opts,
+                        )
+                        .await?,
+                    );
                 }
                 if let Some(store) = multipool_locks {
                     #[cfg(any(test, feature = "test-util"))]
@@ -5572,6 +5573,7 @@ impl SetDisks {
             let namespace_lock_acquired_to_commit_ready_started = rustfs_io_metrics::put_stage_timer();
             let commit_ready_precondition_and_timestamp_started = rustfs_io_metrics::put_stage_timer();
 
+            let opts = commit_opts.as_ref();
             let put_predecessors = if let Some(store) = multipool_store {
                 Some(Box::pin(store.multipool_put_predecessors(bucket, object, opts)).await?)
             } else {
@@ -6164,7 +6166,6 @@ impl SetDisks {
             let commit_decommission_object_lock_guard = std::mem::take(&mut decommission_object_lock_guard);
             let commit_publication_guard = publication_commit_guard.take();
             let commit_bucket_lifecycle_guard = bucket_lifecycle_guard.take();
-            let commit_object_lock_config_snapshot = opts.object_lock_config_snapshot.clone();
             let commit_decommission_capacity_guard = decommission_capacity_guard.take();
             let commit_scanner_publication_scope = opts.scanner_publication_commit_scope.clone();
             // A scanner publication scope owns the movement permit until the
@@ -6207,6 +6208,12 @@ impl SetDisks {
             let commit_put_tier_free_version_id = put_tier_free_version_id;
             let commit_tier_free_version_receipt_sink = opts.tier_free_version_receipt_sink.clone();
             let commit_skip_free_version = opts.skip_free_version;
+            // Move the snapshot acquired by this PUT into the commit owner. The
+            // caller retains ownership of any snapshot it supplied in its options.
+            let commit_object_lock_config_snapshot = match commit_opts {
+                Cow::Owned(opts) => opts.object_lock_config_snapshot,
+                Cow::Borrowed(opts) => opts.object_lock_config_snapshot.clone(),
+            };
             let request_cancellation = operation_cancellation.clone();
             let commit_cleanup_reservation = cleanup_reservation.clone();
             tmp_cleanup_owned = true;

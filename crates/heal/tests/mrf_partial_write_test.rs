@@ -597,6 +597,23 @@ async fn degraded_put_releases_same_key_while_repair_admission_is_stalled() {
                 .await
                 .expect("overwrite completes");
 
+            // Reaching the validation callback proves both PUTs released their
+            // locally acquired transaction guards while the first receipt is pending.
+            let bucket_config_probe =
+                env.ecstore
+                    .update_bucket_metadata_config_validated(bucket, "tagging.xml", Vec::new(), || {
+                        Err(EcstoreStorageError::PreconditionFailed)
+                    });
+            let probe_error = timeout(Duration::from_secs(3), bucket_config_probe)
+                .await
+                .expect("bucket metadata writer progresses while the receipt is outstanding")
+                .expect_err("validation stops the probe before publishing bucket metadata");
+            assert!(matches!(probe_error, EcstoreStorageError::PreconditionFailed), "{probe_error:?}");
+            assert!(
+                !first_admission.response.is_closed(),
+                "metadata writer reached its guard before the durable deadline"
+            );
+
             // Keep the first receipt open through its real durable timeout,
             // then keep the fallback receipt open through its own deadline.
             let (request, response_tx) = tokio::select! {
