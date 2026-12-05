@@ -27,9 +27,10 @@
 
 use super::global::{AppContext, get_global_app_context};
 use crate::app::storage_api::context::{BootstrapLocalTarget, ECStore, InstanceContext};
+use crate::storage_api::cluster::EndpointServerPools;
 use arc_swap::ArcSwapOption;
-use std::{collections::HashSet, sync::Arc};
-use url::Host;
+use std::sync::Arc;
+use tokio::sync::watch;
 
 /// Lock-free, hot-reloadable cache for a server's heal-control topology fingerprint.
 #[derive(Default)]
@@ -189,23 +190,21 @@ impl ServerContextSlot {
         self.instance_ctx.clone().map(BootstrapLocalTarget::new)
     }
 
-    /// Read peer hostnames and IP literals from this listener's own topology, including before
-    /// the application context is installed.
-    pub(crate) fn transport_peer_hosts(&self) -> HashSet<Host<String>> {
+    /// Pin the listener's endpoint topology, including before application startup completes.
+    pub(crate) fn transport_endpoint_snapshot(&self) -> Option<Arc<EndpointServerPools>> {
         self.installed_object_store()
-            .and_then(|store| store.instance_endpoints())
-            .or_else(|| self.instance_ctx.as_ref()?.endpoints())
-            .map(|pools| {
-                let hosts: HashSet<_> = pools
+            .and_then(|store| store.instance_endpoint_snapshot())
+            .or_else(|| self.instance_ctx.as_ref()?.endpoint_snapshot())
+    }
+
+    pub(crate) fn subscribe_transport_topology(&self) -> Option<watch::Receiver<u64>> {
+        self.installed_object_store()
+            .map(|store| store.subscribe_topology_generation())
+            .or_else(|| {
+                self.instance_ctx
                     .as_ref()
-                    .iter()
-                    .flat_map(|pool| pool.endpoints.as_ref())
-                    .filter(|endpoint| endpoint.url.scheme() != "file")
-                    .filter_map(|endpoint| endpoint.url.host())
-                    .collect();
-                hosts.into_iter().map(|host| host.to_owned()).collect()
+                    .map(|instance| instance.subscribe_topology_generation())
             })
-            .unwrap_or_default()
     }
 
     /// This server's installed application context, if startup has completed.
@@ -257,48 +256,34 @@ mod tests {
     }
 
     #[test]
-    fn transport_peer_hosts_follow_the_instance_topology_without_ports() {
-        use super::{Host, InstanceContext};
-        use crate::storage_api::cluster::{Endpoint, EndpointServerPools, Endpoints, PoolEndpoints};
+    fn transport_endpoint_snapshot_follows_the_bound_instance() {
+        use super::{EndpointServerPools, InstanceContext};
+        use crate::storage_api::cluster::{Endpoint, Endpoints, PoolEndpoints};
 
         let instance = Arc::new(InstanceContext::new());
-        let endpoints = [
-            "http://192.0.2.10:80/drive",
-            "https://[2001:db8::10]:443/drive",
-            "https://peer.test:443/drive",
-            "http://peer.test:9000/drive",
-            "/local/drive",
-        ]
-        .into_iter()
-        .map(|url| Endpoint::try_from(url).unwrap())
-        .collect::<Vec<_>>();
         instance.set_endpoints(EndpointServerPools::from(vec![PoolEndpoints {
             legacy: false,
             set_count: 1,
-            drives_per_set: endpoints.len(),
-            endpoints: Endpoints::from(endpoints),
+            drives_per_set: 1,
+            endpoints: Endpoints::from(vec![Endpoint::try_from("http://peer.test:80/drive").unwrap()]),
             cmd_line: String::new(),
             platform: String::new(),
         }]));
 
         let slot = ServerContextSlot::with_instance_context(Arc::clone(&instance));
         assert!(slot.installed_app_context().is_none());
-        assert_eq!(
-            slot.transport_peer_hosts(),
-            [
-                Host::Ipv4([192, 0, 2, 10].into()),
-                Host::Ipv6("2001:db8::10".parse().unwrap()),
-                Host::Domain("peer.test".into()),
-            ]
-            .into()
-        );
-        assert!(ServerContextSlot::new().transport_peer_hosts().is_empty());
+        assert!(slot.subscribe_transport_topology().is_some());
+        let snapshot = slot.transport_endpoint_snapshot().unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &slot.transport_endpoint_snapshot().unwrap()));
 
-        let mut updated = instance.endpoints().unwrap();
+        let mut updated = snapshot.as_ref().clone();
         updated.0[0].endpoints = Endpoints::from(vec![Endpoint::try_from("http://new-peer.test:9000/drive").unwrap()]);
-        updated.0[0].drives_per_set = 1;
         assert!(instance.replace_endpoints(updated).is_some());
-        assert_eq!(slot.transport_peer_hosts(), [Host::Domain("new-peer.test".into())].into());
+        let current = slot.transport_endpoint_snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&snapshot, &current));
+        assert_eq!(snapshot.0[0].endpoints.as_ref()[0].url.host_str(), Some("peer.test"));
+        assert_eq!(current.0[0].endpoints.as_ref()[0].url.host_str(), Some("new-peer.test"));
+        assert!(ServerContextSlot::new().transport_endpoint_snapshot().is_none());
     }
 
     #[test]

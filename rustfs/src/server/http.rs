@@ -2664,7 +2664,11 @@ async fn start_http_server_inner(
                 tokio::select! {
                     biased;
                     () = stop.cancelled() => {}
-                    () = peer_ips.run(initial_refresh, || peer_ctx.transport_peer_hosts()) => {}
+                    () = peer_ips.run(
+                        initial_refresh,
+                        || peer_ctx.transport_endpoint_snapshot(),
+                        peer_ctx.subscribe_transport_topology(),
+                    ) => {}
                 }
             });
             // The first bounded DNS refresh must publish before the first connection
