@@ -22,6 +22,7 @@ use crate::core::pools::{
     acquire_pool_activation_fleet_proof, acquire_pool_rebalance_activation_locks, acquire_pool_rebalance_worker_locks,
     pool_meta_has_active_decommission,
 };
+use crate::disk::{DiskAPI, error::DiskError};
 use crate::error::{Error, Result};
 use crate::object_api::ObjectOptions;
 use crate::set_disk::get_lock_acquire_timeout;
@@ -34,8 +35,11 @@ use crate::store::ECStore;
 use rustfs_filemeta::FileInfo;
 use std::sync::Arc;
 use time::OffsetDateTime;
+use tokio::time::Duration;
 use tracing::{debug, info};
 use uuid::Uuid;
+
+const REBALANCE_USAGE_WALK_STALL: Duration = Duration::from_secs(5);
 
 pub(crate) const REBALANCE_REFRESH_START_GATE: &str = "start gate (rebalance metadata refresh)";
 pub(crate) const REBALANCE_REFRESH_ACTIVATION_GATE: &str = "rebalance activation gate (rebalance metadata refresh)";
@@ -987,7 +991,10 @@ impl ECStore {
     #[tracing::instrument(skip(self))]
     pub async fn rebalance_pool_disk_stats(&self, buckets: &[String]) -> Vec<DiskStat> {
         let storage = StorageAdminApi::storage_info(self).await;
-        self.rebalance_pool_disk_stats_from_storage(buckets, &storage, false).await
+        // Status sampling is best-effort. Only activation verifies cached zeros.
+        self.rebalance_pool_disk_stats_from_storage(buckets, &storage, false)
+            .await
+            .unwrap_or_default()
     }
 
     async fn rebalance_pool_disk_stats_from_storage(
@@ -995,7 +1002,7 @@ impl ECStore {
         buckets: &[String],
         storage: &rustfs_madmin::StorageInfo,
         verify_cached_empty: bool,
-    ) -> Vec<DiskStat> {
+    ) -> Result<Vec<DiskStat>> {
         const MAX_SAMPLED_ENTRIES_PER_SET: usize = 50_000;
 
         fn median_u64(values: &mut [u64]) -> Option<u64> {
@@ -1075,6 +1082,7 @@ impl ECStore {
                 let parity = u64::try_from(set.default_parity_count.min(set.set_drive_count.saturating_sub(1))).unwrap_or(0);
                 let data = width.saturating_sub(parity).max(1);
 
+                let mut verify_empty = false;
                 if let Ok(cache) =
                     crate::data_usage::load_data_usage_cache(set.as_ref(), crate::data_usage::DATA_USAGE_CACHE_NAME).await
                 {
@@ -1092,14 +1100,18 @@ impl ECStore {
                             owned_physical_bytes = owned_physical_bytes.saturating_add(ec_bytes);
                             continue;
                         }
+                        verify_empty = true;
                     }
                 }
 
                 let (online_disks, _) = set.get_online_disks_with_healing(false).await;
+                let listing_quorum = set.set_drive_count.div_ceil(2).max(1);
+                if verify_empty && online_disks.len() < listing_quorum {
+                    return Err(Error::ErasureReadQuorum);
+                }
                 if online_disks.is_empty() {
                     continue;
                 }
-                let listing_quorum = set.set_drive_count.div_ceil(2).max(1);
                 let sampled_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let sampled_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let option_disks = online_disks.into_iter().map(Some).collect::<Vec<_>>();
@@ -1157,7 +1169,9 @@ impl ECStore {
                     let partial_count = Arc::clone(&sampled_entries);
                     let partial_cancel = walk_rx.clone();
 
-                    let _ = crate::cache_value::metacache_set::list_path_raw(
+                    let unresolved = verify_empty.then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+                    let unresolved_entry = unresolved.clone();
+                    let listing = crate::cache_value::metacache_set::list_path_raw_with_outcome(
                         walk_rx,
                         crate::cache_value::metacache_set::ListPathRawOptions {
                             disks: option_disks.clone(),
@@ -1165,23 +1179,59 @@ impl ECStore {
                             recursive: true,
                             min_disks: listing_quorum,
                             skip_walkdir_total_timeout: true,
-                            walkdir_stall_timeout: Some(std::time::Duration::from_secs(5)),
+                            walkdir_stall_timeout: Some(REBALANCE_USAGE_WALK_STALL),
                             agreed: Some(Box::new(move |entry: rustfs_filemeta::MetaCacheEntry| {
                                 record_entry(entry, &agreed_bucket, &agreed_bytes, &agreed_count, &agreed_cancel);
                                 Box::pin(async { Ok(()) })
                             })),
                             partial: Some(Box::new(
                                 move |entries: rustfs_filemeta::MetaCacheEntries, _: &[Option<crate::disk::error::DiskError>]| {
-                                    if let Some(entry) = entries.resolve(resolver.clone()) {
+                                    if let Some(entry) = entries.resolve(resolver.clone()).filter(|entry| entry.is_object()) {
                                         record_entry(entry, &partial_bucket, &partial_bytes, &partial_count, &partial_cancel);
+                                    } else if let Some(unresolved) = &unresolved_entry
+                                        && entries
+                                            .as_ref()
+                                            .iter()
+                                            .flatten()
+                                            .any(rustfs_filemeta::MetaCacheEntry::is_object)
+                                    {
+                                        unresolved.store(true, std::sync::atomic::Ordering::Relaxed);
                                     }
                                     Box::pin(async {})
                                 },
                             )),
                             ..Default::default()
                         },
-                    )
-                    .await;
+                    );
+                    let outcome = listing.await;
+                    if let Some(unresolved) = unresolved {
+                        if unresolved.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Err(Error::ErasureReadQuorum);
+                        }
+                        match outcome {
+                            Ok(outcome) if !outcome.limit_reached => {}
+                            Ok(_) => return Err(Error::ErasureReadQuorum),
+                            Err(DiskError::VolumeNotFound | DiskError::FileNotFound) => {
+                                // A missing aggregate result can precede entries on
+                                // other readers. Independently exclude a read quorum
+                                // on the drive slots that could still contain the volume.
+                                let required_absences = set.set_drive_count.saturating_sub(listing_quorum) + 1;
+                                if option_disks.len() < required_absences {
+                                    return Err(Error::ErasureReadQuorum);
+                                }
+                                let volumes =
+                                    futures::future::join_all(option_disks.iter().flatten().map(|disk| disk.stat_volume(bucket)));
+                                let absent = volumes
+                                    .await
+                                    .into_iter()
+                                    .all(|result| matches!(result, Err(DiskError::VolumeNotFound)));
+                                if !absent {
+                                    return Err(Error::ErasureReadQuorum);
+                                }
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
                 }
 
                 owned_physical_bytes =
@@ -1194,11 +1244,11 @@ impl ECStore {
             };
         }
 
-        disk_stats
+        Ok(disk_stats)
     }
 
-    #[tracing::instrument(skip(self))]
-    pub async fn init_rebalance_meta(&self, bucktes: Vec<String>) -> Result<String> {
+    #[tracing::instrument(skip(self, disk_stats))]
+    async fn init_rebalance_meta(&self, bucktes: Vec<String>, disk_stats: Vec<DiskStat>) -> Result<String> {
         info!(
             event = EVENT_REBALANCE_STATE,
             component = LOG_COMPONENT_ECSTORE,
@@ -1207,14 +1257,8 @@ impl ECStore {
             bucket_count = bucktes.len(),
             "Initializing rebalance metadata"
         );
-        let storage = StorageAdminApi::storage_info(self).await;
-        #[cfg_attr(not(test), allow(unused_mut))]
-        let mut disk_stats = self.rebalance_pool_disk_stats_from_storage(&bucktes, &storage, true).await;
-
         #[cfg(test)]
-        if let Some(overridden) = take_rebalance_disk_stats_override_for_test(self.id) {
-            disk_stats = overridden;
-        }
+        let disk_stats = take_rebalance_disk_stats_override_for_test(self.id).unwrap_or(disk_stats);
 
         validate_rebalance_disk_stats_coverage(&disk_stats)?;
 
@@ -1284,22 +1328,52 @@ impl ECStore {
 
     #[tracing::instrument(skip(self, bucktes))]
     pub async fn init_rebalance_start(self: &Arc<Self>, bucktes: Vec<String>) -> Result<String> {
+        self.ensure_rebalance_initialization_allowed().await?;
+        let movement_gate = self.ctx.data_movement_operation_gate();
+        let expected_epoch = {
+            let _guard = movement_gate.read().await;
+            self.ensure_not_retired()?;
+            if self.ctx.data_movement_operation_epoch_exhausted() {
+                return Err(Error::PreconditionFailed);
+            }
+            self.ctx.data_movement_operation_epoch()
+        };
+        // Inventory and usage walks can span many buckets. Keep them outside
+        // the activation gates and discard their result after an intervening transition.
+        let storage = StorageAdminApi::storage_info(self.as_ref()).await;
+        let disk_stats = self.rebalance_pool_disk_stats_from_storage(&bucktes, &storage, true).await?;
+        self.init_rebalance_start_with_stats(bucktes, disk_stats, expected_epoch)
+            .await
+    }
+
+    async fn ensure_rebalance_initialization_allowed(&self) -> Result<()> {
+        self.ensure_not_retired()?;
+        let decommission_running = self.is_decommission_running().await;
+        let rebalance_meta = self.rebalance_meta.read().await;
+        validate_init_rebalance_state(decommission_running, rebalance_meta.as_ref())
+    }
+
+    async fn init_rebalance_start_with_stats(
+        self: &Arc<Self>,
+        bucktes: Vec<String>,
+        disk_stats: Vec<DiskStat>,
+        expected_epoch: u64,
+    ) -> Result<String> {
         let movement_start_gate = self.ctx.movement_start_gate();
         let _instance_start_guard = movement_start_gate.lock().await;
         let _start_guard = self.start_gate.lock().await;
-        self.ensure_not_retired()?;
-        {
-            let decommission_running = self.is_decommission_running().await;
-            let rebalance_meta = self.rebalance_meta.read().await;
-            validate_init_rebalance_state(decommission_running, rebalance_meta.as_ref())?;
-        }
+        self.ensure_rebalance_initialization_allowed().await?;
         let _activation_guard = self
             .rebalance_activation_write_guard(None, "initialize replacement rebalance")
             .await?;
         let movement_gate = self.ctx.data_movement_operation_gate();
         let _movement_guard = movement_gate.write().await;
 
-        let id = self.init_rebalance_meta(bucktes).await?;
+        if self.ctx.data_movement_operation_epoch_exhausted() || self.ctx.data_movement_operation_epoch() != expected_epoch {
+            return Err(Error::PreconditionFailed);
+        }
+
+        let id = self.init_rebalance_meta(bucktes, disk_stats).await?;
         self.ctx.advance_data_movement_operation_epoch();
         Ok(id)
     }
@@ -2169,7 +2243,7 @@ mod tests {
         use crate::storage_api_contracts::object::ObjectIO;
         use rustfs_data_usage::{DataUsageCache, DataUsageEntry};
 
-        let (_dirs, store, _) = crate::services::rebalance::test_two_pool_stores(None).await;
+        let (_dirs, store, _) = crate::services::rebalance::test_two_pool_stores_with_three_drive_sets().await;
         let bucket = format!("rebalance-{}", Uuid::new_v4().simple());
         store
             .make_bucket(&bucket, &MakeBucketOptions::default())
@@ -2212,8 +2286,21 @@ mod tests {
             }
         }
 
+        // An appended pool can have no volume for a bucket that already
+        // exists on the original pool.
+        for set in &store.pools[1].disk_set {
+            for disk in set.disk_inventory().await.into_iter().flatten() {
+                disk.delete_volume(&bucket, false)
+                    .await
+                    .expect("make the target volume absent");
+            }
+        }
+
         let storage = StorageAdminApi::local_storage_info_with_metrics(store.as_ref(), false).await;
-        let stats = store.rebalance_pool_disk_stats_from_storage(&buckets, &storage, true).await;
+        let stats = store
+            .rebalance_pool_disk_stats_from_storage(&buckets, &storage, true)
+            .await
+            .expect("established empty volumes and absent volumes both report zero use");
         validate_rebalance_disk_stats_coverage(&stats).expect("both empty pools should report capacity");
         assert!(stats.iter().all(|pool| pool.total_space == pool.available_space));
 
@@ -2227,7 +2314,12 @@ mod tests {
             )
             .await
             .expect("write object to the original pool after the scan");
-        let stats = store.rebalance_pool_disk_stats_from_storage(&buckets, &storage, true).await;
+        let source_set = store.pools[0].get_disks_by_key("written-after-scan");
+        source_set.disks.write().await[0] = None;
+        let stats = store
+            .rebalance_pool_disk_stats_from_storage(&buckets, &storage, true)
+            .await
+            .expect("the source set still has read quorum");
         let [source, target] = stats.as_slice() else {
             panic!("expected exactly two pools");
         };
@@ -2249,6 +2341,66 @@ mod tests {
         select_rebalance_sources(&mut rebalance, &pool_meta, OffsetDateTime::now_utc());
         assert_eq!(rebalance.pool_stats[0].info.status, RebalStatus::Started);
         assert_eq!(rebalance.pool_stats[1].info.status, RebalStatus::None);
+        drop(pool_meta);
+
+        let target_disks = store.pools[1].disk_set[0].disk_inventory().await;
+        target_disks[0]
+            .as_ref()
+            .expect("target disk")
+            .make_volume(&bucket)
+            .await
+            .expect("restore one target volume");
+        assert!(
+            matches!(
+                store.rebalance_pool_disk_stats_from_storage(&buckets, &storage, true).await,
+                Err(Error::ErasureReadQuorum)
+            ),
+            "aggregate missing is inconclusive when another reader's volume exists"
+        );
+
+        let status = store
+            .rebalance_pool_disk_stats_from_storage(&buckets, &storage, false)
+            .await
+            .expect("status keeps the cached estimate without a verification walk");
+        assert_eq!(status[1].available_space, status[1].total_space);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rebalance_rejects_usage_collected_before_a_movement_transition() {
+        let previous_run = RebalanceMeta {
+            id: "completed-before-usage-preparation".to_owned(),
+            stopped_at: Some(OffsetDateTime::UNIX_EPOCH),
+            pool_stats: vec![RebalanceStats::default(); 2],
+            ..Default::default()
+        };
+        let previous_id = previous_run.id.clone();
+        let (_dirs, store, _) = crate::services::rebalance::test_two_pool_stores(Some(previous_run)).await;
+        let expected_epoch = store.ctx.data_movement_operation_epoch();
+        {
+            let gate = store.ctx.data_movement_operation_gate();
+            let _guard = gate.write().await;
+            store.ctx.advance_data_movement_operation_epoch();
+        }
+        let disk_stats = [50, 100]
+            .map(|available_space| DiskStat {
+                total_space: 100,
+                available_space,
+            })
+            .to_vec();
+        assert!(matches!(
+            store
+                .init_rebalance_start_with_stats(Vec::new(), disk_stats, expected_epoch)
+                .await,
+            Err(Error::PreconditionFailed)
+        ));
+        assert_eq!(store.current_rebalance_id().await.as_deref(), Some(previous_id.as_str()));
+        let mut persisted = RebalanceMeta::new();
+        persisted
+            .load(Arc::clone(&store.pools[0]))
+            .await
+            .expect("read the earlier completed run");
+        assert_eq!(persisted.id, previous_id);
     }
 
     #[tokio::test]
