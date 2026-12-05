@@ -57,9 +57,9 @@ fuzz_target!(|input: Input| {
     }
     let expected = input.literal || input.now < input.dns_a.max(input.dns_b);
     let now = instant_at(input.now);
-    assert_eq!(peers.contains(native, now), expected);
-    assert_eq!(peers.contains(mapped, now), expected);
+    assert_eq!(peers.contains(native, || now), expected);
+    assert_eq!(peers.contains(mapped, || now), expected);
     if other.to_canonical() != native {
-        assert!(!peers.contains(other, now));
+        assert!(!peers.contains(other, || now));
     }
 });

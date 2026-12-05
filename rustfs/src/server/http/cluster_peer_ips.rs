@@ -18,7 +18,8 @@ use crate::storage_api::cluster::EndpointServerPools;
 use arc_swap::ArcSwap;
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use snapshot::PeerIpSnapshot;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, binary_heap::PeekMut, hash_map::Entry};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -35,7 +36,6 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 struct DnsPeer {
     addresses: Vec<IpAddr>,
     expires_at: Instant,
-    refresh_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -43,6 +43,7 @@ struct PeerTopology {
     endpoints: Option<Arc<EndpointServerPools>>,
     literals: Vec<IpAddr>,
     dns: HashMap<Arc<str>, DnsPeer>,
+    refreshes: BinaryHeap<Reverse<(Instant, Arc<str>)>>,
 }
 
 impl PeerTopology {
@@ -61,18 +62,20 @@ impl PeerTopology {
             .collect();
 
         self.dns.retain(|name, _| hosts.contains(&Host::Domain(name.as_ref())));
+        self.refreshes.retain(|Reverse((_, host))| self.dns.contains_key(host));
         self.literals.clear();
         for host in hosts {
             match host {
                 Host::Ipv4(ip) => self.literals.push(ip.into()),
                 Host::Ipv6(ip) => self.literals.push(ip.into()),
                 Host::Domain(name) if !self.dns.contains_key(name) => {
+                    let host: Arc<str> = Arc::from(name);
+                    self.refreshes.push(Reverse((now, Arc::clone(&host))));
                     self.dns.insert(
-                        Arc::from(name),
+                        host,
                         DnsPeer {
                             addresses: Vec::new(),
                             expires_at: now,
-                            refresh_at: Some(now),
                         },
                     );
                 }
@@ -81,6 +84,16 @@ impl PeerTopology {
         }
         self.endpoints = endpoints;
         true
+    }
+
+    fn take_due(&mut self, now: Instant) -> Option<Arc<str>> {
+        let next = self.refreshes.peek_mut()?;
+        let Reverse((deadline, _)) = &*next;
+        if now < *deadline {
+            return None;
+        }
+        let Reverse((_, host)) = PeekMut::pop(next);
+        Some(host)
     }
 
     fn finish_lookup(&mut self, host: Arc<str>, addresses: Option<Vec<IpAddr>>, finished_at: Instant) -> bool {
@@ -93,16 +106,17 @@ impl PeerTopology {
             return false;
         }
         let peer = entry.get_mut();
-        if let Some(addresses) = addresses.filter(|addresses| !addresses.is_empty()) {
+        let (interval, changed) = if let Some(addresses) = addresses.filter(|addresses| !addresses.is_empty()) {
             peer.addresses = addresses;
             peer.expires_at = finished_at + DNS_TTL;
-            peer.refresh_at = Some(finished_at + REFRESH_INTERVAL);
-            true
+            (REFRESH_INTERVAL, true)
         } else {
             // A failure leaves the original address expiry in place.
-            peer.refresh_at = Some(finished_at + RETRY_INTERVAL);
-            false
-        }
+            (RETRY_INTERVAL, false)
+        };
+        self.refreshes
+            .push(Reverse((finished_at + interval, Arc::clone(entry.key()))));
+        changed
     }
 
     fn snapshot(&self, now: Instant) -> PeerIpSnapshot {
@@ -129,7 +143,7 @@ pub(super) struct ClusterPeerIps {
 
 impl ClusterPeerIps {
     pub(super) fn contains(&self, ip: IpAddr) -> bool {
-        self.snapshot.load().contains(ip, Instant::now().into_std())
+        self.snapshot.load().contains(ip, || Instant::now().into_std())
     }
 
     pub(super) async fn run(
@@ -170,17 +184,7 @@ impl ClusterPeerIps {
                 changed_addresses = false;
             }
 
-            let mut next_refresh = now + REFRESH_INTERVAL;
-            for (host, peer) in &mut topology.dns {
-                let Some(refresh_at) = peer.refresh_at else {
-                    continue;
-                };
-                if now < refresh_at {
-                    next_refresh = next_refresh.min(refresh_at);
-                    continue;
-                }
-                peer.refresh_at = None;
-                let host = Arc::clone(host);
+            while let Some(host) = topology.take_due(now) {
                 let lookup = resolve(Arc::clone(&host));
                 pending.push(async move {
                     let addresses = tokio::time::timeout(DNS_TIMEOUT, lookup).await.ok().flatten();
@@ -188,6 +192,10 @@ impl ClusterPeerIps {
                 });
             }
 
+            let mut next_refresh = now + REFRESH_INTERVAL;
+            if let Some(Reverse((deadline, _))) = topology.refreshes.peek() {
+                next_refresh = next_refresh.min(*deadline);
+            }
             if initial_refresh.is_some() {
                 if pending.is_empty() || now >= warmup_deadline {
                     if let Some(initial_refresh) = initial_refresh.take() {
@@ -244,6 +252,44 @@ mod tests {
             cmd_line: String::new(),
             platform: String::new(),
         }]))
+    }
+
+    #[test]
+    fn refresh_queue_keeps_new_and_retained_hosts_at_their_own_deadlines() {
+        let mut topology = PeerTopology::default();
+        let now = Instant::now();
+        topology.update(
+            Some(endpoint_snapshot(&["http://keep.test:80/drive", "http://retire.test:80/drive"])),
+            now,
+        );
+        let first = topology.take_due(now).expect("first due hostname");
+        let second = topology.take_due(now).expect("second due hostname");
+        assert_eq!(first.as_ref(), "keep.test");
+        assert_eq!(second.as_ref(), "retire.test");
+        assert!(topology.take_due(now).is_none());
+        assert!(topology.finish_lookup(first, Some(vec![IpAddr::from([192, 0, 2, 1])]), now));
+        assert!(!topology.finish_lookup(second, None, now));
+
+        topology.update(
+            Some(endpoint_snapshot(&["http://keep.test:80/drive", "http://new.test:80/drive"])),
+            now + Duration::from_secs(1),
+        );
+        assert!(topology.take_due(now).is_none());
+        assert_eq!(
+            topology
+                .take_due(now + Duration::from_secs(1))
+                .expect("new host is due")
+                .as_ref(),
+            "new.test"
+        );
+        assert!(topology.take_due(now + RETRY_INTERVAL).is_none(), "the retired retry was removed");
+        assert_eq!(
+            topology
+                .take_due(now + REFRESH_INTERVAL)
+                .expect("retained host keeps its deadline")
+                .as_ref(),
+            "keep.test"
+        );
     }
 
     #[tokio::test(start_paused = true)]
