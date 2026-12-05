@@ -12671,9 +12671,9 @@ dependencies = [
 
 [[package]]
 name = "rustfs-mimalloc"
-version = "0.7.6"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff6d7f992eb2815f5228759a5d01d68ac45395af787f9e0819c26f66461e76c0"
+checksum = "75d37ee20ffc25ce4f25051be32fd2d736ee6a4625ff69cccbf7b1eb931aaf03"
 dependencies = [
  "rustfs-mimalloc-sys",
  "rustversion",
@@ -12681,9 +12681,9 @@ dependencies = [
 
 [[package]]
 name = "rustfs-mimalloc-sys"
-version = "0.7.6"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a777d2a90e549f4447d45257e6c3d4a01b41e35f398a7390b174401ea5dbf49e"
+checksum = "fad89b8a01289986170f59f006bcf4c40d63cc3ff0dbc322dc0998bc54a4f7d1"
 dependencies = [
  "cc",
 ]
