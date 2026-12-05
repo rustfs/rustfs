@@ -28,6 +28,12 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 
+struct DnsPeer {
+    addresses: Vec<IpAddr>,
+    expires_at: Instant,
+    refresh_at: Instant,
+}
+
 /// Refreshes configured peer membership independently of incoming connections.
 /// The listener primes the first snapshot before accepting. Unresolved and expired
 /// addresses always stay on the external transport policy.
@@ -63,9 +69,11 @@ impl ClusterPeerIps {
     ) where
         Resolve: Future<Output = Option<Vec<IpAddr>>>,
     {
-        let mut previous = HashMap::<String, (Vec<IpAddr>, Instant)>::new();
+        let mut previous = HashMap::<String, DnsPeer>::new();
+        let mut current = HashMap::new();
         let mut initial_refresh = Some(initial_refresh);
         loop {
+            let now = Instant::now();
             let mut snapshot = PeerIpSnapshot::default();
             let lookups = endpoints().into_iter().filter_map(|host| {
                 let host = match host {
@@ -79,38 +87,59 @@ impl ClusterPeerIps {
                     }
                     Host::Domain(host) => host,
                 };
+                let previous = match previous.remove(&host) {
+                    Some(peer) if peer.refresh_at > now => {
+                        current.insert(host, peer);
+                        return None;
+                    }
+                    peer => peer,
+                };
                 let resolve = &resolve;
                 Some(async move {
-                    let ips = tokio::time::timeout(DNS_TIMEOUT, resolve(host.clone())).await.ok().flatten();
-                    (host, ips.filter(|ips| !ips.is_empty()), Instant::now())
+                    let resolved = tokio::time::timeout(DNS_TIMEOUT, resolve(host.clone())).await.ok().flatten();
+                    let finished_at = Instant::now();
+                    let peer = match resolved.filter(|addresses| !addresses.is_empty()) {
+                        Some(addresses) => DnsPeer {
+                            addresses,
+                            expires_at: finished_at + DNS_TTL,
+                            refresh_at: finished_at + REFRESH_INTERVAL,
+                        },
+                        None => {
+                            // A failure may retain the hostname's last answer until its original deadline.
+                            let mut peer = previous.filter(|peer| finished_at < peer.expires_at).unwrap_or(DnsPeer {
+                                addresses: Vec::new(),
+                                expires_at: finished_at,
+                                refresh_at: finished_at,
+                            });
+                            peer.refresh_at = finished_at + RETRY_INTERVAL;
+                            peer
+                        }
+                    };
+                    (host, peer)
                 })
             });
             let results = futures::future::join_all(lookups).await;
+            current.extend(results);
+
             let now = Instant::now();
-            let mut current = HashMap::with_capacity(results.len());
-            let mut retry = false;
-            for (host, ips, observed_at) in results {
-                let record = match ips {
-                    Some(ips) => Some((ips, observed_at + DNS_TTL)),
-                    None => {
-                        retry = true;
-                        // Carry forward only this hostname's still-fresh answer.
-                        previous.remove(&host).filter(|(_, expires)| now < *expires)
+            let mut next_refresh = now + REFRESH_INTERVAL;
+            for peer in current.values() {
+                if now < peer.expires_at {
+                    for ip in &peer.addresses {
+                        snapshot.insert_dns(*ip, peer.expires_at.into_std());
                     }
-                };
-                if let Some((ips, expires)) = record {
-                    for ip in &ips {
-                        snapshot.insert_dns(*ip, expires.into_std());
-                    }
-                    current.insert(host, (ips, expires));
                 }
+                next_refresh = next_refresh.min(peer.refresh_at);
             }
-            previous = current;
+            // Entries left in the old map belong to hosts that left the topology.
+            std::mem::swap(&mut current, &mut previous);
+            current.clear();
+
             self.snapshot.store(snapshot.into());
             if let Some(initial_refresh) = initial_refresh.take() {
                 let _ = initial_refresh.send(());
             }
-            tokio::time::sleep(if retry { RETRY_INTERVAL } else { REFRESH_INTERVAL }).await;
+            tokio::time::sleep_until(next_refresh).await;
         }
     }
 }
@@ -196,6 +225,7 @@ mod tests {
         let (initial_refresh, warmed) = oneshot::channel();
         let (status_tx, mut status_rx) = mpsc::unbounded_channel();
         let state = std::cell::Cell::new(0);
+        let healthy_lookups = std::cell::Cell::new(0);
         let initial = IpAddr::from([192, 0, 2, 7]);
         let other = IpAddr::from([192, 0, 2, 8]);
         let moved = IpAddr::from([192, 0, 2, 9]);
@@ -212,6 +242,9 @@ mod tests {
             |host| {
                 let stage = state.get();
                 if host == "b.test" {
+                    healthy_lookups.set(healthy_lookups.get() + 1);
+                }
+                if host == "a.test" || stage == 3 {
                     status_tx.send(()).unwrap();
                 }
                 std::future::ready(match (host.as_str(), stage) {
@@ -230,7 +263,10 @@ mod tests {
             advance(REFRESH_INTERVAL).await;
             status_rx.recv().await.unwrap();
             assert!(peers.contains(initial));
-            advance(DNS_TTL - REFRESH_INTERVAL).await;
+            advance(RETRY_INTERVAL).await;
+            status_rx.recv().await.unwrap();
+            assert_eq!(healthy_lookups.get(), 2, "a failing hostname must not refresh healthy hosts early");
+            advance(DNS_TTL - REFRESH_INTERVAL - RETRY_INTERVAL).await;
             assert!(!peers.contains(initial), "a failed answer must not extend the original deadline");
             assert!(peers.contains(other));
             assert!(peers.contains(literal));

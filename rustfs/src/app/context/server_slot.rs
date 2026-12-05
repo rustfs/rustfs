@@ -196,13 +196,14 @@ impl ServerContextSlot {
             .and_then(|store| store.instance_endpoints())
             .or_else(|| self.instance_ctx.as_ref()?.endpoints())
             .map(|pools| {
-                pools
+                let hosts: HashSet<_> = pools
                     .as_ref()
                     .iter()
                     .flat_map(|pool| pool.endpoints.as_ref())
                     .filter(|endpoint| endpoint.url.scheme() != "file")
-                    .filter_map(|endpoint| endpoint.url.host().map(|host| host.to_owned()))
-                    .collect()
+                    .filter_map(|endpoint| endpoint.url.host())
+                    .collect();
+                hosts.into_iter().map(|host| host.to_owned()).collect()
             })
             .unwrap_or_default()
     }
