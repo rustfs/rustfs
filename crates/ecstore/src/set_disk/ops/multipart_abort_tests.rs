@@ -1169,8 +1169,19 @@ mod native_abort_closure_tests {
         let offline = set.disks.write().await[3].take().expect("committed disk awaiting cleanup");
         set.abort_multipart_upload(bucket, object, &upload, &opts).await.expect("close the abort on three disks");
         set.disks.write().await[3] = Some(offline);
-        let error = set.clone().complete_multipart_upload(bucket, object, &upload, parts, &opts)
-            .await.expect_err("the committed participant cannot reopen the upload");
+        let error = set
+            .clone()
+            .complete_multipart_upload(bucket, object, &upload, parts.clone(), &opts)
+            .await
+            .expect_err("the committed participant cannot reopen the upload");
+        assert!(crate::error::is_err_invalid_upload_id(&error), "{error:?}");
+
+        set.disks.write().await[0].take().expect("take an acknowledged marker disk offline");
+        let error = set
+            .clone()
+            .complete_multipart_upload(bucket, object, &upload, parts, &opts)
+            .await
+            .expect_err("the surviving marker and committed participant prove the same abort");
         assert!(crate::error::is_err_invalid_upload_id(&error), "{error:?}");
     }
 

@@ -253,7 +253,7 @@ pub(in crate::set_disk) async fn ensure_aborted_replay_source_is_idle(
         if snapshot.phase == MultipartSourcePhase::Active {
             continue;
         }
-        if !all_targets_readable || snapshot.phase != MultipartSourcePhase::Aborting || !slot.has_any_abort_certificate() {
+        if snapshot.phase != MultipartSourcePhase::Aborting || !slot.has_any_abort_certificate() {
             return Err(DiskError::ErasureWriteQuorum);
         }
         // A rejoined prepared participant still needs recovery. A participant
