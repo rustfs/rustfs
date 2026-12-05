@@ -960,6 +960,7 @@ pub(in crate::set_disk) enum MultipartListingCandidateDisposition {
     QuorumRetiredNative,
     AbsentOrPostCompletion,
     CorruptBelowQuorum,
+    InsufficientReadQuorum,
 }
 
 /// True when every healthy head is a native source of one valid `N`-disk geometry and the
@@ -993,14 +994,11 @@ fn listing_heads_quorum_retired(
 
 /// Classify a candidate directory's metadata replies for `ListMultipartUploads`.
 ///
-/// Listing visibility is a non-destructive read decision and uses the set's zero-size upload
-/// metadata read quorum (`ceil(N / 2)` when parity > 0), exactly as before write-quorum Abort:
-/// heads at read quorum are resolved as live candidates, and sub-read-quorum leftovers whose
-/// missing replies reach read quorum are omitted. `QuorumRetiredNative` only narrows that
-/// omission to native heads proven retired by `SourceGeometry::is_quorum_retired`, so their
-/// IDs are never synthesized for exact-key listings. Destructive or authoritative decisions
-/// (stale cleanup, Abort/Complete `NoSuchUpload`, `DeleteBucket`) require the write-quorum
-/// retirement predicate instead.
+/// Read and absence decisions use the zero-size upload metadata quorum (`ceil(N / 2)`
+/// when parity is enabled). A native upload with retirement proof from its own geometry
+/// is omitted without synthesizing an upload ID. When replies prove neither readability
+/// nor omission, the listing fails with a retryable read-quorum error. Stale cleanup,
+/// Abort/Complete `NoSuchUpload` and `DeleteBucket` require write-quorum retirement proof.
 pub(in crate::set_disk) fn classify_multipart_listing_candidate(
     drives_per_set: usize,
     default_parity_count: usize,
@@ -1027,7 +1025,7 @@ pub(in crate::set_disk) fn classify_multipart_listing_candidate(
     if corrupt_metadata > 0 && missing_metadata + corrupt_metadata >= read_quorum {
         return MultipartListingCandidateDisposition::CorruptBelowQuorum;
     }
-    MultipartListingCandidateDisposition::ReadQuorumCandidate
+    MultipartListingCandidateDisposition::InsufficientReadQuorum
 }
 
 /// A certified Abort residual is retired for `DeleteBucket` only under the shared write-quorum
