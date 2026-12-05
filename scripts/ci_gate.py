@@ -34,7 +34,7 @@ NIGHTLY_JOBS = ("connect-feature-boundaries", "fips-provider", "uring-integratio
 # against this revision's expected job contract. The workflow refuses a plan
 # that does not carry the current marker and falls back to the full matrix, so
 # a base planner predating the contract cannot authorize a narrower selection.
-PLAN_CONTRACT = "12"
+PLAN_CONTRACT = "13"
 # These jobs still exercise the server and its black-box harness when only E2E
 # Rust sources change. Production code, manifests and shared test configuration
 # always select the full matrix. No production package depends on e2e_test.
@@ -240,7 +240,8 @@ def expected_results(mode: str, event: str, ref: str, connect: bool = True, acti
     if event not in EVENTS:
         raise ValueError(f"unsupported CI event: {event!r}")
     # `proven`: a push whose tree a successful merge-group run already validated.
-    if mode not in ("docs", "e2e", "full", "proven") or (mode != "full" and event != ("push" if mode == "proven" else "pull_request")):
+    # `draft`: a draft pull request that runs only free ubuntu-latest checks and fails closed on Test and Lint.
+    if mode not in ("docs", "draft", "e2e", "full", "proven") or (mode != "full" and event != ("push" if mode == "proven" else "pull_request")):
         raise ValueError(f"invalid CI selection: {mode!r} for {event!r}")
     expected = {job: "success" for job in ALWAYS_JOBS}
     expected.update({job: "success" if mode == "full" or (mode == "e2e" and job in E2E_JOBS) else "skipped" for job in CODE_JOBS})
@@ -298,7 +299,7 @@ def configurations(jobs: dict[str, str]) -> list[dict]:
              "default_features": True, "features": features} for identity, job, profile, features in values if jobs[job] == "success"]
 
 
-def select_plan(event: str, base: str, head: str, ref: str, root: Path, action: str = "", *, proof: dict | None = None) -> dict:
+def select_plan(event: str, base: str, head: str, ref: str, root: Path, action: str = "", *, proof: dict | None = None, draft: bool = False) -> dict:
     if event not in EVENTS or not SHA.fullmatch(head):
         raise ValueError("unsupported event or missing candidate SHA")
     tree = git(root, "rev-parse", f"{head}^{{tree}}").strip()
@@ -400,6 +401,9 @@ def select_plan(event: str, base: str, head: str, ref: str, root: Path, action: 
     if proven:
         mode, effective_connect, effective_full = "proven", False, False
         reasons.append(f"merge_group run {proof['url']} already validated tree {tree}")
+    if event == "pull_request" and draft and action != "closed":
+        mode, effective_packages, effective_connect, effective_full = "draft", [], False, False
+        reasons.append("draft pull request skips paid self-hosted CI lanes; mark ready for review to run full CI")
     jobs = expected_results(mode, event, ref, effective_connect, action)
     plan = {"schema_version": 1, "event": event, "action": action, "ref": ref, "base": base if SHA.fullmatch(base) else "",
             "head": head, "tree": tree, "policy": {"revision": policy_revision, "rollout": "shadow" if shadow else "enforced"},
@@ -412,7 +416,7 @@ def select_plan(event: str, base: str, head: str, ref: str, root: Path, action: 
     return plan
 
 
-def validate_plan(plan: object, event: str, ref: str, head: str = "", tree: str = "", base: str | None = None, action: str | None = None) -> dict[str, str]:
+def validate_plan(plan: object, event: str, ref: str, head: str = "", tree: str = "", base: str | None = None, action: str | None = None, draft: bool | None = None) -> dict[str, str]:
     if not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] != 1:
         raise ValueError("invalid plan schema")
     if plan.get("event") != event or plan.get("ref") != ref:
@@ -438,8 +442,13 @@ def validate_plan(plan: object, event: str, ref: str, head: str = "", tree: str 
     packages = plan.get("packages")
     if not isinstance(packages, list) or not all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in packages) or len(packages) != len(set(packages)):
         raise ValueError("invalid plan packages")
-    if plan.get("mode") != "docs" and not packages:
+    if plan.get("mode") not in ("docs", "draft") and not packages:
         raise ValueError("code validation plan must not be empty")
+    if plan.get("mode") == "draft":
+        if event != "pull_request" or plan["connect"] or plan["full_validation"] or packages:
+            raise ValueError("draft plan cannot request code validation lanes")
+        if draft is not None and not draft:
+            raise ValueError("draft CI plan requires a draft pull request")
     proof = plan.get("proven_by")
     if (proof is not None or plan.get("mode") == "proven") and not (
             isinstance(proof, dict) and plan.get("mode") == "proven" and proof.get("tree") == plan["tree"]
@@ -460,16 +469,17 @@ def validate_plan(plan: object, event: str, ref: str, head: str = "", tree: str 
     return expected
 
 
-def verify_results(needs: object, event: str, ref: str, head: str = "", tree: str = "", base: str | None = None, action: str | None = None) -> list[str]:
+def verify_results(needs: object, event: str, ref: str, head: str = "", tree: str = "", base: str | None = None, action: str | None = None, draft: bool | None = None) -> list[str]:
     if not isinstance(needs, dict):
         return ["needs must be a job-result object"]
     selection = needs.get("classify-changes", {})
     outputs = selection.get("outputs", {}) if isinstance(selection, dict) else {}
+    plan = None
     try:
         raw = outputs.get("plan") if isinstance(outputs, dict) else None
         if raw:
             plan = json.loads(raw)
-            expected = validate_plan(plan, event, ref, head, tree, base, action)
+            expected = validate_plan(plan, event, ref, head, tree, base, action, draft)
             if outputs.get("mode") != plan["mode"]:
                 raise ValueError("plan mode differs from scheduling output")
             for name in ("connect", "full_validation"):
@@ -493,6 +503,8 @@ def verify_results(needs: object, event: str, ref: str, head: str = "", tree: st
         actual = result.get("result") if isinstance(result, dict) else None
         if actual != required:
             errors.append(f"{job}: expected {required}, got {actual!r}")
+    if not errors and isinstance(plan, dict) and plan.get("mode") == "draft":
+        errors.append("draft PR skipped paid self-hosted CI lanes; mark Ready for review to run full Test and Lint")
     return errors
 
 
@@ -787,13 +799,17 @@ def check_workflow(root: Path) -> list[str]:
             "internode-transport": "--features rustfs/internode-transport"} or len(features) != 4:
         errors.append("protocol matrix must retain every required feature configuration")
     triggers = document.get("on", {})
-    if isinstance(triggers, dict) and isinstance(triggers.get("pull_request"), dict) and any(key in triggers["pull_request"] for key in ("paths", "paths-ignore")):
-        errors.append("all pull requests must enter the single CI workflow")
+    if isinstance(triggers, dict) and isinstance(triggers.get("pull_request"), dict):
+        if any(key in triggers["pull_request"] for key in ("paths", "paths-ignore")):
+            errors.append("all pull requests must enter the single CI workflow")
+        pr_types = triggers["pull_request"].get("types")
+        if not isinstance(pr_types, list) or "ready_for_review" not in pr_types:
+            errors.append("pull_request trigger types must be a list that includes ready_for_review so draft PRs run full CI when promoted")
     if (root / ".github/workflows/ci-docs-only.yml").exists():
         errors.append("the duplicate required-status companion must be removed")
     # Truth tables protect behavior while allowing equivalent expression and YAML formatting.
     for event in EVENTS:
-        for mode in {"pull_request": ("docs", "e2e", "full"), "push": ("full", "proven")}.get(event, ("full",)):
+        for mode in {"pull_request": ("docs", "draft", "e2e", "full"), "push": ("full", "proven")}.get(event, ("full",)):
             for ref in ("refs/heads/main", "refs/heads/release"):
                 for connect in (True, False) if event == "pull_request" and mode == "full" else (mode == "full",):
                     for action in ("opened", "closed") if event == "pull_request" else ("",):
@@ -853,9 +869,17 @@ def main() -> int:
                 proof = json.loads(os.environ.get("CI_MERGE_GROUP_PROOF") or "null")
             except ValueError:
                 proof = None
-            plan = select_plan(os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("CI_BASE_SHA", ""),
+            draft = False
+            event = os.environ.get("GITHUB_EVENT_NAME", "")
+            if event == "pull_request" and os.environ.get("GITHUB_EVENT_PATH"):
+                try:
+                    payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+                    draft = bool(payload.get("pull_request", {}).get("draft", False))
+                except (OSError, ValueError, AttributeError):
+                    draft = False
+            plan = select_plan(event, os.environ.get("CI_BASE_SHA", ""),
                                os.environ.get("GITHUB_SHA", ""), os.environ.get("GITHUB_REF", ""), Path.cwd(),
-                               os.environ.get("CI_EVENT_ACTION", ""), proof=proof)
+                               os.environ.get("CI_EVENT_ACTION", ""), proof=proof, draft=draft)
             with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                 for name, value in (("mode", plan["mode"]), ("plan", json.dumps(plan, separators=(",", ":"))),
                                     ("connect", str(plan["connect"]).lower()), ("packages", json.dumps(plan["packages"], separators=(",", ":"))),
@@ -875,14 +899,16 @@ def main() -> int:
             head = os.environ.get("GITHUB_SHA", "")
             tree = git(Path.cwd(), "rev-parse", f"{head}^{{tree}}").strip() if SHA.fullmatch(head) else ""
             event = os.environ.get("GITHUB_EVENT_NAME", "")
-            base, action = None, None
+            base, action, draft = None, None, None
             if os.environ.get("GITHUB_EVENT_PATH"):
                 payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
                 base = (payload["pull_request"]["base"]["sha"] if event == "pull_request" else
                         payload["merge_group"]["base_sha"] if event == "merge_group" else payload.get("before", ""))
                 action = payload.get("action", "")
+                if event == "pull_request":
+                    draft = bool(payload.get("pull_request", {}).get("draft", False))
             needs = json.loads(os.environ["CI_NEEDS"])
-            errors = verify_results(needs, event, os.environ.get("GITHUB_REF", ""), head, tree, base, action)
+            errors = verify_results(needs, event, os.environ.get("GITHUB_REF", ""), head, tree, base, action, draft)
             plan = json.loads(needs["classify-changes"]["outputs"].get("plan") or "null")
             if not errors and isinstance(plan, dict) and plan["mode"] == "proven":
                 # The check list shows these jobs as skipped like any other; say why.
