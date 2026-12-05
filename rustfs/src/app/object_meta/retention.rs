@@ -518,4 +518,152 @@ mod tests {
             assert_eq!(admission.snapshot().active, 0, "the commit must return its slot");
         });
     }
+    #[cfg(not(windows))]
+    #[test]
+    #[serial_test::serial]
+    fn retention_admission_tracks_cancelled_native_metadata_commit() {
+        crate::app::gating_test_env::run_large_stack_test("retention-native-cancellation", || async {
+            use crate::app::RequestHead;
+            use crate::app::object_meta::ObjectMetaUsecase;
+            use crate::app::storage_api::object_meta_usecase::contract::BucketOperations as _;
+            use crate::app::storage_api::object_usecase::access::RequestedObjectLockRetention;
+            use crate::app::storage_api::object_usecase::{StorageObjectOptions, StoragePutObjReader};
+            use crate::app::storage_api::test::contract::{bucket::MakeBucketOptions, object::ObjectIO as _};
+            use crate::app::storage_api::test::{LocalPublicationPause, LocalPublicationStage, find_local_disk_by_ref};
+            use http::{Extensions, Method, Uri};
+            use rustfs_concurrency::adaptive::AdaptiveAdmission;
+            use std::num::NonZeroU16;
+            use std::sync::Arc;
+            use std::time::Duration;
+            use tokio::time::timeout;
+            use uuid::Uuid;
+
+            let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+            if crate::app::runtime_sources::current_app_context().is_none() {
+                crate::app::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
+            }
+            let bucket = format!("retention-native-{}", Uuid::new_v4().simple());
+            store
+                .make_bucket(
+                    &bucket,
+                    &MakeBucketOptions {
+                        lock_enabled: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create Object Lock bucket");
+            let mut versions = Vec::new();
+            for key in ["cancelled", "retry"] {
+                let info = store
+                    .put_object(
+                        &bucket,
+                        key,
+                        &mut StoragePutObjReader::from_vec(b"versioned object".to_vec()),
+                        &StorageObjectOptions {
+                            versioned: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("upload fixture");
+                versions.push(info.version_id.expect("versioned object").to_string());
+            }
+
+            let endpoints = store.instance_endpoints().expect("store endpoints");
+            let endpoint = endpoints
+                .as_ref()
+                .iter()
+                .flat_map(|pool| pool.endpoints.as_ref())
+                .find(|endpoint| endpoint.is_local)
+                .expect("local endpoint");
+            let disk = find_local_disk_by_ref(&endpoint.to_string()).await.expect("local disk");
+            let mut pause =
+                LocalPublicationPause::install(&disk, &bucket, "cancelled/xl.meta", LocalPublicationStage::Rename)
+                    .expect("pause native retention publication");
+
+            let admission = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
+            let context = crate::app::runtime_sources::current_app_context().expect("application context");
+            let usecase = ObjectMetaUsecase::with_context(Some(Arc::new(
+                (*context)
+                    .clone()
+                    .with_test_object_retention_admission(Arc::clone(&admission)),
+            )));
+            let retain_until = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() + time::Duration::days(30);
+            let envelope = |method| {
+                RequestEnvelope::from_parts(
+                    RequestHead {
+                        method,
+                        uri: Uri::from_static("/bucket/object?retention"),
+                        headers: Default::default(),
+                        credentials: None,
+                        region: None,
+                        service: None,
+                    },
+                    Extensions::new(),
+                )
+            };
+            let update = |key, version_id: String| {
+                usecase.put_object_retention_fields(
+                    envelope(Method::PUT),
+                    &bucket,
+                    key,
+                    Some(version_id),
+                    Some(RequestedObjectLockRetention {
+                        mode: Some("GOVERNANCE".to_owned()),
+                        retain_until: Some(retain_until),
+                    }),
+                )
+            };
+            let deadline = Duration::from_secs(10);
+            let mut request = Box::pin(update("cancelled", versions[0].clone()));
+            timeout(deadline, async {
+                tokio::select! {
+                    result = &mut request => panic!("retention finished before native publication paused: {result:?}"),
+                    entered = pause.entered() => entered.expect("reached native publication"),
+                }
+            })
+            .await
+            .expect("bounded native publication entry");
+            drop(request);
+
+            let rejection = timeout(deadline, update("retry", versions[1].clone()))
+                .await
+                .expect("saturated admission returns promptly")
+                .expect_err("the cancelled request's native job still owns the only slot");
+            assert_eq!(rejection.code(), &S3ErrorCode::SlowDown);
+            assert_eq!(
+                rejection.headers().and_then(|headers| headers.get(http::header::RETRY_AFTER)),
+                Some(&http::HeaderValue::from_static("1"))
+            );
+
+            drop(pause);
+            drop(
+                timeout(deadline, admission.acquire())
+                    .await
+                    .expect("native publication released the slot"),
+            );
+            let read_retry =
+                || usecase.get_object_retention_fields(envelope(Method::GET), &bucket, "retry", Some(versions[1].clone()));
+            assert_eq!(
+                read_retry().await.expect_err("rejected version is unchanged").code(),
+                &S3ErrorCode::NoSuchObjectLockConfiguration
+            );
+            update("retry", versions[1].clone())
+                .await
+                .expect("retry after publication drains");
+            let retention = read_retry()
+                .await
+                .expect("read accepted retention")
+                .retention
+                .expect("retention metadata");
+            assert_eq!(retention.mode.as_ref().map(Mode::as_str), Some("GOVERNANCE"));
+            let timestamp = retention
+                .retain_until_date
+                .expect("retention date")
+                .render(rustfs_gateway_types::TimestampFormat::Iso8601)
+                .expect("serialize retention date");
+            assert_eq!(OffsetDateTime::parse(&timestamp, &Rfc3339).unwrap(), retain_until);
+        });
+    }
 }
