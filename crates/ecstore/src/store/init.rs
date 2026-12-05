@@ -387,11 +387,17 @@ async fn reconcile_local_decommission_after_init(store: &Arc<ECStore>, rx: Cance
     if store.has_active_local_decommission_worker().await {
         return Ok(());
     }
-    store.refresh_pool_status_meta().await?;
-    let resume_required = pool_meta_has_active_decommission(&*store.pool_meta.read().await);
-    if resume_required {
-        crate::core::pools::acquire_pool_activation_fleet_proof(&store.ctx).await?;
+    let (pool_meta, published) = store.try_refresh_pool_status_meta().await?;
+    let resume_required = pool_meta_has_active_decommission(&pool_meta);
+    if !resume_required {
+        return Ok(());
     }
+    if !published && !pool_meta_has_active_decommission(&*store.pool_meta.read().await) {
+        return Err(Error::other(
+            "decommission worker recovery deferred while data movement operation gate is busy",
+        ));
+    }
+    crate::core::pools::acquire_pool_activation_fleet_proof(&store.ctx).await?;
     store.spawn_missing_local_decommission_routines_with_token(rx).await
 }
 
@@ -3492,6 +3498,75 @@ mod tests {
         super::reconcile_local_decommission_after_init(&store, worker_rx.clone())
             .await
             .expect("restored fleet proof should admit the persisted worker");
+        assert!(store.has_active_local_decommission_worker().await);
+        worker_rx.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_local_decommission_reconcile_does_not_starve_movement_gate_readers() {
+        let (_temp_dirs, store, _other_store) = crate::services::rebalance::test_two_pool_stores(None).await;
+        crate::services::rebalance::promote_test_pool_meta_to_v2(&store).await;
+        let worker_rx = CancellationToken::new();
+
+        // Simulate a held scanner publication lease read guard on `data_movement_operation_gate`.
+        let lease_guard = store.ctx.data_movement_operation_gate().read_owned().await;
+
+        // With no active decommission, the periodic watchdog tick must complete immediately
+        // without queueing a blocking writer on the fair RwLock.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            super::reconcile_local_decommission_after_init(&store, worker_rx.clone()),
+        )
+        .await
+        .expect("reconcile must not block behind a held scanner publication lease")
+        .expect("idle reconcile should succeed while movement gate is read-locked");
+
+        // Concurrent readers (such as DeleteBucket usage cleanup or ScannerActivity) must NOT
+        // be starved behind a queued writer.
+        let _concurrent_reader = tokio::time::timeout(
+            Duration::from_secs(1),
+            store.ctx.data_movement_operation_gate().read_owned(),
+        )
+        .await
+        .expect("movement gate readers must remain unblocked after watchdog reconcile");
+
+        // Persist an active decommission on disk without updating in-memory `store.pool_meta`
+        // while `lease_guard` is still held: reconcile must defer cleanly rather than deadlock.
+        let mut persisted = store.pool_meta.read().await.clone();
+        persisted.pools[0].last_update = persisted.pools[0].last_update + time::Duration::minutes(1);
+        persisted.pools[0].decommission = Some(crate::core::pools::PoolDecommissionInfo {
+            start_time: Some(time::OffsetDateTime::now_utc()),
+            ..Default::default()
+        });
+        persisted
+            .save(store.pools.clone())
+            .await
+            .expect("persist active decommission metadata");
+
+        let deferred_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::reconcile_local_decommission_after_init(&store, worker_rx.clone()),
+        )
+        .await
+        .expect("reconcile with persisted decommission must defer instead of hanging on busy gate")
+        .expect_err("reconcile must return retryable deferral when gate is busy and state is unpublished");
+        assert!(
+            deferred_err.to_string().contains("movement operation gate is busy"),
+            "unexpected deferral error: {deferred_err}"
+        );
+
+        drop(_concurrent_reader);
+        drop(lease_guard);
+
+        // Once the lease clears, reconcile publishes the persisted decommission and spawns the worker.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            super::reconcile_local_decommission_after_init(&store, worker_rx.clone()),
+        )
+        .await
+        .expect("reconcile should publish once movement gate is free")
+        .expect("reconcile should admit the persisted local decommission worker");
         assert!(store.has_active_local_decommission_worker().await);
         worker_rx.cancel();
     }
