@@ -953,9 +953,10 @@ async fn wait_for_replication_status_and_single_version(
             sleep(Duration::from_millis(250)).await;
         }
     };
-    timeout(Duration::from_secs(90), converged)
+    // The release branch replays the MRF journal on a fixed 300-second tick.
+    timeout(Duration::from_secs(360), converged)
         .await
-        .map_err(|_| format!("{key}: heal re-drive did not converge to COMPLETED within 90 seconds"))??;
+        .map_err(|_| format!("{key}: heal re-drive did not converge to COMPLETED within 360 seconds"))??;
     // Observe the target through several recovery intervals. A duplicate
     // would show up here as a second stored version.
     for _ in 0..12 {
