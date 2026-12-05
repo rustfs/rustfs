@@ -1030,12 +1030,6 @@ impl<C: TransitionConnector> TransitionClient<C> {
 
         if signer_type == SignatureType::SignatureV2 {
             req = rustfs_signer::sign_v2(req, metadata.content_length, &access_key_id, &secret_access_key, is_virtual_host);
-        } else if metadata.stream_sha256 && !self.secure {
-            if metadata.trailer.len() > 0 {
-                for (_, v) in &metadata.trailer {
-                    req.headers_mut().insert(http::header::TRAILER, v.clone());
-                }
-            }
         } else {
             let mut sha_header = UNSIGNED_PAYLOAD.to_string();
             if metadata.content_sha256_hex != "" {

@@ -32,7 +32,7 @@ fn has_any_audit_targets(specs: &[AdminTargetSpec], config: &Config) -> bool {
             .0
             .get(spec.subsystem)
             .is_some_and(|targets| targets.keys().any(|key| key != DEFAULT_DELIMITER))
-    })
+    }) || crate::server::audit::has_any_collected_audit_targets(config)
 }
 
 fn audit_config_convergence_error(persisted: bool, error: impl std::fmt::Display) -> S3Error {

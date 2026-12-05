@@ -1061,6 +1061,7 @@ pub struct Metrics {
     last_scan_cycle_heal_objects: AtomicU64,
     last_scan_cycle_replication_checks: AtomicU64,
     last_scan_cycle_usage_saves: AtomicU64,
+    completed_scan_cycles: AtomicU64,
     failed_scan_cycles: AtomicU64,
     superseded_scan_cycles: AtomicU64,
     partial_scan_cycles_unknown: AtomicU64,
@@ -1538,6 +1539,8 @@ pub struct ScannerMetricsReport {
     pub current_cycle_active: bool,
     pub current_started: Timestamp,
     pub cycles_completed_at: Vec<Timestamp>,
+    #[serde(default)]
+    pub cycles_completed: u64,
     pub ongoing_buckets: usize,
     #[serde(default)]
     pub active_scan_paths: usize,
@@ -2291,6 +2294,7 @@ impl Metrics {
             last_scan_cycle_heal_objects: AtomicU64::new(0),
             last_scan_cycle_replication_checks: AtomicU64::new(0),
             last_scan_cycle_usage_saves: AtomicU64::new(0),
+            completed_scan_cycles: AtomicU64::new(0),
             failed_scan_cycles: AtomicU64::new(0),
             superseded_scan_cycles: AtomicU64::new(0),
             partial_scan_cycles_unknown: AtomicU64::new(0),
@@ -3315,6 +3319,7 @@ impl Metrics {
 
     pub fn record_scan_cycle_complete(&self, success: bool, duration: Duration) {
         let result = if success {
+            self.completed_scan_cycles.fetch_add(1, Ordering::Relaxed);
             SCAN_CYCLE_RESULT_SUCCESS
         } else {
             self.failed_scan_cycles.fetch_add(1, Ordering::Relaxed);
@@ -3923,11 +3928,18 @@ impl Metrics {
             let has_cycle = if let Some(cycle) = cycle.as_ref() {
                 m.current_cycle = cycle.current;
                 m.cycles_completed_at = cycle.cycle_completed.clone();
+                if !cycle.cycle_completed.is_empty() {
+                    m.cycles_completed = cycle.next.max(cycle.cycle_completed.len() as u64);
+                }
                 m.current_started = cycle.started;
                 true
             } else {
                 false
             };
+            m.cycles_completed = m
+                .cycles_completed
+                .max(self.completed_scan_cycles.load(Ordering::Relaxed))
+                .max(m.cycles_completed_at.len() as u64);
             m.current_cycle_active = self.current_scan_cycle_work_active.load(Ordering::Acquire);
             if m.current_cycle_active {
                 // Keep cycle_info before cycle-baseline locks so active scrapes cannot mix two cycle identities.

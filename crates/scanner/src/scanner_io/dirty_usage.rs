@@ -155,6 +155,22 @@ fn notify_dirty_usage_mutation(
         return;
     }
     SCANNER_PROCESS_MUTATED.store(true, Ordering::Release);
+    if crate::resolve_scanner_object_store_handle().is_some()
+        && producers.iter().any(|producer| {
+            matches!(
+                producer,
+                crate::segment_invalidation::SegmentInvalidationProducerIdentity::PutObject
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::DeleteObject
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::DeleteMarker
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::CompleteMultipartUpload
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::AbortMultipartUpload
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::ObjectMetadata
+                    | crate::segment_invalidation::SegmentInvalidationProducerIdentity::DirectoryObject
+            )
+        })
+    {
+        crate::workload_admission::record_foreground_activity_observed();
+    }
     let observer = DIRTY_USAGE_MUTATION_OBSERVER
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1360,7 +1376,10 @@ pub fn record_scanner_maintenance_change(bucket: &str) {
 
     advance_generation(&SCANNER_MAINTENANCE_GENERATION);
     SCANNER_MAINTENANCE_NOTIFY.notify_one();
-    record_dirty_usage_bucket(bucket);
+    record_dirty_usage_bucket_from_producer(
+        bucket,
+        crate::segment_invalidation::SegmentInvalidationProducerIdentity::BucketMetadata,
+    );
 }
 
 pub fn scanner_maintenance_generation() -> u64 {

@@ -177,10 +177,16 @@ pub struct RemoteS3EndpointSpec {
 impl RemoteS3EndpointSpec {
     /// Full endpoint URL (`scheme://host[:port]`) as handed to the SDK.
     pub fn endpoint_url(&self) -> String {
+        let trimmed = self.endpoint.trim();
+        if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            || trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            return trimmed.to_string();
+        }
         if self.secure {
-            format!("https://{}", self.endpoint)
+            format!("https://{trimmed}")
         } else {
-            format!("http://{}", self.endpoint)
+            format!("http://{trimmed}")
         }
     }
 
@@ -618,11 +624,44 @@ pub(crate) fn replication_request_checksum_calculation() -> RequestChecksumCalcu
     }
 }
 
+fn url_matches_cluster_peer_pools(url: &Url, pools: &crate::layout::endpoints::EndpointServerPools) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+        || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback());
+    if is_loopback {
+        return false;
+    }
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    let scheme = url.scheme();
+    pools.0.iter().any(|pool| {
+        pool.endpoints.as_ref().iter().any(|ep| {
+            ep.url.scheme().eq_ignore_ascii_case(scheme)
+                && ep
+                    .url
+                    .host_str()
+                    .is_some_and(|peer_host| peer_host.eq_ignore_ascii_case(host))
+                && ep.url.port_or_known_default() == Some(port)
+        })
+    })
+}
+
+pub(crate) fn url_matches_configured_cluster_peer(url: &Url) -> bool {
+    let Some(pools) = crate::runtime::global::get_global_endpoints_opt() else {
+        return false;
+    };
+    url_matches_cluster_peer_pools(url, &pools)
+}
+
 /// Outbound gate for operator-configured remote endpoints (replication
 /// targets, on-demand migration sources). See
 /// `docs/operations/outbound-connection-policy.md`.
 pub fn validate_remote_endpoint(url: &Url) -> Result<(), OutboundUrlError> {
-    validate_remote_endpoint_inner(url, loopback_replication_targets_allowed())
+    validate_remote_endpoint_inner(url, loopback_replication_targets_allowed() || url_matches_configured_cluster_peer(url))
 }
 
 pub(crate) fn validate_remote_endpoint_inner(url: &Url, allow_loopback: bool) -> Result<(), OutboundUrlError> {
@@ -694,7 +733,11 @@ fn outbound_policy_error_to_remote_client_error(err: OutboundPolicyError) -> Rem
 /// storage endpoint (replication target or on-demand migration source).
 pub fn build_remote_endpoint_dns_resolver(url: &Url) -> Result<OutboundDnsResolver, RemoteS3ClientError> {
     OutboundPolicy::default()
-        .resolver_for_storage_endpoint(url, true, loopback_replication_targets_allowed())
+        .resolver_for_storage_endpoint(
+            url,
+            true,
+            loopback_replication_targets_allowed() || url_matches_configured_cluster_peer(url),
+        )
         .map_err(outbound_policy_error_to_remote_client_error)
 }
 
@@ -1596,5 +1639,73 @@ mod tests {
             find_outbound_dns_policy_rejection(&insecure_err).is_some(),
             "skip_tls_verify DNS rejection must remain in error chain: {insecure_err:?}"
         );
+    }
+
+    #[test]
+    fn configured_cluster_peer_matches_full_origin_not_just_hostname() {
+        use crate::layout::{
+            endpoint::Endpoint,
+            endpoints::{EndpointServerPools, Endpoints, PoolEndpoints},
+        };
+
+        let peer = Endpoint::try_from("http://node-a:9000/data1").expect("valid peer endpoint");
+        let pools = EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 1,
+            endpoints: Endpoints::from(vec![peer]),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]);
+
+        assert!(
+            url_matches_cluster_peer_pools(&Url::parse("http://node-a:9000").expect("valid url"), &pools),
+            "configured peer origin http://node-a:9000 must be allowed"
+        );
+        assert!(
+            url_matches_cluster_peer_pools(&Url::parse("HTTP://NODE-A:9000/bucket").expect("valid url"), &pools),
+            "case-insensitive scheme and host with matching port must be allowed"
+        );
+        assert!(
+            !url_matches_cluster_peer_pools(&Url::parse("http://node-a:8080").expect("valid url"), &pools),
+            "different port http://node-a:8080 on configured peer host must be rejected"
+        );
+        assert!(
+            !url_matches_cluster_peer_pools(&Url::parse("https://node-a:9000").expect("valid url"), &pools),
+            "different scheme https://node-a:9000 on configured peer host/port must be rejected"
+        );
+        assert!(
+            !url_matches_cluster_peer_pools(&Url::parse("http://node-b:9000").expect("valid url"), &pools),
+            "unconfigured host must be rejected"
+        );
+
+        let default_port_peer = Endpoint::try_from("http://node-c/data1").expect("valid default-port peer");
+        let loopback_peers = EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: 4,
+            endpoints: Endpoints::from(vec![
+                default_port_peer,
+                Endpoint::try_from("http://localhost:9000/data1").expect("localhost peer"),
+                Endpoint::try_from("http://127.0.0.1:9000/data2").expect("ipv4 loopback peer"),
+                Endpoint::try_from("http://[::1]:9000/data3").expect("ipv6 loopback peer"),
+            ]),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]);
+        assert!(
+            url_matches_cluster_peer_pools(&Url::parse("http://node-c:80").expect("valid url"), &loopback_peers),
+            "explicit default port must match implicit default port for the same scheme"
+        );
+        assert!(
+            !url_matches_cluster_peer_pools(&Url::parse("https://node-c:443").expect("valid url"), &loopback_peers),
+            "https default port must not match http peer"
+        );
+        for loopback in ["http://localhost:9000", "http://127.0.0.1:9000", "http://[::1]:9000"] {
+            assert!(
+                !url_matches_cluster_peer_pools(&Url::parse(loopback).expect("valid loopback url"), &loopback_peers),
+                "loopback target {loopback} must never be implicitly allowed by peer list"
+            );
+        }
     }
 }

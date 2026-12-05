@@ -73,6 +73,17 @@ async fn refresh_lock(
     lock_client: &std::sync::Arc<dyn rustfs_lock::client::LockClient>,
     args: &LockRequest,
 ) -> GenerallyLockResponse {
+    if args
+        .owner_incarnation
+        .is_some_and(|incarnation| rustfs_lock::client::local::is_local_owner_incarnation_retired(&args.owner, incarnation))
+    {
+        return GenerallyLockResponse {
+            success: false,
+            error_info: None,
+            lock_info: None,
+            ..Default::default()
+        };
+    }
     match lock_client.refresh(&args.lock_id).await {
         Ok(true) => GenerallyLockResponse {
             success: true,
@@ -134,6 +145,187 @@ async fn release_lock(
             ..Default::default()
         },
     }
+}
+
+async fn release_locks_batch(
+    lock_client: &std::sync::Arc<dyn rustfs_lock::client::LockClient>,
+    requests: &[LockRequest],
+) -> Vec<GenerallyLockResult> {
+    let lock_ids: Vec<rustfs_lock::LockId> = requests.iter().map(|req| req.lock_id.clone()).collect();
+    match lock_client.release_locks_batch(&lock_ids).await {
+        Ok(batch_results) => (0..lock_ids.len())
+            .map(|result_idx| match (lock_ids.get(result_idx), batch_results.get(result_idx)) {
+                (Some(lock_id), Some(&success)) => lock_result_from_release(lock_id, success),
+                _ => lock_result_from_error(format!("unlock response index out of range: {result_idx}")),
+            })
+            .collect(),
+        Err(err) => (0..lock_ids.len())
+            .map(|_| lock_result_from_error(format!("can not batch unlock, err: {err}")))
+            .collect(),
+    }
+}
+
+/// Maximum accepted past age (`now - signed_at`) and forward skew (`signed_at - now`)
+/// for inbound `Lock` / `LockBatch` RPCs.
+///
+/// Keeping the full symmetric acceptance span (`150s + 150s = 300s`) strictly below
+/// [`rustfs_lock::client::local::CANCELLED_LOCK_TOMBSTONE_TTL`] (`330s`) guarantees
+/// that a delayed `Lock` / `LockBatch` RPC cannot be granted after its cancellation
+/// tombstone could have expired — even at the boundary of accepted clock skew and
+/// strictly inside `http_auth`'s ±300s `SIGNATURE_VALID_DURATION`.
+const MAX_INBOUND_LOCK_SIGNED_PAST_SECS: i64 = 150;
+const MAX_INBOUND_LOCK_SIGNED_FUTURE_SECS: i64 = 150;
+
+const _: () = assert!(
+    (MAX_INBOUND_LOCK_SIGNED_PAST_SECS as u64) + (MAX_INBOUND_LOCK_SIGNED_FUTURE_SECS as u64)
+        < rustfs_lock::client::local::CANCELLED_LOCK_TOMBSTONE_TTL.as_secs()
+);
+
+fn validate_inbound_lock_signed_timestamp(signed_at: Option<i64>, now_unix_secs: i64) -> Result<(), &'static str> {
+    let Some(signed_at) = signed_at else {
+        return Ok(());
+    };
+    if now_unix_secs.saturating_sub(signed_at) >= MAX_INBOUND_LOCK_SIGNED_PAST_SECS {
+        return Err("Lock request signature timestamp expired for lock admission");
+    }
+    if signed_at.saturating_sub(now_unix_secs) > MAX_INBOUND_LOCK_SIGNED_FUTURE_SECS {
+        return Err("Lock request signature timestamp exceeds allowed clock skew");
+    }
+    Ok(())
+}
+
+fn request_signed_timestamp<T>(request: &Request<T>) -> Option<i64> {
+    request
+        .metadata()
+        .get("x-rustfs-timestamp")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+}
+
+async fn observe_inbound_lock_incarnation(owner: &str, owner_incarnation: Option<uuid::Uuid>, signed_at: Option<i64>) {
+    let Some(incarnation) = owner_incarnation.filter(|id| !id.is_nil()) else {
+        return;
+    };
+    if owner.trim().is_empty() {
+        return;
+    }
+    let (reclaimed, retired_incarnations) =
+        rustfs_lock::client::local::observe_inbound_owner_incarnation_and_reclaim(owner, incarnation, signed_at).await;
+    if reclaimed > 0 {
+        tracing::info!(
+            event = "internode_peer_locks_reclaimed_on_inbound_incarnation",
+            component = "rpc",
+            subsystem = "node_service_lock",
+            owner = %owner,
+            new_incarnation = %incarnation,
+            retired_incarnations = ?retired_incarnations,
+            reclaimed,
+            "Reclaimed stale local lock guards after observing new inbound peer incarnation"
+        );
+    }
+}
+
+async fn observe_inbound_lock_batch_incarnations(requests: &[LockRequest], signed_at: Option<i64>) {
+    let mut seen: Vec<(&str, uuid::Uuid)> = Vec::new();
+    for request in requests {
+        let Some(incarnation) = request.owner_incarnation.filter(|id| !id.is_nil()) else {
+            continue;
+        };
+        let owner = request.owner.as_str();
+        if owner.trim().is_empty() {
+            continue;
+        }
+        if seen
+            .iter()
+            .any(|(seen_owner, seen_incarnation)| *seen_incarnation == incarnation && seen_owner.eq_ignore_ascii_case(owner))
+        {
+            continue;
+        }
+        seen.push((owner, incarnation));
+        observe_inbound_lock_incarnation(owner, Some(incarnation), signed_at).await;
+    }
+}
+
+async fn acquire_lock_for_request(
+    lock_client: &std::sync::Arc<dyn rustfs_lock::client::LockClient>,
+    args: &LockRequest,
+    signed_at: Option<i64>,
+) -> GenerallyLockResponse {
+    acquire_lock_for_request_at(lock_client, args, signed_at, time::OffsetDateTime::now_utc().unix_timestamp()).await
+}
+
+async fn acquire_lock_for_request_at(
+    lock_client: &std::sync::Arc<dyn rustfs_lock::client::LockClient>,
+    args: &LockRequest,
+    signed_at: Option<i64>,
+    now_unix_secs: i64,
+) -> GenerallyLockResponse {
+    if let Err(reason) = validate_inbound_lock_signed_timestamp(signed_at, now_unix_secs) {
+        return GenerallyLockResponse {
+            success: false,
+            error_info: Some(reason.to_string()),
+            lock_info: None,
+            ..Default::default()
+        };
+    }
+    observe_inbound_lock_incarnation(&args.owner, args.owner_incarnation, signed_at).await;
+    match lock_client.acquire_lock(args).await {
+        Ok(result) => {
+            // Serialize lock_info if available
+            let lock_info_json = result.lock_info.as_ref().and_then(|info| serde_json::to_string(info).ok());
+            GenerallyLockResponse {
+                success: result.success,
+                error_info: result.error,
+                lock_info: lock_info_json,
+                cache_fence_stamp: result.cache_fence_stamp.map(|stamp| stamp.encode().to_vec().into()),
+                ..Default::default()
+            }
+        }
+        Err(err) => GenerallyLockResponse {
+            success: false,
+            error_info: Some(format!(
+                "can not lock, resource: {0}, owner: {1}, err: {2}",
+                args.resource, args.owner, err
+            )),
+            lock_info: None,
+            ..Default::default()
+        },
+    }
+}
+
+async fn acquire_locks_batch_for_request(
+    lock_client: &std::sync::Arc<dyn rustfs_lock::client::LockClient>,
+    valid_requests: &[LockRequest],
+    deadline: Instant,
+    signed_at: Option<i64>,
+) -> Vec<BatchAcquireOutcome> {
+    acquire_locks_batch_for_request_at(
+        lock_client,
+        valid_requests,
+        deadline,
+        signed_at,
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+    )
+    .await
+}
+
+async fn acquire_locks_batch_for_request_at(
+    lock_client: &std::sync::Arc<dyn rustfs_lock::client::LockClient>,
+    valid_requests: &[LockRequest],
+    deadline: Instant,
+    signed_at: Option<i64>,
+    now_unix_secs: i64,
+) -> Vec<BatchAcquireOutcome> {
+    if let Err(reason) = validate_inbound_lock_signed_timestamp(signed_at, now_unix_secs) {
+        return valid_requests
+            .iter()
+            .map(|_| BatchAcquireOutcome::TerminalNoGrant {
+                error: rustfs_lock::LockError::internal(reason),
+            })
+            .collect();
+    }
+    observe_inbound_lock_batch_incarnations(valid_requests, signed_at).await;
+    lock_client.acquire_locks_batch_until(valid_requests, deadline).await
 }
 
 impl NodeService {
@@ -224,6 +416,7 @@ impl NodeService {
         &self,
         request: Request<GenerallyLockRequest>,
     ) -> Result<Response<GenerallyLockResponse>, Status> {
+        let signed_at = request_signed_timestamp(&request);
         #[cfg(feature = "e2e-test-hooks")]
         let request_id = super::e2e_rpc_delay::request_id(&request);
         let request = request.into_inner();
@@ -243,28 +436,7 @@ impl NodeService {
         #[cfg(feature = "e2e-test-hooks")]
         super::e2e_rpc_delay::locks(super::e2e_rpc_delay::Method::Lock, std::slice::from_ref(&args), request_id.as_deref()).await;
         let lock_client = self.get_lock_client()?;
-        match lock_client.acquire_lock(&args).await {
-            Ok(result) => {
-                // Serialize lock_info if available
-                let lock_info_json = result.lock_info.as_ref().and_then(|info| serde_json::to_string(info).ok());
-                Ok(Response::new(GenerallyLockResponse {
-                    success: result.success,
-                    error_info: result.error,
-                    lock_info: lock_info_json,
-                    cache_fence_stamp: result.cache_fence_stamp.map(|stamp| stamp.encode().to_vec().into()),
-                    ..Default::default()
-                }))
-            }
-            Err(err) => Ok(Response::new(GenerallyLockResponse {
-                success: false,
-                error_info: Some(format!(
-                    "can not lock, resource: {0}, owner: {1}, err: {2}",
-                    args.resource, args.owner, err
-                )),
-                lock_info: None,
-                ..Default::default()
-            })),
-        }
+        Ok(Response::new(acquire_lock_for_request(&lock_client, &args, signed_at).await))
     }
 
     pub(super) async fn handle_lock_batch(
@@ -272,6 +444,7 @@ impl NodeService {
         request: Request<BatchGenerallyLockRequest>,
     ) -> Result<Response<BatchGenerallyLockResponse>, Status> {
         let entered = Instant::now();
+        let signed_at = request_signed_timestamp(&request);
         #[cfg(feature = "e2e-test-hooks")]
         let request_id = super::e2e_rpc_delay::request_id(&request);
         let request = request.into_inner();
@@ -308,7 +481,7 @@ impl NodeService {
                 .max()
                 .unwrap_or_default();
             let deadline = entered.checked_add(wait).unwrap_or(entered);
-            let batch_results = lock_client.acquire_locks_batch_until(&valid_requests, deadline).await;
+            let batch_results = acquire_locks_batch_for_request(&lock_client, &valid_requests, deadline, signed_at).await;
             for (result_idx, outcome) in batch_results.into_iter().enumerate() {
                 if let Some(request_idx) = valid_indices.get(result_idx) {
                     results[*request_idx] = lock_result_from_acquire(outcome);
@@ -325,13 +498,13 @@ impl NodeService {
     ) -> Result<Response<BatchGenerallyLockResponse>, Status> {
         let request = request.into_inner();
         let mut results = vec![lock_result_from_error("request was not processed"); request.args.len()];
-        let mut lock_ids = Vec::with_capacity(request.args.len());
+        let mut valid_requests = Vec::with_capacity(request.args.len());
         let mut valid_indices = Vec::with_capacity(request.args.len());
 
         for (idx, arg) in request.args.iter().enumerate() {
             match serde_json::from_str::<LockRequest>(arg) {
                 Ok(args) => {
-                    lock_ids.push(args.lock_id);
+                    valid_requests.push(args);
                     valid_indices.push(idx);
                 }
                 Err(err) => {
@@ -340,23 +513,12 @@ impl NodeService {
             }
         }
 
-        if !lock_ids.is_empty() {
+        if !valid_requests.is_empty() {
             let lock_client = self.get_lock_client()?;
-            match lock_client.release_locks_batch(&lock_ids).await {
-                Ok(batch_results) => {
-                    for (result_idx, success) in batch_results.into_iter().enumerate() {
-                        if let Some(request_idx) = valid_indices.get(result_idx) {
-                            results[*request_idx] = match lock_ids.get(result_idx) {
-                                Some(lock_id) => lock_result_from_release(lock_id, success),
-                                None => lock_result_from_error(format!("unlock response index out of range: {result_idx}")),
-                            };
-                        }
-                    }
-                }
-                Err(err) => {
-                    for request_idx in valid_indices {
-                        results[request_idx] = lock_result_from_error(format!("can not batch unlock, err: {err}"));
-                    }
+            let batch_results = release_locks_batch(&lock_client, &valid_requests).await;
+            for (result_idx, result) in batch_results.into_iter().enumerate() {
+                if let Some(request_idx) = valid_indices.get(result_idx) {
+                    results[*request_idx] = result;
                 }
             }
         }
@@ -542,5 +704,380 @@ mod tests {
             !resp.success,
             "refresh of a non-existent lock must return success=false (not the stub's unconditional true)"
         );
+    }
+
+    #[tokio::test]
+    async fn inbound_lock_reclaims_orphaned_old_incarnation_and_rejects_late_retired_request() {
+        use super::{acquire_lock_for_request_at, refresh_lock};
+        use rustfs_lock::client::LockClient;
+        use rustfs_lock::{GlobalLockManager, LocalClient, LockRequest, LockType, ObjectKey};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let client: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new())));
+        let owner = format!("node3-restarted-{}:9000", uuid::Uuid::new_v4());
+        let old_epoch = uuid::Uuid::new_v4();
+        let new_epoch = uuid::Uuid::new_v4();
+        let key = ObjectKey::new("bucket", "publication.lock");
+
+        // Peer n3 acquires an exclusive lock under old_epoch before crashing.
+        let old_req = LockRequest::new(key.clone(), LockType::Exclusive, &owner)
+            .with_owner_incarnation(old_epoch)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        let old_resp = acquire_lock_for_request_at(&client, &old_req, Some(1000), 1000).await;
+        assert!(old_resp.success, "initial old_epoch lock should succeed");
+
+        // Unverified inbound Lock RPC with a different incarnation must NOT retire old_epoch
+        // purely from wall-clock timestamps.
+        let unverified_new_req = LockRequest::new(key.clone(), LockType::Exclusive, &owner)
+            .with_owner_incarnation(new_epoch)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        let unverified_resp = acquire_lock_for_request_at(&client, &unverified_new_req, Some(1005), 1005).await;
+        assert!(
+            !unverified_resp.success,
+            "unverified inbound timestamp must not reclaim live old_epoch guard"
+        );
+        assert!(
+            client
+                .check_status(&old_req.lock_id)
+                .await
+                .expect("check old status after unverified attempt")
+                .is_some(),
+            "old_epoch guard must remain held until authenticated boot-epoch transition"
+        );
+
+        // Authenticated boot-epoch transition promotes new_epoch and reclaims old_epoch's guard.
+        let retired_active = rustfs_lock::client::local::promote_authenticated_owner_incarnation(&owner, new_epoch);
+        assert_eq!(retired_active, Some(old_epoch));
+        let (reclaimed, retired) = rustfs_lock::client::local::reclaim_stale_local_guards_for_authenticated_incarnation(
+            &owner,
+            new_epoch,
+            retired_active,
+        )
+        .await;
+        assert_eq!(reclaimed, 1);
+        assert_eq!(retired, vec![old_epoch]);
+
+        let new_req = LockRequest::new(key, LockType::Exclusive, &owner)
+            .with_owner_incarnation(new_epoch)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        let new_resp = acquire_lock_for_request_at(&client, &new_req, Some(1005), 1005).await;
+        assert!(
+            new_resp.success,
+            "new_epoch inbound lock must succeed immediately after authenticated boot-epoch reclaim"
+        );
+        assert!(
+            client
+                .check_status(&old_req.lock_id)
+                .await
+                .expect("check old status")
+                .is_none(),
+            "old_epoch guard must be removed"
+        );
+
+        // Late delayed inbound Lock / Refresh RPC carrying the retired old_epoch must be rejected
+        // and must NOT disturb new_epoch.
+        let late_req = LockRequest::new(ObjectKey::new("bucket", "late-after-restart"), LockType::Exclusive, &owner)
+            .with_owner_incarnation(old_epoch)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        let late_resp = acquire_lock_for_request_at(&client, &late_req, Some(1006), 1006).await;
+        assert!(!late_resp.success, "late request carrying retired old_epoch must be rejected");
+        let late_refresh = refresh_lock(&client, &late_req).await;
+        assert!(!late_refresh.success, "late refresh carrying retired old_epoch must fail closed");
+        assert!(
+            client
+                .check_status(&new_req.lock_id)
+                .await
+                .expect("check new status")
+                .is_some(),
+            "late retired request must never disturb new_epoch's active guard"
+        );
+
+        assert!(client.release(&new_req.lock_id).await.expect("release new_req"));
+    }
+
+    #[tokio::test]
+    async fn inbound_lock_batch_reclaims_orphaned_old_incarnation_before_acquire() {
+        use super::{acquire_lock_for_request_at, acquire_locks_batch_for_request_at};
+        use rustfs_lock::client::LockClient;
+        use rustfs_lock::{BatchAcquireOutcome, GlobalLockManager, LocalClient, LockRequest, LockType, ObjectKey};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let client: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new())));
+        let owner = format!("node3-batch-restart-{}:9000", uuid::Uuid::new_v4());
+        let old_epoch = uuid::Uuid::new_v4();
+        let new_epoch = uuid::Uuid::new_v4();
+
+        let key_a = ObjectKey::new("bucket", "batch-key-a");
+        let key_b = ObjectKey::new("bucket", "batch-key-b");
+        let orphan_req = LockRequest::new(key_a.clone(), LockType::Exclusive, &owner)
+            .with_owner_incarnation(old_epoch)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        assert!(
+            acquire_lock_for_request_at(&client, &orphan_req, Some(2000), 2000)
+                .await
+                .success
+        );
+
+        // Simulate authenticated retirement clearing the active incarnation before the async
+        // shard sweep runs: the restarted peer's first inbound LockBatch discovers & reclaims
+        // the orphaned old_epoch guard synchronously before acquiring the batch.
+        rustfs_lock::retire_local_owner_incarnation(&owner, old_epoch);
+
+        let batch = vec![
+            LockRequest::new(key_a, LockType::Exclusive, &owner)
+                .with_owner_incarnation(new_epoch)
+                .with_ttl(Duration::from_secs(30))
+                .with_acquire_timeout(Duration::from_millis(50)),
+            LockRequest::new(key_b, LockType::Exclusive, &owner)
+                .with_owner_incarnation(new_epoch)
+                .with_ttl(Duration::from_secs(30))
+                .with_acquire_timeout(Duration::from_millis(50)),
+        ];
+        let outcomes =
+            acquire_locks_batch_for_request_at(&client, &batch, Instant::now() + Duration::from_millis(200), Some(2005), 2005)
+                .await;
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(outcomes[0], BatchAcquireOutcome::Granted { .. }));
+        assert!(matches!(outcomes[1], BatchAcquireOutcome::Granted { .. }));
+        assert!(
+            client
+                .check_status(&orphan_req.lock_id)
+                .await
+                .expect("check orphan")
+                .is_none()
+        );
+
+        for req in &batch {
+            assert!(client.release(&req.lock_id).await.expect("release batch lock"));
+        }
+    }
+
+    #[tokio::test]
+    async fn unseen_old_epoch_refresh_unlock_and_unlock_batch_never_reclaim_active_new_epoch() {
+        use super::{acquire_lock_for_request_at, refresh_lock, release_lock, release_locks_batch};
+        use rustfs_lock::client::LockClient;
+        use rustfs_lock::{GlobalLockManager, LocalClient, LockRequest, LockType, ObjectKey};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let client: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new())));
+        let owner = format!("node4-live-{}:9000", uuid::Uuid::new_v4());
+        let new_epoch = uuid::Uuid::new_v4();
+        let unseen_old_epoch = uuid::Uuid::new_v4();
+        let key = ObjectKey::new("bucket", "live-new-epoch.lock");
+
+        // First observation is `new_epoch` at t=T with no preexisting old guards.
+        let new_req = LockRequest::new(key.clone(), LockType::Exclusive, &owner)
+            .with_owner_incarnation(new_epoch)
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        let new_resp = acquire_lock_for_request_at(&client, &new_req, Some(5000), 5000).await;
+        assert!(new_resp.success, "initial new_epoch lock should succeed");
+
+        // Delayed Refresh, Unlock, and UnlockBatch carrying an unseen old_epoch must NEVER
+        // promote old_epoch or reclaim new_epoch's active guard.
+        let old_refresh = LockRequest::new(key.clone(), LockType::Exclusive, &owner).with_owner_incarnation(unseen_old_epoch);
+        assert!(!refresh_lock(&client, &old_refresh).await.success);
+
+        let old_unlock = LockRequest::new(key.clone(), LockType::Exclusive, &owner).with_owner_incarnation(unseen_old_epoch);
+        let unlock_resp = release_lock(&client, &old_unlock).await;
+        assert!(!unlock_resp.success);
+        assert_eq!(unlock_resp.release_status, super::LockReleaseStatus::AlreadyAbsent as i32);
+
+        let old_unlock_batch =
+            LockRequest::new(key.clone(), LockType::Exclusive, &owner).with_owner_incarnation(unseen_old_epoch);
+        let batch_unlock_res = release_locks_batch(&client, std::slice::from_ref(&old_unlock_batch)).await;
+        assert_eq!(batch_unlock_res.len(), 1);
+        assert!(!batch_unlock_res[0].success);
+        assert_eq!(batch_unlock_res[0].release_status, super::LockReleaseStatus::AlreadyAbsent as i32);
+
+        // Delayed Lock carrying unseen old_epoch at t=T (equal seconds), t=T+1 (later seconds),
+        // or missing signed_at (`None`) must also leave new_epoch active and its guard intact.
+        for (label, signed_at, now_secs) in [
+            ("equal timestamp t=T", Some(5000), 5000),
+            ("later timestamp t=T+1", Some(5001), 5001),
+            ("missing timestamp", None, 5001),
+        ] {
+            let old_lock = LockRequest::new(key.clone(), LockType::Exclusive, &owner)
+                .with_owner_incarnation(unseen_old_epoch)
+                .with_ttl(Duration::from_secs(30))
+                .with_acquire_timeout(Duration::from_millis(20));
+            let resp = acquire_lock_for_request_at(&client, &old_lock, signed_at, now_secs).await;
+            assert!(!resp.success, "{label} must not reclaim new_epoch's active guard");
+        }
+
+        assert!(
+            !rustfs_lock::client::local::is_local_owner_incarnation_retired(&owner, new_epoch),
+            "new_epoch must never be retired by unseen old_epoch RPCs"
+        );
+        assert!(
+            client
+                .check_status(&new_req.lock_id)
+                .await
+                .expect("check new_epoch status")
+                .is_some(),
+            "new_epoch's active guard must remain intact"
+        );
+        assert!(
+            refresh_lock(&client, &new_req).await.success,
+            "new_epoch must still be able to refresh its live guard"
+        );
+        let contender = LockRequest::new(key, LockType::Exclusive, "other-peer:9000")
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(20));
+        assert!(
+            !acquire_lock_for_request_at(&client, &contender, Some(5001), 5001)
+                .await
+                .success,
+            "key must remain exclusively held by new_epoch"
+        );
+
+        assert!(client.release(&new_req.lock_id).await.expect("release new_req"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_signed_lock_and_batch_after_tombstone_window_rejected_fail_closed() {
+        use super::{acquire_lock_for_request_at, acquire_locks_batch_for_request_at, release_lock};
+        use rustfs_lock::client::LockClient;
+        use rustfs_lock::{BatchAcquireOutcome, GlobalLockManager, LocalClient, LockRequest, LockType, ObjectKey};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let client: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new())));
+        let key = ObjectKey::new("jepsen", "stale-signed-after-tombstone");
+        let signed_at = 10_000_i64;
+        let late_single = LockRequest::new(key.clone(), LockType::Exclusive, "peer-n4")
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        let late_batch = LockRequest::new(key.clone(), LockType::Shared, "peer-n4")
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+
+        // Speculative cancellation tombstones arrive at t=signed_at, then advance paused time
+        // past CANCELLED_LOCK_TOMBSTONE_TTL so the local tombstones expire and are pruned.
+        assert!(!release_lock(&client, &late_single).await.success);
+        assert!(!release_lock(&client, &late_batch).await.success);
+        tokio::time::advance(rustfs_lock::client::local::CANCELLED_LOCK_TOMBSTONE_TTL + Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+
+        // Even after tombstones expire, a delayed Lock / LockBatch carrying a stale signed_at
+        // — both inside http_auth's 300s SIGNATURE_VALID_DURATION (200s old) and past the 330s
+        // tombstone TTL (335s old), as well as excessive forward skew (+151s) — must be rejected
+        // fail-closed without installing an orphan lease.
+        for (label, now_secs) in [
+            ("stale inside 300s auth window (200s old)", signed_at + 200),
+            ("stale past 330s tombstone TTL (335s old)", signed_at + 335),
+            ("excessive forward clock skew (+151s)", signed_at - 151),
+        ] {
+            let single_resp = acquire_lock_for_request_at(&client, &late_single, Some(signed_at), now_secs).await;
+            assert!(!single_resp.success, "{label}: single Lock must fail closed");
+            assert!(
+                single_resp
+                    .error_info
+                    .as_deref()
+                    .is_some_and(|err| err.contains("signature timestamp")),
+                "{label}: expected signature timestamp rejection, got {:?}",
+                single_resp.error_info
+            );
+
+            let batch_outcomes = acquire_locks_batch_for_request_at(
+                &client,
+                std::slice::from_ref(&late_batch),
+                Instant::now() + Duration::from_millis(100),
+                Some(signed_at),
+                now_secs,
+            )
+            .await;
+            assert_eq!(batch_outcomes.len(), 1);
+            assert!(
+                matches!(batch_outcomes[0], BatchAcquireOutcome::TerminalNoGrant { .. }),
+                "{label}: LockBatch must return TerminalNoGrant"
+            );
+            let wire_result = super::lock_result_from_acquire(batch_outcomes.into_iter().next().expect("batch outcome"));
+            assert!(!wire_result.success);
+            assert_eq!(wire_result.acquire_status, super::LockAcquireStatus::RejectedNoGrant as i32);
+            assert!(
+                client.list_lock_leases().await.is_empty(),
+                "{label}: rejected request must never install an orphan lease"
+            );
+        }
+
+        // Freshly signed Lock RPC succeeds normally on the same resource.
+        let fresh_now = signed_at + 335;
+        let fresh = LockRequest::new(key, LockType::Exclusive, "peer-n4")
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        let fresh_resp = acquire_lock_for_request_at(&client, &fresh, Some(fresh_now), fresh_now).await;
+        assert!(fresh_resp.success, "freshly signed Lock RPC must succeed");
+        assert!(client.release(&fresh.lock_id).await.expect("release fresh lock"));
+    }
+
+    #[tokio::test]
+    async fn release_lock_tombstones_late_arriving_single_and_batch_acquires() {
+        use super::{acquire_lock_for_request, acquire_locks_batch_for_request, release_lock};
+        use rustfs_lock::client::LockClient;
+        use rustfs_lock::{BatchAcquireOutcome, GlobalLockManager, LocalClient, LockRequest, LockType, ObjectKey};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let client: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new())));
+        let key = ObjectKey::new("jepsen", "coh-late-rpc");
+        let late_single = LockRequest::new(key.clone(), LockType::Exclusive, "peer-n4")
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        let late_batch = LockRequest::new(key.clone(), LockType::Shared, "peer-n4")
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+
+        // Speculative unlock arrives before retransmitted Lock / LockBatch frames.
+        let single_unlock = release_lock(&client, &late_single).await;
+        assert!(!single_unlock.success);
+        assert_eq!(single_unlock.release_status, super::LockReleaseStatus::AlreadyAbsent as i32);
+        let batch_unlock = release_lock(&client, &late_batch).await;
+        assert!(!batch_unlock.success);
+        assert_eq!(batch_unlock.release_status, super::LockReleaseStatus::AlreadyAbsent as i32);
+
+        // Late retransmitted single Lock RPC must be rejected without installing a zombie lock.
+        let single_resp = acquire_lock_for_request(&client, &late_single, None).await;
+        assert!(!single_resp.success);
+        assert!(
+            single_resp
+                .error_info
+                .as_deref()
+                .is_some_and(|err| err.contains("already cancelled"))
+        );
+
+        // Late retransmitted LockBatch RPC must return TerminalNoGrant -> RejectedNoGrant.
+        let batch_outcomes = acquire_locks_batch_for_request(
+            &client,
+            std::slice::from_ref(&late_batch),
+            Instant::now() + Duration::from_millis(100),
+            None,
+        )
+        .await;
+        assert_eq!(batch_outcomes.len(), 1);
+        assert!(matches!(batch_outcomes[0], BatchAcquireOutcome::TerminalNoGrant { .. }));
+        let wire_result = super::lock_result_from_acquire(batch_outcomes.into_iter().next().expect("batch outcome"));
+        assert!(!wire_result.success);
+        assert_eq!(wire_result.acquire_status, super::LockAcquireStatus::RejectedNoGrant as i32);
+        assert!(client.list_lock_leases().await.is_empty());
+
+        // Fresh LockRequest with a new LockId on the same resource succeeds immediately.
+        let fresh = LockRequest::new(key, LockType::Exclusive, "peer-n4")
+            .with_ttl(Duration::from_secs(30))
+            .with_acquire_timeout(Duration::from_millis(50));
+        let fresh_resp = acquire_lock_for_request(&client, &fresh, None).await;
+        assert!(fresh_resp.success);
+        assert!(client.release(&fresh.lock_id).await.expect("release fresh lock"));
     }
 }

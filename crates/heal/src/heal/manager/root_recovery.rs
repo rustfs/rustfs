@@ -689,6 +689,46 @@ async fn read_source(disk: &DiskStore, path: &str) -> Result<Option<RootHealSour
     }))
 }
 
+const ROOT_RECOVERY_CAS_LOCK_RETRY_BACKOFFS_MS: [u64; 10] = [10, 15, 20, 30, 40, 50, 50, 50, 50, 50];
+
+fn is_transient_cas_lock_contention(err: &DiskError) -> bool {
+    matches!(err, DiskError::Io(io_err) if io_err.kind() == std::io::ErrorKind::WouldBlock)
+        && err.is_conditional_file_not_committed()
+}
+
+async fn retry_transient_cas_lock_contention<F, Fut>(mut op: F) -> std::result::Result<EcstoreConditionalFileUpdate, DiskError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<EcstoreConditionalFileUpdate, DiskError>>,
+{
+    let mut backoffs = ROOT_RECOVERY_CAS_LOCK_RETRY_BACKOFFS_MS.iter().copied();
+    loop {
+        match op().await {
+            Ok(update) => return Ok(update),
+            Err(err) if is_transient_cas_lock_contention(&err) => {
+                let Some(delay_ms) = backoffs.next() else {
+                    return Err(err);
+                };
+                sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub(super) async fn compare_and_update_with_lock_retry(
+    disk: &DiskStore,
+    volume: &str,
+    path: &str,
+    expected: Option<EcstoreDiskBytes>,
+    replacement: Option<EcstoreDiskBytes>,
+) -> std::result::Result<EcstoreConditionalFileUpdate, DiskError> {
+    retry_transient_cas_lock_contention(|| {
+        EcstoreDiskAPI::compare_and_update_file(disk.as_ref(), volume, path, expected.clone(), replacement.clone())
+    })
+    .await
+}
+
 fn decode_quarantine(task_id: &str, record_kind: RootHealRecordKind, bytes: &[u8]) -> Result<RootHealQuarantine> {
     let marker: RootHealQuarantine = serde_json::from_slice(bytes)
         .map_err(|error| Error::Other(format!("Invalid root heal quarantine marker {task_id}: {error}")))?;
@@ -908,9 +948,7 @@ impl RootHealRecovery {
     ) -> Result<RootHealQuarantine> {
         let marker = encode_quarantine(task_id, record_kind, source, reason)?;
         let path = quarantine_path(record_kind, task_id)?;
-        let result =
-            EcstoreDiskAPI::compare_and_update_file(owner.as_ref(), RUSTFS_META_BUCKET, &path, None, Some(marker.clone()))
-                .await?;
+        let result = compare_and_update_with_lock_retry(owner, RUSTFS_META_BUCKET, &path, None, Some(marker.clone())).await?;
         let marker_bytes = match result {
             EcstoreConditionalFileUpdate::Updated => marker,
             EcstoreConditionalFileUpdate::Mismatch => read_bounded(owner, &path)
@@ -1150,7 +1188,7 @@ impl RootHealRecovery {
         // RUSTFS_COMPAT_TODO(backlog-2519): preserve rollback fences. Remove after supported readers accept standalone reports.
         // A crash before the marker leaves the pending responsibility intact.
         write_report(&disk, task_id, &RootHealReport::from_completed(terminal, completed)).await?;
-        match EcstoreDiskAPI::compare_and_update_file(disk.as_ref(), RUSTFS_META_BUCKET, &path, None, Some(bytes.into())).await? {
+        match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &path, None, Some(bytes.into())).await? {
             EcstoreConditionalFileUpdate::Updated => Ok(pending),
             _ => Err(Error::Other(format!("Root heal terminal record changed for {task_id}"))),
         }
@@ -1187,14 +1225,7 @@ impl RootHealRecovery {
             }
             intent.cluster_scope = previous.cluster_scope;
             let bytes = intent.encode()?;
-            return match EcstoreDiskAPI::compare_and_update_file(
-                disk.as_ref(),
-                RUSTFS_META_BUCKET,
-                &path,
-                Some(expected),
-                Some(bytes),
-            )
-            .await?
+            return match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &path, Some(expected), Some(bytes)).await?
             {
                 EcstoreConditionalFileUpdate::Updated => Ok(()),
                 _ => Err(Error::Other(format!("Root heal recovery record changed for {}", request.id))),
@@ -1208,9 +1239,7 @@ impl RootHealRecovery {
         }
         let mut last_not_committed = None;
         for disk in &disks {
-            match EcstoreDiskAPI::compare_and_update_file(disk.as_ref(), RUSTFS_META_BUCKET, &path, None, Some(bytes.clone()))
-                .await
-            {
+            match compare_and_update_with_lock_retry(disk, RUSTFS_META_BUCKET, &path, None, Some(bytes.clone())).await {
                 Ok(EcstoreConditionalFileUpdate::Updated) => return Ok(()),
                 Ok(_) => return Err(Error::Other(format!("Root heal recovery record changed for {}", request.id))),
                 Err(error) if error.is_conditional_file_not_committed() => last_not_committed = Some(error),
@@ -1266,14 +1295,8 @@ impl RootHealRecovery {
         }
         intent.cluster_scope = Some(scope.clone());
         let bytes = intent.encode()?;
-        match EcstoreDiskAPI::compare_and_update_file(
-            disk.as_ref(),
-            RUSTFS_META_BUCKET,
-            &intent_path(&task.id)?,
-            Some(expected),
-            Some(bytes),
-        )
-        .await?
+        match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(&task.id)?, Some(expected), Some(bytes))
+            .await?
         {
             EcstoreConditionalFileUpdate::Updated => Ok(()),
             _ => Err(Error::InvalidCheckpoint("Administrator cluster checkpoint owner changed".to_string())),
@@ -1296,15 +1319,7 @@ impl RootHealRecovery {
         let Some((disk, bytes)) = Self::find(&self.disks().await?, task_id).await? else {
             return Ok(false);
         };
-        match EcstoreDiskAPI::compare_and_update_file(
-            disk.as_ref(),
-            RUSTFS_META_BUCKET,
-            &intent_path(task_id)?,
-            Some(bytes),
-            None,
-        )
-        .await?
-        {
+        match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(task_id)?, Some(bytes), None).await? {
             EcstoreConditionalFileUpdate::Updated => Ok(true),
             _ => Err(Error::Other(format!("Root heal recovery record changed while retiring {task_id}"))),
         }
@@ -1334,14 +1349,8 @@ impl RootHealRecovery {
         };
         intent.retry_attempts = intent.retry_attempts.max(task.retry_attempts);
         let bytes = intent.encode()?;
-        match EcstoreDiskAPI::compare_and_update_file(
-            disk.as_ref(),
-            RUSTFS_META_BUCKET,
-            &intent_path(&task.id)?,
-            Some(expected),
-            Some(bytes),
-        )
-        .await?
+        match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(&task.id)?, Some(expected), Some(bytes))
+            .await?
         {
             EcstoreConditionalFileUpdate::Updated => Ok(()),
             _ => Err(Error::Other(format!("Root heal recovery record changed while checkpointing {}", task.id))),
@@ -1360,14 +1369,8 @@ impl RootHealRecovery {
         let disks = self.disks().await?;
         if Self::find_terminal(&disks, task_id).await?.is_some() {
             if let Some((disk, bytes)) = Self::find(&disks, task_id).await? {
-                match EcstoreDiskAPI::compare_and_update_file(
-                    disk.as_ref(),
-                    RUSTFS_META_BUCKET,
-                    &intent_path(task_id)?,
-                    Some(bytes),
-                    None,
-                )
-                .await?
+                match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(task_id)?, Some(bytes), None)
+                    .await?
                 {
                     EcstoreConditionalFileUpdate::Updated => {}
                     _ => return Err(Error::Other(format!("Root heal recovery record changed while cancelling {task_id}"))),
@@ -1383,15 +1386,7 @@ impl RootHealRecovery {
         let terminal = RootHealTerminal::cancelled(task_id, &heal_type, pending.options)?;
         let completed = terminal.clone().into_completed();
         let _ = Self::persist_terminal_locked(&disks, task_id, terminal, &completed).await?;
-        match EcstoreDiskAPI::compare_and_update_file(
-            disk.as_ref(),
-            RUSTFS_META_BUCKET,
-            &intent_path(task_id)?,
-            Some(bytes),
-            None,
-        )
-        .await?
-        {
+        match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(task_id)?, Some(bytes), None).await? {
             EcstoreConditionalFileUpdate::Updated => Ok(true),
             _ => Err(Error::Other(format!("Root heal recovery record changed while cancelling {task_id}"))),
         }
@@ -1424,14 +1419,7 @@ impl RootHealRecovery {
             return Err(Error::Io(std::io::Error::other("injected failure after terminal report publication")));
         }
         if let Some((disk, bytes)) = pending {
-            match EcstoreDiskAPI::compare_and_update_file(
-                disk.as_ref(),
-                RUSTFS_META_BUCKET,
-                &intent_path(task_id)?,
-                Some(bytes),
-                None,
-            )
-            .await?
+            match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(task_id)?, Some(bytes), None).await?
             {
                 EcstoreConditionalFileUpdate::Updated => {
                     if matches!(heal_type, HealType::ErasureSet { .. }) && CheckpointManager::has_checkpoint(&disk, task_id).await
@@ -1589,8 +1577,8 @@ impl RootHealRecovery {
                 continue;
             }
             if let Some((pending_disk, pending_bytes)) = Self::find(&disks, &task_id).await? {
-                match EcstoreDiskAPI::compare_and_update_file(
-                    pending_disk.as_ref(),
+                match compare_and_update_with_lock_retry(
+                    &pending_disk,
                     RUSTFS_META_BUCKET,
                     &intent_path(&task_id)?,
                     Some(pending_bytes),
@@ -1624,8 +1612,8 @@ impl RootHealRecovery {
                     break;
                 }
             }
-            match EcstoreDiskAPI::compare_and_update_file(
-                terminal_disk.as_ref(),
+            match compare_and_update_with_lock_retry(
+                &terminal_disk,
                 RUSTFS_META_BUCKET,
                 &terminal_path(&task_id)?,
                 Some(terminal_bytes),
@@ -1772,5 +1760,135 @@ impl HealManager {
         }
         publish_heal_queue_length(&queue);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retry_transient_cas_lock_contention_does_not_retry_non_would_block_or_unmarked_errors() {
+        use std::sync::atomic::AtomicUsize;
+
+        let fatal_attempts = AtomicUsize::new(0);
+        let fatal_err = retry_transient_cas_lock_contention(|| {
+            fatal_attempts.fetch_add(1, Ordering::AcqRel);
+            async { Err(DiskError::FileCorrupt) }
+        })
+        .await
+        .expect_err("non-WouldBlock error must fail immediately");
+        assert_eq!(fatal_err, DiskError::FileCorrupt);
+        assert_eq!(fatal_attempts.load(Ordering::Acquire), 1);
+
+        let unmarked_attempts = AtomicUsize::new(0);
+        let unmarked_err = retry_transient_cas_lock_contention(|| {
+            unmarked_attempts.fetch_add(1, Ordering::AcqRel);
+            async { Err(DiskError::Io(std::io::Error::from(std::io::ErrorKind::WouldBlock))) }
+        })
+        .await
+        .expect_err("unmarked WouldBlock must fail closed without retrying");
+        assert!(matches!(
+            &unmarked_err,
+            DiskError::Io(io_err) if io_err.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert!(!unmarked_err.is_conditional_file_not_committed());
+        assert_eq!(unmarked_attempts.load(Ordering::Acquire), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compare_and_update_with_lock_retry_succeeds_after_transient_would_block() {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::TempDir::new().expect("temporary CAS retry disk");
+        let endpoint = Endpoint::try_from(temp.path().to_string_lossy().as_ref()).expect("disk endpoint");
+        let disk = crate::heal::new_disk(
+            &endpoint,
+            &crate::heal::DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("local disk");
+        match EcstoreDiskAPI::make_volume(disk.as_ref(), RUSTFS_META_BUCKET).await {
+            Ok(()) | Err(DiskError::VolumeExists) => {}
+            Err(error) => panic!("metadata volume setup failed: {error}"),
+        }
+
+        // Capture a genuine LocalDisk conditional_file_not_committed(WouldBlock) error
+        // produced when `.rustfs-cas.lock` is held.
+        let lock_path = temp.path().join(RUSTFS_META_BUCKET).join(".rustfs-cas.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open CAS lock file");
+        lock_file.lock().expect("acquire exclusive CAS lock");
+        let contended_err = EcstoreDiskAPI::compare_and_update_file(
+            disk.as_ref(),
+            RUSTFS_META_BUCKET,
+            "cas-probe.json",
+            None,
+            Some(EcstoreDiskBytes::from_static(b"probe")),
+        )
+        .await
+        .expect_err("contended CAS must return WouldBlock");
+        assert!(
+            is_transient_cas_lock_contention(&contended_err),
+            "expected conditional_file_not_committed(WouldBlock), got {contended_err:?}"
+        );
+        drop(lock_file);
+
+        // Succeeds when the first 2 attempts return conditional_file_not_committed(WouldBlock).
+        let retry_attempts = AtomicUsize::new(0);
+        let retry_result = retry_transient_cas_lock_contention(|| {
+            let attempt = retry_attempts.fetch_add(1, Ordering::AcqRel);
+            let err = contended_err.clone();
+            async move {
+                if attempt < 2 {
+                    Err(err)
+                } else {
+                    Ok(EcstoreConditionalFileUpdate::Updated)
+                }
+            }
+        })
+        .await;
+        assert_eq!(retry_result.expect("3rd attempt must succeed"), EcstoreConditionalFileUpdate::Updated);
+        assert_eq!(retry_attempts.load(Ordering::Acquire), 3);
+
+        // End-to-end against a real transiently-locked `.rustfs-cas.lock` on LocalDisk.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("reopen CAS lock file");
+        lock_file.lock().expect("re-acquire exclusive CAS lock");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(35));
+            drop(lock_file);
+        });
+        let outcome = compare_and_update_with_lock_retry(
+            &disk,
+            RUSTFS_META_BUCKET,
+            "cas-retry-e2e.json",
+            None,
+            Some(EcstoreDiskBytes::from_static(b"committed")),
+        )
+        .await
+        .expect("transient CAS contention must recover via bounded retry");
+        releaser.join().expect("lock releaser thread should finish");
+        assert_eq!(outcome, EcstoreConditionalFileUpdate::Updated);
+        assert_eq!(
+            EcstoreDiskAPI::read_all(disk.as_ref(), RUSTFS_META_BUCKET, "cas-retry-e2e.json")
+                .await
+                .expect("committed CAS file should be readable"),
+            EcstoreDiskBytes::from_static(b"committed")
+        );
     }
 }

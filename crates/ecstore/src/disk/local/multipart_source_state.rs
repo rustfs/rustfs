@@ -5,7 +5,9 @@
 
 use super::{LocalDisk, multipart_staging::MultipartCommitStaging};
 use crate::disk::multipart_source::*;
-use crate::disk::{DiskAPI, DiskError, Error, RUSTFS_META_MULTIPART_BUCKET, Result, STORAGE_FORMAT_FILE, os};
+use crate::disk::{
+    DiskAPI, DiskError, Error, RUSTFS_META_MULTIPART_BUCKET, Result, STORAGE_FORMAT_FILE, STORAGE_FORMAT_FILE_BACKUP, os,
+};
 use bytes::Bytes;
 use rustfs_filemeta::{FileInfo, FileInfoOpts, FileMeta, get_file_info};
 use serde::{Deserialize, Serialize};
@@ -1423,6 +1425,9 @@ impl SourceStore {
         let target = object.join(STORAGE_FORMAT_FILE);
         let base = self.base.clone();
         let root = self.publication_root.clone();
+        let rollback_cleanup = predecessor
+            .as_deref()
+            .and_then(|bytes| overwrite_rollback_data_dir_for_metadata(bytes, publication.version_id.unwrap_or_default()));
         os::run_blocking_namespace_operation(lease, move || {
             let _pin = os::pin_multipart_source_directory(&object, &base, &root)?;
             if already_undone {
@@ -1436,6 +1441,26 @@ impl SourceStore {
                 std::fs::remove_file(&target)?;
                 os::fsync_dir_std(&object)?;
             }
+            if let Some((rollback_dir, is_synthetic_dir)) = rollback_cleanup {
+                let rollback_parent = object.join(rollback_dir.to_string());
+                let backup_path = rollback_parent.join(STORAGE_FORMAT_FILE_BACKUP);
+                match std::fs::remove_file(&backup_path) {
+                    Ok(()) => {
+                        let removed_dir = is_synthetic_dir && std::fs::remove_dir(&rollback_parent).is_ok();
+                        if removed_dir {
+                            let _ = os::fsync_dir_std(&object);
+                        } else {
+                            let _ = os::fsync_dir_std(&rollback_parent);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        if is_synthetic_dir && std::fs::remove_dir(&rollback_parent).is_ok() {
+                            let _ = os::fsync_dir_std(&object);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
             Ok(())
         })
         .await?;
@@ -1446,6 +1471,22 @@ impl SourceStore {
         state.undo.as_mut().ok_or(DiskError::FileCorrupt)?.target_undone = true;
         Ok(())
     }
+}
+
+fn overwrite_rollback_data_dir_for_metadata(bytes: &[u8], version_id: Uuid) -> Option<(Uuid, bool)> {
+    if !FileMeta::is_xl2_v1_format(bytes) {
+        return None;
+    }
+    let Ok(xlmeta) = FileMeta::load(bytes) else {
+        return None;
+    };
+    if let Some(old_data_dir) = xlmeta.find_unshared_data_dir_for_version(Some(version_id)) {
+        return Some((old_data_dir, false));
+    }
+    if xlmeta.find_version(Some(version_id)).is_ok() {
+        return Some((super::inline_metadata_rollback_dir(version_id, &xlmeta), true));
+    }
+    None
 }
 
 pub(super) fn load_source(
@@ -2073,6 +2114,7 @@ pub(super) struct NativeMultipartPublication {
     capability: parking_lot::Mutex<Option<MultipartUndoCapability>>,
     validated_prepared: parking_lot::Mutex<Option<ValidatedPreparedPublication>>,
     deferred_initial: parking_lot::Mutex<Option<DeferredInitialPublication>>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub legacy: bool,
 }
 
@@ -3068,5 +3110,45 @@ mod target_receipt_tests {
         hash.update([0]);
         verify_synced_target(&dir, &base, &root, length, hash.finalize().into()).expect("matching receipt");
         assert!(verify_synced_target(&dir, &base, &root, length - 1, [0; 32]).is_err());
+    }
+
+    #[test]
+    fn overwrite_rollback_data_dir_derives_real_and_synthetic_dirs() {
+        let now = time::OffsetDateTime::now_utc();
+        let data_dir = Uuid::new_v4();
+        let mut non_inline = FileInfo::new("object", 2, 2);
+        non_inline.version_id = Some(Uuid::nil());
+        non_inline.mod_time = Some(now);
+        non_inline.data_dir = Some(data_dir);
+        non_inline.size = 4;
+        non_inline.erasure.index = 1;
+        non_inline.add_object_part(1, "part-etag".to_owned(), 4, None, 4, None, None);
+        let mut non_inline_meta = FileMeta::new();
+        non_inline_meta.add_version(non_inline).expect("non-inline version");
+        let non_inline_bytes = non_inline_meta.marshal_msg().expect("marshal non-inline meta");
+        assert_eq!(
+            overwrite_rollback_data_dir_for_metadata(&non_inline_bytes, Uuid::nil()),
+            Some((data_dir, false))
+        );
+        assert_eq!(overwrite_rollback_data_dir_for_metadata(&non_inline_bytes, Uuid::new_v4()), None);
+
+        let mut inline = FileInfo::new("object", 2, 2);
+        inline.version_id = Some(Uuid::nil());
+        inline.mod_time = Some(now);
+        inline.data_dir = None;
+        inline.data = Some(Bytes::from_static(b"inline"));
+        inline.size = 6;
+        inline.erasure.index = 1;
+        inline.set_inline_data();
+        let mut inline_meta = FileMeta::new();
+        inline_meta.add_version(inline).expect("inline version");
+        let inline_bytes = inline_meta.marshal_msg().expect("marshal inline meta");
+        let expected_synthetic = super::super::inline_metadata_rollback_dir(Uuid::nil(), &inline_meta);
+        assert_eq!(
+            overwrite_rollback_data_dir_for_metadata(&inline_bytes, Uuid::nil()),
+            Some((expected_synthetic, true))
+        );
+        assert_eq!(overwrite_rollback_data_dir_for_metadata(&inline_bytes, Uuid::new_v4()), None);
+        assert_eq!(overwrite_rollback_data_dir_for_metadata(b"corrupt", Uuid::nil()), None);
     }
 }
