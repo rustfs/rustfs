@@ -694,6 +694,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evaluator_allows_noncurrent_expiration_after_retention_is_cleared() {
+        let evaluator =
+            Evaluator::new(noncurrent_expiration_lifecycle()).with_lock_retention(Some(lock_enabled_without_default_retention()));
+        let successor_time = OffsetDateTime::now_utc() - time::Duration::days(2);
+        // PutObjectRetention persists a cleared retention as empty values.
+        let user_defined = HashMap::from([
+            (metadata_keys::OBJECT_LOCK_MODE.to_string(), String::new()),
+            (metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), String::new()),
+        ]);
+        let noncurrent = ObjectOpts {
+            name: "logs/object".to_string(),
+            mod_time: Some(successor_time - time::Duration::days(1)),
+            successor_mod_time: Some(successor_time),
+            version_id: Some(Uuid::new_v4()),
+            is_latest: false,
+            num_versions: 1,
+            user_defined,
+            ..Default::default()
+        };
+
+        let events = evaluator
+            .eval(&[noncurrent])
+            .await
+            .expect("lifecycle evaluation should succeed");
+
+        assert_eq!(events[0].action, IlmAction::DeleteVersionAction);
+    }
+
+    #[tokio::test]
     async fn evaluator_treats_explicit_null_as_an_exact_noncurrent_identity() {
         let lifecycle = current_and_noncurrent_expiration_lifecycle();
         let now = OffsetDateTime::now_utc();
