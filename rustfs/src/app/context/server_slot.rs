@@ -28,7 +28,8 @@
 use super::global::{AppContext, get_global_app_context};
 use crate::app::storage_api::context::{BootstrapLocalTarget, ECStore, InstanceContext};
 use arc_swap::ArcSwapOption;
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
+use url::Host;
 
 /// Lock-free, hot-reloadable cache for a server's heal-control topology fingerprint.
 #[derive(Default)]
@@ -77,7 +78,7 @@ impl HealTopologyFingerprintCache {
 #[derive(Default)]
 pub struct ServerContextSlot {
     app_context: ArcSwapOption<AppContext>,
-    bootstrap_target: Option<BootstrapLocalTarget>,
+    instance_ctx: Option<Arc<InstanceContext>>,
     #[cfg(feature = "internode-transport")]
     peer_control: std::sync::Weak<crate::app::storage_api::context::InstalledControlService>,
     heal_topology_fingerprint: Arc<HealTopologyFingerprintCache>,
@@ -97,7 +98,7 @@ impl ServerContextSlot {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             app_context: ArcSwapOption::const_empty(),
-            bootstrap_target: None,
+            instance_ctx: None,
             #[cfg(feature = "internode-transport")]
             peer_control: std::sync::Weak::new(),
             heal_topology_fingerprint: Arc::new(HealTopologyFingerprintCache::new()),
@@ -107,7 +108,7 @@ impl ServerContextSlot {
     /// Bind the listener to its foundation before it can accept requests.
     pub fn with_instance_context(ctx: Arc<InstanceContext>) -> Arc<Self> {
         Arc::new(Self {
-            bootstrap_target: Some(BootstrapLocalTarget::new(ctx)),
+            instance_ctx: Some(ctx),
             ..Self::default()
         })
     }
@@ -118,7 +119,7 @@ impl ServerContextSlot {
         control: Option<&Arc<crate::app::storage_api::context::InstalledControlService>>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            bootstrap_target: Some(BootstrapLocalTarget::new(ctx)),
+            instance_ctx: Some(ctx),
             peer_control: control.map(Arc::downgrade).unwrap_or_default(),
             ..Self::default()
         })
@@ -140,8 +141,7 @@ impl ServerContextSlot {
     /// Repeated installation, even of the same Arc, is an explicit conflict.
     pub fn try_install(&self, context: Arc<AppContext>) -> std::io::Result<()> {
         if self
-            .bootstrap_target
-            .as_ref()
+            .bootstrap_target()
             .is_some_and(|target| !target.is_for_store(&context.object_store()))
         {
             return Err(std::io::Error::new(
@@ -163,8 +163,7 @@ impl ServerContextSlot {
     /// foundation during a live zero-downtime topology hot-reload.
     pub fn swap_app_context(&self, context: Arc<AppContext>) -> std::io::Result<Arc<AppContext>> {
         if self
-            .bootstrap_target
-            .as_ref()
+            .bootstrap_target()
             .is_some_and(|target| !target.is_for_store(&context.object_store()))
         {
             return Err(std::io::Error::new(
@@ -187,7 +186,26 @@ impl ServerContextSlot {
 
     /// Immutable, restricted startup capability; never resolves an ambient store.
     pub fn bootstrap_target(&self) -> Option<BootstrapLocalTarget> {
-        self.bootstrap_target.clone()
+        self.instance_ctx.clone().map(BootstrapLocalTarget::new)
+    }
+
+    /// Read peer hostnames and IP literals from this listener's own topology, including before
+    /// the application context is installed.
+    pub(crate) fn transport_peer_hosts(&self) -> HashSet<Host<String>> {
+        self.instance_ctx
+            .as_ref()
+            .and_then(|instance| instance.endpoints())
+            .or_else(|| self.installed_object_store()?.instance_endpoints())
+            .map(|pools| {
+                pools
+                    .as_ref()
+                    .iter()
+                    .flat_map(|pool| pool.endpoints.as_ref())
+                    .filter(|endpoint| endpoint.url.scheme() != "file")
+                    .filter_map(|endpoint| endpoint.url.host().map(|host| host.to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// This server's installed application context, if startup has completed.
@@ -236,6 +254,45 @@ mod tests {
         let slot = ServerContextSlot::new();
         assert_eq!(slot.app_context().is_some(), get_global_app_context().is_some());
         assert_eq!(slot.object_store().is_some(), get_global_app_context().is_some());
+    }
+
+    #[test]
+    fn transport_peer_hosts_use_the_startup_instance_and_ignore_ports() {
+        use super::{Host, InstanceContext};
+        use crate::storage_api::cluster::{Endpoint, EndpointServerPools, Endpoints, PoolEndpoints};
+
+        let instance = Arc::new(InstanceContext::new());
+        let endpoints = [
+            "http://192.0.2.10:80/drive",
+            "https://[2001:db8::10]:443/drive",
+            "https://peer.test:443/drive",
+            "http://peer.test:9000/drive",
+            "/local/drive",
+        ]
+        .into_iter()
+        .map(|url| Endpoint::try_from(url).unwrap())
+        .collect::<Vec<_>>();
+        instance.set_endpoints(EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: endpoints.len(),
+            endpoints: Endpoints::from(endpoints),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]));
+
+        let slot = ServerContextSlot::with_instance_context(instance);
+        assert!(slot.installed_app_context().is_none());
+        assert_eq!(
+            slot.transport_peer_hosts(),
+            [
+                Host::Ipv4([192, 0, 2, 10].into()),
+                Host::Ipv6("2001:db8::10".parse().unwrap()),
+                Host::Domain("peer.test".into()),
+            ]
+            .into()
+        );
+        assert!(ServerContextSlot::new().transport_peer_hosts().is_empty());
     }
 
     #[test]
