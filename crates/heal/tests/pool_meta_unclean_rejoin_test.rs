@@ -104,7 +104,10 @@ async fn assert_unclean_pool_metadata_repair(disk_count: usize) {
     let target_dir = target_head.parent().unwrap();
     let original = before[TARGET].current.as_ref().expect("target starts with pool metadata");
     let expected = file_info(original);
-    assert_eq!((expected.erasure.data_blocks, expected.erasure.parity_blocks), (6, 6));
+    assert_eq!(
+        (expected.erasure.data_blocks, expected.erasure.parity_blocks),
+        (disk_count.div_ceil(2), disk_count / 2)
+    );
     let admitted: Vec<_> = disks
         .iter()
         .zip(&before)
