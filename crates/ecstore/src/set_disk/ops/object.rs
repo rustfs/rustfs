@@ -5872,7 +5872,7 @@ impl SetDisks {
                                 self.update_object_meta_with_opts(
                                     bucket,
                                     object,
-                                    existing_fi.clone(),
+                                    &existing_fi,
                                     &existing_disks,
                                     &UpdateMetadataOpts {
                                         replace_user_metadata: true,
@@ -9949,7 +9949,7 @@ impl SetDisks {
             });
         }
 
-        self.update_object_meta(bucket, object, fi.clone(), &disks).await?;
+        self.update_object_meta(bucket, object, &fi, &disks).await?;
 
         Ok(ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended))
     }
@@ -11051,7 +11051,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             self.update_object_meta_with_opts(
                 src_bucket,
                 src_object,
-                fi.clone(),
+                &fi,
                 &online_disks,
                 &UpdateMetadataOpts {
                     replace_user_metadata: true,
@@ -13193,10 +13193,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         if replication_validate_only {
             return Ok(obj_info);
         }
-
-        for (k, v) in obj_info.user_defined.iter() {
-            fi.metadata.insert(k.clone(), v.clone());
-        }
+        drop(obj_info);
 
         if let Some(mt) = &opts.eval_metadata
             && merge_evaluated_metadata(&mut fi.metadata, mt)?
@@ -13213,13 +13210,18 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             fi.version_id = Uuid::parse_str(version_id).ok();
         }
 
-        self.update_object_meta(bucket, object, fi.clone(), &online_disks)
+        self.update_object_meta(bucket, object, &fi, &online_disks)
             .await
             .map_err(|e| to_object_err(e.into(), vec![bucket, object]))?;
 
         self.invalidate_get_object_metadata_cache(bucket, object).await;
 
-        Ok(ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended))
+        Ok(ObjectInfo::from_owned_file_info(
+            fi,
+            bucket,
+            object,
+            opts.versioned || opts.version_suspended,
+        ))
     }
 
     #[tracing::instrument(level = "trace", skip(self))]
@@ -17669,7 +17671,7 @@ mod metadata_mutation_generation_tests {
             .insert(category_key.to_string(), "2026-09-03T00:00:01Z".to_string());
         rebuild_file_info_replication_state(&mut fi);
         set_disks
-            .update_object_meta(bucket, object, fi, &disks)
+            .update_object_meta(bucket, object, &fi, &disks)
             .await
             .expect("mixed-case legacy metadata should be persisted");
         set_disks.invalidate_get_object_metadata_cache(bucket, object).await;
@@ -18444,7 +18446,7 @@ mod metadata_mutation_generation_tests {
         let mut fi = fi;
         rustfs_utils::http::insert_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_PART_CHECKSUMS, value.to_string());
         set_disks
-            .update_object_meta(bucket, object, fi, &disks)
+            .update_object_meta(bucket, object, &fi, &disks)
             .await
             .expect("checksum sidecar should be persisted");
         set_disks.invalidate_get_object_metadata_cache(bucket, object).await;
@@ -18880,7 +18882,7 @@ mod metadata_mutation_generation_tests {
         fi.metadata
             .insert(minio_key.clone(), r#"[[1,[["CRC32C","AQAAAA=="]]]]"#.to_string());
         set_disks
-            .update_object_meta(bucket, conflicting_object, fi, &disks)
+            .update_object_meta(bucket, conflicting_object, &fi, &disks)
             .await
             .expect("conflicting aliases should be persisted for the fail-closed regression");
         set_disks
@@ -19050,7 +19052,7 @@ mod transition_commit_failure_tests {
             r#"[[1,[["CRC32C","AAAAAA=="]]],[2,[["CRC32C","AQAAAA=="]]]]"#.to_string(),
         );
         set_disks
-            .update_object_meta(bucket, object, source_fi, &online_disks)
+            .update_object_meta(bucket, object, &source_fi, &online_disks)
             .await
             .expect("source checksum sidecar should be persisted before transition");
         set_disks.invalidate_get_object_metadata_cache(bucket, object).await;
@@ -19647,7 +19649,7 @@ mod transition_commit_failure_tests {
         assert_ne!(known_state, rustfs_filemeta::TransitionVersionState::Unknown);
         source_fi.metadata.extend(restore_metadata(operation_id, true));
         set_disks
-            .update_object_meta(bucket, object, source_fi, &online_disks)
+            .update_object_meta(bucket, object, &source_fi, &online_disks)
             .await
             .expect("restore markers should be persisted");
 
@@ -22006,7 +22008,7 @@ mod transition_upload_integrity_tests {
             r#"[[1,[["CRC32C","AAAAAA=="]]]]"#.to_string(),
         );
         set_disks
-            .update_object_meta(bucket, object, source_fi, &online_disks)
+            .update_object_meta(bucket, object, &source_fi, &online_disks)
             .await
             .expect("source checksum sidecar should be persisted");
         let tier_name = format!("COLDTIER{}", &Uuid::new_v4().simple().to_string()[..8]).to_uppercase();
@@ -27840,7 +27842,7 @@ mod put_object_tags_early_stop_regression_tests {
                     r#"[[1,[["CRC32C","AAAAAA=="]]]]"#.to_string(),
                 );
                 set_disks
-                    .update_object_meta(bucket, object, fi, &disks)
+                    .update_object_meta(bucket, object, &fi, &disks)
                     .await
                     .expect("checksum sidecar should be persisted before tagging");
                 set_disks.invalidate_get_object_metadata_cache(bucket, object).await;
