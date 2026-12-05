@@ -766,6 +766,328 @@ def check_catalog_fault_listing(root: Path, listing: Path, junit: Path | None = 
         return [f"Catalog feature test evidence: {error}"]
 
 
+PRODUCTION_DST_FEATURE = "dst"
+PRODUCTION_DST_SUITE = "rustfs-ecstore::dst_production_ecstore"
+PRODUCTION_DST_SOURCE = "crates/ecstore/tests/dst_production_ecstore.rs"
+PRODUCTION_DST_CLIPPY_CMD = (
+    "cargo clippy --locked -p rustfs-ecstore --features dst --lib --test dst_production_ecstore -- -D warnings"
+)
+PRODUCTION_DST_LIST_CMD = (
+    "cargo nextest list --locked --profile ci -p rustfs-ecstore --features dst --test dst_production_ecstore --message-format json"
+)
+PRODUCTION_DST_RUN_CMD = (
+    "cargo nextest run --locked --profile ci -p rustfs-ecstore --features dst --test dst_production_ecstore --no-tests fail"
+)
+PRODUCTION_DST_WIRING_LIST_CMD = (
+    "python3 scripts/check_test_wiring.py --check-production-dst artifacts/production-dst/test-listing.json"
+)
+PRODUCTION_DST_EVIDENCE_CMD = (
+    "python3 scripts/ci_test_artifact.py evidence artifacts/production-dst/test-listing.json target/nextest/ci/junit.xml"
+)
+PRODUCTION_DST_WIRING_JUNIT_CMD = (
+    "python3 scripts/check_test_wiring.py --check-production-dst artifacts/production-dst/test-listing.json target/nextest/ci/junit.xml"
+)
+
+
+def _step_run_lines(step_lines: list[str]) -> list[str]:
+    """Extract normalized active shell lines from a workflow step without PyYAML."""
+    for idx, line in enumerate(step_lines):
+        stripped = line.strip()
+        if stripped.startswith("run:"):
+            value = stripped[4:].strip()
+            if value and value not in ("|", "|-", "|+", ">", ">-", ">+"):
+                raw_script = value
+            else:
+                indent = len(line) - len(line.lstrip())
+                body_lines: list[str] = []
+                for sub in step_lines[idx + 1:]:
+                    if sub.strip() and len(sub) - len(sub.lstrip()) <= indent:
+                        break
+                    body_lines.append(sub[indent + 2:] if len(sub) > indent + 2 else "")
+                raw_script = "\n".join(body_lines)
+            joined = re.sub(r"\\\n[ \t]*", " ", raw_script)
+            active: list[str] = []
+            for raw in joined.splitlines():
+                line_text = raw.strip()
+                if not line_text or line_text.startswith("#"):
+                    continue
+                active.append(re.sub(r"\s+", " ", line_text))
+            return active
+    return []
+
+
+def _needs_contains(job_lines: list[str], target: str) -> bool:
+    for idx, line in enumerate(job_lines):
+        code_line = line.split("#", 1)[0].strip()
+        if code_line.startswith("needs:"):
+            rest = code_line[6:].strip()
+            if rest:
+                items = [item.strip().strip("'\"") for item in rest.strip("[]").split(",") if item.strip()]
+                return target in items
+            indent = len(line) - len(line.lstrip())
+            items = []
+            for sub in job_lines[idx + 1:]:
+                if not sub.strip() or sub.lstrip().startswith("#"):
+                    continue
+                if len(sub) - len(sub.lstrip()) <= indent:
+                    break
+                entry = sub.split("#", 1)[0].strip()
+                if entry.startswith("- "):
+                    items.append(entry[2:].strip().strip("'\""))
+            return target in items
+    return False
+
+
+def production_dst_test_names(root: Path) -> set[str]:
+    """Discover all unconditional production DST tests from crates/ecstore."""
+    manifest = tomllib.loads((root / "crates/ecstore/Cargo.toml").read_text())
+    require(manifest.get("package", {}).get("name") == "rustfs-ecstore", "wrong ECStore package")
+    features = manifest.get("features", {})
+    dst_deps = features.get(PRODUCTION_DST_FEATURE)
+    require(
+        isinstance(dst_deps, list)
+        and "dep:rustfs-dst-runtime" in dst_deps
+        and "dep:rustfs-dst-faults" in dst_deps,
+        "missing or incomplete ECStore dst Cargo feature",
+    )
+    source = root / PRODUCTION_DST_SOURCE
+    original = source.read_text()
+    code = rust_code_only(original)
+    crate_cfg = re.search(r'#!\[\s*cfg\s*\(\s*feature\s*=\s*"dst"\s*\)\s*\]', original)
+    require(
+        crate_cfg is not None and code[crate_cfg.start():crate_cfg.start() + 2] == "#!",
+        "production DST suite must be gated with #![cfg(feature = \"dst\")]",
+    )
+    attribute = r"#\[(?:tokio::)?test(?:\([^]\n]*\))?\]"
+    test_pattern = (
+        attribute
+        + r"\s*(?:#\[[^]\n]*\]\s*)*"
+        + r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(?P<test>\w+)\s*\("
+    )
+    module_pattern = r"(?:\bpub(?:\([^)]*\))?\s+)?\bmod\s+(?P<module>\w+)\s*(?P<module_end>[;{])"
+    tokens = re.compile(f"{test_pattern}|{module_pattern}|[{{}}]")
+    names: set[str] = set()
+    scopes: list[str | None] = []
+    test_count = 0
+    for token in tokens.finditer(code):
+        if token.group("module"):
+            if token.group("module_end") == "{":
+                require(all(scope is not None for scope in scopes), "production DST inline module nested outside a module")
+                scopes.append(token.group("module"))
+        elif token.group("test"):
+            test_count += 1
+            require(all(scope is not None for scope in scopes), "production DST test nested outside a module")
+            prefix = code[:token.start()]
+            boundary = max(prefix.rfind(";"), prefix.rfind("{"), prefix.rfind("}"))
+            attributes = code[boundary + 1:token.end()]
+            conditions = re.findall(r"#\[\s*(?:ignore|cfg(?:_attr)?)\b[^]]*\]", attributes)
+            require(
+                all(re.sub(r"\s+", "", condition) == "#[cfg(test)]" for condition in conditions),
+                "production DST tests must be unconditional and non-ignored",
+            )
+            name = "::".join([*scopes, token.group("test")])
+            require(name not in names, f"duplicate production DST test identity: {name}")
+            names.add(name)
+        elif token.group() == "{":
+            scopes.append(None)
+        else:
+            require(bool(scopes), "unbalanced production DST source braces")
+            scopes.pop()
+    require(not scopes, "unbalanced production DST source braces")
+    require(test_count == len(re.findall(attribute, code)), "unrecognized production DST test declaration")
+    require(bool(names), "production DST suite has no tests")
+    return names
+
+
+def check_production_dst_wiring(root: Path) -> list[str]:
+    """Ensure production DST tests remain wired, linted, and fail-closed in CI."""
+    try:
+        production_dst_test_names(root)
+        ci_lines = (root / ".github/workflows/ci.yml").read_text().splitlines()
+        jobs = yaml_block(ci_lines, "jobs", 0)
+        require(jobs is not None, "missing jobs block in .github/workflows/ci.yml")
+        job = yaml_block(jobs, "production-dst", 2)
+        require(job is not None, "missing production-dst job in .github/workflows/ci.yml")
+        require(
+            any(line.split("#", 1)[0].strip() == "runs-on: ubuntu-latest" for line in job),
+            "production-dst must run on ubuntu-latest",
+        )
+        require(
+            not any(re.match(r"    ['\"]?continue-on-error['\"]?\s*:", line) for line in job),
+            "production-dst job must not suppress failures",
+        )
+        required_checks = yaml_block(jobs, "required-checks", 2)
+        require(
+            required_checks is not None and _needs_contains(required_checks, "production-dst"),
+            "required-checks must depend on production-dst",
+        )
+        alert_job = yaml_block(jobs, "alert-on-failure", 2)
+        require(
+            alert_job is not None and _needs_contains(alert_job, "production-dst"),
+            "alert-on-failure must depend on production-dst",
+        )
+        setup_step = workflow_step_block(job, "./.github/actions/setup", key="uses")
+        require(setup_step is not None, "production-dst missing ./.github/actions/setup step")
+        setup_text = "\n".join(line.split("#", 1)[0] for line in setup_step[1])
+        require("cache-shared-key: ci-dst-hosted" in setup_text, "production-dst must read ci-dst-hosted cache")
+        require(
+            re.search(r"cache-save-if:\s*['\"]?false['\"]?\s*$", setup_text, re.MULTILINE) is not None,
+            "production-dst must set cache-save-if: 'false'",
+        )
+        clippy_step = workflow_step_block(job, "Run production DST clippy lints", key="name")
+        require(clippy_step is not None, "missing production DST clippy step")
+        require(
+            not any(re.match(r"        ['\"]?(?:if|continue-on-error)['\"]?\s*:", line) for line in clippy_step[1]),
+            "production DST clippy step must be unconditional and fail-closed",
+        )
+        clippy_lines = _step_run_lines(clippy_step[1])
+        require(
+            PRODUCTION_DST_CLIPPY_CMD in clippy_lines
+            and not any(re.search(r"\|\|\s*(?:true|:)\b|\bset\s+\+e\b", line) for line in clippy_lines),
+            "production DST clippy step must run clippy with --features dst and -D warnings without masking errors",
+        )
+        run_step = workflow_step_block(job, "Run production DST tests", key="name")
+        require(run_step is not None, "missing production DST execution step")
+        require(
+            not any(re.match(r"        ['\"]?(?:if|continue-on-error)['\"]?\s*:", line) for line in run_step[1]),
+            "production DST execution step must be unconditional and fail-closed",
+        )
+        run_lines = _step_run_lines(run_step[1])
+        require(
+            not any(re.search(r"\|\|\s*(?:true|:)\b|\bset\s+\+e\b|--run-ignored\b", line) for line in run_lines),
+            "production DST execution step must not mask failures or alter ignored selection",
+        )
+        required_sequence = (
+            (PRODUCTION_DST_LIST_CMD, f"{PRODUCTION_DST_LIST_CMD} > artifacts/production-dst/test-listing.json"),
+            (PRODUCTION_DST_WIRING_LIST_CMD, PRODUCTION_DST_WIRING_LIST_CMD),
+            (PRODUCTION_DST_RUN_CMD, None),
+            (PRODUCTION_DST_EVIDENCE_CMD, PRODUCTION_DST_EVIDENCE_CMD),
+            (PRODUCTION_DST_WIRING_JUNIT_CMD, PRODUCTION_DST_WIRING_JUNIT_CMD),
+        )
+        cursor = 0
+        for label, exact in required_sequence:
+            if exact is not None:
+                found = next((idx for idx in range(cursor, len(run_lines)) if run_lines[idx] == exact), None)
+            else:
+                found = next(
+                    (
+                        idx
+                        for idx in range(cursor, len(run_lines))
+                        if re.match(rf"^(?:NEXTEST_HIDE_PROGRESS_BAR=1 )?{re.escape(label)}(?: |$)", run_lines[idx])
+                    ),
+                    None,
+                )
+            require(found is not None, f"production DST run step missing ordered command: {label}")
+            cursor = found + 1
+
+        warm_lines = (root / ".github/workflows/cache-warm.yml").read_text().splitlines()
+        warm_jobs = yaml_block(warm_lines, "jobs", 0)
+        warm_job = yaml_block(warm_jobs or [], "warm-ci-dst", 2)
+        require(warm_job is not None, "missing warm-ci-dst job in .github/workflows/cache-warm.yml")
+        require(
+            any(line.split("#", 1)[0].strip() == "runs-on: ubuntu-latest" for line in warm_job),
+            "warm-ci-dst must run on ubuntu-latest",
+        )
+        warm_setup = workflow_step_block(warm_job, "./.github/actions/setup", key="uses")
+        require(warm_setup is not None, "warm-ci-dst missing ./.github/actions/setup step")
+        warm_setup_text = "\n".join(line.split("#", 1)[0] for line in warm_setup[1])
+        require("cache-shared-key: ci-dst-hosted" in warm_setup_text, "warm-ci-dst must own ci-dst-hosted cache")
+        require(
+            re.search(r"cache-save-if:\s*['\"]?true['\"]?\s*$", warm_setup_text, re.MULTILINE) is not None,
+            "warm-ci-dst must save ci-dst-hosted cache",
+        )
+        return []
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return [f"Production DST test wiring: {error}"]
+
+
+def check_production_dst_listing(root: Path, listing: Path, junit: Path | None = None) -> list[str]:
+    """Require every production DST source test to be selected, non-ignored, and cleanly executed."""
+    try:
+        require(not check_production_dst_wiring(root), "production DST CI workflow is not bound")
+        expected = production_dst_test_names(root)
+        suites = json.loads(listing.read_text())["rust-suites"]
+        require(
+            isinstance(suites, dict)
+            and all(
+                isinstance(suite, dict)
+                and isinstance(suite.get("testcases"), dict)
+                and all(isinstance(case, dict) for case in suite["testcases"].values())
+                for suite in suites.values()
+            ),
+            "invalid production DST listing suites",
+        )
+        dst_suite = suites.get(PRODUCTION_DST_SUITE, {})
+        require(dst_suite.get("status") == "listed", f"{PRODUCTION_DST_SUITE} suite is not listed")
+        tests = dst_suite.get("testcases", {})
+        selected = [
+            name
+            for suite in suites.values()
+            for name, case in suite["testcases"].items()
+            if case.get("filter-match", {}).get("status") == "matches"
+        ]
+        require(
+            len(selected) == len(expected) and set(selected) == expected,
+            "production DST listing has missing, extra, duplicate, or zero selected tests",
+        )
+        require(
+            all(
+                tests.get(name, {}).get("ignored") is False
+                and tests[name].get("filter-match", {}).get("status") == "matches"
+                for name in expected
+            ),
+            "production DST required test is ignored, absent, or filtered out",
+        )
+        if junit is not None:
+            report = ET.parse(junit).getroot()
+            require(
+                report.tag == "testsuites"
+                and report.get("failures") == "0"
+                and report.get("errors") == "0"
+                and report.get("skipped", "0") == "0",
+                "production DST JUnit report must be a clean nextest run",
+            )
+            bad_tags = ("skipped", "failure", "error", "flakyFailure", "flakyError", "rerunFailure", "rerunError")
+            executed: set[str] = set()
+            for suite in report.findall("testsuite"):
+                suite_name = suite.get("name", "")
+                cases = suite.findall("testcase")
+                if suite_name.startswith("@setup-script:"):
+                    setup_id = suite_name.removeprefix("@setup-script:")
+                    require(
+                        bool(setup_id)
+                        and len(cases) == 1
+                        and cases[0].get("name") == setup_id
+                        and cases[0].get("classname") == suite_name,
+                        "invalid production DST setup-script execution",
+                    )
+                    require(
+                        cases[0].get("status", "passed") == "passed"
+                        and not any(cases[0].find(tag) is not None for tag in bad_tags),
+                        "production DST setup-script did not pass cleanly",
+                    )
+                    continue
+                require(suite_name == PRODUCTION_DST_SUITE, f"unexpected production DST JUnit suite: {suite_name}")
+                for case in cases:
+                    case_name = case.get("name")
+                    require(
+                        isinstance(case_name, str)
+                        and case_name not in executed
+                        and case.get("classname") == PRODUCTION_DST_SUITE,
+                        "duplicate or misplaced production DST JUnit testcase",
+                    )
+                    require(
+                        case.get("status", "passed") == "passed"
+                        and not any(case.find(tag) is not None for tag in bad_tags),
+                        "production DST JUnit contains a skipped, failed, or retried test",
+                    )
+                    executed.add(case_name)
+            require(executed == expected, "production DST JUnit has missing or unexpected tests")
+        return []
+    except (OSError, ValueError, TypeError, KeyError, ET.ParseError) as error:
+        return [f"Production DST test evidence: {error}"]
+
+
 def module_preamble_allowed(source: str, code: str, offset: int, parent: Path,
                             module: str, root: Path | None) -> bool:
     prefix = code[:offset]
@@ -3769,6 +4091,7 @@ def write_scanner_heal_release_bundle_fixture(root: Path, directory: Path) -> Pa
 def validate(root: Path) -> list[str]:
     errors: list[str] = []
     errors.extend(check_core_fixtures(root))
+    errors.extend(check_production_dst_wiring(root))
     errors.extend(check_e2e_modules(root))
     errors.extend(check_vault_test_groups(root))
     errors.extend(check_ilm_build_budget(root))
@@ -6496,6 +6819,7 @@ class SelfTests(unittest.TestCase):
                 mock.patch(__name__ + ".check_vault_test_groups", return_value=[]),
                 mock.patch(__name__ + ".check_fuzz_targets", return_value=[]),
                 mock.patch(__name__ + ".check_core_fixtures", return_value=[]),
+                mock.patch(__name__ + ".check_production_dst_wiring", return_value=[]),
                 mock.patch(__name__ + ".check_runner_selection", return_value=[]),
                 mock.patch(__name__ + ".check_workflow_readiness", return_value=[]),
                 mock.patch(__name__ + ".check_profile_definitions", return_value=[]),
@@ -6983,6 +7307,137 @@ class SelfTests(unittest.TestCase):
             )
             self.assertEqual(len(check_scheduled_alerts(root)), 1)
 
+    def test_production_dst_wiring_and_evidence_contract(self) -> None:
+        self.assertEqual(check_production_dst_wiring(ROOT), [])
+        live_names = production_dst_test_names(ROOT)
+        self.assertEqual(len(live_names), 5)
+        with mock.patch(__name__ + ".check_production_dst_wiring", return_value=["Production DST test wiring: synthetic failure"]):
+            self.assertIn("Production DST test wiring: synthetic failure", validate(ROOT))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "crates/ecstore/Cargo.toml": (ROOT / "crates/ecstore/Cargo.toml").read_text(),
+                PRODUCTION_DST_SOURCE: (ROOT / PRODUCTION_DST_SOURCE).read_text(),
+                ".github/workflows/ci.yml": (ROOT / ".github/workflows/ci.yml").read_text(),
+                ".github/workflows/cache-warm.yml": (ROOT / ".github/workflows/cache-warm.yml").read_text(),
+            }
+
+            def reset() -> None:
+                for rel, content in files.items():
+                    target = root / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content)
+
+            reset()
+            self.assertEqual(check_production_dst_wiring(root), [])
+
+            def write_listing(
+                testcases: dict[str, dict[str, object]],
+                *,
+                status: str = "listed",
+                suite_name: str = PRODUCTION_DST_SUITE,
+                extra_suites: dict[str, object] | None = None,
+            ) -> Path:
+                suites: dict[str, object] = {
+                    suite_name: {"status": status, "testcases": testcases},
+                }
+                if extra_suites:
+                    suites.update(extra_suites)
+                path = root / "dst-listing.json"
+                path.write_text(json.dumps({"rust-suites": suites}))
+                return path
+
+            def write_junit(
+                cases: list[tuple[str, str]],
+                *,
+                failures: str = "0",
+                errors: str = "0",
+                skipped: str = "0",
+                setup_child: str = "",
+                extra_suite: str = "",
+            ) -> Path:
+                body = "\n".join(
+                    f'    <testcase name="{name}" classname="{PRODUCTION_DST_SUITE}">{child}</testcase>'
+                    for name, child in cases
+                )
+                xml = (
+                    f'<testsuites name="nextest-run" tests="{len(cases) + 1}" skipped="{skipped}" '
+                    f'failures="{failures}" errors="{errors}">\n'
+                    '  <testsuite name="@setup-script:ecstore-base-stack" tests="1" skipped="0" errors="0" failures="0">\n'
+                    f'    <testcase name="ecstore-base-stack" classname="@setup-script:ecstore-base-stack">{setup_child}</testcase>\n'
+                    "  </testsuite>\n"
+                    f'  <testsuite name="{PRODUCTION_DST_SUITE}" tests="{len(cases)}" skipped="{skipped}" errors="{errors}" failures="{failures}">\n'
+                    f"{body}\n"
+                    "  </testsuite>\n"
+                    f"{extra_suite}"
+                    "</testsuites>\n"
+                )
+                path = root / "dst-junit.xml"
+                path.write_text(xml)
+                return path
+
+            good_cases = {
+                name: {"ignored": False, "filter-match": {"status": "matches"}}
+                for name in sorted(live_names)
+            }
+            good_listing = write_listing(good_cases)
+            good_junit = write_junit([(name, "") for name in sorted(live_names)])
+            self.assertEqual(check_production_dst_listing(root, good_listing), [])
+            self.assertEqual(check_production_dst_listing(root, good_listing, good_junit), [])
+
+            wiring_mutations = [
+                ("missing dst feature dep", "crates/ecstore/Cargo.toml", 'dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults"]', 'dst = ["dep:rustfs-dst-runtime"]'),
+                ("missing crate cfg", PRODUCTION_DST_SOURCE, '#![cfg(feature = "dst")]', '// disabled'),
+                ("ignored dst test", PRODUCTION_DST_SOURCE, "#[tokio::test]\nasync fn dst_prod_test1_", "#[tokio::test]\n#[ignore]\nasync fn dst_prod_test1_"),
+                ("extra cfg on dst test", PRODUCTION_DST_SOURCE, "#[tokio::test]\nasync fn dst_prod_test1_", '#[tokio::test]\n#[cfg(feature = "other")]\nasync fn dst_prod_test1_'),
+                ("dropped production-dst job", ".github/workflows/ci.yml", "  production-dst:\n", "  other-dst:\n"),
+                ("non-hosted runner", ".github/workflows/ci.yml", "    name: Production DST (ecstore)\n    if: needs.classify-changes.outputs.mode == 'full' && (github.event_name != 'pull_request' || github.event.action != 'closed')\n    needs: [ quick-checks, classify-changes ]\n    runs-on: ubuntu-latest", "    name: Production DST (ecstore)\n    if: needs.classify-changes.outputs.mode == 'full' && (github.event_name != 'pull_request' || github.event.action != 'closed')\n    needs: [ quick-checks, classify-changes ]\n    runs-on: sm-standard-4"),
+                ("dropped required-checks dep", ".github/workflows/ci.yml", "      - workspace-tests\n      - production-dst\n      - core-contract", "      - workspace-tests\n      - core-contract"),
+                ("save cache in ci", ".github/workflows/ci.yml", "          cache-shared-key: ci-dst-hosted\n          cache-save-if: 'false'", "          cache-shared-key: ci-dst-hosted\n          cache-save-if: 'true'"),
+                ("masked clippy failure", ".github/workflows/ci.yml", PRODUCTION_DST_CLIPPY_CMD, f"{PRODUCTION_DST_CLIPPY_CMD} || true"),
+                ("dropped no-tests fail", ".github/workflows/ci.yml", "--no-tests fail --status-level all", "--status-level all"),
+                ("dropped post-run wiring check", ".github/workflows/ci.yml", PRODUCTION_DST_WIRING_JUNIT_CMD, "true"),
+                ("dropped evidence check", ".github/workflows/ci.yml", PRODUCTION_DST_EVIDENCE_CMD, "true"),
+                ("dropped warm-ci-dst", ".github/workflows/cache-warm.yml", "  warm-ci-dst:\n", "  warm-ci-other:\n"),
+            ]
+            for label, rel, old, new in wiring_mutations:
+                with self.subTest(wiring_mutation=label):
+                    reset()
+                    target = root / rel
+                    self.assertIn(old, target.read_text(), label)
+                    target.write_text(target.read_text().replace(old, new, 1))
+                    self.assertTrue(check_production_dst_wiring(root), label)
+                    self.assertTrue(check_production_dst_listing(root, good_listing, good_junit), label)
+
+            reset()
+            sorted_names = sorted(live_names)
+            bad_listings = [
+                ("missing case", write_listing({name: good_cases[name] for name in sorted_names[:-1]})),
+                ("extra case", write_listing({**good_cases, "dst_prod_extra": {"ignored": False, "filter-match": {"status": "matches"}}})),
+                ("ignored case", write_listing({**good_cases, sorted_names[0]: {"ignored": True, "filter-match": {"status": "matches"}}})),
+                ("filtered mismatch", write_listing({**good_cases, sorted_names[0]: {"ignored": False, "filter-match": {"status": "mismatch"}}})),
+                ("unlisted suite", write_listing(good_cases, status="not-listed")),
+                ("wrong suite name", write_listing(good_cases, suite_name="rustfs-ecstore")),
+            ]
+            for label, bad_path in bad_listings:
+                with self.subTest(bad_listing=label):
+                    self.assertTrue(check_production_dst_listing(root, bad_path), label)
+
+            bad_junits = [
+                ("missing testcase", write_junit([(name, "") for name in sorted_names[:-1]])),
+                ("duplicate testcase", write_junit([(name, "") for name in sorted_names] + [(sorted_names[0], "")])),
+                ("skipped testcase", write_junit([(sorted_names[0], "<skipped/>")] + [(name, "") for name in sorted_names[1:]])),
+                ("failed testcase", write_junit([(sorted_names[0], "<failure/>")] + [(name, "") for name in sorted_names[1:]])),
+                ("flaky testcase", write_junit([(sorted_names[0], "<flakyFailure/>")] + [(name, "") for name in sorted_names[1:]])),
+                ("failed setup script", write_junit([(name, "") for name in sorted_names], setup_child="<failure/>")),
+                ("top-level failure count", write_junit([(name, "") for name in sorted_names], failures="1")),
+                ("extra unexpected suite", write_junit([(name, "") for name in sorted_names], extra_suite='  <testsuite name="other" tests="0"/>\n')),
+            ]
+            for label, bad_path in bad_junits:
+                with self.subTest(bad_junit=label):
+                    self.assertTrue(check_production_dst_listing(root, good_listing, bad_path), label)
+
 def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(SelfTests)
@@ -7062,6 +7517,13 @@ def main() -> int:
         if not errors:
             print("OK: Catalog feature tests are selected" + (" and executed" if len(sys.argv) == 4 else ""))
         return 1 if errors else 0
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--check-production-dst":
+        errors = check_production_dst_listing(ROOT, Path(sys.argv[2]), Path(sys.argv[3]) if len(sys.argv) == 4 else None)
+        for error in errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        if not errors:
+            print("OK: Production DST tests are selected" + (" and executed" if len(sys.argv) == 4 else ""))
+        return 1 if errors else 0
     if len(sys.argv) == 3 and sys.argv[1] == "--check-core":
         errors = check_core_listing(ROOT, Path(sys.argv[2]))
         for error in errors:
@@ -7084,7 +7546,8 @@ def main() -> int:
         return 0
     if sys.argv[1:]:
         print(
-            "usage: check_test_wiring.py [--self-test | --check-catalog-fault LISTING [JUNIT] | --check-core LISTING | --check-profile PROFILE LISTING | "
+            "usage: check_test_wiring.py [--self-test | --check-catalog-fault LISTING [JUNIT] | "
+            "--check-production-dst LISTING [JUNIT] | --check-core LISTING | --check-profile PROFILE LISTING | "
             "--update-profile PROFILE LISTING PLATFORM | --check-scanner-heal-release-bundle FILE | "
             "--check-scanner-heal-release-bundle-gate FILE GATE | "
             "--assemble-scanner-heal-release-bundle DESCRIPTOR [DESCRIPTOR ...] DIR | "
