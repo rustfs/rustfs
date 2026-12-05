@@ -101,6 +101,82 @@ pub const DEFAULT_RRS_PARITY: usize = 1;
 const DEFAULT_RRS_STORAGE_CLASS: &str = "EC:1";
 const ZERO_SET_DRIVE_COUNT_ERROR: &str = "set drive count must be greater than zero";
 
+/// Persisted on-disk cluster erasure policy lock under `.rustfs.sys`.
+///
+/// Once a RustFS cluster boots, its erasure stripe width (`W`) and storage
+/// class EC parities (`STANDARD` and `RRS`) are fixed permanently for the
+/// lifetime of the cluster, including across all pool expansions, runtime
+/// admin config updates, and cold restarts.
+pub const CLUSTER_ERASURE_POLICY_LOCK_FILE: &str = "config/erasure-ec-lock.json";
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterErasurePolicyLock {
+    pub version: u32,
+    pub stripe_width: usize,
+    pub standard_parity: usize,
+    pub rrs_parity: usize,
+}
+
+impl ClusterErasurePolicyLock {
+    pub const VERSION: u32 = 1;
+
+    pub const fn new(stripe_width: usize, standard_parity: usize, rrs_parity: usize) -> Self {
+        Self {
+            version: Self::VERSION,
+            stripe_width,
+            standard_parity,
+            rrs_parity,
+        }
+    }
+
+    pub fn from_config(stripe_width: usize, config: &Config) -> Option<Self> {
+        if stripe_width == 0 || !config.is_initialized() {
+            return None;
+        }
+        let standard_parity = config
+            .parity_for_pool(STANDARD, 0, stripe_width)
+            .or_else(|| config.get_parity_for_sc(STANDARD))?;
+        let rrs_parity = config
+            .parity_for_pool(RRS, 0, stripe_width)
+            .or_else(|| config.get_parity_for_sc(RRS))?;
+        Some(Self::new(stripe_width, standard_parity, rrs_parity))
+    }
+
+    pub fn validate_against(&self, stripe_width: usize, standard_parity: usize, rrs_parity: usize) -> Result<()> {
+        if self.stripe_width != stripe_width {
+            return Err(Error::InvalidArgument(
+                "storage_class".to_owned(),
+                "stripe_width".to_owned(),
+                format!(
+                    "erasure stripe width is immutable once RustFS has started: configured W={stripe_width}, locked cluster W={}",
+                    self.stripe_width
+                ),
+            ));
+        }
+        if self.standard_parity != standard_parity {
+            return Err(Error::InvalidArgument(
+                "storage_class".to_owned(),
+                "standard".to_owned(),
+                format!(
+                    "STANDARD storage class EC parity is immutable once RustFS has started: configured EC:{standard_parity}, locked cluster EC:{} (W={})",
+                    self.standard_parity, self.stripe_width
+                ),
+            ));
+        }
+        if self.rrs_parity != rrs_parity {
+            return Err(Error::InvalidArgument(
+                "storage_class".to_owned(),
+                "rrs".to_owned(),
+                format!(
+                    "RRS storage class EC parity is immutable once RustFS has started: configured EC:{rrs_parity}, locked cluster EC:{} (W={})",
+                    self.rrs_parity, self.stripe_width
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub static DEFAULT_INLINE_BLOCK: usize = 128 * 1024;
 
 pub static DEFAULT_KVS: LazyLock<KVS> = LazyLock::new(|| {
@@ -134,6 +210,12 @@ pub static DEFAULT_KVS: LazyLock<KVS> = LazyLock::new(|| {
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct StorageClass {
     parity: usize,
+}
+
+impl StorageClass {
+    pub const fn parity(&self) -> usize {
+        self.parity
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -972,5 +1054,81 @@ mod tests {
             cfg.rrs.parity, DEFAULT_RRS_PARITY,
             "rrs should fall back to default when CLASS_RRS key is absent"
         );
+    }
+
+    #[test]
+    fn all_stripe_widths_1_to_16_validate_default_legal_and_illegal_ec_parities() {
+        for width in 1usize..=16 {
+            let expected_default_std = match width {
+                1 => 0,
+                2 | 3 => 1,
+                4 | 5 => 2,
+                6 | 7 => 3,
+                _ => 4,
+            };
+            let expected_default_rrs = if width == 1 { 0 } else { 1 };
+            assert_eq!(default_parity_count(width), expected_default_std, "W={width}");
+
+            // Default automatic resolution on uniform 2-pool cluster.
+            let auto_cfg = lookup_config_for_pools_with_env(&DEFAULT_KVS, &[width, width], no_env_overrides())
+                .unwrap_or_else(|err| panic!("W={width} default resolution failed: {err}"));
+            assert_eq!(auto_cfg.get_parity_for_sc(STANDARD), Some(expected_default_std));
+            assert_eq!(auto_cfg.get_parity_for_sc(RRS), Some(expected_default_rrs));
+            assert_eq!(auto_cfg.parities_for_sc(STANDARD), Some(vec![expected_default_std, expected_default_std]));
+            assert_eq!(auto_cfg.parities_for_sc(RRS), Some(vec![expected_default_rrs, expected_default_rrs]));
+
+            let max_parity = width / 2;
+            // Every legal (standard, rrs) pair in 0..=W/2 where standard >= rrs (when both > 0).
+            for std_p in 0..=max_parity {
+                for rrs_p in 0..=max_parity {
+                    let mut kvs = KVS::new();
+                    kvs.insert(CLASS_STANDARD.to_string(), format!("EC:{std_p}"));
+                    kvs.insert(CLASS_RRS.to_string(), format!("EC:{rrs_p}"));
+                    let res = lookup_config_for_pools_with_env(&kvs, &[width, width], no_env_overrides());
+                    let legal = !(std_p > 0 && rrs_p > 0 && std_p < rrs_p);
+                    if legal {
+                        let cfg = res
+                            .unwrap_or_else(|err| panic!("W={width} STANDARD=EC:{std_p} RRS=EC:{rrs_p} should be legal: {err}"));
+                        assert_eq!(cfg.parity_for_pool(STANDARD, 0, width), Some(std_p));
+                        assert_eq!(cfg.parity_for_pool(STANDARD, 1, width), Some(std_p));
+                        // Note: persisted RRS="EC:1" is treated as LegacyRrs on W=1 -> 0.
+                        let expected_rrs = if width == 1 && rrs_p == 1 { 0 } else { rrs_p };
+                        assert_eq!(cfg.parity_for_pool(RRS, 0, width), Some(expected_rrs));
+                        assert_eq!(cfg.parity_for_pool(RRS, 1, width), Some(expected_rrs));
+                    } else {
+                        res.expect_err(&format!("W={width} STANDARD=EC:{std_p} < RRS=EC:{rrs_p} must be rejected"));
+                    }
+                }
+            }
+
+            // Explicit parity above W/2 must fail for both STANDARD and RRS.
+            let mut too_high_std = KVS::new();
+            too_high_std.insert(CLASS_STANDARD.to_string(), format!("EC:{}", max_parity + 1));
+            too_high_std.insert(CLASS_RRS.to_string(), "EC:0".to_string());
+            lookup_config_for_pools_with_env(&too_high_std, &[width], no_env_overrides())
+                .expect_err(&format!("W={width} STANDARD=EC:{} must fail", max_parity + 1));
+
+            let too_high_rrs_env = StorageClassEnvOverrides {
+                standard: Some(format!("EC:{max_parity}")),
+                rrs: Some(format!("EC:{}", max_parity + 1)),
+                ..Default::default()
+            };
+            lookup_config_for_pools_with_env(&KVS::new(), &[width], too_high_rrs_env)
+                .expect_err(&format!("W={width} RRS=EC:{} must fail", max_parity + 1));
+        }
+    }
+
+    #[test]
+    fn cluster_erasure_policy_lock_forbids_any_stripe_width_or_ec_drift() {
+        let lock_w8_ec4 = ClusterErasurePolicyLock::new(8, 4, 1);
+        lock_w8_ec4.validate_against(8, 4, 1).expect("exact match must pass");
+        assert!(lock_w8_ec4.validate_against(16, 4, 1).is_err(), "changing W must fail");
+        assert!(lock_w8_ec4.validate_against(4, 4, 1).is_err(), "shrinking W must fail");
+        assert!(lock_w8_ec4.validate_against(8, 2, 1).is_err(), "changing STANDARD EC must fail");
+        assert!(lock_w8_ec4.validate_against(8, 4, 0).is_err(), "changing RRS EC must fail");
+
+        let lock_w8_ec2 = ClusterErasurePolicyLock::new(8, 2, 1);
+        lock_w8_ec2.validate_against(8, 2, 1).expect("exact W=8 EC:2 match must pass");
+        assert!(lock_w8_ec2.validate_against(8, 4, 1).is_err(), "drifting EC:2 -> EC:4 must fail");
     }
 }

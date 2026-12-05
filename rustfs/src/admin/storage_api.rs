@@ -803,15 +803,17 @@ pub(crate) mod versioning_sys {
 
 pub(crate) mod storageclass {
     pub(crate) const CAPABILITY_CONTRACT_VERSION: u32 = super::ecstore_config::storageclass::CAPABILITY_CONTRACT_VERSION;
-    #[cfg(test)]
+    pub(crate) const CLASS_RRS: &str = super::ecstore_config::storageclass::CLASS_RRS;
     pub(crate) const CLASS_STANDARD: &str = super::ecstore_config::storageclass::CLASS_STANDARD;
+    #[cfg(test)]
+    pub(crate) const INLINE_BLOCK: &str = super::ecstore_config::storageclass::INLINE_BLOCK;
     pub(crate) const INLINE_BLOCK_ENV: &str = super::ecstore_config::storageclass::INLINE_BLOCK_ENV;
     pub(crate) const LEGACY_LABEL_BEHAVIOR: &str = super::ecstore_config::storageclass::LEGACY_LABEL_BEHAVIOR;
-    pub(crate) const OPTIMIZE_ENV: &str = super::ecstore_config::storageclass::OPTIMIZE_ENV;
     #[cfg(test)]
+    pub(crate) const OPTIMIZE: &str = super::ecstore_config::storageclass::OPTIMIZE;
+    pub(crate) const OPTIMIZE_ENV: &str = super::ecstore_config::storageclass::OPTIMIZE_ENV;
     pub(crate) const RRS: &str = super::ecstore_config::storageclass::RRS;
     pub(crate) const RRS_ENV: &str = super::ecstore_config::storageclass::RRS_ENV;
-    #[cfg(test)]
     pub(crate) const STANDARD: &str = super::ecstore_config::storageclass::STANDARD;
     pub(crate) const STANDARD_ENV: &str = super::ecstore_config::storageclass::STANDARD_ENV;
     pub(crate) const SUPPORTED_WRITE_CLASSES: [&str; 2] = super::ecstore_config::storageclass::SUPPORTED_WRITE_CLASSES;
@@ -824,6 +826,10 @@ pub(crate) mod storageclass {
         set_drive_counts: &[usize],
     ) -> super::Result<Config> {
         super::ecstore_config::storageclass::lookup_config_for_pools(kvs, set_drive_counts)
+    }
+
+    pub(crate) fn parse_storage_class(env: &str) -> super::Result<super::ecstore_config::storageclass::StorageClass> {
+        super::ecstore_config::storageclass::parse_storage_class(env)
     }
 }
 

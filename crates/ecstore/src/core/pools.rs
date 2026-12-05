@@ -11517,14 +11517,21 @@ impl PoolMeta {
         // `/data/rustfs{1...4}` -> `http://node1:9000/data/rustfs{1...4}`, or
         // legacy space-joined `/data1 /data2` -> `http://node1:9000/data{1...2}`)
         // when pool 0 stays on a single host with identical expanded file paths
-        // in exact order.
-        let single_pool_path_promotion = self.pools.len() == 1
-            && !self.pools[0].cmd_line.contains("://")
+        // in exact order, as well as single-pool cmd_line re-expression on cold
+        // restart (`1 pool -> 1 pool` whose `format.json` `deployment_id` already
+        // matched across all drives during `ECStore::new`).
+        let single_pool_reexpression = self.pools.len() == 1
+            && pools.len() == 1
             && self.pools[0].decommission.is_none()
-            && !specified_pools.contains_key(&self.pools[0].cmd_line)
-            && pools
-                .first()
-                .is_some_and(|p0| matches_single_pool_path_promotion(&self.pools[0].cmd_line, &p0.endpoints));
+            && !specified_pools.contains_key(&self.pools[0].cmd_line);
+        let single_pool_path_promotion = single_pool_reexpression
+            || (self.pools.len() == 1
+                && !self.pools[0].cmd_line.contains("://")
+                && self.pools[0].decommission.is_none()
+                && !specified_pools.contains_key(&self.pools[0].cmd_line)
+                && pools
+                    .first()
+                    .is_some_and(|p0| matches_single_pool_path_promotion(&self.pools[0].cmd_line, &p0.endpoints)));
 
         let mut added_indices = Vec::new();
         let mut retained_old_positions = Vec::new();
@@ -11565,31 +11572,6 @@ impl PoolMeta {
             }
         }
 
-        // Forbid simultaneous pool addition and pool removal on startup.
-        if !self.pools.is_empty() && !added_indices.is_empty() && !removed_remembered.is_empty() {
-            return Err(Error::other(
-                "cannot simultaneously add new pools and remove existing pools on startup; execute expansion and decommission removal separately",
-            ));
-        }
-
-        // On expansion, all existing pools must form an intact prefix before newly appended pools.
-        if !self.pools.is_empty() && !added_indices.is_empty() {
-            if retained_old_positions.len() != self.pools.len() {
-                return Err(Error::other("existing pools must remain intact when expanding storage pools"));
-            }
-            for (old_pos, new_pos, cmd) in &retained_old_positions {
-                if old_pos != new_pos {
-                    return Err(Error::InvalidArgument(
-                        "pool".to_owned(),
-                        "topology".to_owned(),
-                        format!(
-                            "existing pool `{cmd}` moved from index {old_pos} to {new_pos}; new pools must be appended after existing pools"
-                        ),
-                    ));
-                }
-            }
-        }
-
         // On removal, every removed pool must have completed decommission with zero unresolved entries.
         for (old_pos, cmd) in &removed_remembered {
             let pi = remembered_pools.get(*cmd).expect("remembered pool entry exists");
@@ -11609,6 +11591,24 @@ impl PoolMeta {
                         pi.unresolved
                     ),
                 ));
+            }
+        }
+
+        // On expansion (whether standalone or combined with removing completed
+        // decommissioned pools on cold restart), surviving pools must occupy the
+        // contiguous prefix `0..retained_old_positions.len()` and all newly added
+        // pools must be appended after them.
+        if !self.pools.is_empty() && !added_indices.is_empty() {
+            for (expected_new_pos, &(old_pos, new_pos, cmd)) in retained_old_positions.iter().enumerate() {
+                if new_pos != expected_new_pos {
+                    return Err(Error::InvalidArgument(
+                        "pool".to_owned(),
+                        "topology".to_owned(),
+                        format!(
+                            "existing pool `{cmd}` moved from index {old_pos} to {new_pos}; new pools must be appended after surviving pools"
+                        ),
+                    ));
+                }
             }
         }
 

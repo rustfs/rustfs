@@ -640,6 +640,119 @@ impl ECStore {
         active != 0 && active != std::ptr::from_ref(self) as usize
     }
 
+    /// Returns the startup-locked cluster erasure policy (`W`, `STANDARD` EC,
+    /// `RRS` EC) once established on this instance.
+    pub fn locked_erasure_policy(&self) -> Option<storageclass::ClusterErasurePolicyLock> {
+        self.ctx.locked_erasure_policy()
+    }
+
+    /// Verify the cluster's active stripe width (`W`) and resolved `STANDARD` /
+    /// `RRS` EC parities against the durable on-disk policy lock at
+    /// `.rustfs.sys/config/erasure-ec-lock.json`, creating the lock once on
+    /// first boot and failing closed on any subsequent drift.
+    pub async fn enforce_and_persist_erasure_policy_lock(
+        self: &Arc<Self>,
+        resolved: &storageclass::Config,
+    ) -> Result<storageclass::ClusterErasurePolicyLock> {
+        let Some(first_pool) = self.pools.first() else {
+            return Err(Error::other("storage topology requires at least one pool"));
+        };
+        let stripe_width = first_pool.set_drive_count;
+        for (pool_idx, pool) in self.pools.iter().enumerate().skip(1) {
+            if pool.set_drive_count != stripe_width {
+                return Err(Error::InvalidArgument(
+                    "pool".to_owned(),
+                    "topology".to_owned(),
+                    format!(
+                        "erasure stripe width mismatch across storage pools: pool {pool_idx} has {} drive(s) per erasure set, expected {stripe_width} matching pool 0",
+                        pool.set_drive_count
+                    ),
+                ));
+            }
+        }
+        let candidate = storageclass::ClusterErasurePolicyLock::from_config(stripe_width, resolved)
+            .ok_or_else(|| Error::other("storage class config is not initialized"))?;
+
+        let parse_and_validate = |bytes: &[u8]| -> Result<storageclass::ClusterErasurePolicyLock> {
+            let existing: storageclass::ClusterErasurePolicyLock = serde_json::from_slice(bytes).map_err(|err| {
+                Error::InvalidArgument(
+                    "storage_class".to_owned(),
+                    "erasure_policy".to_owned(),
+                    format!(
+                        "corrupt cluster erasure policy lock `{}`: {err}",
+                        storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE
+                    ),
+                )
+            })?;
+            existing.validate_against(candidate.stripe_width, candidate.standard_parity, candidate.rrs_parity)?;
+            Ok(existing)
+        };
+
+        // Fast read path avoids write-lock contention on normal restarts.
+        match crate::config::com::read_config(self.clone(), storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE).await {
+            Ok(bytes) => {
+                let existing = parse_and_validate(&bytes)?;
+                self.ctx.set_locked_erasure_policy(existing);
+                return Ok(existing);
+            }
+            Err(Error::ConfigNotFound) => {}
+            Err(err) => return Err(err),
+        }
+
+        // First boot (lock absent): acquire distributed write lock on Pool 0,
+        // re-check in case a peer just created it, otherwise persist once.
+        let store_for_write = self.clone();
+        let locked = crate::config::com::with_config_object_write_lock(
+            self.clone(),
+            storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE.to_owned(),
+            move |write_guard| async move {
+                match crate::config::com::read_config_no_lock(
+                    store_for_write.clone(),
+                    storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE,
+                )
+                .await
+                {
+                    Ok(bytes) => {
+                        let existing: storageclass::ClusterErasurePolicyLock = serde_json::from_slice(&bytes).map_err(|err| {
+                            Error::InvalidArgument(
+                                "storage_class".to_owned(),
+                                "erasure_policy".to_owned(),
+                                format!(
+                                    "corrupt cluster erasure policy lock `{}`: {err}",
+                                    storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE
+                                ),
+                            )
+                        })?;
+                        existing.validate_against(candidate.stripe_width, candidate.standard_parity, candidate.rrs_parity)?;
+                        Ok(existing)
+                    }
+                    Err(Error::ConfigNotFound) => {
+                        let payload = serde_json::to_vec(&candidate).map_err(|err| {
+                            Error::InvalidArgument(
+                                "storage_class".to_owned(),
+                                "erasure_policy".to_owned(),
+                                format!("failed to serialize cluster erasure policy lock: {err}"),
+                            )
+                        })?;
+                        crate::config::com::save_config_no_lock(
+                            store_for_write,
+                            storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE,
+                            payload,
+                            &write_guard,
+                        )
+                        .await?;
+                        Ok(candidate)
+                    }
+                    Err(err) => Err(err),
+                }
+            },
+        )
+        .await??;
+
+        self.ctx.set_locked_erasure_policy(locked);
+        Ok(locked)
+    }
+
     pub(crate) fn ensure_not_retired(&self) -> Result<()> {
         if self.is_retired() {
             return Err(Error::other(
@@ -688,6 +801,13 @@ impl ECStore {
         // payload writes use the runtime storage-class snapshot published later
         // from config before the store is marked ready.
         let default_pool_parities = resolve_startup_pool_defaults(&endpoint_pools)?;
+        let startup_storage_class = Self::validate_storage_class_with_kvs(&endpoint_pools, None)?;
+        if let Some(first_pool) = endpoint_pools.as_ref().first()
+            && let Some(policy) =
+                storageclass::ClusterErasurePolicyLock::from_config(first_pool.drives_per_set, &startup_storage_class)
+        {
+            instance_ctx.set_locked_erasure_policy(policy);
+        }
 
         preflight_startup_rpc_secret(&endpoint_pools)?;
         instance_ctx.bind_multipart_proof_topology(&endpoint_pools)?;
@@ -922,6 +1042,10 @@ impl ECStore {
         let mut standby_iters = 0_u64;
         loop {
             if let Err(err) = ec.init(ctx.clone()).await {
+                if matches!(err, Error::InvalidArgument(..)) {
+                    error!("init err (non-retryable): {}", err);
+                    return Err(err);
+                }
                 let bootstrap_pending = err.to_string().contains("pool metadata bootstrap pending");
                 if bootstrap_pending && join_wait_started.elapsed() < join_wait_timeout {
                     let standby_poll = Duration::from_secs(2);
@@ -4091,18 +4215,29 @@ mod tests {
     }
 
     #[test]
-    fn startup_pool_defaults_are_resolved_per_pool() {
-        let validate = |pools: &EndpointServerPools| {
-            let drive_counts: Vec<_> = pools.as_ref().iter().map(|pool| pool.drives_per_set).collect();
-            crate::config::storageclass::lookup_config_for_pools_without_env(&KVS::new(), &drive_counts).map(|_| ())
-        };
-        let defaults = resolve_startup_pool_defaults_with(&endpoint_pools_with_drive_counts(&[4, 2]), validate)
-            .expect("heterogeneous topology should resolve");
-        assert_eq!(defaults, vec![2, 1]);
+    fn startup_pool_defaults_enforce_uniform_stripe_width_across_pools() {
+        let defaults = resolve_startup_pool_defaults_with(&endpoint_pools_with_drive_counts(&[4, 4]), |pools| {
+            super::ECStore::validate_startup_storage_class(pools)
+        })
+        .expect("uniform W=4 multi-pool topology should resolve");
+        assert_eq!(defaults, vec![2, 2]);
 
-        let defaults = resolve_startup_pool_defaults_with(&endpoint_pools_with_drive_counts(&[4, 6]), validate)
-            .expect("heterogeneous topology should resolve");
-        assert_eq!(defaults, vec![2, 3]);
+        let defaults = resolve_startup_pool_defaults_with(&endpoint_pools_with_drive_counts(&[8, 8]), |pools| {
+            super::ECStore::validate_startup_storage_class(pools)
+        })
+        .expect("uniform W=8 multi-pool topology should resolve");
+        assert_eq!(defaults, vec![4, 4]);
+
+        for mixed in [&[4usize, 2][..], &[4, 6], &[8, 4]] {
+            let err = resolve_startup_pool_defaults_with(&endpoint_pools_with_drive_counts(mixed), |pools| {
+                super::ECStore::validate_startup_storage_class(pools)
+            })
+            .expect_err("mixed-width multi-pool topology must be rejected");
+            assert!(
+                err.to_string().contains("erasure stripe width mismatch"),
+                "mixed {mixed:?} error should identify stripe width mismatch: {err}"
+            );
+        }
     }
 
     #[test]
@@ -4110,12 +4245,12 @@ mod tests {
         let validate = |pools: &EndpointServerPools| {
             let drive_counts: Vec<_> = pools.as_ref().iter().map(|pool| pool.drives_per_set).collect();
             let mut kvs = KVS::new();
-            kvs.insert(crate::config::storageclass::CLASS_STANDARD.to_string(), "EC:2".to_string());
+            kvs.insert(crate::config::storageclass::CLASS_STANDARD.to_string(), "EC:3".to_string());
             crate::config::storageclass::lookup_config_for_pools_without_env(&kvs, &drive_counts).map(|_| ())
         };
-        let err = resolve_startup_pool_defaults_with(&endpoint_pools_with_drive_counts(&[4, 2]), validate)
-            .expect_err("explicit EC:2 must fail before any two-drive pool I/O");
-        assert!(err.to_string().contains("pool 1") && err.to_string().contains("2 drives"));
+        let err = resolve_startup_pool_defaults_with(&endpoint_pools_with_drive_counts(&[4, 4]), validate)
+            .expect_err("explicit EC:3 must fail before any four-drive pool I/O");
+        assert!(err.to_string().contains("pool 0") && err.to_string().contains("4 drives"));
     }
 
     #[test]
@@ -4123,25 +4258,130 @@ mod tests {
     fn startup_pool_defaults_validate_environment_without_changing_metadata_fallback() {
         temp_env::with_vars(
             [
-                (crate::config::storageclass::STANDARD_ENV, Some("EC:1")),
+                (crate::config::storageclass::STANDARD_ENV, Some("EC:2")),
                 (crate::config::storageclass::RRS_ENV, None),
                 (crate::config::storageclass::OPTIMIZE_ENV, None),
                 (crate::config::storageclass::INLINE_BLOCK_ENV, None),
             ],
             || {
-                let runtime = crate::config::storageclass::lookup_config_for_pools(&KVS::new(), &[6, 4])
+                let runtime = crate::config::storageclass::lookup_config_for_pools(&KVS::new(), &[8, 8])
                     .expect("explicit standard parity must resolve the runtime candidate");
-                assert_eq!(runtime.parities_for_sc(crate::config::storageclass::STANDARD), Some(vec![1, 1]));
+                assert_eq!(runtime.parities_for_sc(crate::config::storageclass::STANDARD), Some(vec![2, 2]));
 
-                let defaults = super::resolve_startup_pool_defaults(&endpoint_pools_with_drive_counts(&[6, 6]))
-                    .expect("explicit standard parity must validate for uniform pools without changing metadata fallback");
-                assert_eq!(defaults, vec![3, 3]);
+                let defaults = super::resolve_startup_pool_defaults(&endpoint_pools_with_drive_counts(&[8, 8]))
+                    .expect("explicit standard parity must validate for uniform W=8 pools without changing metadata fallback");
+                assert_eq!(defaults, vec![4, 4]);
 
-                let mismatch = super::resolve_startup_pool_defaults(&endpoint_pools_with_drive_counts(&[6, 4]))
+                let mismatch = super::resolve_startup_pool_defaults(&endpoint_pools_with_drive_counts(&[8, 4]))
                     .expect_err("mixed-width multi-pool startup must be rejected under uniform W/M contract");
                 assert!(mismatch.to_string().contains("erasure stripe width mismatch"));
             },
         );
+    }
+
+    #[test]
+    #[serial_test::serial(storage_class_env)]
+    fn validate_startup_storage_class_for_volumes_enforces_uniform_stripe_width() {
+        temp_env::with_vars(
+            [
+                (crate::config::storageclass::STANDARD_ENV, None::<&str>),
+                (crate::config::storageclass::RRS_ENV, None::<&str>),
+                ("RUSTFS_ERASURE_SET_DRIVE_COUNT", None::<&str>),
+            ],
+            || {
+                let uniform = vec!["/data/p0/d{1...4}".to_owned(), "/data/p1/d{1...4}".to_owned()];
+                super::ECStore::validate_startup_storage_class_for_volumes(&uniform)
+                    .expect("uniform multi-pool CLI volumes must pass startup validation");
+
+                // 4x2 (W=8) expanded to +4x8 (4x8 sets), +8x2 (2x8 sets), +16x24 (48x8 sets) keeps W=8.
+                let w8_multi_scale = vec![
+                    "http://n{1...4}:9000/data/d{1...2}".to_owned(),
+                    "http://n{5...8}:9000/data/d{1...8}".to_owned(),
+                    "http://n{9...16}:9000/data/d{1...2}".to_owned(),
+                    "http://n{17...32}:9000/data/d{1...24}".to_owned(),
+                ];
+                super::ECStore::validate_startup_storage_class_for_volumes(&w8_multi_scale)
+                    .expect("4x2 -> +4x8 -> +8x2 -> +16x24 must all resolve uniform W=8");
+
+                let mixed = vec!["/data/p0/d{1...4}".to_owned(), "/data/p1/d{1...2}".to_owned()];
+                let err = super::ECStore::validate_startup_storage_class_for_volumes(&mixed)
+                    .expect_err("mixed-width multi-pool CLI volumes must be rejected");
+                assert!(err.to_string().contains("erasure stripe width mismatch"), "unexpected error: {err}");
+
+                let incompatible = vec![
+                    "http://n{1...4}:9000/data/d{1...2}".to_owned(),
+                    "http://n{5...8}:9000/data/d{1...3}".to_owned(),
+                ];
+                let err = super::ECStore::validate_startup_storage_class_for_volumes(&incompatible)
+                    .expect_err("4x2 (W=8) + 4x3 (W=12) must be rejected");
+                assert!(err.to_string().contains("erasure stripe width mismatch"), "unexpected error: {err}");
+            },
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(storage_class_env)]
+    fn validate_startup_storage_class_for_volumes_covers_all_stripe_widths_1_to_16_and_ec_combinations() {
+        for width in 1usize..=crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT {
+            let volumes = vec![
+                format!("http://p0-node:9000/data/d{{1...{width}}}"),
+                format!("http://p1-node:9000/data/d{{1...{}}}", width * 2),
+            ];
+            let sdc_env = (width >= 2).then(|| width.to_string());
+            let max_parity = width / 2;
+
+            for std_parity in 0..=max_parity {
+                let rrs_max = if std_parity == 0 {
+                    if width == 1 { 0 } else { 1 }
+                } else {
+                    std_parity
+                };
+                for rrs_parity in [0usize, rrs_max] {
+                    let std_val = format!("EC:{std_parity}");
+                    let rrs_val = format!("EC:{rrs_parity}");
+                    temp_env::with_vars(
+                        [
+                            ("RUSTFS_ERASURE_SET_DRIVE_COUNT", sdc_env.as_deref()),
+                            (crate::config::storageclass::STANDARD_ENV, Some(std_val.as_str())),
+                            (crate::config::storageclass::RRS_ENV, Some(rrs_val.as_str())),
+                        ],
+                        || {
+                            let target_vols = if width == 1 {
+                                vec![
+                                    "http://p0-node:9000/data/d{1...1}".to_owned(),
+                                    "http://p1-node:9000/data/d{1...1}".to_owned(),
+                                ]
+                            } else {
+                                volumes.clone()
+                            };
+                            super::ECStore::validate_startup_storage_class_for_volumes(&target_vols).unwrap_or_else(|err| {
+                                panic!(
+                                    "W={width} STANDARD={std_val} RRS={rrs_val} must be accepted for uniform multi-pool volumes: {err}"
+                                )
+                            });
+                        },
+                    );
+                }
+            }
+
+            let invalid_std = format!("EC:{}", max_parity + 1);
+            temp_env::with_vars(
+                [
+                    ("RUSTFS_ERASURE_SET_DRIVE_COUNT", sdc_env.as_deref()),
+                    (crate::config::storageclass::STANDARD_ENV, Some(invalid_std.as_str())),
+                    (crate::config::storageclass::RRS_ENV, Some("EC:0")),
+                ],
+                || {
+                    let target_vols = if width == 1 {
+                        vec!["http://p0-node:9000/data/d{1...1}".to_owned()]
+                    } else {
+                        volumes.clone()
+                    };
+                    super::ECStore::validate_startup_storage_class_for_volumes(&target_vols)
+                        .expect_err(&format!("W={width} STANDARD={invalid_std} exceeds W/2 and must fail"));
+                },
+            );
+        }
     }
 
     async fn without_storage_class_env<F: Future>(future: F) -> F::Output {
@@ -21921,6 +22161,100 @@ mod tests {
             without_storage_class_env(build_isolated_test_store(temp_two.path(), "pool-parity-two", &[2])).await;
         assert_eq!(two_drive_store.pools[0].default_parity_count, 1);
         assert_eq!(two_drive_store.pools[0].disk_set[0].default_parity_count, 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(storage_class_env)]
+    async fn erasure_policy_lock_persists_and_rejects_ec_parity_mutation_on_cold_restart() {
+        // Case 1: W=8, STANDARD=EC:4, RRS=EC:1 -> restart with EC:2 or RRS EC:0 must fail closed.
+        let temp_dir = tempfile::tempdir().expect("create W=8 EC:4 policy lock store dir");
+        let (_, store, shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "policy-lock-w8-ec4", &[8])).await;
+        let _guard = shutdown.drop_guard();
+        let initial_sc = without_storage_class_env(async {
+            crate::config::storageclass::lookup_config_for_pools(&KVS::new(), &[8]).expect("resolve W=8 EC:4")
+        })
+        .await;
+        let locked = store
+            .enforce_and_persist_erasure_policy_lock(&initial_sc)
+            .await
+            .expect("first boot should persist W=8 EC:4 RRS:1 lock");
+        assert_eq!(locked, crate::config::storageclass::ClusterErasurePolicyLock::new(8, 4, 1));
+        assert_eq!(store.locked_erasure_policy(), Some(locked));
+
+        // Reopen same disks with mutated STANDARD EC:2 -> must reject with InvalidArgument.
+        let (_, reopened, reopened_shutdown) = temp_env::async_with_vars(
+            [
+                (crate::config::storageclass::STANDARD_ENV, Some("EC:2")),
+                (crate::config::storageclass::RRS_ENV, None::<&str>),
+            ],
+            build_isolated_test_store(temp_dir.path(), "policy-lock-w8-ec4", &[8]),
+        )
+        .await;
+        let _reopened_guard = reopened_shutdown.drop_guard();
+        let mutated_std = temp_env::with_vars(
+            [
+                (crate::config::storageclass::STANDARD_ENV, Some("EC:2")),
+                (crate::config::storageclass::RRS_ENV, None::<&str>),
+            ],
+            || crate::config::storageclass::lookup_config_for_pools(&KVS::new(), &[8]).expect("resolve mutated EC:2"),
+        );
+        let err = reopened
+            .enforce_and_persist_erasure_policy_lock(&mutated_std)
+            .await
+            .expect_err("changing STANDARD EC:4 -> EC:2 after startup must fail closed");
+        assert!(matches!(err, crate::error::Error::InvalidArgument(..)), "unexpected error: {err}");
+        assert!(err.to_string().contains("immutable once RustFS has started"), "unexpected msg: {err}");
+
+        // Mutating RRS EC:1 -> EC:0 must also fail closed.
+        let mutated_rrs = temp_env::with_vars(
+            [
+                (crate::config::storageclass::STANDARD_ENV, Some("EC:4")),
+                (crate::config::storageclass::RRS_ENV, Some("EC:0")),
+            ],
+            || crate::config::storageclass::lookup_config_for_pools(&KVS::new(), &[8]).expect("resolve mutated RRS EC:0"),
+        );
+        let err = reopened
+            .enforce_and_persist_erasure_policy_lock(&mutated_rrs)
+            .await
+            .expect_err("changing RRS EC:1 -> EC:0 after startup must fail closed");
+        assert!(matches!(err, crate::error::Error::InvalidArgument(..)), "unexpected error: {err}");
+
+        // Restarting with the exact locked W=8, STANDARD=EC:4, RRS=EC:1 must succeed.
+        let unchanged = reopened
+            .enforce_and_persist_erasure_policy_lock(&initial_sc)
+            .await
+            .expect("matching locked W=8 EC:4 RRS:1 must succeed on cold restart");
+        assert_eq!(unchanged, locked);
+
+        // Case 2: W=8, explicit STANDARD=EC:2 -> restarting with default EC:4 must fail closed.
+        let temp_ec2 = tempfile::tempdir().expect("create W=8 EC:2 policy lock store dir");
+        let (_, store_ec2, shutdown_ec2) = temp_env::async_with_vars(
+            [
+                (crate::config::storageclass::STANDARD_ENV, Some("EC:2")),
+                (crate::config::storageclass::RRS_ENV, None::<&str>),
+            ],
+            build_isolated_test_store(temp_ec2.path(), "policy-lock-w8-ec2", &[8]),
+        )
+        .await;
+        let _guard_ec2 = shutdown_ec2.drop_guard();
+        let sc_ec2 = temp_env::with_vars(
+            [
+                (crate::config::storageclass::STANDARD_ENV, Some("EC:2")),
+                (crate::config::storageclass::RRS_ENV, None::<&str>),
+            ],
+            || crate::config::storageclass::lookup_config_for_pools(&KVS::new(), &[8]).expect("resolve W=8 EC:2"),
+        );
+        let locked_ec2 = store_ec2
+            .enforce_and_persist_erasure_policy_lock(&sc_ec2)
+            .await
+            .expect("first boot should persist W=8 EC:2 RRS:1 lock");
+        assert_eq!(locked_ec2, crate::config::storageclass::ClusterErasurePolicyLock::new(8, 2, 1));
+        let err = store_ec2
+            .enforce_and_persist_erasure_policy_lock(&initial_sc)
+            .await
+            .expect_err("drifting W=8 EC:2 -> EC:4 must fail closed");
+        assert!(matches!(err, crate::error::Error::InvalidArgument(..)), "unexpected error: {err}");
     }
 
     // backlog#1052 S3: two stores in one process each initialize their own

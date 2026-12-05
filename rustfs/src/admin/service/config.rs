@@ -153,6 +153,18 @@ fn publish_server_config_for_context(context: Option<&AppContext>, config: Serve
 }
 
 fn prepare_storage_class_kvs(kvs: &KVS, set_drive_counts: &[usize]) -> S3Result<storageclass::Config> {
+    if let Some((&first_width, rest)) = set_drive_counts.split_first() {
+        for (pool_idx, &width) in rest.iter().enumerate() {
+            if width != first_width {
+                return Err(invalid_request(format!(
+                    "invalid storage class config: erasure stripe width mismatch across pools (pool {} has {} drives per set, expected {} matching pool 0)",
+                    pool_idx + 1,
+                    width,
+                    first_width
+                )));
+            }
+        }
+    }
     storageclass::lookup_config_for_pools(kvs, set_drive_counts)
         .map_err(|err| invalid_request(format!("invalid storage class config: {err}")))
 }
@@ -165,7 +177,52 @@ async fn prepare_storage_class_runtime_config_for_context(
     let kvs = config.get_value(STORAGE_CLASS_SUB_SYS, DEFAULT_DELIMITER).unwrap_or_default();
     let set_drive_counts = StorageAdminApi::set_drive_counts(store.as_ref());
 
-    prepare_storage_class_kvs(&kvs, &set_drive_counts)
+    let parsed = prepare_storage_class_kvs(&kvs, &set_drive_counts)?;
+    if let Some((locked_w, locked_std, locked_rrs)) = StorageAdminApi::locked_erasure_policy(store.as_ref()) {
+        let width = set_drive_counts.first().copied().unwrap_or(0);
+        let std_parity = parsed
+            .parity_for_pool(storageclass::STANDARD, 0, width)
+            .or_else(|| parsed.get_parity_for_sc(storageclass::STANDARD))
+            .unwrap_or(0);
+        let rrs_parity = parsed
+            .parity_for_pool(storageclass::RRS, 0, width)
+            .or_else(|| parsed.get_parity_for_sc(storageclass::RRS))
+            .unwrap_or(0);
+        if width != locked_w || std_parity != locked_std || rrs_parity != locked_rrs {
+            return Err(invalid_request(format!(
+                "storage class erasure width and EC parity are immutable once RustFS has started: requested W={width} STANDARD=EC:{std_parity} RRS=EC:{rrs_parity}, locked at W={locked_w} STANDARD=EC:{locked_std} RRS=EC:{locked_rrs}"
+            )));
+        }
+
+        // Also validate explicit raw KVS entries even when a process environment
+        // variable shadows `lookup_config_for_pools`, preventing mismatched EC
+        // values from being persisted into `config/config.json`.
+        if let Some(raw_std) = kvs.lookup(storageclass::CLASS_STANDARD).filter(|v| !v.trim().is_empty()) {
+            let explicit_std = storageclass::parse_storage_class(raw_std.trim())
+                .map_err(|err| invalid_request(format!("invalid storage class config: {err}")))?;
+            if explicit_std.parity() != locked_std {
+                return Err(invalid_request(format!(
+                    "storage class STANDARD EC parity is immutable once RustFS has started: requested EC:{}, locked at EC:{locked_std} (W={locked_w})",
+                    explicit_std.parity()
+                )));
+            }
+        }
+        if let Some(raw_rrs) = kvs.lookup(storageclass::CLASS_RRS).filter(|v| !v.trim().is_empty()) {
+            let trimmed = raw_rrs.trim();
+            if !(locked_w == 1 && locked_rrs == 0 && trimmed == "EC:1") {
+                let explicit_rrs = storageclass::parse_storage_class(trimmed)
+                    .map_err(|err| invalid_request(format!("invalid storage class config: {err}")))?;
+                if explicit_rrs.parity() != locked_rrs {
+                    return Err(invalid_request(format!(
+                        "storage class RRS EC parity is immutable once RustFS has started: requested EC:{}, locked at EC:{locked_rrs} (W={locked_w})",
+                        explicit_rrs.parity()
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(parsed)
 }
 
 async fn apply_storage_class_runtime_config_for_context(context: Option<&AppContext>, config: &ServerConfig) -> S3Result<()> {
@@ -945,7 +1002,7 @@ mod tests {
     #[tokio::test]
     async fn checked_scanner_reload_reports_unreachable_peer() {
         let temp_dir = TempDir::new().expect("scanner reload temp dir");
-        let store = build_isolated_heterogeneous_store(temp_dir.path()).await;
+        let store = build_isolated_multi_pool_store(temp_dir.path()).await;
         let mut notification_system = NotificationSys::new(EndpointServerPools::default()).await;
         notification_system.peer_clients.push(None);
         let context = AppContext::new(
@@ -1077,9 +1134,9 @@ mod tests {
         config
     }
 
-    async fn build_isolated_heterogeneous_store(temp_dir: &Path) -> Arc<ECStore> {
+    async fn build_isolated_multi_pool_store(temp_dir: &Path) -> Arc<ECStore> {
         let mut pools = Vec::new();
-        for (pool_index, drives_per_set) in [4, 2].into_iter().enumerate() {
+        for (pool_index, drives_per_set) in [4, 4].into_iter().enumerate() {
             let mut endpoints = Vec::new();
             for disk_index in 0..drives_per_set {
                 let disk_path = temp_dir.join(format!("pool{pool_index}/disk{disk_index}"));
@@ -1114,24 +1171,24 @@ mod tests {
             instance_ctx,
         )
         .await
-        .expect("build isolated heterogeneous store")
+        .expect("build isolated uniform multi-pool store")
     }
 
     async fn runtime_config_reload_fixture() -> RuntimeConfigReloadFixture {
         let temp_dir = TempDir::new().expect("runtime config reload temp dir");
-        let store = build_isolated_heterogeneous_store(temp_dir.path()).await;
-        assert_eq!(StorageAdminApi::set_drive_counts(store.as_ref()), vec![4, 2]);
+        let store = build_isolated_multi_pool_store(temp_dir.path()).await;
+        assert_eq!(StorageAdminApi::set_drive_counts(store.as_ref()), vec![4, 4]);
 
-        let rejected_server = storage_class_server_config("EC:2");
+        let rejected_server = storage_class_server_config("EC:3");
         save_admin_server_config(store.clone(), &rejected_server)
             .await
             .expect("persist rejected storage class config");
 
-        let baseline_server = storage_class_server_config("EC:1");
+        let baseline_server = storage_class_server_config("EC:2");
         let baseline_kvs = baseline_server
             .get_value(STORAGE_CLASS_SUB_SYS, DEFAULT_DELIMITER)
             .expect("baseline storage class KVS");
-        let baseline_storage_class = Arc::new(prepare_storage_class_kvs(&baseline_kvs, &[4, 2]).expect("baseline storage class"));
+        let baseline_storage_class = Arc::new(prepare_storage_class_kvs(&baseline_kvs, &[4, 4]).expect("baseline storage class"));
         let server_snapshot = Arc::new(Mutex::new(Some(baseline_server.clone())));
         let storage_class_snapshot = Arc::new(Mutex::new(baseline_storage_class.clone()));
         let server_set_calls = Arc::new(AtomicUsize::new(0));
@@ -1169,7 +1226,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_real_store_config_rmw_preserves_notify_and_oidc_updates() {
         let temp_dir = TempDir::new().expect("server config RMW temp dir");
-        let store = build_isolated_heterogeneous_store(temp_dir.path()).await;
+        let store = build_isolated_multi_pool_store(temp_dir.path()).await;
         save_admin_server_config(store.clone(), &ServerConfig::new())
             .await
             .expect("persist baseline server config");
@@ -1313,11 +1370,11 @@ mod tests {
                 let fixture = runtime_config_reload_fixture().await;
                 let err = reload_dynamic_config_runtime_state_for_context(Some(&fixture.context), STORAGE_CLASS_SUB_SYS)
                     .await
-                    .expect_err("later pool parity must reject peer dynamic reload");
+                    .expect_err("invalid parity must reject peer dynamic reload");
 
                 assert!(
                     err.message()
-                        .is_some_and(|message| message.contains("storage class validation failed for pool 1")),
+                        .is_some_and(|message| message.contains("storage class validation failed")),
                     "unexpected dynamic reload error: {err:?}"
                 );
                 fixture.assert_snapshots_unchanged();
@@ -1355,8 +1412,70 @@ mod tests {
                     "dynamic reload must not replace the server-config snapshot"
                 );
                 let storage_class = fixture.storage_class_snapshot.lock().expect("storage class result lock");
-                assert_eq!(storage_class.parities_for_sc(storageclass::STANDARD), Some(vec![2, 1]));
+                assert_eq!(storage_class.parities_for_sc(storageclass::STANDARD), Some(vec![2, 2]));
                 assert_eq!(storage_class.parities_for_sc(storageclass::RRS), Some(vec![1, 1]));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(storage_class_env)]
+    async fn runtime_storage_class_reload_rejects_ec_parity_mutation_after_startup() {
+        temp_env::async_with_vars(
+            [
+                (storageclass::STANDARD_ENV, None::<&str>),
+                (storageclass::RRS_ENV, None::<&str>),
+                (storageclass::OPTIMIZE_ENV, None::<&str>),
+                (storageclass::INLINE_BLOCK_ENV, None::<&str>),
+            ],
+            async {
+                let fixture = runtime_config_reload_fixture().await;
+
+                // Attempting to mutate STANDARD EC:2 -> EC:1 after startup must be rejected.
+                let mutated_std = storage_class_server_config("EC:1");
+                let err = prepare_server_config_for_context(Some(&fixture.context), &mutated_std, Some(STORAGE_CLASS_SUB_SYS))
+                    .await
+                    .expect_err("mutating STANDARD EC parity after startup must fail closed");
+                assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+                assert!(
+                    err.message().is_some_and(|m| m.contains("immutable once RustFS has started")),
+                    "unexpected error: {err:?}"
+                );
+
+                // Attempting to mutate RRS EC:1 -> EC:0 after startup must also be rejected.
+                let mut mutated_rrs = storage_class_server_config("EC:2");
+                mutated_rrs
+                    .0
+                    .get_mut(STORAGE_CLASS_SUB_SYS)
+                    .expect("storage_class")
+                    .get_mut(DEFAULT_DELIMITER)
+                    .expect("default")
+                    .insert(storageclass::CLASS_RRS.to_string(), "EC:0".to_string());
+                let err = prepare_server_config_for_context(Some(&fixture.context), &mutated_rrs, Some(STORAGE_CLASS_SUB_SYS))
+                    .await
+                    .expect_err("mutating RRS EC parity after startup must fail closed");
+                assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+                assert!(
+                    err.message().is_some_and(|m| m.contains("immutable once RustFS has started")),
+                    "unexpected error: {err:?}"
+                );
+
+                // Non-EC storage_class updates (e.g. optimize/inline_block) keeping locked EC:2/EC:1 remain allowed.
+                let mut non_ec_update = storage_class_server_config("EC:2");
+                let kvs = non_ec_update
+                    .0
+                    .get_mut(STORAGE_CLASS_SUB_SYS)
+                    .expect("storage_class")
+                    .get_mut(DEFAULT_DELIMITER)
+                    .expect("default");
+                kvs.insert(storageclass::OPTIMIZE.to_string(), "capacity".to_string());
+                kvs.insert(storageclass::INLINE_BLOCK.to_string(), "64KiB".to_string());
+                prepare_server_config_for_context(Some(&fixture.context), &non_ec_update, Some(STORAGE_CLASS_SUB_SYS))
+                    .await
+                    .expect("non-EC storage class settings keeping locked EC parity must remain accepted");
+
+                fixture.assert_snapshots_unchanged();
             },
         )
         .await;
@@ -1692,23 +1811,26 @@ mod tests {
     #[serial_test::serial(storage_class_env)]
     fn prepare_storage_class_kvs_keeps_all_pool_geometry() {
         without_storage_class_env(|| {
-            let prepared = prepare_storage_class_kvs(&KVS::new(), &[4, 2]).expect("prepare heterogeneous pools");
+            let prepared = prepare_storage_class_kvs(&KVS::new(), &[4, 4]).expect("prepare uniform multi-pool geometry");
+            assert_eq!(prepared.parities_for_sc(storageclass::STANDARD), Some(vec![2, 2]));
 
-            assert_eq!(prepared.parities_for_sc(storageclass::STANDARD), Some(vec![2, 1]));
+            let err = prepare_storage_class_kvs(&KVS::new(), &[4, 2]).expect_err("mixed-width pools must be rejected");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+            assert!(err.message().unwrap_or_default().contains("erasure stripe width mismatch"));
         });
     }
 
     #[test]
     #[serial_test::serial(storage_class_env)]
-    fn prepare_storage_class_kvs_rejects_explicit_parity_for_later_pool() {
+    fn prepare_storage_class_kvs_rejects_explicit_parity_exceeding_width() {
         let mut kvs = KVS::new();
-        kvs.insert(storageclass::CLASS_STANDARD.to_string(), "EC:2".to_string());
+        kvs.insert(storageclass::CLASS_STANDARD.to_string(), "EC:3".to_string());
 
         without_storage_class_env(|| {
-            let err = prepare_storage_class_kvs(&kvs, &[4, 2]).expect_err("second pool must reject parity equal to its width");
+            let err = prepare_storage_class_kvs(&kvs, &[4, 4]).expect_err("EC:3 exceeds W/2 for 4-drive pools");
 
             assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
-            assert!(err.message().unwrap_or_default().contains("pool 1 (2 drives)"));
+            assert!(err.message().unwrap_or_default().contains("pool 0 (4 drives)"));
         });
     }
 
@@ -1742,10 +1864,10 @@ mod tests {
     #[test]
     #[serial_test::serial(storage_class_env)]
     fn prepared_storage_class_publishes_exact_candidate_without_reparse() {
-        let candidate = without_storage_class_env(|| prepare_storage_class_kvs(&KVS::new(), &[4, 2]).expect("prepare candidate"));
+        let candidate = without_storage_class_env(|| prepare_storage_class_kvs(&KVS::new(), &[4, 4]).expect("prepare candidate"));
         let mut published = None;
 
-        temp_env::with_vars([(storageclass::STANDARD_ENV, Some("EC:2"))], || {
+        temp_env::with_vars([(storageclass::STANDARD_ENV, Some("EC:1"))], || {
             PreparedRuntimeConfig {
                 storage_class: Some(candidate),
             }
@@ -1754,7 +1876,7 @@ mod tests {
 
         assert_eq!(
             published.and_then(|storage_class| storage_class.parities_for_sc(storageclass::STANDARD)),
-            Some(vec![2, 1])
+            Some(vec![2, 2])
         );
     }
 
@@ -1764,9 +1886,9 @@ mod tests {
         without_storage_class_env(|| {
             let mut published = prepare_storage_class_kvs(&KVS::new(), &[4, 4]).expect("prepare baseline");
             let mut invalid_kvs = KVS::new();
-            invalid_kvs.insert(storageclass::CLASS_STANDARD.to_string(), "EC:2".to_string());
+            invalid_kvs.insert(storageclass::CLASS_STANDARD.to_string(), "EC:3".to_string());
 
-            let rejected = match prepare_storage_class_kvs(&invalid_kvs, &[4, 2]) {
+            let rejected = match prepare_storage_class_kvs(&invalid_kvs, &[4, 4]) {
                 Ok(storage_class) => {
                     PreparedRuntimeConfig {
                         storage_class: Some(storage_class),

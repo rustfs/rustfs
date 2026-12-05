@@ -1550,6 +1550,58 @@ fn rewrite_volumes_in_env_content(content: &str, volumes: &[String]) -> String {
     result
 }
 
+/// Persist or update `RUSTFS_ERASURE_SET_DRIVE_COUNT` in an existing systemd
+/// environment file so the cluster's locked erasure stripe width (`W >= 2`)
+/// survives cold restarts even if pool 0 is later decommissioned.
+fn rewrite_erasure_set_drive_count_in_env_content(content: &str, stripe_width: usize) -> String {
+    let has_bom = content.starts_with('\u{feff}');
+    let body = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let assignment = format!("RUSTFS_ERASURE_SET_DRIVE_COUNT={stripe_width}");
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let lines: Vec<&str> = body.split('\n').collect();
+    let trailing_newline = body.ends_with('\n');
+    let iter_len = if trailing_newline {
+        lines.len().saturating_sub(1)
+    } else {
+        lines.len()
+    };
+
+    let mut replaced = false;
+    for raw_line in lines.iter().take(iter_len) {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = strip_export_prefix(line);
+        let is_width_key = trimmed
+            .split_once('=')
+            .is_some_and(|(k, _)| k.trim() == "RUSTFS_ERASURE_SET_DRIVE_COUNT");
+        if is_width_key {
+            if !replaced {
+                let prefix = if line.trim_start().starts_with("export ") || line.trim_start().starts_with("export\t") {
+                    "export "
+                } else {
+                    ""
+                };
+                out_lines.push(format!("{prefix}{assignment}"));
+                replaced = true;
+            }
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+
+    if !replaced {
+        out_lines.push(assignment);
+    }
+
+    let mut result = String::new();
+    if has_bom {
+        result.push('\u{feff}');
+    }
+    result.push_str(&out_lines.join("\n"));
+    result.push('\n');
+    result
+}
+
 fn check_config_file_writable_sync(path: &Path) -> bool {
     let Ok((_file, meta)) = open_regular_config_file_sync(path) else {
         return false;
@@ -1674,18 +1726,28 @@ fn atomic_write_config_file_bytes_sync(path: &Path, new_bytes: &[u8]) -> Result<
     Ok(())
 }
 
-fn persist_volumes_to_config_file_sync(path: &Path, volumes: &[String]) -> Result<(Vec<u8>, ParsedEnvConfig), String> {
+fn persist_volumes_to_config_file_sync(
+    path: &Path,
+    volumes: &[String],
+    locked_stripe_width: Option<usize>,
+) -> Result<(Vec<u8>, ParsedEnvConfig), String> {
     if test_fault_enabled("fail_persist_config_file") {
         return Err("injected configuration file write failure".to_string());
     }
     let (original_bytes, _) = read_regular_config_bytes_sync(path)?;
     let original_str = std::str::from_utf8(&original_bytes)
         .map_err(|_| format!("configuration file `{}` is not valid UTF-8", path.display()))?;
-    let updated_str = rewrite_volumes_in_env_content(original_str, volumes);
+    let mut updated_str = rewrite_volumes_in_env_content(original_str, volumes);
+    let persisted_width = locked_stripe_width.filter(|&w| w >= 2);
+    if let Some(width) = persisted_width {
+        updated_str = rewrite_erasure_set_drive_count_in_env_content(&updated_str, width);
+    }
     atomic_write_config_file_bytes_sync(path, updated_str.as_bytes())?;
 
     let reparsed = read_and_parse_config_file_sync(path)?;
-    if reparsed.volumes != volumes {
+    if reparsed.volumes != volumes
+        || persisted_width.is_some_and(|expected_w| reparsed.erasure_set_drive_count != Some(expected_w))
+    {
         let _ = atomic_write_config_file_bytes_sync(path, &original_bytes);
         return Err(format!(
             "persisted configuration file `{}` verification mismatch after write",
@@ -4139,9 +4201,10 @@ async fn prepare_and_verify_local_config_file(
 ) -> Result<Option<String>, String> {
     let cfg_path = runtime.configured_config_path.clone();
     let volumes_owned = volumes.to_vec();
+    let locked_stripe_width = expected_topologies.first().map(|t| t.drives_per_set);
     let (rollback_bytes, parsed) = tokio::task::spawn_blocking(move || {
         if persist_config {
-            let (orig, reparsed) = persist_volumes_to_config_file_sync(&cfg_path, &volumes_owned)?;
+            let (orig, reparsed) = persist_volumes_to_config_file_sync(&cfg_path, &volumes_owned, locked_stripe_width)?;
             Ok::<_, String>((Some(orig), reparsed))
         } else {
             let parsed = read_and_parse_config_file_sync(&cfg_path)?;
@@ -6611,5 +6674,51 @@ RUSTFS_REGION="us-west-2"
             parsed.volumes, volumes,
             "written RUSTFS_VOLUMES must round-trip losslessly through parse_env_config_content"
         );
+    }
+
+    #[test]
+    fn persist_volumes_to_config_file_sync_locks_stripe_width_for_w_ge_2_and_omits_for_w1() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("rustfs.env");
+        std::fs::write(
+            &cfg_path,
+            "# header\nRUSTFS_ADDRESS=\":9000\"\nRUSTFS_STORAGE_CLASS_STANDARD=\"EC:4\"\nRUSTFS_VOLUMES=\"http://n{1...4}:9000/data/d{1...2}\"\n",
+        )
+        .expect("write initial env file");
+
+        let expanded = vec![
+            "http://n{1...4}:9000/data/d{1...2}".to_string(),
+            "http://n{5...8}:9000/data/d{1...8}".to_string(),
+        ];
+        let (_orig, reparsed) =
+            persist_volumes_to_config_file_sync(&cfg_path, &expanded, Some(8)).expect("persist W=8 expansion config");
+        assert_eq!(reparsed.volumes, expanded);
+        assert_eq!(reparsed.erasure_set_drive_count, Some(8));
+        assert_eq!(reparsed.storage_class_standard.as_deref(), Some("EC:4"));
+
+        // Second rewrite is idempotent and does not duplicate RUSTFS_ERASURE_SET_DRIVE_COUNT.
+        let expanded2 = vec![
+            "http://n{1...4}:9000/data/d{1...2}".to_string(),
+            "http://n{5...8}:9000/data/d{1...8}".to_string(),
+            "http://n{9...16}:9000/data/d{1...2}".to_string(),
+        ];
+        let (_orig2, reparsed2) =
+            persist_volumes_to_config_file_sync(&cfg_path, &expanded2, Some(8)).expect("idempotent persist W=8 expansion config");
+        assert_eq!(reparsed2.volumes, expanded2);
+        assert_eq!(reparsed2.erasure_set_drive_count, Some(8));
+        let raw = std::fs::read_to_string(&cfg_path).expect("read persisted env");
+        assert_eq!(raw.matches("RUSTFS_ERASURE_SET_DRIVE_COUNT=").count(), 1, "raw env:\n{raw}");
+
+        // W=1 single-drive clusters MUST NOT write RUSTFS_ERASURE_SET_DRIVE_COUNT=1.
+        let cfg_w1 = dir.path().join("rustfs-w1.env");
+        std::fs::write(&cfg_w1, "RUSTFS_VOLUMES=\"/data/d1\"\n").expect("write w1 env");
+        let w1_vols = vec![
+            "http://n1:9000/data/d{1...1}".to_string(),
+            "http://n2:9000/data/d{1...1}".to_string(),
+        ];
+        let (_orig_w1, reparsed_w1) =
+            persist_volumes_to_config_file_sync(&cfg_w1, &w1_vols, Some(1)).expect("persist W=1 expansion config");
+        assert_eq!(reparsed_w1.volumes, w1_vols);
+        assert_eq!(reparsed_w1.erasure_set_drive_count, None);
     }
 }
