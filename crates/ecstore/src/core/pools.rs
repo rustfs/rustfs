@@ -32617,7 +32617,7 @@ mod pools_tests {
         }
         reject_add_remove(&persisted_old, vec![Arc::clone(first)]);
         reject_add_remove(&persisted_old, vec![Arc::clone(second), Arc::clone(first)]);
-        let mut decommissioning = persisted_old.clone();
+        let mut decommissioning = persisted_old;
         decommissioning.pools[0].decommission = Some(PoolDecommissionInfo::default());
         reject_add_remove(&decommissioning, both.to_vec());
         assert!(
