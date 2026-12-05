@@ -574,9 +574,10 @@ pub mod global {
 }
 
 pub mod runtime {
+    pub use crate::runtime::global::current_ctx;
     #[cfg(any(test, feature = "test-util"))]
     pub use crate::runtime::global::set_object_store_resolver;
-    pub use crate::runtime::instance::{InstanceContext, bootstrap_ctx};
+    pub use crate::runtime::instance::{InstanceContext, StagedLocalIdentitiesGuard, bootstrap_ctx};
     pub use crate::runtime::sources::{
         ScannerRecoveryWakeHook, boot_time, bucket_monitor, deployment_id, endpoint_pools, expiry_state_handle,
         first_cluster_node_is_local, global_lock_client, global_lock_clients, global_tier_config_mgr, local_disk_map_read,

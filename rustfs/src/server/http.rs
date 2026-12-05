@@ -301,20 +301,33 @@ struct RpcRequestTarget {
     method: Method,
 }
 
+#[derive(Clone, Debug)]
+struct RpcRequestAuthority(Option<String>);
+
 /// Set by `check_auth` once the caller's internode request HMAC has been verified.
 ///
 /// Boot-epoch and capability response proofs are HMACs keyed with the internode RPC secret over
 /// caller-known values, so `RpcRequestPathService` only emits them when this marker is raised.
 #[derive(Clone, Debug, Default)]
-struct RpcSignatureVerified(Arc<AtomicBool>);
+struct RpcSignatureVerified {
+    verified: Arc<AtomicBool>,
+    audience: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 impl RpcSignatureVerified {
-    fn mark_verified(&self) {
-        self.0.store(true, Ordering::Release);
+    fn mark_verified_with_audience(&self, audience: &str) {
+        if let Ok(mut guard) = self.audience.lock() {
+            *guard = Some(audience.to_string());
+        }
+        self.verified.store(true, Ordering::Release);
     }
 
     fn is_verified(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.verified.load(Ordering::Acquire)
+    }
+
+    fn verified_audience(&self) -> Option<String> {
+        self.audience.lock().ok().and_then(|guard| guard.clone())
     }
 }
 
@@ -445,11 +458,22 @@ where
         if resource_context.is_some() {
             req.extensions_mut().insert(RpcBackgroundAdmissionReady);
         }
+        let request_authority = req
+            .uri()
+            .authority()
+            .map(|authority| authority.as_str().to_string())
+            .or_else(|| {
+                req.headers()
+                    .get(http::header::HOST)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string)
+            });
         let target = RpcRequestTarget {
             uri: req.uri().clone(),
             method: req.method().clone(),
         };
         req.extensions_mut().insert(target);
+        req.extensions_mut().insert(RpcRequestAuthority(request_authority));
         let signature_verified = RpcSignatureVerified::default();
         req.extensions_mut().insert(signature_verified.clone());
         let msgpack_manifest_capability_requested = storage::tonic_msgpack_manifest_capability_requested(req.headers());
@@ -470,8 +494,9 @@ where
             // Answer the challenge only after `check_auth` verified the caller's request HMAC.
             // Unauthenticated, forged, or unrouted requests must never receive secret-keyed proofs.
             let response_headers = challenge.filter(|_| signature_verified.is_verified()).and_then(|challenge| {
-                storage::try_current_local_node_name()
-                    .and_then(|node| normalize_tonic_rpc_audience(&node).ok())
+                signature_verified
+                    .verified_audience()
+                    .or_else(|| storage::try_current_local_node_name().and_then(|node| normalize_tonic_rpc_audience(&node).ok()))
                     .and_then(|audience| {
                         storage::tonic_boot_epoch_response_headers_with_msgpack_capability(
                             &audience,
@@ -1182,12 +1207,14 @@ impl<S> EarlyResponseBodyService<S> {
 
 struct EarlyResponseBodyState<B> {
     abandoned: parking_lot::Mutex<Option<B>>,
+    body_polled: AtomicBool,
 }
 
 impl<B> Default for EarlyResponseBodyState<B> {
     fn default() -> Self {
         Self {
             abandoned: parking_lot::Mutex::new(None),
+            body_polled: AtomicBool::new(false),
         }
     }
 }
@@ -1200,6 +1227,14 @@ impl<B> EarlyResponseBodyState<B> {
 
     fn take_abandoned(&self) -> Option<B> {
         self.abandoned.lock().take()
+    }
+
+    fn mark_polled(&self) {
+        self.body_polled.store(true, Ordering::Release);
+    }
+
+    fn was_polled(&self) -> bool {
+        self.body_polled.load(Ordering::Acquire)
     }
 }
 
@@ -1248,6 +1283,7 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        self.state.mark_polled();
         let Some(body) = self.inner.as_mut() else {
             self.complete = true;
             return Poll::Ready(None);
@@ -1478,13 +1514,13 @@ where
         let is_http1 = matches!(version, Version::HTTP_10 | Version::HTTP_11);
         let body_is_empty = req.body().is_end_stream();
         let preserve_on_drop = is_http1 && !body_is_empty;
-        // hyper skips sending `100 Continue` on empty HTTP/1.x requests (`DecodedLength::ZERO`).
-        // Older botocore clients (<= 1.42, boto/botocore#3755) still send `Expect: 100-continue`
-        // on 0-byte PUTs and leave pooled keep-alive sockets poisoned if the response stays open,
-        // deadlocking the next non-empty PUT until client read_timeout. Close the HTTP/1.x
-        // connection cleanly on this non-compliant combination without affecting HTTP/2, HTTP/3,
-        // or RFC-compliant HTTP/1.1 clients.
-        let close_empty_expect_continue = is_http1 && body_is_empty && has_expect_100_continue(req.headers());
+        // hyper skips sending `100 Continue` on empty HTTP/1.x requests (`DecodedLength::ZERO`) or
+        // when a handler returns without polling the body. Older botocore clients (<= 1.42,
+        // boto/botocore#3755) still send `Expect: 100-continue` on 0-byte PUTs and leave pooled
+        // keep-alive sockets poisoned if the response stays open, deadlocking the next non-empty
+        // PUT until client read_timeout. Close the HTTP/1.x connection cleanly without affecting
+        // HTTP/2, HTTP/3, or normal non-empty uploads whose body is polled.
+        let expect_continue = is_http1 && has_expect_100_continue(req.headers());
         let mut inner = self.inner.clone();
         let mut req = req;
         let control = BodyReadControl::default();
@@ -1513,7 +1549,7 @@ where
                     Err(err) => Err(err),
                 };
             }
-            if close_empty_expect_continue {
+            if expect_continue && (body_is_empty || !state.was_polled()) {
                 return result.map(|mut response| {
                     response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
                     response
@@ -1592,7 +1628,7 @@ type S3Gateway = GatewayEdgeService;
 /// The S3 service mounted under the middleware: the gateway stack with its claimed-route hosts
 /// (`server/stack.rs`).
 type GatewayS3Service = S3StackService<S3Gateway, NativeConsoleEdgeService, NativeWebsiteEdgeService>;
-type S3EdgeService = super::vector::VectorDispatch<GatewayS3Service>;
+type S3EdgeService = TopologyCutoverWriteFenceService<super::vector::VectorDispatch<GatewayS3Service>>;
 
 /// The gateway stack under the middleware, answering in the middleware's body and error types.
 #[derive(Clone)]
@@ -1774,6 +1810,98 @@ where
         }
         Box::pin(self.inner.call(request))
     }
+}
+
+/// Gates S3 data-plane write requests (`PUT`, `POST`, `DELETE`) against the exact per-instance
+/// [`ServerContextSlot`] while a distributed pool topology cutover write fence is active.
+/// Read requests and control-plane/admin/console/STS routes are never fenced.
+#[derive(Clone)]
+struct TopologyCutoverWriteFenceService<S> {
+    inner: S,
+    server_ctx: Arc<ServerContextSlot>,
+}
+
+impl<S> TopologyCutoverWriteFenceService<S> {
+    fn new(inner: S, server_ctx: Arc<ServerContextSlot>) -> Self {
+        Self { inner, server_ctx }
+    }
+}
+
+impl<S, B> Service<HttpRequest<B>> for TopologyCutoverWriteFenceService<S>
+where
+    S: Service<HttpRequest<B>, Response = Response<EdgeBody>, Error = EdgeError> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    B: Send + 'static,
+{
+    type Response = Response<EdgeBody>;
+    type Error = EdgeError;
+    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: HttpRequest<B>) -> Self::Future {
+        let is_s3_write = matches!(*request.method(), http::Method::PUT | http::Method::POST | http::Method::DELETE)
+            && !admin::router::claims_route(request.method(), request.uri(), request.headers())
+            && !admin::router::claims_native_console_route(request.method(), request.uri());
+        if !is_s3_write {
+            return Box::pin(self.inner.call(request));
+        }
+        let server_ctx = Arc::clone(&self.server_ctx);
+        let http1 = request.version() < http::Version::HTTP_2;
+        let request_id = request
+            .extensions()
+            .get::<crate::storage_api::server::http::request_context::RequestContext>()
+            .and_then(rustfs_gateway_adapter::host_request_id)
+            .map(|id| id.request_id().as_str().to_owned());
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        Box::pin(async move {
+            if let Err(message) = crate::pool_reload::wait_or_fence_s3_write_during_cutover(Some(&server_ctx)).await {
+                let request_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+                return Ok(topology_cutover_write_fence_response(&message, &request_id, http1));
+            }
+            inner.call(request).await
+        })
+    }
+}
+
+fn escape_cutover_xml_text(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+/// Renders an S3 `503 ServiceUnavailable` response when data-plane writes are fenced during an
+/// unresolved distributed pool topology cutover.
+fn topology_cutover_write_fence_response(message: &str, request_id: &str, http1: bool) -> Response<EdgeBody> {
+    let message = escape_cutover_xml_text(message);
+    let request_id_xml = escape_cutover_xml_text(request_id);
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>ServiceUnavailable</Code><Message>{message}</Message><RequestId>{request_id_xml}</RequestId></Error>"
+    );
+    let content_length = xml.len();
+    let mut response = Response::new(EdgeBody::from(Bytes::from(xml)));
+    *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
+    let headers = response.headers_mut();
+    headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/xml"));
+    headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(content_length));
+    headers.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("1"));
+    if let Ok(value) = http::HeaderValue::from_str(request_id) {
+        headers.insert(http::header::HeaderName::from_static("x-amz-request-id"), value);
+    }
+    if http1 {
+        headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+    }
+    response
 }
 
 fn trace_on_response<ResBody>(response: &Response<ResBody>, latency: Duration, span: &Span) {
@@ -2342,6 +2470,7 @@ async fn start_http_server_inner(
         std::num::NonZeroUsize::new(3).expect("positive Vector write attempt limit"),
     );
     let s3_service = super::vector::VectorDispatch::new(s3_service, vector_service);
+    let s3_service = TopologyCutoverWriteFenceService::new(s3_service, Arc::clone(&server_ctx));
     #[cfg(feature = "http3")]
     let http3_server = if let Some(server_config) = http3_server_config {
         let h3_s3_service = s3_service.clone();
@@ -3563,10 +3692,60 @@ fn hyper_body_write_close_kind(debug: &str) -> Option<&'static str> {
     }
 }
 
-fn mark_rpc_signature_verified(req: &Request<()>) {
+fn mark_rpc_signature_verified(req: &Request<()>, audience: &str) {
     if let Some(verified) = req.extensions().get::<RpcSignatureVerified>() {
-        verified.mark_verified();
+        verified.mark_verified_with_audience(audience);
     }
+}
+
+fn parse_wildcard_bind_port(local_node_name: &str) -> Option<u16> {
+    if let Some(port_str) = local_node_name.strip_prefix(":::") {
+        return port_str.parse::<u16>().ok();
+    }
+    if let Ok(sock) = local_node_name.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_unspecified().then_some(sock.port());
+    }
+    None
+}
+
+#[allow(clippy::result_large_err)]
+fn resolve_incoming_rpc_audience(
+    local_node_name: &str,
+    req: &Request<()>,
+    target: &RpcRequestTarget,
+) -> std::result::Result<String, Status> {
+    if let Some(local_port) = parse_wildcard_bind_port(local_node_name) {
+        let incoming = req
+            .extensions()
+            .get::<RpcRequestAuthority>()
+            .and_then(|auth| auth.0.as_deref())
+            .or_else(|| target.uri.authority().map(|auth| auth.as_str()));
+        if let Some(raw_authority) = incoming {
+            let normalized = normalize_tonic_rpc_audience(raw_authority)
+                .map_err(|_| Status::unauthenticated("Invalid RPC request authority"))?;
+            let parsed = normalized
+                .parse::<http::uri::Authority>()
+                .map_err(|_| Status::unauthenticated("Invalid RPC request authority"))?;
+            let authority_port = match parsed.port_u16() {
+                Some(port) => port,
+                None => match target.uri.scheme_str() {
+                    Some(scheme) if scheme.eq_ignore_ascii_case("http") => 80,
+                    Some(scheme) if scheme.eq_ignore_ascii_case("https") => 443,
+                    _ => return Err(Status::unauthenticated("Missing RPC request authority port")),
+                },
+            };
+            if authority_port != local_port {
+                return Err(Status::unauthenticated("Mismatched RPC request authority port"));
+            }
+            if !crate::pool_reload::is_verified_local_rpc_authority(parsed.host(), authority_port, local_port) {
+                return Err(Status::unauthenticated("Untrusted RPC request authority"));
+            }
+            return Ok(normalized);
+        }
+        return normalize_tonic_rpc_audience(&format!("[::]:{local_port}"))
+            .map_err(|_| Status::unavailable("Invalid local RPC identity"));
+    }
+    normalize_tonic_rpc_audience(local_node_name).map_err(|_| Status::unavailable("Invalid local RPC identity"))
 }
 
 /// Whether an error from `verify_tonic_rpc_signature_with_bootstrap` was raised only after the
@@ -3605,12 +3784,11 @@ fn rpc_auth_failure_status(error: &std::io::Error) -> Status {
 fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
     let local_node_name =
         storage::try_current_local_node_name().ok_or_else(|| Status::unavailable("RPC identity unavailable"))?;
-    let audience =
-        normalize_tonic_rpc_audience(&local_node_name).map_err(|_| Status::unavailable("Invalid local RPC identity"))?;
     let target = req
         .extensions()
         .get::<RpcRequestTarget>()
         .ok_or_else(|| Status::unauthenticated("Missing RPC request target"))?;
+    let audience = resolve_incoming_rpc_audience(&local_node_name, &req, target)?;
     if target.method != Method::POST {
         return Err(Status::unauthenticated("Invalid RPC request method"));
     }
@@ -3656,7 +3834,7 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
             .unwrap_or_else(|| "unknown".to_string());
         let failure_reason = storage::tonic_rpc_auth_failure_reason(&e);
         if rpc_auth_failure_verified_signature(&e, failure_reason) {
-            mark_rpc_signature_verified(&req);
+            mark_rpc_signature_verified(&req, &audience);
         }
         let operation = match rpc_method {
             "ReadAll" => INTERNODE_OPERATION_GRPC_READ_ALL,
@@ -3736,7 +3914,7 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
             rejection
         }
     })?;
-    mark_rpc_signature_verified(&req);
+    mark_rpc_signature_verified(&req, &audience);
 
     if storage::rpc_background_admission(req.metadata().as_ref())
         .map_err(|_| Status::unauthenticated("Invalid background admission request"))?
@@ -8328,6 +8506,166 @@ mod tests {
         assert_http1_early_response_accepts_streaming_body(true).await;
     }
 
+    #[tokio::test]
+    async fn early_response_body_http1_expect_continue_empty_body_closes_connection() {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("test listener should bind: {err}"),
+        };
+        let addr = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("server accept");
+            let service = EarlyResponseBodyService::new(ConsumeRequestBodyService, Duration::from_secs(5));
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), TowerToHyperService::new(service))
+                .await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.expect("client connect");
+        stream
+            .write_all(
+                format!("PUT /bucket/empty HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("send 0-byte expect-continue request");
+
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .expect("empty-body expect-continue response must close connection")
+            .expect("read response");
+        let response_text = String::from_utf8(response).expect("HTTP response is UTF-8");
+        let lower = response_text.to_ascii_lowercase();
+        assert!(lower.contains("http/1.1 200 ok"), "{response_text}");
+        assert!(!lower.contains("100 continue"), "{response_text}");
+        assert!(
+            lower.contains("connection: close"),
+            "0-byte HTTP/1.1 Expect: 100-continue response must set Connection: close to prevent botocore keep-alive poisoning: {response_text}"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server connection must finish cleanly")
+            .expect("server task")
+            .expect("HTTP/1 connection should complete cleanly");
+    }
+
+    #[tokio::test]
+    async fn early_response_body_http1_expect_continue_non_empty_consumed_body_keeps_alive() {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("test listener should bind: {err}"),
+        };
+        let addr = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("server accept");
+            let service = EarlyResponseBodyService::new(ConsumeRequestBodyService, Duration::from_secs(5));
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), TowerToHyperService::new(service))
+                .await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.expect("client connect");
+        stream
+            .write_all(
+                format!("PUT /bucket/obj1 HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("send req 1 headers");
+
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 512];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !String::from_utf8_lossy(&buf)
+                .to_ascii_lowercase()
+                .contains("100 continue\r\n\r\n")
+            {
+                let n = stream.read(&mut chunk).await.expect("read 100-continue");
+                assert!(n > 0, "unexpected EOF waiting for 100 Continue");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("server must send 100 Continue for non-empty upload");
+
+        stream.write_all(b"test").await.expect("send req 1 body");
+        buf.clear();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.expect("read req 1 response");
+                assert!(n > 0, "unexpected EOF waiting for req 1 200 OK");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("req 1 200 OK");
+        let resp1 = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+        assert!(resp1.contains("http/1.1 200 ok"), "{resp1}");
+        assert!(
+            !resp1.contains("connection: close"),
+            "normal consumed non-empty Expect: 100-continue upload must keep HTTP/1.1 keep-alive: {resp1}"
+        );
+
+        // Reuse the exact same keep-alive socket for a second Expect: 100-continue upload.
+        stream
+            .write_all(
+                format!(
+                    "PUT /bucket/obj2 HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("send req 2 headers");
+        buf.clear();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !String::from_utf8_lossy(&buf)
+                .to_ascii_lowercase()
+                .contains("100 continue\r\n\r\n")
+            {
+                let n = stream.read(&mut chunk).await.expect("read req 2 100-continue");
+                assert!(n > 0, "unexpected EOF waiting for req 2 100 Continue");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .expect("req 2 100 Continue over reused keep-alive socket");
+        stream.write_all(b"hello").await.expect("send req 2 body");
+        let mut resp2 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut resp2))
+            .await
+            .expect("req 2 final response")
+            .expect("read req 2 response");
+        let resp2_text = String::from_utf8_lossy(&resp2).to_ascii_lowercase();
+        assert!(resp2_text.contains("http/1.1 200 ok"), "{resp2_text}");
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server finish")
+            .expect("server task")
+            .expect("HTTP/1 connection");
+    }
+
+    #[tokio::test]
+    async fn early_response_body_service_http2_expect_continue_empty_body_does_not_set_connection_close() {
+        let request = HttpRequest::builder()
+            .version(Version::HTTP_2)
+            .header(http::header::EXPECT, "100-continue")
+            .body(Empty::<Bytes>::new())
+            .expect("request");
+        let mut service = EarlyResponseBodyService::new(ConsumeRequestBodyService, Duration::from_secs(1));
+
+        let response = service.call(request).await.expect("response");
+
+        assert!(
+            response.headers().get(CONNECTION).is_none(),
+            "HTTP/2 responses must never carry hop-by-hop Connection: close"
+        );
+    }
+
     fn test_config_with_domains(domains: &[&str]) -> config::Config {
         let mut config = config::Config::new("127.0.0.1:9000", vec!["/tmp/rustfs-data".to_string()]);
         config.server_domains = domains.iter().map(|domain| (*domain).to_string()).collect();
@@ -11063,5 +11401,205 @@ mod tests {
                 "accepted connection must receive 3 TCP keepalive retries"
             );
         }
+    }
+
+    #[test]
+    fn resolve_incoming_rpc_audience_rejects_missing_port_and_foreign_hosts_on_wildcard_bind() {
+        let make_req = |authority: Option<&str>, uri_str: &str| {
+            let mut req = Request::new(());
+            if let Some(auth) = authority {
+                req.extensions_mut().insert(RpcRequestAuthority(Some(auth.to_owned())));
+            }
+            let target = RpcRequestTarget {
+                method: Method::POST,
+                uri: uri_str.parse().expect("valid uri"),
+            };
+            (req, target)
+        };
+
+        // 1. Missing port on non-default local port 9000 must be rejected.
+        let (req, target) = make_req(Some("127.0.0.1"), "/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience(":::9000", &req, &target).is_err(),
+            "missing port without matching default scheme port must be rejected"
+        );
+        let (req, target) = make_req(Some("127.0.0.1"), "http://127.0.0.1/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience(":::9000", &req, &target).is_err(),
+            "http default port 80 must not match local port 9000"
+        );
+        let (req, target) = make_req(Some("127.0.0.1"), "http://127.0.0.1/node_service.NodeService/Ping");
+        assert_eq!(
+            resolve_incoming_rpc_audience(":::80", &req, &target).expect("http default port 80 matches local port 80"),
+            "127.0.0.1"
+        );
+
+        // 2. Arbitrary foreign peer host or non-local IP must be rejected on wildcard bind
+        // (blocks cross-node v2 HMAC replay).
+        let (req, target) = make_req(Some("peer-a.example:9000"), "/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target).is_err(),
+            "foreign peer hostname must be rejected on wildcard bind"
+        );
+        let (req, target) = make_req(Some("198.51.100.7:9000"), "/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target).is_err(),
+            "foreign non-local IP must be rejected on wildcard bind"
+        );
+
+        // 3. Verified local loopback alias is accepted on wildcard bind.
+        let (req, target) = make_req(Some("127.0.0.1:9000"), "/node_service.NodeService/Ping");
+        assert_eq!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target).expect("loopback local IP must be accepted"),
+            "127.0.0.1:9000"
+        );
+
+        // 4. Explicitly staged promotion identity is accepted while staged and rejected once dropped.
+        let staged_ctx = crate::storage_api::pool_reload::current_ctx();
+        let staged_guard = staged_ctx.register_staged_local_identities(["promoted-node1.internal:9000".to_owned()]);
+        let (req, target) = make_req(Some("promoted-node1.internal:9000"), "/node_service.NodeService/Ping");
+        assert_eq!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target)
+                .expect("staged local promotion identity must be accepted"),
+            "promoted-node1.internal:9000"
+        );
+        drop(staged_guard);
+        let (req, target) = make_req(Some("promoted-node1.internal:9000"), "/node_service.NodeService/Ping");
+        assert!(
+            resolve_incoming_rpc_audience("0.0.0.0:9000", &req, &target).is_err(),
+            "revoked staged promotion identity must be rejected again"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn cutover_write_fence_is_isolated_per_server_context_slot_and_skips_control_plane() {
+        use http_body_util::BodyExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt as _;
+
+        let make_inner = |calls: Arc<AtomicUsize>| {
+            tower::service_fn(move |_req: HttpRequest<Empty<Bytes>>| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let mut resp = Response::new(EdgeBody::default());
+                    *resp.status_mut() = StatusCode::OK;
+                    Ok::<_, EdgeError>(resp)
+                }
+            })
+        };
+
+        let slot_a = ServerContextSlot::new();
+        let slot_b = ServerContextSlot::new();
+        let slot_unregistered = ServerContextSlot::new();
+        crate::pool_reload::register_test_runtime_for_cutover_fence(Arc::clone(&slot_a));
+        crate::pool_reload::register_test_runtime_for_cutover_fence(Arc::clone(&slot_b));
+
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let calls_u = Arc::new(AtomicUsize::new(0));
+        let svc_a = TopologyCutoverWriteFenceService::new(make_inner(Arc::clone(&calls_a)), Arc::clone(&slot_a));
+        let svc_b = TopologyCutoverWriteFenceService::new(make_inner(Arc::clone(&calls_b)), Arc::clone(&slot_b));
+        let svc_u = TopologyCutoverWriteFenceService::new(make_inner(Arc::clone(&calls_u)), Arc::clone(&slot_unregistered));
+
+        let make_req = |method: Method, uri: &str| {
+            HttpRequest::builder()
+                .method(method)
+                .uri(uri)
+                .body(Empty::<Bytes>::new())
+                .expect("request")
+        };
+
+        // Fencing slot_a must fence S3 PUT on svc_a with 503 while leaving:
+        // - GET reads on svc_a unfenced (zero-downtime reads)
+        // - Admin control-plane POST on svc_a unfenced
+        // - S3 PUT on svc_b (registered most recently) unfenced
+        // - S3 PUT on svc_u (unregistered slot) unfenced
+        crate::pool_reload::set_cutover_write_fence_for_test(&slot_a, true);
+
+        let resp_a = svc_a
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_a put");
+        assert_eq!(resp_a.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp_a.headers().get(http::header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"));
+        assert_eq!(
+            resp_a.headers().get(http::header::CONNECTION).and_then(|v| v.to_str().ok()),
+            Some("close")
+        );
+        let body_a = resp_a.into_body().collect().await.expect("collect body").to_bytes();
+        let body_a = String::from_utf8_lossy(&body_a);
+        assert!(body_a.contains("ServiceUnavailable"), "expected ServiceUnavailable XML: {body_a}");
+        assert_eq!(calls_a.load(Ordering::SeqCst), 0, "fenced slot_a must not call inner S3 PUT");
+
+        let resp_a_get = svc_a
+            .clone()
+            .oneshot(make_req(Method::GET, "/bucket/key"))
+            .await
+            .expect("svc_a get");
+        assert_eq!(resp_a_get.status(), StatusCode::OK);
+        assert_eq!(calls_a.load(Ordering::SeqCst), 1, "GET must never be fenced");
+
+        let resp_a_admin = svc_a
+            .clone()
+            .oneshot(make_req(Method::POST, "/rustfs/admin/v3/pools/maintenance/exit"))
+            .await
+            .expect("svc_a admin post");
+        assert_eq!(resp_a_admin.status(), StatusCode::OK);
+        assert_eq!(calls_a.load(Ordering::SeqCst), 2, "control-plane admin POST must never be fenced");
+
+        let resp_b = svc_b
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_b put");
+        assert_eq!(resp_b.status(), StatusCode::OK, "unfenced slot_b must not be fenced by slot_a");
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+
+        let resp_u = svc_u
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_u put");
+        assert_eq!(
+            resp_u.status(),
+            StatusCode::OK,
+            "unregistered slot must not fall back to another instance's fence"
+        );
+        assert_eq!(calls_u.load(Ordering::SeqCst), 1);
+
+        // Conversely, fencing slot_b must fence svc_b while leaving unfenced slot_a
+        // and unregistered slot unaffected.
+        crate::pool_reload::set_cutover_write_fence_for_test(&slot_a, false);
+        crate::pool_reload::set_cutover_write_fence_for_test(&slot_b, true);
+
+        let resp_a2 = svc_a
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_a2 put");
+        assert_eq!(resp_a2.status(), StatusCode::OK, "unfenced slot_a must not be fenced by slot_b");
+        assert_eq!(calls_a.load(Ordering::SeqCst), 3);
+
+        let resp_b2 = svc_b
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_b2 put");
+        assert_eq!(resp_b2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1, "fenced slot_b must not invoke inner S3 PUT");
+
+        let resp_u2 = svc_u
+            .clone()
+            .oneshot(make_req(Method::PUT, "/bucket/key"))
+            .await
+            .expect("svc_u2 put");
+        assert_eq!(resp_u2.status(), StatusCode::OK);
+        assert_eq!(calls_u.load(Ordering::SeqCst), 2);
+
+        crate::pool_reload::unregister_runtime(&slot_a);
+        crate::pool_reload::unregister_runtime(&slot_b);
     }
 }

@@ -528,6 +528,139 @@ async fn committed_delete_generation_conflict_parks_partial_write_until_recheck(
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn committed_delete_adopts_strictly_older_superseded_null_generation_after_partition() {
+    use rustfs_common::mrf_channel::{MrfScope, persist_partial_write_intent_with_incarnation};
+    use storage_api::integration::{DeleteOptions, DeleteRecoveryAction, DeleteRecoveryState, lookup_config_for_pools};
+
+    let bucket = "partial-delete-superseded-null";
+    let object = "slice";
+    temp_env::async_with_vars(
+        [
+            ("RUSTFS_STORAGE_CLASS_STANDARD", Some("EC:3")),
+            ("RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE", Some("false")),
+        ],
+        async {
+            let root = tempfile::tempdir().expect("fixture root");
+            let stop = tokio_util::sync::CancellationToken::new();
+            stop.cancel();
+            let env = TestECStoreEnv::builder()
+                .disk_count(9)
+                .base_dir(root.path())
+                .shutdown_token(stop)
+                .build()
+                .await;
+            env.ecstore.set_storage_class(
+                lookup_config_for_pools(&Default::default(), &[9]).expect("EC:3 storage class for the nine-drive set"),
+            );
+            env.make_bucket(bucket, false).await;
+
+            // Generation G0 (T1) written across all 9 drives before partition.
+            put(&env, bucket, object, &vec![1; 64 * 1024], false).await;
+            let live = env.disk_paths[8].join(bucket).join(object);
+            let stale_g0 = root.path().join("stale-g0");
+            std::fs::rename(&live, &stale_g0).expect("save pre-partition G0 shard from partitioned disk 8");
+
+            // Ensure strictly newer timestamp for overwrite G1 (T2 > T1).
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            put(&env, bucket, object, &vec![2; 64 * 1024], false).await;
+
+            // Restore stale pre-partition G0 onto disk 8 (simulating disk 8 rejoining after missing G1).
+            if live.exists() {
+                std::fs::remove_dir_all(&live).expect("clear G1 on simulated partitioned disk 8");
+            }
+            std::fs::rename(&stale_g0, &live).expect("restore stale pre-overwrite G0 on disk 8");
+
+            let set = env.ecstore.pools[0].get_disks(0);
+            let disks = set
+                .disks
+                .read()
+                .await
+                .iter()
+                .map(|d| d.clone().expect("online disk"))
+                .collect::<Vec<_>>();
+            let incarnation = set.bucket_incarnation_id_from_disk(bucket).await.expect("bucket incarnation");
+            let transaction = uuid::Uuid::new_v4();
+
+            // Quorum disks 0..8 commit delete of G1 while disk 8 still holds stale G0 (T1 < T2).
+            for disk in &disks[..8] {
+                disk.delete_version_recoverable(
+                    bucket,
+                    object,
+                    rustfs_filemeta::FileInfo {
+                        name: object.to_owned(),
+                        ..Default::default()
+                    },
+                    false,
+                    DeleteOptions {
+                        old_data_dir: Some(transaction),
+                        delete_recovery_bucket_incarnation: Some(incarnation),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("prepare delete of G1");
+                let prepared = disk
+                    .inspect_delete_transaction(bucket, object, transaction)
+                    .await
+                    .expect("prepared delete");
+                let committed = disk
+                    .settle_delete_transaction(
+                        bucket,
+                        object,
+                        transaction,
+                        prepared.fingerprint,
+                        DeleteRecoveryAction::PublishCommit,
+                    )
+                    .await
+                    .expect("publish committed receipt");
+                assert_eq!(committed.state, DeleteRecoveryState::QuorumCommitted);
+            }
+
+            let manager = manager(&env);
+            mrf_queue::spawn_mrf_consumer(manager.clone());
+            persist_partial_write_intent_with_incarnation(
+                bucket,
+                object,
+                None,
+                MrfScope {
+                    pool_index: 0,
+                    set_index: 0,
+                },
+                Some(incarnation),
+            )
+            .await
+            .expect("persist partial-write intent");
+            manager.start().await.expect("start scheduler");
+
+            // Disk 8's strictly older G0 must be adopted and removed cleanly without blocking!
+            assert!(
+                wait_until(|| async {
+                    !live.join("xl.meta").exists()
+                        && env
+                            .disk_paths
+                            .iter()
+                            .all(|dp| !dp.join(bucket).join(object).join(transaction.to_string()).exists())
+                        && !mrf_queue::list_legacy_responsibilities(None, 16).await.is_ok_and(|p| {
+                            p.responsibilities
+                                .iter()
+                                .any(|r| r.delete_transaction_id == Some(transaction))
+                        })
+                })
+                .await,
+                "strictly older superseded null generation on rejoined drive must adopt committed delete and GC cleanly"
+            );
+            // Bucket deletion must now succeed with zero orphan xl.meta.bkp residue!
+            env.ecstore
+                .delete_bucket(bucket, &Default::default())
+                .await
+                .expect("delete_bucket must succeed with zero orphan residue");
+            manager.stop().await.expect("stop scheduler");
+        },
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn degraded_put_releases_same_key_while_repair_admission_is_stalled() {
     use rustfs_common::mrf_channel::init_durable_mrf_channel;
