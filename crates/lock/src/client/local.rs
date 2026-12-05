@@ -22,8 +22,9 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{
-    CACHE_FENCE_SHARD_COUNT, CacheFenceStamp, FastLockGuard, GlobalLockManager, LockClient, LockId, LockInfo, LockMetadata,
-    LockPriority, LockRequest, LockResponse, LockStats, LockStatus, LockType, Result, types::cache_fence_shard_index,
+    CACHE_FENCE_SHARD_COUNT, CacheFenceStamp, FastLockGuard, GlobalLockManager, LockClient, LockId, LockInfo, LockManager,
+    LockMetadata, LockPriority, LockRequest, LockResponse, LockStats, LockStatus, LockType, ObjectKey, ObjectLockInfo, Result,
+    types::cache_fence_shard_index,
 };
 
 /// Default shard count for guard storage (must be power of 2)
@@ -1207,6 +1208,23 @@ impl LocalClient {
                         retried_after_reclaim = true;
                         continue;
                     }
+                    if !request.suppress_contention_logs && request.acquire_timeout >= Duration::from_secs(1) {
+                        let holder =
+                            crate::client::format_lock_holder_diagnostic(lock_manager.get_lock_info(&request.resource).as_ref());
+                        tracing::warn!(
+                            event = EVENT_NAMESPACE_LOCK_ACQUIRE,
+                            component = LOG_COMPONENT_LOCK,
+                            subsystem = LOG_SUBSYSTEM_NAMESPACE,
+                            state = "local_timeout",
+                            resource = %request.resource,
+                            mode = ?request.lock_type,
+                            owner = %request.owner,
+                            timeout_ms = u64::try_from(request.acquire_timeout.as_millis()).unwrap_or(u64::MAX),
+                            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            local_holder = %holder,
+                            "Local lock voter timed out waiting for lock holder"
+                        );
+                    }
                     return Err(LocalAcquireFailure::Timeout);
                 }
                 Err(crate::fast_lock::LockResult::Conflict {
@@ -1797,6 +1815,10 @@ impl LockClient for LocalClient {
 
     async fn is_local(&self) -> bool {
         true
+    }
+
+    fn local_holder_snapshot(&self, resource: &ObjectKey) -> Option<ObjectLockInfo> {
+        self.get_lock_manager().get_lock_info(resource)
     }
 }
 

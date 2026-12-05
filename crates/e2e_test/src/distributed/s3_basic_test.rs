@@ -14,11 +14,15 @@
 
 use super::harness::{DistCluster, DistLayout, TestResult, assert_object_bytes, get_object_bytes, put_object, unique_bucket};
 use crate::common::{init_logging, local_http_client};
+use aws_sdk_s3::Client;
+use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{Delete, MetadataDirective, ObjectIdentifier};
+use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, MetadataDirective, ObjectIdentifier};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Barrier;
 
 #[tokio::test]
 async fn four_node_bucket_tags_opa_refreshes_warm_peer_caches() -> TestResult {
@@ -308,5 +312,276 @@ async fn four_node_s3_metadata_tags_special_keys_pagination_and_multipart_abort(
     assert_eq!(paged_keys.len(), 113);
     let expected: Vec<_> = (0..113).map(|index| format!("page/{index:04}.txt")).collect();
     assert_eq!(paged_keys, expected, "pagination lost, duplicated, or reordered keys");
+    Ok(())
+}
+
+/// Regression test for rustfs/backlog#3425: unsupported `DELETE /<bucket>?<subresource>`
+/// requests must return `501 NotImplemented` (`405 MethodNotAllowed` for `?acl`) and preserve both
+/// empty and non-empty buckets.
+#[tokio::test]
+async fn delete_bucket_unsupported_subresources_preserves_empty_and_nonempty_buckets() -> TestResult {
+    init_logging();
+    let dist = DistCluster::start(DistLayout::FourNodeFourDisk).await?;
+    let empty_bucket = unique_bucket("del-subres-empty");
+    let nonempty_bucket = unique_bucket("del-subres-full");
+    dist.create_bucket(&empty_bucket).await?;
+    dist.create_bucket(&nonempty_bucket).await?;
+
+    let writer = dist.client(0)?;
+    let verifier = dist.client(2)?;
+    let object_key = "hello.txt";
+    let payload = b"hello world".to_vec();
+    put_object(&writer, &nonempty_bucket, object_key, payload.clone()).await?;
+
+    let unsupported_queries = [
+        ("notification", 501, "NotImplemented"),
+        ("notification=", 501, "NotImplemented"),
+        ("logging", 501, "NotImplemented"),
+        ("logging=", 501, "NotImplemented"),
+        ("requestPayment", 501, "NotImplemented"),
+        ("accelerate", 501, "NotImplemented"),
+        ("versioning", 501, "NotImplemented"),
+        ("acl", 405, "MethodNotAllowed"),
+        ("location", 501, "NotImplemented"),
+        ("object-lock", 501, "NotImplemented"),
+        ("unknown-subresource", 501, "NotImplemented"),
+    ];
+
+    for bucket in [&empty_bucket, &nonempty_bucket] {
+        for (query, expected_status, expected_code) in unsupported_queries {
+            let err = writer
+                .delete_bucket()
+                .bucket(bucket)
+                .customize()
+                .mutate_request(move |request| {
+                    let uri = request.uri();
+                    let path = uri.split_once('?').map_or(uri, |(path, _)| path);
+                    request
+                        .set_uri(format!("{path}?{query}"))
+                        .expect("unsupported bucket subresource URI");
+                })
+                .send()
+                .await
+                .expect_err("unsupported bucket subresource DELETE must be rejected");
+            let status = err.raw_response().map(|response| response.status().as_u16());
+            let code = err.as_service_error().and_then(ProvideErrorMetadata::code);
+            assert_eq!(
+                (status, code),
+                (Some(expected_status), Some(expected_code)),
+                "DELETE /{bucket}?{query} must return {expected_status} {expected_code}, got {err:?}"
+            );
+        }
+
+        verifier
+            .head_bucket()
+            .bucket(bucket)
+            .send()
+            .await
+            .map_err(|err| format!("bucket {bucket} disappeared after unsupported subresource DELETE: {err:?}"))?;
+    }
+
+    assert_object_bytes(&verifier, &nonempty_bucket, object_key, &payload).await?;
+
+    writer.delete_object().bucket(&nonempty_bucket).key(object_key).send().await?;
+    writer.delete_bucket().bucket(&nonempty_bucket).send().await?;
+    writer.delete_bucket().bucket(&empty_bucket).send().await?;
+    Ok(())
+}
+
+/// Regression test for rustfs/rustfs#9936: concurrent multi-endpoint `CreateMultipartUpload`,
+/// `AbortMultipartUpload`, and `CompleteMultipartUpload` churn in the same bucket must never
+/// cause `ListMultipartUploads(prefix=<active key>)` to return spurious `NoSuchKey` (404).
+#[tokio::test]
+async fn multi_endpoint_concurrent_list_multipart_uploads_never_returns_no_such_key() -> TestResult {
+    const WORKERS: usize = 12;
+    const ROUNDS: usize = 6;
+
+    init_logging();
+    let dist = DistCluster::start_with_env(DistLayout::FourNodeFourDisk, &[("RUSTFS_STORAGE_CLASS_STANDARD", "EC:1")]).await?;
+    let bucket = unique_bucket("list-mpu-churn");
+    dist.create_bucket(&bucket).await?;
+
+    let clients: Arc<Vec<Client>> = Arc::new(
+        dist.clients()?
+            .into_iter()
+            .map(|client| {
+                Client::from_conf(
+                    client
+                        .config()
+                        .to_builder()
+                        .retry_config(RetryConfig::standard().with_max_attempts(1))
+                        .build(),
+                )
+            })
+            .collect(),
+    );
+    let node_count = clients.len();
+    assert!(node_count >= 3, "multi-endpoint regression requires at least 3 endpoints");
+
+    let canary_key = "repro-list-mpu/canary/data";
+    let canary_upload_id = clients[0]
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key(canary_key)
+        .send()
+        .await?
+        .upload_id()
+        .ok_or("canary CreateMultipartUpload omitted upload_id")?
+        .to_string();
+
+    let barrier = Arc::new(Barrier::new(WORKERS));
+    let mut handles = Vec::with_capacity(WORKERS);
+    for worker in 0..WORKERS {
+        let clients = Arc::clone(&clients);
+        let bucket = bucket.clone();
+        let canary_upload_id = canary_upload_id.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            for round in 0..ROUNDS {
+                let create_idx = (worker + round) % node_count;
+                let peer_list_idx = (worker + round + 1) % node_count;
+                let finish_idx = (worker + round + 2) % node_count;
+                let canary_list_idx = (worker + round + 3) % node_count;
+                let key = format!("repro-list-mpu/w{worker}-r{round}/data");
+
+                let created = clients[create_idx]
+                    .create_multipart_upload()
+                    .bucket(&bucket)
+                    .key(&key)
+                    .send()
+                    .await
+                    .map_err(|err| format!("worker {worker} round {round} create failed: {err:?}"))?;
+                let upload_id = created
+                    .upload_id()
+                    .ok_or_else(|| format!("worker {worker} round {round} create omitted upload_id"))?
+                    .to_string();
+
+                let should_complete = (worker + round) % 2 == 1;
+                let part_etag = if should_complete {
+                    let payload = vec![u8::try_from((worker + round) % 251).unwrap_or(0x42); 16 * 1024];
+                    let uploaded = clients[peer_list_idx]
+                        .upload_part()
+                        .bucket(&bucket)
+                        .key(&key)
+                        .upload_id(&upload_id)
+                        .part_number(1)
+                        .body(ByteStream::from(payload))
+                        .send()
+                        .await
+                        .map_err(|err| format!("worker {worker} round {round} upload_part failed: {err:?}"))?;
+                    Some(
+                        uploaded
+                            .e_tag()
+                            .ok_or_else(|| format!("worker {worker} round {round} upload_part omitted ETag"))?
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+
+                // Check ListMultipartUploads(prefix=key) on both a peer endpoint and the creator endpoint.
+                for (label, list_idx) in [("peer", peer_list_idx), ("same", create_idx)] {
+                    let listed = clients[list_idx]
+                        .list_multipart_uploads()
+                        .bucket(&bucket)
+                        .prefix(&key)
+                        .send()
+                        .await
+                        .map_err(|err| {
+                            let status = err.raw_response().map(|response| response.status().as_u16());
+                            let code = err.as_service_error().and_then(ProvideErrorMetadata::code);
+                            format!(
+                                "worker {worker} round {round} {label}-node ListMultipartUploads(prefix={key}) failed: status={status:?} code={code:?} err={err:?}"
+                            )
+                        })?;
+                    assert!(
+                        listed
+                            .uploads()
+                            .iter()
+                            .any(|entry| entry.key() == Some(key.as_str()) && entry.upload_id() == Some(upload_id.as_str())),
+                        "worker {worker} round {round} {label}-node ListMultipartUploads(prefix={key}) missed active upload {upload_id}: {:?}",
+                        listed.uploads()
+                    );
+                }
+
+                // Also assert the long-lived canary upload stays visible under concurrent churn.
+                let canary_listed = clients[canary_list_idx]
+                    .list_multipart_uploads()
+                    .bucket(&bucket)
+                    .prefix(canary_key)
+                    .send()
+                    .await
+                    .map_err(|err| {
+                        let status = err.raw_response().map(|response| response.status().as_u16());
+                        let code = err.as_service_error().and_then(ProvideErrorMetadata::code);
+                        format!(
+                            "worker {worker} round {round} canary ListMultipartUploads failed: status={status:?} code={code:?} err={err:?}"
+                        )
+                    })?;
+                assert!(
+                    canary_listed
+                        .uploads()
+                        .iter()
+                        .any(|entry| entry.key() == Some(canary_key) && entry.upload_id() == Some(canary_upload_id.as_str())),
+                    "worker {worker} round {round} canary ListMultipartUploads missed {canary_upload_id}: {:?}",
+                    canary_listed.uploads()
+                );
+
+                if let Some(etag) = part_etag {
+                    let completed = CompletedMultipartUpload::builder()
+                        .parts(CompletedPart::builder().part_number(1).e_tag(etag).build())
+                        .build();
+                    clients[finish_idx]
+                        .complete_multipart_upload()
+                        .bucket(&bucket)
+                        .key(&key)
+                        .upload_id(&upload_id)
+                        .multipart_upload(completed)
+                        .send()
+                        .await
+                        .map_err(|err| format!("worker {worker} round {round} complete failed: {err:?}"))?;
+                } else {
+                    clients[finish_idx]
+                        .abort_multipart_upload()
+                        .bucket(&bucket)
+                        .key(&key)
+                        .upload_id(&upload_id)
+                        .send()
+                        .await
+                        .map_err(|err| format!("worker {worker} round {round} abort failed: {err:?}"))?;
+                }
+            }
+            Ok::<(), String>(())
+        }));
+    }
+
+    for handle in handles {
+        handle.await.map_err(|err| format!("worker task panicked: {err}"))??;
+    }
+
+    for (node, client) in clients.iter().enumerate() {
+        let final_canary = client
+            .list_multipart_uploads()
+            .bucket(&bucket)
+            .prefix(canary_key)
+            .send()
+            .await?;
+        assert!(
+            final_canary
+                .uploads()
+                .iter()
+                .any(|entry| entry.key() == Some(canary_key) && entry.upload_id() == Some(canary_upload_id.as_str())),
+            "node {node} missed canary upload {canary_upload_id} after concurrent churn"
+        );
+    }
+
+    clients[0]
+        .abort_multipart_upload()
+        .bucket(&bucket)
+        .key(canary_key)
+        .upload_id(&canary_upload_id)
+        .send()
+        .await?;
     Ok(())
 }

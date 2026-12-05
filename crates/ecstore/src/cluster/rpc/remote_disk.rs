@@ -2921,6 +2921,7 @@ impl RemoteDisk {
                 );
                 if became_online {
                     health.record_online_boot_epoch(current_boot_epoch);
+                    super::remote_locker::expedite_lock_probe_for_peer(&addr);
                     debug!(
                         event = EVENT_REMOTE_DISK_HEALTH,
                         component = LOG_COMPONENT_ECSTORE,
@@ -3005,6 +3006,7 @@ impl RemoteDisk {
         if became_online {
             self.health
                 .record_online_boot_epoch(crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&self.addr));
+            super::remote_locker::expedite_lock_probe_for_peer(&self.addr);
         }
         became_online
     }
