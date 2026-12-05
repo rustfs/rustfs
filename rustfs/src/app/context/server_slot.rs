@@ -192,10 +192,9 @@ impl ServerContextSlot {
     /// Read peer hostnames and IP literals from this listener's own topology, including before
     /// the application context is installed.
     pub(crate) fn transport_peer_hosts(&self) -> HashSet<Host<String>> {
-        self.instance_ctx
-            .as_ref()
-            .and_then(|instance| instance.endpoints())
-            .or_else(|| self.installed_object_store()?.instance_endpoints())
+        self.installed_object_store()
+            .and_then(|store| store.instance_endpoints())
+            .or_else(|| self.instance_ctx.as_ref()?.endpoints())
             .map(|pools| {
                 pools
                     .as_ref()
@@ -257,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn transport_peer_hosts_use_the_startup_instance_and_ignore_ports() {
+    fn transport_peer_hosts_follow_the_instance_topology_without_ports() {
         use super::{Host, InstanceContext};
         use crate::storage_api::cluster::{Endpoint, EndpointServerPools, Endpoints, PoolEndpoints};
 
@@ -281,7 +280,7 @@ mod tests {
             platform: String::new(),
         }]));
 
-        let slot = ServerContextSlot::with_instance_context(instance);
+        let slot = ServerContextSlot::with_instance_context(Arc::clone(&instance));
         assert!(slot.installed_app_context().is_none());
         assert_eq!(
             slot.transport_peer_hosts(),
@@ -293,6 +292,12 @@ mod tests {
             .into()
         );
         assert!(ServerContextSlot::new().transport_peer_hosts().is_empty());
+
+        let mut updated = instance.endpoints().unwrap();
+        updated.0[0].endpoints = Endpoints::from(vec![Endpoint::try_from("http://new-peer.test:9000/drive").unwrap()]);
+        updated.0[0].drives_per_set = 1;
+        assert!(instance.replace_endpoints(updated).is_some());
+        assert_eq!(slot.transport_peer_hosts(), [Host::Domain("new-peer.test".into())].into());
     }
 
     #[test]
