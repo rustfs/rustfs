@@ -52,6 +52,7 @@ const STABLE_1_0_1_COMMIT: &str = "6de965ae3c965a78ff819fbcd7acd4aa44177d92";
 const STABLE_1_0_4_COMMIT: &str = "46337942d55f3a8e6a97b147ca98d9ea8115555d";
 const STABLE_1_0_5_COMMIT: &str = "34e6449ed90e3d3a106f6655342e0b3127f33082";
 const STABLE_1_0_6_COMMIT: &str = "de9009d882644effc2628e777650025c3d8e7c65";
+const STABLE_1_0_7_COMMIT: &str = "03c8a1733d57a6ffc3095f63f765d396f5d04a3a";
 const SSE_MASTER_KEY_ENV: &str = "RUSTFS_SSE_S3_MASTER_KEY";
 const SSE_MASTER_KEY: &str = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
 const PLAIN_BUCKET: &str = "upgrade-plain-data";
@@ -166,7 +167,7 @@ impl UpgradeSourceCapabilities {
                 supports_multipart_publication: false,
                 requires_list_parts_read_quorum: false,
             }),
-            STABLE_1_0_5_COMMIT | STABLE_1_0_6_COMMIT => Ok(Self {
+            STABLE_1_0_5_COMMIT | STABLE_1_0_6_COMMIT | STABLE_1_0_7_COMMIT => Ok(Self {
                 supports_delete_recovery: true,
                 supports_multipart_publication: true,
                 requires_list_parts_read_quorum: true,
@@ -272,6 +273,7 @@ mod g09_evidence_tests {
             (STABLE_1_0_4_COMMIT, true, false, false),
             (STABLE_1_0_5_COMMIT, true, true, true),
             (STABLE_1_0_6_COMMIT, true, true, true),
+            (STABLE_1_0_7_COMMIT, true, true, true),
         ] {
             let source = UpgradeSourceCapabilities::from_revision(revision)?;
             assert_eq!(source.supports_delete_recovery, delete_recovery, "{revision}");
