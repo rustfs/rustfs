@@ -1,13 +1,13 @@
-# One-off MessagePack fixture verification on the verification branch only.
+# One-off legacy multipart fixture verification on the verification branch only.
 name: e2e-distributed
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  msgpack-fallback:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3435-msgpack-fallback'
-    name: MessagePack local fallback controls
+  multipart-fixtures:
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3420-multipart-fixtures'
+    name: Legacy multipart fixtures
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -19,12 +19,12 @@ jobs:
       - name: Checkout exact fixture fix
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: cb2c9a9851d4861ca888ab0cb4a990094ee5af21
+          ref: 0d1a0c1860fccec42f27fe486f4702a4e1e89683
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = cb2c9a9851d4861ca888ab0cb4a990094ee5af21
+          test "$(git rev-parse HEAD)" = 0d1a0c1860fccec42f27fe486f4702a4e1e89683
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -34,21 +34,21 @@ jobs:
           install-build-packaging-tools: 'false'
       - name: Build exact-source test binary
         run: python3 scripts/e2e_binary.py build --bins --features e2e-test-hooks
-      - name: Run MessagePack fallback scenario
+      - name: Run three multipart fixture cases
         env:
-          RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/rustfs-msgpack-fallback
+          RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/rustfs-multipart-fixtures
         run: |
           set -euo pipefail
           python3 scripts/e2e_binary.py run --features e2e-test-hooks -- \
             cargo nextest run --locked --profile e2e-full -p e2e_test \
-            -E 'test(=inline_fast_path_cluster_test::four_node_mixed_msgpack_compat_mode_preserves_fallback_controls_during_transition)' \
+            -E 'test(=rpc_fault_proxy::tests::native_abort_scope_matches_only_delete_aborted_at_the_exact_upload_root) | test(=rpc_fault_proxy::tests::native_abort_scope_rejects_unknown_protocol_and_malformed_operation_packets) | test(=rpc_fault_proxy::tests::native_abort_scoped_pause_preserves_opaque_payload_and_grpc_trailers)' \
             --no-tests fail --retries 0 --success-output final
       - name: Upload test evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: msgpack-fallback-evidence
+          name: multipart-fixtures-evidence
           path: |
             target/nextest/e2e-full/junit.xml
-            ${{ runner.temp }}/rustfs-msgpack-fallback/
+            ${{ runner.temp }}/rustfs-multipart-fixtures/
           if-no-files-found: warn
